@@ -12,23 +12,23 @@
 	"dependencies": {
 		"bc-fetch": {
 			"repository": "git+https://github.com/doir-lang/bc-fetch",
-			"version": "34e80d54ed4e0cd130345fa9f85a688b05faa561"
+			"version": "111d0d7e46294a0c3f992ec42830d584681422db"
 		},
 		"libecrs": {
 			"repository": "git+https://github.com/doir-lang/libECRS.git",
-			"version": "132c0b7a8b75b0fe93d6708b953e8f72af5b7f20"
+			"version": "4450211e91764f841fc3b8720efac918d74e0a40"
 		},
 		"bc-threads": {
 			"repository": "git+https://github.com/doir-lang/bc-threads.git",
-			"version": "5e05ef0ce4ccd62a449299f79f0659e7fe14db4a"
+			"version": "6a6ccf7cd1e816561bfd2f5ffb0eef2abf80e0ec"
 		},
 		"libfp": {
 			"repository": "git+https://github.com/doir-lang/libfp.git",
-			"version": "9e2796a8ffc998586ba110a6011e0390df5c5320"
+			"version": "0745e42b23a2c31cb75acd87b36d37f39331f074"
 		},
 		"libdiagnose": {
 			"repository": "git+https://github.com/doir-lang/libdiagnose.git",
-			"version": "c51dc5550041d694f5ee320c525a124dd5facdbf"
+			"version": "73a958c7f55a49b0938bbec73fd17bf7a27c18c9"
 		},
 		"mizu": {
 			"path": "mizu"
