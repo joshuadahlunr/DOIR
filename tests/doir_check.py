@@ -7,7 +7,7 @@
 
 doir.peg is a pe (https://github.com/goodmami/pe) grammar, loaded by `doir_grammar.py`; each rule match becomes a `Node`.
 
-    uv run tools/doir_check.py [-a] [-g doir.peg] file.doir... [-p program.doir...]
+    uv run tests/doir_check.py [-a] [-g doir.peg] file.doir... [-p program.doir...]
 
 Files after -p are programs, whose root must also end with a terminator (L-Entry).
 """
@@ -20,7 +20,9 @@ import sys
 
 import pe
 
-import doir_grammar
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "tools"))  # doir_grammar is a tool, shared with doir_doc and doirp
+
+import doir_grammar  # noqa: E402
 
 SCANNED_CALLS = frozenset({"compiler.levels.make", "compiler.levels.this_file", "compiler.levels.lower_to", "compiler.levels.bundle"})
 
@@ -280,7 +282,7 @@ class Checker:
 					# D-Return: a `_` destination receiving a `_` return leaves the return type unsolved, control flow included (`_ : void = std.if(...)`, B-If).
 					ft = resolve(self.sigs, callee, prefix)
 					if ft and d.type_name == "_" and self.return_is_deduced(ft):
-						self.errors.append(f"D-Return: '{callee}' at line {self.line(part)} has an unresolved '_' return type")
+						self.errors.append(f"D-Return: '{callee}' at line {self.line(part)} has an unresolved '_' return type; give the destination a concrete type instead of '_'")
 
 	def check_languages(self, node: doir_grammar.Node) -> None:
 		"""I-Language: this prototype registers no foreign frontends, so every `language` block is an error."""
