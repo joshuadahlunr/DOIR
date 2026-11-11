@@ -12,23 +12,23 @@
 	"dependencies": {
 		"bc-fetch": {
 			"repository": "git+https://github.com/doir-lang/bc-fetch",
-			"version": "111d0d7e46294a0c3f992ec42830d584681422db"
+			"version": "2bb4110c18845850573dd613cbca5a75cac4a253"
 		},
 		"libecrs": {
 			"repository": "git+https://github.com/doir-lang/libECRS.git",
-			"version": "4450211e91764f841fc3b8720efac918d74e0a40"
+			"version": "26410aa05c38b4b580a93039ea2955a21891b43c"
 		},
 		"bc-threads": {
 			"repository": "git+https://github.com/doir-lang/bc-threads.git",
-			"version": "6a6ccf7cd1e816561bfd2f5ffb0eef2abf80e0ec"
+			"version": "3a132805cac6808a70efecaeedd3d2cf151da90b"
 		},
 		"libfp": {
 			"repository": "git+https://github.com/doir-lang/libfp.git",
-			"version": "0745e42b23a2c31cb75acd87b36d37f39331f074"
+			"version": "e24a9eef3e25a22126dad94fbca496ccadbbbcc7"
 		},
 		"libdiagnose": {
 			"repository": "git+https://github.com/doir-lang/libdiagnose.git",
-			"version": "73a958c7f55a49b0938bbec73fd17bf7a27c18c9"
+			"version": "ad592a0f873109ae8802f677f917e16130779d25"
 		},
 		"mizu": {
 			"path": "mizu"
@@ -70,6 +70,25 @@
 			],
 			"targetPath": "bin",
 			"targetName": "doir-tests"
+		},
+		{
+			"name": "simulate",
+			"targetType": "executable",
+			"mainSourceFile": "tests/simulate.d",
+			"sourcePaths": [
+				"source",
+				"tests"
+			],
+			"excludedSourceFiles": [
+				"source/main.d",
+				"tests/runner.d"
+			],
+			"importPaths": [
+				"source",
+				"tests"
+			],
+			"targetPath": "bin",
+			"targetName": "doir-simulate"
 		}
 	],
 	"subConfigurations": {
