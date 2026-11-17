@@ -1,0 +1,62 @@
+{
+	"name": "doir-core",
+	"description": "DOIRcore: the embeddable waterfall compiler and JIT for DOIR, with std built in, for -betterC D, built on libECRS and libdiagnose",
+	"license": "MIT",
+	"targetType": "sourceLibrary",
+	"sourcePaths": [
+		"source"
+	],
+	"importPaths": [
+		"source"
+	],
+	"dependencies": {
+		"libecrs": {
+			"repository": "git+https://github.com/doir-lang/libECRS.git",
+			"version": "734fa6ab019df51136e5a07d89b6a589fbaf1178"
+		},
+		"bc-threads": {
+			"repository": "git+https://github.com/doir-lang/bc-threads.git",
+			"version": "a1f3bccf8c611908b88485ae2096f5885bf4b2a2"
+		},
+		"libfp": {
+			"repository": "git+https://github.com/doir-lang/libfp.git",
+			"version": "f746a6726d7c2a2dcbd48279ee203360eaaf7295"
+		},
+		"libdiagnose": {
+			"repository": "git+https://github.com/doir-lang/libdiagnose.git",
+			"version": "b763bae6cac1092a30a85024a6902156315f9e65"
+		}
+	},
+	"dflags-ldc": [
+		"-betterC",
+		"-checkaction=C"
+	],
+	"dflags-dmd": [
+		"-betterC",
+		"-checkaction=C"
+	],
+	"configurations": [
+		{
+			"name": "library",
+			"targetType": "sourceLibrary"
+		},
+		{
+			"name": "unittest",
+			"targetType": "executable",
+			"mainSourceFile": "tests/runner.d",
+			"sourcePaths": [
+				"source",
+				"tests"
+			],
+			"importPaths": [
+				"source",
+				"tests"
+			],
+			"targetPath": "bin",
+			"targetName": "doir-core-tests"
+		}
+	],
+	"subConfigurations": {
+		"bc-threads": "library"
+	}
+}
