@@ -41,7 +41,7 @@ Seven produce a **binding**; the alias form (#4) only adds a name for an existin
 %1 : std.pointer_sized = 5                      // #1: Constant binding (number, character, or string)
 %2 : block = {                                  // #2: Block binding (quoted code)
     six : std.pointer_sized = 6
-    _ : _ = std.block_result(six)                      // #3: Call binding
+    _ : _ = std.block_result(six)               // #3: Call binding
 }
 %3 : alias = %1                                 // #4: Source alias (a second name for binding %1)
 math : namespace = {                            // #5: Namespace
