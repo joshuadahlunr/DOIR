@@ -306,8 +306,14 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
   - The `P-Core` diagnostics: each call the core profile rejects, annotated, with a hint naming the full compiler.
   - The bootstrap (`H-Boot`) folded as it is reached: `compiler.base_type`, `pointer` and the other level-0 builtins Phase 6 and Phase 7 call, with constant arguments, in lexical order (`C-Order`).
   - The `HostServices` table (`H-Services`, `H-ABI`), versioned and looked up by name, so Mizu (Phase 7) and the JIT (Phase 10) share its layout and every hook has one implementation.
+  - Comptime without a host: a call of an always-comptime hook with constant arguments calls its `HostServices` entry, and a call of an always-inline wrapper whose body is straight-line, declarations and calls with no `B-If`, `B-Loop` or label, is inlined (`C-Inline`) and folded the same way.
+    A case that must run any other body waits for a comptime host, Mizu in Phase 7, and is pending until then; the core gains no host of its own here.
+  - A check driver, `core/bin/doir-core` (the `check` configuration, test tooling rather than library API), which builds the builtin block natively, declares the machine it runs on in D (`T-Intrinsic` layouts, no code generation), parses `standard.doir` from source as a test-only prelude until Phase 10 builds `std` in, then parses and evaluates the case.
+    It exits 0 on accept, 1 on reject, and 3 when the case needs a comptime host, which `tests/conformance.py` counts as pending.
+  - The corpus says which profile each case is for (`P-Core`): the tags of the tower, targets and output (`L-Tower`, `L-Scan`, `L-Lower`, `L-Sema`, `L-Bind`, `T-Value`, `T-Split`, `T-Bridge`, `O-*`, `OS-Target`) are the full profile's, every other tag the core's, and a first-line `// profile: core` or `// profile: full` overrides the tag.
+    `tests/conformance.py --profile core` runs the core's cases.
   - The comptime bodies of the machine primitives (`C-Interpret`): arithmetic, comparisons, conversions and memory operations as native D functions with the semantics of §13 and §14 at the target's widths (`H-Target`), which Phase 7's Mizu host calls and Phase 10 binds as `std`'s.
-- **Verification:** The conformance corpus's core cases pass in the core, with every annotation and hint; a seeded test compares the core's answers with and without read logs, and with declarations evaluated in a random demand order, against lexical order; the primitives' answers match `tests/software_float.py`'s model and the spec's integer rules on seeded operands at every width.
+- **Verification:** The conformance corpus's core cases that need no comptime host pass in the core (`tests/conformance.py --checker core/bin/doir-core --profile core`), with every annotation and hint, and the rest are listed as pending; a seeded test compares the core's answers with and without read logs, and with declarations evaluated in a random demand order, against lexical order; the primitives' answers match `tests/software_float.py`'s model and the spec's integer rules on seeded operands at every width.
 
 ### Phase 6: Level 0 (`compiler`) & Emission Base
 - **Goal:** Query-driven byte emission of lowest-level binding primitives.
@@ -341,6 +347,7 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
   - The `HostServices` table and the comptime bodies of the machine primitives are the core's (Phase 5, `C-Interpret`); this phase points DOIR's comptime at them.
   - The `std.meta.*` prototypes of `standard.doir` bound to that table (`H-Boot`), so comptime code stops reaching into `compiler`.
   - Mizu as the comptime host, its hook instructions dispatching through the core's `HostServices` (`H-Hook`); the JIT joins it as the second host in Phase 10, sharing every hook's implementation, and `H-Det` compares them.
+    The core's check driver runs bodies on it too, so the core cases Phase 5 left pending for want of a comptime host pass.
   - Deduction (`D-Deduce`, `D-Assert`) and in-place modifiers (`M-Flag`, `M-Freeze`) are the core's (Phase 5); DOIR memoizes them as queries per declaration, recording the core's read log as `Reads`, and owns each effect-log entry by the evaluation that wrote it.
     `standard.doir` loaded from source, as the full profile allows, needs them: its first lines apply modifiers, and `std.meta.entity_of` has a deduced parameter.
   - Ascent query `evaluate_comptime(EntityId, Position)`, wrapping the core's evaluation of one declaration, keyed by ⟨entity, lexical position⟩ inside a level and by entity alone once it is frozen (`L-Freeze`, `M-Lexical`).

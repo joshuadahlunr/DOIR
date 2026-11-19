@@ -2223,7 +2223,7 @@ The entries below describe the legacy compiler (`tree/D`) and the references ext
 ### Core profile
 
 Shortcuts a core-profile implementation (`P-Core`) takes are recorded here against the rule they break.
-There are none yet.
 
 | Rule | Divergence | Reason |
 | ---- | ---------- | ------ |
+| [P-Core] | The core's check driver (`core/bin/doir-core`) parses `standard.doir` from source as a prelude to each case, and declares the host machine in D. | `std` is built into the core only in `roadmap.md` Phase 10; until then the prelude stands in for it, through the same entry points the full profile loads it with. |
