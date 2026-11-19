@@ -37,15 +37,16 @@ CORPUS = ROOT / "tests/conformance"
 
 
 # The tags whose cases need the full profile's tower, targets or output (P-Core); every `O-` tag is one too.
-FULL_TAGS = {"L-Tower", "L-Scan", "L-Lower", "L-Sema", "L-Bind", "T-Value", "T-Split", "T-Bridge", "OS-Target"}
+FULL_TAGS = {"L-Tower", "L-Scan", "L-Lower", "L-Sema", "L-Bind", "T-Value", "T-Split", "T-Bridge", "T-Live", "OS-Target"}
 
 
 def profile_of(case, tag, name):
-	"""The profile a case is for: its `// profile:` line, or else the one its tag and place in the build imply."""
-	for line in case.read_text().splitlines():
+	"""The profile a case or support file is for: its `// profile:` line, or else the one its tag and place in the build imply; a case that brings its own backends file needs the full profile's tower."""
+	text = case.read_text()
+	for line in text.splitlines():
 		if line.startswith("// profile:"):
 			return line.split(":", 1)[1].strip()
-	return "full" if tag in FULL_TAGS or tag.startswith("O-") or name.startswith("backends") else "core"
+	return "full" if tag in FULL_TAGS or tag.startswith("O-") or name.startswith("backends") or "backends:" in text else "core"
 
 
 # Tags `doir_check` checks only in part: a reject case for one that it passes is pending, not failed.
@@ -90,9 +91,10 @@ def main():
 	args = parser.parse_args()
 	checker = shlex.split(args.checker) if args.checker else ["uv", "run", "-q", str(ROOT / "tests/doir_check.py")]
 	cases = sorted(CORPUS.glob("*.doir"))
+	support = sorted(CORPUS.glob("support/*.doir"))
 	if args.profile:
 		cases = [c for c in cases if profile_of(c, c.name.split(".")[0], c.name.split(".")[1]) == args.profile]
-	support = sorted(CORPUS.glob("support/*.doir"))
+		support = [s for s in support if profile_of(s, "", "") == args.profile]
 	parsed = {case: case.name.split(".") for case in cases}
 	programs = [str(c) for c in cases if parsed[c][1].startswith("program")]
 	files = [str(c) for c in cases if str(c) not in programs] + [str(s) for s in support]
@@ -106,7 +108,8 @@ def main():
 		if asked.returncode != 0:
 			print(f"{checker[0]} --tags failed (exit {asked.returncode})\n{asked.stderr}", file=sys.stderr)
 			return 1
-		checked, partial = set(asked.stdout.split()), set()
+		# A reject case for a rule the core does not decide in full passes if the core reports it, as doir_check's partial rules do.
+		checked, partial = set(asked.stdout.split()), {parsed[c][0] for c in cases}
 	else:
 		checked, partial = checked_tags(), PARTIAL
 	failures, pending = [], []

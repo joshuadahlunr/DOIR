@@ -18,7 +18,11 @@
 /// ---
 module doir.core.evaluation;
 
+static import std.typecons;
+
 static import fp.dynarray;
+static import fp.io;
+static import fp.pointer;
 static import fp.string;
 static import fp.tree;
 version(unittest) static import fp.algorithms;
@@ -95,6 +99,16 @@ void free(ref ReadLog log) {
 	fp.dynarray.free(log.entities);
 }
 
+/// A file the evaluation reads: the root block it was parsed under, its path and its text.
+struct File {
+	mixin ecrs.relation.Relates!"root";
+	char* path = null; /// An owned fp string.
+	char* text = null; /// An owned fp string.
+}
+
+/// How an evaluation reads a file a paste names (`I-Paste`): its text as an owned fp string, or null if it cannot be read.
+alias ReadFile = std.typecons.Nullable!(char*) function(const(char)[] path) @nogc nothrow;
+
 /// The evaluation of a store's declarations.
 /// `strings` names declarations in messages, and `positions` orders a cycle's report from its lexically first member; either may be null, which describes entities by id and orders them by id.
 struct Evaluation {
@@ -106,6 +120,9 @@ struct Evaluation {
 	State* states = null; /// Each question's state, at `entity * questionCount + question`; an owned fp dynarray, unasked past its end.
 	doir.core.diagnostics.Diagnostic* diagnostics = null; /// What the evaluation reported, in the order it found it; owned.
 	bool refused; /// Whether an allocation was refused, so some answer may be missing without a diagnostic.
+	File* files = null; /// The files evaluated, each root with its path and text; owned, `addFile` adds one.
+	EntityId* levels = null; /// The roots of the build's levels, the program's first and the builtin block's last (`R-Unqual`, `L-Tower`); owned, `addLevel` adds one.
+	ReadFile readFile = &fp.io.readFile; /// How a paste reads its file.
 	EntityId pendingAt = invalidEntity; /// The first entity a question about could not be answered here, such as one needing a comptime host (`roadmap.md` Phase 7), or `invalidEntity`.
 	string pendingReason; /// Why `pendingAt`'s question could not be answered.
 }
@@ -122,10 +139,97 @@ struct Evaluation {
 /// assert(evaluation.states is null);
 /// ---
 void free(ref Evaluation evaluation) {
+	foreach (ref file; fp.dynarray.slice(evaluation.files)) {
+		fp.string.free(file.path);
+		fp.string.free(file.text);
+	}
+	fp.dynarray.free(evaluation.files);
+	fp.dynarray.free(evaluation.levels);
 	fp.dynarray.free(evaluation.stack);
 	fp.dynarray.free(evaluation.states);
 	foreach (ref d; fp.dynarray.slice(evaluation.diagnostics)) doir.core.diagnostics.free(d);
 	fp.dynarray.free(evaluation.diagnostics);
+}
+
+
+// --- files and levels --------------------------------------------------------
+
+/// Adds the file parsed under `root`, read from `path`, taking ownership of `text`, an fp string.
+/// Returns false on a refused allocation, leaving `text` the caller's.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import fp.string;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// immutable root = ecrs.context.addEntity(store);
+/// assert(addFile(evaluation, root, "a.doir", fp.string.clone("x : T").get));
+/// assert(fp.string.slice(fileOf(evaluation, root).path) == "a.doir");
+/// ---
+bool addFile(ref Evaluation evaluation, EntityId root, const(char)[] path, char* text) {
+	assert(root != invalidEntity && fileOf(evaluation, root) is null, "doir.core.evaluation: a file added twice, or with no root");
+	auto copied = fp.string.clone(path);
+	if (copied.isNull) return false;
+	if (fp.dynarray.pushBack(evaluation.files, File([root], copied.get, text))) return true;
+	fp.string.free(copied.get);
+	return false;
+}
+
+/// The file parsed under `root`, or null if none was added.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// assert(fileOf(evaluation, ecrs.context.addEntity(store)) is null);
+/// ---
+const(File)* fileOf(ref const Evaluation evaluation, EntityId root) {
+	foreach (ref file; fp.dynarray.slice(evaluation.files))
+		if (file.root == root) return &file;
+	return null;
+}
+
+/// Adds `root` as the next level down: add the program's root first and the builtin block's last (`L-Tower`).
+/// Returns false on a refused allocation, leaving the levels as they were.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// immutable program = ecrs.context.addEntity(store), builtin = ecrs.context.addEntity(store);
+/// assert(addLevel(evaluation, program) && addLevel(evaluation, builtin));
+/// assert(levelOf(evaluation, builtin) == 1);
+/// ---
+bool addLevel(ref Evaluation evaluation, EntityId root) {
+	assert(root != invalidEntity && levelOf(evaluation, root) == fp.pointer.notFound, "doir.core.evaluation: a level added twice, or with no root");
+	return fp.dynarray.pushBack(evaluation.levels, root);
+}
+
+/// Where `root` is among the levels, 0 for the program's, or `fp.pointer.notFound` if it roots none.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import fp.pointer;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// assert(levelOf(evaluation, ecrs.context.addEntity(store)) == fp.pointer.notFound);
+/// ---
+size_t levelOf(ref const Evaluation evaluation, EntityId root) {
+	foreach (i, level; fp.dynarray.slice(evaluation.levels))
+		if (level == root) return i;
+	return fp.pointer.notFound;
 }
 
 

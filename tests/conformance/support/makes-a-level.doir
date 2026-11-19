@@ -1,4 +1,5 @@
 // Imported by L-Scan.program-import-makes-level: a file that makes a level, which an imported file may not do.
+// profile: full
 extra : namespace = {
 	nothing_here : compiler.pointer_sized = 0
 }

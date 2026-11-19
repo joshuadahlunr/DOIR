@@ -19,6 +19,11 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"doir.core.parse",
 	"doir.core.locations",
 	"doir.core.evaluation",
+	"doir.core.components.semantics",
+	"doir.core.resolution",
+	"doir.core.paste",
+	"doir.core.machine",
+	"doir.core.semantics",
 );
 
 private int runEveryTest() {

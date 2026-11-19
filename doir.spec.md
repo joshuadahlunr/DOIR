@@ -2226,4 +2226,4 @@ Shortcuts a core-profile implementation (`P-Core`) takes are recorded here again
 
 | Rule | Divergence | Reason |
 | ---- | ---------- | ------ |
-| [P-Core] | The core's check driver (`core/bin/doir-core`) parses `standard.doir` from source as a prelude to each case, and declares the host machine in D. | `std` is built into the core only in `roadmap.md` Phase 10; until then the prelude stands in for it, through the same entry points the full profile loads it with. |
+| [P-Core] | The core's check driver (`core/bin/doir-core`) parses `reference/compiler.doir` as the builtin block and `standard.doir` from source as a prelude to each case, with the host machine as DOIR text the core supplies (`doir.core.machine`). | The builtin block and `std` are built into the core only in `roadmap.md` Phase 10; until then the prelude stands in for them, through the same entry points the full profile loads them with. |

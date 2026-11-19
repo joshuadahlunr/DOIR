@@ -55,6 +55,14 @@ struct Parsed {
 	size_t errors; /// How many syntax errors the parse recovered from, kept on `root` as `SyntaxErrors`.
 }
 
+/// Where `parse` keys a file's top-level declarations: under `under`, after `after` and before `before`.
+/// The defaults key a file of its own; a pasted file is keyed under its includer's block, between the paste and the declaration after it, as if written there (`I-Paste`, `C-Order`).
+struct Placement {
+	doir.core.positions.Position under = doir.core.positions.root; /// The key of the block the declarations are in.
+	doir.core.positions.Position after = doir.core.positions.end; /// The key they all follow, `end` for none.
+	doir.core.positions.Position before = doir.core.positions.end; /// The key they all precede, `end` for none.
+}
+
 /// The longest text `parse` accepts: spans are 32-bit offsets.
 enum size_t maxLength = uint.max - 1;
 
@@ -65,6 +73,7 @@ private struct Open {
 	size_t end;
 	doir.core.positions.Position at = doir.core.positions.root;
 	doir.core.positions.Position last = doir.core.positions.end;
+	doir.core.positions.Position before = doir.core.positions.end;
 }
 
 
@@ -85,7 +94,7 @@ private EntityId buildRecord(ref ecrs.context.Context store, ref doir.core.strin
 	immutable span = doir.core.components.source.SourceSpan(cast(uint) (record.spanStart - open.start), record.spanEnd - record.spanStart);
 	if (!ecrs.context.setComponent!(doir.core.components.source.SourceSpan)(store, e, span)) return invalidEntity;
 	if (b.annotated && !ecrs.context.setComponent!(doir.core.components.source.SourceAnnotation)(store, e, doir.core.components.source.SourceAnnotation(b.annotation))) return invalidEntity;
-	immutable at = doir.core.positions.between(positions, open.at, open.last, doir.core.positions.end);
+	immutable at = doir.core.positions.between(positions, open.at, open.last, open.before);
 	if (at == doir.core.positions.refused || !ecrs.context.setComponent!(doir.core.components.source.LexicalPosition)(store, e, doir.core.components.source.LexicalPosition(at))) return invalidEntity;
 	open.last = at;
 	assert(ecrs.context.getComponent!(doir.core.components.ast.Parent)(store, e).parent == open.block, "doir.core.parse: a declaration under another block (WF-Par)");
@@ -93,13 +102,13 @@ private EntityId buildRecord(ref ecrs.context.Context store, ref doir.core.strin
 }
 
 // Builds every record of `syntax` under `root`, in preorder, each block's entries in source order; false on refusal.
-private bool buildRecords(ref ecrs.context.Context store, ref doir.core.strings.Strings strings, ref doir.core.positions.Positions positions, ref const doir.core.syntax.parser.Syntax syntax, const(char)[] source, EntityId root) {
+private bool buildRecords(ref ecrs.context.Context store, ref doir.core.strings.Strings strings, ref doir.core.positions.Positions positions, ref const doir.core.syntax.parser.Syntax syntax, const(char)[] source, EntityId root, Placement placement) {
 	auto records = fp.dynarray.slice(syntax.records);
 	// The skim stops nesting at `maxNesting` (IL-Nest), so no deeper stack is needed.
 	enum depthLimit = doir.core.limits.maxNesting + 1;
 	Open[depthLimit] open;
 	size_t depth = 1;
-	open[0] = Open(root, 0, records.length);
+	open[0] = Open(root, 0, records.length, placement.under, placement.after, placement.before);
 	for (size_t r = 0; r < records.length; ++r) {
 		while (r >= open[depth - 1].end) --depth;
 		assert(depth >= 1, "doir.core.parse: a record outside the root");
@@ -151,6 +160,7 @@ private bool storeErrors(ref ecrs.context.Context store, ref const doir.core.syn
 /// Lexes, parses and builds `source`, the whole text of one file, under a new root block in `store`, interning names and string literals in `strings`.
 /// Syntax errors do not fail the parse: they are counted in the result and kept on the root (`roadmap.md` Phase 2, statement-level recovery).
 ///
+/// `placement` says where its top-level declarations are keyed, and the root gets `placement.under`.
 /// Returns null if `source` is longer than `maxLength` or an allocation is refused, leaving `store` as it was; strings and positions made before the refusal stay interned.
 /// `store` must have no transaction open, since the parse runs in one.
 ///
@@ -169,7 +179,7 @@ private bool storeErrors(ref ecrs.context.Context store, ref const doir.core.syn
 /// assert(parsed.errors == 1);
 /// assert(ecrs.context.getComponent!(doir.core.components.source.SourceSpan)(store, parsed.root).length == 15);
 /// ---
-std.typecons.Nullable!Parsed parse(ref ecrs.context.Context store, ref doir.core.strings.Strings strings, ref doir.core.positions.Positions positions, const(char)[] source) {
+std.typecons.Nullable!Parsed parse(ref ecrs.context.Context store, ref doir.core.strings.Strings strings, ref doir.core.positions.Positions positions, const(char)[] source, Placement placement = Placement.init) {
 	if (source.length > maxLength) return typeof(return).init;
 	doir.core.syntax.parser.Syntax syntax;
 	scope(exit) doir.core.syntax.parser.free(syntax);
@@ -180,8 +190,8 @@ std.typecons.Nullable!Parsed parse(ref ecrs.context.Context store, ref doir.core
 	auto root = doir.core.builders.createRoot(store);
 	immutable built = root.block != invalidEntity
 		&& ecrs.context.setComponent!(doir.core.components.source.SourceSpan)(store, root.block, doir.core.components.source.SourceSpan(0, cast(uint) source.length))
-		&& ecrs.context.setComponent!(doir.core.components.source.LexicalPosition)(store, root.block, doir.core.components.source.LexicalPosition(doir.core.positions.root))
-		&& buildRecords(store, strings, positions, syntax, source, root.block)
+		&& ecrs.context.setComponent!(doir.core.components.source.LexicalPosition)(store, root.block, doir.core.components.source.LexicalPosition(placement.under))
+		&& buildRecords(store, strings, positions, syntax, source, root.block, placement)
 		&& storeErrors(store, syntax, source, root.block);
 	if (!built) {
 		ecrs.context.rollbackTransaction(store);

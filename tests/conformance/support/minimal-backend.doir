@@ -1,4 +1,5 @@
 // Backends for the T-Optional case. The backend declares exactly sig(std) (T-Sig) and no optional name (T-Optional), and leaves every `std` body to the linker (`I-Extern`).
+// profile: full
 minimal : namespace = {
 	export machine : namespace = {
 		%1 : compiler.pointer_sized = 1

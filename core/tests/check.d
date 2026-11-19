@@ -2,10 +2,11 @@
 /// It checks each file as the core profile would, printing `path: ok`, `path: FAIL` and its diagnostics, or `path: pending` and why it cannot decide yet, as `tests/conformance.py --checker` reads.
 /// Each file is checked in a store of its own, after the prelude, `standard.doir` parsed from source until Phase 10 builds `std` in (`doir.spec.md` Part III, `P-Core`).
 ///
-///     doir-core [--prelude standard.doir] [-g grammar] file.doir... [-p program.doir...]
+///     doir-core [--prelude directory] [-g grammar] file.doir... [-p program.doir...]
 ///     doir-core --tags        print the rule tags the core decides in full, one per line
 ///
-/// The prelude defaults to the `standard.doir` two directories above the executable; a `-g` grammar is ignored, and the files after `-p` are programs (`L-Entry`).
+/// The prelude is `reference/compiler.doir` as the builtin block, the machine the core runs on (`doir.core.machine`) and `standard.doir`, read from the directory `--prelude` names, by default the one two above the executable's; a `-g` grammar is ignored, and the files after `-p` are programs (`L-Entry`).
+/// Only the file is evaluated in lexical order; the prelude is evaluated where the file reaches into it.
 module check;
 
 static import fp.dynarray;
@@ -18,6 +19,8 @@ static import ecrs.context;
 static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.locations;
+static import doir.core.machine;
+static import doir.core.paste;
 static import doir.core.parse;
 static import doir.core.positions;
 static import doir.core.semantics;
@@ -25,13 +28,6 @@ static import doir.core.strings;
 static import doir.core.components.source;
 
 @nogc nothrow:
-
-// A parsed file: its root block, the path it was read from and its text.
-private struct Source {
-	ecrs.context.EntityId root = ecrs.context.invalidEntity;
-	const(char)[] path;
-	const(char)[] text;
-}
 
 // Where an entity's text starts: a path and a 1-based line, 0 when it has no text.
 private struct Where {
@@ -46,13 +42,12 @@ private size_t lineOf(const(char)[] text, size_t at) {
 	return line;
 }
 
-private Where whereOf(ref ecrs.context.Context store, const(Source)[] sources, ecrs.context.EntityId e) {
+private Where whereOf(ref const doir.core.evaluation.Evaluation evaluation, ecrs.context.EntityId e) {
 	if (e == ecrs.context.invalidEntity) return Where.init;
-	auto found = doir.core.locations.rootRange(store, e);
+	auto found = doir.core.locations.rootRange(*evaluation.store, e);
 	if (found.isNull) return Where.init;
-	foreach (ref source; sources)
-		if (source.root == found.get.root) return Where(source.path, lineOf(source.text, found.get.start));
-	return Where.init;
+	auto file = doir.core.evaluation.fileOf(evaluation, found.get.root);
+	return file is null ? Where.init : Where(fp.string.slice(file.path), lineOf(fp.string.slice(file.text), found.get.start));
 }
 
 // Prints `  message at line L; hint`, naming the file when it is not the one checked.
@@ -63,59 +58,83 @@ private bool printLine(const(char)[] indent, const(char)[] message, Where where,
 	return printed && fp.io.print('\n');
 }
 
-// Prints each syntax error kept on `source`'s root; how many there were.
-private size_t printSyntaxErrors(ref ecrs.context.Context store, ref const Source source, const(char)[] checked) {
-	auto errors = ecrs.context.findComponent!(doir.core.components.source.SyntaxErrors)(store, source.root);
+// Prints each syntax error kept on the root of `file`; how many there were.
+private size_t printSyntaxErrors(ref ecrs.context.Context store, ref const doir.core.evaluation.File file, const(char)[] checked) {
+	auto errors = ecrs.context.findComponent!(doir.core.components.source.SyntaxErrors)(store, file.root);
 	if (errors is null) return 0;
 	foreach (ref error; fp.dynarray.slice(errors.errors)) {
 		// `tests/conformance.py` recognises a syntax error by those words, which the parser's messages begin with.
 		const message = fp.string.slice(error.message);
 		immutable prefix = fp.string.startsWith(message, "syntax error") ? "" : "syntax error: ";
 		cast(void) fp.io.print("  ", prefix); // best effort
-		cast(void) printLine("", message, Where(source.path, lineOf(source.text, error.at)), checked, fp.string.slice(error.hint)); // best effort
+		cast(void) printLine("", message, Where(fp.string.slice(file.path), lineOf(fp.string.slice(file.text), error.at)), checked, fp.string.slice(error.hint)); // best effort
 	}
 	return fp.dynarray.length(errors.errors);
 }
 
-private void printDiagnostics(ref ecrs.context.Context store, ref const doir.core.evaluation.Evaluation evaluation, const(Source)[] sources, const(char)[] checked) {
+private void printDiagnostics(ref const doir.core.evaluation.Evaluation evaluation, const(char)[] checked) {
 	foreach (ref d; fp.dynarray.slice(evaluation.diagnostics)) {
-		cast(void) printLine("  ", fp.string.slice(d.message), whereOf(store, sources, d.subject), checked, fp.string.slice(d.hint)); // best effort
-		foreach (ref a; fp.dynarray.slice(d.annotations)) cast(void) printLine("    ", fp.string.slice(a.message), whereOf(store, sources, a.target), checked, null); // best effort
+		cast(void) printLine("  ", fp.string.slice(d.message), whereOf(evaluation, d.subject), checked, fp.string.slice(d.hint)); // best effort
+		foreach (ref a; fp.dynarray.slice(d.annotations)) cast(void) printLine("    ", fp.string.slice(a.message), whereOf(evaluation, a.target), checked, null); // best effort
 	}
 }
 
-// Parses `text` into `store` as the file `path`; its root is invalid if the parse was refused.
-private Source parseFile(ref ecrs.context.Context store, ref doir.core.strings.Strings strings, ref doir.core.positions.Positions positions, const(char)[] path, const(char)[] text) {
-	auto parsed = doir.core.parse.parse(store, strings, positions, text);
-	return Source(parsed.isNull ? ecrs.context.invalidEntity : parsed.get.root, path, text);
+// Parses `text`, an owned fp string, as the file `path` and adds it to `evaluation` as the next level down, then pastes what it pastes; its root, or invalid on refusal, which frees `text`.
+private ecrs.context.EntityId addLevel(ref doir.core.evaluation.Evaluation evaluation, const(char)[] path, char* text) {
+	auto parsed = doir.core.parse.parse(*evaluation.store, *evaluation.strings, *evaluation.positions, fp.string.slice(text));
+	if (parsed.isNull || !doir.core.evaluation.addFile(evaluation, parsed.get.root, path, text)) {
+		fp.string.free(text);
+		return ecrs.context.invalidEntity;
+	}
+	if (!doir.core.evaluation.addLevel(evaluation, parsed.get.root) || !doir.core.paste.pasteFiles(evaluation, parsed.get.root)) return ecrs.context.invalidEntity;
+	return parsed.get.root;
+}
+
+// The files of the prelude, each an owned fp string: the builtin block, the machine and `std`, the lowest first.
+private struct Prelude {
+	char* compilerPath;
+	char* standardPath;
+}
+
+// Adds the levels below the program: `std`, the machine and the builtin block, in that order below it; false on refusal or an unreadable file.
+private bool addPrelude(ref doir.core.evaluation.Evaluation evaluation, ref const Prelude prelude) {
+	auto standard = fp.io.readFile(fp.string.slice(prelude.standardPath));
+	auto compiler = fp.io.readFile(fp.string.slice(prelude.compilerPath));
+	auto machine = fp.string.clone(doir.core.machine.source);
+	if (standard.isNull || compiler.isNull || machine.isNull) {
+		if (!standard.isNull) fp.string.free(standard.get);
+		if (!compiler.isNull) fp.string.free(compiler.get);
+		if (!machine.isNull) fp.string.free(machine.get);
+		return false;
+	}
+	return addLevel(evaluation, fp.string.slice(prelude.standardPath), standard.get) != ecrs.context.invalidEntity
+		&& addLevel(evaluation, "machine (T-Intrinsic)", machine.get) != ecrs.context.invalidEntity
+		&& addLevel(evaluation, fp.string.slice(prelude.compilerPath), compiler.get) != ecrs.context.invalidEntity;
 }
 
 // Checks one file after the prelude, printing its report; false if it fails.
-private bool checkFile(const(char)[] path, bool program, const(char)[] preludePath, const(char)[] prelude) {
+private bool checkFile(const(char)[] path, bool program, ref const Prelude prelude) {
 	auto read = fp.io.readFile(path);
 	if (read.isNull) {
 		cast(void) fp.io.print(path, ": FAIL\n  cannot read the file; check that the path names a readable file\n"); // failing either way
 		return false;
 	}
-	auto text = read.get;
-	scope(exit) fp.string.free(text);
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
 	doir.core.strings.Strings strings;
 	scope(exit) doir.core.strings.free(strings);
 	doir.core.positions.Positions positions;
 	scope(exit) doir.core.positions.free(positions);
-	Source[2] sources = [parseFile(store, strings, positions, preludePath, prelude), parseFile(store, strings, positions, path, fp.string.slice(text))];
-	if (sources[0].root == ecrs.context.invalidEntity || sources[1].root == ecrs.context.invalidEntity) {
-		cast(void) fp.io.print(path, ": FAIL\n  out of memory parsing the file or the prelude\n"); // failing either way
-		return false;
-	}
-
 	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
 	scope(exit) doir.core.evaluation.free(evaluation);
-	immutable syntaxErrors = ecrs.context.hasComponent!(doir.core.components.source.SyntaxErrors)(store, sources[0].root) || ecrs.context.hasComponent!(doir.core.components.source.SyntaxErrors)(store, sources[1].root);
-	immutable evaluated = syntaxErrors || (doir.core.evaluation.evaluateFile!((ref e, d) => doir.core.semantics.evaluate(e, d, null))(evaluation, sources[0].root)
-		&& doir.core.evaluation.evaluateFile!((ref e, d) => doir.core.semantics.evaluate(e, d, null))(evaluation, sources[1].root));
+	immutable root = addLevel(evaluation, path, read.get);
+	if (root == ecrs.context.invalidEntity || !addPrelude(evaluation, prelude)) {
+		cast(void) fp.io.print(path, ": FAIL\n  cannot read or parse the file or the prelude; pass --prelude with the directory holding standard.doir and reference/compiler.doir\n"); // failing either way
+		return false;
+	}
+	bool syntaxErrors = false;
+	foreach (ref file; fp.dynarray.slice(evaluation.files)) syntaxErrors |= ecrs.context.hasComponent!(doir.core.components.source.SyntaxErrors)(store, file.root);
+	immutable evaluated = syntaxErrors || doir.core.evaluation.evaluateFile!((ref e, d) => doir.core.semantics.evaluate(e, d, null))(evaluation, root);
 	bool errors = syntaxErrors;
 	foreach (ref d; fp.dynarray.slice(evaluation.diagnostics)) errors |= d.kind == diagnose.Kind.error;
 	if (!evaluated && !errors) {
@@ -124,24 +143,28 @@ private bool checkFile(const(char)[] path, bool program, const(char)[] preludePa
 	}
 	if (errors) {
 		cast(void) fp.io.print(path, ": FAIL\n"); // best effort
-		foreach (ref source; sources) cast(void) printSyntaxErrors(store, source, path);
-		printDiagnostics(store, evaluation, sources[], path);
+		foreach (ref file; fp.dynarray.slice(evaluation.files)) cast(void) printSyntaxErrors(store, file, path);
+		printDiagnostics(evaluation, path);
 		return false;
 	}
 	if (evaluation.pendingAt != ecrs.context.invalidEntity) {
 		cast(void) fp.io.print(path, ": pending\n"); // best effort
-		cast(void) printLine("  ", evaluation.pendingReason, whereOf(store, sources[], evaluation.pendingAt), path, "the core profile decides it once this is implemented"); // best effort
+		cast(void) printLine("  ", evaluation.pendingReason, whereOf(evaluation, evaluation.pendingAt), path, "the core profile decides it once this is implemented"); // best effort
 		return true;
 	}
 	return fp.io.print(path, ": ok\n");
 }
 
-// The prelude two directories above the directory of the executable `argv0` names: `DOIR/standard.doir` for `DOIR/core/bin/doir-core`; an owned fp string, null on refusal.
-private char* defaultPrelude(const(char)[] argv0) {
-	size_t end = argv0.length;
-	while (end > 0 && argv0[end - 1] != '/' && argv0[end - 1] != '\\') --end;
+// `name` in the directory two above that of the executable `argv0` names: `DOIR/standard.doir` for `DOIR/core/bin/doir-core`, unless `directory` is given; an owned fp string, null on refusal.
+private char* preludeFile(const(char)[] argv0, const(char)[] directory, const(char)[] name) {
 	char* path = null;
-	if (fp.string.concatenate(path, argv0[0 .. end]) && fp.string.concatenate(path, "../../standard.doir")) return path;
+	if (directory !is null) {
+		if (fp.string.concatenate(path, directory) && (directory.length == 0 || directory[$ - 1] == '/' || fp.string.concatenate(path, "/")) && fp.string.concatenate(path, name)) return path;
+	} else {
+		size_t end = argv0.length;
+		while (end > 0 && argv0[end - 1] != '/' && argv0[end - 1] != '\\') --end;
+		if (fp.string.concatenate(path, argv0[0 .. end]) && fp.string.concatenate(path, "../../") && fp.string.concatenate(path, name)) return path;
+	}
 	fp.string.free(path);
 	return null;
 }
@@ -151,25 +174,24 @@ extern(C) int main(int argc, char** argv) {
 		foreach (tag; doir.core.semantics.decidedTags) cast(void) fp.io.print(tag, '\n'); // best effort
 		return 0;
 	}
-	char* preludePath = defaultPrelude(fp.string.slice(argv[0]));
-	scope(exit) fp.string.free(preludePath);
+	const(char)[] directory = null;
 	for (int i = 1; i + 1 < argc; ++i)
-		if (fp.string.slice(argv[i]) == "--prelude") {
-			fp.string.free(preludePath);
-			preludePath = fp.string.clone(fp.string.slice(argv[i + 1])).get(null);
-		}
-	auto prelude = preludePath is null ? typeof(fp.io.readFile("")).init : fp.io.readFile(fp.string.slice(preludePath));
-	if (prelude.isNull) {
-		cast(void) fp.io.print(fp.io.Console.error, "doir-core: cannot read the prelude ", fp.string.slice(preludePath), "; pass --prelude with the path of standard.doir\n"); // failing either way
+		if (fp.string.slice(argv[i]) == "--prelude") directory = fp.string.slice(argv[i + 1]);
+	Prelude prelude = Prelude(preludeFile(fp.string.slice(argv[0]), directory, "reference/compiler.doir"), preludeFile(fp.string.slice(argv[0]), directory, "standard.doir"));
+	scope(exit) {
+		fp.string.free(prelude.compilerPath);
+		fp.string.free(prelude.standardPath);
+	}
+	if (prelude.compilerPath is null || prelude.standardPath is null) {
+		cast(void) fp.io.print(fp.io.Console.error, "doir-core: out of memory finding the prelude\n"); // failing either way
 		return 2;
 	}
-	scope(exit) fp.string.free(prelude.get);
 	bool program = false, passed = true;
 	for (int i = 1; i < argc; ++i) {
 		const arg = fp.string.slice(argv[i]);
 		if (arg == "-g" || arg == "--prelude") ++i;
 		else if (arg == "-p") program = true;
-		else passed &= checkFile(arg, program, fp.string.slice(preludePath), fp.string.slice(prelude.get));
+		else passed &= checkFile(arg, program, prelude);
 	}
 	return passed ? 0 : 1;
 }

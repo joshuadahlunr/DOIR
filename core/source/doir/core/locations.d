@@ -24,6 +24,7 @@ static import ecrs.relation;
 static import doir.core.limits;
 static import doir.core.components.ast;
 static import doir.core.components.source;
+static import doir.core.components.semantics;
 
 public import ecrs.registry : EntityId, invalidEntity;
 
@@ -40,6 +41,7 @@ struct RootBytes {
 enum size_t maxClimb = 2 * doir.core.limits.maxNesting + 2;
 
 /// The bytes of `e`'s text, found by adding the spans up its `Parent` chain to the root block, the first entity with no `Parent`.
+/// A declaration a paste moved climbs to the root of the file it was pasted from instead (`I-Paste`).
 /// Returns null if `e` or an entity on the chain has no `SourceSpan`, as one a semantic rule made has not, or if the chain is longer than `maxClimb`, which no parse builds.
 ///
 /// Examples:
@@ -55,15 +57,16 @@ std.typecons.Nullable!RootBytes rootRange(ref const ecrs.context.Context store, 
 	size_t start = own.offset;
 	EntityId at = e;
 	foreach (climb; 0 .. maxClimb) {
-		auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(store, at);
-		if (parent is null) {
+		auto pasted = ecrs.context.findComponent!(doir.core.components.semantics.PastedFrom)(store, at);
+		auto parent = pasted is null ? ecrs.context.findComponent!(doir.core.components.ast.Parent)(store, at) : null;
+		if (pasted is null && parent is null) {
 			RootBytes bytes;
 			bytes.root = at;
 			bytes.start = start;
 			bytes.end = bytes.start + own.length;
 			return typeof(return)(bytes);
 		}
-		at = parent.parent;
+		at = pasted is null ? parent.parent : pasted.root;
 		auto span = ecrs.context.findComponent!(doir.core.components.source.SourceSpan)(store, at);
 		if (span is null) return typeof(return).init;
 		start += span.offset;
@@ -89,6 +92,13 @@ unittest { // spans add up to the root; a missing span or an endless chain gives
 	assert(rootRange(store, root).get.start == 0 && rootRange(store, root).get.end == text.length);
 	ecrs.context.addComponent!(doir.core.components.ast.Parent)(store, loose).parent = x;
 	assert(rootRange(store, loose).isNull, "an entity with no span of its own has no text");
+
+	// A pasted declaration sits in its includer's block but is located in the file it was pasted from.
+	immutable pastedRoot = ecrs.context.addEntity(store), pasted = ecrs.context.addEntity(store);
+	*ecrs.context.addComponent!(doir.core.components.source.SourceSpan)(store, pastedRoot) = doir.core.components.source.SourceSpan(0, 40);
+	place(pasted, ns, 7, 3);
+	ecrs.context.addComponent!(doir.core.components.semantics.PastedFrom)(store, pasted).root = pastedRoot;
+	assert(rootRange(store, pasted).get.root == pastedRoot && rootRange(store, pasted).get.start == 7);
 
 	// A loop of parents, which no parse builds, stops at maxClimb.
 	immutable a = ecrs.context.addEntity(store), b = ecrs.context.addEntity(store);

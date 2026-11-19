@@ -1,4 +1,5 @@
 // Backends for three-target cases: three Mizu targets, `a` the host, with std lowered onto each.
+// profile: full
 a_backend : namespace = {
 	path : compiler.byte_pointer = "../../../reference/machine.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(path)

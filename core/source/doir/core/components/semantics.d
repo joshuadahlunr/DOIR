@@ -1,0 +1,41 @@
+/// The components the core's evaluation writes on what it evaluates, beside the entity-valued ones of `doir.core.components.ast` that resolution stands in for each `Lookup*` with.
+/// Every one holding an entity id mixes in `ecrs.relation.Relates` (`E-Remap`).
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import fp.dynarray;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// immutable block = ecrs.context.addEntity(store), entry = ecrs.context.addEntity(store);
+/// assert(fp.dynarray.pushBack(ecrs.context.addComponent!NameIndex(store, block).related, entry));
+/// assert(ecrs.context.getComponent!NameIndex(store, block).related[0] == entry);
+/// ---
+module doir.core.components.semantics;
+
+static import ecrs.registry;
+static import ecrs.relation;
+
+public import ecrs.registry : EntityId, invalidEntity;
+
+@nogc nothrow:
+
+/// A block's named entries sorted by name, those of one name in lexical order, so a lookup in it is a binary search (`findIn`, `R-Merge`).
+/// Written once, the first time something looks in the block, after any paste into it.
+struct NameIndex {
+	mixin ecrs.relation.Relates;
+}
+
+/// Marks a declaration a paste moved into its includer's block: its `SourceSpan` is relative to `root`, the block the pasted file was parsed under, not to its `Parent` (`I-Paste`).
+struct PastedFrom {
+	mixin ecrs.relation.Relates!"root";
+}
+
+/// Marks a `compiler.paste_file` declaration whose file has been pasted, naming the root its declarations were parsed under, so no paste runs twice (`I-Paste`).
+struct Pasted {
+	mixin ecrs.relation.Relates!"root";
+}
+
+unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
+	static assert(ecrs.registry.hasRemapEntities!NameIndex && ecrs.registry.hasRemapEntities!PastedFrom && ecrs.registry.hasRemapEntities!Pasted);
+}
