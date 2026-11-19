@@ -16,7 +16,7 @@
 /// immutable inA = between(positions, a, end, end);
 /// assert(precedes(positions, a, inA) && precedes(positions, inA, b) && precedes(positions, b, c));
 /// ---
-module doir.engine.positions;
+module doir.core.positions;
 
 static import fp.pointer;
 version(unittest) static import fp.testing;
@@ -103,14 +103,14 @@ bool precedes(ref const Positions positions, Position a, Position b) {
 private Position intern(ref Positions positions, const(ulong)[] digits) {
 	immutable id = bc.interner.intern(positions.keys, digits);
 	if (id == bc.interner.refused) return refused;
-	assert(id + 1 < refused.value, "doir.engine.positions: more keys than a Position can name");
+	assert(id + 1 < refused.value, "doir.core.positions: more keys than a Position can name");
 	return Position(id + 1);
 }
 
 // The segment of `child`'s key below `parent`, without its terminating 0.
 private const(ulong)[] localOf(ref const Positions positions, Position parent, Position child) {
 	auto p = digitsOf(positions, parent), c = digitsOf(positions, child);
-	assert(c.length > p.length && c[0 .. p.length] == p && c[$ - 1] == 0, "doir.engine.positions: sibling is not a child of parent");
+	assert(c.length > p.length && c[0 .. p.length] == p && c[$ - 1] == 0, "doir.core.positions: sibling is not a child of parent");
 	return c[p.length .. $ - 1];
 }
 

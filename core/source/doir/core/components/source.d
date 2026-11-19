@@ -16,6 +16,8 @@ static import fp.string;
 
 static import diagnose;
 
+static import doir.core.positions;
+
 @nogc nothrow:
 
 
@@ -26,6 +28,12 @@ static import diagnose;
 struct SourceSpan {
 	uint offset; /// Bytes from the parent's start.
 	uint length; /// Bytes long.
+}
+
+/// A declaration's lexical position, the order key that `C-Order` reads and log entries are positioned by (`M-Lexical`).
+/// A file's root block is at `doir.core.positions.root`.
+struct LexicalPosition {
+	doir.core.positions.Position at; /// The key.
 }
 
 /// The location a source annotation wrote on its declaration (`AT-Source`), which replaces the derived one.

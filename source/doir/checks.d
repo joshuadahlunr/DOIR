@@ -43,7 +43,8 @@ static import ecrs.schedules;
 
 static import doir.core.components.ast;
 static import doir.components.source;
-static import doir.engine.positions;
+static import doir.core.positions;
+static import doir.core.components.source;
 static import doir.query;
 static import doir.names;
 static import doir.schedules;
@@ -242,14 +243,14 @@ private size_t indexOfEntity(const(EntityId)[] entries, EntityId e) {
 // The index of `e` among `block`'s entries, found by its order key, or `fp.pointer.notFound`.
 private size_t entryIndex(ref doir.query.QueryEngine engine, EntityId block, EntityId e) {
 	auto entries = entriesOf(engine, block);
-	auto at = ecrs.context.findComponent!(doir.components.source.LexicalPosition)(*engine.store, e);
+	auto at = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*engine.store, e);
 	if (at !is null) {
 		size_t low = 0, high = entries.length;
 		while (low < high) {
 			immutable middle = (low + high) / 2;
-			auto key = ecrs.context.findComponent!(doir.components.source.LexicalPosition)(*engine.store, entries[middle]);
+			auto key = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*engine.store, entries[middle]);
 			if (key is null) break;
-			if (doir.engine.positions.compare(engine.positions, key.at, at.at) < 0) low = middle + 1;
+			if (doir.core.positions.compare(engine.positions, key.at, at.at) < 0) low = middle + 1;
 			else high = middle;
 		}
 		if (low < entries.length && entries[low] == e) return low;
@@ -444,10 +445,10 @@ private bool endsWithTerminator(ref doir.query.QueryEngine engine, EntityId bloc
 }
 
 
-/// Where a block comes in the order checks report in: by file, then in preorder by lexical position (`doir.engine.positions`), as `doir_check` walks a file.
+/// Where a block comes in the order checks report in: by file, then in preorder by lexical position (`doir.core.positions`), as `doir_check` walks a file.
 struct BlockOrder {
 	mixin ecrs.relation.Relates!"root"; /// The root block of the block's file.
-	doir.engine.positions.Position at; /// The block's position in the file: `positions.root` for the root block, `positions.none` for a declaration with none.
+	doir.core.positions.Position at; /// The block's position in the file: `positions.root` for the root block, `positions.none` for a declaration with none.
 }
 
 // Reports an error at `subject`, joining its message and hint from pieces and freeing them; a refused join fails the running queries.
@@ -529,28 +530,29 @@ struct BlockChecks {
 			if (parent is null) break;
 			root = parent.parent;
 		}
-		if (root == block) return BlockOrder([root], doir.engine.positions.root);
-		auto at = ecrs.context.findComponent!(doir.components.source.LexicalPosition)(*store, block);
-		return BlockOrder([root], at is null ? doir.engine.positions.end : at.at);
+		if (root == block) return BlockOrder([root], doir.core.positions.root);
+		auto at = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*store, block);
+		return BlockOrder([root], at is null ? doir.core.positions.end : at.at);
 	}
 
-	/// Compares two blocks' places in the order, as `doir.engine.positions.compare` does positions.
+	/// Compares two blocks' places in the order, as `doir.core.positions.compare` does positions.
 	///
 	/// Examples:
 	/// ---
 	/// static import ecrs.context;
 	/// static import doir.query;
+	/// static import doir.core.positions;
 	/// auto store = ecrs.context.create();
 	/// scope(exit) ecrs.context.free(store);
 	/// auto engine = doir.query.create(store);
 	/// scope(exit) doir.query.free(engine);
-	/// immutable a = BlockOrder([1], doir.engine.positions.root), b = BlockOrder([2], doir.engine.positions.root);
+	/// immutable a = BlockOrder([1], doir.core.positions.root), b = BlockOrder([2], doir.core.positions.root);
 	/// assert(BlockChecks.compare(engine, a, b) < 0 && BlockChecks.compare(engine, a, a) == 0);
 	/// ---
 	static int compare(ref doir.query.QueryEngine engine, ref const BlockOrder a, ref const BlockOrder b) @nogc nothrow {
 		assert(a.root != invalidEntity && b.root != invalidEntity, "doir.checks: ordering a block of no file");
 		if (a.root != b.root) return a.root < b.root ? -1 : 1;
-		return doir.engine.positions.compare(engine.positions, a.at, b.at);
+		return doir.core.positions.compare(engine.positions, a.at, b.at);
 	}
 
 	/// Checks `block`; a refused allocation fails the query running it, as `doir.query.fail` does.
@@ -994,7 +996,7 @@ unittest { // L-Entry points at the program's last statement; ContextOf finds an
 		immutable file = doir.source.addFile(engine, strings, "n.doir");
 		assert(doir.source.commit(engine, strings, file, nested) == 0);
 		immutable a = entriesOf(engine, doir.source.rootOf(engine, file))[0];
-		if (stripped) assert(ecrs.context.removeComponent!(doir.components.source.LexicalPosition)(store, a));
+		if (stripped) assert(ecrs.context.removeComponent!(doir.core.components.source.LexicalPosition)(store, a));
 		auto context = doir.query.query!ContextOf(engine, ContextOf.Key([a]));
 		assert(context !is null);
 		contexts[stripped] = *context;

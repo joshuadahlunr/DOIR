@@ -61,7 +61,7 @@ static import ecrs.schedules;
 static import ecrs.storage;
 
 static import doir.engine.locations;
-static import doir.engine.positions;
+static import doir.core.positions;
 static import doir.core.strings;
 static import doir.components.query;
 
@@ -241,7 +241,7 @@ struct QueryEngine {
 	/// The engine never clears it.
 	/// Accessed atomically while threads demand.
 	bool refused = false;
-	doir.engine.positions.Positions positions; /// The order keys of every positioned effect and read (`C-Order`), made with `doir.positions.between`.
+	doir.core.positions.Positions positions; /// The order keys of every positioned effect and read (`C-Order`), made with `doir.positions.between`.
 	/// Threads for work shared out, such as `demandEach`'s demands and skimming a large file's chunks; null does that work on the calling thread.
 	/// The engine borrows it.
 	bc.threadpool.ThreadPool* workers = null;
@@ -2011,7 +2011,7 @@ void free(ref QueryEngine engine) {
 	assert(!attached(engine) || !local.holding, "doir.query: freeing an engine this thread still reads");
 	fp.dynarray.free(bc.monitor.write(engine.staleQueue).value);
 	fp.dynarray.free(bc.monitor.write(engine.changes).value.entries);
-	doir.engine.positions.free(engine.positions);
+	doir.core.positions.free(engine.positions);
 }
 
 

@@ -4,12 +4,15 @@ module runner;
 
 private alias modules = imported!"std.meta".AliasSeq!(
 	"doir.core.strings",
+	"doir.core.positions",
+	"doir.core.logs",
 	"doir.core.testing",
 	"doir.core.syntax.lexer",
 	"doir.core.syntax.parser",
 	"doir.core.components.ast",
 	"doir.core.components.types",
 	"doir.core.components.source",
+	"doir.core.components.effects",
 	"doir.core.builders",
 	"doir.core.parse",
 );

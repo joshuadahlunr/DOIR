@@ -1,4 +1,4 @@
-/// The positioned effect logs of comptime-mutable state (`C-Order`, `M-Lexical`), and the plain components `doir.effects.freezeLevel` folds each into (`L-Freeze`).
+/// The positioned effect logs of comptime-mutable state (`C-Order`, `M-Lexical`), and the plain components a level freeze folds each into (`L-Freeze`).
 /// Logs hold entity ids only through `E-Remap` hooks, so renumbering covers them.
 ///
 /// Examples:
@@ -10,12 +10,12 @@
 /// ecrs.context.addComponent!FrozenFlags(store, e).flags = 1;
 /// assert(ecrs.context.getComponent!FrozenFlags(store, e).flags == 1);
 /// ---
-module doir.components.effects;
+module doir.core.components.effects;
 
 static import ecrs.relation;
 static import ecrs.registry;
 
-static import doir.engine.logs;
+static import doir.core.logs;
 
 public import ecrs.registry : EntityId, invalidEntity;
 
@@ -26,7 +26,7 @@ public import ecrs.registry : EntityId, invalidEntity;
 
 /// The flag modifiers applied to a declaration, each a set of flags added at a position (`M-Lexical`, `M-Idempotent`).
 struct FlagsLog {
-	mixin doir.engine.logs.Log!uint;
+	mixin doir.core.logs.Log!uint;
 }
 
 /// The flags of a frozen declaration: the parser's `Flags` with every modifier of its log (`L-Freeze`).
@@ -37,12 +37,12 @@ struct FrozenFlags {
 
 /// The members `std.functions.add_overload` added to an overload set, each at a position (`TF-Overload`).
 struct OverloadsLog {
-	mixin doir.engine.logs.Log!(ecrs.relation.Relation!1);
+	mixin doir.core.logs.Log!(ecrs.relation.Relation!1);
 }
 
 /// The targets `std.targets.compile_for` gave a declaration, each at a position (`T-Live`).
 struct OnLog {
-	mixin doir.engine.logs.Log!(ecrs.relation.Relation!1);
+	mixin doir.core.logs.Log!(ecrs.relation.Relation!1);
 }
 
 

@@ -86,6 +86,7 @@ PUSHED = [
 	('fix-from-hint', r'\bstartsWith\s*\(\s*hint\b', 'quick fix parsed back out of a hint\'s text', 'attach a diagnose.Diagnostic.Fix where the diagnostic is made'),
 	('hand-written-rewind', r'\b_?lseek\s*\(\s*\w+\s*,\s*0\s*,\s*([\w.]*SEEK_SET|0)\s*\)', 'descriptor moved back to its start by hand', 'use fp.io.rewind'),
 	('hand-written-take-front', r'\bremoveRange\s*\(\s*[\w.]+\s*,\s*0\s*,\s*[\w.]*head\s*\)', 'taken queue front compacted by hand', 'use fp.dynarray.takeFrontAmortized'),
+	('moved-to-core', r'\bdoir\.engine\.positions\b|\bdoir\.components\.effects\b|\bdoir\.engine\.logs\.(?:Entry|Log|removeOwnerEntries|ownerHash)\b', 'order keys, log entries or effect components reached through the DOIR modules they moved out of', 'use doir.core.positions, doir.core.logs and doir.core.components.effects'),
 ]
 
 PLATFORM = re.compile(r'\bcore\s*\.\s*(?:sys|stdc)\s*\.')

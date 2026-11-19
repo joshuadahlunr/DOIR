@@ -22,7 +22,8 @@ static import ecrs.relation;
 static import ecrs.registry;
 
 static import doir.engine.logs;
-static import doir.engine.positions;
+static import doir.core.logs;
+static import doir.core.positions;
 static import doir.query;
 static import doir.components.query;
 
@@ -36,7 +37,7 @@ public import ecrs.registry : EntityId, invalidEntity;
 /// The targets whose lowering has retired the entity (`L-Erase`); absent means retired under none.
 /// Each target's entry is owned by that target's lowering query.
 struct Lowered {
-	mixin doir.engine.logs.Log!(ecrs.relation.Relation!1);
+	mixin doir.core.logs.Log!(ecrs.relation.Relation!1);
 }
 
 /// A binding's internal virtual register for one target (`REG-Virt`).
@@ -175,7 +176,7 @@ C* producePerTarget(C)(ref doir.query.QueryEngine engine, EntityId e, size_t tar
 /// assert(retiredFor(engine, e, e).get);
 /// ---
 bool retire(ref doir.query.QueryEngine engine, EntityId e, EntityId target) {
-	return doir.engine.logs.append!(Lowered, ecrs.relation.Relation!1)(engine, e, doir.engine.positions.end, ecrs.relation.Relation!1([target]));
+	return doir.engine.logs.append!(Lowered, ecrs.relation.Relation!1)(engine, e, doir.core.positions.end, ecrs.relation.Relation!1([target]));
 }
 
 /// Whether some lowering retired `e` for `target` (`L-Erase`).
@@ -195,7 +196,7 @@ bool retire(ref doir.query.QueryEngine engine, EntityId e, EntityId target) {
 /// ---
 std.typecons.Nullable!bool retiredFor(ref doir.query.QueryEngine engine, EntityId e, EntityId target) {
 	bool retired = false;
-	immutable folded = doir.engine.logs.fold!(Lowered, ecrs.relation.Relation!1)(engine, e, doir.engine.positions.end, (ref const ecrs.relation.Relation!1 t) {
+	immutable folded = doir.engine.logs.fold!(Lowered, ecrs.relation.Relation!1)(engine, e, doir.core.positions.end, (ref const ecrs.relation.Relation!1 t) {
 		if (t.related[0] == target) retired = true;
 	});
 	if (!folded) return typeof(return).init;

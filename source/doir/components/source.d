@@ -21,7 +21,7 @@ static import ecrs.registry;
 static import doir.core.strings;
 
 public import ecrs.registry : EntityId, invalidEntity;
-public import doir.engine.positions : Position;
+public import doir.core.positions : Position;
 
 @nogc nothrow:
 
@@ -68,11 +68,6 @@ struct PathHash {
 /// The hash of a declaration's non-trivia tokens, each nested declaration a placeholder: equal hashes mean an unchanged declaration.
 struct SyntaxHash {
 	ulong value; /// The hash.
-}
-
-/// A declaration's lexical position, the order key that `C-Order` reads and log entries are positioned by (`M-Lexical`).
-struct LexicalPosition {
-	Position at; /// The key.
 }
 
 /// The entities the parse made for a declaration besides its nested declarations: its function types written in place and their parameters, parents first.

@@ -13,14 +13,14 @@
 /// static import ecrs.relation;
 /// static import ecrs.context;
 /// static import doir.query;
-/// static import doir.engine.positions;
+/// static import doir.core.positions;
 /// static import doir.core.components.ast;
 /// struct Modify {
 /// 	alias Key = ecrs.relation.Relation!1;
 /// 	alias Value = bool;
 /// 	static bool compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
 /// 		immutable t = key.related[0];
-/// 		return applyFlags(engine, t, doir.engine.positions.between(engine.positions, doir.engine.positions.root, doir.engine.positions.end, doir.engine.positions.end), doir.core.components.ast.Flags.ReadOnly);
+/// 		return applyFlags(engine, t, doir.core.positions.between(engine.positions, doir.core.positions.root, doir.core.positions.end, doir.core.positions.end), doir.core.components.ast.Flags.ReadOnly);
 /// 	}
 /// }
 /// auto store = ecrs.context.create();
@@ -29,8 +29,8 @@
 /// scope(exit) doir.query.free(engine);
 /// immutable t = ecrs.context.addEntity(store);
 /// assert(*doir.query.query!Modify(engine, Modify.Key([t])));
-/// assert(flagsAt(engine, t, doir.engine.positions.root).get == 0);
-/// assert(flagsAt(engine, t, doir.engine.positions.end).get == doir.core.components.ast.Flags.ReadOnly);
+/// assert(flagsAt(engine, t, doir.core.positions.root).get == 0);
+/// assert(flagsAt(engine, t, doir.core.positions.end).get == doir.core.components.ast.Flags.ReadOnly);
 /// ---
 module doir.effects;
 
@@ -44,14 +44,14 @@ static import ecrs.context;
 static import ecrs.relation;
 
 static import doir.engine.logs;
-static import doir.engine.positions;
+static import doir.core.positions;
 static import doir.query;
 static import doir.core.builders;
 static import doir.core.components.ast;
-static import doir.components.effects;
+static import doir.core.components.effects;
 
 public import ecrs.registry : EntityId, invalidEntity;
-public import doir.engine.positions : Position;
+public import doir.core.positions : Position;
 
 @nogc nothrow:
 
@@ -68,13 +68,13 @@ public import doir.engine.positions : Position;
 /// static import ecrs.context;
 /// static import ecrs.relation;
 /// static import doir.query;
-/// static import doir.engine.positions;
+/// static import doir.core.positions;
 /// static import doir.core.components.ast;
 /// struct Pure {
 /// 	alias Key = ecrs.relation.Relation!1;
 /// 	alias Value = bool;
 /// 	static bool compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
-/// 		return applyFlags(engine, key.related[0], doir.engine.positions.between(engine.positions, doir.engine.positions.root, doir.engine.positions.end, doir.engine.positions.end), doir.core.components.ast.Flags.Pure);
+/// 		return applyFlags(engine, key.related[0], doir.core.positions.between(engine.positions, doir.core.positions.root, doir.core.positions.end, doir.core.positions.end), doir.core.components.ast.Flags.Pure);
 /// 	}
 /// }
 /// auto store = ecrs.context.create();
@@ -83,11 +83,11 @@ public import doir.engine.positions : Position;
 /// scope(exit) doir.query.free(engine);
 /// immutable e = ecrs.context.addEntity(store);
 /// assert(*doir.query.query!Pure(engine, Pure.Key([e])));
-/// assert(flagsAt(engine, e, doir.engine.positions.end).get == doir.core.components.ast.Flags.Pure);
+/// assert(flagsAt(engine, e, doir.core.positions.end).get == doir.core.components.ast.Flags.Pure);
 /// ---
 bool applyFlags(ref doir.query.QueryEngine engine, EntityId e, Position at, uint flags) {
-	assert(at != doir.engine.positions.end);
-	return doir.engine.logs.append!(doir.components.effects.FlagsLog, uint)(engine, e, at, flags);
+	assert(at != doir.core.positions.end);
+	return doir.engine.logs.append!(doir.core.components.effects.FlagsLog, uint)(engine, e, at, flags);
 }
 
 /// Adds `member` to overload set `set` at position `at` on behalf of the running query (`TF-Overload`, `C-Order`).
@@ -95,17 +95,17 @@ bool applyFlags(ref doir.query.QueryEngine engine, EntityId e, Position at, uint
 ///
 /// Examples:
 /// ---
-/// static import doir.components.effects;
+/// static import doir.core.components.effects;
 /// static import fp.dynarray;
 /// static import ecrs.context;
 /// static import ecrs.relation;
 /// static import doir.query;
-/// static import doir.engine.positions;
+/// static import doir.core.positions;
 /// struct Add {
 /// 	alias Key = ecrs.relation.Relation!2;
 /// 	alias Value = bool;
 /// 	static bool compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
-/// 		return addOverload(engine, key.related[0], doir.engine.positions.between(engine.positions, doir.engine.positions.root, doir.engine.positions.end, doir.engine.positions.end), key.related[1]);
+/// 		return addOverload(engine, key.related[0], doir.core.positions.between(engine.positions, doir.core.positions.root, doir.core.positions.end, doir.core.positions.end), key.related[1]);
 /// 	}
 /// }
 /// auto store = ecrs.context.create();
@@ -116,12 +116,12 @@ bool applyFlags(ref doir.query.QueryEngine engine, EntityId e, Position at, uint
 /// assert(*doir.query.query!Add(engine, Add.Key([set, f])));
 /// EntityId* members = null;
 /// scope(exit) fp.dynarray.free(members);
-/// assert(entitiesAt!(doir.components.effects.OverloadsLog)(engine, set, doir.engine.positions.end, members));
+/// assert(entitiesAt!(doir.core.components.effects.OverloadsLog)(engine, set, doir.core.positions.end, members));
 /// assert(fp.dynarray.slice(members) == [f]);
 /// ---
 bool addOverload(ref doir.query.QueryEngine engine, EntityId set, Position at, EntityId member) {
-	assert(at != doir.engine.positions.end);
-	return doir.engine.logs.append!(doir.components.effects.OverloadsLog, ecrs.relation.Relation!1)(engine, set, at, ecrs.relation.Relation!1([member]));
+	assert(at != doir.core.positions.end);
+	return doir.engine.logs.append!(doir.core.components.effects.OverloadsLog, ecrs.relation.Relation!1)(engine, set, at, ecrs.relation.Relation!1([member]));
 }
 
 /// Makes declaration `e` live on `target` from position `at` on behalf of the running query (`T-Live`, `C-Order`).
@@ -129,17 +129,17 @@ bool addOverload(ref doir.query.QueryEngine engine, EntityId set, Position at, E
 ///
 /// Examples:
 /// ---
-/// static import doir.components.effects;
+/// static import doir.core.components.effects;
 /// static import fp.dynarray;
 /// static import ecrs.context;
 /// static import ecrs.relation;
 /// static import doir.query;
-/// static import doir.engine.positions;
+/// static import doir.core.positions;
 /// struct Live {
 /// 	alias Key = ecrs.relation.Relation!2;
 /// 	alias Value = bool;
 /// 	static bool compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
-/// 		return liveOn(engine, key.related[0], doir.engine.positions.between(engine.positions, doir.engine.positions.root, doir.engine.positions.end, doir.engine.positions.end), key.related[1]);
+/// 		return liveOn(engine, key.related[0], doir.core.positions.between(engine.positions, doir.core.positions.root, doir.core.positions.end, doir.core.positions.end), key.related[1]);
 /// 	}
 /// }
 /// auto store = ecrs.context.create();
@@ -150,12 +150,12 @@ bool addOverload(ref doir.query.QueryEngine engine, EntityId set, Position at, E
 /// assert(*doir.query.query!Live(engine, Live.Key([e, gpu])));
 /// EntityId* targets = null;
 /// scope(exit) fp.dynarray.free(targets);
-/// assert(entitiesAt!(doir.components.effects.OnLog)(engine, e, doir.engine.positions.end, targets));
+/// assert(entitiesAt!(doir.core.components.effects.OnLog)(engine, e, doir.core.positions.end, targets));
 /// assert(fp.dynarray.slice(targets) == [gpu]);
 /// ---
 bool liveOn(ref doir.query.QueryEngine engine, EntityId e, Position at, EntityId target) {
-	assert(at != doir.engine.positions.end);
-	return doir.engine.logs.append!(doir.components.effects.OnLog, ecrs.relation.Relation!1)(engine, e, at, ecrs.relation.Relation!1([target]));
+	assert(at != doir.core.positions.end);
+	return doir.engine.logs.append!(doir.core.components.effects.OnLog, ecrs.relation.Relation!1)(engine, e, at, ecrs.relation.Relation!1([target]));
 }
 
 
@@ -169,7 +169,7 @@ bool liveOn(ref doir.query.QueryEngine engine, EntityId e, Position at, EntityId
 /// ---
 /// static import ecrs.context;
 /// static import doir.query;
-/// static import doir.engine.positions;
+/// static import doir.core.positions;
 /// static import doir.core.builders;
 /// static import doir.core.components.ast;
 /// auto store = ecrs.context.create();
@@ -178,12 +178,12 @@ bool liveOn(ref doir.query.QueryEngine engine, EntityId e, Position at, EntityId
 /// scope(exit) doir.query.free(engine);
 /// immutable e = ecrs.context.addEntity(store);
 /// assert(doir.core.builders.addFlags(store, e, doir.core.components.ast.Flags.Export));
-/// assert(flagsAt(engine, e, doir.engine.positions.end).get == doir.core.components.ast.Flags.Export);
+/// assert(flagsAt(engine, e, doir.core.positions.end).get == doir.core.components.ast.Flags.Export);
 /// ---
 std.typecons.Nullable!uint flagsAt(ref doir.query.QueryEngine engine, EntityId e, Position at) {
 	auto own = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*engine.store, e);
 	uint out_ = own is null ? 0 : own.flags;
-	if (!doir.engine.logs.fold!(doir.components.effects.FlagsLog, uint)(engine, e, at, (ref const uint flags) { out_ |= flags; })) return typeof(return).init;
+	if (!doir.engine.logs.fold!(doir.core.components.effects.FlagsLog, uint)(engine, e, at, (ref const uint flags) { out_ |= flags; })) return typeof(return).init;
 	return typeof(return)(out_);
 }
 
@@ -192,21 +192,21 @@ std.typecons.Nullable!uint flagsAt(ref doir.query.QueryEngine engine, EntityId e
 ///
 /// Examples:
 /// ---
-/// static import doir.components.effects;
+/// static import doir.core.components.effects;
 /// static import ecrs.context;
 /// static import fp.dynarray;
 /// static import doir.query;
-/// static import doir.engine.positions;
+/// static import doir.core.positions;
 /// auto store = ecrs.context.create();
 /// scope(exit) ecrs.context.free(store);
 /// auto engine = doir.query.create(store);
 /// scope(exit) doir.query.free(engine);
 /// EntityId* members = null;
 /// scope(exit) fp.dynarray.free(members);
-/// assert(entitiesAt!(doir.components.effects.OverloadsLog)(engine, ecrs.context.addEntity(store), doir.engine.positions.end, members));
+/// assert(entitiesAt!(doir.core.components.effects.OverloadsLog)(engine, ecrs.context.addEntity(store), doir.core.positions.end, members));
 /// assert(fp.dynarray.length(members) == 0);
 /// ---
-bool entitiesAt(L)(ref doir.query.QueryEngine engine, EntityId e, Position at, ref EntityId* out_) if (is(L == doir.components.effects.OverloadsLog) || is(L == doir.components.effects.OnLog)) {
+bool entitiesAt(L)(ref doir.query.QueryEngine engine, EntityId e, Position at, ref EntityId* out_) if (is(L == doir.core.components.effects.OverloadsLog) || is(L == doir.core.components.effects.OnLog)) {
 	bool appended = true;
 	immutable folded = doir.engine.logs.fold!(L, ecrs.relation.Relation!1)(engine, e, at, (ref const ecrs.relation.Relation!1 effect) {
 		immutable member = effect.related[0];
@@ -241,7 +241,7 @@ bool entitiesAt(L)(ref doir.query.QueryEngine engine, EntityId e, Position at, r
 /// ---
 uint flags(ref doir.query.QueryEngine engine, EntityId e) {
 	cast(void) doir.query.read(engine, e); // a refusal fails the running queries, discarding this answer
-	if (auto frozen = ecrs.context.findComponent!(doir.components.effects.FrozenFlags)(*engine.store, e)) return frozen.flags;
+	if (auto frozen = ecrs.context.findComponent!(doir.core.components.effects.FrozenFlags)(*engine.store, e)) return frozen.flags;
 	if (auto own = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*engine.store, e)) return own.flags;
 	return 0;
 }
@@ -273,7 +273,7 @@ private bool writeFrozen(C)(ref doir.query.QueryEngine engine, EntityId e, ref C
 ///
 /// Examples:
 /// ---
-/// static import doir.components.effects;
+/// static import doir.core.components.effects;
 /// static import ecrs.context;
 /// static import doir.query;
 /// auto store = ecrs.context.create();
@@ -282,26 +282,26 @@ private bool writeFrozen(C)(ref doir.query.QueryEngine engine, EntityId e, ref C
 /// scope(exit) doir.query.free(engine);
 /// immutable e = ecrs.context.addEntity(store);
 /// assert(freezeEntity(engine, e));
-/// assert(!ecrs.context.hasComponent!(doir.components.effects.FrozenFlags)(store, e));
+/// assert(!ecrs.context.hasComponent!(doir.core.components.effects.FrozenFlags)(store, e));
 /// ---
 bool freezeEntity(ref doir.query.QueryEngine engine, EntityId e) {
-	if (ecrs.context.hasComponent!(doir.components.effects.FlagsLog)(*engine.store, e)) {
-		immutable flags = flagsAt(engine, e, doir.engine.positions.end);
+	if (ecrs.context.hasComponent!(doir.core.components.effects.FlagsLog)(*engine.store, e)) {
+		immutable flags = flagsAt(engine, e, doir.core.positions.end);
 		if (flags.isNull) return false;
-		auto frozen = doir.components.effects.FrozenFlags(flags.get);
+		auto frozen = doir.core.components.effects.FrozenFlags(flags.get);
 		if (!writeFrozen(engine, e, frozen)) return false;
 	}
-	if (ecrs.context.hasComponent!(doir.components.effects.OverloadsLog)(*engine.store, e)) {
-		doir.components.effects.Overloads members;
-		if (!entitiesAt!(doir.components.effects.OverloadsLog)(engine, e, doir.engine.positions.end, members.related)) {
+	if (ecrs.context.hasComponent!(doir.core.components.effects.OverloadsLog)(*engine.store, e)) {
+		doir.core.components.effects.Overloads members;
+		if (!entitiesAt!(doir.core.components.effects.OverloadsLog)(engine, e, doir.core.positions.end, members.related)) {
 			fp.lifecycle.endLifetime(members);
 			return false;
 		}
 		if (!writeFrozen(engine, e, members)) return false;
 	}
-	if (ecrs.context.hasComponent!(doir.components.effects.OnLog)(*engine.store, e)) {
-		doir.components.effects.On targets;
-		if (!entitiesAt!(doir.components.effects.OnLog)(engine, e, doir.engine.positions.end, targets.related)) {
+	if (ecrs.context.hasComponent!(doir.core.components.effects.OnLog)(*engine.store, e)) {
+		doir.core.components.effects.On targets;
+		if (!entitiesAt!(doir.core.components.effects.OnLog)(engine, e, doir.core.positions.end, targets.related)) {
 			fp.lifecycle.endLifetime(targets);
 			return false;
 		}
@@ -351,7 +351,7 @@ version(unittest) {
 
 	static import doir.core.strings;
 	static import doir.core.testing;
-	static import doir.engine.positions;
+	static import doir.core.positions;
 
 	private __gshared int modifierRuns, readRuns;
 	private __gshared uint modifierFlags = doir.core.components.ast.Flags.ReadOnly;
@@ -432,10 +432,10 @@ unittest { // a read before a modifier's position sees the type unmodified, even
 	immutable t = doir.core.builders.pushAggregate(root, doir.core.strings.StringId(0), doir.core.strings.StringId(1)).block;
 	assert(doir.core.builders.addFlags(store, t, doir.core.components.ast.Flags.Export));
 	assert(doir.query.markChanged(engine, t));
-	immutable pt = doir.engine.positions.between(engine.positions, doir.engine.positions.root, doir.engine.positions.end, doir.engine.positions.end);
-	immutable px = doir.engine.positions.between(engine.positions, doir.engine.positions.root, pt, doir.engine.positions.end);
-	immutable pm = doir.engine.positions.between(engine.positions, doir.engine.positions.root, px, doir.engine.positions.end);
-	immutable py = doir.engine.positions.between(engine.positions, doir.engine.positions.root, pm, doir.engine.positions.end);
+	immutable pt = doir.core.positions.between(engine.positions, doir.core.positions.root, doir.core.positions.end, doir.core.positions.end);
+	immutable px = doir.core.positions.between(engine.positions, doir.core.positions.root, pt, doir.core.positions.end);
+	immutable pm = doir.core.positions.between(engine.positions, doir.core.positions.root, px, doir.core.positions.end);
+	immutable py = doir.core.positions.between(engine.positions, doir.core.positions.root, pm, doir.core.positions.end);
 
 	// Demand runs the modifier on line 3 before the read on line 2.
 	modifierRuns = readRuns = 0;
@@ -447,7 +447,7 @@ unittest { // a read before a modifier's position sees the type unmodified, even
 	// Freezing folds the log once; cross-level reads by entity alone see every modifier.
 	doir.query.beginRevision(engine);
 	assert(freezeLevel(engine, root.block));
-	assert(ecrs.context.getComponent!(doir.components.effects.FrozenFlags)(store, t).flags == (doir.core.components.ast.Flags.Export | doir.core.components.ast.Flags.ReadOnly));
+	assert(ecrs.context.getComponent!(doir.core.components.effects.FrozenFlags)(store, t).flags == (doir.core.components.ast.Flags.Export | doir.core.components.ast.Flags.ReadOnly));
 	assert(flags(engine, t) == (doir.core.components.ast.Flags.Export | doir.core.components.ast.Flags.ReadOnly));
 	assert(ecrs.context.getComponent!(doir.core.components.ast.Flags)(store, t).flags == doir.core.components.ast.Flags.Export);
 
@@ -488,7 +488,7 @@ unittest { // a read before a modifier's position sees the type unmodified, even
 		refused = engine.refused;
 		engine.refused = false;
 		assert(*doir.query.query!Modifier(engine, Modifier.Key([fresh], pm)));
-		assert(fp.dynarray.length(ecrs.context.getComponent!(doir.components.effects.FlagsLog)(store, fresh).entries) == 1);
+		assert(fp.dynarray.length(ecrs.context.getComponent!(doir.core.components.effects.FlagsLog)(store, fresh).entries) == 1);
 		assert(flagsAt(engine, fresh, py).get == (doir.core.components.ast.Flags.Export | doir.core.components.ast.Flags.ReadOnly));
 	}
 }
@@ -503,21 +503,21 @@ unittest { // overload sets fold in position order; a read needing a running que
 	engine.diagnostics = &manager;
 
 	immutable set = doir.core.testing.addEntity(store), f = doir.core.testing.addEntity(store), g = doir.core.testing.addEntity(store);
-	immutable p1 = doir.engine.positions.between(engine.positions, doir.engine.positions.root, doir.engine.positions.end, doir.engine.positions.end);
-	immutable p2 = doir.engine.positions.between(engine.positions, doir.engine.positions.root, p1, doir.engine.positions.end);
-	immutable p3 = doir.engine.positions.between(engine.positions, doir.engine.positions.root, p2, doir.engine.positions.end);
+	immutable p1 = doir.core.positions.between(engine.positions, doir.core.positions.root, doir.core.positions.end, doir.core.positions.end);
+	immutable p2 = doir.core.positions.between(engine.positions, doir.core.positions.root, p1, doir.core.positions.end);
+	immutable p3 = doir.core.positions.between(engine.positions, doir.core.positions.root, p2, doir.core.positions.end);
 	assert(*doir.query.query!Overload(engine, Overload.Key([set, g], p2)));
 	assert(*doir.query.query!Overload(engine, Overload.Key([set, f], p1)));
 	EntityId* members = null;
 	scope(exit) fp.dynarray.free(members);
-	assert(entitiesAt!(doir.components.effects.OverloadsLog)(engine, set, p3, members));
+	assert(entitiesAt!(doir.core.components.effects.OverloadsLog)(engine, set, p3, members));
 	assert(fp.dynarray.slice(members) == [f, g]);
 	fp.dynarray.clear(members);
-	assert(entitiesAt!(doir.components.effects.OverloadsLog)(engine, set, p2, members));
+	assert(entitiesAt!(doir.core.components.effects.OverloadsLog)(engine, set, p2, members));
 	assert(fp.dynarray.slice(members) == [f]);
 	doir.query.beginRevision(engine);
 	assert(freezeLevel(engine, set));
-	assert(fp.dynarray.slice(ecrs.context.getComponent!(doir.components.effects.Overloads)(store, set).related) == [f, g]);
+	assert(fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.effects.Overloads)(store, set).related) == [f, g]);
 
 	// Targets fold the same way, and freezing reaches a function type's parameters (T-Live, L-Freeze).
 	auto root = doir.core.builders.createRoot(store);
@@ -528,11 +528,11 @@ unittest { // overload sets fold in position order; a read needing a running que
 	assert(*doir.query.query!LiveOn(engine, LiveOn.Key([param, cpu], p1)));
 	EntityId* targets = null;
 	scope(exit) fp.dynarray.free(targets);
-	assert(entitiesAt!(doir.components.effects.OnLog)(engine, param, p2, targets));
+	assert(entitiesAt!(doir.core.components.effects.OnLog)(engine, param, p2, targets));
 	assert(fp.dynarray.slice(targets) == [cpu]);
 	doir.query.beginRevision(engine);
 	assert(freezeLevel(engine, root.block));
-	assert(fp.dynarray.slice(ecrs.context.getComponent!(doir.components.effects.On)(store, param).related) == [cpu, gpu]);
+	assert(fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.effects.On)(store, param).related) == [cpu, gpu]);
 
 	// Without a frozen modifier, a cross-level read sees the parser's flags, or none.
 	assert(flags(engine, param) == doir.core.components.ast.Flags.Valueless);
@@ -547,7 +547,7 @@ unittest { // overload sets fold in position order; a read needing a running que
 	doir.query.beginRevision(engine);
 	doir.query.evict!LiveOn(engine, LiveOn.Key([param, gpu], p2));
 	assert(freezeLevel(engine, root.block));
-	assert(fp.dynarray.slice(ecrs.context.getComponent!(doir.components.effects.On)(store, param).related) == [cpu]);
+	assert(fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.effects.On)(store, param).related) == [cpu]);
 	assert(doir.query.changedAt(engine, param) == engine.revision);
 
 	immutable t = doir.core.testing.addEntity(store);
@@ -573,7 +573,7 @@ unittest { // overload sets fold in position order; a read needing a running que
 		engine.refused = false;
 		assert(freezeEntity(engine, x));
 		assert(flags(engine, x) == modifierFlags);
-		assert(fp.dynarray.slice(ecrs.context.getComponent!(doir.components.effects.Overloads)(store, x).related) == [f]);
-		assert(fp.dynarray.slice(ecrs.context.getComponent!(doir.components.effects.On)(store, x).related) == [cpu]);
+		assert(fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.effects.Overloads)(store, x).related) == [f]);
+		assert(fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.effects.On)(store, x).related) == [cpu]);
 	}
 }

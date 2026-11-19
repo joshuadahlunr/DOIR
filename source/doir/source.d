@@ -59,7 +59,7 @@ static import doir.core.components.ast;
 static import doir.components.query;
 static import doir.components.source;
 static import doir.core.components.source;
-static import doir.engine.positions;
+static import doir.core.positions;
 static import doir.query;
 static import doir.engine.locations;
 static import doir.core.syntax.lexer;
@@ -67,7 +67,7 @@ static import doir.core.syntax.parser;
 version(unittest) static import doir.core.parse;
 
 public import ecrs.registry : EntityId, invalidEntity;
-public import doir.engine.positions : Position;
+public import doir.core.positions : Position;
 
 @nogc nothrow:
 
@@ -97,7 +97,7 @@ public import doir.engine.positions : Position;
 /// ---
 EntityId addFile(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const(char)[] path) {
 	// Index lists run to an entity's highest component id, so what most parsed entities hold, `ReadBy` included, takes the lowest ids; refused registration repeats later.
-	static foreach (C; imported!"std.meta".AliasSeq!(doir.components.query.ChangedAt, doir.components.query.ReadBy, doir.core.components.source.SourceSpan, doir.core.components.ast.Parent, doir.core.components.ast.LookupTypeOf, doir.core.components.ast.Name, doir.components.source.LexicalPosition, doir.components.source.SyntaxHash, doir.core.components.ast.Flags, doir.components.source.PathHash, doir.core.components.ast.LookupCall, doir.core.components.ast.LookupFunctionInputs, doir.core.components.ast.TypeDefinition, doir.core.components.ast.FunctionInputs, doir.core.components.ast.LookupFunctionReturn, doir.components.source.ParsedParts, doir.core.components.ast.Block, doir.core.components.ast.TypeOf))
+	static foreach (C; imported!"std.meta".AliasSeq!(doir.components.query.ChangedAt, doir.components.query.ReadBy, doir.core.components.source.SourceSpan, doir.core.components.ast.Parent, doir.core.components.ast.LookupTypeOf, doir.core.components.ast.Name, doir.core.components.source.LexicalPosition, doir.components.source.SyntaxHash, doir.core.components.ast.Flags, doir.components.source.PathHash, doir.core.components.ast.LookupCall, doir.core.components.ast.LookupFunctionInputs, doir.core.components.ast.TypeDefinition, doir.core.components.ast.FunctionInputs, doir.core.components.ast.LookupFunctionReturn, doir.components.source.ParsedParts, doir.core.components.ast.Block, doir.core.components.ast.TypeOf))
 		cast(void) ecrs.registry.componentId!C();
 	immutable id = doir.core.strings.intern(strings, path);
 	if (id == doir.core.strings.refused) return invalidEntity;
@@ -367,15 +367,15 @@ private bool assignPositions(ref Commit c, Position parent, const(EntityId)[] ma
 	bool* keep = null;
 	scope(exit) { fp.dynarray.free(old); fp.dynarray.free(tails); fp.dynarray.free(previous); fp.dynarray.free(keep); }
 	foreach (i; 0 .. n) {
-		auto at = matched[i] == invalidEntity || rekey ? null : ecrs.context.findComponent!(doir.components.source.LexicalPosition)(*c.store, matched[i]);
-		if (!fp.dynarray.pushBack(old, at is null ? doir.engine.positions.end : at.at)
+		auto at = matched[i] == invalidEntity || rekey ? null : ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*c.store, matched[i]);
+		if (!fp.dynarray.pushBack(old, at is null ? doir.core.positions.end : at.at)
 			|| !fp.dynarray.pushBack(previous, fp.pointer.notFound)
 			|| !fp.dynarray.pushBack(keep, false))
 			return false;
 	}
 	foreach (i; 0 .. n) {
-		if (old[i] == doir.engine.positions.end) continue;
-		immutable at = fp.algorithms.lowerBound!((t, key) => doir.engine.positions.precedes(c.engine.positions, old[t], old[key]))(fp.dynarray.slice(tails), i);
+		if (old[i] == doir.core.positions.end) continue;
+		immutable at = fp.algorithms.lowerBound!((t, key) => doir.core.positions.precedes(c.engine.positions, old[t], old[key]))(fp.dynarray.slice(tails), i);
 		if (at > 0) previous[i] = tails[at - 1];
 		if (at == fp.dynarray.length(tails)) {
 			if (!fp.dynarray.pushBack(tails, i)) return false;
@@ -384,18 +384,18 @@ private bool assignPositions(ref Commit c, Position parent, const(EntityId)[] ma
 	if (fp.dynarray.length(tails))
 		for (size_t i = tails[fp.dynarray.length(tails) - 1]; i != fp.pointer.notFound; i = previous[i]) keep[i] = true;
 
-	Position before = doir.engine.positions.end;
+	Position before = doir.core.positions.end;
 	foreach (i; 0 .. n) {
 		if (keep[i]) {
 			out_[i] = before = old[i];
 			continue;
 		}
-		Position after = doir.engine.positions.end;
+		Position after = doir.core.positions.end;
 		foreach (j; i + 1 .. n) if (keep[j]) { after = old[j]; break; }
-		out_[i] = before = doir.engine.positions.between(c.engine.positions, parent, before, after);
-		if (before == doir.engine.positions.refused) return false;
+		out_[i] = before = doir.core.positions.between(c.engine.positions, parent, before, after);
+		if (before == doir.core.positions.refused) return false;
 	}
-	foreach (i; 1 .. n) assert(doir.engine.positions.precedes(c.engine.positions, out_[i - 1], out_[i]), "doir.source: a block's entries given positions out of order (C-Order)");
+	foreach (i; 1 .. n) assert(doir.core.positions.precedes(c.engine.positions, out_[i - 1], out_[i]), "doir.source: a block's entries given positions out of order (C-Order)");
 	return true;
 }
 
@@ -628,7 +628,7 @@ private bool commitRecord(ref Commit c, EntityId block, size_t r, EntityId e, ul
 	if (e != invalidEntity) {
 		immutable oldSpan = ecrs.context.getComponent!(doir.core.components.source.SourceSpan)(*c.store, e);
 		oldStart = oldBase + oldSpan.offset;
-		immutable kept = ecrs.context.getComponent!(doir.components.source.LexicalPosition)(*c.store, e).at == key;
+		immutable kept = ecrs.context.getComponent!(doir.core.components.source.LexicalPosition)(*c.store, e).at == key;
 		// Unchanged text, nested declarations included, at an unchanged key: nothing below it can differ but where it starts.
 		if (kept && sameText(c, oldStart, oldSpan.length, record, record.spanEnd, true))
 			return ecrs.context.setComponent!(doir.core.components.source.SourceSpan)(*c.store, e, span);
@@ -660,9 +660,9 @@ private bool commitRecord(ref Commit c, EntityId block, size_t r, EntityId e, ul
 	if (!ecrs.context.setComponent!(doir.components.source.SyntaxHash)(*c.store, e, doir.components.source.SyntaxHash(record.hash))) return false;
 	if (!ecrs.context.setComponent!(doir.core.components.source.SourceSpan)(*c.store, e, span)) return false;
 
-	auto at = ecrs.context.findComponent!(doir.components.source.LexicalPosition)(*c.store, e);
+	auto at = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*c.store, e);
 	immutable moved = at is null || at.at != key;
-	if (!ecrs.context.setComponent!(doir.components.source.LexicalPosition)(*c.store, e, doir.components.source.LexicalPosition(key))) return false;
+	if (!ecrs.context.setComponent!(doir.core.components.source.LexicalPosition)(*c.store, e, doir.core.components.source.LexicalPosition(key))) return false;
 	if (changed || moved) {
 		// A deferred rebuild has not made the parts yet, so the worker marks them.
 		if (deferred) c.deferred[fp.dynarray.length(c.deferred) - 1].mark = true;
@@ -1033,7 +1033,7 @@ private std.typecons.Nullable!bool survey(ref Commit c, size_t low, size_t high,
 
 // Whether `child`, matched to `e`, has its old text and order key `key`, so a commit only moves it; `oldBase` is its block's old start.
 private bool onlyMoved(ref Commit c, ref const Child child, EntityId e, Position key, size_t oldBase) {
-	if (e == invalidEntity || !c.hadText || ecrs.context.getComponent!(doir.components.source.LexicalPosition)(*c.store, e).at != key) return false;
+	if (e == invalidEntity || !c.hadText || ecrs.context.getComponent!(doir.core.components.source.LexicalPosition)(*c.store, e).at != key) return false;
 	immutable span = ecrs.context.getComponent!(doir.core.components.source.SourceSpan)(*c.store, e);
 	assert(child.start <= child.end && child.end <= c.fileText.length, "doir.source: an entry past the file");
 	return span.length == child.end - child.start && fp.rope.equalAt(c.oldText, oldBase + span.offset, c.fileText[child.start .. child.end]);
@@ -1096,9 +1096,9 @@ private bool commitLarge(ref Commit c, EntityId block, ref const Piece piece, re
 	if (!fp.dynarray.pushBack(entries, e)) return false;
 	if (!ecrs.context.setComponent!(doir.components.source.PathHash)(*c.store, e, doir.components.source.PathHash(path))) return false;
 	if (!ecrs.context.setComponent!(doir.core.components.source.SourceSpan)(*c.store, e, span)) return false;
-	auto at = ecrs.context.findComponent!(doir.components.source.LexicalPosition)(*c.store, e);
+	auto at = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*c.store, e);
 	immutable moved = at is null || at.at != key;
-	if (!ecrs.context.setComponent!(doir.components.source.LexicalPosition)(*c.store, e, doir.components.source.LexicalPosition(key))) return false;
+	if (!ecrs.context.setComponent!(doir.core.components.source.LexicalPosition)(*c.store, e, doir.core.components.source.LexicalPosition(key))) return false;
 
 	if (!commitRegion(c, e, oldChildren, inner, depth + 1, path, key, child.start, oldStart, moved)) return false;
 	immutable hash = doir.core.syntax.parser.hashTokens(inner.hash, header, fp.string.slice(headerText), record.blockClose, record.terminator);
@@ -1222,7 +1222,7 @@ private bool applyFile(ref Commit c, EntityId file, fp.rope.Rope made) {
 		root = ecrs.context.addEntity(*store);
 		if (root == invalidEntity
 			|| ecrs.context.addComponent!(doir.core.components.ast.Block)(*store, root) is null
-			|| !ecrs.context.setComponent!(doir.components.source.LexicalPosition)(*store, root, doir.components.source.LexicalPosition(doir.engine.positions.root))
+			|| !ecrs.context.setComponent!(doir.core.components.source.LexicalPosition)(*store, root, doir.core.components.source.LexicalPosition(doir.core.positions.root))
 			|| !ecrs.context.setComponent!(doir.components.source.InFile)(*store, root, doir.components.source.InFile([file]))
 			|| !ecrs.context.setComponent!(doir.components.source.FileRoot)(*store, file, doir.components.source.FileRoot([root]))
 			|| !doir.query.markChanged(*c.engine, root))
@@ -1237,7 +1237,7 @@ private bool applyFile(ref Commit c, EntityId file, fp.rope.Rope made) {
 	immutable surveyed = survey(c, 0, c.fileText.length, 0, true, 0, contents);
 	if (surveyed.isNull) return false;
 	assert(surveyed.get, "doir.source: a file's end always ends its last piece");
-	return commitRegion(c, root, oldEntries, contents, 0, fp.algorithms.hashBytes(cast(const(ubyte)[]) c.path), doir.engine.positions.root, 0, 0, false);
+	return commitRegion(c, root, oldEntries, contents, 0, fp.algorithms.hashBytes(cast(const(ubyte)[]) c.path), doir.core.positions.root, 0, 0, false);
 }
 
 // Everything a commit of the chain's last declaration writes, as `applyFile`: text `c.text` from `c.base`, later spans moved by `delta`.
@@ -1292,7 +1292,7 @@ private bool applyBlock(ref Commit c, EntityId file, fp.rope.Rope made, const(En
 				if (!doir.query.markChanged(*c.engine, part)) return false;
 	}
 	auto path = ecrs.context.findComponent!(doir.components.source.PathHash)(*store, e);
-	immutable at = ecrs.context.getComponent!(doir.components.source.LexicalPosition)(*store, e).at;
+	immutable at = ecrs.context.getComponent!(doir.core.components.source.LexicalPosition)(*store, e).at;
 	return storeErrors(c, 0, e, c.base) && commitBlock(c, e, oldChildren, 1, record.end, path is null ? record.hash : path.value, at, c.base, c.base, false);
 }
 
@@ -1845,7 +1845,7 @@ version(unittest) {
 	// bounded: the nesting the skim allows (IL-Nest)
 	private bool sameDeclarations(ref ecrs.context.Context store, EntityId a, ref ecrs.context.Context other, EntityId b, size_t depth = 0) {
 		assert(depth <= doir.core.syntax.parser.maxNesting + 1, "doir.source: comparing trees deeper than the skim allows (IL-Nest)");
-		static foreach (C; imported!"std.meta".AliasSeq!(doir.core.components.ast.Name, doir.core.components.source.SourceSpan, doir.core.components.ast.Flags, doir.core.components.ast.ConstantVal, doir.core.components.ast.LookupTypeOf, doir.core.components.ast.LookupValue, doir.core.components.ast.LookupCall, doir.core.components.ast.LookupFunctionInputs, doir.core.components.ast.LookupAlias, doir.core.components.source.SourceAnnotation)) {{
+		static foreach (C; imported!"std.meta".AliasSeq!(doir.core.components.ast.Name, doir.core.components.source.SourceSpan, doir.core.components.ast.Flags, doir.core.components.ast.ConstantVal, doir.core.components.ast.LookupTypeOf, doir.core.components.ast.LookupValue, doir.core.components.ast.LookupCall, doir.core.components.ast.LookupFunctionInputs, doir.core.components.ast.LookupAlias, doir.core.components.source.SourceAnnotation, doir.core.components.source.LexicalPosition)) {{
 			auto x = ecrs.context.findComponent!C(store, a), y = ecrs.context.findComponent!C(other, b);
 			if ((x is null) != (y is null) || (x !is null && !fp.lifecycle.equal(*x, *y))) return false;
 		}}
@@ -1925,10 +1925,10 @@ unittest { // the corpus parses, and every parsed entity's location slices back 
 		assert(r == fp.dynarray.length(syntax.records));
 		assert(located(engine, file, rootOf(engine, file)) == fp.string.slice(text));
 
-		// DOIRcore's one-shot parse builds the same declarations as the incremental commit, sharing the strings so names compare as ids.
+		// DOIRcore's one-shot parse builds the same declarations as the incremental commit, sharing strings and positions so names and order keys compare as ids.
 		auto alone = ecrs.context.create();
 		scope(exit) ecrs.context.free(alone);
-		immutable parsed = doir.core.parse.parse(alone, strings, fp.string.slice(text)).get;
+		immutable parsed = doir.core.parse.parse(alone, strings, engine.positions, fp.string.slice(text)).get;
 		assert(parsed.errors == 0);
 		assert(sameDeclarations(store, rootOf(engine, file), alone, parsed.root));
 	}
@@ -1941,11 +1941,11 @@ unittest { // the corpus parses, and every parsed entity's location slices back 
 	EntityId* all = null;
 	scope(exit) fp.dynarray.free(all);
 	collect(engine, rootOf(engine, standard), all);
-	Position last = doir.engine.positions.root;
+	Position last = doir.core.positions.root;
 	foreach (e; fp.dynarray.slice(all)) {
-		auto at = ecrs.context.findComponent!(doir.components.source.LexicalPosition)(store, e);
+		auto at = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(store, e);
 		if (at is null) continue;
-		assert(doir.engine.positions.precedes(engine.positions, last, at.at));
+		assert(doir.core.positions.precedes(engine.positions, last, at.at));
 		last = at.at;
 	}
 }
@@ -2007,7 +2007,7 @@ unittest { // reparsing: what an edit keeps, changes and re-runs
 		foreach (i, old; fp.dynarray.slice(all)) if (old == e) return before[i];
 		assert(false);
 	}
-	immutable keyOfA = ecrs.context.getComponent!(doir.components.source.LexicalPosition)(store, a).at;
+	immutable keyOfA = ecrs.context.getComponent!(doir.core.components.source.LexicalPosition)(store, a).at;
 	doir.core.syntax.parser.builds = 0;
 	assert(commit(engine, strings, file, original) == 0);
 	assert(doir.core.syntax.parser.builds == 0);
@@ -2028,7 +2028,7 @@ unittest { // reparsing: what an edit keeps, changes and re-runs
 	doir.core.syntax.parser.builds = 0;
 	assert(commit(engine, strings, file, moved) == 0);
 	assert(doir.core.syntax.parser.builds == 0); // every declaration's text is unchanged, so each is skipped whole
-	assert(named(engine, strings, root, "a") == a && ecrs.context.getComponent!(doir.components.source.LexicalPosition)(store, a).at == keyOfA);
+	assert(named(engine, strings, root, "a") == a && ecrs.context.getComponent!(doir.core.components.source.LexicalPosition)(store, a).at == keyOfA);
 	foreach (i, e; fp.dynarray.slice(all)) assert(doir.query.changedAt(engine, e) == before[i]);
 	assert(located(engine, file, a) == "a : T = 1" && located(engine, file, x) == "x: T");
 	demandAll();
@@ -2113,7 +2113,7 @@ unittest { // reparsing: what an edit keeps, changes and re-runs
 	assert(commit(engine, strings, file, swapped) == 0);
 	assert(named(engine, strings, root, "zz") == zz && named(engine, strings, root, "a") == a);
 	assert(ecrs.context.getComponent!(doir.core.components.ast.Block)(*engine.store, root).related[0] == zz && ecrs.context.getComponent!(doir.core.components.ast.Block)(*engine.store, root).related[1] == a);
-	assert(doir.engine.positions.precedes(engine.positions, ecrs.context.getComponent!(doir.components.source.LexicalPosition)(store, zz).at, ecrs.context.getComponent!(doir.components.source.LexicalPosition)(store, a).at));
+	assert(doir.core.positions.precedes(engine.positions, ecrs.context.getComponent!(doir.core.components.source.LexicalPosition)(store, zz).at, ecrs.context.getComponent!(doir.core.components.source.LexicalPosition)(store, a).at));
 	assert(doir.query.changedAt(engine, zz) == engine.revision && doir.query.changedAt(engine, a) != engine.revision);
 	assert(doir.query.changedAt(engine, root) == engine.revision);
 
@@ -2367,8 +2367,8 @@ version(unittest) {
 			assert((hashA is null) == (hashB is null) && (hashA is null || hashA.value == hashB.value));
 			auto pathA = ecrs.context.findComponent!(doir.components.source.PathHash)(*storeA, a), pathB = ecrs.context.findComponent!(doir.components.source.PathHash)(*storeB, b);
 			assert((pathA is null) == (pathB is null) && (pathA is null || pathA.value == pathB.value));
-			auto atA = ecrs.context.findComponent!(doir.components.source.LexicalPosition)(*storeA, a), atB = ecrs.context.findComponent!(doir.components.source.LexicalPosition)(*storeB, b);
-			assert((atA is null) == (atB is null) && (atA is null || doir.engine.positions.compare(ea.positions, atA.at, atB.at) == 0 || atA.at.value == atB.at.value));
+			auto atA = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*storeA, a), atB = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*storeB, b);
+			assert((atA is null) == (atB is null) && (atA is null || doir.core.positions.compare(ea.positions, atA.at, atB.at) == 0 || atA.at.value == atB.at.value));
 			auto partsA = ecrs.context.findComponent!(doir.components.source.ParsedParts)(*storeA, a), partsB = ecrs.context.findComponent!(doir.components.source.ParsedParts)(*storeB, b);
 			assert((partsA is null) == (partsB is null));
 			if (partsA !is null) {

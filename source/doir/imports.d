@@ -36,7 +36,7 @@ static import ecrs.relation;
 static import doir.core.strings;
 static import doir.core.builders;
 static import doir.core.components.ast;
-static import doir.components.effects;
+static import doir.core.components.effects;
 static import doir.components.levels;
 static import doir.components.source;
 static import doir.effects;
@@ -134,7 +134,7 @@ version(unittest) {
 	static import doir.query;
 
 	static import doir.core.testing;
-	static import doir.engine.positions;
+	static import doir.core.positions;
 
 	private __gshared doir.core.strings.Strings strings;
 	private __gshared EntityId fileA, fileB, fileC;
@@ -168,8 +168,8 @@ version(unittest) {
 			immutable pushedU = fp.dynarray.pushBack(block.related, u);
 			assert(pushedU);
 		}
-		immutable pt = doir.engine.positions.between(engine.positions, doir.engine.positions.root, doir.engine.positions.end, doir.engine.positions.end);
-		immutable pm = doir.engine.positions.between(engine.positions, doir.engine.positions.root, pt, doir.engine.positions.end);
+		immutable pt = doir.core.positions.between(engine.positions, doir.core.positions.root, doir.core.positions.end, doir.core.positions.end);
+		immutable pm = doir.core.positions.between(engine.positions, doir.core.positions.root, pt, doir.core.positions.end);
 		assert(doir.effects.applyFlags(engine, t, pm, modifier));
 		// Inside B, a read on t's own line still sees it unmodified.
 		assert(doir.effects.flagsAt(engine, t, pt).get == doir.core.components.ast.Flags.Export);
@@ -217,7 +217,7 @@ unittest { // an imported file arrives finished, once per level, and its edits s
 	evaluations = readerRuns = 0;
 	assert(*doir.query.query!ReadImported(engine, ReadImported.Key([rootA.block, level])) == (doir.core.components.ast.Flags.Export | doir.core.components.ast.Flags.ReadOnly));
 	assert(evaluations == 1);
-	assert(!ecrs.context.hasComponent!(doir.components.effects.FlagsLog)(store, rootA.block));
+	assert(!ecrs.context.hasComponent!(doir.core.components.effects.FlagsLog)(store, rootA.block));
 
 	// Another level importing the same file gets its own copy.
 	immutable here = doir.query.query!Import(engine, Import.Key([fileB, level])).root;
