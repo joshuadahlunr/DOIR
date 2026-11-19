@@ -357,6 +357,9 @@ private bool sameReturns(ref doir.core.evaluation.Evaluation evaluation, EntityI
 // bounded: `IL-Chain`, the pairs `assumed` holds
 private bool compare(ref doir.core.evaluation.Evaluation evaluation, EntityId a, EntityId b, ref Assumed* assumed) {
 	auto store = evaluation.store;
+	// Each is evaluated before it is read: an unfolded base type has no shape yet, and a fold may make it an alias (A-Bind).
+	demand(evaluation, a);
+	demand(evaluation, b);
 	a = through(*store, a);
 	b = through(*store, b);
 	if (a == b) return true;

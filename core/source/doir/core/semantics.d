@@ -25,6 +25,7 @@ static import doir.core.evaluation;
 static import doir.core.positions;
 static import doir.core.resolution;
 static import doir.core.types;
+static import doir.core.typing;
 static import doir.core.components.ast;
 
 public import ecrs.registry : EntityId, invalidEntity;
@@ -33,7 +34,7 @@ public import ecrs.registry : EntityId, invalidEntity;
 
 /// The rule tags whose every case the core decides, for `tests/conformance.py --profile core`; a reject case for any other tag that the core passes is pending.
 /// The parser decides `I-Language`, since no frontend is registered; resolution decides the rules of names, aliases and pastes.
-static immutable string[] decidedTags = ["I-Language", "R-Unqual", "R-Qual", "R-Param", "R-Merge", "A-Res", "WF-Unique", "I-Paste", "Q-Cycle", "TF-Self"];
+static immutable string[] decidedTags = ["I-Language", "R-Unqual", "R-Qual", "R-Param", "R-Merge", "A-Res", "WF-Unique", "I-Paste", "Q-Cycle", "TF-Self", "V-Literal", "S-Assign", "S-Numeric", "TF-Construct", "D-Deduce", "D-Return", "D-Assert", "F-Default"];
 
 // Whether `declaration` means no more than its resolved names and folded types say: a namespace, a type, an alias, a function type, a prototype or a field.
 private bool decidedByResolution(ref doir.core.evaluation.Evaluation evaluation, EntityId declaration) {
@@ -60,6 +61,25 @@ private bool evaluateDeclaration(ref doir.core.evaluation.Evaluation evaluation,
 			doir.core.evaluation.pending(evaluation, declaration, "an argument of this bootstrap call is not a constant the core folds yet");
 			return true;
 		case doir.core.bootstrap.Folded.notBootstrap: break;
+	}
+	final switch (doir.core.typing.typeLiteral(evaluation, declaration)) {
+		case doir.core.typing.Typed.typed: return true;
+		case doir.core.typing.Typed.failed: return false;
+		case doir.core.typing.Typed.pending:
+			doir.core.evaluation.pending(evaluation, declaration, "the type of this literal is not resolved yet");
+			return true;
+		case doir.core.typing.Typed.notACall: break;
+	}
+	final switch (doir.core.typing.typeCall(evaluation, declaration, log)) {
+		case doir.core.typing.Typed.typed:
+			// A call that agrees with its callee still has to be run, by a comptime host or as code (roadmap.md Phases 7 and 8).
+			doir.core.evaluation.pending(evaluation, declaration, "the call is typed, but running it needs a comptime host or code generation");
+			return true;
+		case doir.core.typing.Typed.failed: return false;
+		case doir.core.typing.Typed.pending:
+			doir.core.evaluation.pending(evaluation, declaration, "the core cannot type this call yet");
+			return true;
+		case doir.core.typing.Typed.notACall: break;
 	}
 	if (!decidedByResolution(evaluation, declaration)) doir.core.evaluation.pending(evaluation, declaration, "the core resolves this declaration but does not yet evaluate its value");
 	return true;

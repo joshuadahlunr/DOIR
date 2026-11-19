@@ -541,7 +541,7 @@ void reportMissing(ref doir.core.evaluation.Evaluation evaluation, EntityId subj
 
 // --- declarations ------------------------------------------------------------
 
-/// The declaration the builtin block's `deduced_type` is, which a parameter's `deduced type` names (`D-Deduce`), or invalid if there is no builtin block.
+/// The declaration of the builtin block's root named `name`, such as `type` or `deduced_type`, which a parameter's `deduced type` names (`D-Deduce`); invalid if there is no builtin block or no such declaration.
 ///
 /// Examples:
 /// ---
@@ -551,14 +551,14 @@ void reportMissing(ref doir.core.evaluation.Evaluation evaluation, EntityId subj
 /// scope(exit) ecrs.context.free(store);
 /// auto evaluation = doir.core.evaluation.Evaluation(&store);
 /// scope(exit) doir.core.evaluation.free(evaluation);
-/// assert(deducedType(evaluation) == invalidEntity);
+/// assert(builtinNamed(evaluation, "type") == invalidEntity);
 /// ---
-EntityId deducedType(ref doir.core.evaluation.Evaluation evaluation) {
+EntityId builtinNamed(ref doir.core.evaluation.Evaluation evaluation, const(char)[] name) {
 	auto levels = fp.dynarray.slice(evaluation.levels);
 	if (levels.length == 0 || evaluation.strings is null) return invalidEntity;
-	immutable name = doir.core.strings.find(*evaluation.strings, "deduced_type");
-	if (name == doir.core.strings.unnamed) return invalidEntity;
-	auto named = namedIn(evaluation, levels[$ - 1], name);
+	immutable id = doir.core.strings.find(*evaluation.strings, name);
+	if (id == doir.core.strings.unnamed) return invalidEntity;
+	auto named = namedIn(evaluation, levels[$ - 1], id);
 	return named.length ? named[0] : invalidEntity;
 }
 
@@ -626,7 +626,7 @@ Found resolveType(ref doir.core.evaluation.Evaluation evaluation, EntityId e, En
 	if (written is null) return Found([invalidEntity], Outcome.missing);
 	const text = doir.core.strings.text(*evaluation.strings, written.name);
 	if (text == "_") return Found([invalidEntity], Outcome.pending);
-	Found type = text == doir.core.components.ast.deducedTypeName ? found(deducedType(evaluation)) : resolveName(evaluation, e, subject, written.name, log);
+	Found type = text == doir.core.components.ast.deducedTypeName ? found(builtinNamed(evaluation, "deduced_type")) : resolveName(evaluation, e, subject, written.name, log);
 	if (type.outcome == Outcome.found && type.entity == invalidEntity) return Found([invalidEntity], Outcome.missing);
 	if (type.outcome == Outcome.found && !ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, e, doir.core.components.ast.TypeOf([type.entity]))) {
 		evaluation.refused = true;
@@ -639,8 +639,21 @@ Found resolveType(ref doir.core.evaluation.Evaluation evaluation, EntityId e, En
 private bool resolveFunctionType(ref doir.core.evaluation.Evaluation evaluation, EntityId f, doir.core.evaluation.ReadLog* log) {
 	auto store = evaluation.store;
 	bool resolved = true;
-	foreach (p; fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(*store, f).related))
+	auto parameters = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(*store, f).related);
+	foreach (p; parameters)
 		resolved = resolveType(evaluation, p, p, log).outcome != Outcome.failed && resolved;
+	// Only a run of trailing parameters may have defaults, so a call omits a suffix of them (F-Default).
+	EntityId defaulted = invalidEntity;
+	foreach (p; parameters) {
+		immutable has = ecrs.context.hasComponent!(doir.core.components.ast.ConstantVal)(*store, p) || ecrs.context.hasComponent!(doir.core.components.ast.LookupValue)(*store, p);
+		if (has) defaulted = p;
+		else if (defaulted != invalidEntity) {
+			immutable doir.core.diagnostics.Related[1] earlier = [doir.core.diagnostics.Related([defaulted], "this parameter has a default, and one without follows it")];
+			cast(void) doir.core.evaluation.report(evaluation, p, diagnose.Kind.error, "F-Default: only a run of trailing parameters may have defaults, and this one follows a parameter that has one", "give this parameter a default too, or move the defaulted parameters after it", earlier[]); // a refusal sets `refused`
+			resolved = false;
+			break;
+		}
+	}
 	auto returned = ecrs.context.findComponent!(doir.core.components.ast.LookupFunctionReturn)(*store, f);
 	if (returned is null || ecrs.context.hasComponent!(doir.core.components.ast.FunctionReturn)(*store, f) || doir.core.strings.text(*evaluation.strings, returned.name) == "_") return resolved;
 	immutable name = returned.name;
