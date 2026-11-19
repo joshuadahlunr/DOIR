@@ -106,6 +106,8 @@ struct Evaluation {
 	State* states = null; /// Each question's state, at `entity * questionCount + question`; an owned fp dynarray, unasked past its end.
 	doir.core.diagnostics.Diagnostic* diagnostics = null; /// What the evaluation reported, in the order it found it; owned.
 	bool refused; /// Whether an allocation was refused, so some answer may be missing without a diagnostic.
+	EntityId pendingAt = invalidEntity; /// The first entity a question about could not be answered here, such as one needing a comptime host (`roadmap.md` Phase 7), or `invalidEntity`.
+	string pendingReason; /// Why `pendingAt`'s question could not be answered.
 }
 
 /// Frees what `evaluation` owns, its diagnostics included.
@@ -234,6 +236,29 @@ bool report(ref Evaluation evaluation, EntityId subject, diagnose.Kind kind, con
 	if (!d.isNull) doir.core.diagnostics.free(d.get);
 	evaluation.refused = true;
 	return false;
+}
+
+/// Records that a question about `e` cannot be answered by this implementation yet, because of `reason`, such as a body that needs a comptime host to run (`roadmap.md` Phase 5).
+/// Only the first is kept, so the evaluation goes on and a later error is still reported; a caller treats an evaluation with one as neither accepting nor rejecting its program.
+/// It cannot fail.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// immutable e = ecrs.context.addEntity(store);
+/// pending(evaluation, e, "it runs a loop at comptime");
+/// pending(evaluation, ecrs.context.addEntity(store), "a later one");
+/// assert(evaluation.pendingAt == e && evaluation.pendingReason == "it runs a loop at comptime");
+/// ---
+void pending(ref Evaluation evaluation, EntityId e, string reason) {
+	assert(e != invalidEntity && reason.length, "doir.core.evaluation: pending with no entity or no reason");
+	if (evaluation.pendingAt != invalidEntity) return;
+	evaluation.pendingAt = e;
+	evaluation.pendingReason = reason;
 }
 
 /// How to fix a `Q-Cycle` chain, the hint of its report.

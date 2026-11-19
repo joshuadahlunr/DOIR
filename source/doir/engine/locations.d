@@ -33,6 +33,7 @@ static import diagnose;
 static import ecrs.context;
 static import ecrs.relation;
 
+static import doir.core.locations;
 static import doir.core.components.ast;
 static import doir.components.query;
 static import doir.components.source;
@@ -87,25 +88,16 @@ struct FileBytes {
 /// assert(fileRange(store, ecrs.context.addEntity(store)).isNull);
 /// ---
 std.typecons.Nullable!FileBytes fileRange(ref ecrs.context.Context store, EntityId e) {
-	auto own = ecrs.context.findComponent!(doir.core.components.source.SourceSpan)(store, e);
-	if (own is null) return typeof(return).init;
-	size_t start = own.offset;
-	for (EntityId at = e;;) {
-		if (auto root = ecrs.context.findComponent!(doir.components.source.InFile)(store, at)) {
-			auto source = ecrs.context.findComponent!(doir.components.source.SourceText)(store, root.file);
-			if (source is null) return typeof(return).init;
-			FileBytes out_;
-			out_.file = root.file;
-			out_.bytes = diagnose.ByteRange(source.path, start, start + own.length);
-			return typeof(return)(out_);
-		}
-		auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(store, at);
-		if (parent is null) return typeof(return).init;
-		at = parent.parent;
-		auto span = ecrs.context.findComponent!(doir.core.components.source.SourceSpan)(store, at);
-		if (span is null) return typeof(return).init;
-		start += span.offset;
-	}
+	auto found = doir.core.locations.rootRange(store, e);
+	if (found.isNull) return typeof(return).init;
+	auto root = ecrs.context.findComponent!(doir.components.source.InFile)(store, found.get.root);
+	if (root is null) return typeof(return).init;
+	auto source = ecrs.context.findComponent!(doir.components.source.SourceText)(store, root.file);
+	if (source is null) return typeof(return).init;
+	FileBytes out_;
+	out_.file = root.file;
+	out_.bytes = diagnose.ByteRange(source.path, found.get.start, found.get.end);
+	return typeof(return)(out_);
 }
 
 /// The location a diagnostic about `e` reports: its `SourceAnnotation`, else its span's lines and columns, else, for an entity without a span, that of the entity it was derived from (`Provenance`) or of its `Parent`.

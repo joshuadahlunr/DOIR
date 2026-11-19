@@ -18,7 +18,11 @@ A reject case for one of those rules must fail naming its tag; for a rule it che
 A reject case for any other rule must parse cleanly and is counted as pending: it waits for the compiler, and a syntax error or another rule's diagnostic means the case is broken.
 Runs `tests/doir_check.py` through `uv`, unless `--checker` names another command, split as a shell would (`--checker "bin/doir --check"`).
 
-    python3 tests/conformance.py [--checker "bin/doir --check"] [--pending]
+The corpus says which profile each case is for (`P-Core`): the tags of the tower, targets and output (`FULL_TAGS`, and every `O-` tag) and every `backends...` case are the full profile's, every other case the core's, and a `// profile: core` or `// profile: full` line overrides that.
+`--profile` runs only one profile's cases.
+`--profile core` asks the checker for the tags it decides in full (`checker --tags`), as DOIRcore's driver answers; a reject case for any other tag that it passes is pending, and a case it reports as `pending`, waiting for a comptime host or a rule not built yet, is pending whatever it expects.
+
+    python3 tests/conformance.py [--checker "bin/doir --check"] [--profile core|full] [--pending]
 """
 
 import argparse
@@ -32,6 +36,18 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 CORPUS = ROOT / "tests/conformance"
 
 
+# The tags whose cases need the full profile's tower, targets or output (P-Core); every `O-` tag is one too.
+FULL_TAGS = {"L-Tower", "L-Scan", "L-Lower", "L-Sema", "L-Bind", "T-Value", "T-Split", "T-Bridge", "OS-Target"}
+
+
+def profile_of(case, tag, name):
+	"""The profile a case is for: its `// profile:` line, or else the one its tag and place in the build imply."""
+	for line in case.read_text().splitlines():
+		if line.startswith("// profile:"):
+			return line.split(":", 1)[1].strip()
+	return "full" if tag in FULL_TAGS or tag.startswith("O-") or name.startswith("backends") else "core"
+
+
 # Tags `doir_check` checks only in part: a reject case for one that it passes is pending, not failed.
 PARTIAL = {"B-Tail", "L-Scan", "L-Sema", "L-Bind"}  # B-Tail's return-type match needs types; L-Scan's, L-Sema's and L-Bind's name resolution need the whole build
 
@@ -42,14 +58,14 @@ def checked_tags():
 
 
 def results(output):
-	"""Maps each path in `doir_check` output to (passed, its report lines)."""
+	"""Maps each path in `doir_check` output to (its status, `ok`, `FAIL` or `pending`, and its report lines)."""
 	out, current = {}, None
 	for line in output.splitlines():
 		if line.startswith("  ") and current:
 			out[current][1].append(line)
 		else:
 			current, _, status = line.rpartition(": ")
-			out[current] = (status == "ok", [line])
+			out[current] = (status, [line])
 	return out
 
 
@@ -58,6 +74,8 @@ def build_problems(case):
 	lines = case.read_text().splitlines()
 	problems = [] if lines and lines[0].startswith("//") else ["first line is not a comment saying what the case tests; add one"]
 	for line in lines:
+		if line.startswith("// profile:") and line.split(":", 1)[1].strip() not in ("core", "full"):
+			problems.append(f"unknown profile: {line}; write `// profile: core` or `// profile: full`")
 		if line.startswith("// backends:") and not (CORPUS / line.split(":", 1)[1].strip()).exists():
 			problems.append(f"backends file not found: {line}; fix the path, which is relative to tests/conformance")
 	return problems
@@ -67,10 +85,13 @@ def main():
 	"""Runs the corpus and prints each failing case; returns 1 if any fails."""
 	parser = argparse.ArgumentParser()
 	parser.add_argument("--checker", help="the command to check with, split as a shell would, as in \"bin/doir --check\"")
-	parser.add_argument("--pending", action="store_true", help="list the pending reject cases")
+	parser.add_argument("--profile", choices=("core", "full"), help="run only the cases for this profile (P-Core, P-Full)")
+	parser.add_argument("--pending", action="store_true", help="list the pending cases")
 	args = parser.parse_args()
 	checker = shlex.split(args.checker) if args.checker else ["uv", "run", "-q", str(ROOT / "tests/doir_check.py")]
 	cases = sorted(CORPUS.glob("*.doir"))
+	if args.profile:
+		cases = [c for c in cases if profile_of(c, c.name.split(".")[0], c.name.split(".")[1]) == args.profile]
 	support = sorted(CORPUS.glob("support/*.doir"))
 	parsed = {case: case.name.split(".") for case in cases}
 	programs = [str(c) for c in cases if parsed[c][1].startswith("program")]
@@ -80,23 +101,34 @@ def main():
 	if not reports:
 		print(f"{checker[0]}: reported no results (exit {run.returncode}); check that --checker names a command taking doir_check's arguments, as \"bin/doir --check\" does\n{run.stderr}", file=sys.stderr)
 		return 1
-	checked = checked_tags()
+	if args.profile == "core":
+		asked = subprocess.run(checker + ["--tags"], capture_output=True, text=True)
+		if asked.returncode != 0:
+			print(f"{checker[0]} --tags failed (exit {asked.returncode})\n{asked.stderr}", file=sys.stderr)
+			return 1
+		checked, partial = set(asked.stdout.split()), set()
+	else:
+		checked, partial = checked_tags(), PARTIAL
 	failures, pending = [], []
 	for case in cases + support:
-		passed, lines = reports.get(str(case), (False, [f"{case}: no result"]))
+		status, lines = reports.get(str(case), ("FAIL", [f"{case}: no result"]))
+		passed = status == "ok"
 		text = "\n".join(lines)
 		if case in support:
-			if not passed:
+			if status not in ("ok", "pending"):
 				failures.append(f"FAIL support/{case.name}\n{text}")
 			continue
 		tag, name, expectation, _ = parsed[case]
 		problems = build_problems(case)
 		syntax_error = "syntax error" in text
-		if expectation == "accept":
+		if status == "pending":
+			ok = True
+			pending.append(case.name)
+		elif expectation == "accept":
 			ok = passed
 		elif name.startswith("syntax"):
 			ok = syntax_error
-		elif tag in checked or (tag in PARTIAL and not passed):
+		elif tag in checked or (tag in partial and not passed):
 			ok = not passed and tag in text
 		else:
 			ok = passed
@@ -110,7 +142,8 @@ def main():
 		for name in pending:
 			print(f"pending {name}")
 	decided = len(cases) - len(pending)
-	print(f"{decided - sum(f.startswith('FAIL') for f in failures)}/{decided} conformance cases pass, {len(pending)} reject cases pending the compiler (rules doir_check does not check)")
+	case_failures = sum(f.startswith("FAIL ") and not f.startswith("FAIL support/") for f in failures)
+	print(f"{decided - case_failures}/{decided} conformance cases pass, {len(pending)} pending the compiler (rules the checker does not decide yet)")
 	return 1 if failures else 0
 
 
