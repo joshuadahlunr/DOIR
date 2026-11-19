@@ -24,6 +24,7 @@ static import doir.core.bootstrap;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.positions;
+static import doir.core.profile;
 static import doir.core.resolution;
 static import doir.core.types;
 static import doir.core.typing;
@@ -35,7 +36,7 @@ public import ecrs.registry : EntityId, invalidEntity;
 
 /// The rule tags whose every case the core decides, for `tests/conformance.py --profile core`; a reject case for any other tag that the core passes is pending.
 /// The parser decides `I-Language`, since no frontend is registered; resolution decides the rules of names, aliases and pastes.
-static immutable string[] decidedTags = ["I-Language", "R-Unqual", "R-Qual", "R-Param", "R-Merge", "A-Res", "WF-Unique", "I-Paste", "Q-Cycle", "TF-Self", "V-Literal", "S-Assign", "S-Numeric", "TF-Construct", "D-Deduce", "D-Return", "D-Assert", "F-Default"];
+static immutable string[] decidedTags = ["I-Language", "R-Unqual", "R-Qual", "R-Param", "R-Merge", "A-Res", "WF-Unique", "I-Paste", "Q-Cycle", "TF-Self", "V-Literal", "S-Assign", "S-Numeric", "TF-Construct", "D-Deduce", "D-Return", "D-Assert", "F-Default", "P-Core"];
 
 // Whether `declaration` means no more than its resolved names and folded types say: a namespace, a type, an alias, a function type, a prototype or a field.
 private bool decidedByResolution(ref doir.core.evaluation.Evaluation evaluation, EntityId declaration) {
@@ -55,6 +56,7 @@ private bool decidedByResolution(ref doir.core.evaluation.Evaluation evaluation,
 // What a declaration means; false if that cannot be worked out, reported.
 private bool evaluateDeclaration(ref doir.core.evaluation.Evaluation evaluation, EntityId declaration, doir.core.evaluation.ReadLog* log) {
 	if (!doir.core.resolution.resolveDeclaration(evaluation, declaration, log) || !doir.core.bootstrap.reserveBuiltinType(evaluation, declaration)) return false;
+	if (!doir.core.profile.allowed(evaluation, declaration)) return false;
 	final switch (doir.core.bootstrap.fold(evaluation, declaration, log)) {
 		case doir.core.bootstrap.Folded.folded: return true;
 		case doir.core.bootstrap.Folded.failed: return false;

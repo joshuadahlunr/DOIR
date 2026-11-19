@@ -1,0 +1,6 @@
+// P-Core: sections are output, which only a DOIR-source backend or format writes, so the core profile has no output builtins.
+// profile: core
+name : compiler.byte_pointer = "text"
+flags : compiler.pointer_sized = 0
+alignment : compiler.pointer_sized = 8
+text : compiler.section = compiler.sections.make(name, flags, alignment)

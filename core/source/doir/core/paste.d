@@ -30,6 +30,7 @@ static import doir.core.limits;
 static import doir.core.locations;
 static import doir.core.parse;
 static import doir.core.positions;
+static import doir.core.profile;
 static import doir.core.strings;
 static import doir.core.evaluation;
 static import doir.core.components.ast;
@@ -131,6 +132,11 @@ private EntityId pasteOne(ref doir.core.evaluation.Evaluation evaluation, Entity
 	const path = pathOf(evaluation, paste);
 	if (path is null) {
 		cast(void) doir.core.evaluation.report(evaluation, paste, diagnose.Kind.error, "I-Paste: this paste's path is not a name bound to a string literal", pathHint); // a refusal sets `refused`
+		return invalidEntity;
+	}
+	// std is built into the core profile, so pasting standard.doir would declare it twice (P-Core).
+	if (doir.core.profile.namesStandard(path)) {
+		cast(void) doir.core.evaluation.report(evaluation, paste, diagnose.Kind.error, "P-Core: this brings in standard.doir, and std is built into the core profile, every one of its names there without it", doir.core.profile.fullCompilerHint); // a refusal sets `refused`
 		return invalidEntity;
 	}
 	char* full = resolvedPath(evaluation, paste, path);

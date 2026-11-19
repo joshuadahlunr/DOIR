@@ -1,0 +1,4 @@
+// P-Core: std is built into the core profile, so a program does not paste a standard.doir of its own.
+// profile: core
+path : compiler.byte_pointer = "../../standard.doir"
+_ : compiler.pointer_sized = compiler.paste_file(path)

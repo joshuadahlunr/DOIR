@@ -1,0 +1,4 @@
+// P-Core: std is built into the core profile, so a program does not import a standard.doir of its own.
+// profile: core
+path : std.c_string = "../../standard.doir"
+_ : std.pointer_sized = std.import(path)

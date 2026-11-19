@@ -1,0 +1,7 @@
+// P-Core: every std name is there in the core profile with nothing pasted or imported.
+// profile: core
+record : type = {
+	a : std.u8
+	b : std.pointer_sized
+}
+one : std.u8 = 1

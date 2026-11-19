@@ -1,0 +1,6 @@
+// P-Core: the core profile's tower is fixed, so a program cannot make a namespace a level of it.
+// profile: core
+extra : namespace = {
+	nothing : compiler.pointer_sized = 0
+}
+level : compiler.level = compiler.levels.make(extra)
