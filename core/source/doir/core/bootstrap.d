@@ -145,19 +145,8 @@ private Folded foldPointer(ref doir.core.evaluation.Evaluation evaluation, Entit
 		cast(void) doir.core.evaluation.report(evaluation, declaration, diagnose.Kind.error, "M-Ctor: a pointer is made from one type", "pass the type the pointer points to"); // a refusal sets `refused`
 		return Folded.failed;
 	}
-	EntityId pointer = doir.core.types.formerResult(*store, callee, arguments);
-	if (pointer == invalidEntity) {
-		pointer = ecrs.context.addEntity(*store);
-		immutable made = pointer != invalidEntity
-			&& ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(*store, pointer, doir.core.components.ast.TypeDefinition(cast(size_t) pointerBits, cast(size_t) pointerBits))
-			&& ecrs.context.setComponent!(doir.core.components.types.Pointer)(*store, pointer, doir.core.components.types.Pointer([arguments[0]], 0))
-			&& ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, pointer, doir.core.components.semantics.MadeFor([declaration]))
-			&& doir.core.types.rememberFormerResult(*store, callee, arguments, pointer);
-		if (!made) {
-			evaluation.refused = true;
-			return Folded.failed;
-		}
-	}
+	immutable pointer = doir.core.types.constructed(evaluation, callee, declaration, arguments[0], 0, doir.core.components.ast.ReservedUnique.structural, doir.core.types.Layout(pointerBits, pointerBits));
+	if (pointer == invalidEntity) return Folded.failed;
 	if (ecrs.context.setComponent!(doir.core.components.ast.Alias)(*store, declaration, doir.core.components.ast.Alias([pointer]))) return Folded.folded;
 	evaluation.refused = true;
 	return Folded.failed;

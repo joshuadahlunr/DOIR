@@ -134,7 +134,14 @@ private bool checkFile(const(char)[] path, bool program, ref const Prelude prelu
 	}
 	bool syntaxErrors = false;
 	foreach (ref file; fp.dynarray.slice(evaluation.files)) syntaxErrors |= ecrs.context.hasComponent!(doir.core.components.source.SyntaxErrors)(store, file.root);
-	immutable evaluated = syntaxErrors || doir.core.evaluation.evaluateFile!((ref e, d) => doir.core.semantics.evaluate(e, d, null))(evaluation, root);
+	// The levels below the program are evaluated first, the lowest first (L-Stage); what they leave pending is not the program's.
+	bool evaluated = syntaxErrors;
+	if (!syntaxErrors) {
+		auto levels = fp.dynarray.slice(evaluation.levels);
+		foreach_reverse (level; levels[1 .. $]) evaluated = doir.core.evaluation.evaluateFile!((ref e, d) => doir.core.semantics.evaluate(e, d, null))(evaluation, level) || evaluated;
+		evaluation.pendingAt = ecrs.context.invalidEntity;
+		evaluated = doir.core.evaluation.evaluateFile!((ref e, d) => doir.core.semantics.evaluate(e, d, null))(evaluation, root);
+	}
 	bool errors = syntaxErrors;
 	foreach (ref d; fp.dynarray.slice(evaluation.diagnostics)) errors |= d.kind == diagnose.Kind.error;
 	if (!evaluated && !errors) {

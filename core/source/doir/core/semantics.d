@@ -22,6 +22,7 @@ static import ecrs.context;
 
 static import doir.core.bootstrap;
 static import doir.core.evaluation;
+static import doir.core.folding;
 static import doir.core.positions;
 static import doir.core.resolution;
 static import doir.core.types;
@@ -72,9 +73,14 @@ private bool evaluateDeclaration(ref doir.core.evaluation.Evaluation evaluation,
 	}
 	final switch (doir.core.typing.typeCall(evaluation, declaration, log)) {
 		case doir.core.typing.Typed.typed:
-			// A call that agrees with its callee still has to be run, by a comptime host or as code (roadmap.md Phases 7 and 8).
-			doir.core.evaluation.pending(evaluation, declaration, "the call is typed, but running it needs a comptime host or code generation");
-			return true;
+			final switch (doir.core.folding.fold(evaluation, declaration)) {
+				case doir.core.folding.Folding.folded: return true;
+				case doir.core.folding.Folding.failed: return false;
+				case doir.core.folding.Folding.notACall, doir.core.folding.Folding.pending:
+					// A call that does not fold here is run by a comptime host or as code (roadmap.md Phases 7 and 8).
+					doir.core.evaluation.pending(evaluation, declaration, "the call is typed, but running it needs a comptime host or code generation");
+					return true;
+			}
 		case doir.core.typing.Typed.failed: return false;
 		case doir.core.typing.Typed.pending:
 			doir.core.evaluation.pending(evaluation, declaration, "the core cannot type this call yet");

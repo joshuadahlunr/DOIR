@@ -41,6 +41,23 @@ struct MadeFor {
 	mixin ecrs.relation.Relates!"declaration";
 }
 
+/// What a comptime value is.
+enum ComptimeKind : ubyte {
+	none, /// No value: a call that returns nothing.
+	entity, /// A type, function or other binding, named by `entity` (`std.meta.entity`).
+	integer, /// An integer or `u1`, its bits in `bits`.
+	bytes, /// A string literal, its interned bytes' `doir.core.strings.StringId` in `bits`.
+	float_, /// A float, its `double`'s bits in `bits`.
+}
+
+/// A comptime value: what a folded declaration is (`C-Call`), and what a host hook takes and gives (`H-Services`).
+/// An entity crosses as the binding it names, never as an id in memory (`MEM-Escape`).
+struct Comptime {
+	mixin ecrs.relation.Relates!"entity";
+	ulong bits; /// An integer's bits, a float's, or a string's interned id.
+	ComptimeKind kind; /// Which it is.
+}
+
 unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
-	static assert(ecrs.registry.hasRemapEntities!NameIndex && ecrs.registry.hasRemapEntities!PastedFrom && ecrs.registry.hasRemapEntities!Pasted && ecrs.registry.hasRemapEntities!MadeFor);
+	static assert(ecrs.registry.hasRemapEntities!NameIndex && ecrs.registry.hasRemapEntities!PastedFrom && ecrs.registry.hasRemapEntities!Pasted && ecrs.registry.hasRemapEntities!MadeFor && ecrs.registry.hasRemapEntities!Comptime);
 }

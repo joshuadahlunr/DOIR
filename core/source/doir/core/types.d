@@ -481,6 +481,45 @@ bool rememberFormerResult(ref ecrs.context.Context store, EntityId g, const(Enti
 	return false;
 }
 
+/// The type `former` builds from `pointee` (`M-Ctor`): a pointer for `length` 0, an array of `length` elements otherwise, with discriminator `unique` and the layout `layout`, made once per pointee and length (`TF-Memo`) and belonging to `site`'s level (`MadeFor`).
+/// Returns invalid on a refused allocation, which sets `evaluation.refused`.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import doir.core.components.ast;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable former = ecrs.context.addEntity(store), u8 = ecrs.context.addEntity(store), site = ecrs.context.addEntity(store);
+/// immutable p = constructed(evaluation, former, site, u8, 0, doir.core.components.ast.ReservedUnique.structural, Layout(64, 64));
+/// assert(p != invalidEntity && constructed(evaluation, former, site, u8, 0, doir.core.components.ast.ReservedUnique.structural, Layout(64, 64)) == p);
+/// ---
+EntityId constructed(ref doir.core.evaluation.Evaluation evaluation, EntityId former, EntityId site, EntityId pointee, ulong length, size_t unique, Layout layout) {
+	auto store = evaluation.store;
+	// Keyed by the pointee alone, since a length is no entity a renumbering may rewrite; an array matches by its own length.
+	if (auto results = ecrs.context.findComponent!FormerResults(*store, former))
+		foreach (ref entry; fp.dynarray.slice(results.entries)) {
+			auto held = fp.dynarray.slice(entry.related);
+			if (held.length == 2 && held[1] == pointee && ecrs.context.getComponent!(doir.core.components.types.Pointer)(*store, held[0]).length == length) return held[0];
+		}
+	assert(layout.size <= size_t.max && layout.alignment <= size_t.max, "doir.core.types: a constructed type beyond the host's words");
+	immutable made = ecrs.context.addEntity(*store);
+	FormerResult entry;
+	immutable built = made != invalidEntity
+		&& ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(*store, made, doir.core.components.ast.TypeDefinition(cast(size_t) layout.size, cast(size_t) layout.alignment, unique))
+		&& ecrs.context.setComponent!(doir.core.components.types.Pointer)(*store, made, doir.core.components.types.Pointer([pointee], length))
+		&& ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, made, doir.core.components.semantics.MadeFor([site]))
+		&& fp.dynarray.pushBack(entry.related, made) && fp.dynarray.pushBack(entry.related, pointee);
+	auto results = built ? ecrs.context.ensureComponent!FormerResults(*store, former) : null;
+	if (results !is null && fp.dynarray.pushBack(results.entries, entry)) return made;
+	entry.finalize();
+	if (made != invalidEntity) ecrs.context.removeEntity(*store, made);
+	evaluation.refused = true;
+	return invalidEntity;
+}
+
 /// A discriminator no type has had, from `ReservedUnique.firstFresh` up (`M-Distinct`).
 ///
 /// Examples:

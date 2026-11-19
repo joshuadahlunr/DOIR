@@ -65,7 +65,8 @@ private EntityId typeOf(ref doir.core.evaluation.Evaluation evaluation, EntityId
 	if (deduced(evaluation, e)) return doir.core.resolution.builtinNamed(evaluation, "type");
 	auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, through(*store, e));
 	if (type is null) type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, e);
-	if (type is null) return invalidEntity;
+	// A type a constructor made is declared nowhere, and is of type `type` all the same.
+	if (type is null) return doir.core.types.shapeOf(*store, through(*store, e)) != doir.core.types.Shape.none ? doir.core.resolution.builtinNamed(evaluation, "type") : invalidEntity;
 	// The type is evaluated before aliases are followed: a fold may make it one (A-Bind).
 	doir.core.types.demand(evaluation, type.type);
 	return through(*store, type.type);
@@ -309,10 +310,12 @@ private Typed bindResult(ref doir.core.evaluation.Evaluation evaluation, EntityI
 		return Typed.failed;
 	}
 	if (doir.core.types.equivalent(evaluation, destination, result)) return Typed.typed;
-	static immutable string[5] parts = ["S-Assign: this call returns ", "", ", which a destination of ", "", " cannot receive"];
-	immutable EntityId[5] entities = [invalidEntity, result, invalidEntity, destination, invalidEntity];
+	// A call that hands back a type binds its destination as another name for it (A-Bind).
+	immutable handsBackType = result == doir.core.resolution.builtinNamed(evaluation, "type");
+	static immutable string[6] parts = ["S-Assign: this call returns ", "", ", which a destination of ", "", " cannot receive", "; a type handed back makes its destination an alias of it, so the destination is `type` or `_` (A-Bind)"];
+	immutable EntityId[6] entities = [invalidEntity, result, invalidEntity, destination, invalidEntity, invalidEntity];
 	immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([callee], "the callee's return type is declared here")];
-	reportBuilt(evaluation, call, parts[], entities[], resultHint, related[]);
+	reportBuilt(evaluation, call, parts[0 .. handsBackType ? 6 : 5], entities[0 .. handsBackType ? 6 : 5], resultHint, related[]);
 	return Typed.failed;
 }
 
