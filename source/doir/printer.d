@@ -222,7 +222,7 @@ private bool appendType(ref Printer printer, EntityId e, bool parameter, bool qu
 	return appendFunctionType(printer, typeOf.type);
 }
 
-// bounded: doir.core.syntax.parser.maxNesting, the deepest function types a commit builds
+// bounded: doir.core.limits.maxNesting, the deepest function types a commit builds
 // `(a: T, b: U = 5) -> V`, from function type `functionType`'s parameters and return type (`R-Param`, `F-Default`).
 private bool appendFunctionType(ref Printer printer, EntityId functionType) {
 	if (!tokens(printer, "(")) return false;

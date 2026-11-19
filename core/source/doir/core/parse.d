@@ -33,6 +33,7 @@ version(unittest) static import fp.testing;
 
 static import ecrs.context;
 
+static import doir.core.limits;
 static import doir.core.strings;
 static import doir.core.positions;
 static import doir.core.builders;
@@ -95,7 +96,7 @@ private EntityId buildRecord(ref ecrs.context.Context store, ref doir.core.strin
 private bool buildRecords(ref ecrs.context.Context store, ref doir.core.strings.Strings strings, ref doir.core.positions.Positions positions, ref const doir.core.syntax.parser.Syntax syntax, const(char)[] source, EntityId root) {
 	auto records = fp.dynarray.slice(syntax.records);
 	// The skim stops nesting at `maxNesting` (IL-Nest), so no deeper stack is needed.
-	enum depthLimit = doir.core.syntax.parser.maxNesting + 1;
+	enum depthLimit = doir.core.limits.maxNesting + 1;
 	Open[depthLimit] open;
 	size_t depth = 1;
 	open[0] = Open(root, 0, records.length);
@@ -198,7 +199,7 @@ version(unittest) {
 	// Checks `e`'s subtree against `source`: every entry names `e` as its `Parent`, every span slices its declaration's text, relative to `start`, and every key follows `previous` in preorder (C-Order).
 	// bounded: the nesting the skim allows (IL-Nest)
 	private size_t checkTree(ref ecrs.context.Context store, ref const doir.core.positions.Positions positions, EntityId e, const(char)[] source, size_t start, ref doir.core.positions.Position previous, size_t depth = 0) {
-		assert(depth <= doir.core.syntax.parser.maxNesting + 1, "doir.core.parse: a tree deeper than the skim allows (IL-Nest)");
+		assert(depth <= doir.core.limits.maxNesting + 1, "doir.core.parse: a tree deeper than the skim allows (IL-Nest)");
 		immutable at = ecrs.context.getComponent!(doir.core.components.source.LexicalPosition)(store, e).at;
 		assert(depth == 0 ? at == doir.core.positions.root : doir.core.positions.precedes(positions, previous, at), "doir.core.parse: a key out of preorder");
 		previous = at;

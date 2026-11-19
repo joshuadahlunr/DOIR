@@ -23,6 +23,7 @@ static import ecrs.registry;
 static import ecrs.relation;
 
 static import doir.query;
+static import doir.core.diagnostics;
 
 public import ecrs.registry : EntityId, invalidEntity;
 
@@ -103,75 +104,40 @@ struct Provenance {
 
 // --- diagnostics -------------------------------------------------------------
 
-/// Another entity a query's diagnostic involves, `target`, drawn as an annotation at it saying what part it plays.
-struct QueryAnnotation {
-	mixin ecrs.relation.Relates!"target";
-	char* message = null; /// An owned fp string.
-}
-
-/// A diagnostic a query reported: the entity it is about, `subject`, or `invalidEntity`, how severe it is, its message, the hint saying how to fix it, and the other entities involved.
-/// Its locations are resolved from the entities only when it is reported.
-struct QueryDiagnostic {
-	mixin ecrs.relation.Relates!"subject";
-	diagnose.Kind kind; /// How severe it is.
-	char* message = null; /// An owned fp string.
-	char* hint = null; /// An owned fp string, drawn as an annotation at `subject`, or as the closing note if `subject` has no location.
-	QueryAnnotation* annotations = null; /// An owned fp dynarray, an annotation at each other entity involved.
-}
-
-/// Frees what `d` owns, nulling its pointers.
-///
-/// Examples:
-/// ---
-/// static import fp.string;
-/// static import diagnose;
-/// auto d = QueryDiagnostic([1], diagnose.Kind.error, fp.string.clone("bad").get(null));
-/// freeDiagnostic(d);
-/// assert(d.message is null);
-/// ---
-package(doir) void freeDiagnostic(ref QueryDiagnostic d) {
-	fp.string.free(d.message);
-	fp.string.free(d.hint);
-	foreach (ref a; fp.dynarray.slice(d.annotations)) fp.string.free(a.message);
-	fp.dynarray.free(d.annotations);
-	d.message = d.hint = null;
-	d.annotations = null;
-}
-
 /// The diagnostics a query reported during its last run, reported again whenever its memo is reused in a later revision.
 struct QueryDiagnostics {
-	QueryDiagnostic* items = null;
+	doir.core.diagnostics.Diagnostic* items = null; /// Owned, each freed with `doir.core.diagnostics.free`.
 
 	/// The `E-Remap` hook libECRS finds by name.
 	///
 	/// Examples:
 	/// ---
 	/// static import fp.dynarray;
+	/// static import doir.core.diagnostics;
 	/// QueryDiagnostics list;
 	/// scope(exit) list.finalize();
-	/// assert(fp.dynarray.pushBack(list.items, QueryDiagnostic([1])));
+	/// assert(fp.dynarray.pushBack(list.items, doir.core.diagnostics.Diagnostic([1])));
 	/// immutable EntityId[2] remap = [0, 3];
 	/// QueryDiagnostics.remapEntities(list, remap[]);
 	/// assert(list.items[0].subject == 3);
 	/// ---
 	static void remapEntities(ref QueryDiagnostics self, const(EntityId)[] remap) @nogc nothrow {
 		foreach (ref d; fp.dynarray.slice(self.items))
-			QueryDiagnostic.remapEntities(d, remap);
-			foreach (ref a; fp.dynarray.slice(d.annotations)) QueryAnnotation.remapEntities(a, remap);
-		}
+			doir.core.diagnostics.Diagnostic.remapEntities(d, remap);
 	}
 	/// Releases the diagnostics and the list.
 	///
 	/// Examples:
 	/// ---
 	/// static import fp.dynarray;
+	/// static import doir.core.diagnostics;
 	/// QueryDiagnostics list;
-	/// assert(fp.dynarray.pushBack(list.items, QueryDiagnostic([1])));
+	/// assert(fp.dynarray.pushBack(list.items, doir.core.diagnostics.Diagnostic([1])));
 	/// list.finalize();
 	/// assert(list.items is null);
 	/// ---
 	void finalize() @nogc nothrow {
-		foreach (ref d; fp.dynarray.slice(items)) freeDiagnostic(d);
+		foreach (ref d; fp.dynarray.slice(items)) doir.core.diagnostics.free(d);
 		fp.dynarray.free(items);
 		items = null;
 	}
@@ -338,5 +304,5 @@ struct QueryValue(Q) {
 }
 
 unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
-	static assert(ecrs.registry.hasRemapEntities!Reads && ecrs.registry.hasRemapEntities!ReportingReads && ecrs.registry.hasRemapEntities!Outputs && ecrs.registry.hasRemapEntities!CreatedEntities && ecrs.registry.hasRemapEntities!Provenance && ecrs.registry.hasRemapEntities!QueryDiagnostics && ecrs.registry.hasRemapEntities!QueryAnnotation && ecrs.registry.hasRemapEntities!ProvisionalOn);
+	static assert(ecrs.registry.hasRemapEntities!Reads && ecrs.registry.hasRemapEntities!ReportingReads && ecrs.registry.hasRemapEntities!Outputs && ecrs.registry.hasRemapEntities!CreatedEntities && ecrs.registry.hasRemapEntities!Provenance && ecrs.registry.hasRemapEntities!QueryDiagnostics && ecrs.registry.hasRemapEntities!(doir.core.diagnostics.Annotation) && ecrs.registry.hasRemapEntities!ProvisionalOn);
 }

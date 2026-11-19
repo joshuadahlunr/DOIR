@@ -61,6 +61,7 @@ static import ecrs.schedules;
 static import ecrs.storage;
 
 static import doir.engine.locations;
+static import doir.core.diagnostics;
 static import doir.core.positions;
 static import doir.core.strings;
 static import doir.components.query;
@@ -769,7 +770,7 @@ private EntityId nextCreated(ref QueryEngine engine) {
 
 // Copies `d` to `engine.diagnostics`, the hint annotating `subject`, or as the closing note if unlocated.
 // Refusal drops it and sets `engine.refused` without failing any query.
-private bool sendToManager(ref QueryEngine engine, ref const doir.components.query.QueryDiagnostic d) {
+private bool sendToManager(ref QueryEngine engine, ref const doir.core.diagnostics.Diagnostic d) {
 	if (engine.diagnostics is null) return true;
 	assert(fp.string.length(d.message) > 0, "doir.query: a diagnostic with no message");
 	diagnose.Diagnostic out_;
@@ -816,16 +817,16 @@ private bool sendToManager(ref QueryEngine engine, ref const doir.components.que
 
 // Stores `d`, taken over, on the running query, or outside one reports and frees it.
 // A refusal frees it and fails the running queries.
-private bool recordDiagnostic(ref QueryEngine engine, doir.components.query.QueryDiagnostic d) {
+private bool recordDiagnostic(ref QueryEngine engine, doir.core.diagnostics.Diagnostic d) {
 	assert(d.message !is null, "doir.query: recording a diagnostic with no message");
 	immutable q = currentQuery(engine);
 	if (q == invalidEntity) {
 		immutable emitted = sendToManager(engine, d);
-		doir.components.query.freeDiagnostic(d);
+		doir.core.diagnostics.free(d);
 		return emitted;
 	}
 	if (fp.dynarray.pushBack(ecrs.context.getForWriting!(doir.components.query.QueryDiagnostics)(*engine.store, q).items, d)) return true;
-	doir.components.query.freeDiagnostic(d);
+	doir.core.diagnostics.free(d);
 	fail(engine);
 	return false;
 }
@@ -1044,7 +1045,7 @@ private void removeCreated(ref QueryEngine engine, EntityId q, size_t keep) {
 private void clearDiagnostics(ref QueryEngine engine, EntityId q) {
 	assert(q != invalidEntity, "doir.query: clearing the diagnostics of no query");
 	auto list = &ecrs.context.getForWriting!(doir.components.query.QueryDiagnostics)(*engine.store, q);
-	foreach (ref d; fp.dynarray.slice(list.items)) doir.components.query.freeDiagnostic(d);
+	foreach (ref d; fp.dynarray.slice(list.items)) doir.core.diagnostics.free(d);
 	if (list.items !is null) fp.dynarray.clear(list.items);
 	assert(fp.dynarray.length(list.items) == 0, "doir.query: diagnostics left after clearing them");
 }
@@ -1275,7 +1276,7 @@ private bool reportChain(ref QueryEngine engine, const(char)[] headline, size_t 
 	built = built && ecrs.context.getComponent!(doir.components.query.Hooks)(*engine.store, head).appendDescription(engine, head, message);
 	auto copiedHint = built ? fp.string.clone(cycleHint) : typeof(copiedHeadline).init;
 	char* hint = copiedHint.isNull ? null : copiedHint.get;
-	if (hint !is null) return recordDiagnostic(engine, doir.components.query.QueryDiagnostic([invalidEntity], diagnose.Kind.error, message, hint));
+	if (hint !is null) return recordDiagnostic(engine, doir.core.diagnostics.Diagnostic([invalidEntity], diagnose.Kind.error, message, hint));
 	fp.string.free(message);
 	fail(engine);
 	return false;
@@ -1294,7 +1295,7 @@ private void reportDepth(ref QueryEngine engine, EntityId q) {
 	bool built = ecrs.context.getComponent!(doir.components.query.Hooks)(*engine.store, q).appendDescription(engine, q, message);
 	auto copiedHint = built ? fp.string.clone(depthHint) : typeof(copiedMessage).init;
 	char* hint = copiedHint.isNull ? null : copiedHint.get;
-	if (hint !is null) cast(void) recordDiagnostic(engine, doir.components.query.QueryDiagnostic([invalidEntity], diagnose.Kind.error, message, hint)); // fails the running queries itself
+	if (hint !is null) cast(void) recordDiagnostic(engine, doir.core.diagnostics.Diagnostic([invalidEntity], diagnose.Kind.error, message, hint)); // fails the running queries itself
 	else {
 		fp.string.free(message);
 		fail(engine);
@@ -2205,12 +2206,6 @@ EntityId createEntity(ref QueryEngine engine, EntityId origin) {
 	return e;
 }
 
-/// Another entity a reported diagnostic involves, `target`, with what part it plays, such as "first made visible here".
-struct Related {
-	mixin ecrs.relation.Relates!"target";
-	const(char)[] message; /// What part it plays.
-}
-
 /// Reports a diagnostic about `subject` (`invalidEntity` for none), with `hint` saying how to fix it, drawn as an annotation at `subject`, and an annotation at each of the `related` entities.
 /// A `subject` without a location gets the hint as its closing note instead (`AGENTS.md`, Diagnostics).
 /// Inside a query it is stored on the running query entity and reported again whenever that memo is reused in a later revision, so a cached answer reports what a fresh one does; outside any query it goes straight to `engine.diagnostics`.
@@ -2240,33 +2235,9 @@ struct Related {
 /// assert(*query!Warn(engine, 1) == 1);
 /// assert(fp.dynarray.length(manager.diagnostics) == 1 && fp.string.slice(manager.diagnostics[0].note) == "be less careless");
 /// ---
-bool report(ref QueryEngine engine, EntityId subject, diagnose.Kind kind, const(char)[] message, const(char)[] hint, const(Related)[] related = null) {
-	assert(hint.length, "every diagnostic says how to fix it");
-	assert(message.length, "doir.query.report: a diagnostic with no message");
-	foreach (r; related) assert(r.message.length && r.target != invalidEntity, "doir.query.report: a related item with no message or no target");
-	auto copiedMessage = fp.string.clone(message);
-	auto copiedHint = fp.string.clone(hint);
-	if (copiedMessage.isNull || copiedHint.isNull) {
-		if (!copiedMessage.isNull) fp.string.free(copiedMessage.get);
-		if (!copiedHint.isNull) fp.string.free(copiedHint.get);
-		fail(engine);
-		return false;
-	}
-	auto d = doir.components.query.QueryDiagnostic([subject], kind, copiedMessage.get, copiedHint.get);
-	bool ok = related.length == 0 || fp.dynarray.reserve(d.annotations, related.length) !is null;
-	foreach (r; related) {
-		if (!ok) break;
-		auto copied = fp.string.clone(r.message);
-		if (copied.isNull) {
-			ok = false;
-			break;
-		}
-		auto a = doir.components.query.QueryAnnotation([r.target], copied.get);
-		ok = fp.dynarray.pushBack(d.annotations, a); // reserved above
-		if (!ok) fp.string.free(a.message);
-	}
-	if (ok) return recordDiagnostic(engine, d);
-	doir.components.query.freeDiagnostic(d);
+bool report(ref QueryEngine engine, EntityId subject, diagnose.Kind kind, const(char)[] message, const(char)[] hint, const(doir.core.diagnostics.Related)[] related = null) {
+	auto d = doir.core.diagnostics.create(subject, kind, message, hint, related);
+	if (!d.isNull) return recordDiagnostic(engine, d.get);
 	fail(engine);
 	return false;
 }

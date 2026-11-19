@@ -41,6 +41,7 @@ static import ecrs.context;
 static import ecrs.relation;
 static import ecrs.schedules;
 
+static import doir.core.diagnostics;
 static import doir.core.components.ast;
 static import doir.components.source;
 static import doir.core.positions;
@@ -49,6 +50,7 @@ static import doir.query;
 static import doir.names;
 static import doir.schedules;
 static import doir.source;
+static import doir.core.limits;
 static import doir.core.strings;
 static import doir.core.syntax.parser;
 
@@ -403,7 +405,7 @@ private EntityId resolve(ref doir.query.QueryEngine engine, EntityId from, const
 	size_t climbed = 0;
 	for (EntityId at = from; at != invalidEntity;) {
 		// Parents nest no deeper than the parser builds, so a longer climb is a cycle of parents (WF-Par).
-		assert(++climbed <= doir.core.syntax.parser.maxNesting + 2, "doir.checks: a chain of parents deeper than any parse, or a cycle (WF-Par)");
+		assert(++climbed <= doir.core.limits.maxNesting + 2, "doir.checks: a chain of parents deeper than any parse, or a cycle (WF-Par)");
 		auto flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, at);
 		immutable scope_ = ecrs.context.hasComponent!(doir.components.source.InFile)(*store, at) || (flags !is null && (flags.flags & doir.core.components.ast.Flags.Namespace));
 		if (scope_) {
@@ -453,7 +455,7 @@ struct BlockOrder {
 
 // Reports an error at `subject`, joining its message and hint from pieces and freeing them; a refused join fails the running queries.
 // False on refusal.
-private bool reportJoined(ref doir.query.QueryEngine engine, EntityId subject, std.typecons.Nullable!(char*) message, std.typecons.Nullable!(char*) hint, const(doir.query.Related)[] related = null) {
+private bool reportJoined(ref doir.query.QueryEngine engine, EntityId subject, std.typecons.Nullable!(char*) message, std.typecons.Nullable!(char*) hint, const(doir.core.diagnostics.Related)[] related = null) {
 	assert(subject != invalidEntity, "doir.checks: reporting at no declaration");
 	scope(exit) {
 		fp.string.free(message.get(null));
@@ -477,14 +479,14 @@ private bool checkOrder(ref doir.query.QueryEngine engine, const(Decl)[] decls, 
 		if (j != fp.pointer.notFound) {
 			if (j <= i || !decls[j].isValue) return true;
 			const name = nameText(engine, id);
-			const doir.query.Related[1] bound = [doir.query.Related([decls[j].e], "it gets its value here, after it is used")];
+			const doir.core.diagnostics.Related[1] bound = [doir.core.diagnostics.Related([decls[j].e], "it gets its value here, after it is used")];
 			passed = false;
 			return reportJoined(engine, d.e, fp.string.joined("WF-Order: '", name, "' is used before the declaration that gives it a value"), fp.string.joined("a block runs from top to bottom, so move the declaration of '", name, "' above this statement"), bound[]);
 		}
 		immutable k = indexOf(outer, id);
 		if (k == fp.pointer.notFound || !outer[k].isValue || k <= context.deadline) return true;
 		const name = nameText(engine, id);
-		const doir.query.Related[1] bound = [doir.query.Related([outer[k].e], inNamespace ? "it gets its value here, after the namespace" : "it gets its value here, after the block runs")];
+		const doir.core.diagnostics.Related[1] bound = [doir.core.diagnostics.Related([outer[k].e], inNamespace ? "it gets its value here, after the namespace" : "it gets its value here, after the block runs")];
 		passed = false;
 		return reportJoined(engine, d.e,
 			fp.string.joined("WF-Order: '", name, inNamespace ? "' is used in a namespace before the enclosing block gives it a value" : "' is used in a block that runs before the enclosing block gives it a value"),
@@ -525,7 +527,7 @@ struct BlockChecks {
 		EntityId root = block;
 		size_t climbed = 0;
 		while (!ecrs.context.hasComponent!(doir.components.source.InFile)(*store, root)) {
-			assert(++climbed <= doir.core.syntax.parser.maxNesting + 2, "doir.checks: a chain of parents deeper than any parse, or a cycle (WF-Par)");
+			assert(++climbed <= doir.core.limits.maxNesting + 2, "doir.checks: a chain of parents deeper than any parse, or a cycle (WF-Par)");
 			auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, root);
 			if (parent is null) break;
 			root = parent.parent;
@@ -608,7 +610,7 @@ struct BlockChecks {
 				foreach (ref c; levelCalls) {
 					if (callee != c.callee) continue;
 					passed = false;
-					const doir.query.Related[1] enclosing = [doir.query.Related([block], "this block or function body encloses the call; only a file root or namespace is read without running it")];
+					const doir.core.diagnostics.Related[1] enclosing = [doir.core.diagnostics.Related([block], "this block or function body encloses the call; only a file root or namespace is read without running it")];
 					if (!reportJoined(engine, d.e, fp.string.joined(c.rule, ": '", callee, "' is called where the compiler cannot find it without running code"), fp.string.joined("the levels are read from the source before anything runs, so move this call to the file root or into a namespace"), enclosing[])) return false;
 				}
 			}
@@ -620,7 +622,7 @@ struct BlockChecks {
 					if (!doir.query.report(engine, d.e, diagnose.Kind.error, "B-Tail: this tail call is outside every function body, so it has nothing to return from", "move it into a function body, or drop `tail` to make it a plain call")) return false;
 				} else if (i + 1 < decls.length) {
 					passed = false;
-					const doir.query.Related[1] after = [doir.query.Related([decls[i + 1].e], "this statement follows the tail call, so it never runs")];
+					const doir.core.diagnostics.Related[1] after = [doir.core.diagnostics.Related([decls[i + 1].e], "this statement follows the tail call, so it never runs")];
 					if (!doir.query.report(engine, d.e, diagnose.Kind.error, "B-Tail: this tail call ends its block, but statements follow it", "make the tail call the block's last statement, or drop `tail` to make it a plain call", after[])) return false;
 				}
 			}

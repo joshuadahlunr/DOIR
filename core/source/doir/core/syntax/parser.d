@@ -33,6 +33,7 @@ version(unittest) static import bc.platform;
 static import diagnose;
 static import ecrs.context;
 
+static import doir.core.limits;
 static import doir.core.strings;
 static import doir.core.builders;
 static import doir.core.components.ast;
@@ -58,9 +59,6 @@ enum uint noBlock = noToken;
 
 /// `SyntaxError.declaration` for an error outside every declaration.
 enum uint outsideDeclaration = noToken;
-
-/// How deeply blocks and function types may nest before the parser reports it rather than recurse further: the minimum `IL-Nest` sets.
-enum uint maxNesting = 256;
 
 /// One parsed declaration: where its tokens are, the records of the declarations nested in its block, and its hash.
 struct Record {
@@ -99,7 +97,7 @@ struct SyntaxError {
 	/// What went wrong.
 	enum Kind : ubyte {
 		syntax, /// No rule matched; `token` is where the parse got furthest.
-		nesting, /// Blocks or function types nest deeper than `maxNesting`.
+		nesting, /// Blocks or function types nest deeper than `doir.core.limits.maxNesting`.
 		language, /// A `language` block, which no frontend handles (`I-Language`); `token` is its name.
 		literal, /// A constant the reference cannot represent; `message` says why.
 	}
@@ -382,7 +380,7 @@ char* hint(ref const Syntax syntax, const(char)[] source, SyntaxError error) {
 			if (open != fp.pointer.notFound) return fp.string.joined("insert `", source[open] == '{' ? "}" : ")", "` here to close the `", source[open .. open + 1], "` left open").get(null);
 			return expectedHint(error.expected);
 		case SyntaxError.Kind.nesting:
-			return fp.string.format("move some of these blocks or function types into declarations of their own; at most %u may nest", maxNesting).get(null);
+			return fp.string.format("move some of these blocks or function types into declarations of their own; at most %u may nest", doir.core.limits.maxNesting).get(null);
 		case SyntaxError.Kind.language:
 			return fp.string.clone("remove this block, or rewrite it in DOIR").get(null);
 		case SyntaxError.Kind.literal:
@@ -803,12 +801,12 @@ private uint lastEnd(ref Parser parser, size_t from) {
 }
 
 private bool enter(ref Parser parser) {
-	if (parser.depth >= maxNesting) {
+	if (parser.depth >= doir.core.limits.maxNesting) {
 		parser.tooDeep = true;
 		return false;
 	}
 	++parser.depth;
-	assert(parser.depth <= maxNesting, "doir.core.syntax.parser: nested past maxNesting (IL-Nest)");
+	assert(parser.depth <= doir.core.limits.maxNesting, "doir.core.syntax.parser: nested past doir.core.limits.maxNesting (IL-Nest)");
 	return true;
 }
 
@@ -1525,7 +1523,7 @@ private void statement(ref Parser parser) {
 
 /// Lexes and parses `source` into `out_`, which must be empty: a record for every declaration that parses, in preorder, and the syntax errors in the rest, each failed declaration skipped to the next terminator at its brace depth so its siblings still parse.
 /// Reads nothing but `source`.
-/// `depth` is how many blocks enclose `source`, when it is one declaration cut from a file, so `maxNesting` counts them.
+/// `depth` is how many blocks enclose `source`, when it is one declaration cut from a file, so `doir.core.limits.maxNesting` counts them.
 ///
 /// Returns false if allocation fails, leaving `out_` empty.
 ///
@@ -1773,7 +1771,6 @@ version(unittest) {
 }
 
 unittest { // skimming: records in preorder, hashes that ignore trivia, and recovery
-	static assert(maxNesting >= 256, "IL-Nest: an implementation accepts at least 256 nested blocks and function types");
 	Syntax a, b;
 	scope(exit) { free(a); free(b); }
 
@@ -1854,7 +1851,7 @@ unittest { // skimming: records in preorder, hashes that ignore trivia, and reco
 	// Too deep a nesting is reported rather than overflowing the stack.
 	char* deep = null;
 	scope(exit) fp.string.free(deep);
-	foreach (i; 0 .. maxNesting + 1) assert(fp.string.concatenate(deep, "x : T = {\n"));
+	foreach (i; 0 .. doir.core.limits.maxNesting + 1) assert(fp.string.concatenate(deep, "x : T = {\n"));
 	Syntax h;
 	scope(exit) free(h);
 	assert(skim(fp.string.slice(deep), h) && fp.dynarray.length(h.errors) >= 1 && h.errors[0].kind == SyntaxError.Kind.nesting);

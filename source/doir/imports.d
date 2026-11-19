@@ -33,6 +33,7 @@ static import diagnose;
 static import ecrs.context;
 static import ecrs.relation;
 
+static import doir.core.diagnostics;
 static import doir.core.strings;
 static import doir.core.builders;
 static import doir.core.components.ast;
@@ -120,7 +121,7 @@ EntityId findImported(ref doir.query.QueryEngine engine, EntityId block, EntityI
 				continue;
 			if (found == invalidEntity) found = e;
 			else if (found != e) {
-				immutable doir.query.Related[1] first = [doir.query.Related([found], "first made visible here")];
+				immutable doir.core.diagnostics.Related[1] first = [doir.core.diagnostics.Related([found], "first made visible here")];
 				cast(void) doir.query.report(engine, e, diagnose.Kind.error, "WF-Unique: two imports make the same name visible", "rename or stop exporting one of the two, or drop one of the imports", first[]); // a refusal fails the running queries or sets engine.refused
 			}
 		}

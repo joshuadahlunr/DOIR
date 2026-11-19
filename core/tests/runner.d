@@ -3,9 +3,11 @@
 module runner;
 
 private alias modules = imported!"std.meta".AliasSeq!(
+	"doir.core.limits",
 	"doir.core.strings",
 	"doir.core.positions",
 	"doir.core.logs",
+	"doir.core.diagnostics",
 	"doir.core.testing",
 	"doir.core.syntax.lexer",
 	"doir.core.syntax.parser",
@@ -15,6 +17,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"doir.core.components.effects",
 	"doir.core.builders",
 	"doir.core.parse",
+	"doir.core.evaluation",
 );
 
 private int runEveryTest() {

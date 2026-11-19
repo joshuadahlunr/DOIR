@@ -54,6 +54,8 @@ static import ecrs.schedules;
 static import ecrs.storage;
 static import ecrs.tree;
 
+static import doir.core.diagnostics;
+static import doir.core.limits;
 static import doir.core.strings;
 static import doir.core.components.ast;
 static import doir.components.query;
@@ -115,7 +117,7 @@ EntityId addFile(ref doir.query.QueryEngine engine, ref doir.core.strings.String
 }
 
 /// A file's declarations as a tree for `fp.tree`: a block's children are its `Block` entries, each naming it as its `Parent` (`WF-Par`).
-/// Its depth bound is that of every tree a commit builds, `doir.core.syntax.parser.maxNesting` blocks below the root (`IL-Nest`).
+/// Its depth bound is that of every tree a commit builds, `doir.core.limits.maxNesting` blocks below the root (`IL-Nest`).
 ///
 /// Examples:
 /// ---
@@ -129,7 +131,7 @@ EntityId addFile(ref doir.query.QueryEngine engine, ref doir.core.strings.String
 /// cast(void) doir.core.builders.pushDeclaration(root, doir.core.strings.unnamed);
 /// assert(fp.tree.count(BlockTree(&store), root.block).get == 2 && fp.tree.validate(BlockTree(&store), root.block));
 /// ---
-alias BlockTree = ecrs.tree.View!(doir.core.components.ast.Block, doir.core.syntax.parser.maxNesting + 2, doir.core.components.ast.Parent);
+alias BlockTree = ecrs.tree.View!(doir.core.components.ast.Block, doir.core.limits.maxNesting + 2, doir.core.components.ast.Parent);
 
 /// `file`'s root block, or `invalidEntity` before its first commit.
 ///
@@ -1573,7 +1575,7 @@ private bool enclosing(ref ecrs.context.Context store, EntityId root, size_t sta
 	EntityId parent = root;
 	size_t base = 0;
 	for (;;) {
-		assert(fp.dynarray.length(chain) <= doir.core.syntax.parser.maxNesting, "doir.source: a chain of blocks deeper than maxNesting (IL-Nest)");
+		assert(fp.dynarray.length(chain) <= doir.core.limits.maxNesting, "doir.source: a chain of blocks deeper than maxNesting (IL-Nest)");
 		auto entries = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(store, parent).related);
 		immutable after = fp.algorithms.lowerBound!((entry, key) => base + ecrs.context.getComponent!(doir.core.components.source.SourceSpan)(store, entry).offset <= key)(entries, start);
 		if (after == 0) return true;
@@ -1844,7 +1846,7 @@ version(unittest) {
 	// Whether `a`, in `engine`'s store, and `b`, in `other`, hold the same declarations, each with the same parsed components and span.
 	// bounded: the nesting the skim allows (IL-Nest)
 	private bool sameDeclarations(ref ecrs.context.Context store, EntityId a, ref ecrs.context.Context other, EntityId b, size_t depth = 0) {
-		assert(depth <= doir.core.syntax.parser.maxNesting + 1, "doir.source: comparing trees deeper than the skim allows (IL-Nest)");
+		assert(depth <= doir.core.limits.maxNesting + 1, "doir.source: comparing trees deeper than the skim allows (IL-Nest)");
 		static foreach (C; imported!"std.meta".AliasSeq!(doir.core.components.ast.Name, doir.core.components.source.SourceSpan, doir.core.components.ast.Flags, doir.core.components.ast.ConstantVal, doir.core.components.ast.LookupTypeOf, doir.core.components.ast.LookupValue, doir.core.components.ast.LookupCall, doir.core.components.ast.LookupFunctionInputs, doir.core.components.ast.LookupAlias, doir.core.components.source.SourceAnnotation, doir.core.components.source.LexicalPosition)) {{
 			auto x = ecrs.context.findComponent!C(store, a), y = ecrs.context.findComponent!C(other, b);
 			if ((x is null) != (y is null) || (x !is null && !fp.lifecycle.equal(*x, *y))) return false;
@@ -2217,7 +2219,7 @@ unittest { // diagnostics: syntax errors at their position, query diagnostics at
 	// The hint is drawn at the subject, and each related entity gets an annotation, naming its file when it is another.
 	immutable root = rootOf(engine, file);
 	immutable a = named(engine, strings, root, "a"), c = named(engine, strings, root, "c");
-	immutable doir.query.Related[1] toC = [doir.query.Related([c], "c is involved")], toA = [doir.query.Related([a], "a is involved")];
+	immutable doir.core.diagnostics.Related[1] toC = [doir.core.diagnostics.Related([c], "c is involved")], toA = [doir.core.diagnostics.Related([a], "a is involved")];
 	assert(doir.query.report(engine, a, diagnose.Kind.warning, "about a", "fix a", toC[]));
 	const aboutA = &manager.diagnostics[1];
 	assert(aboutA.location.start == diagnose.LineColumn(1, 1) && aboutA.location.end == diagnose.LineColumn(1, 10) && aboutA.note is null);
