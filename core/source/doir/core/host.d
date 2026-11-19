@@ -26,6 +26,7 @@ static import doir.core.positions;
 static import doir.core.strings;
 static import doir.core.evaluation;
 static import doir.core.modifiers;
+static import doir.core.primitives;
 static import doir.core.types;
 static import doir.core.components.ast;
 static import doir.core.components.source;
@@ -47,8 +48,8 @@ enum HookResult : int {
 	pending, /// It needs what the core does not do yet.
 }
 
-/// A hook: `host` is the `doir.core.evaluation.Evaluation` folding the call, `site` the declaration it is folded for, `prototype` the hook's declaration, and `arguments` the call's written arguments.
-alias Hook = extern(C) HookResult function(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) @nogc nothrow;
+/// A hook: `host` is the `doir.core.evaluation.Evaluation` folding the call, `site` the declaration it is folded for, `call` the declaration holding the call, `prototype` the hook's declaration, and `arguments` the call's written arguments.
+alias Hook = extern(C) HookResult function(void* host, EntityId site, EntityId call, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) @nogc nothrow;
 
 /// One entry of the table: a hook's name, its path below `std`, and its implementation.
 struct Entry {
@@ -113,14 +114,14 @@ private const(Comptime)[] argumentsOf(const(Comptime)* arguments, size_t count) 
 // --- reflection --------------------------------------------------------------
 
 // meta.entity_of and meta.from_entity: a binding's entity is the binding, and an entity stands for the binding it names.
-private extern(C) HookResult identity(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
+private extern(C) HookResult identity(void* host, EntityId site, EntityId call, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
 	auto given = argumentsOf(arguments, count);
 	if (given.length != 1 || given[0].kind != ComptimeKind.entity) return HookResult.pending;
 	return answer(result, given[0]);
 }
 
 // meta.type_of: the type a binding is declared with.
-private extern(C) HookResult typeOfHook(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
+private extern(C) HookResult typeOfHook(void* host, EntityId site, EntityId call, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
 	auto evaluation = &evaluationOf(host);
 	auto given = argumentsOf(arguments, count);
 	if (given.length != 1 || given[0].kind != ComptimeKind.entity) return HookResult.pending;
@@ -153,22 +154,12 @@ private HookResult construct(void* host, EntityId site, EntityId prototype, cons
 }
 
 // wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult pointerHook(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
-	return construct(host, site, prototype, argumentsOf(arguments, count), false, doir.core.components.ast.ReservedUnique.structural, result);
-}
-
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult arrayHook(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
-	return construct(host, site, prototype, argumentsOf(arguments, count), true, doir.core.components.ast.ReservedUnique.structural, result);
-}
-
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult functionPointerHook(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
-	return construct(host, site, prototype, argumentsOf(arguments, count), false, doir.core.components.ast.ReservedUnique.functionPointer, result);
+private extern(C) HookResult constructHook(bool array, size_t unique)(void* host, EntityId site, EntityId call, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
+	return construct(host, site, prototype, argumentsOf(arguments, count), array, unique, result);
 }
 
 // meta.types.distinct_copy: a new type with the argument's layout, pointee, flags and fields, and a fresh discriminator (M-Distinct).
-private extern(C) HookResult distinctCopy(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
+private extern(C) HookResult distinctCopy(void* host, EntityId site, EntityId call, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
 	auto evaluation = &evaluationOf(host);
 	auto store = evaluation.store;
 	immutable t = typeArgument(*evaluation, site, argumentsOf(arguments, count), 0);
@@ -204,48 +195,8 @@ private HookResult modify(void* host, EntityId site, const(Comptime)[] given, ui
 }
 
 // wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult alwaysComptime(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
-	return modify(host, site, argumentsOf(arguments, count), doir.core.components.ast.Flags.AlwaysComptime, result);
-}
-
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult neverComptime(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
-	return modify(host, site, argumentsOf(arguments, count), doir.core.components.ast.Flags.NeverComptime, result);
-}
-
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult shareBody(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
-	return modify(host, site, argumentsOf(arguments, count), doir.core.components.ast.Flags.SharedBody, result);
-}
-
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult unionHook(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
-	return modify(host, site, argumentsOf(arguments, count), doir.core.components.ast.Flags.Union, result);
-}
-
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult packedHook(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
-	return modify(host, site, argumentsOf(arguments, count), doir.core.components.ast.Flags.Packed, result);
-}
-
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult readOnly(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
-	return modify(host, site, argumentsOf(arguments, count), doir.core.components.ast.Flags.ReadOnly, result);
-}
-
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult alwaysInline(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
-	return modify(host, site, argumentsOf(arguments, count), doir.core.components.ast.Flags.Inline, result);
-}
-
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult neverInline(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
-	return modify(host, site, argumentsOf(arguments, count), doir.core.components.ast.Flags.NeverInline, result);
-}
-
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult flatten(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
-	return modify(host, site, argumentsOf(arguments, count), doir.core.components.ast.Flags.Flatten, result);
+private extern(C) HookResult modifyHook(uint flag)(void* host, EntityId site, EntityId call, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
+	return modify(host, site, argumentsOf(arguments, count), flag, result);
 }
 
 
@@ -296,40 +247,12 @@ private HookResult ask(void* host, EntityId site, const(Comptime)[] given, Query
 }
 
 // wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult sizeBits(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) { return ask(host, site, argumentsOf(arguments, count), Query.size, result); }
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult alignBits(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) { return ask(host, site, argumentsOf(arguments, count), Query.alignment, result); }
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult strideBits(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) { return ask(host, site, argumentsOf(arguments, count), Query.stride, result); }
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult isType(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) { return ask(host, site, argumentsOf(arguments, count), Query.isType, result); }
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult isPointer(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) { return ask(host, site, argumentsOf(arguments, count), Query.isPointer, result); }
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult isArray(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) { return ask(host, site, argumentsOf(arguments, count), Query.isArray, result); }
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult hasFields(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) { return ask(host, site, argumentsOf(arguments, count), Query.hasFields, result); }
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult isUnion(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) { return ask(host, site, argumentsOf(arguments, count), Query.isUnion, result); }
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult isPacked(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) { return ask(host, site, argumentsOf(arguments, count), Query.isPacked, result); }
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult pointedTo(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) { return ask(host, site, argumentsOf(arguments, count), Query.pointee, result); }
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult arrayLength(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) { return ask(host, site, argumentsOf(arguments, count), Query.length, result); }
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult fieldCount(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) { return ask(host, site, argumentsOf(arguments, count), Query.fieldCount, result); }
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult isInteger(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) { return ask(host, site, argumentsOf(arguments, count), Query.isInteger, result); }
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult isFloat(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) { return ask(host, site, argumentsOf(arguments, count), Query.isFloat, result); }
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult isSigned(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) { return ask(host, site, argumentsOf(arguments, count), Query.isSigned, result); }
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult isUnsigned(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) { return ask(host, site, argumentsOf(arguments, count), Query.isUnsigned, result); }
+private extern(C) HookResult askHook(Query query)(void* host, EntityId site, EntityId call, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
+	return ask(host, site, argumentsOf(arguments, count), query, result);
+}
 
 // meta.types.is_same_type: whether two types are one under S-Struct.
-private extern(C) HookResult isSameType(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
+private extern(C) HookResult isSameType(void* host, EntityId site, EntityId call, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
 	auto evaluation = &evaluationOf(host);
 	auto given = argumentsOf(arguments, count);
 	immutable a = typeArgument(*evaluation, site, given, 0);
@@ -342,7 +265,7 @@ private extern(C) HookResult isSameType(void* host, EntityId site, EntityId prot
 }
 
 // meta.types.field_offset_bits: a field's offset in its aggregate, read at `site` (S-Field).
-private extern(C) HookResult fieldOffset(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
+private extern(C) HookResult fieldOffset(void* host, EntityId site, EntityId call, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
 	auto evaluation = &evaluationOf(host);
 	auto given = argumentsOf(arguments, count);
 	immutable t = typeArgument(*evaluation, site, given, 0);
@@ -365,7 +288,7 @@ private extern(C) HookResult fieldOffset(void* host, EntityId site, EntityId pro
 enum assertionHint = "the condition is false when it is checked at comptime; correct the condition, or what it reads";
 
 // diagnostics.assert: a comptime condition of 0 is a compile error naming the message, 1 nothing (DG-Assert).
-private extern(C) HookResult assertHook(void* host, EntityId site, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
+private extern(C) HookResult assertHook(void* host, EntityId site, EntityId call, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
 	auto evaluation = &evaluationOf(host);
 	auto given = argumentsOf(arguments, count);
 	if (given.length != 2 || given[0].kind != ComptimeKind.integer || given[1].kind != ComptimeKind.bytes || evaluation.strings is null) return HookResult.pending;
@@ -382,19 +305,161 @@ private extern(C) HookResult assertHook(void* host, EntityId site, EntityId prot
 }
 
 
-/// The core's table: the hooks over the store and its types, at the revision of `reference/host.doir` it implements.
+
+// --- machine primitives ------------------------------------------------------
+
+/// How to fix an operation undefined at comptime (`N-Undefined`, `C-Interpret`).
+enum undefinedHint = "check the operands before the operation; dividing by zero and shifting by at least the width are undefined, and a comptime evaluation that meets one does not compile";
+
+// Which operands a primitive takes.
+private enum Family : ubyte { integer, float_, overflow }
+
+// The number type of `t`: its width and whether it is signed or a float; invalid width 0 if it is no base type.
+private doir.core.primitives.Number numberOf(ref doir.core.evaluation.Evaluation evaluation, EntityId t) {
+	auto layout = doir.core.types.layoutOf(evaluation, t);
+	if (layout.isNull || doir.core.types.shapeOf(*evaluation.store, t) != doir.core.types.Shape.base || layout.get.size == 0 || layout.get.size > 64) return doir.core.primitives.Number.init;
+	immutable flags = doir.core.types.flagsAt(evaluation, t, doir.core.positions.end);
+	return doir.core.primitives.Number(layout.get.size, (flags & doir.core.components.ast.Flags.Signed) != 0, (flags & doir.core.components.ast.Flags.Float) != 0);
+}
+
+// The type `prototype` returns, through its aliases: what a comparison's 0 or 1 is.
+private EntityId returnTypeOf(ref doir.core.evaluation.Evaluation evaluation, EntityId prototype) {
+	auto store = evaluation.store;
+	auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, prototype);
+	if (type is null) return invalidEntity;
+	immutable functionType = doir.core.types.demandThrough(evaluation, type.type);
+	auto returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*store, functionType);
+	if (returned is null) return invalidEntity;
+	return doir.core.types.demandThrough(evaluation, returned.type);
+}
+
+// Runs `operation` on the call's operands, of the type the first carries (C-Interpret); an undefined one is reported at `site`.
+private HookResult primitive(void* host, EntityId site, EntityId prototype, const(Comptime)[] given, doir.core.primitives.Operation operation, Family family, Comptime* result) {
+	auto evaluation = &evaluationOf(host);
+	if (given.length == 0 || given.length > 2) return HookResult.pending;
+	foreach (ref g; given)
+		if ((g.kind != ComptimeKind.integer && g.kind != ComptimeKind.float_) || g.entity == invalidEntity) return HookResult.pending;
+	immutable type = given[0].entity;
+	immutable number = numberOf(*evaluation, type);
+	if (number.width == 0 || (family == Family.float_) != number.float_) return HookResult.pending;
+	immutable b = given.length == 2 ? given[1].bits : 0;
+	immutable answer = family == Family.overflow ? doir.core.primitives.wouldOverflow(operation, number, given[0].bits, b) : doir.core.primitives.evaluate(operation, number, given[0].bits, b);
+	final switch (answer.status) {
+		case doir.core.primitives.Status.unsupported: return HookResult.pending;
+		case doir.core.primitives.Status.undefined:
+			cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "N-Undefined: this comptime evaluation meets an undefined operation, a division by zero or a shift by at least the width", undefinedHint); // a refusal sets `refused`
+			return HookResult.failed;
+		case doir.core.primitives.Status.defined: break;
+	}
+	immutable compares = family == Family.overflow || (operation >= doir.core.primitives.Operation.isEqual && operation <= doir.core.primitives.Operation.isPositive);
+	immutable resultType = compares ? returnTypeOf(*evaluation, prototype) : type;
+	if (resultType == invalidEntity) return HookResult.pending;
+	*result = Comptime([resultType], answer.bits, number.float_ && !compares ? ComptimeKind.float_ : ComptimeKind.integer);
+	return HookResult.done;
+}
+
+// numbers.widen, truncate and float_convert: the operand as the type the call's destination declares (N-Convert, N-FloatConvert).
+private HookResult conversion(void* host, EntityId site, EntityId call, const(Comptime)[] given, bool float_, Comptime* result) {
+	auto evaluation = &evaluationOf(host);
+	auto store = evaluation.store;
+	if (given.length != 1 || (given[0].kind != ComptimeKind.integer && given[0].kind != ComptimeKind.float_) || given[0].entity == invalidEntity) return HookResult.pending;
+	auto destination = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, call);
+	if (destination is null) return HookResult.pending;
+	immutable to = doir.core.types.demandThrough(*evaluation, destination.type);
+	immutable from = numberOf(*evaluation, given[0].entity), into = numberOf(*evaluation, to);
+	if (from.width == 0 || into.width == 0 || (!float_ && (from.float_ || into.float_))) return HookResult.pending;
+	immutable answer = doir.core.primitives.convert(from, into, given[0].bits);
+	if (answer.status == doir.core.primitives.Status.unsupported) return HookResult.pending;
+	if (answer.status == doir.core.primitives.Status.undefined) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "N-FloatConvert: this comptime conversion gives a value the destination's type cannot hold", "convert a value that fits the destination's type, or widen the destination"); // a refusal sets `refused`
+		return HookResult.failed;
+	}
+	*result = Comptime([to], answer.bits, into.float_ ? ComptimeKind.float_ : ComptimeKind.integer);
+	return HookResult.done;
+}
+
+// wrapper: a table entry, which a host calls through a C function pointer
+private extern(C) HookResult convertHook(bool float_)(void* host, EntityId site, EntityId call, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
+	return conversion(host, site, call, argumentsOf(arguments, count), float_, result);
+}
+
+// wrapper: a table entry, which a host calls through a C function pointer
+private extern(C) HookResult primitiveHook(doir.core.primitives.Operation operation, Family family)(void* host, EntityId site, EntityId call, EntityId prototype, const(Comptime)* arguments, size_t count, Comptime* result) {
+	return primitive(host, site, prototype, argumentsOf(arguments, count), operation, family, result);
+}
+
+/// The core's table: the hooks over the store and its types and the machine primitives' comptime bodies (`C-Interpret`), at the revision of `reference/host.doir` it implements.
 static immutable Entry[] entries = [
 	Entry("meta.entity_of", &identity), Entry("meta.from_entity", &identity), Entry("meta.type_of", &typeOfHook),
-	Entry("meta.types.is_type", &isType), Entry("meta.types.array", &arrayHook), Entry("meta.types.pointer", &pointerHook), Entry("meta.types.function_pointer", &functionPointerHook),
-	Entry("meta.types.always_comptime", &alwaysComptime), Entry("meta.types.never_comptime", &neverComptime), Entry("meta.types.share_body_across_values", &shareBody),
-	Entry("meta.types.union", &unionHook), Entry("meta.types.packed", &packedHook), Entry("meta.types.distinct_copy", &distinctCopy),
-	Entry("meta.types.size_bits", &sizeBits), Entry("meta.types.align_bits", &alignBits), Entry("meta.types.stride_bits", &strideBits),
-	Entry("meta.types.is_same_type", &isSameType), Entry("meta.types.is_pointer", &isPointer), Entry("meta.types.is_array", &isArray), Entry("meta.types.has_fields", &hasFields),
-	Entry("meta.types.is_union", &isUnion), Entry("meta.types.is_packed", &isPacked), Entry("meta.types.pointed_to_type", &pointedTo), Entry("meta.types.element", &pointedTo),
-	Entry("meta.types.array_length", &arrayLength), Entry("meta.types.field_count", &fieldCount), Entry("meta.types.field_offset_bits", &fieldOffset),
-	Entry("meta.numbers.is_integer", &isInteger), Entry("meta.numbers.is_float", &isFloat), Entry("meta.numbers.is_signed", &isSigned), Entry("meta.numbers.is_unsigned", &isUnsigned),
-	Entry("meta.functions.always_inline", &alwaysInline), Entry("meta.functions.never_inline", &neverInline), Entry("meta.functions.always_inline_recursively", &flatten),
-	Entry("pointers.read_only", &readOnly), Entry("diagnostics.assert", &assertHook),
+	Entry("meta.types.is_type", &askHook!(Query.isType)),
+	Entry("meta.types.array", &constructHook!(true, doir.core.components.ast.ReservedUnique.structural)),
+	Entry("meta.types.pointer", &constructHook!(false, doir.core.components.ast.ReservedUnique.structural)),
+	Entry("meta.types.function_pointer", &constructHook!(false, doir.core.components.ast.ReservedUnique.functionPointer)),
+	Entry("meta.types.always_comptime", &modifyHook!(doir.core.components.ast.Flags.AlwaysComptime)),
+	Entry("meta.types.never_comptime", &modifyHook!(doir.core.components.ast.Flags.NeverComptime)),
+	Entry("meta.types.share_body_across_values", &modifyHook!(doir.core.components.ast.Flags.SharedBody)),
+	Entry("meta.types.union", &modifyHook!(doir.core.components.ast.Flags.Union)),
+	Entry("meta.types.packed", &modifyHook!(doir.core.components.ast.Flags.Packed)),
+	Entry("meta.types.distinct_copy", &distinctCopy),
+	Entry("meta.types.size_bits", &askHook!(Query.size)), Entry("meta.types.align_bits", &askHook!(Query.alignment)), Entry("meta.types.stride_bits", &askHook!(Query.stride)),
+	Entry("meta.types.is_same_type", &isSameType), Entry("meta.types.is_pointer", &askHook!(Query.isPointer)), Entry("meta.types.is_array", &askHook!(Query.isArray)), Entry("meta.types.has_fields", &askHook!(Query.hasFields)),
+	Entry("meta.types.is_union", &askHook!(Query.isUnion)), Entry("meta.types.is_packed", &askHook!(Query.isPacked)), Entry("meta.types.pointed_to_type", &askHook!(Query.pointee)), Entry("meta.types.element", &askHook!(Query.pointee)),
+	Entry("meta.types.array_length", &askHook!(Query.length)), Entry("meta.types.field_count", &askHook!(Query.fieldCount)), Entry("meta.types.field_offset_bits", &fieldOffset),
+	Entry("meta.numbers.is_integer", &askHook!(Query.isInteger)), Entry("meta.numbers.is_float", &askHook!(Query.isFloat)), Entry("meta.numbers.is_signed", &askHook!(Query.isSigned)), Entry("meta.numbers.is_unsigned", &askHook!(Query.isUnsigned)),
+	Entry("meta.functions.always_inline", &modifyHook!(doir.core.components.ast.Flags.Inline)),
+	Entry("meta.functions.never_inline", &modifyHook!(doir.core.components.ast.Flags.NeverInline)),
+	Entry("meta.functions.always_inline_recursively", &modifyHook!(doir.core.components.ast.Flags.Flatten)),
+	Entry("pointers.read_only", &modifyHook!(doir.core.components.ast.Flags.ReadOnly)),
+	Entry("diagnostics.assert", &assertHook),
+	Entry("numbers.widen", &convertHook!false), Entry("numbers.truncate", &convertHook!false), Entry("numbers.float_convert", &convertHook!true),
+	Entry("integer.is_equal", &primitiveHook!(doir.core.primitives.Operation.isEqual, Family.integer)),
+	Entry("float.is_equal", &primitiveHook!(doir.core.primitives.Operation.isEqual, Family.float_)),
+	Entry("integer.is_not_equal", &primitiveHook!(doir.core.primitives.Operation.isNotEqual, Family.integer)),
+	Entry("float.is_not_equal", &primitiveHook!(doir.core.primitives.Operation.isNotEqual, Family.float_)),
+	Entry("integer.is_less", &primitiveHook!(doir.core.primitives.Operation.isLess, Family.integer)),
+	Entry("float.is_less", &primitiveHook!(doir.core.primitives.Operation.isLess, Family.float_)),
+	Entry("integer.is_less_equal", &primitiveHook!(doir.core.primitives.Operation.isLessEqual, Family.integer)),
+	Entry("float.is_less_equal", &primitiveHook!(doir.core.primitives.Operation.isLessEqual, Family.float_)),
+	Entry("integer.is_greater", &primitiveHook!(doir.core.primitives.Operation.isGreater, Family.integer)),
+	Entry("float.is_greater", &primitiveHook!(doir.core.primitives.Operation.isGreater, Family.float_)),
+	Entry("integer.is_greater_equal", &primitiveHook!(doir.core.primitives.Operation.isGreaterEqual, Family.integer)),
+	Entry("float.is_greater_equal", &primitiveHook!(doir.core.primitives.Operation.isGreaterEqual, Family.float_)),
+	Entry("integer.add", &primitiveHook!(doir.core.primitives.Operation.add, Family.integer)),
+	Entry("float.add", &primitiveHook!(doir.core.primitives.Operation.add, Family.float_)),
+	Entry("integer.subtract", &primitiveHook!(doir.core.primitives.Operation.subtract, Family.integer)),
+	Entry("float.subtract", &primitiveHook!(doir.core.primitives.Operation.subtract, Family.float_)),
+	Entry("integer.divide", &primitiveHook!(doir.core.primitives.Operation.divide, Family.integer)),
+	Entry("float.divide", &primitiveHook!(doir.core.primitives.Operation.divide, Family.float_)),
+	Entry("integer.multiply", &primitiveHook!(doir.core.primitives.Operation.multiply, Family.integer)),
+	Entry("float.multiply", &primitiveHook!(doir.core.primitives.Operation.multiply, Family.float_)),
+	Entry("integer.remainder", &primitiveHook!(doir.core.primitives.Operation.remainder, Family.integer)),
+	Entry("float.remainder", &primitiveHook!(doir.core.primitives.Operation.remainder, Family.float_)),
+	Entry("integer.negate", &primitiveHook!(doir.core.primitives.Operation.negate, Family.integer)),
+	Entry("float.negate", &primitiveHook!(doir.core.primitives.Operation.negate, Family.float_)),
+	Entry("integer.max", &primitiveHook!(doir.core.primitives.Operation.max, Family.integer)),
+	Entry("float.max", &primitiveHook!(doir.core.primitives.Operation.max, Family.float_)),
+	Entry("integer.min", &primitiveHook!(doir.core.primitives.Operation.min, Family.integer)),
+	Entry("float.min", &primitiveHook!(doir.core.primitives.Operation.min, Family.float_)),
+	Entry("integer.is_negative", &primitiveHook!(doir.core.primitives.Operation.isNegative, Family.integer)),
+	Entry("float.is_negative", &primitiveHook!(doir.core.primitives.Operation.isNegative, Family.float_)),
+	Entry("integer.is_positive", &primitiveHook!(doir.core.primitives.Operation.isPositive, Family.integer)),
+	Entry("float.is_positive", &primitiveHook!(doir.core.primitives.Operation.isPositive, Family.float_)),
+	Entry("bitwise_xor", &primitiveHook!(doir.core.primitives.Operation.bitwiseXor, Family.integer)),
+	Entry("bitwise_or", &primitiveHook!(doir.core.primitives.Operation.bitwiseOr, Family.integer)),
+	Entry("bitwise_and", &primitiveHook!(doir.core.primitives.Operation.bitwiseAnd, Family.integer)),
+	Entry("bitwise_not", &primitiveHook!(doir.core.primitives.Operation.bitwiseNot, Family.integer)),
+	Entry("shift_left", &primitiveHook!(doir.core.primitives.Operation.shiftLeft, Family.integer)),
+	Entry("shift_right", &primitiveHook!(doir.core.primitives.Operation.shiftRight, Family.integer)),
+	Entry("logical_not", &primitiveHook!(doir.core.primitives.Operation.logicalNot, Family.integer)),
+	Entry("logical_and", &primitiveHook!(doir.core.primitives.Operation.logicalAnd, Family.integer)),
+	Entry("logical_or", &primitiveHook!(doir.core.primitives.Operation.logicalOr, Family.integer)),
+	Entry("would_overflow.add", &primitiveHook!(doir.core.primitives.Operation.add, Family.overflow)),
+	Entry("would_overflow.subtract", &primitiveHook!(doir.core.primitives.Operation.subtract, Family.overflow)),
+	Entry("would_overflow.multiply", &primitiveHook!(doir.core.primitives.Operation.multiply, Family.overflow)),
+	Entry("would_overflow.divide", &primitiveHook!(doir.core.primitives.Operation.divide, Family.overflow)),
+	Entry("would_overflow.remainder", &primitiveHook!(doir.core.primitives.Operation.remainder, Family.overflow)),
+	Entry("would_overflow.shift_left", &primitiveHook!(doir.core.primitives.Operation.shiftLeft, Family.overflow)),
+	Entry("would_overflow.negate", &primitiveHook!(doir.core.primitives.Operation.negate, Family.overflow)),
 ];
 
 /// The table `doir.core.folding` calls through.

@@ -1,5 +1,6 @@
 /// Folding comptime calls without a comptime host (`roadmap.md` Phase 5, `C-Call`): a call whose arguments are all comptime values is folded where it is declared.
-/// A call of a host hook calls its `HostServices` entry (`H-Hook`, `H-Services`); a call of a function whose body is straight-line, declarations and calls ending in `std.return` with no `B-If`, `B-Loop` or label, is inlined (`C-Inline`): its parameters and declarations are bound in a frame of their own, each folded in order.
+/// A call of a host hook calls its `HostServices` entry (`H-Hook`, `H-Services`), a machine primitive's comptime body among them (`C-Interpret`); a call of a function whose body is straight-line, declarations and calls ending in `std.return` with no runtime `B-If`, `B-Loop` or label, is inlined (`C-Inline`): its parameters and declarations are bound in a frame of their own, each folded in order.
+/// A `std.if` whose condition is a comptime value splices the block it picks (`C-Splice`), which is folded the same way until its `std.block_result`.
 /// A declaration's folded value is its `Comptime`; one that hands back a type or function becomes an alias of it (`A-Bind`).
 /// Anything else, a body with control flow or a call no hook implements, waits for a comptime host (`roadmap.md` Phase 7), and a declaration inside a function body is folded only when that body is, per call.
 /// One fold runs at most `IL-Steps` calls, nested at most `IL-Chain` deep.
@@ -95,10 +96,13 @@ std.typecons.Nullable!Comptime valueOf(ref doir.core.evaluation.Evaluation evalu
 	auto store = evaluation.store;
 	if (auto folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, e)) return typeof(return)(*folded);
 	if (auto literal = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*store, e)) {
+		// A number carries its type, which a primitive reads its width and kind from (C-Interpret).
+		auto declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, e);
+		immutable type = declared is null ? invalidEntity : through(*store, declared.type);
 		final switch (literal.kind) {
 			case doir.core.components.ast.ConstantVal.Kind.integer, doir.core.components.ast.ConstantVal.Kind.negativeInteger:
-				return typeof(return)(Comptime([invalidEntity], literal.integerValue, ComptimeKind.integer));
-			case doir.core.components.ast.ConstantVal.Kind.float_: return typeof(return)(Comptime([invalidEntity], *cast(const(ulong)*) &literal.floatValue, ComptimeKind.float_));
+				return typeof(return)(Comptime([type], literal.integerValue, ComptimeKind.integer));
+			case doir.core.components.ast.ConstantVal.Kind.float_: return typeof(return)(floatLiteral(*store, type, literal.floatValue));
 			case doir.core.components.ast.ConstantVal.Kind.bytes: return typeof(return)(Comptime([invalidEntity], literal.bytesValue.value, ComptimeKind.bytes));
 		}
 	}
@@ -122,6 +126,16 @@ private std.typecons.Nullable!Comptime valueIn(ref doir.core.evaluation.Evaluati
 
 
 // --- what a callee is --------------------------------------------------------
+
+// A float literal's value as the type it is declared with: rounded to binary32 for a 32-bit float (V-Literal).
+private Comptime floatLiteral(ref const ecrs.context.Context store, EntityId type, double value) @trusted {
+	auto definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(store, type);
+	if (definition !is null && definition.size == 32) {
+		float narrowed = cast(float) value;
+		return Comptime([type], *cast(uint*) &narrowed, ComptimeKind.float_);
+	}
+	return Comptime([type], *cast(ulong*) &value, ComptimeKind.float_);
+}
 
 // The path of `e` below std, the name its hook has, written into `buffer`; empty if it is not in std.
 private const(char)[] pathBelowStd(ref doir.core.evaluation.Evaluation evaluation, EntityId e, ref char[256] buffer) {
@@ -164,13 +178,6 @@ private doir.core.host.Hook hookOf(ref doir.core.evaluation.Evaluation evaluatio
 	return doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision);
 }
 
-// Whether `callee` is `std.return`, whose argument is what a body hands back.
-private bool isReturn(ref doir.core.evaluation.Evaluation evaluation, EntityId callee) {
-	char[256] buffer;
-	return pathBelowStd(evaluation, callee, buffer) == "return";
-}
-
-
 // --- folding -----------------------------------------------------------------
 
 // Folds the call `d` holds, at `site`, its arguments read in `frame`; its value goes to `result`.
@@ -200,7 +207,7 @@ private Folding foldCall(ref doir.core.evaluation.Evaluation evaluation, EntityI
 	auto hook = hookOf(evaluation, callee, listed);
 	if (hook !is null) {
 		auto given = fp.dynarray.slice(values);
-		final switch (hook(&evaluation, site, callee, given.ptr, given.length, &result)) {
+		final switch (hook(&evaluation, site, d, callee, given.ptr, given.length, &result)) {
 			case doir.core.host.HookResult.done: return Folding.folded;
 			case doir.core.host.HookResult.failed: return Folding.failed;
 			case doir.core.host.HookResult.pending: return Folding.pending;
@@ -218,8 +225,9 @@ private bool bindParameters(ref doir.core.evaluation.Evaluation evaluation, Enti
 	immutable functionType = through(*store, type.type);
 	if (doir.core.types.shapeOf(*store, functionType) != doir.core.types.Shape.function_) return false;
 	immutable deduced = doir.core.resolution.builtinNamed(evaluation, "deduced_type");
+	auto parameters = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(*store, functionType).related);
 	size_t next = 0;
-	foreach (p; fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(*store, functionType).related)) {
+	foreach (p; parameters) {
 		auto written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, p);
 		if (written !is null && through(*store, written.type) == deduced) continue;
 		if (next >= values.length) return false;
@@ -228,7 +236,71 @@ private bool bindParameters(ref doir.core.evaluation.Evaluation evaluation, Enti
 			return false;
 		}
 	}
+	// A deduced parameter is the type of the number a parameter it types is bound to (D-Deduce).
+	foreach (p; parameters) {
+		auto written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, p);
+		if (written is null || through(*store, written.type) != deduced) continue;
+		foreach (ref b; fp.dynarray.slice(frame.bound)) {
+			auto typed = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, b.e);
+			if (typed is null || typed.type != p || (b.value.kind != ComptimeKind.integer && b.value.kind != ComptimeKind.float_) || b.value.entity == invalidEntity) continue;
+			if (!fp.dynarray.pushBack(frame.bound, Bound(p, Comptime([b.value.entity], 0, ComptimeKind.entity)))) {
+				evaluation.refused = true;
+				return false;
+			}
+			break;
+		}
+	}
 	return next == values.length;
+}
+
+// Folds `entries`, a body's or a spliced block's, in order, until the call of std's `terminator` hands its argument back: `return` for a body, `block_result` for a block (C-Splice).
+// A comptime `std.if` splices the block its condition picks, and a block declaration runs only when spliced.
+// bounded: `IL-Chain`, the depth `inline` asserts
+private Folding runDeclarations(ref doir.core.evaluation.Evaluation evaluation, EntityId site, const(EntityId)[] entries, string terminator, ref Frame frame, size_t depth, ref Comptime result) {
+	auto store = evaluation.store;
+	foreach (e; entries) {
+		// A body's declarations are resolved as declarations; their values are folded here, once per call.
+		doir.core.types.demand(evaluation, e);
+		if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, e)) continue;
+		Comptime value;
+		if (auto call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, e)) {
+			char[256] buffer;
+			const path = pathBelowStd(evaluation, through(*store, call.callee), buffer);
+			auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, e);
+			auto arguments = inputs is null ? null : fp.dynarray.slice(inputs.related);
+			if (path == terminator) {
+				auto handed = arguments.length != 1 ? typeof(valueIn(evaluation, null, e)).init : valueIn(evaluation, &frame, arguments[0]);
+				if (handed.isNull) return Folding.pending;
+				result = handed.get;
+				return Folding.folded;
+			}
+			if (path == "if") {
+				if (arguments.length != 3) return Folding.pending;
+				auto condition = valueIn(evaluation, &frame, arguments[0]);
+				if (condition.isNull || condition.get.kind != ComptimeKind.integer) return Folding.pending;
+				auto chosen = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, condition.get.bits ? arguments[1] : arguments[2]);
+				if (chosen is null) return Folding.pending;
+				if (depth + 1 > evaluation.chainLimit) {
+					cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "IL-Chain: comptime calls nest deeper than IL-Chain allows", depthHint); // a refusal sets `refused`
+					return Folding.failed;
+				}
+				immutable spliced = runDeclarations(evaluation, site, fp.dynarray.slice(chosen.related), "block_result", frame, depth + 1, value);
+				if (spliced != Folding.folded) return spliced;
+			} else {
+				immutable folded = foldCall(evaluation, site, e, &frame, depth, value);
+				if (folded != Folding.folded) return folded;
+			}
+		} else {
+			auto named = valueIn(evaluation, &frame, e);
+			if (named.isNull) return Folding.pending;
+			value = named.get;
+		}
+		if (!fp.dynarray.pushBack(frame.bound, Bound(e, value))) {
+			evaluation.refused = true;
+			return Folding.failed;
+		}
+	}
+	return Folding.pending;
 }
 
 // Inlines `callee`'s straight-line body with its parameters bound to `values`, folding each declaration in order until `std.return` (C-Inline).
@@ -244,32 +316,7 @@ private Folding inline(ref doir.core.evaluation.Evaluation evaluation, EntityId 
 	Frame frame;
 	scope(exit) fp.dynarray.free(frame.bound);
 	if (!bindParameters(evaluation, callee, values, frame)) return evaluation.refused ? Folding.failed : Folding.pending;
-	foreach (e; fp.dynarray.slice(body_.related)) {
-		// A body's declarations are resolved as declarations; their values are folded here, once per call.
-		doir.core.types.demand(evaluation, e);
-		if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, e)) return Folding.pending;
-		Comptime value;
-		if (auto call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, e)) {
-			if (isReturn(evaluation, through(*store, call.callee))) {
-				auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, e);
-				auto handed = inputs is null || fp.dynarray.length(inputs.related) != 1 ? typeof(valueIn(evaluation, null, e)).init : valueIn(evaluation, &frame, inputs.related[0]);
-				if (handed.isNull) return Folding.pending;
-				result = handed.get;
-				return Folding.folded;
-			}
-			immutable folded = foldCall(evaluation, site, e, &frame, depth, value);
-			if (folded != Folding.folded) return folded;
-		} else {
-			auto named = valueIn(evaluation, &frame, e);
-			if (named.isNull) return Folding.pending;
-			value = named.get;
-		}
-		if (!fp.dynarray.pushBack(frame.bound, Bound(e, value))) {
-			evaluation.refused = true;
-			return Folding.failed;
-		}
-	}
-	return Folding.pending;
+	return runDeclarations(evaluation, site, fp.dynarray.slice(body_.related), "return", frame, depth, result);
 }
 
 // Whether `d` is inside a function's body, where it is folded per call rather than where it is declared.
@@ -342,9 +389,11 @@ version(unittest) {
 		~ "\ttypes : namespace = {\n\t\tpointer : (in: type) -> type = {\n\t\t\te : meta.entity = meta.entity_of(in)\n\t\t\tout_entity : meta.entity = meta.types.pointer(e)\n\t\t\tout : type = meta.from_entity(out_entity)\n\t\t\t_ : _ = std.return(out)\n\t\t}\n"
 		~ "\t\tpacked : (in: type) -> type = {\n\t\t\te : meta.entity = meta.entity_of(in)\n\t\t\tout_entity : meta.entity = meta.types.packed(e)\n\t\t\tout : type = meta.from_entity(out_entity)\n\t\t\t_ : _ = std.return(out)\n\t\t}\n"
 		~ "\t\tis_packed : (in: type) -> u1 = {\n\t\t\te : meta.entity = meta.entity_of(in)\n\t\t\tanswer : u1 = meta.types.is_packed(e)\n\t\t\t_ : _ = std.return(answer)\n\t\t}\n"
-		~ "\t\tbranching : (in: type) -> type = {\n\t\t\tchoice : block = {\n\t\t\t}\n\t\t\t_ : _ = std.return(in)\n\t\t}\n"
+		~ "\t\tbranching : (in: type) -> type = {\n\t\t\tchoice : block = {\n\t\t\t\t_ : _ = std.block_result(in)\n\t\t\t}\n\t\t\tflag : u1\n\t\t\tpicked : type = std.if(flag, choice, choice)\n\t\t\t_ : _ = std.return(picked)\n\t\t}\n"
+		~ "\t\tpick : (flag: u1) -> u8 = {\n\t\t\tyes : block = {\n\t\t\t\tone : u8 = 1\n\t\t\t\t_ : _ = std.block_result(one)\n\t\t\t}\n\t\t\tno : block = {\n\t\t\t\tzero : u8 = 0\n\t\t\t\t_ : _ = std.block_result(zero)\n\t\t\t}\n\t\t\tout : u8 = std.if(flag, yes, no)\n\t\t\t_ : _ = std.return(out)\n\t\t}\n"
 		~ "\t\tforever : (in: type) -> type = {\n\t\t\tagain : type = std.types.forever(in)\n\t\t\t_ : _ = std.return(again)\n\t\t}\n\t}\n"
-		~ "\tdiagnostics : namespace = {\n\t\tassert : (condition: u1, message: bytes)\n\t}\n\treturn : (T: deduced type, value: T) -> T\n}\n";
+		~ "\tdiagnostics : namespace = {\n\t\tassert : (condition: u1, message: bytes)\n\t}\n\treturn : (T: deduced type, value: T) -> T\n\tblock_result : (T: deduced type, value: T) -> T\n\tif : (condition: u1, then: block, else: block) -> _\n"
+		~ "\tinteger : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t\tdivide : (T: deduced type, a: T, b: T) -> T\n\t\tis_less : (T: deduced type, a: T, b: T) -> u1\n\t}\n}\n";
 
 	private struct Fixture {
 		ecrs.context.Context store;
@@ -390,7 +439,7 @@ unittest { // hooks and straight-line wrappers fold, the destination aliasing a 
 
 unittest { // a failed comptime assertion names its message; control flow and unimplemented hooks wait for a host; recursion stops at the chain limit
 	Fixture f;
-	setUp(f, "no : std.u1 = 0\nyes : std.u1 = 1\nmessage : std.bytes = \"T-Case: this must fail\"\n_ : std.u1 = std.diagnostics.assert(yes, message)\n_ : std.u1 = std.diagnostics.assert(no, message)\nbranched : type = std.types.branching(std.u8)\nlooped : type = std.types.forever(std.u8)\n");
+	setUp(f, "no : std.u1 = 0\nyes : std.u1 = 1\nmessage : std.bytes = \"T-Case: this must fail\"\n_ : std.u1 = std.diagnostics.assert(yes, message)\n_ : std.u1 = std.diagnostics.assert(no, message)\nbranched : type = std.types.branching(std.u8)\nlooped : type = std.types.forever(std.u8)\npicked : std.u8 = std.types.pick(yes)\ntwo : std.u8 = 250\nten : std.u8 = 10\nzero : std.u8 = 0\nsum : std.u8 = std.integer.add(two, ten)\nless : std.u1 = std.integer.is_less(ten, two)\nbroken : std.u8 = std.integer.divide(two, zero)\n");
 	scope(exit) tearDown(f);
 	f.evaluation.chainLimit = 8;
 	assert(doir.core.semantics.evaluate(f.evaluation, entry(f, 3), null) && fp.dynarray.length(f.evaluation.diagnostics) == 0, "a true comptime assertion is nothing");
@@ -402,4 +451,12 @@ unittest { // a failed comptime assertion names its message; control flow and un
 	assert(!doir.core.semantics.evaluate(f.evaluation, entry(f, 6), null));
 	auto deep = f.evaluation.diagnostics[fp.dynarray.length(f.evaluation.diagnostics) - 1];
 	assert(fp.string.startsWith(fp.string.slice(deep.message), "IL-Chain: ") && fp.string.slice(deep.hint) == depthHint);
+	// A comptime `std.if` splices the block it picks (C-Splice), and primitives run with the spec's semantics at the operands' width (C-Interpret).
+	foreach (i; 7 .. 13) assert(doir.core.semantics.evaluate(f.evaluation, entry(f, i), null));
+	assert(valueOf(f.evaluation, entry(f, 7)).get.bits == 1);
+	assert(valueOf(f.evaluation, entry(f, 11)).get.bits == 4, "250 + 10 wraps at 8 bits (N-Wrap)");
+	assert(valueOf(f.evaluation, entry(f, 12)).get.bits == 1, "10 is less than 250 as a u8");
+	assert(!doir.core.semantics.evaluate(f.evaluation, entry(f, 13), null));
+	auto undefined = f.evaluation.diagnostics[fp.dynarray.length(f.evaluation.diagnostics) - 1];
+	assert(fp.string.startsWith(fp.string.slice(undefined.message), "N-Undefined: ") && fp.string.slice(undefined.hint) == doir.core.host.undefinedHint && undefined.subject == entry(f, 13));
 }

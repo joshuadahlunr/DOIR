@@ -68,6 +68,20 @@
 			],
 			"targetPath": "bin",
 			"targetName": "doir-core"
+		},
+		{
+			"name": "primitives",
+			"targetType": "executable",
+			"mainSourceFile": "tests/primitives.d",
+			"sourcePaths": [
+				"source"
+			],
+			"importPaths": [
+				"source",
+				"tests"
+			],
+			"targetPath": "bin",
+			"targetName": "doir-core-primitives"
 		}
 	],
 	"subConfigurations": {
