@@ -123,6 +123,7 @@ struct Evaluation {
 	File* files = null; /// The files evaluated, each root with its path and text; owned, `addFile` adds one.
 	EntityId* levels = null; /// The roots of the build's levels, the program's first and the builtin block's last (`R-Unqual`, `L-Tower`); owned, `addLevel` adds one.
 	ReadFile readFile = &fp.io.readFile; /// How a paste reads its file.
+	size_t freshUniques; /// How many fresh discriminators `doir.core.types.freshUnique` has handed out (`M-Distinct`).
 	EntityId pendingAt = invalidEntity; /// The first entity a question about could not be answered here, such as one needing a comptime host (`roadmap.md` Phase 7), or `invalidEntity`.
 	string pendingReason; /// Why `pendingAt`'s question could not be answered.
 }

@@ -91,7 +91,7 @@ private bool isNamespace(ref const ecrs.context.Context store, EntityId e) {
 }
 
 private bool isFunctionType(ref const ecrs.context.Context store, EntityId e) {
-	return ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(store, e) && ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(store, e);
+	return ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(store, e) && ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(store, e) && !ecrs.context.hasComponent!(doir.core.components.ast.Call)(store, e);
 }
 
 
@@ -562,14 +562,46 @@ EntityId deducedType(ref doir.core.evaluation.Evaluation evaluation) {
 	return named.length ? named[0] : invalidEntity;
 }
 
-// Resolves the path `name` written at `from` to what it stands for, reporting at `subject` what is missing.
+/// How to fix `std.types.self` outside a type definition (`TF-Self`).
+enum selfHint = "use std.types.self only inside a type definition's braces, where it names that type, as in `next : self_pointer` with `self_pointer : type = std.types.pointer(std.types.self)`";
+
+// Whether `e` is std's `self`, the bodyless `types.self : type` that TF-Self resolves in place.
+private bool isSelf(ref doir.core.evaluation.Evaluation evaluation, EntityId e) {
+	auto store = evaluation.store;
+	if (evaluation.strings is null || nameOf(*store, e) != doir.core.strings.find(*evaluation.strings, "self") || ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, e)) return false;
+	auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, e);
+	if (parent is null || nameOf(*store, parent.parent) != doir.core.strings.find(*evaluation.strings, "types")) return false;
+	auto above = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, parent.parent);
+	return above !is null && nameOf(*store, above.parent) == doir.core.strings.find(*evaluation.strings, "std");
+}
+
+// The type definition enclosing `from`, which `std.types.self` names there (TF-Self); invalid if none does.
+private EntityId enclosingType(ref doir.core.evaluation.Evaluation evaluation, EntityId from) {
+	auto store = evaluation.store;
+	EntityId at = from;
+	foreach (climb; 0 .. doir.core.locations.maxClimb) {
+		auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
+		if (parent is null) return invalidEntity;
+		at = parent.parent;
+		if (ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(*store, at) && ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, at) && !isFunctionType(*store, at)) return at;
+	}
+	return invalidEntity;
+}
+
+// Resolves the path `name` written at `from` to what it stands for, reporting at `subject` what is missing; std's `self` stands for the type being defined (TF-Self).
 private Found resolveName(ref doir.core.evaluation.Evaluation evaluation, EntityId from, EntityId subject, doir.core.strings.StringId name, doir.core.evaluation.ReadLog* log) {
 	auto named = lookup(evaluation, from, name, log);
 	if (named.outcome == Outcome.missing) {
 		reportMissing(evaluation, subject, from, name);
 		return Found([invalidEntity], Outcome.failed);
 	}
-	return named.outcome == Outcome.found ? alpha(evaluation, named.entity, subject, log) : named;
+	if (named.outcome != Outcome.found) return named;
+	auto target = alpha(evaluation, named.entity, subject, log);
+	if (target.outcome != Outcome.found || !isSelf(evaluation, target.entity)) return target;
+	immutable defined = enclosingType(evaluation, from);
+	if (defined != invalidEntity) return found(defined);
+	cast(void) doir.core.evaluation.report(evaluation, subject, diagnose.Kind.error, "TF-Self: std.types.self names the type being defined, and no type definition encloses this", selfHint); // a refusal sets `refused`
+	return Found([invalidEntity], Outcome.failed);
 }
 
 // bounded: `IL-Chain`, through `alpha`
@@ -878,4 +910,15 @@ unittest { // seeded: lookups through random nested namespaces agree with a mode
 			else assert(got.outcome == Outcome.found && got.entity == entity[expected]);
 		}
 	}
+}
+
+unittest { // std.types.self names the enclosing type definition, and outside one is TF-Self
+	Fixture f;
+	setUp(f, "std : namespace = {\n\ttypes : namespace = {\n\t\tself : type\n\t}\n}\nnode : type = {\n\tnext : std.types.self\n}\nloose : std.types.self\ntype : type = {}\n");
+	scope(exit) tearDown(f);
+	immutable node = at(f, f.root, 1);
+	assert(resolveDeclaration(f.evaluation, at(f, f.root, 1, 0), null) && typeOf(f, at(f, f.root, 1, 0)) == node);
+	assert(!resolveDeclaration(f.evaluation, at(f, f.root, 2), null));
+	auto d = f.evaluation.diagnostics[0];
+	assert(fp.string.startsWith(fp.string.slice(d.message), "TF-Self: ") && fp.string.slice(d.hint) == selfHint && d.subject == at(f, f.root, 2));
 }
