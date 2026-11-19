@@ -36,6 +36,11 @@ struct Pasted {
 	mixin ecrs.relation.Relates!"root";
 }
 
+/// Marks an entity evaluation made for `declaration`, such as a former's result, so it belongs to that declaration's level (`L-Tower`) and a diagnostic about it is located there.
+struct MadeFor {
+	mixin ecrs.relation.Relates!"declaration";
+}
+
 unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
-	static assert(ecrs.registry.hasRemapEntities!NameIndex && ecrs.registry.hasRemapEntities!PastedFrom && ecrs.registry.hasRemapEntities!Pasted);
+	static assert(ecrs.registry.hasRemapEntities!NameIndex && ecrs.registry.hasRemapEntities!PastedFrom && ecrs.registry.hasRemapEntities!Pasted && ecrs.registry.hasRemapEntities!MadeFor);
 }

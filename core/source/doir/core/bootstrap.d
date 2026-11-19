@@ -1,4 +1,5 @@
 /// The bootstrap (`H-Boot`): the level-0 builtins the core folds itself, as a declaration that calls one is evaluated, in lexical order (`C-Order`).
+/// The floor's modifiers, `compiler.always_inline`, `share_body_across_values` and `never_comptime`, apply their flags (`M-Flag`).
 /// `compiler.base_type`, `comptime_base_type`, `signed_base_type` and `float_base_type` make the declaration a base type of the layout their constant arguments give (`S-Numeric`, `M-Distinct`), and `compiler.pointer` hands back the pointer type to its argument, one per pointee (`M-Ctor`, `TF-Memo`), which the declaration becomes an alias of (`A-Bind`).
 /// The builtin block's `type`, `block`, `deduced_type` and `pack` get their reserved discriminators when they are evaluated.
 ///
@@ -25,10 +26,12 @@ static import ecrs.context;
 static import doir.core.builders;
 static import doir.core.strings;
 static import doir.core.evaluation;
+static import doir.core.modifiers;
 static import doir.core.resolution;
 static import doir.core.types;
 static import doir.core.components.ast;
 static import doir.core.components.types;
+static import doir.core.components.semantics;
 
 public import ecrs.registry : EntityId, invalidEntity;
 
@@ -42,9 +45,15 @@ enum Builtin : ubyte {
 	signedBaseType, /// `compiler.signed_base_type`: `Signed`, and the signed discriminator (`S-Numeric`).
 	floatBaseType, /// `compiler.float_base_type`: `Float`, and the float discriminator (`S-Numeric`).
 	pointer, /// `compiler.pointer(T)`, the pointer to `T` (`M-Ctor`).
+	alwaysInline, /// `compiler.always_inline(t)`, the floor's `Inline` modifier (`M-Flag`).
+	shareBodyAcrossValues, /// `compiler.share_body_across_values(t)`, the floor's `SharedBody` modifier (`M-Flag`, `C-SharedBody`).
+	neverComptime, /// `compiler.never_comptime(t)`, the floor's `NeverComptime` modifier (`M-Flag`).
 }
 
-private static immutable string[Builtin.max + 1] builtinNames = ["", "base_type", "comptime_base_type", "signed_base_type", "float_base_type", "pointer"];
+private static immutable string[Builtin.max + 1] builtinNames = ["", "base_type", "comptime_base_type", "signed_base_type", "float_base_type", "pointer", "always_inline", "share_body_across_values", "never_comptime"];
+
+// The flag each floor modifier applies, 0 for a builtin that is no modifier.
+private static immutable uint[Builtin.max + 1] modifierFlag = [0, 0, 0, 0, 0, 0, doir.core.components.ast.Flags.Inline, doir.core.components.ast.Flags.SharedBody, doir.core.components.ast.Flags.NeverComptime];
 
 /// How `fold` went.
 enum Folded : ubyte {
@@ -104,7 +113,7 @@ private Folded foldBaseType(ref doir.core.evaluation.Evaluation evaluation, Enti
 	size_t unique = doir.core.components.ast.ReservedUnique.structural;
 	uint flags = 0;
 	final switch (builtin) {
-		case Builtin.none, Builtin.pointer: assert(false, "doir.core.bootstrap: folding a base type from no base type builtin");
+		case Builtin.none, Builtin.pointer, Builtin.alwaysInline, Builtin.shareBodyAcrossValues, Builtin.neverComptime: assert(false, "doir.core.bootstrap: folding a base type from no base type builtin");
 		case Builtin.baseType: break;
 		case Builtin.comptimeBaseType:
 			unique = doir.core.types.freshUnique(evaluation);
@@ -142,6 +151,7 @@ private Folded foldPointer(ref doir.core.evaluation.Evaluation evaluation, Entit
 		immutable made = pointer != invalidEntity
 			&& ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(*store, pointer, doir.core.components.ast.TypeDefinition(cast(size_t) pointerBits, cast(size_t) pointerBits))
 			&& ecrs.context.setComponent!(doir.core.components.types.Pointer)(*store, pointer, doir.core.components.types.Pointer([arguments[0]], 0))
+			&& ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, pointer, doir.core.components.semantics.MadeFor([declaration]))
 			&& doir.core.types.rememberFormerResult(*store, callee, arguments, pointer);
 		if (!made) {
 			evaluation.refused = true;
@@ -176,6 +186,13 @@ Folded fold(ref doir.core.evaluation.Evaluation evaluation, EntityId declaration
 	if (!doir.core.evaluation.read(evaluation, log, call.callee)) return Folded.failed;
 	auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, declaration);
 	auto arguments = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	if (modifierFlag[builtin] != 0) {
+		if (arguments.length != 1) {
+			cast(void) doir.core.evaluation.report(evaluation, declaration, diagnose.Kind.error, "M-Flag: a modifier is applied to one type", "pass the one type to modify"); // a refusal sets `refused`
+			return Folded.failed;
+		}
+		return doir.core.modifiers.apply(evaluation, declaration, arguments[0], modifierFlag[builtin]) ? Folded.folded : Folded.failed;
+	}
 	return builtin == Builtin.pointer ? foldPointer(evaluation, declaration, call.callee, arguments) : foldBaseType(evaluation, declaration, builtin, arguments);
 }
 

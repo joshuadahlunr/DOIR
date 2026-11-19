@@ -152,8 +152,14 @@ Shape shapeOf(ref const ecrs.context.Context store, EntityId t) {
 uint flagsAt(ref const doir.core.evaluation.Evaluation evaluation, EntityId e, doir.core.positions.Position at) {
 	auto parsed = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*evaluation.store, e);
 	uint flags = parsed is null ? 0 : parsed.flags;
-	if (evaluation.positions is null) return flags;
-	doir.core.logs.fold!(doir.core.components.effects.FlagsLog, uint)(*evaluation.store, *evaluation.positions, e, at, (ref const uint added) { flags |= added; });
+	if (evaluation.positions !is null) {
+		doir.core.logs.fold!(doir.core.components.effects.FlagsLog, uint)(*evaluation.store, *evaluation.positions, e, at, (ref const uint added) { flags |= added; });
+		return flags;
+	}
+	// With no order keys only a read at `end`, which sees every effect, can be answered.
+	if (at == doir.core.positions.end)
+		if (auto log = ecrs.context.findComponent!(doir.core.components.effects.FlagsLog)(*evaluation.store, e))
+			foreach (ref entry; fp.dynarray.slice(log.entries)) flags |= entry.effect;
 	return flags;
 }
 
