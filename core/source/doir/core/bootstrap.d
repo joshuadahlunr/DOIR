@@ -15,25 +15,22 @@
 /// ---
 module doir.core.bootstrap;
 
-static import fp.dynarray;
-static import fp.pointer;
-version(unittest) static import fp.testing;
-
 static import diagnose;
-
-static import ecrs.context;
-
 static import doir.core.builders;
-static import doir.core.strings;
+static import doir.core.components.ast;
+static import doir.core.components.semantics;
+static import doir.core.components.types;
 static import doir.core.evaluation;
 static import doir.core.modifiers;
 static import doir.core.resolution;
+static import doir.core.strings;
 static import doir.core.types;
-static import doir.core.components.ast;
-static import doir.core.components.types;
-static import doir.core.components.semantics;
+static import ecrs.context;
+static import ecrs.registry;
+static import fp.dynarray;
+static import fp.pointer;
 
-public import ecrs.registry : EntityId, invalidEntity;
+version(unittest) static import fp.testing;
 
 @nogc nothrow:
 
@@ -65,6 +62,11 @@ enum Folded : ubyte {
 
 /// Which bootstrap builtin `callee` is: a declaration of the builtin block's `compiler` namespace with one of their names.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   callee = The callee entity or name.
+///
+/// Returns: The computed result.
 /// Examples:
 /// ---
 /// static import ecrs.context;
@@ -75,14 +77,14 @@ enum Folded : ubyte {
 /// scope(exit) doir.core.evaluation.free(evaluation);
 /// assert(builtinOf(evaluation, ecrs.context.addEntity(store)) == Builtin.none);
 /// ---
-Builtin builtinOf(ref doir.core.evaluation.Evaluation evaluation, EntityId callee) {
+Builtin builtinOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee) {
 	auto store = evaluation.store;
 	auto levels = fp.dynarray.slice(evaluation.levels);
 	auto name = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, callee);
 	auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, callee);
 	if (name is null || parent is null || levels.length == 0 || evaluation.strings is null) return Builtin.none;
 	auto namespace = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, parent.parent);
-	auto above = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, parent.parent);
+	const above = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, parent.parent);
 	if (namespace is null || above is null || above.parent != levels[$ - 1] || doir.core.strings.text(*evaluation.strings, namespace.value) != "compiler") return Builtin.none;
 	const spelled = doir.core.strings.text(*evaluation.strings, name.value);
 	foreach (i, builtin; builtinNames)
@@ -91,13 +93,14 @@ Builtin builtinOf(ref doir.core.evaluation.Evaluation evaluation, EntityId calle
 }
 
 // The constant `argument` stands for: a declaration bound to an integer literal; null if it is not one.
-private const(doir.core.components.ast.ConstantVal)* constantOf(ref doir.core.evaluation.Evaluation evaluation, EntityId argument) {
+private const(doir.core.components.ast.ConstantVal)* constantOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId argument) {
 	auto value = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*evaluation.store, argument);
-	return value !is null && value.kind == doir.core.components.ast.ConstantVal.Kind.integer ? value : null;
+	immutable isInteger = value !is null && value.kind == doir.core.components.ast.ConstantVal.Kind.integer;
+	return isInteger ? value : null;
 }
 
 // Makes `declaration` the base type `builtin` gives for its two constant arguments.
-private Folded foldBaseType(ref doir.core.evaluation.Evaluation evaluation, EntityId declaration, Builtin builtin, const(EntityId)[] arguments) {
+private Folded foldBaseType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, Builtin builtin, const(ecrs.registry.EntityId)[] arguments) {
 	auto store = evaluation.store;
 	if (arguments.length != 2) {
 		cast(void) doir.core.evaluation.report(evaluation, declaration, diagnose.Kind.error, "H-Boot: a base type is made from two arguments, its size and its alignment in bits", "pass the size and the alignment, each a name bound to an integer literal"); // a refusal sets `refused`
@@ -113,7 +116,7 @@ private Folded foldBaseType(ref doir.core.evaluation.Evaluation evaluation, Enti
 	size_t unique = doir.core.components.ast.ReservedUnique.structural;
 	uint flags = 0;
 	final switch (builtin) {
-		case Builtin.none, Builtin.pointer, Builtin.alwaysInline, Builtin.shareBodyAcrossValues, Builtin.neverComptime: assert(false, "doir.core.bootstrap: folding a base type from no base type builtin");
+		case Builtin.none, Builtin.pointer, Builtin.alwaysInline, Builtin.shareBodyAcrossValues, Builtin.neverComptime: assert(false, "folding a base type from no base type builtin");
 		case Builtin.baseType: break;
 		case Builtin.comptimeBaseType:
 			unique = doir.core.types.freshUnique(evaluation);
@@ -128,17 +131,23 @@ private Folded foldBaseType(ref doir.core.evaluation.Evaluation evaluation, Enti
 			flags = doir.core.components.ast.Flags.Float;
 			break;
 	}
-	if (ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(*store, declaration, doir.core.components.ast.TypeDefinition(cast(size_t) size.integerValue, cast(size_t) alignment.integerValue, unique))
-		&& (flags == 0 || doir.core.builders.addFlags(*store, declaration, flags))) return Folded.folded;
-	evaluation.refused = true;
-	return Folded.failed;
+	if (!ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(*store, declaration, doir.core.components.ast.TypeDefinition(cast(size_t) size.integerValue, cast(size_t) alignment.integerValue, unique))) {
+		evaluation.refused = true;
+		return Folded.failed;
+	}
+	if (flags != 0 && !doir.core.builders.addFlags(*store, declaration, flags)) {
+		cast(void) ecrs.context.removeComponent!(doir.core.components.ast.TypeDefinition)(*store, declaration);
+		evaluation.refused = true;
+		return Folded.failed;
+	}
+	return Folded.folded;
 }
 
 /// The bits of a pointer on the machine the core runs on (`T-Intrinsic`, `H-Target`).
 enum ulong pointerBits = size_t.sizeof * 8;
 
 // Makes `declaration` an alias of the pointer to its argument, made once per pointee (M-Ctor, TF-Memo, A-Bind).
-private Folded foldPointer(ref doir.core.evaluation.Evaluation evaluation, EntityId declaration, EntityId callee, const(EntityId)[] arguments) {
+private Folded foldPointer(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, ecrs.registry.EntityId callee, const(ecrs.registry.EntityId)[] arguments) {
 	auto store = evaluation.store;
 	if (arguments.length == 1) doir.core.types.demand(evaluation, arguments[0]);
 	if (arguments.length != 1 || doir.core.types.shapeOf(*store, arguments[0]) == doir.core.types.Shape.none) {
@@ -146,7 +155,7 @@ private Folded foldPointer(ref doir.core.evaluation.Evaluation evaluation, Entit
 		return Folded.failed;
 	}
 	immutable pointer = doir.core.types.constructed(evaluation, callee, declaration, arguments[0], 0, doir.core.components.ast.ReservedUnique.structural, doir.core.types.Layout(pointerBits, pointerBits));
-	if (pointer == invalidEntity) return Folded.failed;
+	if (pointer == ecrs.registry.invalidEntity) return Folded.failed;
 	if (ecrs.context.setComponent!(doir.core.components.ast.Alias)(*store, declaration, doir.core.components.ast.Alias([pointer]))) return Folded.folded;
 	evaluation.refused = true;
 	return Folded.failed;
@@ -156,6 +165,12 @@ private Folded foldPointer(ref doir.core.evaluation.Evaluation evaluation, Entit
 /// The arguments must be names bound to integer literals, or a type for `pointer`; one that is a constant the core cannot fold yet leaves it `Folded.pending`.
 /// Returns `Folded.failed` for a call that cannot fold, reported, and on a refused allocation, which sets `evaluation.refused`.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   declaration = The declaration entity id.
+///   log = Optional read log for dependency tracking, or null.
+///
+/// Returns: The computed result.
 /// Examples:
 /// ---
 /// static import ecrs.context;
@@ -166,7 +181,7 @@ private Folded foldPointer(ref doir.core.evaluation.Evaluation evaluation, Entit
 /// scope(exit) doir.core.evaluation.free(evaluation);
 /// assert(fold(evaluation, ecrs.context.addEntity(store), null) == Folded.notBootstrap);
 /// ---
-Folded fold(ref doir.core.evaluation.Evaluation evaluation, EntityId declaration, doir.core.evaluation.ReadLog* log) {
+Folded fold(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, doir.core.evaluation.ReadLog* log) {
 	auto store = evaluation.store;
 	auto call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, declaration);
 	if (call is null) return Folded.notBootstrap;
@@ -188,6 +203,11 @@ Folded fold(ref doir.core.evaluation.Evaluation evaluation, EntityId declaration
 /// Gives a declaration of the builtin block's root named `type`, `block`, `deduced_type` or `pack` its reserved discriminator, and `Comptime` and `AlwaysComptime` (Part I §7, `M-Distinct`); other declarations are left alone.
 /// Returns false on a refused allocation, which sets `evaluation.refused`.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   declaration = The declaration entity id.
+///
+/// Returns: True on success, or false on failure or allocation refusal.
 /// Examples:
 /// ---
 /// static import ecrs.context;
@@ -198,22 +218,47 @@ Folded fold(ref doir.core.evaluation.Evaluation evaluation, EntityId declaration
 /// scope(exit) doir.core.evaluation.free(evaluation);
 /// assert(reserveBuiltinType(evaluation, ecrs.context.addEntity(store)));
 /// ---
-bool reserveBuiltinType(ref doir.core.evaluation.Evaluation evaluation, EntityId declaration) {
+bool reserveBuiltinType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration) {
 	auto store = evaluation.store;
 	auto levels = fp.dynarray.slice(evaluation.levels);
 	auto name = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, declaration);
-	auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, declaration);
-	auto definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*store, declaration);
+	const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, declaration);
+	const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*store, declaration);
 	if (name is null || parent is null || definition is null || levels.length == 0 || parent.parent != levels[$ - 1] || evaluation.strings is null) return true;
 	static immutable string[4] names = ["type", "deduced_type", "block", "pack"];
 	static immutable doir.core.components.ast.ReservedUnique[4] uniques = [doir.core.components.ast.ReservedUnique.type, doir.core.components.ast.ReservedUnique.deducedType, doir.core.components.ast.ReservedUnique.block, doir.core.components.ast.ReservedUnique.pack];
 	const spelled = doir.core.strings.text(*evaluation.strings, name.value);
-	foreach (i, n; names)
-		if (spelled == n) {
+	foreach (i, candidate; names)
+		if (spelled == candidate) {
 			ecrs.context.getForWriting!(doir.core.components.ast.TypeDefinition)(*store, declaration).unique = uniques[i];
 			if (doir.core.builders.addFlags(*store, declaration, doir.core.components.ast.Flags.Comptime | doir.core.components.ast.Flags.AlwaysComptime)) return true;
 			evaluation.refused = true;
 			return false;
 		}
 	return true;
+}
+
+@system unittest {
+	static import doir.core.parse;
+	static import doir.core.positions;
+	static import doir.core.resolution;
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	doir.core.positions.Positions positions;
+	scope(exit) doir.core.positions.free(positions);
+	immutable root = doir.core.parse.parse(store, strings, positions, "w : u = 16\nu16 : type = compiler.base_type(w, w)\n").get.root;
+	immutable builtin = doir.core.parse.parse(store, strings, positions, "type : type = {}\ncompiler : namespace = {\n\tbase_type : (s: u, a: u) -> type\n}\n").get.root;
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
+	scope(exit) doir.core.evaluation.free(evaluation);
+	assert(doir.core.evaluation.addLevel(evaluation, root), "program level adds");
+	assert(doir.core.evaluation.addLevel(evaluation, builtin), "builtin level adds");
+	immutable u16 = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, root).related[1];
+	assert(doir.core.resolution.resolveDeclaration(evaluation, u16, null), "base_type call resolves");
+	assert(fold(evaluation, u16, null) == Folded.folded, "bootstrap base_type folds");
+	const def = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(store, u16);
+	assert(def !is null, "folded base type has TypeDefinition");
+	assert(def.size == 16, "folded base type records width");
+	assert(def.alignment == 16, "folded base type records alignment");
 }

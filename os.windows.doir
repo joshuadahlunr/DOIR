@@ -221,7 +221,7 @@ ucrt : namespace = {
 	aligned_free : (p: compiler.byte_pointer) -> void
 	argument_count_location : () -> c_int_pointer
 	argument_vector_location : () -> argument_vector_pointer
-	string_length : (s: compiler.byte_pointer) -> machine.pointer_sized
+	string_size : (s: compiler.byte_pointer) -> machine.pointer_sized
 	copy_memory : (destination: compiler.byte_pointer, source: compiler.byte_pointer, count: machine.pointer_sized) -> compiler.byte_pointer
 }
 aligned_allocate_symbol : compiler.byte_pointer = "_aligned_malloc"
@@ -239,9 +239,9 @@ _ : _ = compiler.load_from_library(ucrt_library, ucrt.argument_count_location)
 argument_vector_location_symbol : compiler.byte_pointer = "__p___argv"
 _ : _ = compiler.set_symbol_name(ucrt.argument_vector_location, argument_vector_location_symbol)
 _ : _ = compiler.load_from_library(ucrt_library, ucrt.argument_vector_location)
-string_length_symbol : compiler.byte_pointer = "strlen"
-_ : _ = compiler.set_symbol_name(ucrt.string_length, string_length_symbol)
-_ : _ = compiler.load_from_library(ucrt_library, ucrt.string_length)
+string_size_symbol : compiler.byte_pointer = "strlen"
+_ : _ = compiler.set_symbol_name(ucrt.string_size, string_size_symbol)
+_ : _ = compiler.load_from_library(ucrt_library, ucrt.string_size)
 copy_memory_symbol : compiler.byte_pointer = "memcpy"
 _ : _ = compiler.set_symbol_name(ucrt.copy_memory, copy_memory_symbol)
 _ : _ = compiler.load_from_library(ucrt_library, ucrt.copy_memory)
@@ -368,44 +368,44 @@ choose : choose_t = {
 	_ : _ = std.return(out)
 }
 
-// Copies the zero-terminated `source` into `buffer` when it fits with its terminator, and returns its length either way (the `std.os.directories` convention).
+// Copies the zero-terminated `source` into `buffer` when it fits with its terminator, and returns its size either way (the `std.os.directories` convention).
 copy_name : (source: compiler.byte_pointer, buffer: compiler.byte_pointer, capacity: machine.pointer_sized) -> machine.pointer_difference = {
 	one : machine.pointer_sized = 1
 	one_runtime : machine.pointer_sized = std.comptime_to_runtime(one)
-	length : machine.pointer_sized = ucrt.string_length(source)
-	fits : machine.u1 = std.integer.is_less(length, capacity)
+	size : machine.pointer_sized = ucrt.string_size(source)
+	fits : machine.u1 = std.integer.is_less(size, capacity)
 	copy : block = {
-		with_terminator : machine.pointer_sized = std.integer.add(length, one_runtime)
+		with_terminator : machine.pointer_sized = std.integer.add(size, one_runtime)
 		_ : compiler.byte_pointer = ucrt.copy_memory(buffer, source, with_terminator)
 		_ : _ = std.block_result(nothing)
 	}
 	skip : block = { _ : _ = std.block_result(nothing) ; }
 	_ : void = std.if(fits, copy, skip)
-	out : machine.pointer_difference = std.reinterpret_bits(length)
+	out : machine.pointer_difference = std.reinterpret_bits(size)
 	_ : _ = std.return(out)
 }
 
-// A `DWORD` length from a call that, when `capacity` is too small, returns the size it needs counting the terminator: one less is the length, at least `capacity` (the `std.os.directories` convention).
-length_from_needed : (needed: dword, capacity: machine.pointer_sized) -> machine.pointer_difference = {
+// A `DWORD` size from a call that, when `capacity` is too small, returns the size it needs counting the terminator: one less is the size, at least `capacity` (the `std.os.directories` convention).
+size_from_needed : (needed: dword, capacity: machine.pointer_sized) -> machine.pointer_difference = {
 	one : machine.pointer_sized = 1
 	one_runtime : machine.pointer_sized = std.comptime_to_runtime(one)
 	needed_wide : machine.pointer_sized = std.numbers.widen(needed)
 	too_small : machine.u1 = std.integer.is_greater_equal(needed_wide, capacity)
 	without_terminator : block = {
-		length : machine.pointer_sized = std.integer.subtract(needed_wide, one_runtime)
-		_ : _ = std.block_result(length)
+		size : machine.pointer_sized = std.integer.subtract(needed_wide, one_runtime)
+		_ : _ = std.block_result(size)
 	}
 	as_is : block = { _ : _ = std.block_result(needed_wide) ; }
-	length : machine.pointer_sized = std.if(too_small, without_terminator, as_is)
-	out : machine.pointer_difference = std.reinterpret_bits(length)
+	size : machine.pointer_sized = std.if(too_small, without_terminator, as_is)
+	out : machine.pointer_difference = std.reinterpret_bits(size)
 	_ : _ = std.return(out)
 }
 
 // At most the largest `DWORD`, the most one `ReadFile` or `WriteFile` moves.
-clamp_to_dword : (length: machine.pointer_sized) -> dword = {
+clamp_to_dword : (size: machine.pointer_sized) -> dword = {
 	largest : machine.pointer_sized = std.numbers.widen(all_ones)
 	largest_runtime : machine.pointer_sized = std.comptime_to_runtime(largest)
-	clamped : machine.pointer_sized = std.integer.min(length, largest_runtime)
+	clamped : machine.pointer_sized = std.integer.min(size, largest_runtime)
 	out : dword = std.numbers.truncate(clamped)
 	_ : _ = std.return(out)
 }
@@ -562,7 +562,7 @@ export std : namespace = {
 				_ : _ = std.return(out)
 			}
 			// A pipe whose writer has gone reports `ERROR_BROKEN_PIPE`, which for `read` is the end of the file.
-			read : (h: machine.pointer_difference, buffer: compiler.byte_pointer, length: machine.pointer_sized) -> machine.pointer_difference = {
+			read : (h: machine.pointer_difference, buffer: compiler.byte_pointer, size: machine.pointer_sized) -> machine.pointer_difference = {
 				broken_pipe : machine.pointer_difference = std.integer.negate(error_broken_pipe)
 				broken_pipe_runtime : machine.pointer_difference = std.comptime_to_runtime(broken_pipe)
 				none : machine.pointer_difference = 0
@@ -570,7 +570,7 @@ export std : namespace = {
 				nowhere : compiler.byte_pointer = std.pointers.null()
 				nowhere_runtime : compiler.byte_pointer = std.comptime_to_runtime(nowhere)
 				handle : compiler.byte_pointer = std.reinterpret_bits(h)
-				count : dword = clamp_to_dword(length)
+				count : dword = clamp_to_dword(size)
 				transferred_cell : dword_pointer = std.stack.allocate(dword)
 				succeeded : c_int = kernel32.read_file(handle, buffer, count, transferred_cell, nowhere_runtime)
 				status : machine.pointer_difference = checked(succeeded)
@@ -590,11 +590,11 @@ export std : namespace = {
 				out : machine.pointer_difference = std.if(failed, report_failure, report_count)
 				_ : _ = std.return(out)
 			}
-			write : (h: machine.pointer_difference, buffer: compiler.byte_pointer, length: machine.pointer_sized) -> machine.pointer_difference = {
+			write : (h: machine.pointer_difference, buffer: compiler.byte_pointer, size: machine.pointer_sized) -> machine.pointer_difference = {
 				nowhere : compiler.byte_pointer = std.pointers.null()
 				nowhere_runtime : compiler.byte_pointer = std.comptime_to_runtime(nowhere)
 				handle : compiler.byte_pointer = std.reinterpret_bits(h)
-				count : dword = clamp_to_dword(length)
+				count : dword = clamp_to_dword(size)
 				transferred_cell : dword_pointer = std.stack.allocate(dword)
 				succeeded : c_int = kernel32.write_file(handle, buffer, count, transferred_cell, nowhere_runtime)
 				status : machine.pointer_difference = checked(succeeded)
@@ -671,8 +671,8 @@ export std : namespace = {
 				terminator_runtime : machine.u8 = std.comptime_to_runtime(terminator)
 				out_of_memory : machine.pointer_difference = std.integer.negate(error_out_of_memory)
 				out_of_memory_runtime : machine.pointer_difference = std.comptime_to_runtime(out_of_memory)
-				length : machine.pointer_sized = ucrt.string_length(path)
-				pattern_bytes : machine.pointer_sized = std.integer.add(length, three_runtime)
+				size : machine.pointer_sized = ucrt.string_size(path)
+				pattern_bytes : machine.pointer_sized = std.integer.add(size, three_runtime)
 				pattern : compiler.byte_pointer = std.os.heap.allocate(pattern_bytes, byte_alignment_runtime)
 				search : compiler.byte_pointer = std.os.heap.allocate(search_bytes_runtime, word_alignment_runtime)
 				pattern_missing : machine.u1 = std.pointers.is_null(pattern)
@@ -684,8 +684,8 @@ export std : namespace = {
 					_ : _ = std.block_result(out_of_memory_runtime)
 				}
 				find : block = {
-					_ : compiler.byte_pointer = ucrt.copy_memory(pattern, path, length)
-					backslash_at : compiler.byte_pointer = std.pointers.element_pointer(pattern, length)
+					_ : compiler.byte_pointer = ucrt.copy_memory(pattern, path, size)
+					backslash_at : compiler.byte_pointer = std.pointers.element_pointer(pattern, size)
 					_ : machine.u8 = std.pointers.store(backslash_at, backslash_runtime)
 					star_at : compiler.byte_pointer = std.pointers.offset(backslash_at, one_runtime)
 					_ : machine.u8 = std.pointers.store(star_at, star_runtime)
@@ -791,8 +791,8 @@ export std : namespace = {
 				status : machine.pointer_difference = std.pointers.load(status_cell)
 				found : machine.u1 = std.integer.is_equal(status, found_one_runtime)
 				report_name : block = {
-					length : machine.pointer_difference = copy_name(name, buffer, capacity)
-					_ : _ = std.block_result(length)
+					size : machine.pointer_difference = copy_name(name, buffer, capacity)
+					_ : _ = std.block_result(size)
 				}
 				report_status : block = { _ : _ = std.block_result(status) ; }
 				out : machine.pointer_difference = std.if(found, report_name, report_status)
@@ -819,11 +819,11 @@ export std : namespace = {
 					code : machine.pointer_difference = failure()
 					_ : _ = std.block_result(code)
 				}
-				report_length : block = {
-					length : machine.pointer_difference = length_from_needed(needed, capacity)
-					_ : _ = std.block_result(length)
+				report_size : block = {
+					size : machine.pointer_difference = size_from_needed(needed, capacity)
+					_ : _ = std.block_result(size)
 				}
-				out : machine.pointer_difference = std.if(failed, report_failure, report_length)
+				out : machine.pointer_difference = std.if(failed, report_failure, report_size)
 				_ : _ = std.return(out)
 			}
 			change : (path: compiler.byte_pointer) -> machine.pointer_difference = {
@@ -857,8 +857,8 @@ export std : namespace = {
 					vector : byte_pointer_pointer = std.pointers.load(vector_cell)
 					entry : byte_pointer_pointer = std.pointers.element_pointer(vector, index)
 					text : compiler.byte_pointer = std.pointers.load(entry)
-					length : machine.pointer_difference = copy_name(text, buffer, capacity)
-					_ : _ = std.block_result(length)
+					size : machine.pointer_difference = copy_name(text, buffer, capacity)
+					_ : _ = std.block_result(size)
 				}
 				report_invalid : block = { _ : _ = std.block_result(invalid_runtime) ; }
 				out : machine.pointer_difference = std.if(present, report_argument, report_invalid)
@@ -887,11 +887,11 @@ export std : namespace = {
 					answer : machine.pointer_difference = std.if(clean, report_empty_value, report_failure)
 					_ : _ = std.block_result(answer)
 				}
-				report_length : block = {
-					length : machine.pointer_difference = length_from_needed(needed, capacity)
-					_ : _ = std.block_result(length)
+				report_size : block = {
+					size : machine.pointer_difference = size_from_needed(needed, capacity)
+					_ : _ = std.block_result(size)
 				}
-				out : machine.pointer_difference = std.if(empty, report_empty, report_length)
+				out : machine.pointer_difference = std.if(empty, report_empty, report_size)
 				_ : _ = std.return(out)
 			}
 		}
@@ -910,17 +910,17 @@ export std : namespace = {
 				_ : _ = std.return(out)
 			}
 			// `MEM_COMMIT | MEM_RESERVE`; `VirtualAlloc` zeroes the pages and returns null when refused.
-			map : (length: machine.pointer_sized, protection: machine.pointer_sized) -> compiler.byte_pointer = {
+			map : (size: machine.pointer_sized, protection: machine.pointer_sized) -> compiler.byte_pointer = {
 				commit_and_reserve : dword = 12288
 				commit_and_reserve_runtime : dword = std.comptime_to_runtime(commit_and_reserve)
 				nowhere : compiler.byte_pointer = std.pointers.null()
 				nowhere_runtime : compiler.byte_pointer = std.comptime_to_runtime(nowhere)
 				page : dword = page_protection(protection)
-				out : compiler.byte_pointer = kernel32.virtual_allocate(nowhere_runtime, length, commit_and_reserve_runtime, page)
+				out : compiler.byte_pointer = kernel32.virtual_allocate(nowhere_runtime, size, commit_and_reserve_runtime, page)
 				_ : _ = std.return(out)
 			}
 			// `MEM_RELEASE`, which frees the whole mapping and wants a size of 0.
-			unmap : (address: compiler.byte_pointer, length: machine.pointer_sized) -> machine.pointer_difference = {
+			unmap : (address: compiler.byte_pointer, size: machine.pointer_sized) -> machine.pointer_difference = {
 				release : dword = 32768
 				release_runtime : dword = std.comptime_to_runtime(release)
 				whole : machine.pointer_sized = 0
@@ -929,10 +929,10 @@ export std : namespace = {
 				out : machine.pointer_difference = checked(freed)
 				_ : _ = std.return(out)
 			}
-			protect : (address: compiler.byte_pointer, length: machine.pointer_sized, protection: machine.pointer_sized) -> machine.pointer_difference = {
+			protect : (address: compiler.byte_pointer, size: machine.pointer_sized, protection: machine.pointer_sized) -> machine.pointer_difference = {
 				page : dword = page_protection(protection)
 				old_cell : dword_pointer = std.stack.allocate(dword)
-				protected : c_int = kernel32.virtual_protect(address, length, page, old_cell)
+				protected : c_int = kernel32.virtual_protect(address, size, page, old_cell)
 				out : machine.pointer_difference = checked(protected)
 				_ : _ = std.return(out)
 			}

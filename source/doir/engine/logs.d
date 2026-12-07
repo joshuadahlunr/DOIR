@@ -12,28 +12,24 @@
 /// ---
 module doir.engine.logs;
 
-static import fp.dynarray;
-
 static import bc.spinlock;
 static import bc.spinlock.striped;
-
-static import ecrs.context;
-static import ecrs.registry;
-static import ecrs.relation;
-
+static import doir.components.query;
 static import doir.core.logs;
 static import doir.core.positions;
 static import doir.query;
-static import doir.components.query;
+static import ecrs.context;
+static import ecrs.registry;
+static import ecrs.relation;
+static import fp.dynarray;
 
-public import ecrs.registry : EntityId, invalidEntity;
 
 @nogc nothrow:
 
 
 // --- writing -----------------------------------------------------------------
 
-/// Adds `effect` at `at` to log component `L` on `e`, owned by the running query, after every entry at or before `at`; adds `L` to `e` if it has none.
+/// Adds `effect` at `at` to log component `L` on `entity`, owned by the running query, after every entry at or before `at`; adds `L` to `entity` if it has none.
 /// The entry is stripped when the query runs again or is evicted.
 /// Returns false on a refused allocation, which fails the running queries (`doir.query.fail`) and adds no entry.
 ///
@@ -58,29 +54,29 @@ public import ecrs.registry : EntityId, invalidEntity;
 /// doir.query.QueryEngine engine;
 /// engine.store = &store;
 /// scope(exit) doir.query.free(engine);
-/// immutable e = ecrs.context.addEntity(store);
-/// assert(*doir.query.query!Mark(engine, Mark.Key([e])));
-/// assert(ecrs.context.getComponent!Marks(store, e).entries[0].effect == 4);
+/// immutable entity = ecrs.context.addEntity(store);
+/// assert(*doir.query.query!Mark(engine, Mark.Key([entity])));
+/// assert(ecrs.context.getComponent!Marks(store, entity).entries[0].effect == 4);
 /// ---
-package(doir) bool append(L, E)(ref doir.query.QueryEngine engine, EntityId e, doir.core.positions.Position at, E effect) {
-	immutable q = doir.query.currentQuery(engine);
-	assert(q != invalidEntity, "doir.logs: writing an effect outside a query");
+package(doir) bool append(L, E)(ref doir.query.QueryEngine engine, ecrs.registry.EntityId entity, doir.core.positions.Position at, E effect) {
+	immutable queryEntity = doir.query.currentQuery(engine);
+	assert(queryEntity != ecrs.registry.invalidEntity, "writing an effect outside a query");
 	// Recorded first, so no entry exists that a reset of its owner would not strip.
-	if (!doir.query.recordOutput(engine, doir.components.query.Output([e], ecrs.registry.componentId!L(), &doir.core.logs.removeOwnerEntries!L, &doir.core.logs.ownerHash!L), false)) return false;
+	if (!doir.query.recordOutput(engine, doir.components.query.Output(ecrs.registry.componentId!L(), &doir.core.logs.removeOwnerEntries!L, &doir.core.logs.ownerHash!L, [entity]), doir.query.OutputUniqueness.shared_)) return false;
 	// Other threads' queries write the same log, so it is added in the exclusive section and written behind `e`'s lock.
-	if (!ecrs.context.hasComponent!L(*engine.store, e)) {
+	if (!ecrs.context.hasComponent!L(*engine.store, entity)) {
 		doir.query.beginExclusive(engine);
-		immutable made = ecrs.context.ensureComponent!L(*engine.store, e) !is null;
+		immutable made = ecrs.context.ensureComponent!L(*engine.store, entity) !is null;
 		doir.query.endExclusive(engine);
 		if (!made) {
 			doir.query.fail(engine);
 			return false;
 		}
 	}
-	auto lock = &bc.spinlock.striped.stripeFor(engine.entityLocks, e);
+	auto lock = &bc.spinlock.striped.stripeFor(engine.entityLocks, entity);
 	bc.spinlock.lockForWriting(*lock);
-	auto log = &ecrs.context.getForWriting!L(*engine.store, e);
-	immutable inserted = doir.core.logs.insertInOrder(engine.positions, log.entries, doir.core.logs.Entry!E([q], at, effect));
+	auto log = &ecrs.context.getForWriting!L(*engine.store, entity);
+	immutable inserted = doir.core.logs.insertInOrder(engine.positions, log.entries, doir.core.logs.Entry!E([queryEntity], at, effect));
 	bc.spinlock.unlockForWriting(*lock);
 	if (inserted) return true;
 	doir.query.fail(engine);
@@ -90,8 +86,8 @@ package(doir) bool append(L, E)(ref doir.query.QueryEngine engine, EntityId e, d
 
 // --- reading -----------------------------------------------------------------
 
-/// Calls `visit` with every effect of log component `L` on `e` visible to a read at `at`: those strictly before it, or every one for `at` of `none` (`C-Order`, `L-Freeze`).
-/// Each visible entry's owner is brought up to date first, as a reader demands a producer, and the read of `e` and of each owner is recorded, so the reader re-runs when a writer's effects change.
+/// Calls `visit` with every effect of log component `L` on `entity` visible to a read at `at`: those strictly before it, or every one for `at` of `none` (`C-Order`, `L-Freeze`).
+/// Each visible entry's owner is brought up to date first, as a reader demands a producer, and the read of `entity` and of each owner is recorded, so the reader re-runs when a writer's effects change.
 /// An entry owned by another query that is still running is an effect the read cannot wait for, a cycle (`Q-Cycle`): it is reported, and visited all the same.
 /// Returns false if the fold may be incomplete: a refused allocation, which fails the running queries (`doir.query.fail`), or an owner that could not be brought up to date, such as one past the depth limit, which is reported.
 ///
@@ -112,24 +108,24 @@ package(doir) bool append(L, E)(ref doir.query.QueryEngine engine, EntityId e, d
 /// assert(fold!(Marks, uint)(engine, ecrs.context.addEntity(store), doir.core.positions.end, (ref const uint effect) { seen |= effect; }));
 /// assert(seen == 0);
 /// ---
-package(doir) bool fold(L, E)(ref doir.query.QueryEngine engine, EntityId e, doir.core.positions.Position at, scope void delegate(ref const E effect) @nogc nothrow visit) {
-	bool complete = doir.query.read(engine, e);
-	if (!ecrs.context.hasComponent!L(*engine.store, e)) return complete;
+package(doir) bool fold(L, E)(ref doir.query.QueryEngine engine, ecrs.registry.EntityId entity, doir.core.positions.Position at, scope void delegate(ref const E effect) @nogc nothrow visit) {
+	bool complete = doir.query.read(engine, entity);
+	if (!ecrs.context.hasComponent!L(*engine.store, entity)) return complete;
 	immutable reader = doir.query.currentQuery(engine);
 	// Other threads' queries write this log, so it is read behind `e`'s lock, which is never held across a demand.
-	auto lock = &bc.spinlock.striped.stripeFor(engine.entityLocks, e);
+	auto lock = &bc.spinlock.striped.stripeFor(engine.entityLocks, entity);
 	// Snapshot visible writers before refreshing so an owner stripping its entry cannot shift and skip the next writer.
-	EntityId[8] inlineOwners;
+	ecrs.registry.EntityId[8] inlineOwners;
 	size_t inlineOwnerCount = 0;
-	EntityId* spilledOwners = null;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) spilledOwners;
 	scope(exit) fp.dynarray.free(spilledOwners);
 	bool copiedOwners = true;
 	bc.spinlock.lockForReading(*lock);
-	foreach (entry; fp.dynarray.slice(ecrs.context.getComponent!L(*engine.store, e).entries)) {
+	foreach (entry; fp.dynarray.slice(ecrs.context.getComponent!L(*engine.store, entity).entries)) {
 		if (!doir.core.logs.visible(engine.positions, entry.at, at)) break;
-		if (spilledOwners is null && inlineOwnerCount < inlineOwners.length) inlineOwners[inlineOwnerCount++] = entry.owner;
+		if (spilledOwners.isNull && inlineOwnerCount < inlineOwners.length) inlineOwners[inlineOwnerCount++] = entry.owner;
 		else {
-			if (spilledOwners is null && !fp.dynarray.concatenate(spilledOwners, inlineOwners[0 .. inlineOwnerCount])) {
+			if (spilledOwners.isNull && !fp.dynarray.concatenate(spilledOwners, inlineOwners[0 .. inlineOwnerCount])) {
 				copiedOwners = false;
 				break;
 			}
@@ -144,20 +140,20 @@ package(doir) bool fold(L, E)(ref doir.query.QueryEngine engine, EntityId e, doi
 		doir.query.fail(engine);
 		return false;
 	}
-	const owners = spilledOwners !is null ? fp.dynarray.slice(spilledOwners) : inlineOwners[0 .. inlineOwnerCount];
+	const owners = !spilledOwners.isNull ? fp.dynarray.slice(spilledOwners) : inlineOwners[0 .. inlineOwnerCount];
 	foreach (owner; owners)
 		if (owner != reader && !doir.query.running(engine, owner)) complete = ecrs.context.getComponent!(doir.components.query.Hooks)(*engine.store, owner).bringUpToDate(engine, owner) && complete;
 	doir.core.logs.Entry!E[8] inlineEntries;
 	size_t inlineEntryCount = 0;
-	doir.core.logs.Entry!E* visibleEntries = null;
+	fp.dynarray.DynamicArray!(doir.core.logs.Entry!E) visibleEntries;
 	scope(exit) fp.dynarray.free(visibleEntries);
 	bool copied = true;
 	bc.spinlock.lockForReading(*lock);
-	foreach (entry; fp.dynarray.slice(ecrs.context.getComponent!L(*engine.store, e).entries)) {
+	foreach (entry; fp.dynarray.slice(ecrs.context.getComponent!L(*engine.store, entity).entries)) {
 		if (!doir.core.logs.visible(engine.positions, entry.at, at)) break;
-		if (visibleEntries is null && inlineEntryCount < inlineEntries.length) inlineEntries[inlineEntryCount++] = entry;
+		if (visibleEntries.isNull && inlineEntryCount < inlineEntries.length) inlineEntries[inlineEntryCount++] = entry;
 		else {
-			if (visibleEntries is null && !fp.dynarray.concatenate(visibleEntries, inlineEntries[0 .. inlineEntryCount])) {
+			if (visibleEntries.isNull && !fp.dynarray.concatenate(visibleEntries, inlineEntries[0 .. inlineEntryCount])) {
 				copied = false;
 				break;
 			}
@@ -170,7 +166,7 @@ package(doir) bool fold(L, E)(ref doir.query.QueryEngine engine, EntityId e, doi
 		doir.query.fail(engine);
 		return false;
 	}
-	const entries = visibleEntries !is null ? fp.dynarray.slice(visibleEntries) : inlineEntries[0 .. inlineEntryCount];
+	const entries = !visibleEntries.isNull ? fp.dynarray.slice(visibleEntries) : inlineEntries[0 .. inlineEntryCount];
 	foreach (entry; entries) {
 		if (entry.owner != reader) {
 			if (doir.query.running(engine, entry.owner)) complete = doir.query.reportRunning(engine, entry.owner) && complete;
@@ -221,7 +217,7 @@ version(unittest) {
 	}
 }
 
-unittest { // a refused append adds no entry and fails the query; the next demand appends it once
+@system unittest { // a refused append adds no entry and fails the query; the next demand appends it once
 	static import fp.testing;
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
@@ -230,35 +226,35 @@ unittest { // a refused append adds no entry and fails the query; the next deman
 	scope(exit) doir.query.free(engine);
 	bool reachedCompute = false;
 	for (size_t budget = 0;; ++budget) {
-		immutable e = ecrs.context.addEntity(store);
+		immutable entity = ecrs.context.addEntity(store);
 		auto allocator = fp.testing.limitAllocations(budget);
-		auto appended = doir.query.query!TestMark(engine, TestMark.Key([e]));
+		auto appended = doir.query.query!TestMark(engine, TestMark.Key([entity]));
 		fp.testing.restoreAllocator(allocator);
 		if (appended !is null && *appended) break;
-		assert(engine.refused);
-		auto log = ecrs.context.findComponent!TestMarks(store, e);
-		reachedCompute |= doir.query.find!TestMark(engine, TestMark.Key([e])) != invalidEntity;
-		assert(log is null || fp.dynarray.length(log.entries) == 0);
+		assert(engine.refused, "engine.refused");
+		auto log = ecrs.context.findComponent!TestMarks(store, entity);
+		reachedCompute |= doir.query.find!TestMark(engine, TestMark.Key([entity])) != ecrs.registry.invalidEntity;
+		assert(log is null || fp.dynarray.size(log.entries) == 0, "log is null || fp.dynarray.size(log.entries) == 0");
 		engine.refused = false;
 		doir.query.beginRevision(engine);
-		assert(*doir.query.query!TestMark(engine, TestMark.Key([e])));
-		assert(fp.dynarray.length(ecrs.context.getComponent!TestMarks(store, e).entries) == 1);
+		assert(*doir.query.query!TestMark(engine, TestMark.Key([entity])), "*doir.query.query!TestMark(engine, TestMark.Key([e]))");
+		assert(fp.dynarray.size(ecrs.context.getComponent!TestMarks(store, entity).entries) == 1, "fp.dynarray.size(ecrs.context.getComponent!TestMarks(stor...");
 	}
-	assert(reachedCompute);
+	assert(reachedCompute, "reachedCompute");
 
 	// A renumbering rewrites each entry's owner with its query (E-Remap).
 	immutable marked = ecrs.context.addEntity(store), spare = ecrs.context.addEntity(store);
-	assert(*doir.query.query!TestMark(engine, TestMark.Key([marked])));
+	assert(*doir.query.query!TestMark(engine, TestMark.Key([marked])), "*doir.query.query!TestMark(engine, TestMark.Key([marked]))");
 	immutable owner = doir.query.find!TestMark(engine, TestMark.Key([marked]));
-	assert(ecrs.context.swapEntities(store, owner, spare));
-	assert(ecrs.context.getComponent!TestMarks(store, marked).entries[0].owner == spare);
+	assert(ecrs.context.swapEntities(store, owner, spare), "ecrs.context.swapEntities(store, owner, spare)");
+	assert(ecrs.context.getComponent!TestMarks(store, marked).entries[0].owner == spare, "ecrs.context.getComponent!TestMarks(store, marked).entrie...");
 }
 
-unittest { // queries on many threads write one log at once, and a fold sees each entry once
+@system unittest { // queries on many threads write one log at once, and a fold sees each entry once
 	static import bc.threadpool;
 	static import ecrs.schedules;
 	auto pool = bc.threadpool.create(4);
-	assert(pool !is null);
+	assert(pool !is null, "pool !is null");
 	scope(exit) bc.threadpool.free(pool);
 	static bool mark(ref doir.query.QueryEngine engine, ref TestMarkAs key) @nogc nothrow {
 		auto marked = doir.query.query!TestMarkOne(engine, key);
@@ -275,11 +271,13 @@ unittest { // queries on many threads write one log at once, and a fold sees eac
 		scope(exit) doir.query.free(engine);
 		immutable target = ecrs.context.addEntity(store);
 		TestMarkAs[64] marks;
-		foreach (i, ref m; marks) m = TestMarkAs([target], cast(uint) i);
-		assert(ecrs.schedules.parallel!mark(engine, pool, marks[]) && !engine.refused);
-		assert(fp.dynarray.length(ecrs.context.getComponent!TestMarks(store, target).entries) == marks.length);
+		foreach (i, ref manager; marks) manager = TestMarkAs([target], cast(uint) i);
+		assert(ecrs.schedules.parallel!mark(engine, pool, marks[]), "ecrs.schedules.parallel!mark(engine, pool, marks[])");
+		assert(!engine.refused, "!engine.refused");
+		assert(fp.dynarray.size(ecrs.context.getComponent!TestMarks(store, target).entries) == marks.length, "fp.dynarray.size(ecrs.context.getComponent!TestMarks(stor...");
 		// Several folds read the log at once, each bringing its writers up to date first.
 		TestFold.Key[8] folds = TestFold.Key([target]);
-		assert(ecrs.schedules.parallel!foldAll(engine, pool, folds[]) && !engine.refused);
+		assert(ecrs.schedules.parallel!foldAll(engine, pool, folds[]), "ecrs.schedules.parallel!foldAll(engine, pool, folds[])");
+		assert(!engine.refused, "!engine.refused");
 	}
 }

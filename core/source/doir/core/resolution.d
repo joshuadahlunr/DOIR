@@ -23,37 +23,33 @@
 /// auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
 /// scope(exit) doir.core.evaluation.free(evaluation);
 /// assert(doir.core.evaluation.addLevel(evaluation, root));
-/// immutable x = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, root).related[0];
-/// assert(resolveDeclaration(evaluation, x, null));
-/// assert(ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(store, x).type == ecrs.context.getComponent!(doir.core.components.ast.Block)(store, root).related[1]);
+/// immutable candidate = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, root).related[0];
+/// assert(resolveDeclaration(evaluation, candidate, null));
+/// assert(ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(store, candidate).type == ecrs.context.getComponent!(doir.core.components.ast.Block)(store, root).related[1]);
 /// ---
 module doir.core.resolution;
 
-static import std.algorithm.sorting;
-static import std.typecons;
-
+static import diagnose;
+static import doir.core.components.ast;
+static import doir.core.components.semantics;
+static import doir.core.diagnostics;
+static import doir.core.evaluation;
+static import doir.core.limits;
+static import doir.core.locations;
+static import doir.core.strings;
+static import ecrs.context;
+static import ecrs.registry;
+static import ecrs.relation;
+static import ecrs.tree;
 static import fp.algorithms;
 static import fp.dynarray;
 static import fp.pointer;
 static import fp.string;
+static import std.algorithm.sorting;
+static import std.typecons;
+
 version(unittest) static import fp.testing;
 version(unittest) static import fp.tree;
-
-static import diagnose;
-
-static import ecrs.context;
-static import ecrs.relation;
-static import ecrs.tree;
-
-static import doir.core.limits;
-static import doir.core.locations;
-static import doir.core.strings;
-static import doir.core.evaluation;
-static import doir.core.diagnostics;
-static import doir.core.components.ast;
-static import doir.core.components.semantics;
-
-public import ecrs.registry : EntityId, invalidEntity;
 
 @nogc nothrow:
 
@@ -74,24 +70,24 @@ struct Found {
 	Outcome outcome; /// How it went; `entity` is meaningful only when it is `found`.
 }
 
-private Found found(EntityId e) { return Found([e], Outcome.found); }
+private Found found(ecrs.registry.EntityId entity) { return Found([entity], Outcome.found); }
 
-private doir.core.strings.StringId nameOf(ref const ecrs.context.Context store, EntityId e) {
-	auto name = ecrs.context.findComponent!(doir.core.components.ast.Name)(store, e);
+private doir.core.strings.StringId nameOf(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	auto name = ecrs.context.findComponent!(doir.core.components.ast.Name)(store, entity);
 	return name is null ? doir.core.strings.unnamed : name.value;
 }
 
-private uint flagsOf(ref const ecrs.context.Context store, EntityId e) {
-	auto flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(store, e);
+private uint flagsOf(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	auto flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(store, entity);
 	return flags is null ? 0 : flags.flags;
 }
 
-private bool isNamespace(ref const ecrs.context.Context store, EntityId e) {
-	return (flagsOf(store, e) & doir.core.components.ast.Flags.Namespace) != 0;
+private bool isNamespace(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	return (flagsOf(store, entity) & doir.core.components.ast.Flags.Namespace) != 0;
 }
 
-private bool isFunctionType(ref const ecrs.context.Context store, EntityId e) {
-	return ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(store, e) && ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(store, e) && !ecrs.context.hasComponent!(doir.core.components.ast.Call)(store, e);
+private bool isFunctionType(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	return ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(store, entity) && ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(store, entity) && !ecrs.context.hasComponent!(doir.core.components.ast.Call)(store, entity);
 }
 
 
@@ -106,12 +102,12 @@ enum mergedHint = "rename or remove one of them; namespaces of one name in one b
 private struct Named {
 	doir.core.strings.StringId name;
 	size_t index;
-	EntityId entity;
+	ecrs.registry.EntityId entity;
 }
 
 // Reports `later` as a second declaration of a name `earlier` declares; `merged` names the namespace both are in when they meet through a merge.
-private void reportClash(ref doir.core.evaluation.Evaluation evaluation, EntityId earlier, EntityId later, EntityId merged) {
-	char* message = null;
+private void reportClash(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId earlier, ecrs.registry.EntityId later, ecrs.registry.EntityId merged) {
+	fp.string.String message;
 	scope(exit) fp.string.free(message);
 	const spelled = evaluation.strings is null ? "this name" : doir.core.strings.text(*evaluation.strings, nameOf(*evaluation.store, later));
 	// A body's declarations are its bindings, each bound exactly once (SSA).
@@ -119,67 +115,75 @@ private void reportClash(ref doir.core.evaluation.Evaluation evaluation, EntityI
 	auto type = parent is null ? null : ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, parent.parent);
 	immutable inBody = type !is null && isFunctionType(*evaluation.store, type.type) && ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, parent.parent);
 	immutable built = fp.string.concatenate(message, "WF-Unique: `") && fp.string.concatenate(message, spelled)
-		&& fp.string.concatenate(message, merged == invalidEntity ? "` is declared twice in one block" : "` is declared twice in one namespace, whose declarations merge (R-Merge)")
+		&& fp.string.concatenate(message, merged == ecrs.registry.invalidEntity ? "` is declared twice in one block" : "` is declared twice in one namespace, whose declarations merge (R-Merge)")
 		&& (!inBody || fp.string.concatenate(message, "; a binding is bound exactly once, never reassigned (SSA)"));
 	immutable doir.core.diagnostics.Related[1] first = [doir.core.diagnostics.Related([earlier], "it is first declared here")];
 	if (!built) {
 		evaluation.refused = true;
 		return;
 	}
-	cast(void) doir.core.evaluation.report(evaluation, later, diagnose.Kind.error, fp.string.slice(message), merged == invalidEntity ? uniqueHint : mergedHint, first[]); // a refusal sets `refused`
+	cast(void) doir.core.evaluation.report(evaluation, later, diagnose.Kind.error, fp.string.slice(message), merged == ecrs.registry.invalidEntity ? uniqueHint : mergedHint, first[]); // a refusal sets `refused`
 }
 
 // Reports every name of `index` declared twice: across non-namespaces in one block, or inside the namespaces of one name that merge.
 // bounded: the nesting of merged namespaces, which `IL-Nest` bounds, through `indexOf`
-private void checkUnique(ref doir.core.evaluation.Evaluation evaluation, const(EntityId)[] index, size_t depth) {
+private void checkUnique(ref doir.core.evaluation.Evaluation evaluation, const(ecrs.registry.EntityId)[] index, size_t depth) {
 	auto store = evaluation.store;
 	for (size_t i = 0; i < index.length;) {
 		size_t j = i + 1;
 		while (j < index.length && nameOf(*store, index[j]) == nameOf(*store, index[i])) ++j;
 		bool allNamespaces = true;
-		foreach (e; index[i .. j]) allNamespaces &= isNamespace(*store, e);
-		if (!allNamespaces) foreach (e; index[i + 1 .. j]) reportClash(evaluation, index[i], e, invalidEntity);
+		foreach (entity; index[i .. j]) allNamespaces &= isNamespace(*store, entity);
+		if (!allNamespaces) {
+			foreach (entity; index[i + 1 .. j]) reportClash(evaluation, index[i], entity, ecrs.registry.invalidEntity);
+		}
 		else if (j - i > 1) checkMerged(evaluation, index[i .. j], depth);
 		i = j;
 	}
 }
 
-// Reports a name two namespaces of `group`, which merge, both declare.
+// Reports a name two namespaces of `group`, which merge, both declare, once per duplicate against the first declaration.
 // bounded: the nesting of merged namespaces, which `IL-Nest` bounds, through `indexOf`
-private void checkMerged(ref doir.core.evaluation.Evaluation evaluation, const(EntityId)[] group, size_t depth) {
-	foreach (k, a; group)
-		foreach (b; group[k + 1 .. $]) {
-			auto inA = indexOf(evaluation, a, depth + 1), inB = indexOf(evaluation, b, depth + 1);
-			foreach (e; inB) {
-				immutable at = fp.algorithms.lowerBound!((x, n) => nameOf(*evaluation.store, x).value < n.value)(inA, nameOf(*evaluation.store, e));
-				if (at < inA.length && nameOf(*evaluation.store, inA[at]) == nameOf(*evaluation.store, e) && !(isNamespace(*evaluation.store, inA[at]) && isNamespace(*evaluation.store, e)))
-					reportClash(evaluation, inA[at], e, a);
+private void checkMerged(ref doir.core.evaluation.Evaluation evaluation, const(ecrs.registry.EntityId)[] group, size_t depth) {
+	foreach (k; 1 .. group.length) {
+		auto inLater = indexOf(evaluation, group[k], depth + 1);
+		foreach (entity; inLater) {
+			immutable targetName = nameOf(*evaluation.store, entity);
+			foreach (earlierNamespace; group[0 .. k]) {
+				auto inEarlier = indexOf(evaluation, earlierNamespace, depth + 1);
+				immutable at = fp.algorithms.lowerBound!((candidate, targetId) => nameOf(*evaluation.store, candidate).value < targetId.value)(inEarlier, targetName);
+				if (at < inEarlier.length && nameOf(*evaluation.store, inEarlier[at]) == targetName) {
+					if (!(isNamespace(*evaluation.store, inEarlier[at]) && isNamespace(*evaluation.store, entity)))
+						reportClash(evaluation, inEarlier[at], entity, earlierNamespace);
+					break;
+				}
 			}
 		}
+	}
 }
 
 // Builds `block`'s `NameIndex`; false on refusal, setting `refused`.
-private bool buildIndex(ref doir.core.evaluation.Evaluation evaluation, EntityId block) {
+private bool buildIndex(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block) {
 	auto store = evaluation.store;
 	auto entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, block);
-	Named* named = null;
+	fp.dynarray.DynamicArray!Named named;
 	scope(exit) fp.dynarray.free(named);
 	if (entries !is null)
-		foreach (i, e; fp.dynarray.slice(entries.related)) {
-			immutable name = nameOf(*store, e);
-			if (name != doir.core.strings.unnamed && !fp.dynarray.pushBack(named, Named(name, i, e))) {
+		foreach (i, entity; fp.dynarray.slice(entries.related)) {
+			immutable name = nameOf(*store, entity);
+			if (name != doir.core.strings.unnamed && !fp.dynarray.pushBack(named, Named(name, i, entity))) {
 				evaluation.refused = true;
 				return false;
 			}
 		}
-	std.algorithm.sorting.sort!((ref a, ref b) => a.name.value != b.name.value ? a.name.value < b.name.value : a.index < b.index)(fp.dynarray.slice(named));
+	std.algorithm.sorting.sort!((ref firstEntity, ref secondEntity) => firstEntity.name.value != secondEntity.name.value ? firstEntity.name.value < secondEntity.name.value : firstEntity.index < secondEntity.index)(fp.dynarray.slice(named));
 	auto index = ecrs.context.ensureComponent!(doir.core.components.semantics.NameIndex)(*store, block);
-	if (index is null || (fp.dynarray.length(named) && fp.dynarray.reserve(index.related, fp.dynarray.length(named)) is null)) {
+	if (index is null || (fp.dynarray.size(named) && !fp.dynarray.reserve(index.related, fp.dynarray.size(named)))) {
 		if (index !is null) cast(void) ecrs.context.removeComponent!(doir.core.components.semantics.NameIndex)(*store, block);
 		evaluation.refused = true;
 		return false;
 	}
-	foreach (n; fp.dynarray.slice(named)) cast(void) fp.dynarray.pushBack(index.related, n.entity); // reserved above
+	foreach (targetId; fp.dynarray.slice(named)) cast(void) fp.dynarray.pushBack(index.related, targetId.entity); // reserved above
 	return true;
 }
 
@@ -187,6 +191,12 @@ private bool buildIndex(ref doir.core.evaluation.Evaluation evaluation, EntityId
 /// The named entries of `block`, sorted by name, those of one name in lexical order; built the first time it is asked, when every name declared twice is reported (`WF-Unique`, `R-Merge`).
 /// Returns an empty slice for a block with no entries, or on a refused allocation, which sets `evaluation.refused`.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   block = The enclosing block entity id.
+///   depth = The enclosing block nesting depth.
+///
+/// Returns: The computed result.
 /// Examples:
 /// ---
 /// static import ecrs.context;
@@ -205,8 +215,8 @@ private bool buildIndex(ref doir.core.evaluation.Evaluation evaluation, EntityId
 /// scope(exit) doir.core.evaluation.free(evaluation);
 /// assert(indexOf(evaluation, root).length == 2);
 /// ---
-const(EntityId)[] indexOf(ref doir.core.evaluation.Evaluation evaluation, EntityId block, size_t depth = 0) {
-	assert(depth <= doir.core.limits.maxNesting + 1, "doir.core.resolution: namespaces merged deeper than IL-Nest allows");
+const(ecrs.registry.EntityId)[] indexOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block, size_t depth = 0) {
+	assert(depth <= doir.core.limits.maxNesting + 1, "namespaces merged deeper than IL-Nest allows");
 	auto store = evaluation.store;
 	if (!ecrs.context.hasComponent!(doir.core.components.semantics.NameIndex)(*store, block)) {
 		if (!buildIndex(evaluation, block)) return null;
@@ -216,10 +226,10 @@ const(EntityId)[] indexOf(ref doir.core.evaluation.Evaluation evaluation, Entity
 }
 
 // The entries of `block` named `name`, in lexical order.
-private const(EntityId)[] namedIn(ref doir.core.evaluation.Evaluation evaluation, EntityId block, doir.core.strings.StringId name) {
+private const(ecrs.registry.EntityId)[] namedIn(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block, doir.core.strings.StringId name) {
 	auto index = indexOf(evaluation, block);
 	auto store = evaluation.store;
-	immutable from = fp.algorithms.lowerBound!((x, n) => nameOf(*store, x).value < n.value)(index, name);
+	immutable from = fp.algorithms.lowerBound!((candidate, targetId) => nameOf(*store, candidate).value < targetId.value)(index, name);
 	size_t to = from;
 	while (to < index.length && nameOf(*store, index[to]) == name) ++to;
 	return index[from .. to];
@@ -232,8 +242,8 @@ private const(EntityId)[] namedIn(ref doir.core.evaluation.Evaluation evaluation
 enum absentHint = "declare what the alias names, or point the alias at a declaration that exists";
 
 // Reports at `subject` that it uses `alias_`, whose referent `target` names nothing (A-Res).
-private void reportAbsent(ref doir.core.evaluation.Evaluation evaluation, EntityId subject, EntityId alias_) {
-	char* message = null;
+private void reportAbsent(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId subject, ecrs.registry.EntityId alias_) {
+	fp.string.String message;
 	scope(exit) fp.string.free(message);
 	immutable target = ecrs.context.getComponent!(doir.core.components.ast.LookupAlias)(*evaluation.store, alias_).name;
 	const spelled = evaluation.strings is null ? "its target" : doir.core.strings.text(*evaluation.strings, target);
@@ -251,6 +261,13 @@ private void reportAbsent(ref doir.core.evaluation.Evaluation evaluation, Entity
 /// The entities read go into `log` unless it is null.
 /// Returns `Outcome.failed` for those, already reported, and on a refused allocation, which sets `evaluation.refused`.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   entity = The target entity id.
+///   subject = The primary subject entity id.
+///   log = Optional read log for dependency tracking, or null.
+///
+/// Returns: The computed result.
 /// Examples:
 /// ---
 /// static import ecrs.context;
@@ -259,30 +276,30 @@ private void reportAbsent(ref doir.core.evaluation.Evaluation evaluation, Entity
 /// scope(exit) ecrs.context.free(store);
 /// auto evaluation = doir.core.evaluation.Evaluation(&store);
 /// scope(exit) doir.core.evaluation.free(evaluation);
-/// immutable e = ecrs.context.addEntity(store);
-/// assert(alpha(evaluation, e, e, null).entity == e);
+/// immutable entity = ecrs.context.addEntity(store);
+/// assert(alpha(evaluation, entity, entity, null).entity == entity);
 /// ---
-Found alpha(ref doir.core.evaluation.Evaluation evaluation, EntityId e, EntityId subject, doir.core.evaluation.ReadLog* log) {
+Found alpha(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, ecrs.registry.EntityId subject, doir.core.evaluation.ReadLog* log) {
 	auto store = evaluation.store;
-	if (!ecrs.context.hasComponent!(doir.core.components.ast.LookupAlias)(*store, e)) {
-		auto direct = ecrs.context.findComponent!(doir.core.components.ast.Alias)(*store, e);
-		return direct is null ? found(e) : alpha(evaluation, direct.target, subject, log);
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.LookupAlias)(*store, entity)) {
+		auto direct = ecrs.context.findComponent!(doir.core.components.ast.Alias)(*store, entity);
+		return direct is null ? found(entity) : alpha(evaluation, direct.target, subject, log);
 	}
-	final switch (doir.core.evaluation.begin(evaluation, e, doir.core.evaluation.Question.resolution)) {
-		case doir.core.evaluation.Begun.answered: return alpha(evaluation, ecrs.context.getComponent!(doir.core.components.ast.Alias)(*store, e).target, subject, log);
-		case doir.core.evaluation.Begun.failed: return Found([invalidEntity], Outcome.failed);
+	final switch (doir.core.evaluation.begin(evaluation, entity, doir.core.evaluation.Question.resolution)) {
+		case doir.core.evaluation.Begun.answered: return alpha(evaluation, ecrs.context.getComponent!(doir.core.components.ast.Alias)(*store, entity).target, subject, log);
+		case doir.core.evaluation.Begun.failed: return Found([ecrs.registry.invalidEntity], Outcome.failed);
 		case doir.core.evaluation.Begun.started: break;
 	}
-	auto target = lookup(evaluation, e, ecrs.context.getComponent!(doir.core.components.ast.LookupAlias)(*store, e).name, log);
-	if (target.outcome == Outcome.missing) reportAbsent(evaluation, subject, e);
-	Found result = target.outcome == Outcome.found ? Found([invalidEntity], Outcome.found) : Found([invalidEntity], target.outcome == Outcome.missing ? Outcome.failed : target.outcome);
+	auto target = lookup(evaluation, entity, ecrs.context.getComponent!(doir.core.components.ast.LookupAlias)(*store, entity).name, log);
+	if (target.outcome == Outcome.missing) reportAbsent(evaluation, subject, entity);
+	Found result = target.outcome == Outcome.found ? Found([ecrs.registry.invalidEntity], Outcome.found) : Found([ecrs.registry.invalidEntity], target.outcome == Outcome.missing ? Outcome.failed : target.outcome);
 	if (target.outcome == Outcome.found) {
-		if (!ecrs.context.setComponent!(doir.core.components.ast.Alias)(*store, e, doir.core.components.ast.Alias([target.entity]))) {
+		if (!ecrs.context.setComponent!(doir.core.components.ast.Alias)(*store, entity, doir.core.components.ast.Alias([target.entity]))) {
 			evaluation.refused = true;
-			result = Found([invalidEntity], Outcome.failed);
+			result = Found([ecrs.registry.invalidEntity], Outcome.failed);
 		} else result = alpha(evaluation, target.entity, subject, log);
 	}
-	doir.core.evaluation.end(evaluation, e, doir.core.evaluation.Question.resolution, result.outcome == Outcome.found);
+	doir.core.evaluation.end(evaluation, entity, doir.core.evaluation.Question.resolution, result.outcome == Outcome.found ? doir.core.evaluation.Answer.answered : doir.core.evaluation.Answer.failed);
 	return result;
 }
 
@@ -290,81 +307,81 @@ Found alpha(ref doir.core.evaluation.Evaluation evaluation, EntityId e, EntityId
 // --- lookup ------------------------------------------------------------------
 
 // The parameter of function type `functionType` named `name`, or invalid.
-private EntityId parameterNamed(ref const ecrs.context.Context store, EntityId functionType, doir.core.strings.StringId name) {
-	foreach (p; fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(store, functionType).related))
-		if (nameOf(store, p) == name) return p;
-	return invalidEntity;
+private ecrs.registry.EntityId parameterNamed(ref const ecrs.context.Context store, ecrs.registry.EntityId functionType, doir.core.strings.StringId name) {
+	foreach (parentEntity; fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(store, functionType).related))
+		if (nameOf(store, parentEntity) == name) return parentEntity;
+	return ecrs.registry.invalidEntity;
 }
 
-// The function type of `f`, whose body encloses a lookup, so its parameters are seen there (R-Param); invalid if it is no function.
-// It reports nothing: `f`'s own evaluation reports a type that names nothing, once.
+// Enclosing function type of `f` for parameter visibility (R-Param); invalid if not a function (reports nothing).
 // bounded: `IL-Chain`, through `alpha`
-private EntityId functionTypeOf(ref doir.core.evaluation.Evaluation evaluation, EntityId f, doir.core.evaluation.ReadLog* log) {
+private ecrs.registry.EntityId functionTypeOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId fixture, doir.core.evaluation.ReadLog* log) {
 	auto store = evaluation.store;
-	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, f)) return invalidEntity;
-	Found type = Found([invalidEntity], Outcome.missing);
-	if (auto written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, f)) type = found(written.type);
-	else if (auto named = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, f)) type = lookup(evaluation, f, named.name, log);
-	if (type.outcome == Outcome.found) type = alpha(evaluation, type.entity, f, log);
-	return type.outcome == Outcome.found && isFunctionType(*store, type.entity) ? type.entity : invalidEntity;
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, fixture)) return ecrs.registry.invalidEntity;
+	Found type = Found([ecrs.registry.invalidEntity], Outcome.missing);
+	if (auto written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, fixture)) type = found(written.type);
+	else if (auto named = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, fixture)) type = lookup(evaluation, fixture, named.name, log);
+	if (type.outcome == Outcome.found) type = alpha(evaluation, type.entity, fixture, log);
+	immutable isFunction = type.outcome == Outcome.found && isFunctionType(*store, type.entity);
+	return isFunction ? type.entity : ecrs.registry.invalidEntity;
 }
 
-// Whether a block on the way out from `from` holds an import the core does not read yet, so a name it misses may be one the import declares.
-private bool importsOnTheWay(ref doir.core.evaluation.Evaluation evaluation, EntityId from) {
+// Whether an enclosing block from `from` holds an unread import that might declare a missing name.
+private bool importsOnTheWay(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId from) {
 	auto store = evaluation.store;
-	auto import_ = doir.core.strings.find(*evaluation.strings, "std.import");
+	immutable import_ = doir.core.evaluation.stdImportStringId(evaluation);
 	if (import_ == doir.core.strings.unnamed) return false;
-	EntityId at = from;
+	ecrs.registry.EntityId at = from;
 	foreach (climb; 0 .. doir.core.locations.maxClimb) {
 		if (auto block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, at))
-			foreach (e; fp.dynarray.slice(block.related))
-				if (auto call = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(*store, e))
+			foreach (entity; fp.dynarray.slice(block.related))
+				if (auto call = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(*store, entity))
 					if (call.name == import_) return true;
-		auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
 		if (parent is null) return false;
 		at = parent.parent;
 	}
 	return false;
 }
 
-// The entry named `name` of block `at`, or of any namespace of `at`'s name beside it in its block, which merge with it (R-Merge); invalid if none.
-private EntityId mergedEntry(ref doir.core.evaluation.Evaluation evaluation, EntityId at, doir.core.strings.StringId name) {
+// Entry named `name` in block `at` or its merged sibling namespaces (R-Merge); invalid if none.
+private ecrs.registry.EntityId mergedEntry(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId at, doir.core.strings.StringId name) {
 	auto store = evaluation.store;
-	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, at)) return invalidEntity;
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, at)) return ecrs.registry.invalidEntity;
 	auto named = namedIn(evaluation, at, name);
 	if (named.length) return named[0];
 	auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
-	if (!isNamespace(*store, at) || parent is null || nameOf(*store, at) == doir.core.strings.unnamed) return invalidEntity;
+	if (!isNamespace(*store, at) || parent is null || nameOf(*store, at) == doir.core.strings.unnamed) return ecrs.registry.invalidEntity;
 	foreach (other; namedIn(evaluation, parent.parent, nameOf(*store, at)))
 		if (other != at && isNamespace(*store, other) && ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, other)) {
 			auto inOther = namedIn(evaluation, other, name);
 			if (inOther.length) return inOther[0];
 		}
-	return invalidEntity;
+	return ecrs.registry.invalidEntity;
 }
 
 // The first declaration named `name` on the scope chain of `from`, outward, then at the roots of the levels below (R-Unqual).
-private Found lookupFirst(ref doir.core.evaluation.Evaluation evaluation, EntityId from, doir.core.strings.StringId name, doir.core.evaluation.ReadLog* log) {
+private Found lookupFirst(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId from, doir.core.strings.StringId name, doir.core.evaluation.ReadLog* log) {
 	auto store = evaluation.store;
-	EntityId child = from, at = from;
+	ecrs.registry.EntityId child = from, at = from;
 	foreach (climb; 0 .. doir.core.locations.maxClimb) {
-		auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
 		if (parent is null) break;
 		at = parent.parent;
 		// A function type written in place sits outside the body of the declaration it types.
-		auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, at);
+		const type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, at);
 		immutable part = type !is null && type.type == child;
 		if (!part) {
 			immutable inMerged = mergedEntry(evaluation, at, name);
-			if (inMerged != invalidEntity) return found(inMerged);
+			if (inMerged != ecrs.registry.invalidEntity) return found(inMerged);
 			if (isFunctionType(*store, at)) {
-				immutable p = parameterNamed(*store, at, name);
-				if (p != invalidEntity) return found(p);
+				immutable parentEntity = parameterNamed(*store, at, name);
+				if (parentEntity != ecrs.registry.invalidEntity) return found(parentEntity);
 			}
-			immutable functionType = isFunctionType(*store, at) ? invalidEntity : functionTypeOf(evaluation, at, log);
-			if (functionType != invalidEntity) {
-				immutable p = parameterNamed(*store, functionType, name);
-				if (p != invalidEntity) return found(p);
+			immutable functionType = isFunctionType(*store, at) ? ecrs.registry.invalidEntity : functionTypeOf(evaluation, at, log);
+			if (functionType != ecrs.registry.invalidEntity) {
+				immutable parentEntity = parameterNamed(*store, functionType, name);
+				if (parentEntity != ecrs.registry.invalidEntity) return found(parentEntity);
 			}
 		}
 		child = at;
@@ -372,34 +389,35 @@ private Found lookupFirst(ref doir.core.evaluation.Evaluation evaluation, Entity
 	immutable level = doir.core.evaluation.levelOf(evaluation, at);
 	auto levels = fp.dynarray.slice(evaluation.levels);
 	foreach (j; (level == fp.pointer.notFound ? 0 : level + 1) .. levels.length) {
-		foreach (e; namedIn(evaluation, levels[j], name)) {
-			if (j + 1 == levels.length) return found(e);
+		foreach (entity; namedIn(evaluation, levels[j], name)) {
+			if (j + 1 == levels.length) return found(entity);
 			// A lower level's root is seen only through its namespaces (R-Unqual).
-			auto through = alpha(evaluation, e, from, log);
-			if (through.outcome == Outcome.found && isNamespace(*store, through.entity)) return found(e);
+			auto through = alpha(evaluation, entity, from, log);
+			if (through.outcome == Outcome.found && isNamespace(*store, through.entity)) return found(entity);
 		}
 	}
-	return Found([invalidEntity], importsOnTheWay(evaluation, from) ? Outcome.pending : Outcome.missing);
+	return Found([ecrs.registry.invalidEntity], importsOnTheWay(evaluation, from) ? Outcome.pending : Outcome.missing);
 }
 
-// The member named `name` of `e`, found by name in its block: inside every namespace of `e`'s name in that block (R-Merge), or else inside what `e` stands for (R-Qual).
-private Found member(ref doir.core.evaluation.Evaluation evaluation, EntityId e, EntityId from, doir.core.strings.StringId name, doir.core.evaluation.ReadLog* log) {
+// Member named `name` of `e`: searches merged namespaces of `e`'s name (R-Merge) or `e`'s target (R-Qual).
+private Found member(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, ecrs.registry.EntityId from, doir.core.strings.StringId name, doir.core.evaluation.ReadLog* log) {
 	auto store = evaluation.store;
-	auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, e);
-	immutable merged = isNamespace(*store, e) && parent !is null && nameOf(*store, e) != doir.core.strings.unnamed;
-	EntityId[1] alone = [e];
-	const(EntityId)[] group = merged ? namedIn(evaluation, parent.parent, nameOf(*store, e)) : alone[];
-	foreach (g; group) {
-		auto through = alpha(evaluation, g, from, log);
+	auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, entity);
+	immutable merged = isNamespace(*store, entity) && parent !is null && nameOf(*store, entity) != doir.core.strings.unnamed;
+	ecrs.registry.EntityId[1] alone = [entity];
+	const(ecrs.registry.EntityId)[] group = merged ? namedIn(evaluation, parent.parent, nameOf(*store, entity)) : alone[];
+	foreach (groupEntry; group) {
+		if (merged && !isNamespace(*store, groupEntry)) continue;
+		auto through = alpha(evaluation, groupEntry, from, log);
 		if (through.outcome != Outcome.found) return through;
 		auto named = namedIn(evaluation, through.entity, name);
 		if (named.length) return found(named[0]);
 		if (isFunctionType(*store, through.entity)) {
-			immutable p = parameterNamed(*store, through.entity, name);
-			if (p != invalidEntity) return found(p);
+			immutable parentEntity = parameterNamed(*store, through.entity, name);
+			if (parentEntity != ecrs.registry.invalidEntity) return found(parentEntity);
 		}
 	}
-	return Found([invalidEntity], Outcome.missing);
+	return Found([ecrs.registry.invalidEntity], Outcome.missing);
 }
 
 // bounded: `IL-Chain`, through `alpha`
@@ -407,6 +425,13 @@ private Found member(ref doir.core.evaluation.Evaluation evaluation, EntityId e,
 /// The result is the declaration named, not what it stands for; `alpha` follows an alias.
 /// Returns `Outcome.missing` if a segment names nothing there, which the caller reports, `Outcome.pending` if an import the core does not read may declare it, and `Outcome.failed` if an alias on the way could not be followed, already reported, or an allocation was refused.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   from = The starting offset or source type.
+///   path = The file path.
+///   log = Optional read log for dependency tracking, or null.
+///
+/// Returns: The computed result.
 /// Examples:
 /// ---
 /// static import ecrs.context;
@@ -425,27 +450,30 @@ private Found member(ref doir.core.evaluation.Evaluation evaluation, EntityId e,
 /// scope(exit) doir.core.evaluation.free(evaluation);
 /// assert(doir.core.evaluation.addLevel(evaluation, root));
 /// static import doir.core.components.ast;
-/// immutable a = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, root).related[0];
-/// assert(lookup(evaluation, a, doir.core.strings.intern(strings, "a.b"), null).outcome == Outcome.found);
-/// assert(lookup(evaluation, a, doir.core.strings.intern(strings, "a.c"), null).outcome == Outcome.missing);
+/// immutable firstEntity = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, root).related[0];
+/// assert(lookup(evaluation, firstEntity, doir.core.strings.intern(strings, "a.b"), null).outcome == Outcome.found);
+/// assert(lookup(evaluation, firstEntity, doir.core.strings.intern(strings, "a.c"), null).outcome == Outcome.missing);
 /// ---
-Found lookup(ref doir.core.evaluation.Evaluation evaluation, EntityId from, doir.core.strings.StringId path, doir.core.evaluation.ReadLog* log) {
-	assert(evaluation.strings !is null, "doir.core.resolution: resolving names with no strings to read them by");
+Found lookup(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId from, doir.core.strings.StringId path, doir.core.evaluation.ReadLog* log) {
+	assert(evaluation.strings !is null, "resolving names with no strings to read them by");
 	const text = doir.core.strings.text(*evaluation.strings, path);
 	size_t start = 0;
-	Found at = Found([invalidEntity], Outcome.missing);
+	Found at = Found([ecrs.registry.invalidEntity], Outcome.missing);
 	foreach (segment; 0 .. doir.core.limits.maxNesting + 1) {
 		size_t end = start;
 		while (end < text.length && text[end] != '.') ++end;
 		immutable name = doir.core.strings.find(*evaluation.strings, text[start .. end]);
-		if (name == doir.core.strings.unnamed) return segment == 0 && importsOnTheWay(evaluation, from) ? Found([invalidEntity], Outcome.pending) : Found([invalidEntity], Outcome.missing);
+		if (name == doir.core.strings.unnamed) {
+			immutable pendingImport = segment == 0 && importsOnTheWay(evaluation, from);
+			return pendingImport ? Found([ecrs.registry.invalidEntity], Outcome.pending) : Found([ecrs.registry.invalidEntity], Outcome.missing);
+		}
 		at = segment == 0 ? lookupFirst(evaluation, from, name, log) : member(evaluation, at.entity, from, name, log);
 		if (at.outcome != Outcome.found) return at;
-		if (!doir.core.evaluation.read(evaluation, log, at.entity)) return Found([invalidEntity], Outcome.failed);
+		if (!doir.core.evaluation.read(evaluation, log, at.entity)) return Found([ecrs.registry.invalidEntity], Outcome.failed);
 		if (end >= text.length) return at;
 		start = end + 1;
 	}
-	return Found([invalidEntity], Outcome.missing);
+	return Found([ecrs.registry.invalidEntity], Outcome.missing);
 }
 
 
@@ -457,33 +485,33 @@ enum unqualifiedHint = "declare it in this block or one enclosing it, or name it
 /// How to fix a later segment its block does not declare (`R-Qual`).
 enum qualifiedHint = "declare it inside the block the path leads to, or write the path that leads to it; after the first segment a path is sought only inside that block";
 
-// Whether a function type declared in a block on the way out from `from` has a parameter named `name`, which only its own functions' bodies see (R-Param).
-private bool anotherFunctionsParameter(ref doir.core.evaluation.Evaluation evaluation, EntityId from, doir.core.strings.StringId name) {
+// Whether an enclosing function type from `from` declares parameter `name`, visible only in its body (R-Param).
+private bool anotherFunctionsParameter(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId from, doir.core.strings.StringId name) {
 	auto store = evaluation.store;
-	EntityId at = from;
+	ecrs.registry.EntityId at = from;
 	foreach (climb; 0 .. doir.core.locations.maxClimb) {
-		auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
 		if (parent is null) return false;
 		at = parent.parent;
 		if (auto block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, at))
-			foreach (e; fp.dynarray.slice(block.related)) {
-				EntityId type = e;
+			foreach (entity; fp.dynarray.slice(block.related)) {
+				ecrs.registry.EntityId type = entity;
 				if (!isFunctionType(*store, type))
-					if (auto t = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, e)) type = t.type;
-				if (isFunctionType(*store, type) && parameterNamed(*store, type, name) != invalidEntity) return true;
+					if (auto typeEntity = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, entity)) type = typeEntity.type;
+				if (isFunctionType(*store, type) && parameterNamed(*store, type, name) != ecrs.registry.invalidEntity) return true;
 			}
 	}
 	return false;
 }
 
 // Whether `from` is inside a declaration of type `block`, which a call may or may not splice (C-Splice).
-private bool insideBlockValue(ref doir.core.evaluation.Evaluation evaluation, EntityId from) {
+private bool insideBlockValue(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId from) {
 	auto store = evaluation.store;
-	EntityId at = from;
+	ecrs.registry.EntityId at = from;
 	foreach (climb; 0 .. doir.core.locations.maxClimb) {
 		if (auto written = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, at))
 			if (doir.core.strings.text(*evaluation.strings, written.name) == "block") return true;
-		auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
 		if (parent is null) return false;
 		at = parent.parent;
 	}
@@ -493,6 +521,11 @@ private bool insideBlockValue(ref doir.core.evaluation.Evaluation evaluation, En
 /// Reports at `subject` that the path `path`, written at `from`, names nothing: `R-Unqual` if its first segment is missing, noting a parameter of another function's type (`R-Param`), else `R-Qual`.
 /// A refused allocation loses the report and sets `evaluation.refused`.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   subject = The primary subject entity id.
+///   from = The starting offset or source type.
+///   path = The file path.
 /// Examples:
 /// ---
 /// static import ecrs.context;
@@ -511,9 +544,9 @@ private bool insideBlockValue(ref doir.core.evaluation.Evaluation evaluation, En
 /// auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
 /// scope(exit) doir.core.evaluation.free(evaluation);
 /// reportMissing(evaluation, root, root, doir.core.strings.intern(strings, "y"));
-/// assert(fp.dynarray.length(evaluation.diagnostics) == 1);
+/// assert(fp.dynarray.size(evaluation.diagnostics) == 1);
 /// ---
-void reportMissing(ref doir.core.evaluation.Evaluation evaluation, EntityId subject, EntityId from, doir.core.strings.StringId path) {
+void reportMissing(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId subject, ecrs.registry.EntityId from, doir.core.strings.StringId path) {
 	const text = doir.core.strings.text(*evaluation.strings, path);
 	size_t first = 0;
 	while (first < text.length && text[first] != '.') ++first;
@@ -525,7 +558,7 @@ void reportMissing(ref doir.core.evaluation.Evaluation evaluation, EntityId subj
 	immutable name = doir.core.strings.find(*evaluation.strings, text);
 	immutable parameter = !qualified && name != doir.core.strings.unnamed && anotherFunctionsParameter(evaluation, from, name);
 	immutable spliced = insideBlockValue(evaluation, from);
-	char* message = null;
+	fp.string.String message;
 	scope(exit) fp.string.free(message);
 	immutable built = fp.string.concatenate(message, qualified ? "R-Qual: the block `" : "R-Unqual: no declaration named `")
 		&& (qualified ? fp.string.concatenate(message, text) && fp.string.concatenate(message, "` leads to declares none of its last segments") : fp.string.concatenate(message, text) && fp.string.concatenate(message, "` is visible here"))
@@ -543,71 +576,84 @@ void reportMissing(ref doir.core.evaluation.Evaluation evaluation, EntityId subj
 
 /// The declaration of the builtin block's root named `name`, such as `type` or `deduced_type`, which a parameter's `deduced type` names (`D-Deduce`); invalid if there is no builtin block or no such declaration.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   name = The interned identifier name.
+///
+/// Returns: The computed result.
 /// Examples:
 /// ---
+/// static import ecrs.registry;
 /// static import ecrs.context;
 /// static import doir.core.evaluation;
 /// auto store = ecrs.context.create();
 /// scope(exit) ecrs.context.free(store);
 /// auto evaluation = doir.core.evaluation.Evaluation(&store);
 /// scope(exit) doir.core.evaluation.free(evaluation);
-/// assert(builtinNamed(evaluation, "type") == invalidEntity);
+/// assert(builtinNamed(evaluation, "type") == ecrs.registry.invalidEntity);
 /// ---
-EntityId builtinNamed(ref doir.core.evaluation.Evaluation evaluation, const(char)[] name) {
+ecrs.registry.EntityId builtinNamed(ref doir.core.evaluation.Evaluation evaluation, const(char)[] name) {
 	auto levels = fp.dynarray.slice(evaluation.levels);
-	if (levels.length == 0 || evaluation.strings is null) return invalidEntity;
+	if (levels.length == 0 || evaluation.strings is null) return ecrs.registry.invalidEntity;
 	immutable id = doir.core.strings.find(*evaluation.strings, name);
-	if (id == doir.core.strings.unnamed) return invalidEntity;
+	if (id == doir.core.strings.unnamed) return ecrs.registry.invalidEntity;
 	auto named = namedIn(evaluation, levels[$ - 1], id);
-	return named.length ? named[0] : invalidEntity;
+	return named.length ? named[0] : ecrs.registry.invalidEntity;
 }
 
 /// How to fix `std.types.self` outside a type definition (`TF-Self`).
 enum selfHint = "use std.types.self only inside a type definition's braces, where it names that type, as in `next : self_pointer` with `self_pointer : type = std.types.pointer(std.types.self)`";
 
 // Whether `e` is std's `self`, the bodyless `types.self : type` that TF-Self resolves in place.
-private bool isSelf(ref doir.core.evaluation.Evaluation evaluation, EntityId e) {
+private bool isSelf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
 	auto store = evaluation.store;
-	if (evaluation.strings is null || nameOf(*store, e) != doir.core.strings.find(*evaluation.strings, "self") || ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, e)) return false;
-	auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, e);
+	if (evaluation.strings is null || nameOf(*store, entity) != doir.core.evaluation.selfStringId(evaluation) || ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, entity)) return false;
+	auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, entity);
 	if (parent is null || nameOf(*store, parent.parent) != doir.core.strings.find(*evaluation.strings, "types")) return false;
 	auto above = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, parent.parent);
 	return above !is null && nameOf(*store, above.parent) == doir.core.strings.find(*evaluation.strings, "std");
 }
 
 // The type definition enclosing `from`, which `std.types.self` names there (TF-Self); invalid if none does.
-private EntityId enclosingType(ref doir.core.evaluation.Evaluation evaluation, EntityId from) {
+private ecrs.registry.EntityId enclosingType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId from) {
 	auto store = evaluation.store;
-	EntityId at = from;
+	ecrs.registry.EntityId at = from;
 	foreach (climb; 0 .. doir.core.locations.maxClimb) {
-		auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
-		if (parent is null) return invalidEntity;
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
+		if (parent is null) return ecrs.registry.invalidEntity;
 		at = parent.parent;
 		if (ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(*store, at) && ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, at) && !isFunctionType(*store, at)) return at;
 	}
-	return invalidEntity;
+	return ecrs.registry.invalidEntity;
 }
 
-// Resolves the path `name` written at `from` to what it stands for, reporting at `subject` what is missing; std's `self` stands for the type being defined (TF-Self).
-private Found resolveName(ref doir.core.evaluation.Evaluation evaluation, EntityId from, EntityId subject, doir.core.strings.StringId name, doir.core.evaluation.ReadLog* log) {
+// Resolves path `name` at `from`, reporting misses at `subject`; std's `self` names the enclosing type (TF-Self).
+private Found resolveName(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId from, ecrs.registry.EntityId subject, doir.core.strings.StringId name, doir.core.evaluation.ReadLog* log) {
 	auto named = lookup(evaluation, from, name, log);
 	if (named.outcome == Outcome.missing) {
 		reportMissing(evaluation, subject, from, name);
-		return Found([invalidEntity], Outcome.failed);
+		return Found([ecrs.registry.invalidEntity], Outcome.failed);
 	}
 	if (named.outcome != Outcome.found) return named;
 	auto target = alpha(evaluation, named.entity, subject, log);
 	if (target.outcome != Outcome.found || !isSelf(evaluation, target.entity)) return target;
 	immutable defined = enclosingType(evaluation, from);
-	if (defined != invalidEntity) return found(defined);
+	if (defined != ecrs.registry.invalidEntity) return found(defined);
 	cast(void) doir.core.evaluation.report(evaluation, subject, diagnose.Kind.error, "TF-Self: std.types.self names the type being defined, and no type definition encloses this", selfHint); // a refusal sets `refused`
-	return Found([invalidEntity], Outcome.failed);
+	return Found([ecrs.registry.invalidEntity], Outcome.failed);
 }
 
 // bounded: `IL-Chain`, through `alpha`
 /// The type `e` is declared with, resolved and followed through aliases (`A-Res`), and written as its `TypeOf`: `pending` for `_`, which deduction decides (`D-Return`), and the builtin `deduced_type` for `deduced type`.
 /// Returns what `resolveName` does for a type that names nothing, reported at `subject`.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   entity = The target entity id.
+///   subject = The primary subject entity id.
+///   log = Optional read log for dependency tracking, or null.
+///
+/// Returns: The computed result.
 /// Examples:
 /// ---
 /// static import ecrs.context;
@@ -616,75 +662,75 @@ private Found resolveName(ref doir.core.evaluation.Evaluation evaluation, Entity
 /// scope(exit) ecrs.context.free(store);
 /// auto evaluation = doir.core.evaluation.Evaluation(&store);
 /// scope(exit) doir.core.evaluation.free(evaluation);
-/// immutable e = ecrs.context.addEntity(store);
-/// assert(resolveType(evaluation, e, e, null).outcome == Outcome.missing);
+/// immutable entity = ecrs.context.addEntity(store);
+/// assert(resolveType(evaluation, entity, entity, null).outcome == Outcome.missing);
 /// ---
-Found resolveType(ref doir.core.evaluation.Evaluation evaluation, EntityId e, EntityId subject, doir.core.evaluation.ReadLog* log) {
+Found resolveType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, ecrs.registry.EntityId subject, doir.core.evaluation.ReadLog* log) {
 	auto store = evaluation.store;
-	if (auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, e)) return alpha(evaluation, type.type, subject, log);
-	auto written = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, e);
-	if (written is null) return Found([invalidEntity], Outcome.missing);
+	if (auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, entity)) return alpha(evaluation, type.type, subject, log);
+	auto written = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, entity);
+	if (written is null) return Found([ecrs.registry.invalidEntity], Outcome.missing);
 	const text = doir.core.strings.text(*evaluation.strings, written.name);
-	if (text == "_") return Found([invalidEntity], Outcome.pending);
-	Found type = text == doir.core.components.ast.deducedTypeName ? found(builtinNamed(evaluation, "deduced_type")) : resolveName(evaluation, e, subject, written.name, log);
-	if (type.outcome == Outcome.found && type.entity == invalidEntity) return Found([invalidEntity], Outcome.missing);
-	if (type.outcome == Outcome.found && !ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, e, doir.core.components.ast.TypeOf([type.entity]))) {
+	if (text == "_") return Found([ecrs.registry.invalidEntity], Outcome.pending);
+	Found type = text == doir.core.components.ast.deducedTypeName ? found(builtinNamed(evaluation, "deduced_type")) : resolveName(evaluation, entity, subject, written.name, log);
+	if (type.outcome == Outcome.found && type.entity == ecrs.registry.invalidEntity) return Found([ecrs.registry.invalidEntity], Outcome.missing);
+	if (type.outcome == Outcome.found && !ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, entity, doir.core.components.ast.TypeOf([type.entity]))) {
 		evaluation.refused = true;
-		return Found([invalidEntity], Outcome.failed);
+		return Found([ecrs.registry.invalidEntity], Outcome.failed);
 	}
 	return type;
 }
 
 // Resolves the parameters' types and the return type of function type `f`; false if one names nothing, reported.
-private bool resolveFunctionType(ref doir.core.evaluation.Evaluation evaluation, EntityId f, doir.core.evaluation.ReadLog* log) {
+private bool resolveFunctionType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId fixture, doir.core.evaluation.ReadLog* log) {
 	auto store = evaluation.store;
 	bool resolved = true;
-	auto parameters = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(*store, f).related);
-	foreach (p; parameters)
-		resolved = resolveType(evaluation, p, p, log).outcome != Outcome.failed && resolved;
+	auto parameters = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(*store, fixture).related);
+	foreach (parentEntity; parameters)
+		resolved = resolveType(evaluation, parentEntity, parentEntity, log).outcome != Outcome.failed && resolved;
 	// Only a run of trailing parameters may have defaults, so a call omits a suffix of them (F-Default).
-	EntityId defaulted = invalidEntity;
-	foreach (p; parameters) {
-		immutable has = ecrs.context.hasComponent!(doir.core.components.ast.ConstantVal)(*store, p) || ecrs.context.hasComponent!(doir.core.components.ast.LookupValue)(*store, p);
-		if (has) defaulted = p;
-		else if (defaulted != invalidEntity) {
+	ecrs.registry.EntityId defaulted = ecrs.registry.invalidEntity;
+	foreach (parentEntity; parameters) {
+		immutable has = ecrs.context.hasComponent!(doir.core.components.ast.ConstantVal)(*store, parentEntity) || ecrs.context.hasComponent!(doir.core.components.ast.LookupValue)(*store, parentEntity);
+		if (has) defaulted = parentEntity;
+		else if (defaulted != ecrs.registry.invalidEntity) {
 			immutable doir.core.diagnostics.Related[1] earlier = [doir.core.diagnostics.Related([defaulted], "this parameter has a default, and one without follows it")];
-			cast(void) doir.core.evaluation.report(evaluation, p, diagnose.Kind.error, "F-Default: only a run of trailing parameters may have defaults, and this one follows a parameter that has one", "give this parameter a default too, or move the defaulted parameters after it", earlier[]); // a refusal sets `refused`
+			cast(void) doir.core.evaluation.report(evaluation, parentEntity, diagnose.Kind.error, "F-Default: only a run of trailing parameters may have defaults, and this one follows a parameter that has one", "give this parameter a default too, or move the defaulted parameters after it", earlier[]); // a refusal sets `refused`
 			resolved = false;
 			break;
 		}
 	}
-	auto returned = ecrs.context.findComponent!(doir.core.components.ast.LookupFunctionReturn)(*store, f);
-	if (returned is null || ecrs.context.hasComponent!(doir.core.components.ast.FunctionReturn)(*store, f) || doir.core.strings.text(*evaluation.strings, returned.name) == "_") return resolved;
+	auto returned = ecrs.context.findComponent!(doir.core.components.ast.LookupFunctionReturn)(*store, fixture);
+	if (returned is null || ecrs.context.hasComponent!(doir.core.components.ast.FunctionReturn)(*store, fixture) || doir.core.strings.text(*evaluation.strings, returned.name) == "_") return resolved;
 	immutable name = returned.name;
 	// A parameter named in the function type's own return type is that parameter (R-Param).
-	immutable own = parameterNamed(*store, f, name);
-	auto type = own != invalidEntity ? found(own) : resolveName(evaluation, f, f, name, log);
+	immutable own = parameterNamed(*store, fixture, name);
+	auto type = own != ecrs.registry.invalidEntity ? found(own) : resolveName(evaluation, fixture, fixture, name, log);
 	if (type.outcome != Outcome.found) return resolved && type.outcome != Outcome.failed;
-	if (ecrs.context.setComponent!(doir.core.components.ast.FunctionReturn)(*store, f, doir.core.components.ast.FunctionReturn([type.entity]))) return resolved;
+	if (ecrs.context.setComponent!(doir.core.components.ast.FunctionReturn)(*store, fixture, doir.core.components.ast.FunctionReturn([type.entity]))) return resolved;
 	evaluation.refused = true;
 	return false;
 }
 
 // Resolves the callee and arguments of call `e` (WF-Arg); false if one names nothing, reported.
-private bool resolveCall(ref doir.core.evaluation.Evaluation evaluation, EntityId e, doir.core.evaluation.ReadLog* log) {
+private bool resolveCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, doir.core.evaluation.ReadLog* log) {
 	auto store = evaluation.store;
-	auto callee = resolveName(evaluation, e, e, ecrs.context.getComponent!(doir.core.components.ast.LookupCall)(*store, e).name, log);
+	auto callee = resolveName(evaluation, entity, entity, ecrs.context.getComponent!(doir.core.components.ast.LookupCall)(*store, entity).name, log);
 	bool resolved = callee.outcome != Outcome.failed;
 	auto inputs = doir.core.components.ast.FunctionInputs();
 	bool owned = true;
 	scope(exit) if (owned) inputs.finalize();
-	if (auto written = ecrs.context.findComponent!(doir.core.components.ast.LookupFunctionInputs)(*store, e))
-		foreach (name; fp.dynarray.slice(written.names.p)) {
-			auto argument = resolveName(evaluation, e, e, name, log);
+	if (auto written = ecrs.context.findComponent!(doir.core.components.ast.LookupFunctionInputs)(*store, entity))
+		foreach (name; fp.dynarray.slice(written.names)) {
+			auto argument = resolveName(evaluation, entity, entity, name, log);
 			resolved = argument.outcome != Outcome.failed && resolved;
 			if (argument.outcome == Outcome.found && !fp.dynarray.pushBack(inputs.related, argument.entity)) {
 				evaluation.refused = true;
 				return false;
 			}
 		}
-	if (!resolved || callee.outcome != Outcome.found || ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(*store, e)) return resolved;
-	if (ecrs.context.setComponent!(doir.core.components.ast.Call)(*store, e, doir.core.components.ast.Call([callee.entity])) && ecrs.context.setComponent!(doir.core.components.ast.FunctionInputs)(*store, e, inputs)) {
+	if (!resolved || callee.outcome != Outcome.found || ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(*store, entity)) return resolved;
+	if (ecrs.context.setComponent!(doir.core.components.ast.Call)(*store, entity, doir.core.components.ast.Call([callee.entity])) && ecrs.context.setComponent!(doir.core.components.ast.FunctionInputs)(*store, entity, inputs)) {
 		owned = false;
 		return true;
 	}
@@ -697,6 +743,12 @@ private bool resolveCall(ref doir.core.evaluation.Evaluation evaluation, EntityI
 /// The entities read go into `log` unless it is null.
 /// Returns false if a name names nothing, which is reported, or on a refused allocation, which sets `evaluation.refused`.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   declaration = The declaration entity id.
+///   log = Optional read log for dependency tracking, or null.
+///
+/// Returns: True on success, or false on failure or allocation refusal.
 /// Examples:
 /// ---
 /// static import ecrs.context;
@@ -707,13 +759,13 @@ private bool resolveCall(ref doir.core.evaluation.Evaluation evaluation, EntityI
 /// scope(exit) doir.core.evaluation.free(evaluation);
 /// assert(resolveDeclaration(evaluation, ecrs.context.addEntity(store), null));
 /// ---
-bool resolveDeclaration(ref doir.core.evaluation.Evaluation evaluation, EntityId declaration, doir.core.evaluation.ReadLog* log) {
+bool resolveDeclaration(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, doir.core.evaluation.ReadLog* log) {
 	auto store = evaluation.store;
 	if (auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, declaration)) cast(void) indexOf(evaluation, parent.parent); // a refusal sets `refused`
 	bool resolved = resolveType(evaluation, declaration, declaration, log).outcome != Outcome.failed;
 	if (isFunctionType(*store, declaration)) resolved = resolveFunctionType(evaluation, declaration, log) && resolved;
 	if (auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, declaration)) {
-		auto part = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, type.type);
+		const part = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, type.type);
 		if (part !is null && part.parent == declaration && isFunctionType(*store, type.type)) resolved = resolveFunctionType(evaluation, type.type, log) && resolved;
 	}
 	if (ecrs.context.hasComponent!(doir.core.components.ast.LookupCall)(*store, declaration)) resolved = resolveCall(evaluation, declaration, log) && resolved;
@@ -735,123 +787,166 @@ version(unittest) {
 		doir.core.strings.Strings strings;
 		doir.core.positions.Positions positions;
 		doir.core.evaluation.Evaluation evaluation;
-		EntityId root;
+		ecrs.registry.EntityId root;
 	}
 
-	private void setUp(ref Fixture f, const(char)[] text, const(string)[] lower = null) {
-		f.store = ecrs.context.create();
-		f.evaluation = doir.core.evaluation.Evaluation(&f.store, &f.strings, &f.positions);
-		f.root = doir.core.parse.parse(f.store, f.strings, f.positions, text).get.root;
-		assert(doir.core.evaluation.addLevel(f.evaluation, f.root));
-		foreach (l; lower) assert(doir.core.evaluation.addLevel(f.evaluation, doir.core.parse.parse(f.store, f.strings, f.positions, l).get.root));
+	private void setUp(ref Fixture fixture, const(char)[] text, const(string)[] lower = null) {
+		fixture.store = ecrs.context.create();
+		fixture.evaluation = doir.core.evaluation.Evaluation(&fixture.store, &fixture.strings, &fixture.positions);
+		fixture.root = doir.core.parse.parse(fixture.store, fixture.strings, fixture.positions, text).get.root;
+		assert(doir.core.evaluation.addLevel(fixture.evaluation, fixture.root), "doir.core.evaluation.addLevel(f.evaluation, f.root)");
+
+		foreach (levelText; lower) assert(doir.core.evaluation.addLevel(fixture.evaluation, doir.core.parse.parse(fixture.store, fixture.strings, fixture.positions, levelText).get.root), "add lower level");
 	}
 
-	private void tearDown(ref Fixture f) {
-		doir.core.evaluation.free(f.evaluation);
-		doir.core.positions.free(f.positions);
-		doir.core.strings.free(f.strings);
-		ecrs.context.free(f.store);
+	private void tearDown(ref Fixture fixture) {
+		doir.core.evaluation.free(fixture.evaluation);
+		doir.core.positions.free(fixture.positions);
+		doir.core.strings.free(fixture.strings);
+		ecrs.context.free(fixture.store);
 	}
 
 	// The entry of `block` at `path` of indices, each into the block the one before names.
-	private EntityId at(ref Fixture f, EntityId block, scope const(size_t)[] path...) {
-		foreach (i; path) block = ecrs.context.getComponent!(doir.core.components.ast.Block)(f.store, block).related[i];
+	private ecrs.registry.EntityId at(ref Fixture fixture, ecrs.registry.EntityId block, scope const(size_t)[] path...) {
+		foreach (i; path) block = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, block).related[i];
 		return block;
 	}
 
-	private EntityId typeOf(ref Fixture f, EntityId e) {
-		auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(f.store, e);
-		return type is null ? invalidEntity : type.type;
+	private ecrs.registry.EntityId typeOf(ref Fixture fixture, ecrs.registry.EntityId entity) {
+		auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(fixture.store, entity);
+		return type is null ? ecrs.registry.invalidEntity : type.type;
 	}
 }
 
-unittest { // scopes: shadowing, forward references, parameters, merged namespaces and the levels below
+@system unittest { // scopes: shadowing, forward references, parameters, merged namespaces and the levels below
 	static immutable string[2] lowerLevels = ["hidden : type = {}\nlibrary : namespace = {}\n", "low_t : type = {}\ntype : type = {}\nnamespace : type = {}\n"];
-	Fixture f;
-	setUp(f, "x : T\nT : type = {}\nns : namespace = {\n\tT : type = {}\n\ty : T\n\tz : other.U\n}\nf : (P: type, a: P) -> P = {\n\tb : P\n}\nns : namespace = {\n\tw : T\n}\nother : namespace = {\n\tU : type = {}\n}\nlow : low_t\n",
+	Fixture fixture;
+	setUp(fixture, "x : T\nT : type = {}\nns : namespace = {\n\tT : type = {}\n\ty : T\n\tz : other.U\n}\nf : (P: type, a: P) -> P = {\n\tb : P\n}\nns : namespace = {\n\tw : T\n}\nother : namespace = {\n\tU : type = {}\n}\nlow : low_t\n",
 		lowerLevels[]);
-	scope(exit) tearDown(f);
-	immutable T = at(f, f.root, 1), innerT = at(f, f.root, 2, 0), U = at(f, f.root, 5, 0);
+	scope(exit) tearDown(fixture);
+	immutable T = at(fixture, fixture.root, 1), innerT = at(fixture, fixture.root, 2, 0), U = at(fixture, fixture.root, 5, 0);
 	static immutable size_t[][7] declarations = [[0], [2, 1], [2, 2], [3], [3, 0], [4, 0], [6]];
-	foreach (path; declarations) assert(resolveDeclaration(f.evaluation, at(f, f.root, path), null));
-	assert(typeOf(f, at(f, f.root, 0)) == T, "a forward reference resolves (R-Order)");
-	assert(typeOf(f, at(f, f.root, 2, 1)) == innerT, "an inner name shadows an outer one (R-Shadow)");
-	assert(typeOf(f, at(f, f.root, 2, 2)) == U, "a path's later segments are sought inside its first (R-Qual)");
-	immutable fType = typeOf(f, at(f, f.root, 3));
-	immutable P = ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(f.store, fType).related[0];
-	assert(typeOf(f, at(f, f.root, 3, 0)) == P, "a body sees its function's parameters (R-Param)");
-	assert(ecrs.context.getComponent!(doir.core.components.ast.FunctionReturn)(f.store, fType).type == P, "the return type names a parameter");
-	assert(typeOf(f, at(f, f.root, 4, 0)) == innerT, "namespaces of one name merge, so the first block's `T` is seen from the second (R-Merge)");
-	assert(typeOf(f, at(f, f.root, 6)) != invalidEntity, "the builtin block, the lowest level, is seen whole");
-	assert(fp.dynarray.length(f.evaluation.diagnostics) == 0);
+	foreach (path; declarations) assert(resolveDeclaration(fixture.evaluation, at(fixture, fixture.root, path), null), "declaration resolves");
+	assert(typeOf(fixture, at(fixture, fixture.root, 0)) == T, "a forward reference resolves (R-Order)");
+	assert(typeOf(fixture, at(fixture, fixture.root, 2, 1)) == innerT, "an inner name shadows an outer one (R-Shadow)");
+	assert(typeOf(fixture, at(fixture, fixture.root, 2, 2)) == U, "a path's later segments are sought inside its first (R-Qual)");
+	immutable fType = typeOf(fixture, at(fixture, fixture.root, 3));
+	immutable P = ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(fixture.store, fType).related[0];
+	assert(typeOf(fixture, at(fixture, fixture.root, 3, 0)) == P, "a body sees its function's parameters (R-Param)");
+	assert(ecrs.context.getComponent!(doir.core.components.ast.FunctionReturn)(fixture.store, fType).type == P, "the return type names a parameter");
+	assert(typeOf(fixture, at(fixture, fixture.root, 4, 0)) == innerT, "namespaces of one name merge, so the first block's `T` is seen from the second (R-Merge)");
+	assert(typeOf(fixture, at(fixture, fixture.root, 6)) != ecrs.registry.invalidEntity, "the builtin block, the lowest level, is seen whole");
+	assert(fp.dynarray.size(fixture.evaluation.diagnostics) == 0, "fp.dynarray.size(f.evaluation.diagnostics) == 0");
+
 
 	// A lower level's root is seen only through its namespaces (R-Unqual).
-	immutable library = doir.core.strings.intern(f.strings, "library"), hidden = doir.core.strings.intern(f.strings, "hidden");
-	assert(lookup(f.evaluation, f.root, library, null).outcome == Outcome.found);
-	assert(lookup(f.evaluation, f.root, hidden, null).outcome == Outcome.missing);
+	immutable library = doir.core.strings.intern(fixture.strings, "library"), hidden = doir.core.strings.intern(fixture.strings, "hidden");
+	assert(lookup(fixture.evaluation, fixture.root, library, null).outcome == Outcome.found, "lookup(f.evaluation, f.root, library, null).outcome == Outcom...");
+
+	assert(lookup(fixture.evaluation, fixture.root, hidden, null).outcome == Outcome.missing, "lookup(f.evaluation, f.root, hidden, null).outcome == Outcome...");
+
 }
 
-unittest { // aliases: followed where used, missing referents reported at the use, and chains back to themselves a Q-Cycle
-	Fixture f;
-	setUp(f, "a : alias = b\nb : alias = a\ngood : alias = target\ntarget : type = {}\nmissing : alias = nowhere\nuse : good\nbad : missing\nloop : a\n");
-	scope(exit) tearDown(f);
-	immutable target = at(f, f.root, 3);
-	assert(resolveDeclaration(f.evaluation, at(f, f.root, 5), null) && typeOf(f, at(f, f.root, 5)) == target, "a use reads through the alias (A-Transparent)");
-	assert(fp.dynarray.length(f.evaluation.diagnostics) == 0, "an alias to nothing is no error until used (A-Res)");
-	assert(!resolveDeclaration(f.evaluation, at(f, f.root, 6), null));
-	auto absent = f.evaluation.diagnostics[0];
-	assert(fp.string.startsWith(fp.string.slice(absent.message), "A-Res: ") && fp.string.slice(absent.hint) == absentHint);
-	assert(absent.subject == at(f, f.root, 6) && absent.annotations[0].target == at(f, f.root, 4));
-	assert(!resolveDeclaration(f.evaluation, at(f, f.root, 7), null));
-	assert(fp.string.startsWith(fp.string.slice(f.evaluation.diagnostics[1].message), "Q-Cycle: the resolution of `a` needs the resolution of `b`"));
-	assert(fp.dynarray.length(f.evaluation.diagnostics) == 2 && !resolveDeclaration(f.evaluation, at(f, f.root, 7), null) && fp.dynarray.length(f.evaluation.diagnostics) == 2, "a cycle is reported once");
+@system unittest { // aliases: followed where used, missing referents reported at the use, and chains back to themselves a Q-Cycle
+	Fixture fixture;
+	setUp(fixture, "a : alias = b\nb : alias = a\ngood : alias = target\ntarget : type = {}\nmissing : alias = nowhere\nuse : good\nbad : missing\nloop : a\n");
+	scope(exit) tearDown(fixture);
+	immutable target = at(fixture, fixture.root, 3);
+	assert(resolveDeclaration(fixture.evaluation, at(fixture, fixture.root, 5), null), "a use reads through the alias (A-Transparent)");
+	assert(typeOf(fixture, at(fixture, fixture.root, 5)) == target, "a use reads through the alias (A-Transparent)");
+
+	assert(fp.dynarray.size(fixture.evaluation.diagnostics) == 0, "an alias to nothing is no error until used (A-Res)");
+	assert(!resolveDeclaration(fixture.evaluation, at(fixture, fixture.root, 6), null), "!resolveDeclaration(f.evaluation, at(f, f.root, 6), null)");
+
+	auto absent = fixture.evaluation.diagnostics[0];
+	assert(fp.string.startsWith(fp.string.slice(absent.message), "A-Res: "), "fp.string.startsWith(fp.string.slice(absent.message), \"A-Res...");
+	assert(fp.string.slice(absent.hint) == absentHint, "fp.string.slice(absent.hint) == absentHint");
+
+	assert(absent.subject == at(fixture, fixture.root, 6), "absent.subject == at(f, f.root, 6)");
+	assert(absent.annotations[0].target == at(fixture, fixture.root, 4), "absent.annotations[0].target == at(f, f.root, 4)");
+
+	assert(!resolveDeclaration(fixture.evaluation, at(fixture, fixture.root, 7), null), "!resolveDeclaration(f.evaluation, at(f, f.root, 7), null)");
+
+	assert(fp.string.startsWith(fp.string.slice(fixture.evaluation.diagnostics[1].message), "Q-Cycle: the resolution of `a` needs the resolution of `b`"), "fp.string.startsWith(fp.string.slice(f.evaluation.diagnostics...");
+
+	assert(fp.dynarray.size(fixture.evaluation.diagnostics) == 2, "a cycle is reported once");
+	assert(!resolveDeclaration(fixture.evaluation, at(fixture, fixture.root, 7), null), "a cycle is reported once");
+	assert(fp.dynarray.size(fixture.evaluation.diagnostics) == 2, "a cycle is reported once");
+
 }
 
-unittest { // reports: an unknown name, a missing later segment, another function's parameter, a name declared twice, merged members declared twice
-	Fixture f;
-	setUp(f, "x : nowhere\nns : namespace = {}\ny : ns.inside\nunary_t : type = (n: T) -> T\ng : (v: T) -> T = {\n\t_ : n\n}\nd : T\nd : T\ns : namespace = {\n\tm : T\n}\ns : namespace = {\n\tm : T\n}\nT : type = {}\n");
-	scope(exit) tearDown(f);
-	assert(!resolveDeclaration(f.evaluation, at(f, f.root, 0), null));
-	assert(!resolveDeclaration(f.evaluation, at(f, f.root, 2), null));
-	assert(!resolveDeclaration(f.evaluation, at(f, f.root, 4, 0), null));
-	auto d = fp.dynarray.slice(f.evaluation.diagnostics);
-	assert(d.length == 5, "the root's index reports its two clashes when first built, before the three names");
-	assert(fp.string.slice(d[0].message) == "WF-Unique: `d` is declared twice in one block" && fp.string.slice(d[0].hint) == uniqueHint);
-	assert(d[0].subject == at(f, f.root, 6) && d[0].annotations[0].target == at(f, f.root, 5) && fp.string.slice(d[0].annotations[0].message) == "it is first declared here");
-	assert(fp.string.startsWith(fp.string.slice(d[1].message), "WF-Unique: `m` is declared twice in one namespace, whose declarations merge (R-Merge)") && fp.string.slice(d[1].hint) == mergedHint);
-	assert(fp.string.slice(d[2].message) == "R-Unqual: no declaration named `nowhere` is visible here" && fp.string.slice(d[2].hint) == unqualifiedHint);
-	assert(fp.string.startsWith(fp.string.slice(d[3].message), "R-Qual: ") && fp.string.slice(d[3].hint) == qualifiedHint);
-	assert(fp.string.slice(d[4].message) == "R-Unqual: no declaration named `n` is visible here; it is a parameter of another function's type, which only that function's body sees (R-Param)");
+@system unittest { // reports: an unknown name, a missing later segment, another function's parameter, a name declared twice, merged members declared twice
+	Fixture fixture;
+	setUp(fixture, "x : nowhere\nns : namespace = {}\ny : ns.inside\nunary_t : type = (n: T) -> T\ng : (v: T) -> T = {\n\t_ : n\n}\nd : T\nd : T\ns : namespace = {\n\tm : T\n}\ns : namespace = {\n\tm : T\n}\nT : type = {}\n");
+	scope(exit) tearDown(fixture);
+	assert(!resolveDeclaration(fixture.evaluation, at(fixture, fixture.root, 0), null), "!resolveDeclaration(f.evaluation, at(f, f.root, 0), null)");
+
+	assert(!resolveDeclaration(fixture.evaluation, at(fixture, fixture.root, 2), null), "!resolveDeclaration(f.evaluation, at(f, f.root, 2), null)");
+
+	assert(!resolveDeclaration(fixture.evaluation, at(fixture, fixture.root, 4, 0), null), "!resolveDeclaration(f.evaluation, at(f, f.root, 4, 0), null)");
+
+	auto diagnostics = fp.dynarray.slice(fixture.evaluation.diagnostics);
+	assert(diagnostics.length == 5, "the root's index reports its two clashes when first built, before the three names");
+	assert(fp.string.slice(diagnostics[0].message) == "WF-Unique: `d` is declared twice in one block", "fp.string.slice(d[0].message) == \"WF-Unique: `d` is declared...");
+	assert(fp.string.slice(diagnostics[0].hint) == uniqueHint, "fp.string.slice(d[0].hint) == uniqueHint");
+
+	assert(diagnostics[0].subject == at(fixture, fixture.root, 6), "d[0].subject == at(f, f.root, 6)");
+	assert(diagnostics[0].annotations[0].target == at(fixture, fixture.root, 5), "d[0].annotations[0].target == at(f, f.root, 5)");
+	assert(fp.string.slice(diagnostics[0].annotations[0].message) == "it is first declared here", "fp.string.slice(d[0].annotations[0].message) == \"it is first...");
+
+	assert(fp.string.startsWith(fp.string.slice(diagnostics[1].message), "WF-Unique: `m` is declared twice in one namespace, whose declarations merge (R-Merge)"), "fp.string.startsWith(fp.string.slice(d[1].message), \"WF-Uniq...");
+	assert(fp.string.slice(diagnostics[1].hint) == mergedHint, "fp.string.slice(d[1].hint) == mergedHint");
+
+	assert(fp.string.slice(diagnostics[2].message) == "R-Unqual: no declaration named `nowhere` is visible here", "fp.string.slice(d[2].message) == \"R-Unqual: no declaration n...");
+	assert(fp.string.slice(diagnostics[2].hint) == unqualifiedHint, "fp.string.slice(d[2].hint) == unqualifiedHint");
+
+	assert(fp.string.startsWith(fp.string.slice(diagnostics[3].message), "R-Qual: "), "fp.string.startsWith(fp.string.slice(d[3].message), \"R-Qual:...");
+	assert(fp.string.slice(diagnostics[3].hint) == qualifiedHint, "fp.string.slice(d[3].hint) == qualifiedHint");
+
+	assert(fp.string.slice(diagnostics[4].message) == "R-Unqual: no declaration named `n` is visible here; it is a parameter of another function's type, which only that function's body sees (R-Param)", "fp.string.slice(d[4].message) == \"R-Unqual: no declaration n...");
+
 }
 
-unittest { // pastes: the declarations land in the includer's block after the paste, keyed there and located in their own file
-	static import fp.io;
-	static import doir.core.paste;
-	static import doir.core.locations;
+@system unittest { // pastes: the declarations land in the includer's block after the paste, keyed there and located in their own file
 	static import doir.core.components.source;
-	static __gshared const(char)[] pastedText = "p : T = 1\nq : T = 2\n";
-	static std.typecons.Nullable!(char*) readPasted(const(char)[] path) @nogc nothrow {
-		assert(path == "dir/pasted.doir");
+	static import doir.core.locations;
+	static import doir.core.paste;
+	static import fp.io;
+	__gshared const(char)[] pastedText = "p : T = 1\nq : T = 2\n";
+	static std.typecons.Nullable!(fp.string.String) readPasted(const(char)[] path) @nogc nothrow {
+		assert(path == "dir/pasted.doir", "path == \"dir/pasted.doir\"");
+
 		return fp.string.clone(pastedText);
 	}
-	Fixture f;
-	setUp(f, "path : c = \"pasted.doir\"\n_ : T = compiler.paste_file(path)\nlast : T\n");
-	scope(exit) tearDown(f);
-	assert(doir.core.evaluation.addFile(f.evaluation, f.root, "dir/main.doir", fp.string.clone("x").get));
-	f.evaluation.readFile = &readPasted;
-	assert(doir.core.paste.pasteFiles(f.evaluation, f.root) && fp.dynarray.length(f.evaluation.diagnostics) == 0);
-	auto entries = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(f.store, f.root).related);
-	assert(entries.length == 5 && nameOf(f.store, entries[2]) == doir.core.strings.find(f.strings, "p") && nameOf(f.store, entries[3]) == doir.core.strings.find(f.strings, "q"));
-	assert(ecrs.context.getComponent!(doir.core.components.ast.Parent)(f.store, entries[2]).parent == f.root);
+	Fixture fixture;
+	setUp(fixture, "path : c = \"pasted.doir\"\n_ : T = compiler.paste_file(path)\nlast : T\n");
+	scope(exit) tearDown(fixture);
+	assert(doir.core.evaluation.addFile(fixture.evaluation, fixture.root, "dir/main.doir", fp.string.clone("x").get), "doir.core.evaluation.addFile(f.evaluation, f.root, \"dir/main...");
+
+	fixture.evaluation.readFile = &readPasted;
+	assert(doir.core.paste.pasteFiles(fixture.evaluation, fixture.root), "doir.core.paste.pasteFiles(f.evaluation, f.root)");
+	assert(fp.dynarray.size(fixture.evaluation.diagnostics) == 0, "fp.dynarray.size(f.evaluation.diagnostics) == 0");
+
+	auto entries = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.root).related);
+	assert(entries.length == 5, "entries.length == 5");
+	assert(nameOf(fixture.store, entries[2]) == doir.core.strings.find(fixture.strings, "p"), "nameOf(f.store, entries[2]) == doir.core.strings.find(f.strin...");
+	assert(nameOf(fixture.store, entries[3]) == doir.core.strings.find(fixture.strings, "q"), "nameOf(f.store, entries[3]) == doir.core.strings.find(f.strin...");
+
+	assert(ecrs.context.getComponent!(doir.core.components.ast.Parent)(fixture.store, entries[2]).parent == fixture.root, "ecrs.context.getComponent!(doir.core.components.ast.Parent)(f...");
+
 	foreach (i; 1 .. entries.length)
-		assert(doir.core.positions.precedes(f.positions, ecrs.context.getComponent!(doir.core.components.source.LexicalPosition)(f.store, entries[i - 1]).at, ecrs.context.getComponent!(doir.core.components.source.LexicalPosition)(f.store, entries[i]).at), "pasted declarations are keyed as if written there (C-Order)");
-	immutable q = doir.core.locations.rootRange(f.store, entries[3]).get;
-	assert(pastedText[q.start .. q.end] == "q : T = 2" && fp.string.slice(doir.core.evaluation.fileOf(f.evaluation, q.root).path) == "dir/pasted.doir");
-	assert(lookup(f.evaluation, entries[4], doir.core.strings.find(f.strings, "q"), null).entity == entries[3], "pasted names are the block's own");
-	assert(doir.core.paste.pasteFiles(f.evaluation, f.root) && fp.dynarray.length(ecrs.context.getComponent!(doir.core.components.ast.Block)(f.store, f.root).related) == 5, "no paste runs twice");
+		assert(doir.core.positions.precedes(fixture.positions, ecrs.context.getComponent!(doir.core.components.source.LexicalPosition)(fixture.store, entries[i - 1]).at, ecrs.context.getComponent!(doir.core.components.source.LexicalPosition)(fixture.store, entries[i]).at), "pasted declarations are keyed as if written there (C-Order)");
+	immutable queryPath = doir.core.locations.rootRange(fixture.store, entries[3]).get;
+	assert(pastedText[queryPath.start .. queryPath.end] == "q : T = 2", "pastedText[q.start .. q.end] == \"q : T = 2\"");
+	assert(fp.string.slice(doir.core.evaluation.fileOf(fixture.evaluation, queryPath.root).path) == "dir/pasted.doir", "fp.string.slice(doir.core.evaluation.fileOf(f.evaluation, q.r...");
+
+	assert(lookup(fixture.evaluation, entries[4], doir.core.strings.find(fixture.strings, "q"), null).entity == entries[3], "pasted names are the block's own");
+	assert(doir.core.paste.pasteFiles(fixture.evaluation, fixture.root), "no paste runs twice");
+	assert(fp.dynarray.size(ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.root).related) == 5, "no paste runs twice");
+
 }
 
-unittest { // seeded: lookups through random nested namespaces agree with a model of the scope chain (R-Unqual, R-Qual, R-Shadow)
+@system unittest { // seeded: lookups through random nested namespaces agree with a model of the scope chain (R-Unqual, R-Qual, R-Shadow)
 	static import fp.algorithms;
 	enum nodeCount = 24, names = 4;
 	static immutable string[names] spelled = ["a", "b", "c", "d"];
@@ -862,39 +957,45 @@ unittest { // seeded: lookups through random nested namespaces agree with a mode
 		bool[names][nodeCount] taken;
 		size_t count = 1;
 		while (count < nodeCount) {
-			immutable p = fp.algorithms.randomBelow(random, count), n = fp.algorithms.randomBelow(random, names);
-			if (taken[p][n]) continue;
-			taken[p][n] = true;
-			parent[count] = p;
-			name[count] = n;
+			immutable parentEntity = fp.algorithms.randomBelow(random, count), targetId = fp.algorithms.randomBelow(random, names);
+			if (taken[parentEntity][targetId]) continue;
+			taken[parentEntity][targetId] = true;
+			parent[count] = parentEntity;
+			name[count] = targetId;
 			++count;
 		}
 		// Writes node i and its children in preorder, the order the parse creates them in.
-		char* text = null;
+		fp.string.String text;
 		scope(exit) fp.string.free(text);
 		size_t[nodeCount] order;
 		size_t written = 0;
 		void write(size_t i, size_t depth) @nogc nothrow {
 			order[written++] = i;
 			if (i != 0) {
-				foreach (k; 1 .. depth) assert(fp.string.concatenate(text, "\t"));
-				assert(fp.string.concatenate(text, spelled[name[i]]) && fp.string.concatenate(text, " : namespace = {\n"));
+				foreach (k; 1 .. depth) assert(fp.string.concatenate(text, "\t"), "append tab");
+				assert(fp.string.concatenate(text, spelled[name[i]]), "fp.string.concatenate(text, spelled[name[i]])");
+				assert(fp.string.concatenate(text, " : namespace = {\n"), "fp.string.concatenate(text, \" : namespace = {\\n\")");
+
 			}
-			foreach (c; 1 .. nodeCount) if (parent[c] == i) write(c, depth + 1);
+			foreach (childIndex; 1 .. nodeCount) {
+				if (parent[childIndex] == i) write(childIndex, depth + 1);
+			}
 			if (i != 0) {
-				foreach (k; 1 .. depth) assert(fp.string.concatenate(text, "\t"));
-				assert(fp.string.concatenate(text, "}\n"));
+				foreach (k; 1 .. depth) assert(fp.string.concatenate(text, "\t"), "append tab");
+				assert(fp.string.concatenate(text, "}\n"), "fp.string.concatenate(text, \"}\\n\")");
+
 			}
 		}
 		write(0, 0);
-		Fixture f;
-		setUp(f, fp.string.slice(text));
-		scope(exit) tearDown(f);
-		EntityId[nodeCount] entity;
+		Fixture fixture;
+		setUp(fixture, fp.string.slice(text));
+		scope(exit) tearDown(fixture);
+		ecrs.registry.EntityId[nodeCount] entity;
 		alias Tree = ecrs.tree.View!(doir.core.components.ast.Block, doir.core.limits.maxNesting + 1);
 		size_t k = 0;
-		foreach (e; fp.tree.nodes!(fp.tree.Order.preorder)(Tree(&f.store), f.root)) entity[order[k++]] = e;
-		assert(k == nodeCount);
+		foreach (node; fp.tree.nodes!(fp.tree.Order.preorder)(Tree(&fixture.store), fixture.root)) entity[order[k++]] = node;
+		assert(k == nodeCount, "k == nodeCount");
+
 		foreach (query; 0 .. 40) {
 			immutable from = fp.algorithms.randomBelow(random, nodeCount);
 			immutable first = fp.algorithms.randomBelow(random, names), second = fp.algorithms.randomBelow(random, names);
@@ -902,36 +1003,51 @@ unittest { // seeded: lookups through random nested namespaces agree with a mode
 			// The model's first segment: the nearest enclosing block, from `from`'s own, with a child of that name.
 			size_t expected = fp.pointer.notFound;
 			for (size_t scope_ = from;; scope_ = parent[scope_]) {
-				foreach (c; 1 .. nodeCount) if (parent[c] == scope_ && name[c] == first) expected = c;
+				foreach (childIndex; 1 .. nodeCount) {
+					if (parent[childIndex] == scope_ && name[childIndex] == first) expected = childIndex;
+				}
 				if (expected != fp.pointer.notFound || scope_ == 0) break;
 			}
 			if (twoSegments && expected != fp.pointer.notFound) {
 				size_t inside = fp.pointer.notFound;
-				foreach (c; 1 .. nodeCount) if (parent[c] == expected && name[c] == second) inside = c;
+				foreach (childIndex; 1 .. nodeCount) {
+					if (parent[childIndex] == expected && name[childIndex] == second) inside = childIndex;
+				}
 				expected = inside;
 			}
-			char* path = null;
+			fp.string.String path;
 			scope(exit) fp.string.free(path);
-			assert(fp.string.concatenate(path, spelled[first]) && (!twoSegments || (fp.string.concatenate(path, ".") && fp.string.concatenate(path, spelled[second]))));
+			assert(fp.string.concatenate(path, spelled[first]), "fp.string.concatenate(path, spelled[first])");
+			assert((!twoSegments || (fp.string.concatenate(path, ".") && fp.string.concatenate(path, spelled[second]))), "(!twoSegments || (fp.string.concatenate(path, \".\") && fp.st...");
+
 			// A lookup from inside node `from` starts in its block: from a declaration it contains.
-			immutable within = from == 0 ? f.root : entity[from];
-			auto inside = ecrs.context.getComponent!(doir.core.components.ast.Block)(f.store, within);
-			immutable start = fp.dynarray.length(inside.related) ? inside.related[0] : invalidEntity;
-			if (start == invalidEntity) continue;
-			auto got = lookup(f.evaluation, start, doir.core.strings.intern(f.strings, fp.string.slice(path)), null);
-			if (expected == fp.pointer.notFound) assert(got.outcome == Outcome.missing);
-			else assert(got.outcome == Outcome.found && got.entity == entity[expected]);
+			immutable within = from == 0 ? fixture.root : entity[from];
+			auto inside = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, within);
+			immutable start = fp.dynarray.size(inside.related) ? inside.related[0] : ecrs.registry.invalidEntity;
+			if (start == ecrs.registry.invalidEntity) continue;
+			const got = lookup(fixture.evaluation, start, doir.core.strings.intern(fixture.strings, fp.string.slice(path)), null);
+			if (expected == fp.pointer.notFound) assert(got.outcome == Outcome.missing, "expected missing outcome");
+			else {
+				assert(got.outcome == Outcome.found, "expected found outcome");
+				assert(got.entity == entity[expected], "resolved entity matches model");
+			}
 		}
 	}
 }
 
-unittest { // std.types.self names the enclosing type definition, and outside one is TF-Self
-	Fixture f;
-	setUp(f, "std : namespace = {\n\ttypes : namespace = {\n\t\tself : type\n\t}\n}\nnode : type = {\n\tnext : std.types.self\n}\nloose : std.types.self\ntype : type = {}\n");
-	scope(exit) tearDown(f);
-	immutable node = at(f, f.root, 1);
-	assert(resolveDeclaration(f.evaluation, at(f, f.root, 1, 0), null) && typeOf(f, at(f, f.root, 1, 0)) == node);
-	assert(!resolveDeclaration(f.evaluation, at(f, f.root, 2), null));
-	auto d = f.evaluation.diagnostics[0];
-	assert(fp.string.startsWith(fp.string.slice(d.message), "TF-Self: ") && fp.string.slice(d.hint) == selfHint && d.subject == at(f, f.root, 2));
+@system unittest { // std.types.self names the enclosing type definition, and outside one is TF-Self
+	Fixture fixture;
+	setUp(fixture, "std : namespace = {\n\ttypes : namespace = {\n\t\tself : type\n\t}\n}\nnode : type = {\n\tnext : std.types.self\n}\nloose : std.types.self\ntype : type = {}\n");
+	scope(exit) tearDown(fixture);
+	immutable node = at(fixture, fixture.root, 1);
+	assert(resolveDeclaration(fixture.evaluation, at(fixture, fixture.root, 1, 0), null), "resolveDeclaration(f.evaluation, at(f, f.root, 1, 0), null)");
+	assert(typeOf(fixture, at(fixture, fixture.root, 1, 0)) == node, "typeOf(f, at(f, f.root, 1, 0)) == node");
+
+	assert(!resolveDeclaration(fixture.evaluation, at(fixture, fixture.root, 2), null), "!resolveDeclaration(f.evaluation, at(f, f.root, 2), null)");
+
+	auto diagnostics = fixture.evaluation.diagnostics[0];
+	assert(fp.string.startsWith(fp.string.slice(diagnostics.message), "TF-Self: "), "fp.string.startsWith(fp.string.slice(d.message), \"TF-Self: \")");
+	assert(fp.string.slice(diagnostics.hint) == selfHint, "fp.string.slice(d.hint) == selfHint");
+	assert(diagnostics.subject == at(fixture, fixture.root, 2), "d.subject == at(f, f.root, 2)");
+
 }

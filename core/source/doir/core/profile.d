@@ -14,22 +14,20 @@
 /// ---
 module doir.core.profile;
 
+static import diagnose;
+static import doir.core.components.ast;
+static import doir.core.components.semantics;
+static import doir.core.evaluation;
+static import doir.core.folding;
+static import doir.core.strings;
+static import doir.core.types;
+static import ecrs.context;
+static import ecrs.registry;
 static import fp.dynarray;
 static import fp.pointer;
 static import fp.string;
+
 version(unittest) static import fp.testing;
-
-static import diagnose;
-
-static import ecrs.context;
-
-static import doir.core.strings;
-static import doir.core.evaluation;
-static import doir.core.folding;
-static import doir.core.types;
-static import doir.core.components.ast;
-
-public import ecrs.registry : EntityId, invalidEntity;
 
 @nogc nothrow:
 
@@ -43,15 +41,15 @@ static immutable string[6] towerBuiltins = ["levels.make", "levels.lower_to", "l
 static immutable string[13] outputBuiltins = ["emit_artifact", "emit", "emit_bytes", "emit_bits", "reserve", "position", "patch", "relocate", "sections.", "relocations.", "symbols.", "artifacts.", "assembler.bit_order"];
 
 // The path of `e` below the builtin block's `compiler` namespace, written into `buffer`; empty if it is not there.
-private const(char)[] builtinPath(ref doir.core.evaluation.Evaluation evaluation, EntityId e, ref char[128] buffer) {
+private const(char)[] builtinPath(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, ref char[128] buffer) {
 	auto store = evaluation.store;
 	auto levels = fp.dynarray.slice(evaluation.levels);
 	if (levels.length == 0 || evaluation.strings is null) return null;
-	EntityId[8] chain;
+	ecrs.registry.EntityId[8] chain;
 	size_t depth = 0;
-	for (EntityId at = e; depth < chain.length;) {
+	for (ecrs.registry.EntityId at = entity; depth < chain.length;) {
 		auto name = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, at);
-		auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
 		if (name is null || parent is null) return null;
 		if (doir.core.strings.text(*evaluation.strings, name.value) == "compiler" && parent.parent == levels[$ - 1]) break;
 		chain[depth++] = at;
@@ -62,7 +60,7 @@ private const(char)[] builtinPath(ref doir.core.evaluation.Evaluation evaluation
 	foreach_reverse (i, at; chain[0 .. depth]) {
 		const spelled = doir.core.strings.text(*evaluation.strings, ecrs.context.getComponent!(doir.core.components.ast.Name)(*store, at).value);
 		if (length + spelled.length + 1 > buffer.length) return null;
-		foreach (k, c; spelled) buffer[length + k] = c;
+		foreach (k, character; spelled) buffer[length + k] = character;
 		length += spelled.length;
 		if (i != 0) buffer[length++] = '.';
 	}
@@ -70,8 +68,8 @@ private const(char)[] builtinPath(ref doir.core.evaluation.Evaluation evaluation
 }
 
 // Reports `call` as one the core profile rejects: `subject` names it, `reason` says why.
-private void reject(ref doir.core.evaluation.Evaluation evaluation, EntityId call, const(char)[] subject, const(char)[] reason) {
-	char* message = null;
+private void reject(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, const(char)[] subject, const(char)[] reason) {
+	fp.string.String message;
 	scope(exit) fp.string.free(message);
 	if (!fp.string.concatenate(message, "P-Core: ") || !fp.string.concatenate(message, subject) || !fp.string.concatenate(message, reason)) {
 		evaluation.refused = true;
@@ -82,9 +80,14 @@ private void reject(ref doir.core.evaluation.Evaluation evaluation, EntityId cal
 
 /// Whether `path` names `standard.doir`, whatever directory it is in, which the core profile has built in (`P-Core`).
 ///
+/// Params:
+///   path = The file path.
+///
+/// Returns: True on success, or false on failure or allocation refusal.
 /// Examples:
 /// ---
-/// assert(namesStandard("../standard.doir") && !namesStandard("nonstandard.doir"));
+/// assert(namesStandard("../standard.doir"));
+/// assert(!namesStandard("nonstandard.doir"));
 /// ---
 bool namesStandard(const(char)[] path) {
 	enum name = "standard.doir";
@@ -92,15 +95,15 @@ bool namesStandard(const(char)[] path) {
 }
 
 // Whether `callee` is std's `name` directly below `space` below std, or directly below std for an empty `space`.
-private bool isStd(ref doir.core.evaluation.Evaluation evaluation, EntityId callee, const(char)[] space, const(char)[] name) {
+private bool isStd(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee, const(char)[] space, const(char)[] name) {
 	auto store = evaluation.store;
 	auto spelled = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, callee);
 	auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, callee);
 	if (spelled is null || parent is null || doir.core.strings.text(*evaluation.strings, spelled.value) != name) return false;
-	EntityId at = parent.parent;
+	ecrs.registry.EntityId at = parent.parent;
 	if (space.length) {
 		auto inside = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, at);
-		auto above = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
+		const above = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
 		if (inside is null || above is null || doir.core.strings.text(*evaluation.strings, inside.value) != space) return false;
 		at = above.parent;
 	}
@@ -114,6 +117,11 @@ private bool isStd(ref doir.core.evaluation.Evaluation evaluation, EntityId call
 /// A declaration that calls nothing is allowed.
 /// Returns false for a rejected call, and on a refused allocation while reporting it, which sets `evaluation.refused`.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   declaration = The declaration entity id.
+///
+/// Returns: True on success, or false on failure or allocation refusal.
 /// Examples:
 /// ---
 /// static import ecrs.context;
@@ -124,7 +132,7 @@ private bool isStd(ref doir.core.evaluation.Evaluation evaluation, EntityId call
 /// scope(exit) doir.core.evaluation.free(evaluation);
 /// assert(allowed(evaluation, ecrs.context.addEntity(store)));
 /// ---
-bool allowed(ref doir.core.evaluation.Evaluation evaluation, EntityId declaration) {
+bool allowed(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration) {
 	auto store = evaluation.store;
 	auto call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, declaration);
 	if (call is null || evaluation.strings is null) return true;
@@ -146,16 +154,16 @@ bool allowed(ref doir.core.evaluation.Evaluation evaluation, EntityId declaratio
 	// A paste or import of standard.doir, which the core has built in.
 	if ((path == "paste_file" || isStd(evaluation, callee, "", "import")) && arguments.length == 1) {
 		auto value = doir.core.folding.valueOf(evaluation, arguments[0]);
-		if (!value.isNull && value.get.kind == doir.core.folding.ComptimeKind.bytes && namesStandard(doir.core.strings.text(*evaluation.strings, doir.core.strings.StringId(cast(uint) value.get.bits)))) {
+		if (!value.isNull && value.get.kind == doir.core.components.semantics.ComptimeKind.bytes && namesStandard(doir.core.strings.text(*evaluation.strings, doir.core.strings.StringId(cast(uint) value.get.bits)))) {
 			reject(evaluation, declaration, "this brings in standard.doir", ", and std is built into the core profile, every one of its names there without it");
 			return false;
 		}
 	}
 	if (isStd(evaluation, callee, "targets", "compile_for") && arguments.length == 2) {
-		auto target = doir.core.folding.valueOf(evaluation, arguments[1]);
+		const target = doir.core.folding.valueOf(evaluation, arguments[1]);
 		auto levels = fp.dynarray.slice(evaluation.levels);
 		// The host target is the machine's level, the one above the builtin block.
-		immutable host = levels.length >= 2 ? levels[$ - 2] : invalidEntity;
+		immutable host = levels.length >= 2 ? levels[$ - 2] : ecrs.registry.invalidEntity;
 		if (target.isNull || target.get.entity != host) {
 			reject(evaluation, declaration, "std.targets.compile_for names a target other than the host", ", the core profile's only one");
 			return false;
@@ -166,7 +174,7 @@ bool allowed(ref doir.core.evaluation.Evaluation evaluation, EntityId declaratio
 
 
 
-unittest { // the calls the core profile rejects are reported at the call with the full-compiler hint; an ordinary call, and compile_for with the host, are allowed
+@system unittest { // the calls the core profile rejects are reported at the call with the full-compiler hint; an ordinary call, and compile_for with the host, are allowed
 	static import doir.core.parse;
 	static import doir.core.positions;
 	static import doir.core.semantics;
@@ -183,17 +191,19 @@ unittest { // the calls the core profile rejects are reported at the call with t
 	immutable std = doir.core.parse.parse(store, strings, positions, "std : namespace = {\n\ttext : type = {}\n\timport : (p: text) -> compiler.level\n\ttargets : namespace = {\n\t\tcompile_for : (e: compiler.level, t: compiler.level) -> compiler.level\n\t}\n}\n").get.root;
 	immutable machine = doir.core.parse.parse(store, strings, positions, "machine : namespace = {}\n").get.root;
 	immutable builtin = doir.core.parse.parse(store, strings, positions, "type : type = {}\nnamespace : type = {}\nmachine_level : type = {}\ncompiler : namespace = {\n\tlevel : type = {}\n\tlevels : namespace = {\n\t\tmake : (n: level) -> level\n\t\tthis_file : () -> level\n\t}\n\tsections : namespace = {\n\t\tmake : (n: level) -> level\n\t}\n}\n").get.root;
-	immutable EntityId[4] roots = [program, std, machine, builtin];
-	foreach (root; roots) assert(doir.core.evaluation.addLevel(evaluation, root));
+	immutable ecrs.registry.EntityId[4] roots = [program, std, machine, builtin];
+	foreach (root; roots) assert(doir.core.evaluation.addLevel(evaluation, root), "add level");
 	auto entries = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(store, program).related);
-	foreach (e; entries) cast(void) doir.core.semantics.evaluate(evaluation, e, null); // the rejected ones are reported
+	foreach (entry; entries) cast(void) doir.core.semantics.evaluate(evaluation, entry, null); // the rejected ones are reported
 	size_t reported = 0;
-	foreach (ref d; fp.dynarray.slice(evaluation.diagnostics)) {
-		if (!fp.string.startsWith(fp.string.slice(d.message), "P-Core: ")) continue;
+	foreach (ref item; fp.dynarray.slice(evaluation.diagnostics)) {
+		if (!fp.string.startsWith(fp.string.slice(item.message), "P-Core: ")) continue;
 		++reported;
-		assert(fp.string.slice(d.hint) == fullCompilerHint);
-		assert(d.subject == entries[4] || d.subject == entries[5] || d.subject == entries[6] || d.subject == entries[8], "each rejection is at the call");
+		assert(fp.string.slice(item.hint) == fullCompilerHint, "rejection carries full-compiler hint");
+		assert(item.subject == entries[4] || item.subject == entries[5] || item.subject == entries[6] || item.subject == entries[8], "each rejection is at the call");
 	}
 	assert(reported == 4, "make, an output builtin, an import of standard.doir and compile_for with another target");
-	assert(namesStandard("standard.doir") && namesStandard("a\\standard.doir") && !namesStandard("standard.doir.bak"));
+	assert(namesStandard("standard.doir"), "plain standard.doir matches");
+	assert(namesStandard("a\\standard.doir"), "windows path standard.doir matches");
+	assert(!namesStandard("standard.doir.bak"), "non-standard suffix does not match");
 }

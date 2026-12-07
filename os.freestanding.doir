@@ -47,11 +47,11 @@ export std : namespace = {
 				out : machine.pointer_difference = unsupported()
 				_ : _ = std.return(out)
 			}
-			read : (h: machine.pointer_difference, buffer: compiler.byte_pointer, length: machine.pointer_sized) -> machine.pointer_difference = {
+			read : (h: machine.pointer_difference, buffer: compiler.byte_pointer, size: machine.pointer_sized) -> machine.pointer_difference = {
 				out : machine.pointer_difference = unsupported()
 				_ : _ = std.return(out)
 			}
-			write : (h: machine.pointer_difference, buffer: compiler.byte_pointer, length: machine.pointer_sized) -> machine.pointer_difference = {
+			write : (h: machine.pointer_difference, buffer: compiler.byte_pointer, size: machine.pointer_sized) -> machine.pointer_difference = {
 				out : machine.pointer_difference = unsupported()
 				_ : _ = std.return(out)
 			}
@@ -129,16 +129,16 @@ export std : namespace = {
 				out : machine.pointer_sized = std.comptime_to_runtime(size)
 				_ : _ = std.return(out)
 			}
-			map : (length: machine.pointer_sized, protection: machine.pointer_sized) -> compiler.byte_pointer = {
+			map : (size: machine.pointer_sized, protection: machine.pointer_sized) -> compiler.byte_pointer = {
 				nowhere : compiler.byte_pointer = std.pointers.null()
 				out : compiler.byte_pointer = std.comptime_to_runtime(nowhere)
 				_ : _ = std.return(out)
 			}
-			unmap : (address: compiler.byte_pointer, length: machine.pointer_sized) -> machine.pointer_difference = {
+			unmap : (address: compiler.byte_pointer, size: machine.pointer_sized) -> machine.pointer_difference = {
 				out : machine.pointer_difference = unsupported()
 				_ : _ = std.return(out)
 			}
-			protect : (address: compiler.byte_pointer, length: machine.pointer_sized, protection: machine.pointer_sized) -> machine.pointer_difference = {
+			protect : (address: compiler.byte_pointer, size: machine.pointer_sized, protection: machine.pointer_sized) -> machine.pointer_difference = {
 				out : machine.pointer_difference = unsupported()
 				_ : _ = std.return(out)
 			}

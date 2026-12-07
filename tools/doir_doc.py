@@ -11,8 +11,8 @@ A declaration's trailing comment is appended to its documentation.
 
 With `--check`, nothing is written; instead each comment that breaks AGENTS.md is reported: a sentence hard-wrapped over several lines, a comment line holding more than one sentence, a free-standing comment over 25 words (rule tags not counted), or a file without a comment at its top.
 
-    uv run tools/doir_doc.py [-o DIR] [file.doir...]    # write DIR/<name>.md for each file (default: bin/docs)
-    uv run tools/doir_doc.py --check [file.doir...]
+Usage: uv run tools/doir_doc.py [-o DIR] [file.doir...]    # write DIR/<name>.md for each file (default: bin/docs)
+       uv run tools/doir_doc.py --check [file.doir...]
 
 With no files it reads `standard.doir`, `standard.emulated.doir`, `standard.os.doir`, the operating systems `os.*.doir`, the executable formats `format.*.doir` and `reference/*.doir`.
 """
@@ -51,7 +51,7 @@ class Comment:
 				out[-1].append(line)
 			elif out[-1]:
 				out.append([])
-		return [p for p in out if p]
+		return [paragraph for paragraph in out if paragraph]
 
 
 @dataclasses.dataclass(slots=True)
@@ -72,24 +72,24 @@ def is_continuation(line: str) -> bool:
 
 def sentence_breaks(line: str) -> list[int]:
 	"""The offsets in `line` where a new sentence starts, skipping code spans, `$` math, brackets and abbreviations such as `e.g.`."""
-	out, depth, i, n = [], 0, 0, len(line)
+	out, depth, i, length = [], 0, 0, len(line)
 	math = line.count("$") % 2 == 0
-	while i < n:
-		c = line[i]
-		if c == "`" or (c == "$" and math):
+	while i < length:
+		ch = line[i]
+		if ch == "`" or (ch == "$" and math):
 			ticks = re.match(r"`+|\$", line[i:]).group(0)
 			end = line.find(ticks, i + len(ticks))
 			i = end + len(ticks) if end >= 0 else i + len(ticks)
 			continue
-		if c in "([":
+		if ch in "([":
 			depth += 1
-		elif c in ")]":
+		elif ch in ")]":
 			depth = max(0, depth - 1)
-		elif c in ".!?" and depth == 0:
-			m = re.compile(r"[*_\"']*( +)([A-Z`*\[(\"$_'])").match(line, i + 1)
+		elif ch in ".!?" and depth == 0:
+			match = re.compile(r"[*_\"']*( +)([A-Z`*\[(\"$_'])").match(line, i + 1)
 			word = line[: i + 1].rsplit(" ", 1)[-1].lstrip("(*_`")
-			if m and word not in ABBREVIATIONS and not re.fullmatch(r"[A-Z]\.|\d+\.", word):
-				out.append(m.start(2))
+			if match and word not in ABBREVIATIONS and not re.fullmatch(r"[A-Z]\.|\d+\.", word):
+				out.append(match.start(2))
 		i += 1
 	return out
 
@@ -104,14 +104,14 @@ def paragraph_text(paragraph: list[str]) -> str:
 class Source:
 	"""One parsed DOIR file and the comments in it."""
 
-	def __init__(self, path: pathlib.Path, src: str, root: doir_grammar.Node):
-		self.path, self.src, self.root = path, src, root
-		self.lines = doir_grammar.LINE_BREAK.split(src)
+	def __init__(self, path: pathlib.Path, source: str, root: doir_grammar.Node):
+		self.path, self.src, self.root = path, source, root
+		self.lines = doir_grammar.LINE_BREAK.split(source)
 		self.comments = self.collect_comments()
 
 	def text(self, node: doir_grammar.Node) -> str:
 		"""The text `node` matched, up to the first comment inside it, without trailing whitespace."""
-		end = min((c.pos for c in self.descendants(node, "LineComment")), default=node.end)
+		end = min((comment.pos for comment in self.descendants(node, "LineComment")), default=node.end)
 		return self.src[node.pos:end].rstrip()
 
 	def line(self, pos: int) -> int:
@@ -131,29 +131,29 @@ class Source:
 		"""Groups the file's whole-line comments into runs, and marks which document a declaration or the file."""
 		runs: list[Comment] = []
 		for node in self.descendants(self.root, "LineComment"):
-			ln = self.line(node.pos)
-			if self.lines[ln - 1][:node.pos - doir_grammar.line_starts(self.src)[ln - 1]].strip():
+			line = self.line(node.pos)
+			if self.lines[line - 1][:node.pos - doir_grammar.line_starts(self.src)[line - 1]].strip():
 				continue
 			body = self.src[node.pos:node.end]
 			body = body[2:] if body.startswith("//") else body[1:]
 			body = body[1:] if body.startswith(" ") else body
-			if runs and runs[-1].last == ln - 1:
-				runs[-1].last = ln
+			if runs and runs[-1].last == line - 1:
+				runs[-1].last = line
 				runs[-1].lines.append(body)
 			else:
-				runs.append(Comment(ln, ln, [body]))
+				runs.append(Comment(line, line, [body]))
 		if runs and runs[0].first == 1:
 			runs[0].documents = True
 		return runs
 
 	def doc_above(self, line: int) -> Comment | None:
 		"""The comment run ending on the line before `line`, if there is one; the file's own comment documents no declaration."""
-		return next((c for c in self.comments if c.last == line - 1 and c.first != 1), None)
+		return next((comment for comment in self.comments if comment.last == line - 1 and comment.first != 1), None)
 
 	def trailing(self, assignment: doir_grammar.Node) -> doir_grammar.Node | None:
 		"""The comment on the line where `assignment`'s code ends, or None."""
 		last = self.line(assignment.pos + len(self.text(assignment)) - 1)
-		return next((c for c in self.descendants(assignment, "LineComment") if self.line(c.pos) == last), None)
+		return next((comment for comment in self.descendants(assignment, "LineComment") if self.line(comment.pos) == last), None)
 
 	def declarations(self, block: doir_grammar.Node, prefix: str) -> list[Declaration]:
 		"""The declarations of a namespace or type body, marking the comments that document them."""
@@ -166,7 +166,7 @@ class Source:
 			comment = self.doc_above(self.line(assignment.pos))
 			if comment:
 				comment.documents = True
-			doc = [paragraph_text(p) for p in comment.paragraphs()] if comment else []
+			doc = [paragraph_text(paragraph) for paragraph in comment.paragraphs()] if comment else []
 			if trailing := self.trailing(assignment):
 				doc.append(self.src[trailing.pos:trailing.end].lstrip("/#").strip())
 			body = value.child("Block") if value else None
@@ -185,15 +185,15 @@ class Source:
 def load(parser, path: pathlib.Path) -> Source:
 	"""Parses the file at `path`.
 Raises `OSError` if it cannot be read, and `pe.ParseError` if it does not parse."""
-	src = path.read_text(encoding="utf-8")
-	return Source(path, src, doir_grammar.parse(parser, src))
+	source = path.read_text(encoding="utf-8")
+	return Source(path, source, doir_grammar.parse(parser, source))
 
 
 def render(source: Source, decls: list[Declaration]) -> str:
 	"""The Markdown page for one file: its own documentation, then in each section its declarations in source order, followed by its subsections."""
 	out = [f"# `{source.path.name}`", ""]
 	top = source.comments[0] if source.comments and source.comments[0].first == 1 else None
-	file_doc = [paragraph_text(p) for p in top.paragraphs()] if top else []
+	file_doc = [paragraph_text(paragraph) for paragraph in top.paragraphs()] if top else []
 
 	def emit_doc(paragraphs: list[str]) -> None:
 		"""Appends `paragraphs` to the page, a multi-line one as a code block."""
@@ -203,14 +203,14 @@ def render(source: Source, decls: list[Declaration]) -> str:
 	# Markdown cannot close a section, so a section's own declarations come before its subsections.
 	def emit(items: list[Declaration], depth: int) -> None:
 		"""Appends `items` at heading depth `depth`: each declaration that is not a section, then each section with its children."""
-		for d in (d for d in items if not d.section):
-			out.extend(["```doir", d.signature, "```"] if "\n" in d.signature else [f"`{d.signature}`"])
+		for decl in (item for item in items if not item.section):
+			out.extend(["```doir", decl.signature, "```"] if "\n" in decl.signature else [f"`{decl.signature}`"])
 			out.append("")
-			emit_doc(d.doc)
-		for d in (d for d in items if d.section):
-			out.extend([f"{'#' * min(depth, 6)} `{d.path}`", "", f"`{d.signature}`", ""])
-			emit_doc(d.doc)
-			emit(d.children, depth + 1)
+			emit_doc(decl.doc)
+		for decl in (item for item in items if item.section):
+			out.extend([f"{'#' * min(depth, 6)} `{decl.path}`", "", f"`{decl.signature}`", ""])
+			emit_doc(decl.doc)
+			emit(decl.children, depth + 1)
 
 	emit_doc(file_doc)
 
@@ -224,29 +224,29 @@ def problems(source: Source) -> list[str]:
 	if not source.comments or source.comments[0].first != 1:
 		out.append(f"{source.path}:1: no comment at the top of the file; add one saying what the file is")
 	for comment in source.comments:
-		prose = [line for p in comment.paragraphs() for line in p if not is_continuation(line)]
+		prose = [line for paragraph in comment.paragraphs() for line in paragraph if not is_continuation(line)]
 		if any(sentence_breaks(line) for line in prose):
 			out.append(f"{source.path}:{comment.first}: comment over lines {comment.first}-{comment.last} has a line holding more than one sentence; put each sentence on its own line")
-		if any(len(p) > 1 and not all(is_continuation(l) or SENTENCE_END.search(l.rstrip()) for l in p[:-1]) for p in comment.paragraphs()):
+		if any(len(paragraph) > 1 and not all(is_continuation(line) or SENTENCE_END.search(line.rstrip()) for line in paragraph[:-1]) for paragraph in comment.paragraphs()):
 			out.append(f"{source.path}:{comment.first}: comment hard-wrapped over lines {comment.first}-{comment.last}; end each line with its sentence, since editors here soft-wrap")
 		words = len(TAG.sub("", " ".join(comment.lines)).split())
 		if not comment.documents and words > WORD_CAP:
 			out.append(f"{source.path}:{comment.first}: free-standing comment of {words} words, over the cap of {WORD_CAP}; shorten it, or move it directly above the declaration it documents")
 	for node in source.descendants(source.root, "LineComment"):
-		ln = source.line(node.pos)
+		line = source.line(node.pos)
 		words = len(TAG.sub("", source.src[node.pos:node.end].lstrip("/#")).split())
-		if not any(c.first <= ln <= c.last for c in source.comments) and words > WORD_CAP:
-			out.append(f"{source.path}:{ln}: trailing comment of {words} words, over the cap of {WORD_CAP}; shorten it, or move it above the declaration as its documentation")
+		if not any(comment.first <= line <= comment.last for comment in source.comments) and words > WORD_CAP:
+			out.append(f"{source.path}:{line}: trailing comment of {words} words, over the cap of {WORD_CAP}; shorten it, or move it above the declaration as its documentation")
 	return out
 
 
 def main() -> int:
 	"""Writes the documentation for the files named, or checks their comments; returns 1 if a file cannot be read or parsed, or `--check` finds a problem."""
-	args = argparse.ArgumentParser(description="Generate Markdown documentation from DOIR sources, or check their comments.")
-	args.add_argument("-o", dest="output", default=str(doir_grammar.ROOT / "bin" / "docs"), help="the directory to write <name>.md into")
-	args.add_argument("--check", action="store_true", help="report comments that break AGENTS.md instead of writing documentation")
-	args.add_argument("files", nargs="*", type=pathlib.Path, help="DOIR files (default: standard.doir, standard.emulated.doir, standard.os.doir, os.*.doir, format.*.doir and reference/*.doir)")
-	opts = args.parse_args()
+	cli = argparse.ArgumentParser(description="Generate Markdown documentation from DOIR sources, or check their comments.")
+	cli.add_argument("-o", dest="output", default=str(doir_grammar.ROOT / "bin" / "docs"), help="the directory to write <name>.md into")
+	cli.add_argument("--check", action="store_true", help="report comments that break AGENTS.md instead of writing documentation")
+	cli.add_argument("files", nargs="*", type=pathlib.Path, help="DOIR files (default: standard.doir, standard.emulated.doir, standard.os.doir, os.*.doir, format.*.doir and reference/*.doir)")
+	opts = cli.parse_args()
 	files = opts.files or [doir_grammar.ROOT / "standard.doir", doir_grammar.ROOT / "standard.emulated.doir", doir_grammar.ROOT / "standard.os.doir"] + sorted(doir_grammar.ROOT.glob("os.*.doir")) + sorted(doir_grammar.ROOT.glob("format.*.doir")) + sorted((doir_grammar.ROOT / "reference").glob("*.doir"))
 	try:
 		parser = doir_grammar.load(doir_grammar.GRAMMAR)

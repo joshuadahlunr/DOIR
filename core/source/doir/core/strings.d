@@ -4,15 +4,16 @@
 /// ---
 /// Strings strings;
 /// scope(exit) free(strings);
-/// immutable a = intern(strings, "add");
-/// assert(a != refused && intern(strings, "add") == a);
-/// assert(text(strings, a) == "add");
+/// immutable first = intern(strings, "add");
+/// assert(first != refused);
+/// assert(intern(strings, "add") == first);
+/// assert(text(strings, first) == "add");
 /// ---
 module doir.core.strings;
 
-version(unittest) static import fp.testing;
-
 static import bc.interner;
+
+version(unittest) static import fp.testing;
 
 @nogc nothrow:
 
@@ -34,7 +35,22 @@ enum StringId refused = StringId(bc.interner.refused);
 /// The interning table: one copy of each text, NUL-terminated, indexed by id.
 /// Any thread may intern or look up at once (`bc.interner`); `free` it from one thread once no other uses it.
 struct Strings {
-	private bc.interner.Interner!char table;
+	bc.interner.Interner!char table; /// Underlying concurrent string interner.
+}
+
+/// Checks `strings`'s internal interner invariants.
+///
+/// Params:
+///   strings = string table to validate
+/// Returns: true if the underlying interner invariants hold.
+///
+/// Examples:
+/// ---
+/// Strings strings;
+/// assert(validateInvariants(strings));
+/// ---
+bool validateInvariants(ref const Strings strings) {
+	return bc.interner.validateInvariants(strings.table);
 }
 
 
@@ -43,6 +59,11 @@ struct Strings {
 /// The text of `id`, which must be a valid id.
 /// The slice stays valid until `free`, and is followed by a NUL.
 ///
+/// Params:
+///   strings = The interned string table.
+///   id = The `id` argument.
+///
+/// Returns: The resulting text.
 /// Examples:
 /// ---
 /// Strings strings;
@@ -54,44 +75,59 @@ const(char)[] text(ref const Strings strings, StringId id) {
 }
 
 // wrapper: gives the interner's id its own type, so a name never passes for an `EntityId`
-/// The id of `s`, or `unnamed` if it was never interned.
+/// The id of `value`, or `unnamed` if it was never interned.
+///
+/// Params:
+///   strings = String table to search.
+///   value = Text to look up.
+///
+/// Returns: The interned `StringId`, or `unnamed` if absent.
 ///
 /// Examples:
 /// ---
 /// Strings strings;
 /// scope(exit) free(strings);
 /// assert(find(strings, "x") == unnamed);
-/// immutable x = intern(strings, "x");
-/// assert(find(strings, "x") == x);
+/// immutable found = intern(strings, "x");
+/// assert(find(strings, "x") == found);
 /// ---
-StringId find(ref Strings strings, const(char)[] s) {
-	return StringId(bc.interner.find(strings.table, s));
+StringId find(ref Strings strings, const(char)[] value) {
+	return StringId(bc.interner.find(strings.table, value));
 }
 
 
 // --- creation and freeing ----------------------------------------------------
 
 // wrapper: gives the interner's id its own type, so a name never passes for an `EntityId`
-/// The id of `s`, interning a copy of it if it is new.
+/// The id of `value`, interning a copy of it if it is new.
 /// Any thread may call it at once with any other.
 ///
-/// Returns `refused` if allocation fails, leaving the strings as they were.
+/// Params:
+///   strings = String table to intern into.
+///   value = Text to intern.
+///
+/// Returns: `refused` if allocation fails, leaving the strings as they were.
 ///
 /// Examples:
 /// ---
 /// Strings strings;
 /// scope(exit) free(strings);
-/// immutable a = intern(strings, "a");
-/// assert(intern(strings, "a") == a && intern(strings, "b") != a);
+/// immutable first = intern(strings, "a");
+/// assert(intern(strings, "a") == first);
+/// assert(intern(strings, "b") != first);
 /// ---
-StringId intern(ref Strings strings, const(char)[] s) {
-	immutable id = StringId(bc.interner.intern(strings.table, s));
-	assert(id == refused || text(strings, id) == s, "doir.core.strings: an id that does not spell what was interned");
+StringId intern(ref Strings strings, const(char)[] value) {
+	immutable id = StringId(bc.interner.intern(strings.table, value));
+	assert(id == refused || text(strings, id) == value, "an id that does not spell what was interned");
 	return id;
 }
 
 /// The number of strings interned.
 ///
+/// Params:
+///   strings = The interned string table.
+///
+/// Returns: The computed numeric result.
 /// Examples:
 /// ---
 /// Strings strings;
@@ -105,6 +141,8 @@ size_t count(ref const Strings strings) {
 
 /// Releases every string, leaving `strings` empty and reusable.
 ///
+/// Params:
+///   strings = The interned string table.
 /// Examples:
 /// ---
 /// Strings strings;
@@ -118,20 +156,27 @@ void free(ref Strings strings) {
 
 version(unittest) static import fp.string;
 
-unittest {
+@system unittest {
 	Strings strings;
 	scope(exit) free(strings);
-	assert(find(strings, "") == unnamed);
+	assert(find(strings, "") == unnamed, "find(strings, \"\") == unnamed");
+
 	immutable empty = intern(strings, "");
-	assert(empty != refused && text(strings, empty) == "");
+	assert(empty != refused, "empty != refused");
+	assert(text(strings, empty) == "", "text(strings, empty) == \"\"");
+
 	foreach (i; 0 .. 100) {
 		auto name = fp.string.joined("n", i).get;
 		scope(exit) fp.string.free(name);
 		immutable id = intern(strings, fp.string.slice(name));
-		assert(id.value == i + 1 && text(strings, id) == fp.string.slice(name));
+		assert(id.value == i + 1, "id.value == i + 1");
+		assert(text(strings, id) == fp.string.slice(name), "text(strings, id) == fp.string.slice(name)");
+
 	}
-	assert(intern(strings, "n42").value == 43);
-	assert(count(strings) == 101);
+	assert(intern(strings, "n42").value == 43, "intern(strings, \"n42\").value == 43");
+
+	assert(count(strings) == 101, "count(strings) == 101");
+
 
 	// A refused allocation at any step leaves the strings as they were; budgets cover every step at every table size.
 	Strings rationed;
@@ -145,10 +190,14 @@ unittest {
 			immutable id = intern(rationed, spelled);
 			fp.testing.restoreAllocator(previous);
 			if (id != refused) {
-				assert(id.value == i && text(rationed, id) == spelled);
+				assert(id.value == i, "id.value == i");
+				assert(text(rationed, id) == spelled, "text(rationed, id) == spelled");
+
 				break;
 			}
-			assert(count(rationed) == i && find(rationed, spelled) == unnamed);
+			assert(count(rationed) == i, "count(rationed) == i");
+			assert(find(rationed, spelled) == unnamed, "find(rationed, spelled) == unnamed");
+
 		}
 	}
 }

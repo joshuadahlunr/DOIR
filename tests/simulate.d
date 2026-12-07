@@ -4,13 +4,11 @@
 /// Exits 0 when every walk agrees, and 1 on a bad argument or an unreadable file.
 module simulate;
 
-static import std.typecons;
-
+static import doir.simulation;
 static import fp.io;
 static import fp.string;
 static import fp.string.numbers;
-
-static import doir.simulation;
+static import std.typecons;
 
 @nogc nothrow:
 
@@ -31,34 +29,40 @@ private void add(ref doir.simulation.Outcome total, doir.simulation.Outcome outc
 }
 
 /// Walks the seeds and files the command line names; see the module documentation.
+///
+/// Params:
+///   argc = Input `argc`.
+///   argv = Input `argv`.
+///
+/// Returns: Result of the operation.
 extern(C) int main(int argc, char** argv) {
 	ulong seed = 1, seeds = 100, steps = 200;
 	bool trace = false;
 	int firstFile = argc;
 	for (int i = 1; i < argc; ++i) {
-		const arg = fp.string.slice(argv[i]);
-		if (arg == "--trace") {
+		const argument = fp.string.slice(argv[i]);
+		if (argument == "--trace") {
 			trace = true;
 			continue;
 		}
-		if (arg != "--seed" && arg != "--seeds" && arg != "--steps") {
+		if (argument != "--seed" && argument != "--seeds" && argument != "--steps") {
 			firstFile = i;
 			break;
 		}
 		immutable value = number(argc, argv, ++i);
 		if (value.isNull) {
-			cast(void) fp.io.print(fp.io.Console.error, "doir-simulate: ", arg, " takes a whole number, as in `", arg, " 10`\n");
+			cast(void) fp.io.print(fp.io.Console.error, "doir-simulate: ", argument, " takes a whole number, as in `", argument, " 10`\n");
 			return 1;
 		}
-		if (arg == "--seed") seed = value.get;
-		else if (arg == "--seeds") seeds = value.get;
+		if (argument == "--seed") seed = value.get;
+		else if (argument == "--seeds") seeds = value.get;
 		else steps = value.get;
 	}
 	doir.simulation.Outcome total;
-	foreach (s; seed .. seed + seeds) {
-		char* program = doir.simulation.generate(s);
+	foreach (seedIndex; seed .. seed + seeds) {
+		auto program = doir.simulation.generate(seedIndex);
 		scope(exit) fp.string.free(program);
-		add(total, doir.simulation.simulate(s, steps, fp.string.slice(program), trace));
+		add(total, doir.simulation.simulate(seedIndex, steps, fp.string.slice(program), trace));
 	}
 	foreach (i; firstFile .. argc) {
 		auto read = fp.io.readFile(fp.string.slice(argv[i]));

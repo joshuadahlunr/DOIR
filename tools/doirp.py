@@ -8,6 +8,8 @@
 The DOIR+ grammar is `doir_plus.peg`, which extends `doir.peg`; both are loaded by `doir_grammar.py`.
 Each nested call, typed constant, inline block and inline function is hoisted into a temporary declared just before the statement that uses it, and every declaration carries a `SourceInfo` pointing back at the DOIR+ source.
 
+Usage: uv run tools/doirp.py input.doirp [-o output.doir]
+
     # Preprocess a DOIR+ file to stdout:
     uv run tools/doirp.py input.doirp
 
@@ -51,7 +53,7 @@ class Statement:
 
 def parts(node):
 	"""A node's children without the whitespace and comment rules between them."""
-	return [n for n in node.nodes if n.name not in ("_", "wsc")]
+	return [child for child in node.nodes if child.name not in ("_", "wsc")]
 
 
 def span_of(node):
@@ -59,18 +61,18 @@ def span_of(node):
 	return (node.pos, node.end - 1)
 
 
-def merge(a, b):
-	"""The smallest span covering spans `a` and `b`."""
-	return (min(a[0], b[0]), max(a[1], b[1]))
+def merge(first, second):
+	"""The smallest span covering spans `first` and `second`."""
+	return (min(first[0], second[0]), max(first[1], second[1]))
 
 
 def identifiers(node):
 	"""Every `Identifier` node under `node`, in source order."""
-	for n in node.nodes:
-		if n.name == "Identifier":
-			yield n
+	for child in node.nodes:
+		if child.name == "Identifier":
+			yield child
 		else:
-			yield from identifiers(n)
+			yield from identifiers(child)
 
 
 class LoweringError(Exception):
@@ -79,15 +81,15 @@ class LoweringError(Exception):
 
 def callee(text):
 	"""The name lowered call text `text` calls, or None if it is not a call."""
-	m = re.match(r"([^\s(]+)\(", text)
-	return m.group(1) if m else None
+	match = re.match(r"([^\s(]+)\(", text)
+	return match.group(1) if match else None
 
 
 class Lowering:
 	"""Lowers one parsed DOIR+ file to DOIR Core, numbering the temporaries it hoists."""
 
-	def __init__(self, src, filename):
-		self.src = src
+	def __init__(self, source, filename):
+		self.src = source
 		self.filename = filename.replace("\\", "/") if filename else "input.doirp"
 		self.count = 0
 
@@ -99,9 +101,9 @@ class Lowering:
 
 	def tag(self, span):
 		"""The `SourceInfo` pointing `span` back at the DOIR+ source."""
-		src = self.src
-		l1, c1 = doir_grammar.line_at(src, span[0]), doir_grammar.column_at(src, span[0])
-		l2, c2 = doir_grammar.line_at(src, span[1]), doir_grammar.column_at(src, span[1])
+		source = self.src
+		l1, c1 = doir_grammar.line_at(source, span[0]), doir_grammar.column_at(source, span[0])
+		l2, c2 = doir_grammar.line_at(source, span[1]), doir_grammar.column_at(source, span[1])
 		if l1 == l2:
 			return f'<"{self.filename}":{l1}:{c1}>' if c1 == c2 else f'<"{self.filename}":{l1}:{c1}-{c2}>'
 		return f'<"{self.filename}":{l1}-{l2}:{c1}-{c2}>'
@@ -130,9 +132,9 @@ class Lowering:
 		"""The DOIR Core text of the whole file `root`."""
 		lines = []
 		for node in root.children("statement"):
-			s = self.statement(node)
-			lines += self.render(s.hoists)
-			lines.append(s.code if s.tag is None else f"{s.code} {s.tag}")
+			stmt = self.statement(node)
+			lines += self.render(stmt.hoists)
+			lines.append(stmt.code if stmt.tag is None else f"{stmt.code} {stmt.tag}")
 		return "\n".join(lines) + "\n"
 
 	def statement(self, node):
@@ -214,16 +216,16 @@ A trailing expression becomes the block's `terminator` call, and a block not end
 		statements = node.children("statement")
 		last_code = None
 		for i, child in enumerate(statements):
-			s = self.statement(child)
-			lines += self.render(s.hoists, "\t")
-			code = s.code
-			if i == len(statements) - 1 and s.value is not None and callee(s.value.text) not in TERMINATORS:
+			stmt = self.statement(child)
+			lines += self.render(stmt.hoists, "\t")
+			code = stmt.code
+			if i == len(statements) - 1 and stmt.value is not None and callee(stmt.value.text) not in TERMINATORS:
 				hoists = []
-				name = self.ensure_name(s.value, hoists)
+				name = self.ensure_name(stmt.value, hoists)
 				lines += self.render(hoists, "\t")
 				code = f"_ : _ = {terminator}({name})"
-			lines.append("\t" + (code if s.tag is None else f"{code} {s.tag}").replace("\n", "\n\t"))
-			last_code = code if s.value is not None or code.startswith("_ : _ = ") else None
+			lines.append("\t" + (code if stmt.tag is None else f"{code} {stmt.tag}").replace("\n", "\n\t"))
+			last_code = code if stmt.value is not None or code.startswith("_ : _ = ") else None
 		if last_code is None or callee(last_code[len("_ : _ = "):]) not in TERMINATORS:
 			lines.append(f"\t_ : _ = {terminator}(std.nothing) {self.tag((node.end - 1, node.end - 1))}")
 		return "{\n" + "\n".join(lines) + "\n}", span_of(node)
@@ -240,9 +242,9 @@ A trailing expression becomes the block's `terminator` call, and a block not end
 			self.bodiless(prologue)
 			return hoists, text, span
 		if inner.name == "type_call":
-			hoists, args = self.arguments(inner.child("arguments"))
+			hoists, call_args = self.arguments(inner.child("arguments"))
 			tmp = self.fresh("_t_type")
-			hoists.append((f"{tmp} : type = {self.text(inner.child('Identifier'))}({', '.join(args)})", span_of(inner)))
+			hoists.append((f"{tmp} : type = {self.text(inner.child('Identifier'))}({', '.join(call_args)})", span_of(inner)))
 			return hoists, tmp, span_of(inner)
 		return [], self.text(inner), span_of(inner)
 
@@ -255,22 +257,22 @@ A trailing expression becomes the block's `terminator` call, and a block not end
 
 	def dependent_type(self, node, owner, prologue):
 		"""Lowers constructed type `node`, built from a parameter in `scope`, to a fresh deduced parameter, appending to `prologue` the assertion that solves it (D-Assert)."""
-		hoists, args = self.arguments(node.child("arguments"))
-		param, built, condition, message = self.fresh("_t_type"), self.fresh("_t_type"), self.fresh("_c"), self.fresh("_c")
+		hoists, call_args = self.arguments(node.child("arguments"))
+		parameter, built, condition, message = self.fresh("_t_type"), self.fresh("_t_type"), self.fresh("_c"), self.fresh("_c")
 		span, former = span_of(node), self.text(node.child("Identifier"))
 		prologue += hoists + [
-			(f"{built} : type = {former}({', '.join(args)})", span),
-			(f"{condition} : std.u1 = std.types.is_same_type({param}, {built})", span),
+			(f"{built} : type = {former}({', '.join(call_args)})", span),
+			(f"{condition} : std.u1 = std.types.is_same_type({parameter}, {built})", span),
 			(f'{message} : std.c_string = "D-Assert: {owner} has a type {former} did not build; give it one that {former} built"', span),
 			(f"_ : void = std.diagnostics.assert({condition}, {message})", span),
 		]
-		return param
+		return parameter
 
 	def function_type(self, node, scope=frozenset()):
 		"""Lowers a function type to `(hoists, text, span, prologue)`, hoisting each parameter's constructed type.
 
 		A constructed type built from a parameter, its own or one of an enclosing function type's in `scope`, cannot be hoisted out of the function: it becomes a deduced parameter, and `prologue` the lines that open the body to solve and check it (D-Assert)."""
-		hoists, params, prologue, leading = [], [], [], []
+		hoists, parameters, prologue, leading = [], [], [], []
 		names = set(scope)
 
 		def dependent(type_node):
@@ -278,18 +280,18 @@ A trailing expression becomes the block's `terminator` call, and a block not end
 			inner = parts(type_node)[0]
 			return inner if inner.name == "type_call" and any(self.text(i).split(".")[0] in names for i in identifiers(inner)) else None
 
-		for p in node.children("plus_parameter"):
-			name = self.text(p.child("Identifier"))
-			if p.child("deduced"):
-				params.append(f"{name} : deduced type")
+		for param_node in node.children("plus_parameter"):
+			name = self.text(param_node.child("Identifier"))
+			if param_node.child("deduced"):
+				parameters.append(f"{name} : deduced type")
 				names.add(name)
 				continue
-			type_node = p.child("plus_type")
+			type_node = param_node.child("plus_type")
 			call = dependent(type_node)
 			if call:
-				param = self.dependent_type(call, f"`{name}`", prologue)
-				params.append(f"{param} : deduced type")
-				type_str = param
+				parameter = self.dependent_type(call, f"`{name}`", prologue)
+				parameters.append(f"{parameter} : deduced type")
+				type_str = parameter
 			elif parts(type_node)[0].name == "function_type":
 				type_hoists, type_str, _, inner_prologue = self.function_type(parts(type_node)[0], names)
 				self.bodiless(inner_prologue)
@@ -297,25 +299,25 @@ A trailing expression becomes the block's `terminator` call, and a block not end
 			else:
 				type_hoists, type_str, _ = self.type(type_node)
 				hoists += type_hoists
-			default = p.child("Constant") or (p.children("Identifier")[1:] or [None])[0]
-			params.append(f"{name} : {type_str}" + (f" = {self.text(default)}" if default else ""))
+			default = param_node.child("Constant") or (param_node.children("Identifier")[1:] or [None])[0]
+			parameters.append(f"{name} : {type_str}" + (f" = {self.text(default)}" if default else ""))
 			names.add(name)
-		ret = node.child("plus_type")
-		ret_str = None
-		if ret:
-			call = dependent(ret)
+		return_node = node.child("plus_type")
+		return_str = None
+		if return_node:
+			call = dependent(return_node)
 			if call:
 				# D-Return: the return type is a leading deduced parameter, solved from the destination.
-				ret_str = self.dependent_type(call, "the return value", prologue)
-				leading.append(f"{ret_str} : deduced type")
-			elif parts(ret)[0].name == "function_type":
-				ret_hoists, ret_str, _, inner_prologue = self.function_type(parts(ret)[0], names)
+				return_str = self.dependent_type(call, "the return value", prologue)
+				leading.append(f"{return_str} : deduced type")
+			elif parts(return_node)[0].name == "function_type":
+				ret_hoists, return_str, _, inner_prologue = self.function_type(parts(return_node)[0], names)
 				self.bodiless(inner_prologue)
 				hoists += ret_hoists
 			else:
-				ret_hoists, ret_str, _ = self.type(ret)
+				ret_hoists, return_str, _ = self.type(return_node)
 				hoists += ret_hoists
-		text = f"({', '.join(leading + params)})" + (f" -> {ret_str}" if ret_str else "")
+		text = f"({', '.join(leading + parameters)})" + (f" -> {return_str}" if return_str else "")
 		return hoists, text, span_of(node), prologue
 
 	# -----------------------------------------------------------------------
@@ -337,46 +339,46 @@ A trailing expression becomes the block's `terminator` call, and a block not end
 
 	def pipe_expr(self, node):
 		"""Lowers `x |> f(y)` to `(hoists, Value)` as the call `f(x, y)`."""
-		hoists, lhs = self.infix_expr(node.child("infix_expr"))
+		hoists, left = self.infix_expr(node.child("infix_expr"))
 		for pipe in node.children("pipe"):
-			args = [self.ensure_name(lhs, hoists)]
+			call_args = [self.ensure_name(left, hoists)]
 			fn = pipe.child("Identifier")
 			end = span_of(fn)
 			call = pipe.child("call_suffix")
 			if call:
 				arg_hoists, more = self.arguments(call.child("arguments"))
 				hoists += arg_hoists
-				args += more
+				call_args += more
 				end = span_of(call)
-			lhs = Value(f"{self.text(fn)}({', '.join(args)})", merge(lhs.span, end))
-		return hoists, lhs
+			left = Value(f"{self.text(fn)}({', '.join(call_args)})", merge(left.span, end))
+		return hoists, left
 
 	def infix_expr(self, node):
 		"""Lowers `a op b` to `(hoists, Value)` as the call `op(a, b)`, left to right."""
-		hoists, lhs = self.postfix_expr(node.child("postfix_expr"))
+		hoists, left = self.postfix_expr(node.child("postfix_expr"))
 		for infix in node.children("infix"):
-			rhs_hoists, rhs = self.postfix_expr(infix.child("postfix_expr"))
-			hoists += rhs_hoists
-			lhs_name = self.ensure_name(lhs, hoists)
-			rhs_name = self.ensure_name(rhs, hoists)
-			lhs = Value(f"{self.text(infix.child('Identifier'))}({lhs_name}, {rhs_name})", merge(lhs.span, rhs.span))
-		return hoists, lhs
+			right_hoists, right = self.postfix_expr(infix.child("postfix_expr"))
+			hoists += right_hoists
+			left_name = self.ensure_name(left, hoists)
+			right_name = self.ensure_name(right, hoists)
+			left = Value(f"{self.text(infix.child('Identifier'))}({left_name}, {right_name})", merge(left.span, right.span))
+		return hoists, left
 
 	def postfix_expr(self, node):
 		"""Lowers a chain of calls `f(a)(b)` to `(hoists, Value)`, naming each callee."""
 		hoists, value = self.primary(node.child("primary"))
 		for call in node.children("call_suffix"):
-			arg_hoists, args = self.arguments(call.child("arguments"))
+			arg_hoists, call_args = self.arguments(call.child("arguments"))
 			hoists += arg_hoists
 			fn = self.ensure_name(value, hoists)
-			value = Value(f"{fn}({', '.join(args)})", merge(value.span, span_of(call)))
+			value = Value(f"{fn}({', '.join(call_args)})", merge(value.span, span_of(call)))
 		return hoists, value
 
 	def arguments(self, node):
 		"""Lowers call arguments to `(hoists, names)`: every argument is passed by name (WF-Arg)."""
 		hoists, names = [], []
-		for arg in node.children("argument") if node else []:
-			inner = parts(arg)[0]
+		for argument in node.children("argument") if node else []:
+			inner = parts(argument)[0]
 			if inner.name == "inline_function":
 				names.append(self.inline_function(inner, hoists).text)
 			elif inner.name in ("constant_argument", "block_argument"):
@@ -453,18 +455,18 @@ def main():
 	parser = argparse.ArgumentParser(description="DOIR+ Preprocessor to standard DOIR Core")
 	parser.add_argument("input", help="Input .doirp file")
 	parser.add_argument("-o", "--output", help="Output .doir file (default: stdout)")
-	args = parser.parse_args()
+	options = parser.parse_args()
 
 	try:
-		with open(args.input, "r", encoding="utf-8") as f:
-			source = f.read()
+		with open(options.input, "r", encoding="utf-8") as handle:
+			source = handle.read()
 	except OSError as exc:
-		print(f"{args.input}: cannot read: {exc.strerror}; check that the path names a readable file", file=sys.stderr)
+		print(f"{options.input}: cannot read: {exc.strerror}; check that the path names a readable file", file=sys.stderr)
 		return 1
 	try:
-		out_code = preprocess(source, filename=args.input)
+		out_code = preprocess(source, filename=options.input)
 	except pe.ParseError as exc:
-		print(f"{args.input}: {doir_grammar.syntax_error(source, exc)}", file=sys.stderr)
+		print(f"{options.input}: {doir_grammar.syntax_error(source, exc)}", file=sys.stderr)
 		return 1
 	except pe.Error as exc:
 		print(doir_grammar.grammar_error(exc), file=sys.stderr)
@@ -473,9 +475,9 @@ def main():
 		print(exc, file=sys.stderr)
 		return 1
 
-	if args.output:
-		with open(args.output, "w", encoding="utf-8") as f:
-			f.write(out_code)
+	if options.output:
+		with open(options.output, "w", encoding="utf-8") as handle:
+			handle.write(out_code)
 	else:
 		sys.stdout.write(out_code)
 	return 0

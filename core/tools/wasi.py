@@ -33,21 +33,21 @@ stack_size = 1024 * 1024
 
 def fetch(name):
 	"""Downloads and unpacks a wasi-sdk release archive into bin/wasi-sdk, unless already there, and returns where it unpacked."""
-	dest = os.path.join(sdk, name)
-	if not os.path.isdir(dest):
+	destination = os.path.join(sdk, name)
+	if not os.path.isdir(destination):
 		os.makedirs(sdk, exist_ok=True)
-		archive = dest + '.tar.gz'
+		archive = destination + '.tar.gz'
 		print(f'downloading {name}', file=sys.stderr)
 		urllib.request.urlretrieve(release + name + '.tar.gz', archive)
 		with tarfile.open(archive) as tar:
 			tar.extractall(sdk, filter='data')
 		os.remove(archive)
-	return dest
+	return destination
 
 
-def describe(*args):
-	"""Runs `dub describe` with `args` and returns its non-empty output lines; exits with dub's output if it fails."""
-	result = subprocess.run(['dub', 'describe', *args, '-c', 'unittest', '--compiler=' + compiler],
+def describe(*arguments):
+	"""Runs `dub describe` with `arguments` and returns its non-empty output lines; exits with dub's output if it fails."""
+	result = subprocess.run(['dub', 'describe', *arguments, '-c', 'unittest', '--compiler=' + compiler],
 		cwd=root, capture_output=True, text=True)
 	if result.returncode != 0:
 		sys.exit(result.stdout + result.stderr)
@@ -57,14 +57,21 @@ def describe(*args):
 def check_thread_locals():
 	"""Exits with an explanation if the compiler emits D's thread-locals on wasm as ordinary globals, as LDC 1.43 and earlier do, which every thread would share."""
 	probe = os.path.join(out, 'tlsprobe')
-	with open(probe + '.d', 'w') as f:
-		f.write('int perThread;\n')
+	with open(probe + '.d', 'w') as source_file:
+		source_file.write('int perThread;\n')
 	subprocess.run([compiler, '-mtriple=wasm32-unknown-wasi', '-mattr=+atomics,+bulk-memory', '-betterC',
 		'-output-ll', '-of=' + probe + '.ll', probe + '.d'], check=True)
-	with open(probe + '.ll') as f:
-		if 'thread_local' not in f.read():
+	with open(probe + '.ll') as ir_file:
+		if 'thread_local' not in ir_file.read():
 			sys.exit(f'{compiler} gives wasm no thread-local storage, so threads would share every thread-local; '
 				'use an LDC with ldc-developers/ldc#5268 (newer than 1.43), or pass --single-threaded.')
+
+
+def install():
+	"""Installs the WASI packages beside the page scripts, which import them by relative path in the browser and Node alike."""
+	if not all(os.path.isdir(os.path.join(out, 'node_modules', *package.rpartition('@')[0].split('/'))) for package in packages):
+		subprocess.run(['npm', 'install', '--no-save', '--no-package-lock', '--prefix', out, *packages],
+			check=True, shell=os.name == 'nt')
 
 
 def build(threads):
@@ -78,14 +85,14 @@ def build(threads):
 	import_paths = describe('--import-paths')
 	sources = describe('--data=source-files', '--data-list')
 	# dub lists a sourceLibrary dependency's modules (libECRS) but not a library's, which must be compiled in too, or they would not link.
-	listed = {os.path.abspath(s) for s in sources}
+	listed = {os.path.abspath(source) for source in sources}
 	for path in import_paths:
 		try:
 			outside = os.path.commonpath([root, os.path.abspath(path)]) != root
 		except ValueError:
 			outside = True
 		if outside:
-			sources += [s for s in sorted(glob.glob(os.path.join(path, '**', '*.d'), recursive=True)) if os.path.abspath(s) not in listed]
+			sources += [source for source in sorted(glob.glob(os.path.join(path, '**', '*.d'), recursive=True)) if os.path.abspath(source) not in listed]
 	os.makedirs(out, exist_ok=True)
 	if threads:
 		check_thread_locals()
@@ -93,7 +100,7 @@ def build(threads):
 	# `bc.platform` turns threads on exactly when the target has atomics.
 	features = ['-mattr=+atomics,+bulk-memory'] if threads else []
 	compile = [compiler, '-mtriple=wasm32-unknown-wasi', *features, '-betterC', '-checkaction=C', '-unittest', '-d-debug',
-		*('-I' + p for p in import_paths), '-od=' + out, *sources]
+		*('-I' + path for path in import_paths), '-od=' + out, *sources]
 	# The long-double archive replaces libc's printf, so it must come first; D's `real` is a 128-bit long double here.
 	link_arguments = [os.path.join(libs, 'crt1-command.o'), '-L' + libs, '-lc-printscan-long-double', '-lc', builtins, '-z', f'stack-size={stack_size}']
 	# Every thread's instance imports the one memory, which the host creates to the same limits; @emnapi/wasi-threads allocates spawn results with malloc.
@@ -103,22 +110,15 @@ def build(threads):
 
 	linker = os.environ.get('WASM_LD') or shutil.which('wasm-ld')
 	if linker:
-		obj = os.path.join(out, 'doir-core-tests.o')
-		subprocess.run([*compile, '-c', '-of=' + obj], cwd=root, check=True)
-		subprocess.run([linker, '-o', wasm, *link_arguments, obj], cwd=root, check=True)
+		object_file = os.path.join(out, 'doir-core-tests.o')
+		subprocess.run([*compile, '-c', '-of=' + object_file], cwd=root, check=True)
+		subprocess.run([linker, '-o', wasm, *link_arguments, object_file], cwd=root, check=True)
 	else:
-		subprocess.run([*compile, '--link-internally', '-of=' + wasm, *('-L' + a for a in link_arguments)], cwd=root, check=True)
+		subprocess.run([*compile, '--link-internally', '-of=' + wasm, *('-L' + argument for argument in link_arguments)], cwd=root, check=True)
 
-	for f in os.listdir(page):
-		shutil.copy(os.path.join(page, f), out)
+	for filename in os.listdir(page):
+		shutil.copy(os.path.join(page, filename), out)
 	install()
-
-
-def install():
-	"""Installs the WASI packages beside the page scripts, which import them by relative path in the browser and Node alike."""
-	if not all(os.path.isdir(os.path.join(out, 'node_modules', *p.rpartition('@')[0].split('/'))) for p in packages):
-		subprocess.run(['npm', 'install', '--no-save', '--no-package-lock', '--prefix', out, *packages],
-			check=True, shell=os.name == 'nt')
 
 
 class IsolatedHandler(http.server.SimpleHTTPRequestHandler):
@@ -153,12 +153,12 @@ def main():
 	mode.add_argument('--serve', nargs='?', const=8000, type=int, metavar='PORT', help='serve the test page for a browser')
 	mode.add_argument('--node', action='store_true', help='run the tests under Node')
 	parser.add_argument('--single-threaded', action='store_true', help='build for plain wasip1, without threads')
-	args = parser.parse_args()
+	parsed = parser.parse_args()
 
-	build(not args.single_threaded)
-	if args.serve:
-		serve(args.serve)
-	elif args.node:
+	build(not parsed.single_threaded)
+	if parsed.serve:
+		serve(parsed.serve)
+	elif parsed.node:
 		sys.exit(run_node())
 
 

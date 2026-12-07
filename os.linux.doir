@@ -73,9 +73,9 @@ libc : namespace = {
 	exit : (status: c_int) -> void
 	get_environment : (name: compiler.byte_pointer) -> compiler.byte_pointer
 	system_configuration : (name: c_int) -> machine.pointer_difference
-	map_memory : (address: compiler.byte_pointer, length: machine.pointer_sized, protection: c_int, flags: c_int, descriptor: c_int, offset: machine.pointer_difference) -> compiler.byte_pointer
-	unmap_memory : (address: compiler.byte_pointer, length: machine.pointer_sized) -> c_int
-	protect_memory : (address: compiler.byte_pointer, length: machine.pointer_sized, protection: c_int) -> c_int
+	map_memory : (address: compiler.byte_pointer, size: machine.pointer_sized, protection: c_int, flags: c_int, descriptor: c_int, offset: machine.pointer_difference) -> compiler.byte_pointer
+	unmap_memory : (address: compiler.byte_pointer, size: machine.pointer_sized) -> c_int
+	protect_memory : (address: compiler.byte_pointer, size: machine.pointer_sized, protection: c_int) -> c_int
 	clock_get_time : (clock: c_int, out: instant_pointer) -> c_int
 	nanosleep : (request: instant_pointer, remaining: instant_pointer) -> c_int
 	thread_create : (thread: pointer_sized_pointer, attributes: compiler.byte_pointer, entry: compiler.byte_pointer, argument: compiler.byte_pointer) -> c_int
@@ -95,7 +95,7 @@ libc : namespace = {
 	free : (p: compiler.byte_pointer) -> void
 	usable_size : (p: compiler.byte_pointer) -> machine.pointer_sized
 	copy_memory : (destination: compiler.byte_pointer, source: compiler.byte_pointer, count: machine.pointer_sized) -> compiler.byte_pointer
-	string_length : (s: compiler.byte_pointer) -> machine.pointer_sized
+	string_size : (s: compiler.byte_pointer) -> machine.pointer_sized
 	errno_location : () -> c_int_pointer
 }
 open_symbol : compiler.byte_pointer = "open"
@@ -215,9 +215,9 @@ _ : _ = compiler.load_from_library(libc_library, libc.usable_size)
 copy_memory_symbol : compiler.byte_pointer = "memcpy"
 _ : _ = compiler.set_symbol_name(libc.copy_memory, copy_memory_symbol)
 _ : _ = compiler.load_from_library(libc_library, libc.copy_memory)
-string_length_symbol : compiler.byte_pointer = "strlen"
-_ : _ = compiler.set_symbol_name(libc.string_length, string_length_symbol)
-_ : _ = compiler.load_from_library(libc_library, libc.string_length)
+string_size_symbol : compiler.byte_pointer = "strlen"
+_ : _ = compiler.set_symbol_name(libc.string_size, string_size_symbol)
+_ : _ = compiler.load_from_library(libc_library, libc.string_size)
 errno_location_symbol : compiler.byte_pointer = "__errno_location"
 _ : _ = compiler.set_symbol_name(libc.errno_location, errno_location_symbol)
 _ : _ = compiler.load_from_library(libc_library, libc.errno_location)
@@ -348,20 +348,20 @@ c_flag : c_flag_t = {
 	_ : _ = std.return(out)
 }
 
-// Copies the zero-terminated `source` into `buffer` when it fits with its terminator, and returns its length either way (the `std.os.directories` convention).
+// Copies the zero-terminated `source` into `buffer` when it fits with its terminator, and returns its size either way (the `std.os.directories` convention).
 copy_name : (source: compiler.byte_pointer, buffer: compiler.byte_pointer, capacity: machine.pointer_sized) -> machine.pointer_difference = {
 	one : machine.pointer_sized = 1
 	one_runtime : machine.pointer_sized = std.comptime_to_runtime(one)
-	length : machine.pointer_sized = libc.string_length(source)
-	fits : machine.u1 = std.integer.is_less(length, capacity)
+	size : machine.pointer_sized = libc.string_size(source)
+	fits : machine.u1 = std.integer.is_less(size, capacity)
 	copy : block = {
-		with_terminator : machine.pointer_sized = std.integer.add(length, one_runtime)
+		with_terminator : machine.pointer_sized = std.integer.add(size, one_runtime)
 		_ : compiler.byte_pointer = libc.copy_memory(buffer, source, with_terminator)
 		_ : _ = std.block_result(nothing)
 	}
 	skip : block = { _ : _ = std.block_result(nothing) ; }
 	_ : void = std.if(fits, copy, skip)
-	out : machine.pointer_difference = std.reinterpret_bits(length)
+	out : machine.pointer_difference = std.reinterpret_bits(size)
 	_ : _ = std.return(out)
 }
 
@@ -394,7 +394,7 @@ is_dot_entry : (entry: compiler.byte_pointer) -> machine.u1 = {
 }
 
 // Reads `/proc/self/cmdline`, the arguments each ending in a zero byte, since glibc exposes no `argv`.
-// Copies argument `index` as `copy_name` does and returns its length, or `-invalid_argument` past the last; stores through `seen` how many arguments ended before it.
+// Copies argument `index` as `copy_name` does and returns its size, or `-invalid_argument` past the last; stores through `seen` how many arguments ended before it.
 scan_command_line : (index: machine.pointer_sized, buffer: compiler.byte_pointer, capacity: machine.pointer_sized, seen: pointer_sized_pointer) -> machine.pointer_difference = {
 	path : compiler.byte_pointer = "/proc/self/cmdline"
 	path_runtime : compiler.byte_pointer = std.comptime_to_runtime(path)
@@ -422,10 +422,10 @@ scan_command_line : (index: machine.pointer_sized, buffer: compiler.byte_pointer
 		no_runtime : machine.u1 = std.comptime_to_runtime(no)
 		byte_cell : compiler.byte_pointer = std.stack.allocate(machine.u8)
 		ended_cell : pointer_sized_pointer = std.stack.allocate(machine.pointer_sized)
-		length_cell : pointer_sized_pointer = std.stack.allocate(machine.pointer_sized)
+		size_cell : pointer_sized_pointer = std.stack.allocate(machine.pointer_sized)
 		done_cell : u1_pointer = std.stack.allocate(machine.u1)
 		_ : machine.pointer_sized = std.pointers.store(ended_cell, zero_runtime)
-		_ : machine.pointer_sized = std.pointers.store(length_cell, zero_runtime)
+		_ : machine.pointer_sized = std.pointers.store(size_cell, zero_runtime)
 		_ : machine.u1 = std.pointers.store(done_cell, no_runtime)
 		more : block = {
 			done : machine.u1 = std.pointers.load(done_cell)
@@ -446,17 +446,17 @@ scan_command_line : (index: machine.pointer_sized, buffer: compiler.byte_pointer
 						_ : _ = std.block_result(nothing)
 					}
 					keep : block = {
-						length : machine.pointer_sized = std.pointers.load(length_cell)
-						fits : machine.u1 = std.integer.is_less(length, capacity)
+						size : machine.pointer_sized = std.pointers.load(size_cell)
+						fits : machine.u1 = std.integer.is_less(size, capacity)
 						store_character : block = {
-							at : compiler.byte_pointer = std.pointers.element_pointer(buffer, length)
+							at : compiler.byte_pointer = std.pointers.element_pointer(buffer, size)
 							_ : machine.u8 = std.pointers.store(at, character)
 							_ : _ = std.block_result(nothing)
 						}
 						skip : block = { _ : _ = std.block_result(nothing) ; }
 						_ : void = std.if(fits, store_character, skip)
-						longer : machine.pointer_sized = std.integer.add(length, one_runtime)
-						_ : machine.pointer_sized = std.pointers.store(length_cell, longer)
+						longer : machine.pointer_sized = std.integer.add(size, one_runtime)
+						_ : machine.pointer_sized = std.pointers.store(size_cell, longer)
 						_ : _ = std.block_result(nothing)
 					}
 					_ : void = std.if(at_terminator, finish, keep)
@@ -488,17 +488,17 @@ scan_command_line : (index: machine.pointer_sized, buffer: compiler.byte_pointer
 		_ : machine.pointer_sized = std.pointers.store(seen, ended)
 		reached : machine.u1 = std.integer.is_equal(ended, index)
 		found : block = {
-			length : machine.pointer_sized = std.pointers.load(length_cell)
-			fits : machine.u1 = std.integer.is_less(length, capacity)
+			size : machine.pointer_sized = std.pointers.load(size_cell)
+			fits : machine.u1 = std.integer.is_less(size, capacity)
 			terminate : block = {
-				at : compiler.byte_pointer = std.pointers.element_pointer(buffer, length)
+				at : compiler.byte_pointer = std.pointers.element_pointer(buffer, size)
 				_ : machine.u8 = std.pointers.store(at, terminator_runtime)
 				_ : _ = std.block_result(nothing)
 			}
 			skip : block = { _ : _ = std.block_result(nothing) ; }
 			_ : void = std.if(fits, terminate, skip)
-			length_signed : machine.pointer_difference = std.reinterpret_bits(length)
-			_ : _ = std.block_result(length_signed)
+			size_signed : machine.pointer_difference = std.reinterpret_bits(size)
+			_ : _ = std.block_result(size_signed)
 		}
 		missing : block = {
 			code : machine.pointer_difference = std.integer.negate(error_invalid_argument)
@@ -561,15 +561,15 @@ export std : namespace = {
 				out : machine.pointer_difference = checked(closed)
 				_ : _ = std.return(out)
 			}
-			read : (h: machine.pointer_difference, buffer: compiler.byte_pointer, length: machine.pointer_sized) -> machine.pointer_difference = {
+			read : (h: machine.pointer_difference, buffer: compiler.byte_pointer, size: machine.pointer_sized) -> machine.pointer_difference = {
 				descriptor : c_int = std.numbers.truncate(h)
-				count : machine.pointer_difference = libc.read(descriptor, buffer, length)
+				count : machine.pointer_difference = libc.read(descriptor, buffer, size)
 				out : machine.pointer_difference = checked_long(count)
 				_ : _ = std.return(out)
 			}
-			write : (h: machine.pointer_difference, buffer: compiler.byte_pointer, length: machine.pointer_sized) -> machine.pointer_difference = {
+			write : (h: machine.pointer_difference, buffer: compiler.byte_pointer, size: machine.pointer_sized) -> machine.pointer_difference = {
 				descriptor : c_int = std.numbers.truncate(h)
-				count : machine.pointer_difference = libc.write(descriptor, buffer, length)
+				count : machine.pointer_difference = libc.write(descriptor, buffer, size)
 				out : machine.pointer_difference = checked_long(count)
 				_ : _ = std.return(out)
 			}
@@ -670,8 +670,8 @@ export std : namespace = {
 				}
 				report_name : block = {
 					name : compiler.byte_pointer = std.pointers.offset(entry, name_offset_runtime)
-					length : machine.pointer_difference = copy_name(name, buffer, capacity)
-					_ : _ = std.block_result(length)
+					size : machine.pointer_difference = copy_name(name, buffer, capacity)
+					_ : _ = std.block_result(size)
 				}
 				out : machine.pointer_difference = std.if(finished, report_end, report_name)
 				_ : _ = std.return(out)
@@ -703,12 +703,12 @@ export std : namespace = {
 					answer : machine.pointer_difference = std.if(too_small, ask_for_more, report_errno)
 					_ : _ = std.block_result(answer)
 				}
-				report_length : block = {
-					length : machine.pointer_sized = libc.string_length(buffer)
-					length_signed : machine.pointer_difference = std.reinterpret_bits(length)
-					_ : _ = std.block_result(length_signed)
+				report_size : block = {
+					size : machine.pointer_sized = libc.string_size(buffer)
+					size_signed : machine.pointer_difference = std.reinterpret_bits(size)
+					_ : _ = std.block_result(size_signed)
 				}
-				out : machine.pointer_difference = std.if(failed, report_failure, report_length)
+				out : machine.pointer_difference = std.if(failed, report_failure, report_size)
 				_ : _ = std.return(out)
 			}
 			change : (path: compiler.byte_pointer) -> machine.pointer_difference = {
@@ -752,8 +752,8 @@ export std : namespace = {
 					_ : _ = std.block_result(code_runtime)
 				}
 				report_value : block = {
-					length : machine.pointer_difference = copy_name(value, buffer, capacity)
-					_ : _ = std.block_result(length)
+					size : machine.pointer_difference = copy_name(value, buffer, capacity)
+					_ : _ = std.block_result(size)
 				}
 				out : machine.pointer_difference = std.if(unset, report_unset, report_value)
 				_ : _ = std.return(out)
@@ -770,7 +770,7 @@ export std : namespace = {
 				_ : _ = std.return(out)
 			}
 			// `MAP_PRIVATE | MAP_ANONYMOUS` is 34, and `mmap` fails with `MAP_FAILED`, all ones, rather than null.
-			map : (length: machine.pointer_sized, protection: machine.pointer_sized) -> compiler.byte_pointer = {
+			map : (size: machine.pointer_sized, protection: machine.pointer_sized) -> compiler.byte_pointer = {
 				nowhere : compiler.byte_pointer = std.pointers.null()
 				nowhere_runtime : compiler.byte_pointer = std.comptime_to_runtime(nowhere)
 				private_anonymous : c_int = 34
@@ -784,7 +784,7 @@ export std : namespace = {
 				failed_bits : machine.pointer_difference = std.integer.negate(one_wide)
 				failed_bits_runtime : machine.pointer_difference = std.comptime_to_runtime(failed_bits)
 				c_protection : c_int = std.numbers.truncate(protection)
-				mapped : compiler.byte_pointer = libc.map_memory(nowhere_runtime, length, c_protection, private_anonymous_runtime, no_descriptor_runtime, start_runtime)
+				mapped : compiler.byte_pointer = libc.map_memory(nowhere_runtime, size, c_protection, private_anonymous_runtime, no_descriptor_runtime, start_runtime)
 				mapped_bits : machine.pointer_difference = std.reinterpret_bits(mapped)
 				failed : machine.u1 = std.integer.is_equal(mapped_bits, failed_bits_runtime)
 				refused : block = { _ : _ = std.block_result(nowhere_runtime) ; }
@@ -792,14 +792,14 @@ export std : namespace = {
 				out : compiler.byte_pointer = std.if(failed, refused, granted)
 				_ : _ = std.return(out)
 			}
-			unmap : (address: compiler.byte_pointer, length: machine.pointer_sized) -> machine.pointer_difference = {
-				unmapped : c_int = libc.unmap_memory(address, length)
+			unmap : (address: compiler.byte_pointer, size: machine.pointer_sized) -> machine.pointer_difference = {
+				unmapped : c_int = libc.unmap_memory(address, size)
 				out : machine.pointer_difference = checked(unmapped)
 				_ : _ = std.return(out)
 			}
-			protect : (address: compiler.byte_pointer, length: machine.pointer_sized, protection: machine.pointer_sized) -> machine.pointer_difference = {
+			protect : (address: compiler.byte_pointer, size: machine.pointer_sized, protection: machine.pointer_sized) -> machine.pointer_difference = {
 				c_protection : c_int = std.numbers.truncate(protection)
-				protected : c_int = libc.protect_memory(address, length, c_protection)
+				protected : c_int = libc.protect_memory(address, size, c_protection)
 				out : machine.pointer_difference = checked(protected)
 				_ : _ = std.return(out)
 			}

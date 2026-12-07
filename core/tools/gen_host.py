@@ -4,7 +4,7 @@
 Each entry is named by its hook's path below `std`, the nesting of `host_services`'s namespaces joined with dots, so the core looks a hook up by name, never by position.
 `--check` fails, naming what differs, if the generated module is stale.
 
-    python3 tools/gen_host.py [--check]
+Usage: python3 tools/gen_host.py [--check]
 """
 
 import argparse
@@ -58,7 +58,8 @@ def render(revision, names):
 		"///",
 		"/// Examples:",
 		"/// ---",
-		"/// assert(hookNames.length > 0 && hookNames[0] == \"import\");",
+		"/// assert(hookNames.length > 0);",
+		"/// assert(hookNames[0] == \"import\");",
 		"/// ---",
 		"module doir.core.host_names;",
 		"",
@@ -79,9 +80,9 @@ def main():
 	"""Writes the module, or with `--check` compares it."""
 	parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
 	parser.add_argument("--check", action="store_true", help="fail if the generated module is stale")
-	args = parser.parse_args()
+	parsed = parser.parse_args()
 	wanted = render(*entries(SOURCE.read_text(encoding="utf-8")))
-	if args.check:
+	if parsed.check:
 		if not TARGET.exists() or TARGET.read_text(encoding="utf-8") != wanted:
 			print(f"{TARGET}: stale; regenerate it with python3 tools/gen_host.py", file=sys.stderr)
 			return 1

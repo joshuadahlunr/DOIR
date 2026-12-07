@@ -7,20 +7,23 @@
 /// ---
 /// static import fp.dynarray;
 /// static import doir.lsp.positions;
-/// uint* data = null;
+/// fp.dynarray.DynamicArray!uint data;
 /// scope(exit) fp.dynarray.free(data);
 /// assert(encode("x : T = 1\n", doir.lsp.positions.Encoding.utf16, 0, 0, 0, size_t.max, data));
 /// // x, `:`, T, `=`, 1: five tokens of five integers each
-/// assert(fp.dynarray.length(data) == 25 && data[3] == Type.variable && data[4] == Modifier.declaration);
-/// assert(data[5 * 2 + 3] == Type.type && data[5 * 4 + 3] == Type.number);
+/// assert(fp.dynarray.size(data) == 25);
+/// assert(data[3] == Type.variable);
+/// assert(data[4] == Modifier.declaration);
+/// assert(data[5 * 2 + 3] == Type.type);
+/// assert(data[5 * 4 + 3] == Type.number);
 /// ---
 module doir.lsp.tokens;
 
-static import fp.dynarray;
-static import fp.string.utf;
-
-static import doir.lsp.positions;
 static import doir.core.syntax.lexer;
+static import doir.lsp.positions;
+static import fp.dynarray;
+static import fp.pointer;
+static import fp.string.utf;
 
 @nogc nothrow:
 
@@ -42,20 +45,20 @@ private struct Place {
 	size_t at, line, character;
 }
 
-private void advance(const(char)[] text, doir.lsp.positions.Encoding encoding, ref Place p, size_t to) {
-	for (size_t i = p.at; i < to; ++i) {
-		immutable c = text[i];
-		if (c == '\r') {
+private void advance(const(char)[] text, doir.lsp.positions.Encoding encoding, ref Place previous, size_t to) {
+	for (size_t i = previous.at; i < to; ++i) {
+		immutable character = text[i];
+		if (character == '\r') {
 			if (i + 1 < to && text[i + 1] == '\n') ++i;
-			++p.line;
-			p.character = 0;
-		} else if (c == '\n') {
-			++p.line;
-			p.character = 0;
-		} else if (encoding == doir.lsp.positions.Encoding.utf8) ++p.character;
-		else p.character += fp.string.utf.utf16Units(c);
+			++previous.line;
+			previous.character = 0;
+		} else if (character == '\n') {
+			++previous.line;
+			previous.character = 0;
+		} else if (encoding == doir.lsp.positions.Encoding.utf8) ++previous.character;
+		else previous.character += fp.string.utf.utf16Units(character);
 	}
-	p.at = to;
+	previous.at = to;
 }
 
 private struct Encoder {
@@ -64,34 +67,37 @@ private struct Encoder {
 	size_t start, end;
 	Place place;
 	size_t lastLine, lastCharacter;
-	uint** data;
+	fp.dynarray.DynamicArray!uint* data;
 	bool refused;
 }
 
 // Appends `token` as `type`, a line at a time, if it reaches into the requested range.
-private void emit(ref Encoder e, doir.core.syntax.lexer.Token token, uint type, uint modifiers) {
+private void emit(ref Encoder entity, doir.core.syntax.lexer.Token token, uint type, uint modifiers) {
 	immutable from = token.start, to = token.start + token.length;
-	if (to <= e.start || from >= e.end || e.refused) return;
-	advance(e.text, e.encoding, e.place, from);
-	while (e.place.at < to) {
-		size_t lineEnd = e.place.at;
-		while (lineEnd < to && e.text[lineEnd] != '\n' && e.text[lineEnd] != '\r') ++lineEnd;
-		Place end = e.place;
-		advance(e.text, e.encoding, end, lineEnd);
-		immutable length = end.character - e.place.character;
+	if (to <= entity.start || from >= entity.end || entity.refused) return;
+	advance(entity.text, entity.encoding, entity.place, from);
+	while (entity.place.at < to) {
+		size_t lineEnd = entity.place.at;
+		while (lineEnd < to && entity.text[lineEnd] != '\n' && entity.text[lineEnd] != '\r') ++lineEnd;
+		Place end = entity.place;
+		advance(entity.text, entity.encoding, end, lineEnd);
+		immutable length = end.character - entity.place.character;
 		if (length) {
-			immutable deltaLine = e.place.line - e.lastLine;
-			immutable deltaStart = deltaLine ? e.place.character : e.place.character - e.lastCharacter;
+			immutable deltaLine = entity.place.line - entity.lastLine;
+			immutable deltaStart = deltaLine ? entity.place.character : entity.place.character - entity.lastCharacter;
 			uint[5] five = [cast(uint) deltaLine, cast(uint) deltaStart, cast(uint) length, type, modifiers];
-			if (!fp.dynarray.concatenate(*e.data, five[])) {
-				e.refused = true;
+			if (!fp.dynarray.concatenate(*entity.data, five[])) {
+				entity.refused = true;
 				return;
 			}
-			e.lastLine = e.place.line;
-			e.lastCharacter = e.place.character;
+			entity.lastLine = entity.place.line;
+			entity.lastCharacter = entity.place.character;
 		}
-		e.place = end;
-		if (lineEnd < to) advance(e.text, e.encoding, e.place, lineEnd + 1);
+		entity.place = end;
+		if (lineEnd < to) {
+			immutable isCrlf = entity.text[lineEnd] == '\r' && lineEnd + 1 < to && entity.text[lineEnd + 1] == '\n';
+			advance(entity.text, entity.encoding, entity.place, lineEnd + (isCrlf ? 2 : 1));
+		}
 	}
 }
 
@@ -113,83 +119,109 @@ private uint typeOf(doir.core.syntax.lexer.TokenKind kind) {
 ///
 /// Returns false if allocation is refused, having appended some of the tokens.
 ///
+/// Params:
+///   text = Input `text`.
+///   encoding = Input `encoding`.
+///   line = Input `line`.
+///   character = Input `character`.
+///   start = Input `start`.
+///   end = Input `end`.
+///   data = Input `data`.
+///
+/// Returns: Result of the operation.
+///
 /// Examples:
 /// ---
 /// static import fp.dynarray;
 /// static import doir.lsp.positions;
-/// uint* data = null;
+/// fp.dynarray.DynamicArray!uint data;
 /// scope(exit) fp.dynarray.free(data);
 /// assert(encode("/* a\nb */ x\n", doir.lsp.positions.Encoding.utf8, 0, 0, 0, size_t.max, data));
-/// assert(fp.dynarray.length(data) == 15 && data[2] == 4 && data[5] == 1 && data[7] == 4); // the comment, a line at a time
+/// assert(fp.dynarray.size(data) == 15);
+/// assert(data[2] == 4);
+/// assert(data[5] == 1);
+/// assert(data[7] == 4); // the comment, a line at a time
 /// ---
-bool encode(const(char)[] text, doir.lsp.positions.Encoding encoding, size_t line, size_t character, size_t start, size_t end, ref uint* data) @trusted {
+bool encode(const(char)[] text, doir.lsp.positions.Encoding encoding, size_t line, size_t character, size_t start, size_t end, ref fp.dynarray.DynamicArray!uint data) @trusted {
 	// The first token is placed from the file's start, as LSP counts it.
-	Encoder e = Encoder(text, encoding, start, end, Place(0, line, character), 0, 0, &data);
+	Encoder entity = Encoder(text, encoding, start, end, Place(0, line, character), 0, 0, &data);
 	auto cursor = doir.core.syntax.lexer.Cursor(text);
 	// An identifier waits for the next significant token, which says what it is; trivia after it waits with it, to keep the tokens in order.
 	doir.core.syntax.lexer.Token pending;
 	bool hasPending;
-	doir.core.syntax.lexer.Token* held = null;
+	fp.dynarray.DynamicArray!(doir.core.syntax.lexer.Token) held;
 	scope(exit) fp.dynarray.free(held);
 	auto previous = doir.core.syntax.lexer.TokenKind.newline;
 	void settle(doir.core.syntax.lexer.TokenKind next) {
 		if (!hasPending) return;
 		immutable after = previous == doir.core.syntax.lexer.TokenKind.colon || previous == doir.core.syntax.lexer.TokenKind.arrow;
-		if (next == doir.core.syntax.lexer.TokenKind.colon) emit(e, pending, Type.variable, Modifier.declaration);
-		else if (after) emit(e, pending, Type.type, 0);
-		else if (next == doir.core.syntax.lexer.TokenKind.leftParen) emit(e, pending, Type.function_, 0);
-		else emit(e, pending, Type.variable, 0);
-		foreach (t; fp.dynarray.slice(held)) {
-			immutable type = typeOf(t.kind == doir.core.syntax.lexer.TokenKind.unterminated ? t.attempted : t.kind);
-			if (type != uint.max) emit(e, t, type, 0);
+		if (next == doir.core.syntax.lexer.TokenKind.colon) emit(entity, pending, Type.variable, Modifier.declaration);
+		else if (after) emit(entity, pending, Type.type, 0);
+		else if (next == doir.core.syntax.lexer.TokenKind.leftParen) emit(entity, pending, Type.function_, 0);
+		else emit(entity, pending, Type.variable, 0);
+		foreach (token; fp.dynarray.slice(held)) {
+			immutable type = typeOf(token.kind == doir.core.syntax.lexer.TokenKind.unterminated ? token.attempted : token.kind);
+			if (type != uint.max) emit(entity, token, type, 0);
 		}
 		fp.dynarray.clear(held);
 		hasPending = false;
 		previous = doir.core.syntax.lexer.TokenKind.identifier;
 	}
-	while (cursor.at < text.length && !e.refused) {
-		auto t = doir.core.syntax.lexer.next(cursor);
-		immutable kind = t.kind == doir.core.syntax.lexer.TokenKind.unterminated ? t.attempted : t.kind;
-		if (t.start >= end && !hasPending) break;
+	while (cursor.at < text.length && !entity.refused) {
+		auto token = doir.core.syntax.lexer.next(cursor);
+		immutable kind = token.kind == doir.core.syntax.lexer.TokenKind.unterminated ? token.attempted : token.kind;
+		if (token.start >= end && !hasPending) break;
 		if (doir.core.syntax.lexer.isTrivia(kind) || kind == doir.core.syntax.lexer.TokenKind.newline) {
 			if (hasPending && doir.core.syntax.lexer.isTrivia(kind)) {
-				if (!fp.dynarray.pushBack(held, t)) e.refused = true;
-			} else if (typeOf(kind) != uint.max) emit(e, t, typeOf(kind), 0);
+				if (!fp.dynarray.pushBack(held, token)) entity.refused = true;
+			} else if (typeOf(kind) != uint.max) emit(entity, token, typeOf(kind), 0);
 			continue;
 		}
 		settle(kind);
 		if (kind == doir.core.syntax.lexer.TokenKind.identifier) {
-			pending = t;
+			pending = token;
 			hasPending = true;
 			continue;
 		}
-		if (typeOf(kind) != uint.max) emit(e, t, typeOf(kind), 0);
+		if (typeOf(kind) != uint.max) emit(entity, token, typeOf(kind), 0);
 		previous = kind;
 	}
 	settle(doir.core.syntax.lexer.TokenKind.end);
-	return !e.refused;
+	return !entity.refused;
 }
 
 
-unittest { // identifiers by their neighbours, in both encodings, and a token split across lines and characters
-	uint* data = null;
+@system unittest { // identifiers by their neighbours, in both encodings, and a token split across lines and characters
+	fp.dynarray.DynamicArray!uint data;
 	scope(exit) fp.dynarray.free(data);
 	static immutable source = "f : (a: T) -> U\n_ : _ = g(f) // é\n";
-	assert(encode(source, doir.lsp.positions.Encoding.utf16, 0, 0, 0, size_t.max, data));
+	assert(encode(source, doir.lsp.positions.Encoding.utf16, 0, 0, 0, size_t.max, data), "encode(source, doir.lsp.positions.Encoding.utf16, 0, 0, 0...");
 	// f, `:`, `(`a, `:`, T, `->`, U, _, `:`, _, `=`, g, f, comment
 	with (Type) {
 		static immutable uint[14] expected = [variable, operator, variable, operator, type, operator, type, variable, operator, type, operator, function_, variable, comment];
-		assert(fp.dynarray.length(data) == expected.length * 5);
-		foreach (i, type; expected) assert(data[i * 5 + 3] == type);
+		assert(fp.dynarray.size(data) == expected.length * 5, "fp.dynarray.size(data) == expected.length * 5");
+		foreach (i, type; expected) assert(data[i * 5 + 3] == type, "data[i * 5 + 3] == type");
 	}
-	immutable comment = fp.dynarray.length(data) - 5;
-	assert(data[comment + 2] == 4); // `// é`, four UTF-16 units
+	immutable comment = fp.dynarray.size(data) - 5;
+	assert(data[comment + 2] == 4, "data[comment + 2] == 4"); // `// é`, four UTF-16 units
 	fp.dynarray.clear(data);
-	assert(encode(source, doir.lsp.positions.Encoding.utf8, 0, 0, 0, size_t.max, data));
-	assert(data[fp.dynarray.length(data) - 5 + 2] == 5); // five bytes
+	assert(encode(source, doir.lsp.positions.Encoding.utf8, 0, 0, 0, size_t.max, data), "encode(source, doir.lsp.positions.Encoding.utf8, 0, 0, 0,...");
+	assert(data[fp.dynarray.size(data) - 5 + 2] == 5, "data[fp.dynarray.size(data) - 5 + 2] == 5"); // five bytes
 
 	// Only tokens reaching into the range, positions still counted from the text's start.
 	fp.dynarray.clear(data);
-	assert(encode(source, doir.lsp.positions.Encoding.utf8, 3, 2, 16, 21, data));
-	assert(fp.dynarray.length(data) == 15 && data[0] == 4 && data[1] == 0 && data[5] == 0 && data[6] == 2);
+	assert(encode(source, doir.lsp.positions.Encoding.utf8, 3, 2, 16, 21, data), "encode(source, doir.lsp.positions.Encoding.utf8, 3, 2, 16...");
+	assert(fp.dynarray.size(data) == 15, "fp.dynarray.size(data) == 15");
+	assert(data[0] == 4, "data[0] == 4");
+	assert(data[1] == 0, "data[1] == 0");
+	assert(data[5] == 0, "data[5] == 0");
+	assert(data[6] == 2, "data[6] == 2");
+
+	// Multi-line tokens with CRLF advance one line per `\r\n` pair, not two.
+	fp.dynarray.clear(data);
+	assert(encode("/* a\r\nb */\r\nx\r\n", doir.lsp.positions.Encoding.utf8, 0, 0, 0, fp.pointer.notFound, data), "encode(\"/* a\\r\\nb */\\r\\nx\\r\\n\", doir.lsp.positions.Encodi...");
+	assert(fp.dynarray.size(data) == 15, "fp.dynarray.size(data) == 15");
+	assert(data[0] == 0, "data[0] == 0");
+	assert(data[5] == 1, "data[5] == 1");
+	assert(data[10] == 1, "data[10] == 1");
 }

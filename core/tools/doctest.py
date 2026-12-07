@@ -24,17 +24,17 @@ def ddoc_blocks(lines):
 	"""Yields (end, body) for each DDoc comment: the index of the line after it, and its (line number, text) pairs."""
 	i = 0
 	while i < len(lines):
-		s = lines[i].strip()
-		if s.startswith('///'):
+		stripped = lines[i].strip()
+		if stripped.startswith('///'):
 			body = []
 			while i < len(lines) and lines[i].strip().startswith('///'):
-				t = lines[i].strip()[3:]
-				body.append((i + 1, t[1:] if t.startswith(' ') else t))
+				text = lines[i].strip()[3:]
+				body.append((i + 1, text[1:] if text.startswith(' ') else text))
 				i += 1
 			yield i, body
-		elif s.startswith('/**') and not s.startswith('/**/'):
+		elif stripped.startswith('/**') and not stripped.startswith('/**/'):
 			body = []
-			first = s[3:]
+			first = stripped[3:]
 			if first.endswith('*/'):
 				yield i + 1, [(i + 1, first[:-2].strip())]
 				i += 1
@@ -92,8 +92,8 @@ def check(path, lines, problems, examples):
 					code = None
 			elif code is not None:
 				code[1].append(text)
-		ditto = any(t.strip().lower().startswith('ditto') for _, t in body)
-		if is_function(declaration) and not found and not ditto and not entry.match(declaration):
+		ditto = any(text.strip().lower().startswith('ditto') for _, text in body)
+		if not package and is_function(declaration) and not found and not ditto and not entry.match(declaration):
 			problems.append(f'{path}:{j + 1}: documented without an example: {declaration}; add an `Examples:` section with a `---` block')
 		examples += found
 
@@ -102,17 +102,17 @@ def check(path, lines, problems, examples):
 		'private', 'else', '{', '~', '"', ')', ';', 'pragma(inline', 'shared static')
 	depth = 0
 	for k, line in enumerate(lines):
-		s = line.strip()
-		if depth == 0 and s and not s.startswith(skip) and re.match(r'[\w(]', s) and k not in documented:
-			prev = k - 1
-			while prev >= 0 and lines[prev].strip().startswith('pragma('):
-				prev -= 1
-			above = lines[prev].strip() if prev >= 0 else ''
+		stripped = line.strip()
+		if depth == 0 and stripped and not stripped.startswith(skip) and re.match(r'[\w(]', stripped) and k not in documented:
+			previous = k - 1
+			while previous >= 0 and lines[previous].strip().startswith('pragma('):
+				previous -= 1
+			above = lines[previous].strip() if previous >= 0 else ''
 			if not (above.startswith('///') or above.endswith('*/')):
-				problems.append(f'{path}:{k + 1}: undocumented: {s}; add a DDoc comment above it')
+				problems.append(f'{path}:{k + 1}: undocumented: {stripped}; add a DDoc comment above it')
 		code = code_of(line)
-		# Brackets too, so the entries of a multi-line array initializer are not taken for declarations.
-		depth += code.count('{') + code.count('[') - code.count('}') - code.count(']')
+		# Brackets and parens too, so multi-line initializers and template argument lists are not taken for declarations.
+		depth += code.count('{') + code.count('[') + code.count('(') - code.count('}') - code.count(']') - code.count(')')
 
 
 def dub_describe(data):
@@ -126,7 +126,38 @@ def dub_describe(data):
 
 def modules_in(sources):
 	"""The module name each file of `sources` declares."""
-	return [re.search(r'^module\s+([\w.]+);', open(p, encoding='utf-8').read(), re.M).group(1) for p in sources]
+	return [re.search(r'^module\s+([\w.]+);', open(path, encoding='utf-8').read(), re.M).group(1) for path in sources]
+
+
+def add_readme_examples(generated, reachable):
+	"""Extracts fenced ```d blocks from README.md into generated test modules (running main() blocks and compiling module blocks)."""
+	readme = os.path.join(root, 'README.md')
+	if not os.path.isfile(readme):
+		return
+	text = open(readme, encoding='utf-8').read()
+	main_re = re.compile(r'\bextern\s*\(\s*C\s*\)\s+int\s+main\s*\(\s*\)')
+	module_re = re.compile(r'^\s*module\s+([\w.]+)\s*;', re.M)
+	for k, match in enumerate(re.finditer(r'^```d\b[^\n]*\n(.*?)^```', text, re.M | re.S)):
+		line = text[:match.start()].count('\n') + 2
+		code = match.group(1)
+		if module_re.search(code):
+			lines = code.splitlines()
+			idx = next(i for i, item in enumerate(lines) if module_re.match(item))
+			lines.insert(idx + 1, f'#line {line + idx + 1} "README.md"')
+			open(os.path.join(out, f'doctest_readme_{k}.d'), 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
+		elif main_re.search(code):
+			name = f'doctest_readme_{k}'
+			generated.append(name)
+			rewritten = main_re.sub('int doctest_readme_main()', code, count=1)
+			body = [f'module {name};', f'#line {line} "README.md"', rewritten.rstrip(),
+				f'#line {200000 + 1000 * k} "doctest"', 'unittest {', '\tassert(doctest_readme_main() == 0);', '}']
+			open(os.path.join(out, name + '.d'), 'w', encoding='utf-8').write('\n'.join(body) + '\n')
+		else:
+			name = f'doctest_readme_{k}'
+			generated.append(name)
+			body = [f'module {name};'] + [f'static import {module_name};' for module_name in reachable]
+			body += [f'#line {200000 + 1000 * k} "doctest"', 'unittest {', f'#line {line} "README.md"', code.rstrip(), '}']
+			open(os.path.join(out, name + '.d'), 'w', encoding='utf-8').write('\n'.join(body) + '\n')
 
 
 def main(argv):
@@ -150,7 +181,7 @@ def main(argv):
 	modules = []
 	problems = []
 	generated = []
-	compiled = [p for p in sources if not entry.search(open(p, encoding='utf-8').read())]
+	compiled = [path for path in sources if not entry.search(open(path, encoding='utf-8').read())]
 	for path in sources:
 		text = open(path, encoding='utf-8').read()
 		module = re.search(r'^module\s+([\w.]+);', text, re.M).group(1)
@@ -166,7 +197,7 @@ def main(argv):
 			name = (package + '.' if inside else '') + 'doctest_' + module.replace('.', '_')
 			generated.append(name)
 			body = [f'module {name};', f'import {module};']
-			body += [f'static import {m};' for m in modules_in(compiled) if m not in (module, package)]
+			body += [f'static import {module_name};' for module_name in modules_in(compiled) if module_name not in (module, package)]
 			for k, (line, code) in enumerate(chosen):
 				# A distinct line per unittest keeps their generated names apart.
 				body.append(f'#line {100000 + 1000 * k} "doctest"')
@@ -176,10 +207,11 @@ def main(argv):
 				body.append('}')
 			open(os.path.join(out, name.replace('.', '_') + '.d'), 'w', encoding='utf-8').write('\n'.join(body) + '\n')
 
+	add_readme_examples(generated, modules_in(compiled))
 	runner = ['module doctest_runner;', 'import core.stdc.stdio : printf;']
-	runner += [f'static import {n};' for n in generated]
+	runner += [f'static import {name};' for name in generated]
 	runner += ['extern(C) int main() {', '\tint total = 0;']
-	runner += [f'\tforeach (test; __traits(getUnitTests, {n})) {{ test(); ++total; }}' for n in generated]
+	runner += [f'\tforeach (test; __traits(getUnitTests, {name})) {{ test(); ++total; }}' for name in generated]
 	runner += ['\tprintf("doctest: all %d examples passed.\\n", total);', '\treturn 0;', '}']
 	open(os.path.join(out, 'doctest_runner.d'), 'w', encoding='utf-8').write('\n'.join(runner) + '\n')
 

@@ -5,18 +5,16 @@
 /// static import ecrs.context;
 /// auto store = ecrs.context.create();
 /// scope(exit) ecrs.context.free(store);
-/// immutable e = ecrs.context.addEntity(store);
-/// *ecrs.context.addComponent!SourceSpan(store, e) = SourceSpan(6, 5);
-/// assert(ecrs.context.getComponent!SourceSpan(store, e).length == 5);
+/// immutable entity = ecrs.context.addEntity(store);
+/// *ecrs.context.addComponent!SourceSpan(store, entity) = SourceSpan(6, 5);
+/// assert(ecrs.context.getComponent!SourceSpan(store, entity).length == 5);
 /// ---
 module doir.core.components.source;
 
+static import diagnose;
+static import doir.core.positions;
 static import fp.dynarray;
 static import fp.string;
-
-static import diagnose;
-
-static import doir.core.positions;
 
 @nogc nothrow:
 
@@ -66,9 +64,9 @@ struct SyntaxFixes {
 struct StoredError {
 	uint at; /// Bytes from its holder's start to where it is reported.
 	uint opening = noOpening; /// Bytes from its holder's start to the bracket a missing closer would close, or `noOpening`.
-	char* message = null; /// What went wrong; an owned fp string.
-	char* hint = null; /// How to fix it; an owned fp string.
-	char* note = null; /// What DOIR expects there, for someone new to it; an owned fp string.
+	fp.string.String message; /// What went wrong; an owned fp string.
+	fp.string.String hint; /// How to fix it; an owned fp string.
+	fp.string.String note; /// What DOIR expects there, for someone new to it; an owned fp string.
 	SyntaxFixes fixes; /// The edits its hint states exactly, for an editor to offer.
 }
 
@@ -78,22 +76,17 @@ enum uint noOpening = uint.max;
 /// The syntax errors found directly in a block when it was last parsed: held by the innermost block-valued declaration enclosing them, or by the file's root block, with offsets from its start, so they move with its span.
 /// A commit replaces them whenever it reparses the block and leaves them alone when it skips it as unchanged.
 struct SyntaxErrors {
-	StoredError* errors = null; /// In source order; an owned fp dynarray.
+	fp.dynarray.DynamicArray!StoredError errors; /// In source order; an owned fp dynarray.
 
 	/// Releases the errors and their strings when the component is removed.
 	///
 	/// Examples:
 	/// ---
-	/// SyntaxErrors s;
-	/// s.finalize();
-	/// assert(s.errors is null);
+	/// SyntaxErrors list;
+	/// list.finalize();
+	/// assert(list.errors.isNull);
 	/// ---
 	void finalize() @nogc nothrow {
-		foreach (ref error; fp.dynarray.slice(errors)) {
-			fp.string.free(error.message);
-			fp.string.free(error.hint);
-			fp.string.free(error.note);
-		}
 		fp.dynarray.free(errors);
 	}
 }

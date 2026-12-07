@@ -49,7 +49,7 @@ math : namespace = {                            // #5: Namespace
         x : std.pointer_sized                   // #7: Valueless binding
         y : std.pointer_sized
     }
-    length_t : (v: vec2) -> std.pointer_sized = {   // #8: Function Definition
+    size_t : (v: vec2) -> std.pointer_sized = {   // #8: Function Definition
       // Something useful should happen here...
       _ : _ = std.return(result)
     }
@@ -717,7 +717,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   $$
   where $r \approx_\alpha s$ holds when $r$ and $s$ refer to corresponding parameters $p_i$ and $q_i$ (identical parameter index, $\alpha$-equivalence), and otherwise when $r \sim s$.
   > **In Plain English:** DOIR uses structural typing.
-  > Two types are interchangeable ($T_1 \sim T_2$) if they occupy the same number of bits, share the same alignment and uniqueness tag, and have the same shape all the way down: pointers and arrays point at interchangeable types with the same length; aggregates have interchangeable fields in the same order with the same layout flags; function types have interchangeable parameters and returns.
+  > Two types are interchangeable ($T_1 \sim T_2$) if they occupy the same number of bits, share the same alignment and uniqueness tag, and have the same shape all the way down: pointers and arrays point at interchangeable types with the same size; aggregates have interchangeable fields in the same order with the same layout flags; function types have interchangeable parameters and returns.
   > Parameter-dependent return types compare equal when they refer to the corresponding parameter index (such as `(T: type) -> T` and `(U: type) -> U`).
   > Shapes of different kinds never match, so a pointer never converts to `std.pointer_sized`, and `{ a: u32, b: u32 }` is not `{ x: u64 }`.
   > Field names and flags other than `Packed` and `Union` do not count.
@@ -1004,7 +1004,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   >   The count is comptime when running `init`, then `condition` and `step` alone without the body, folds (`C-Interpret`, in comptime memory, `MEM-Comptime`) and the body stores to none of the memory they read; so `std.while`, which has no `step`, has a comptime count only when it is zero.
   > - **`pointer(τ)`:** element 0 of a heap allocation (`std.os.heap`, `MEM-Heap`) that the loop grows as it runs, whatever the count.
   >   The allocation begins $h$ bytes before element 0, where $h$ is the size of `std.pointer_sized` rounded up to the alignment of $\tau$, and holds the count there as a `std.pointer_sized`.
-  >   `std.loop_length(p)` reads it and `std.free_loop_result(p)` frees the allocation; the caller must free it.
+  >   `std.loop_size(p)` reads it and `std.free_loop_result(p)` frees the allocation; the caller must free it.
   >   If the heap refuses, the loop still runs every iteration and returns null.
   >   A `std.return` out of the body (`B-Return`) frees what the loop had allocated.
   >
@@ -1047,19 +1047,19 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   $$
   > **In Plain English:** A function whose last parameter has type `pack` is variadic.
   > The arguments after the fixed ones form the pack, in order, and may have any types; each is still a named binding (`WF-Arg`).
-  > The pack itself is always comptime — its length and its element types are known at every call site — while each element keeps its own stage, so a pack may carry runtime values.
+  > The pack itself is always comptime — its size and its element types are known at every call site — while each element keeps its own stage, so a pack may carry runtime values.
 - **[F-Access] Reading a Pack:**  
   $$
   \mathrm{std.packs.count}(r) = m \qquad \mathrm{std.packs.type\_of}(r, i) = \text{TypeOf}(b_i) \qquad \mathrm{std.packs.get}(r, i) \rightsquigarrow b_i, \quad i < m \text{ comptime}
   $$
   > **In Plain English:** All three are host hooks and fold.
   > `get` hands back element `i` itself — no copy (`V-NoImplicitCopy`) — so its destination becomes another name for that element, keeping the element's stage (`A-Bind`), and the index must be comptime.
-  > A walk over a pack is therefore an inline recursion over a comptime index that unrolls (`C-Inline`, `C-Splice`), dispatching on `std.packs.type_of` per element; a pack's length is bounded by `IL-Pack`.
+  > A walk over a pack is therefore an inline recursion over a comptime index that unrolls (`C-Inline`, `C-Splice`), dispatching on `std.packs.type_of` per element; a pack's size is bounded by `IL-Pack`.
 - **[F-Specialize] Variadic Functions Specialize per Pack Shape:**  
   $$
   f \text{ is generated once per distinct } \langle m, \text{TypeOf}(b_1), \dots, \text{TypeOf}(b_m) \rangle \text{ and comptime levels' values (C-Specialize)}
   $$
-  > **In Plain English:** A pack's length and types are part of the call's type, so each shape gets its own body, as each type does under specialization; the elements are otherwise ordinary arguments, so comptime ones key the specialization and runtime ones are passed.
+  > **In Plain English:** A pack's size and types are part of the call's type, so each shape gets its own body, as each type does under specialization; the elements are otherwise ordinary arguments, so comptime ones key the specialization and runtime ones are passed.
   > An indirect call cannot take a pack (`FP-Call`): a function pointer has one fixed shape.
 - **[F-Forward] Forwarding a Pack:**  
   $$
@@ -2099,7 +2099,7 @@ Both registers are components on the binding's own entity, indexed per target $\
   > **In Plain English:** A call that can fail returns its result, a byte count, a position or a handle, or the negated code of a portable failure; there is no `errno`.
   > An operating system maps its own codes onto `std.os.errors`, and one with no portable meaning onto `errors.other`.
   > A failed call leaves its arguments as they were.
-  > A call that returns a pointer refuses with null instead, as `std.os.heap` does (`MEM-Heap`); one that copies a name returns its length and writes the name only when it fits with its terminator, so a result of at least the capacity asks for a larger buffer.
+  > A call that returns a pointer refuses with null instead, as `std.os.heap` does (`MEM-Heap`); one that copies a name returns its size and writes the name only when it fits with its terminator, so a result of at least the capacity asks for a larger buffer.
 - **[OS-Unsupported] Absent Areas Still Bind:**  
   $$
   \frac{n \in \mathrm{sig}(\mathtt{std.os}) \quad \text{the operating system cannot provide } n}{\text{it defines } n \text{ returning } -\mathtt{std.os.errors.unsupported}\text{, null, or nothing}}

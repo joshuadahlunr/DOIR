@@ -11,18 +11,19 @@
 /// static import fp.dynarray;
 /// auto tokens = lex("x : std.u8 = 5\n");
 /// scope(exit) fp.dynarray.free(tokens);
-/// assert(tokens[0].kind == TokenKind.identifier && tokens[1].kind == TokenKind.colon);
-/// assert(text(tokens[fp.dynarray.length(tokens) - 2], "x : std.u8 = 5\n") == "\n");
+/// assert(tokens[0].kind == TokenKind.identifier);
+/// assert(tokens[1].kind == TokenKind.colon);
+/// assert(text(tokens[fp.dynarray.size(tokens) - 2], "x : std.u8 = 5\n") == "\n");
 /// ---
 module doir.core.syntax.lexer;
 
+static import doir.core.syntax.tables;
 static import fp.dynarray;
 static import fp.string;
 static import fp.string.ascii;
 static import fp.string.utf;
-version(unittest) static import fp.testing;
 
-static import doir.core.syntax.tables;
+version(unittest) static import fp.testing;
 
 @nogc nothrow:
 
@@ -68,9 +69,14 @@ struct Token {
 
 /// Whether tokens of `kind` are trivia, which `wsc` skips: whitespace and comments, but not newlines.
 ///
+/// Params:
+///   kind = The diagnostic or token kind.
+///
+/// Returns: True on success, or false on failure or allocation refusal.
 /// Examples:
 /// ---
-/// assert(isTrivia(TokenKind.lineComment) && !isTrivia(TokenKind.newline));
+/// assert(isTrivia(TokenKind.lineComment));
+/// assert(!isTrivia(TokenKind.newline));
 /// ---
 bool isTrivia(TokenKind kind) {
 	return kind <= TokenKind.longComment;
@@ -78,6 +84,11 @@ bool isTrivia(TokenKind kind) {
 
 /// The text of `token` in `source`, the text it was lexed from.
 ///
+/// Params:
+///   token = The token to inspect.
+///   source = The DOIR source text.
+///
+/// Returns: The resulting text.
 /// Examples:
 /// ---
 /// assert(text(Token(TokenKind.identifier, TokenKind.identifier, 2, 3), "x abc") == "abc");
@@ -92,281 +103,329 @@ const(char)[] text(Token token, const(char)[] source) {
 // The ASCII rows of the tables, one bit per class, so the common case is a single load.
 private enum ubyte startBit = 1, continueBit = 2, spaceBit = 4;
 private immutable ubyte[0x80] ascii = () {
-	ubyte[0x80] t;
-	foreach (c; 0 .. 0x80) {
-		immutable letter = (c | 0x20) >= 'a' && (c | 0x20) <= 'z' || c == '_';
-		if (letter) t[c] |= startBit | continueBit;
-		if (c >= '0' && c <= '9') t[c] |= continueBit;
-		if (c == ' ' || c == '\t' || c == '\v' || c == '\f') t[c] |= spaceBit;
+	ubyte[0x80] tokenTable;
+	foreach (codepoint; 0 .. 0x80) {
+		immutable letter = ((codepoint | 0x20) >= 'a' && (codepoint | 0x20) <= 'z') || codepoint == '_';
+		if (letter) tokenTable[codepoint] |= startBit | continueBit;
+		if (codepoint >= '0' && codepoint <= '9') tokenTable[codepoint] |= continueBit;
+		if (codepoint == ' ' || codepoint == '\t' || codepoint == '\v' || codepoint == '\f') tokenTable[codepoint] |= spaceBit;
 	}
-	return t;
+	return tokenTable;
 }();
 
 /// Whether code point `c` may start an identifier (`UnicodeIdentifierStart`).
 ///
+/// Params:
+///   codepoint = The Unicode code point.
+///
+/// Returns: True on success, or false on failure or allocation refusal.
 /// Examples:
 /// ---
-/// assert(isIdentifierStart('_') && isIdentifierStart(0x3B1) && !isIdentifierStart('1'));
+/// assert(isIdentifierStart('_'));
+/// assert(isIdentifierStart(0x3B1));
+/// assert(!isIdentifierStart('1'));
 /// ---
-bool isIdentifierStart(uint c) {
-	if (c < 0x80) return (ascii[c] & startBit) != 0;
-	return fp.string.utf.inRanges(doir.core.syntax.tables.identifierStart[], c);
+bool isIdentifierStart(uint codepoint) {
+	if (codepoint < 0x80) return (ascii[codepoint] & startBit) != 0;
+	return fp.string.utf.inRanges(doir.core.syntax.tables.identifierStart[], codepoint);
 }
 
 /// Whether code point `c` may continue an identifier (`UnicodeIdentifierContinue`); `.` may too, but is not in this class.
 ///
+/// Params:
+///   codepoint = The Unicode code point.
+///
+/// Returns: True on success, or false on failure or allocation refusal.
 /// Examples:
 /// ---
-/// assert(isIdentifierContinue('1') && !isIdentifierContinue('.'));
+/// assert(isIdentifierContinue('1'));
+/// assert(!isIdentifierContinue('.'));
 /// ---
-bool isIdentifierContinue(uint c) {
-	if (c < 0x80) return (ascii[c] & continueBit) != 0;
-	return fp.string.utf.inRanges(doir.core.syntax.tables.identifierContinue[], c);
+bool isIdentifierContinue(uint codepoint) {
+	if (codepoint < 0x80) return (ascii[codepoint] & continueBit) != 0;
+	return fp.string.utf.inRanges(doir.core.syntax.tables.identifierContinue[], codepoint);
 }
 
 /// Whether code point `c` is `wsc` whitespace; newlines are not.
 ///
+/// Params:
+///   codepoint = The Unicode code point.
+///
+/// Returns: True on success, or false on failure or allocation refusal.
 /// Examples:
 /// ---
-/// assert(isWhitespace(' ') && isWhitespace(0x2028) && !isWhitespace('\n'));
+/// assert(isWhitespace(' '));
+/// assert(isWhitespace(0x2028));
+/// assert(!isWhitespace('\n'));
 /// ---
-bool isWhitespace(uint c) {
-	if (c < 0x80) return (ascii[c] & spaceBit) != 0;
-	return fp.string.utf.inRanges(doir.core.syntax.tables.whitespace[], c);
+bool isWhitespace(uint codepoint) {
+	if (codepoint < 0x80) return (ascii[codepoint] & spaceBit) != 0;
+	return fp.string.utf.inRanges(doir.core.syntax.tables.whitespace[], codepoint);
 }
 
 private enum size_t failed = size_t.max;
 
 // The code point at `i` and the index after it; an invalid byte decodes as one code point no class contains.
-private uint decode(const(char)[] s, ref size_t i) {
-	assert(i < s.length, "doir.core.syntax.lexer: decoding past the source");
-	if (s[i] < 0x80) return s[i++];
-	bool valid;
+private uint decode(const(char)[] inputText, ref size_t i) {
+	assert(i < inputText.length, "decoding past the source");
+	if (inputText[i] < 0x80) return inputText[i++];
 	immutable start = i;
-	immutable c = fp.string.utf.decode(s, i, valid);
-	if (!valid) {
+	immutable decoded = fp.string.utf.decode(inputText, i);
+	if (!decoded.valid) {
 		i = start + 1;
 		return uint.max;
 	}
-	assert(i > start + 1 && i <= s.length && i - start <= 4, "doir.core.syntax.lexer: a sequence that did not advance by its length");
-	return c;
+	assert(i > start + 1, "a sequence that did not advance by its length");
+	assert(i <= inputText.length, "a sequence that did not advance by its length");
+	assert(i - start <= 4, "a sequence that did not advance by its length");
+
+	return decoded.codepoint;
 }
 
-private bool digitAt(const(char)[] s, size_t i) { return i < s.length && fp.string.ascii.isDigit(s[i]); }
-private bool hexDigitAt(const(char)[] s, size_t i) { return i < s.length && fp.string.ascii.isHexDigit(s[i]); }
-private bool charAt(const(char)[] s, size_t i, char c) { return i < s.length && s[i] == c; }
+private bool digitAt(const(char)[] inputText, size_t i) { return i < inputText.length && fp.string.ascii.isDigit(inputText[i]); }
+private bool hexDigitAt(const(char)[] inputText, size_t i) { return i < inputText.length && fp.string.ascii.isHexDigit(inputText[i]); }
+private bool charAt(const(char)[] inputText, size_t i, char codepoint) { return i < inputText.length && inputText[i] == codepoint; }
 
-private size_t skipDigits(const(char)[] s, size_t i) { while (digitAt(s, i)) ++i; return i; }
-private size_t skipHex(const(char)[] s, size_t i) { while (hexDigitAt(s, i)) ++i; return i; }
+private size_t skipDigits(const(char)[] inputText, size_t i) { while (digitAt(inputText, i)) ++i; return i; }
+private size_t skipHex(const(char)[] inputText, size_t i) { while (hexDigitAt(inputText, i)) ++i; return i; }
 
 
 // --- lexical rules -----------------------------------------------------------
 
 /// `IntegerConstant <- ('0x' HexDigit+) / ('0b' [01]+) / ('0' [0-7]*) / ([1-9][0-9]*)`: the index after the integer at `i`, or `size_t.max`.
 ///
+/// Params:
+///   inputText = The input source text.
+///   i = The starting byte offset.
+///
+/// Returns: The computed numeric result.
 /// Examples:
 /// ---
-/// assert(integerEnd("0x1F;", 0) == 4 && integerEnd("09", 0) == 1 && integerEnd("x", 0) == size_t.max);
+/// assert(integerEnd("0x1F;", 0) == 4);
+/// assert(integerEnd("09", 0) == 1);
+/// assert(integerEnd("x", 0) == size_t.max);
 /// ---
-size_t integerEnd(const(char)[] s, size_t i) {
-	if (fp.string.startsWith(s, "0x", i) && hexDigitAt(s, i + 2)) return skipHex(s, i + 2);
-	if (fp.string.startsWith(s, "0b", i) && (charAt(s, i + 2, '0') || charAt(s, i + 2, '1'))) {
+size_t integerEnd(const(char)[] inputText, size_t i) {
+	if (fp.string.startsWith(inputText, "0x", i) && hexDigitAt(inputText, i + 2)) return skipHex(inputText, i + 2);
+	if (fp.string.startsWith(inputText, "0b", i) && (charAt(inputText, i + 2, '0') || charAt(inputText, i + 2, '1'))) {
 		i += 2;
-		while (charAt(s, i, '0') || charAt(s, i, '1')) ++i;
+		while (charAt(inputText, i, '0') || charAt(inputText, i, '1')) ++i;
 		return i;
 	}
-	if (charAt(s, i, '0')) {
+	if (charAt(inputText, i, '0')) {
 		++i;
-		while (i < s.length && s[i] >= '0' && s[i] <= '7') ++i;
+		while (i < inputText.length && inputText[i] >= '0' && inputText[i] <= '7') ++i;
 		return i;
 	}
-	if (i < s.length && s[i] >= '1' && s[i] <= '9') return skipDigits(s, i + 1);
+	if (i < inputText.length && inputText[i] >= '1' && inputText[i] <= '9') return skipDigits(inputText, i + 1);
 	return failed;
 }
 
 // `[pP][-+]? [0-9]+` or `[eE][-+]? [0-9]+`, or `i` itself when it is absent, as `?` makes it.
-private size_t exponentEnd(const(char)[] s, size_t i, char lower, char upper) {
-	assert(i <= s.length, "doir.core.syntax.lexer: an exponent past the source");
-	if (!charAt(s, i, lower) && !charAt(s, i, upper)) return i;
+private size_t exponentEnd(const(char)[] inputText, size_t i, char lower, char upper) {
+	assert(i <= inputText.length, "an exponent past the source");
+	if (!charAt(inputText, i, lower) && !charAt(inputText, i, upper)) return i;
 	size_t j = i + 1;
-	if (charAt(s, j, '+') || charAt(s, j, '-')) ++j;
-	immutable end = digitAt(s, j) ? skipDigits(s, j) : i;
-	assert(end == i || (end > j && end <= s.length), "doir.core.syntax.lexer: an exponent with no digits");
+	if (charAt(inputText, j, '+') || charAt(inputText, j, '-')) ++j;
+	immutable end = digitAt(inputText, j) ? skipDigits(inputText, j) : i;
+	assert(end == i || (end > j && end <= inputText.length), "an exponent with no digits");
 	return end;
 }
 
 /// `FloatConstant`, hexadecimal or decimal: the index after the float at `i`, or `size_t.max`.
 ///
+/// Params:
+///   inputText = The input source text.
+///   i = The starting byte offset.
+///
+/// Returns: The computed numeric result.
 /// Examples:
 /// ---
-/// assert(floatEnd("1.5e3 ", 0) == 5 && floatEnd(".5", 0) == 2 && floatEnd("0x1p4", 0) == 5 && floatEnd("12", 0) == size_t.max);
+/// assert(floatEnd("1.5e3 ", 0) == 5);
+/// assert(floatEnd(".5", 0) == 2);
+/// assert(floatEnd("0x1p4", 0) == 5);
+/// assert(floatEnd("12", 0) == size_t.max);
 /// ---
-size_t floatEnd(const(char)[] s, size_t i) {
-	if (fp.string.startsWith(s, "0x", i)) {
-		immutable m = i + 2;
+size_t floatEnd(const(char)[] inputText, size_t i) {
+	if (fp.string.startsWith(inputText, "0x", i)) {
+		immutable matchedEnd = i + 2;
 		// `HexDigit* '.' HexDigit+ / HexDigit+ '.' HexDigit*`
-		immutable lead = skipHex(s, m);
-		if (charAt(s, lead, '.') && (hexDigitAt(s, lead + 1) || lead > m))
-			return exponentEnd(s, skipHex(s, lead + 1), 'p', 'P');
+		immutable lead = skipHex(inputText, matchedEnd);
+		if (charAt(inputText, lead, '.') && (hexDigitAt(inputText, lead + 1) || lead > matchedEnd))
+			return exponentEnd(inputText, skipHex(inputText, lead + 1), 'p', 'P');
 		// '0x' HexDigit+ HexExponent
-		if (lead > m) {
-			immutable e = exponentEnd(s, lead, 'p', 'P');
-			if (e > lead) return e;
+		if (lead > matchedEnd) {
+			immutable endOffset = exponentEnd(inputText, lead, 'p', 'P');
+			if (endOffset > lead) return endOffset;
 		}
 	}
-	immutable lead = skipDigits(s, i);
-	if (charAt(s, lead, '.') && (digitAt(s, lead + 1) || lead > i))
-		return exponentEnd(s, skipDigits(s, lead + 1), 'e', 'E');
+	immutable lead = skipDigits(inputText, i);
+	if (charAt(inputText, lead, '.') && (digitAt(inputText, lead + 1) || lead > i))
+		return exponentEnd(inputText, skipDigits(inputText, lead + 1), 'e', 'E');
 	if (lead > i) {
-		immutable e = exponentEnd(s, lead, 'e', 'E');
-		if (e > lead) return e;
+		immutable endOffset = exponentEnd(inputText, lead, 'e', 'E');
+		if (endOffset > lead) return endOffset;
 	}
 	return failed;
 }
 
 /// `StringChar`: the index after the character or escape at `i`, or `size_t.max`.
 ///
+/// Params:
+///   inputText = The input source text.
+///   i = The starting byte offset.
+///
+/// Returns: The computed numeric result.
 /// Examples:
 /// ---
-/// assert(stringCharEnd(`\x41"`, 0) == 4 && stringCharEnd(`"`, 0) == size_t.max && stringCharEnd("é", 0) == 2);
+/// assert(stringCharEnd(`\x41"`, 0) == 4);
+/// assert(stringCharEnd(`"`, 0) == size_t.max);
+/// assert(stringCharEnd("é", 0) == 2);
 /// ---
-size_t stringCharEnd(const(char)[] s, size_t i) {
-	if (i >= s.length || s[i] == '"' || s[i] == '\n' || s[i] == '\r') return failed;
-	if (s[i] != '\\') {
-		cast(void) decode(s, i);
+size_t stringCharEnd(const(char)[] inputText, size_t i) {
+	if (i >= inputText.length || inputText[i] == '"' || inputText[i] == '\n' || inputText[i] == '\r') return failed;
+	if (inputText[i] != '\\') {
+		cast(void) decode(inputText, i);
 		return i;
 	}
-	if (i + 1 >= s.length) return failed;
-	immutable e = s[i + 1];
-	switch (e) {
+	if (i + 1 >= inputText.length) return failed;
+	immutable endOffset = inputText[i + 1];
+	switch (endOffset) {
 		case '\'', '"', '?', '\\', '%', 'a', 'b', 'f', 'n', 'r', 't', 'v': return i + 2;
 		case '0': .. case '7':
 			size_t j = i + 1;
-			while (j < s.length && s[j] >= '0' && s[j] <= '7') ++j;
+			while (j < inputText.length && inputText[j] >= '0' && inputText[j] <= '7') ++j;
 			return j;
-		case 'x': return hexDigitAt(s, i + 2) ? skipHex(s, i + 2) : failed;
+		case 'x': return hexDigitAt(inputText, i + 2) ? skipHex(inputText, i + 2) : failed;
 		case 'u', 'U':
-			immutable want = e == 'u' ? 4 : 8;
-			foreach (k; 0 .. want) if (!hexDigitAt(s, i + 2 + k)) return failed;
+			immutable want = endOffset == 'u' ? 4 : 8;
+			foreach (k; 0 .. want) {
+				if (!hexDigitAt(inputText, i + 2 + k)) return failed;
+			}
 			return i + 2 + want;
 		default: return failed;
 	}
 }
 
 // `'"' StringChar* '"'` from `i`, at its opening quote: its end, or the negated position it failed at.
-private size_t quotedEnd(const(char)[] s, size_t i, ref size_t failedAt) {
-	assert(charAt(s, i, '"'), "doir.core.syntax.lexer: a quoted string that does not open with a quote");
+private size_t quotedEnd(const(char)[] inputText, size_t i, ref size_t failedAt) {
+	assert(charAt(inputText, i, '"'), "a quoted string that does not open with a quote");
 	size_t j = i + 1;
 	for (;;) {
-		immutable next = stringCharEnd(s, j);
+		immutable next = stringCharEnd(inputText, j);
 		if (next == failed) break;
-		assert(next > j, "doir.core.syntax.lexer: a string character that did not advance");
+		assert(next > j, "a string character that did not advance");
 		j = next;
 	}
-	if (charAt(s, j, '"')) return j + 1;
+	if (charAt(inputText, j, '"')) return j + 1;
 	failedAt = j;
 	return failed;
 }
 
 // RawString: an opening run of n >= 3 quotes, closed by the first run of n quotes not followed by another.
-private size_t rawStringEnd(const(char)[] s, size_t i) {
-	assert(i < s.length, "doir.core.syntax.lexer: a raw string past the source");
-	size_t n = 0;
-	while (charAt(s, i + n, '"')) ++n;
-	if (n < 3) return failed;
-	for (size_t j = i + n; j < s.length; ++j) {
-		if (s[j] != '"') continue;
+private size_t rawStringEnd(const(char)[] inputText, size_t i) {
+	assert(i < inputText.length, "a raw string past the source");
+	size_t integerEndOffset = 0;
+	while (charAt(inputText, i + integerEndOffset, '"')) ++integerEndOffset;
+	if (integerEndOffset < 3) return failed;
+	for (size_t j = i + integerEndOffset; j < inputText.length; ++j) {
+		if (inputText[j] != '"') continue;
 		size_t run = 0;
-		while (charAt(s, j + run, '"')) ++run;
-		assert(run >= 1 && j + run <= s.length, "doir.core.syntax.lexer: a run of quotes past the source");
-		if (run >= n) return j + run;
+		while (charAt(inputText, j + run, '"')) ++run;
+		assert(run >= 1, "a run of quotes past the source");
+		assert(j + run <= inputText.length, "a run of quotes past the source");
+
+		if (run >= integerEndOffset) return j + run;
 		j += run - 1;
 	}
 	return failed;
 }
 
 // SourceInfo from `i`, at its `<`: its end, or `failed` with `failedAt` set to where it stopped.
-private size_t sourceInfoEnd(const(char)[] s, size_t i, ref size_t failedAt) {
-	size_t p = failed;
-	if (charAt(s, i + 1, '"')) {
+private size_t sourceInfoEnd(const(char)[] inputText, size_t i, ref size_t failedAt) {
+	size_t probeOffset = failed;
+	if (charAt(inputText, i + 1, '"')) {
 		size_t j = i + 2;
-		while (j < s.length && s[j] != '"') ++j;
-		if (fp.string.startsWith(s, "\":", j)) p = j + 2;
+		while (j < inputText.length && inputText[j] != '"') ++j;
+		if (fp.string.startsWith(inputText, "\":", j)) probeOffset = j + 2;
 	}
-	if (p == failed) {
+	if (probeOffset == failed) {
 		size_t j = i + 1;
-		while (j < s.length && s[j] != ':') ++j;
-		if (j >= s.length) {
+		while (j < inputText.length && inputText[j] != ':') ++j;
+		if (j >= inputText.length) {
 			failedAt = j;
 			return failed;
 		}
-		p = j + 1;
+		probeOffset = j + 1;
 	}
 	foreach (part; 0 .. 2) {
-		immutable first = integerEnd(s, p);
+		immutable first = integerEnd(inputText, probeOffset);
 		if (first == failed) {
-			failedAt = p;
+			failedAt = probeOffset;
 			return failed;
 		}
-		p = first;
-		if (charAt(s, p, '-')) {
-			immutable second = integerEnd(s, p + 1);
-			if (second != failed) p = second;
+		probeOffset = first;
+		if (charAt(inputText, probeOffset, '-')) {
+			immutable second = integerEnd(inputText, probeOffset + 1);
+			if (second != failed) probeOffset = second;
 		}
 		immutable want = part == 0 ? ':' : '>';
-		if (!charAt(s, p, want)) {
-			failedAt = p;
+		if (!charAt(inputText, probeOffset, want)) {
+			failedAt = probeOffset;
 			return failed;
 		}
-		++p;
+		++probeOffset;
 	}
-	assert(p > i && p <= s.length && s[p - 1] == '>', "doir.core.syntax.lexer: source info that does not end at its `>`");
-	return p;
+	assert(probeOffset > i, "source info that does not end at its `>`");
+	assert(probeOffset <= inputText.length, "source info that does not end at its `>`");
+	assert(inputText[probeOffset - 1] == '>', "source info that does not end at its `>`");
+
+	return probeOffset;
 }
 
 // `matching_braces` from `i`, at its `{`; braces inside it count whatever surrounds them.
-private size_t matchingBracesEnd(const(char)[] s, size_t i) {
-	assert(charAt(s, i, '{'), "doir.core.syntax.lexer: matching braces from something that is not a `{`");
+private size_t matchingBracesEnd(const(char)[] inputText, size_t i) {
+	assert(charAt(inputText, i, '{'), "matching braces from something that is not a `{`");
 	size_t depth = 0;
-	foreach (j; i .. s.length) {
-		if (s[j] == '{') ++depth;
-		else if (s[j] == '}' && --depth == 0) return j + 1;
-		assert(depth > 0, "doir.core.syntax.lexer: a brace count that fell to zero without closing");
+	foreach (j; i .. inputText.length) {
+		if (inputText[j] == '{') ++depth;
+		else if (inputText[j] == '}' && --depth == 0) return j + 1;
+		assert(depth > 0, "a brace count that fell to zero without closing");
 	}
 	return failed;
 }
 
 // The end of the identifier characters from `i`, whose first qualifies: `.` is not one, so `tail.x` starts with the keyword `tail`.
-private size_t wordEnd(const(char)[] s, size_t i) {
+private size_t wordEnd(const(char)[] inputText, size_t i) {
 	immutable start = i;
-	cast(void) decode(s, i);
-	assert(i > start, "doir.core.syntax.lexer: a word of no characters");
-	while (i < s.length) {
-		immutable b = s[i];
-		if (b < 0x80) {
-			if (!(ascii[b] & continueBit)) break;
+	cast(void) decode(inputText, i);
+	assert(i > start, "a word of no characters");
+	while (i < inputText.length) {
+		immutable braceDepth = inputText[i];
+		if (braceDepth < 0x80) {
+			if (!(ascii[braceDepth] & continueBit)) break;
 			++i;
 			continue;
 		}
 		size_t j = i;
-		if (!isIdentifierContinue(decode(s, j))) break;
+		if (!isIdentifierContinue(decode(inputText, j))) break;
 		i = j;
 	}
 	return i;
 }
 
 // `([.] / UnicodeIdentifierContinue)*` from `i`.
-private size_t dottedEnd(const(char)[] s, size_t i) {
-	assert(i <= s.length, "doir.core.syntax.lexer: a dotted name past the source");
-	while (i < s.length) {
-		immutable b = s[i];
-		if (b < 0x80) {
-			if (b != '.' && !(ascii[b] & continueBit)) break;
+private size_t dottedEnd(const(char)[] inputText, size_t i) {
+	assert(i <= inputText.length, "a dotted name past the source");
+	while (i < inputText.length) {
+		immutable braceDepth = inputText[i];
+		if (braceDepth < 0x80) {
+			if (braceDepth != '.' && !(ascii[braceDepth] & continueBit)) break;
 			++i;
 			continue;
 		}
 		size_t j = i;
-		if (!isIdentifierContinue(decode(s, j))) break;
+		if (!isIdentifierContinue(decode(inputText, j))) break;
 		i = j;
 	}
 	return i;
@@ -374,7 +433,9 @@ private size_t dottedEnd(const(char)[] s, size_t i) {
 
 // `Keywords`: a whole word, which no identifier character follows.
 private bool isKeyword(const(char)[] word) {
-	foreach (k; doir.core.syntax.tables.keywords) if (word == k) return true;
+	foreach (k; doir.core.syntax.tables.keywords) {
+		if (word == k) return true;
+	}
 	return false;
 }
 
@@ -395,21 +456,21 @@ private enum size_t bytesPerToken = 6;
 struct Cursor {
 	const(char)[] source; /// The text.
 	size_t at; /// The byte offset of the next token.
-	private int language; // `language` _ string _ `{`: 1 after the keyword, 2 after the name, so the next `{` opens a body
+	int language; /// `language` _ string _ `{` state: 1 after keyword, 2 after name, so next `{` opens a body.
 }
 
-// The end of a number whose digits start at `digits`, the token at `start`, setting `kind` to `float_` or `integer`; one byte, left `invalid`, if neither fits.
+// End of a float or integer starting at `digits` (token at `start`); returns `start + 1` as `invalid` otherwise.
 pragma(inline, true)
 private size_t numberEnd(const(char)[] source, size_t start, size_t digits, ref TokenKind kind) {
-	immutable f = floatEnd(source, digits);
-	if (f != failed) {
+	immutable floatEndOffset = floatEnd(source, digits);
+	if (floatEndOffset != failed) {
 		kind = TokenKind.float_;
-		return f;
+		return floatEndOffset;
 	}
-	immutable n = integerEnd(source, digits);
-	if (n == failed) return start + 1;
+	immutable integerEndOffset = integerEnd(source, digits);
+	if (integerEndOffset == failed) return start + 1;
 	kind = TokenKind.integer;
-	return n;
+	return integerEndOffset;
 }
 
 // The end of the string, raw string or character at `i`, setting `kind`, and `unterminated` if it does not close.
@@ -423,16 +484,16 @@ private size_t quotedTokenEnd(const(char)[] source, size_t i, ref TokenKind kind
 		}
 		kind = TokenKind.string_;
 		size_t at;
-		immutable e = quotedEnd(source, i, at);
-		if (e != failed) return e;
+		immutable endOffset = quotedEnd(source, i, at);
+		if (endOffset != failed) return endOffset;
 		unterminated = true;
 		return at;
 	}
 	kind = TokenKind.character;
-	immutable e = stringCharEnd(source, i + 1);
-	if (e != failed && charAt(source, e, '\'')) return e + 1;
+	immutable endOffset = stringCharEnd(source, i + 1);
+	if (endOffset != failed && charAt(source, endOffset, '\'')) return endOffset + 1;
 	unterminated = true;
-	return e == failed ? i + 1 : e;
+	return endOffset == failed ? i + 1 : endOffset;
 }
 
 // The end of the token at `i` that no ASCII rule took, setting `kind`: Unicode whitespace, a keyword, an identifier, or one character left `invalid`.
@@ -477,76 +538,116 @@ private size_t slashTokenEnd(const(char)[] source, size_t i, ref TokenKind kind,
 	return wordOrSpaceEnd(source, i, kind);
 }
 
+pragma(inline, true)
+private TokenKind singleCharKind(char character) {
+	switch (character) {
+		case ':': return TokenKind.colon;
+		case '=': return TokenKind.equals;
+		case ',': return TokenKind.comma;
+		case '(': return TokenKind.leftParen;
+		case ')': return TokenKind.rightParen;
+		case '}': return TokenKind.rightBrace;
+		case ';': return TokenKind.semicolon;
+		default: return TokenKind.invalid;
+	}
+}
+
+pragma(inline, true)
+private size_t percentTokenEnd(const(char)[] source, size_t i, ref TokenKind kind) {
+	kind = TokenKind.identifier;
+	size_t at;
+	immutable quoted = charAt(source, i + 1, '"') ? quotedEnd(source, i + 1, at) : failed;
+	if (quoted != failed) return quoted;
+	cast(void) decode(source, i);
+	return dottedEnd(source, i);
+}
+
+pragma(inline, true)
+private size_t sourceInfoTokenEnd(const(char)[] source, size_t i, ref TokenKind kind, ref bool unterminated) {
+	kind = TokenKind.sourceInfo;
+	size_t at;
+	immutable end = sourceInfoEnd(source, i, at);
+	if (end != failed) return end;
+	unterminated = true;
+	return at;
+}
+
 /// The token at `cursor.at`, trivia included, advancing past it; `cursor.at` must be below the text's length.
 /// It cannot fail.
 ///
+/// Params:
+///   cursor = The lexer cursor to advance.
+///
+/// Returns: The computed result.
 /// Examples:
 /// ---
 /// auto cursor = Cursor("a -> b");
-/// assert(next(cursor).kind == TokenKind.identifier && next(cursor).kind == TokenKind.whitespace);
-/// assert(next(cursor).kind == TokenKind.arrow && cursor.at == 4);
+/// assert(next(cursor).kind == TokenKind.identifier);
+/// assert(next(cursor).kind == TokenKind.whitespace);
+/// assert(next(cursor).kind == TokenKind.arrow);
+/// assert(cursor.at == 4);
 /// ---
 pragma(inline, true)
 Token next(ref Cursor cursor) @trusted {
 	const source = cursor.source;
 	int language = cursor.language;
 	size_t i = cursor.at;
-	assert(i < source.length, "doir.lexer: lexing past the end of the source");
+	assert(i < source.length, "lexing past the end of the source");
 	immutable start = i;
 	TokenKind kind = TokenKind.invalid, attempted;
 	bool unterminated = false;
-	immutable c = source[i];
+	immutable codepoint = source[i];
 
-	switch (c) {
+	switch (codepoint) {
 		case ' ', '\t':
 			kind = TokenKind.whitespace;
 			while (i < source.length && (source[i] == ' ' || source[i] == '\t')) ++i;
 			break;
-		case '\n': kind = TokenKind.newline; ++i; break;
-		case '\r': kind = TokenKind.newline; i += charAt(source, i + 1, '\n') ? 2 : 1; break;
+		case '\n', '\r':
+			kind = TokenKind.newline;
+			immutable isCrlf = codepoint == '\r' && charAt(source, i + 1, '\n');
+			i += isCrlf ? 2 : 1;
+			break;
 		case '#':
 			kind = TokenKind.lineComment;
 			while (i < source.length && source[i] != '\n' && source[i] != '\r') ++i;
 			break;
-		case '/': i = slashTokenEnd(source, i, kind, unterminated); break;
+		case '/':
+			i = slashTokenEnd(source, i, kind, unterminated);
+			break;
 		case '{':
 			if (language == 2) {
 				kind = TokenKind.languageBody;
-				immutable e = matchingBracesEnd(source, i);
-				if (e == failed) { i = source.length; unterminated = true; } else i = e;
+				immutable endOffset = matchingBracesEnd(source, i);
+				if (endOffset == failed) { i = source.length; unterminated = true; } else i = endOffset;
 			} else { kind = TokenKind.leftBrace; ++i; }
 			break;
-		case ':': kind = TokenKind.colon; ++i; break;
-		case '=': kind = TokenKind.equals; ++i; break;
-		case ',': kind = TokenKind.comma; ++i; break;
-		case '(': kind = TokenKind.leftParen; ++i; break;
-		case ')': kind = TokenKind.rightParen; ++i; break;
-		case '}': kind = TokenKind.rightBrace; ++i; break;
-		case ';': kind = TokenKind.semicolon; ++i; break;
+		case ':', '=', ',', '(', ')', '}', ';':
+			kind = singleCharKind(codepoint);
+			++i;
+			break;
 		case '-':
 			if (charAt(source, i + 1, '>')) { kind = TokenKind.arrow; i += 2; }
 			else if (digitAt(source, i + 1) || charAt(source, i + 1, '.')) i = numberEnd(source, i, i + 1, kind);
 			else i = wordOrSpaceEnd(source, i, kind);
 			break;
 		case '<':
-			kind = TokenKind.sourceInfo;
-			size_t at;
-			immutable e = sourceInfoEnd(source, i, at);
-			if (e == failed) { i = at; unterminated = true; } else i = e;
+			i = sourceInfoTokenEnd(source, i, kind, unterminated);
 			break;
-		case '0': .. case '9': case '.': i = numberEnd(source, i, i, kind); break;
-		case '"', '\'': i = quotedTokenEnd(source, i, kind, unterminated); break;
+		case '0': .. case '9': case '.':
+			i = numberEnd(source, i, i, kind);
+			break;
+		case '"', '\'':
+			i = quotedTokenEnd(source, i, kind, unterminated);
+			break;
 		case '%':
-			kind = TokenKind.identifier;
-			size_t at;
-			immutable quoted = charAt(source, i + 1, '"') ? quotedEnd(source, i + 1, at) : failed;
-			if (quoted != failed) i = quoted;
-			else { cast(void) decode(source, i); i = dottedEnd(source, i); }
+			i = percentTokenEnd(source, i, kind);
 			break;
 		default: i = wordOrSpaceEnd(source, i, kind); break;
 	}
 
-	assert(i > start && i <= source.length, "doir.lexer: a token that consumed nothing, or ran past the source");
+	assert(i > start, "token must consume at least one byte");
+	assert(i <= source.length, "token must not run past the source");
 	attempted = kind;
 	if (unterminated) kind = TokenKind.unterminated;
 
@@ -563,31 +664,38 @@ Token next(ref Cursor cursor) @trusted {
 ///
 /// Returns null if allocation fails.
 ///
+/// Params:
+///   source = The DOIR source text.
+///   trivia = Whether to keep or skip trivia tokens.
+///
+/// Returns: The computed result.
 /// Examples:
 /// ---
 /// static import fp.dynarray;
 /// auto tokens = lex("a /* x */ -> b", Trivia.keep);
 /// scope(exit) fp.dynarray.free(tokens);
-/// assert(tokens[2].kind == TokenKind.longComment && tokens[4].kind == TokenKind.arrow);
+/// assert(tokens[2].kind == TokenKind.longComment);
+/// assert(tokens[4].kind == TokenKind.arrow);
 /// auto bare = lex("a /* x */ -> b");
 /// scope(exit) fp.dynarray.free(bare);
-/// assert(bare[1].kind == TokenKind.arrow && fp.dynarray.length(bare) == 4);
+/// assert(bare[1].kind == TokenKind.arrow);
+/// assert(fp.dynarray.size(bare) == 4);
 /// ---
-Token* lex(const(char)[] source, Trivia trivia = Trivia.skip) @trusted {
-	if (source.length >= uint.max) return null;
-	Token* out_ = null;
-	if (fp.dynarray.reserve(out_, source.length / bytesPerToken + 16) is null) return null;
+fp.dynarray.DynamicArray!Token lex(const(char)[] source, Trivia trivia = Trivia.skip) @trusted {
+	if (source.length >= uint.max) return fp.dynarray.DynamicArray!Token.init;
+	fp.dynarray.DynamicArray!Token out_;
+	if (!fp.dynarray.reserve(out_, source.length / bytesPerToken + 16)) return fp.dynarray.DynamicArray!Token.init;
 	auto cursor = Cursor(source);
 	while (cursor.at < source.length) {
-		immutable t = next(cursor);
-		if ((trivia || !isTrivia(t.kind)) && !fp.dynarray.pushBack(out_, t)) {
+		immutable tokenTable = next(cursor);
+		if ((trivia || !isTrivia(tokenTable.kind)) && !fp.dynarray.pushBack(out_, tokenTable)) {
 			fp.dynarray.free(out_);
-			return null;
+			return fp.dynarray.DynamicArray!Token.init;
 		}
 	}
 	if (fp.dynarray.pushBack(out_, Token(TokenKind.end, TokenKind.end, cast(uint) source.length, 0))) return out_;
 	fp.dynarray.free(out_);
-	return null;
+	return fp.dynarray.DynamicArray!Token.init;
 }
 
 
@@ -597,89 +705,130 @@ version(unittest) {
 	private bool kindsAre(const(char)[] source, const(TokenKind)[] expected...) {
 		auto all = lex(source, Trivia.keep), bare = lex(source);
 		scope(exit) { fp.dynarray.free(all); fp.dynarray.free(bare); }
-		size_t n = 0;
-		foreach (t; fp.dynarray.slice(all)) {
-			if (isTrivia(t.kind)) continue;
-			if (n >= expected.length || expected[n] != t.kind || n >= fp.dynarray.length(bare) || bare[n] != t) return false;
-			++n;
+		size_t integerEndOffset = 0;
+		foreach (tokenTable; fp.dynarray.slice(all)) {
+			if (isTrivia(tokenTable.kind)) continue;
+			if (integerEndOffset >= expected.length || expected[integerEndOffset] != tokenTable.kind || integerEndOffset >= fp.dynarray.size(bare) || bare[integerEndOffset] != tokenTable) return false;
+			++integerEndOffset;
 		}
-		return n == expected.length && fp.dynarray.length(bare) == n;
+		return integerEndOffset == expected.length && fp.dynarray.size(bare) == integerEndOffset;
 	}
 }
 
-unittest { // the ASCII fast paths classify as the generated tables do
-	foreach (uint c; 0 .. 0x80) {
-		assert(isIdentifierStart(c) == fp.string.utf.inRanges(doir.core.syntax.tables.identifierStart[], c));
-		assert(isIdentifierContinue(c) == fp.string.utf.inRanges(doir.core.syntax.tables.identifierContinue[], c));
-		assert(isWhitespace(c) == fp.string.utf.inRanges(doir.core.syntax.tables.whitespace[], c));
+@system unittest { // the ASCII fast paths classify as the generated tables do
+	foreach (uint codepoint; 0 .. 0x80) {
+		assert(isIdentifierStart(codepoint) == fp.string.utf.inRanges(doir.core.syntax.tables.identifierStart[], codepoint), "isIdentifierStart(c) == fp.string.utf.inRanges(doir.core.synt...");
+
+		assert(isIdentifierContinue(codepoint) == fp.string.utf.inRanges(doir.core.syntax.tables.identifierContinue[], codepoint), "isIdentifierContinue(c) == fp.string.utf.inRanges(doir.core.s...");
+
+		assert(isWhitespace(codepoint) == fp.string.utf.inRanges(doir.core.syntax.tables.whitespace[], codepoint), "isWhitespace(c) == fp.string.utf.inRanges(doir.core.syntax.ta...");
+
 	}
 }
 
-unittest { // tokens cover the text, and follow the grammar's ordered choices
+@system unittest { // tokens cover the text, and follow the grammar's ordered choices
 	with (TokenKind) {
-		assert(kindsAre("x : std.u8 = 5\n", identifier, colon, identifier, equals, integer, newline, end));
-		assert(kindsAre("a;b\r\nc\rd", identifier, semicolon, identifier, newline, identifier, newline, identifier, end));
+		assert(kindsAre("x : std.u8 = 5\n", identifier, colon, identifier, equals, integer, newline, end), "kindsAre(\"x : std.u8 = 5\\n\", identifier, colon, identifier...");
+
+		assert(kindsAre("a;b\r\nc\rd", identifier, semicolon, identifier, newline, identifier, newline, identifier, end), "kindsAre(\"a;b\\r\\nc\\rd\", identifier, semicolon, identifie...");
+
 
 		// Numbers: floats first, then integers, each rule possessive as PEG is.
-		assert(kindsAre("1.5 .5 1. 0x1.8p3 0x1p4 1e5", float_, float_, float_, float_, float_, float_, end));
-		assert(kindsAre("0x1F 0b101 017 42", integer, integer, integer, integer, end));
-		assert(kindsAre("-1.5 -.5 -1. -0x1.8p3 -0x1p4 -1e5", float_, float_, float_, float_, float_, float_, end));
-		assert(kindsAre("-0x1F -0b101 -017 -42", integer, integer, integer, integer, end));
-		assert(kindsAre("09", integer, integer, end)); // '0' [0-7]* stops before 9
-		assert(kindsAre("1e", integer, identifier, end)); // an exponent needs digits
-		assert(kindsAre("0x", integer, identifier, end));
-		assert(kindsAre(".", invalid, end));
-		assert(kindsAre("- 5", invalid, integer, end)); // the sign must touch its number
-		assert(kindsAre("-.", invalid, invalid, end));
-		assert(kindsAre("->", arrow, end));
+		assert(kindsAre("1.5 .5 1. 0x1.8p3 0x1p4 1e5", float_, float_, float_, float_, float_, float_, end), "kindsAre(\"1.5 .5 1. 0x1.8p3 0x1p4 1e5\", float_, float_, flo...");
+
+		assert(kindsAre("0x1F 0b101 017 42", integer, integer, integer, integer, end), "kindsAre(\"0x1F 0b101 017 42\", integer, integer, integer, in...");
+
+		assert(kindsAre("-1.5 -.5 -1. -0x1.8p3 -0x1p4 -1e5", float_, float_, float_, float_, float_, float_, end), "kindsAre(\"-1.5 -.5 -1. -0x1.8p3 -0x1p4 -1e5\", float_, float...");
+
+		assert(kindsAre("-0x1F -0b101 -017 -42", integer, integer, integer, integer, end), "kindsAre(\"-0x1F -0b101 -017 -42\", integer, integer, integer...");
+
+		assert(kindsAre("09", integer, integer, end), "kindsAre(\"09\", integer, integer, end)"); // '0' [0-7]* stops before 9
+		assert(kindsAre("1e", integer, identifier, end), "kindsAre(\"1e\", integer, identifier, end)"); // an exponent needs digits
+		assert(kindsAre("0x", integer, identifier, end), "kindsAre(\"0x\", integer, identifier, end)");
+
+		assert(kindsAre(".", invalid, end), "kindsAre(\".\", invalid, end)");
+
+		assert(kindsAre("- 5", invalid, integer, end), "kindsAre(\"- 5\", invalid, integer, end)"); // the sign must touch its number
+		assert(kindsAre("-.", invalid, invalid, end), "kindsAre(\"-.\", invalid, invalid, end)");
+
+		assert(kindsAre("->", arrow, end), "kindsAre(\"->\", arrow, end)");
+
 
 		// Strings: a raw string first, then a quoted one; `""""""` with no close is two empty strings and a third.
-		assert(kindsAre(`"a\n\x41" 'c' '\'' """r"aw"""`, string_, character, character, rawString, end));
-		assert(kindsAre(`""""""`, string_, string_, string_, end));
-		assert(kindsAre("\"abc\nx", unterminated, newline, identifier, end));
-		assert(kindsAre("\"abc\rx", unterminated, newline, identifier, end) && kindsAre("\"abc\r\nx", unterminated, newline, identifier, end)); // a lone `\r` breaks a line too
-		assert(kindsAre(`"\101\0"`, string_, end));
-		assert(kindsAre(`"\q"`, unterminated, invalid, identifier, unterminated, end)); // no such escape
-		assert(kindsAre(`'ab'`, unterminated, identifier, unterminated, end));
+		assert(kindsAre(`"a\n\x41" 'c' '\'' """r"aw"""`, string_, character, character, rawString, end), "kindsAre(`\"a\\n\\x41\" 'c' '\\'' \"\"\"r\"aw\"\"\"`, string_...");
+
+		assert(kindsAre(`""""""`, string_, string_, string_, end), "kindsAre(`\"\"\"\"\"\"`, string_, string_, string_, end)");
+
+		assert(kindsAre("\"abc\nx", unterminated, newline, identifier, end), "kindsAre(\"\\\"abc\\nx\", unterminated, newline, identifier, ...");
+
+		assert(kindsAre("\"abc\rx", unterminated, newline, identifier, end), "kindsAre(\"\\\"abc\\rx\", unterminated, newline, identifier, ...");
+		assert(kindsAre("\"abc\r\nx", unterminated, newline, identifier, end), "kindsAre(\"\\\"abc\\r\\nx\", unterminated, newline, identifie..."); // a lone `\r` breaks a line too
+		assert(kindsAre(`"\101\0"`, string_, end), "kindsAre(`\"\\101\\0\"`, string_, end)");
+
+		assert(kindsAre(`"\q"`, unterminated, invalid, identifier, unterminated, end), "kindsAre(`\"\\q\"`, unterminated, invalid, identifier, unterm..."); // no such escape
+		assert(kindsAre(`'ab'`, unterminated, identifier, unterminated, end), "kindsAre(`'ab'`, unterminated, identifier, unterminated, end)");
+
 
 		// Identifiers: dots continue one, keywords are whole words, `%` starts one or quotes it.
-		assert(kindsAre("std.types.pointer a. %1 %\"any text\" %", identifier, identifier, identifier, identifier, identifier, end));
-		assert(kindsAre("export exported tail.x deduced type", keyword, identifier, keyword, invalid, identifier, keyword, identifier, end));
-		assert(kindsAre("αβ _x a.β", identifier, identifier, identifier, end));
-		assert(kindsAre("\xFF", invalid, end)); // invalid UTF-8 is one code point no class contains
+		assert(kindsAre("std.types.pointer a. %1 %\"any text\" %", identifier, identifier, identifier, identifier, identifier, end), "kindsAre(\"std.types.pointer a. %1 %\\\"any text\\\" %\", ide...");
+
+		assert(kindsAre("export exported tail.x deduced type", keyword, identifier, keyword, invalid, identifier, keyword, identifier, end), "kindsAre(\"export exported tail.x deduced type\", keyword, id...");
+
+		assert(kindsAre("αβ _x a.β", identifier, identifier, identifier, end), "kindsAre(\"αβ _x a.β\", identifier, identifier, identifier, end)");
+
+		assert(kindsAre("\xFF", invalid, end), "kindsAre(\"\\xFF\", invalid, end)"); // invalid UTF-8 is one code point no class contains
 
 		// Comments: a long one swallows its newlines; a line comment stops at `\n` or `\r`.
-		assert(kindsAre("a /* \n */ b // c\r\nd # e", identifier, identifier, newline, identifier, end));
-		assert(kindsAre("a // c\rd", identifier, newline, identifier, end));
-		assert(kindsAre("/* open", unterminated, end));
+		assert(kindsAre("a /* \n */ b // c\r\nd # e", identifier, identifier, newline, identifier, end), "kindsAre(\"a /* \\n */ b // c\\r\\nd # e\", identifier, ident...");
+
+		assert(kindsAre("a // c\rd", identifier, newline, identifier, end), "kindsAre(\"a // c\\rd\", identifier, newline, identifier, end)");
+
+		assert(kindsAre("/* open", unterminated, end), "kindsAre(\"/* open\", unterminated, end)");
+
 
 		// Opaque tokens.
-		assert(kindsAre(`x : T = 1 <"f.doir":1-2:3-4>`, identifier, colon, identifier, equals, integer, sourceInfo, end));
-		assert(kindsAre("x : T <f:1:2>", identifier, colon, identifier, sourceInfo, end));
-		assert(kindsAre("x : T <f:1:", identifier, colon, identifier, unterminated, end));
-		assert(kindsAre("<f", unterminated, end));
-		assert(kindsAre("<f:1x", unterminated, identifier, end));
-		assert(kindsAre("language \"c\" { open", keyword, string_, unterminated, end));
-		assert(kindsAre("language \"c\" /* */ {int f() { \"}\" }\n}", keyword, string_, languageBody, newline, rightBrace, end)); // a brace in foreign code counts even inside its strings
-		assert(kindsAre("language \"c\" { if (a) { b; } }\nx", keyword, string_, languageBody, newline, identifier, end));
-		assert(kindsAre("{ }", leftBrace, rightBrace, end));
-		assert(kindsAre("@", invalid, end));
+		assert(kindsAre(`x : T = 1 <"f.doir":1-2:3-4>`, identifier, colon, identifier, equals, integer, sourceInfo, end), "kindsAre(`x : T = 1 <\"f.doir\":1-2:3-4>`, identifier, colon,...");
+
+		assert(kindsAre("x : T <f:1:2>", identifier, colon, identifier, sourceInfo, end), "kindsAre(\"x : T <f:1:2>\", identifier, colon, identifier, so...");
+
+		assert(kindsAre("x : T <f:1:", identifier, colon, identifier, unterminated, end), "kindsAre(\"x : T <f:1:\", identifier, colon, identifier, unte...");
+
+		assert(kindsAre("<f", unterminated, end), "kindsAre(\"<f\", unterminated, end)");
+
+		assert(kindsAre("<f:1x", unterminated, identifier, end), "kindsAre(\"<f:1x\", unterminated, identifier, end)");
+
+		assert(kindsAre("language \"c\" { open", keyword, string_, unterminated, end), "kindsAre(\"language \\\"c\\\" { open\", keyword, string_, unt...");
+
+		assert(kindsAre("language \"c\" /* */ {int f() { \"}\" }\n}", keyword, string_, languageBody, newline, rightBrace, end), "kindsAre(\"language \\\"c\\\" /* */ {int f() { \\\"}\\\" }\\n..."); // a brace in foreign code counts even inside its strings
+		assert(kindsAre("language \"c\" { if (a) { b; } }\nx", keyword, string_, languageBody, newline, identifier, end), "kindsAre(\"language \\\"c\\\" { if (a) { b; } }\\nx\", keywor...");
+
+		assert(kindsAre("{ }", leftBrace, rightBrace, end), "kindsAre(\"{ }\", leftBrace, rightBrace, end)");
+
+		assert(kindsAre("@", invalid, end), "kindsAre(\"@\", invalid, end)");
+
 	}
 
 	// Unicode whitespace is trivia, and U+2028 is not a newline.
 	auto tokens = lex("a\xE2\x80\xA8\xE3\x80\x80b", Trivia.keep);
 	scope(exit) fp.dynarray.free(tokens);
-	assert(fp.dynarray.length(tokens) == 4 && tokens[1].kind == TokenKind.whitespace && tokens[1].length == 6);
+	assert(fp.dynarray.size(tokens) == 4, "fp.dynarray.size(tokens) == 4");
+	assert(tokens[1].kind == TokenKind.whitespace, "tokens[1].kind == TokenKind.whitespace");
+	assert(tokens[1].length == 6, "tokens[1].length == 6");
+
 
 	// Input denser than the first guess grows the array: a token per byte.
 	char[1000] dense = ';';
 	auto many = lex(dense[]);
 	scope(exit) fp.dynarray.free(many);
-	assert(fp.dynarray.length(many) == dense.length + 1 && many[999].kind == TokenKind.semicolon && many[999].start == 999);
+	assert(fp.dynarray.size(many) == dense.length + 1, "fp.dynarray.size(many) == dense.length + 1");
+	assert(many[999].kind == TokenKind.semicolon, "many[999].kind == TokenKind.semicolon");
+	assert(many[999].start == 999, "many[999].start == 999");
+
 
 	// A refused allocation while growing frees what was lexed and returns null.
 	auto previous = fp.testing.limitAllocations(1);
-	assert(lex(dense[]) is null);
+	assert(lex(dense[]).isNull, "lex(dense[]).isNull");
+
 	fp.testing.restoreAllocator(previous);
 
 	// Every byte belongs to exactly one token, in order.
@@ -687,9 +836,11 @@ unittest { // tokens cover the text, and follow the grammar's ordered choices
 	auto all = lex(source, Trivia.keep);
 	scope(exit) fp.dynarray.free(all);
 	size_t at = 0;
-	foreach (t; fp.dynarray.slice(all)) {
-		assert(t.start == at);
-		at += t.length;
+	foreach (tokenTable; fp.dynarray.slice(all)) {
+		assert(tokenTable.start == at, "t.start == at");
+
+		at += tokenTable.length;
 	}
-	assert(at == source.length);
+	assert(at == source.length, "at == source.length");
+
 }

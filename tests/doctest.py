@@ -93,7 +93,7 @@ def check(path, lines, problems, examples):
 			elif code is not None:
 				code[1].append(text)
 		ditto = any(t.strip().lower().startswith('ditto') for _, t in body)
-		if is_function(declaration) and not found and not ditto and not entry.match(declaration):
+		if not package and is_function(declaration) and not found and not ditto and not entry.match(declaration):
 			problems.append(f'{path}:{j + 1}: documented without an example: {declaration}; add an `Examples:` section with a `---` block')
 		examples += found
 

@@ -24,7 +24,7 @@ squares : (limit: std.pointer_sized) -> std.pointer_sized = {
 		_ : _ = std.block_result(square)
 	}
 	values : std.pointer_sized_pointer = std.for(init, condition, step, body)
-	n : std.pointer_sized = std.loop_length(values)
+	n : std.pointer_sized = std.loop_size(values)
 	_ : void = std.free_loop_result(values)
 	_ : _ = std.return(n)
 }

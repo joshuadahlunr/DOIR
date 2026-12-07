@@ -5,11 +5,10 @@
 ///     doir-core-primitives cases.txt
 module primitives;
 
+static import doir.core.primitives;
 static import fp.io;
 static import fp.string;
 static import fp.string.numbers;
-
-static import doir.core.primitives;
 
 @nogc nothrow:
 
@@ -23,13 +22,13 @@ private const(char)[] field(const(char)[] line, ref size_t at) {
 
 private ulong hexadecimal(const(char)[] text) {
 	ulong value = 0;
-	foreach (c; text) value = value << 4 | (c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
+	foreach (character; text) value = value << 4 | (character <= '9' ? character - '0' : (character | 0x20) - 'a' + 10);
 	return value;
 }
 
 private ulong decimal(const(char)[] text) {
 	ulong value = 0;
-	foreach (c; text) value = value * 10 + (c - '0');
+	foreach (character; text) value = value * 10 + (character - '0');
 	return value;
 }
 
@@ -46,8 +45,8 @@ private bool operationNamed(const(char)[] name, ref doir.core.primitives.Operati
 private bool run(const(char)[] line) {
 	size_t at = 0;
 	const name = field(line, at);
-	immutable t = doir.core.primitives.Number(decimal(field(line, at)), field(line, at) == "1", field(line, at) == "1");
-	immutable a = hexadecimal(field(line, at)), b = hexadecimal(field(line, at));
+	immutable number = doir.core.primitives.Number(decimal(field(line, at)), field(line, at) == "1", field(line, at) == "1");
+	immutable left = hexadecimal(field(line, at)), right = hexadecimal(field(line, at));
 	doir.core.primitives.Answer answer;
 	doir.core.primitives.Operation operation;
 	if (fp.string.startsWith(name, "convert:")) {
@@ -59,12 +58,12 @@ private bool run(const(char)[] line) {
 			part = decimal(name[start .. inner]);
 			++inner;
 		}
-		answer = doir.core.primitives.convert(t, doir.core.primitives.Number(parts[0], parts[1] == 1, parts[2] == 1), a);
-	} else if (fp.string.startsWith(name, "overflow:") && operationNamed(name[9 .. $], operation)) answer = doir.core.primitives.wouldOverflow(operation, t, a, b);
-	else if (operationNamed(name, operation)) answer = doir.core.primitives.evaluate(operation, t, a, b);
+		answer = doir.core.primitives.convert(number, doir.core.primitives.Number(parts[0], parts[1] == 1, parts[2] == 1), left);
+	} else if (fp.string.startsWith(name, "overflow:") && operationNamed(name[9 .. $], operation)) answer = doir.core.primitives.wouldOverflow(operation, number, left, right);
+	else if (operationNamed(name, operation)) answer = doir.core.primitives.evaluate(operation, number, left, right);
 	else return false;
-	char[fp.string.numbers.maxHexLength] buffer;
-	return fp.io.print(cast(int) answer.status, ' ', fp.string.numbers.formatHex(answer.bits, buffer), '\n');
+	char[fp.string.numbers.maxHexSize] buffer;
+	return !fp.io.print(cast(int) answer.status, ' ', fp.string.numbers.formatHex(answer.bits, buffer), '\n').isNull;
 }
 
 extern(C) int main(int argc, char** argv) {
@@ -74,8 +73,8 @@ extern(C) int main(int argc, char** argv) {
 	scope(exit) fp.string.free(text.get);
 	const all = fp.string.slice(text.get);
 	size_t start = 0;
-	foreach (i, c; all)
-		if (c == '\n') {
+	foreach (i, character; all)
+		if (character == '\n') {
 			if (!run(all[start .. i])) return 1;
 			start = i + 1;
 		}

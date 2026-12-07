@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes the scale benchmark for `bin/doir --bench` (`roadmap.md` Phases 2-3): copies of `standard.doir`, each in a namespace of its own, until the file reaches the requested number of lines.
 
-    python3 tools/gen_scale.py [lines] [output]    # defaults: 1000000 lines, bin/scale.doir
+Usage: python3 tools/gen_scale.py [lines] [output]    # defaults: 1000000 lines, bin/scale.doir
 """
 
 import pathlib

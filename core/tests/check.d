@@ -9,23 +9,21 @@
 /// Only the file is evaluated in lexical order; the prelude is evaluated where the file reaches into it.
 module check;
 
-static import fp.dynarray;
-static import fp.io;
-static import fp.string;
-
 static import diagnose;
-static import ecrs.context;
-
+static import doir.core.components.source;
 static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.locations;
 static import doir.core.machine;
-static import doir.core.paste;
 static import doir.core.parse;
+static import doir.core.paste;
 static import doir.core.positions;
 static import doir.core.semantics;
 static import doir.core.strings;
-static import doir.core.components.source;
+static import ecrs.context;
+static import fp.dynarray;
+static import fp.io;
+static import fp.string;
 
 @nogc nothrow:
 
@@ -36,15 +34,15 @@ private struct Where {
 }
 
 private size_t lineOf(const(char)[] text, size_t at) {
-	assert(at <= text.length, "check: an offset past the text");
+	assert(at <= text.length, "offset past the text");
 	size_t line = 1;
-	foreach (c; text[0 .. at]) line += c == '\n';
+	foreach (character; text[0 .. at]) line += character == '\n';
 	return line;
 }
 
-private Where whereOf(ref const doir.core.evaluation.Evaluation evaluation, ecrs.context.EntityId e) {
-	if (e == ecrs.context.invalidEntity) return Where.init;
-	auto found = doir.core.locations.rootRange(*evaluation.store, e);
+private Where whereOf(ref const doir.core.evaluation.Evaluation evaluation, ecrs.context.EntityId entity) {
+	if (entity == ecrs.context.invalidEntity) return Where.init;
+	auto found = doir.core.locations.rootRange(*evaluation.store, entity);
 	if (found.isNull) return Where.init;
 	auto file = doir.core.evaluation.fileOf(evaluation, found.get.root);
 	return file is null ? Where.init : Where(fp.string.slice(file.path), lineOf(fp.string.slice(file.text), found.get.start));
@@ -52,10 +50,10 @@ private Where whereOf(ref const doir.core.evaluation.Evaluation evaluation, ecrs
 
 // Prints `  message at line L; hint`, naming the file when it is not the one checked.
 private bool printLine(const(char)[] indent, const(char)[] message, Where where, const(char)[] checked, const(char)[] hint) {
-	bool printed = fp.io.print(indent, message);
-	if (where.line) printed &= where.path == checked ? fp.io.print(" at line ", where.line) : fp.io.print(" at ", where.path, " line ", where.line);
-	if (hint.length) printed &= fp.io.print("; ", hint);
-	return printed && fp.io.print('\n');
+	bool printed = !fp.io.print(indent, message).isNull;
+	if (where.line) printed &= !(where.path == checked ? fp.io.print(" at line ", where.line) : fp.io.print(" at ", where.path, " line ", where.line)).isNull;
+	if (hint.length) printed &= !fp.io.print("; ", hint).isNull;
+	return printed && !fp.io.print('\n').isNull;
 }
 
 // Prints each syntax error kept on the root of `file`; how many there were.
@@ -69,18 +67,18 @@ private size_t printSyntaxErrors(ref ecrs.context.Context store, ref const doir.
 		cast(void) fp.io.print("  ", prefix); // best effort
 		cast(void) printLine("", message, Where(fp.string.slice(file.path), lineOf(fp.string.slice(file.text), error.at)), checked, fp.string.slice(error.hint)); // best effort
 	}
-	return fp.dynarray.length(errors.errors);
+	return fp.dynarray.size(errors.errors);
 }
 
 private void printDiagnostics(ref const doir.core.evaluation.Evaluation evaluation, const(char)[] checked) {
-	foreach (ref d; fp.dynarray.slice(evaluation.diagnostics)) {
-		cast(void) printLine("  ", fp.string.slice(d.message), whereOf(evaluation, d.subject), checked, fp.string.slice(d.hint)); // best effort
-		foreach (ref a; fp.dynarray.slice(d.annotations)) cast(void) printLine("    ", fp.string.slice(a.message), whereOf(evaluation, a.target), checked, null); // best effort
+	foreach (ref item; fp.dynarray.slice(evaluation.diagnostics)) {
+		cast(void) printLine("  ", fp.string.slice(item.message), whereOf(evaluation, item.subject), checked, fp.string.slice(item.hint)); // best effort
+		foreach (ref annotation; fp.dynarray.slice(item.annotations)) cast(void) printLine("    ", fp.string.slice(annotation.message), whereOf(evaluation, annotation.target), checked, null); // best effort
 	}
 }
 
-// Parses `text`, an owned fp string, as the file `path` and adds it to `evaluation` as the next level down, then pastes what it pastes; its root, or invalid on refusal, which frees `text`.
-private ecrs.context.EntityId addLevel(ref doir.core.evaluation.Evaluation evaluation, const(char)[] path, char* text) {
+// Parses owned `text` as `path`, adds it as the next level, and pastes files; frees `text` on refusal.
+private ecrs.context.EntityId addLevel(ref doir.core.evaluation.Evaluation evaluation, const(char)[] path, fp.string.String text) {
 	auto parsed = doir.core.parse.parse(*evaluation.store, *evaluation.strings, *evaluation.positions, fp.string.slice(text));
 	if (parsed.isNull || !doir.core.evaluation.addFile(evaluation, parsed.get.root, path, text)) {
 		fp.string.free(text);
@@ -92,8 +90,8 @@ private ecrs.context.EntityId addLevel(ref doir.core.evaluation.Evaluation evalu
 
 // The files of the prelude, each an owned fp string: the builtin block, the machine and `std`, the lowest first.
 private struct Prelude {
-	char* compilerPath;
-	char* standardPath;
+	fp.string.String compilerPath;
+	fp.string.String standardPath;
 }
 
 // Adds the levels below the program: `std`, the machine and the builtin block, in that order below it; false on refusal or an unreadable file.
@@ -113,7 +111,7 @@ private bool addPrelude(ref doir.core.evaluation.Evaluation evaluation, ref cons
 }
 
 // Checks one file after the prelude, printing its report; false if it fails.
-private bool checkFile(const(char)[] path, bool program, ref const Prelude prelude) {
+private bool checkFile(const(char)[] path, bool, ref const Prelude prelude) {
 	auto read = fp.io.readFile(path);
 	if (read.isNull) {
 		cast(void) fp.io.print(path, ": FAIL\n  cannot read the file; check that the path names a readable file\n"); // failing either way
@@ -138,12 +136,12 @@ private bool checkFile(const(char)[] path, bool program, ref const Prelude prelu
 	bool evaluated = syntaxErrors;
 	if (!syntaxErrors) {
 		auto levels = fp.dynarray.slice(evaluation.levels);
-		foreach_reverse (level; levels[1 .. $]) evaluated = doir.core.evaluation.evaluateFile!((ref e, d) => doir.core.semantics.evaluate(e, d, null))(evaluation, level) || evaluated;
+		foreach_reverse (level; levels[1 .. $]) evaluated = doir.core.evaluation.evaluateFile!((ref entity, diagnostic) => doir.core.semantics.evaluate(entity, diagnostic, null))(evaluation, level) || evaluated;
 		evaluation.pendingAt = ecrs.context.invalidEntity;
-		evaluated = doir.core.evaluation.evaluateFile!((ref e, d) => doir.core.semantics.evaluate(e, d, null))(evaluation, root);
+		evaluated = doir.core.evaluation.evaluateFile!((ref entity, diagnostic) => doir.core.semantics.evaluate(entity, diagnostic, null))(evaluation, root);
 	}
 	bool errors = syntaxErrors;
-	foreach (ref d; fp.dynarray.slice(evaluation.diagnostics)) errors |= d.kind == diagnose.Kind.error;
+	foreach (ref diagnostic; fp.dynarray.slice(evaluation.diagnostics)) errors |= diagnostic.kind == diagnose.Kind.error;
 	if (!evaluated && !errors) {
 		cast(void) fp.io.print(path, ": FAIL\n  out of memory evaluating the file\n"); // failing either way
 		return false;
@@ -159,12 +157,12 @@ private bool checkFile(const(char)[] path, bool program, ref const Prelude prelu
 		cast(void) printLine("  ", evaluation.pendingReason, whereOf(evaluation, evaluation.pendingAt), path, "the core profile decides it once this is implemented"); // best effort
 		return true;
 	}
-	return fp.io.print(path, ": ok\n");
+	return !fp.io.print(path, ": ok\n").isNull;
 }
 
-// `name` in the directory two above that of the executable `argv0` names: `DOIR/standard.doir` for `DOIR/core/bin/doir-core`, unless `directory` is given; an owned fp string, null on refusal.
-private char* preludeFile(const(char)[] argv0, const(char)[] directory, const(char)[] name) {
-	char* path = null;
+// Resolves `name` two directories above `argv0` (or in `directory`); returns an owned string, or null on refusal.
+private fp.string.String preludeFile(const(char)[] argv0, const(char)[] directory, const(char)[] name) {
+	fp.string.String path;
 	if (directory !is null) {
 		if (fp.string.concatenate(path, directory) && (directory.length == 0 || directory[$ - 1] == '/' || fp.string.concatenate(path, "/")) && fp.string.concatenate(path, name)) return path;
 	} else {
@@ -173,7 +171,7 @@ private char* preludeFile(const(char)[] argv0, const(char)[] directory, const(ch
 		if (fp.string.concatenate(path, argv0[0 .. end]) && fp.string.concatenate(path, "../../") && fp.string.concatenate(path, name)) return path;
 	}
 	fp.string.free(path);
-	return null;
+	return fp.string.String.init;
 }
 
 extern(C) int main(int argc, char** argv) {
@@ -189,16 +187,16 @@ extern(C) int main(int argc, char** argv) {
 		fp.string.free(prelude.compilerPath);
 		fp.string.free(prelude.standardPath);
 	}
-	if (prelude.compilerPath is null || prelude.standardPath is null) {
+	if (prelude.compilerPath.isNull || prelude.standardPath.isNull) {
 		cast(void) fp.io.print(fp.io.Console.error, "doir-core: out of memory finding the prelude\n"); // failing either way
 		return 2;
 	}
 	bool program = false, passed = true;
 	for (int i = 1; i < argc; ++i) {
-		const arg = fp.string.slice(argv[i]);
-		if (arg == "-g" || arg == "--prelude") ++i;
-		else if (arg == "-p") program = true;
-		else passed &= checkFile(arg, program, prelude);
+		const argument = fp.string.slice(argv[i]);
+		if (argument == "-g" || argument == "--prelude") ++i;
+		else if (argument == "-p") program = true;
+		else passed &= checkFile(argument, program, prelude);
 	}
 	return passed ? 0 : 1;
 }

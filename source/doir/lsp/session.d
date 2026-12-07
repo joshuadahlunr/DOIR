@@ -1,22 +1,19 @@
 /// What every handler of the DOIR language server (`doir.lsp.server`) shares: the session, its open documents, and writing responses with their positions in the client's encoding (`roadmap.md` Phase 3).
 module doir.lsp.session;
 
-static import fp.dynarray;
-static import fp.io;
-static import fp.rope;
-static import fp.string;
-
 static import bc.json;
 static import bc.jsonrpc;
-static import ecrs.context;
-
+static import doir.core.strings;
 static import doir.format;
 static import doir.lsp.positions;
 static import doir.query;
 static import doir.source;
-static import doir.core.strings;
-
-public import ecrs.registry : EntityId, invalidEntity;
+static import ecrs.context;
+static import ecrs.registry;
+static import fp.dynarray;
+static import fp.io;
+static import fp.rope;
+static import fp.string;
 
 @nogc nothrow:
 
@@ -25,8 +22,8 @@ public import ecrs.registry : EntityId, invalidEntity;
 
 /// A document the client opened, by its URI, and the file it is in the store.
 package(doir) struct Opened {
-	char* uri; /// An fp string.
-	EntityId file; ///
+	fp.string.String uri; /// An fp string.
+	ecrs.registry.EntityId file; ///
 	long version_; ///
 	bool open; /// Closed documents keep their file, so reopening one finds it.
 	bool stale; /// Changed since its diagnostics were last published.
@@ -36,102 +33,125 @@ package(doir) struct Opened {
 package(doir) struct Session {
 	doir.query.QueryEngine* engine; ///
 	doir.core.strings.Strings* strings; ///
-	int output; /// Where messages to the client go.
+	fp.io.Descriptor output; /// Where messages to the client go.
 	doir.lsp.positions.Encoding encoding = doir.lsp.positions.Encoding.utf16; ///
 	doir.lsp.positions.LineCache lines; /// Reset before each message, since an edit may free the text it describes.
-	Opened* opened; /// An fp dynarray.
-	bool shutdown; ///
+	fp.dynarray.DynamicArray!Opened opened; /// An fp dynarray.
+	bool initialized; /// True after `initialize` has been handled.
+	bool shutdown; /// True after `shutdown` has been handled.
 	doir.format.Options format; /// From the client's `doir.format` settings.
 	/// A lookup for the current message met a refused allocation, so its result may be incomplete; `send` answers an internal error instead.
 	/// Cleared before each message with the engine's `refused`.
 	bool refused;
 }
 
+/// Checks structural invariants of `session`.
+///
+/// Params:
+///   session = LSP session to inspect.
+///
+/// Returns: True when `session` holds valid engine, string table, and opened document entries.
+///
+/// Examples:
+/// ---
+/// Session session;
+/// assert(!validateInvariants(session));
+/// ---
+package(doir) bool validateInvariants(ref const Session session) @trusted {
+	if (session.engine is null || session.strings is null) return false;
+	if (!session.opened.isNull && !fp.dynarray.valid(session.opened)) return false;
+	foreach (ref item; fp.dynarray.slice(session.opened)) {
+		if (item.file == ecrs.registry.invalidEntity) return false;
+		if (!item.uri.isNull && !fp.string.validateInvariants(item.uri)) return false;
+	}
+	return true;
+}
+
 // --- messages ----------------------------------------------------------------
 
 // bounded: one call, since the error it sends instead has no `"result"`
-/// Sends message `d` to the client and frees it; a message an edit could not finish, or the client cannot take, is logged and dropped.
-/// A result built while a lookup was refused (`s.refused`, or the engine's `refused`) may be incomplete, so the request is answered with an internal error instead.
+/// Sends message `document` to the client and frees it; a message an edit could not finish, or the client cannot take, is logged and dropped.
+/// A result built while a lookup was refused (`session.refused`, or the engine's `refused`) may be incomplete, so the request is answered with an internal error instead.
 ///
 /// Examples:
 /// ---
 /// static import bc.json;
-/// Fixture f;
-/// assert(open(f, ""));
-/// scope(exit) free(f);
-/// bc.json.Document d;
-/// cast(void) bc.json.setObject(d);
-/// send(f.s, d);
-/// assert(responds(f, "{}"));
-/// f.s.refused = true;
-/// respondNull(f.s, id(f));
-/// assert(responds(f, `"code":-32603`));
+/// Fixture fixture;
+/// assert(open(fixture, ""));
+/// scope(exit) free(fixture);
+/// bc.json.Document document;
+/// cast(void) bc.json.setObject(document);
+/// send(fixture.session, document);
+/// assert(responds(fixture, "{}"));
+/// fixture.session.refused = true;
+/// respondNull(fixture.session, id(fixture));
+/// assert(responds(fixture, `"code":-32603`));
 /// ---
-package(doir) void send(ref Session s, ref bc.json.Document d) {
-	scope(exit) bc.json.free(d);
-	if (d.refused) cast(void) fp.io.print(fp.io.Console.error, "doir --lsp: out of memory writing a message; it was dropped\n");
-	else if ((s.refused || s.engine.refused) && bc.json.exists(bc.json.root(d)["result"])) {
-		auto id = bc.json.root(d)["id"];
+package(doir) void send(ref Session session, ref bc.json.Document document) {
+	scope(exit) bc.json.free(document);
+	if (document.refused) cast(void) fp.io.print(fp.io.Console.error, "doir --lsp: out of memory writing a message; it was dropped\n");
+	else if ((session.refused || session.engine.refused) && bc.json.exists(bc.json.root(document)["result"])) {
+		auto id = bc.json.root(document)["id"];
 		bc.json.Document error;
 		auto body = bc.json.setObject(response(error, id), "error");
 		bc.json.set(body, "code", -32_603);
 		bc.json.set(body, "message", "out of memory answering the request; close some documents, then send it again");
-		send(s, error);
-	} else if (!bc.jsonrpc.send(s.output, bc.json.json(d))) cast(void) fp.io.print(fp.io.Console.error, "doir --lsp: cannot write to the client\n");
+		send(session, error);
+	} else if (!bc.jsonrpc.send(session.output, bc.json.json(document))) cast(void) fp.io.print(fp.io.Console.error, "doir --lsp: cannot write to the client\n");
 }
 
-/// Makes `d` a response to the request `id`, `null` if it is missing, and returns it for the caller to set its `"result"` and `send` it.
+/// Makes `document` a response to the request `id`, `null` if it is missing, and returns it for the caller to set its `"result"` and `send` it.
 ///
 /// Examples:
 /// ---
 /// static import bc.json;
-/// bc.json.Document d;
-/// scope(exit) bc.json.free(d);
+/// bc.json.Document document;
+/// scope(exit) bc.json.free(document);
 /// auto request = bc.json.parse(`{"id":7}`);
 /// scope(exit) bc.json.free(request.document);
-/// bc.json.set(response(d, bc.json.root(request.document)["id"]), "result", null);
-/// assert(bc.json.json(d) == `{"jsonrpc":"2.0","id":7,"result":null}`);
+/// bc.json.set(response(document, bc.json.root(request.document)["id"]), "result", null);
+/// assert(bc.json.json(document) == `{"jsonrpc":"2.0","id":7,"result":null}`);
 /// ---
-package(doir) bc.json.Value response(ref bc.json.Document d, bc.json.Value id) {
-	auto o = bc.json.setObject(d);
-	bc.json.set(o, "jsonrpc", "2.0");
-	if (bc.json.exists(id)) bc.json.set(o, "id", id);
-	else bc.json.set(o, "id", null);
-	return o;
+package(doir) bc.json.Value response(ref bc.json.Document document, bc.json.Value id) {
+	auto opened = bc.json.setObject(document);
+	bc.json.set(opened, "jsonrpc", "2.0");
+	if (bc.json.exists(id)) bc.json.set(opened, "id", id);
+	else bc.json.set(opened, "id", null);
+	return opened;
 }
 
 /// Answers the request `id` with a null result.
 ///
 /// Examples:
 /// ---
-/// Fixture f;
-/// assert(open(f, ""));
-/// scope(exit) free(f);
-/// respondNull(f.s, id(f));
-/// assert(responds(f, `"result":null`));
+/// Fixture fixture;
+/// assert(open(fixture, ""));
+/// scope(exit) free(fixture);
+/// respondNull(fixture.session, id(fixture));
+/// assert(responds(fixture, `"result":null`));
 /// ---
-package(doir) void respondNull(ref Session s, bc.json.Value id) {
-	bc.json.Document d;
-	bc.json.set(response(d, id), "result", null);
-	send(s, d);
+package(doir) void respondNull(ref Session session, bc.json.Value id) {
+	bc.json.Document document;
+	bc.json.set(response(document, id), "result", null);
+	send(session, document);
 }
 
 /// Answers the request `id` with the JSON-RPC error `code` and `message`, which should say how to fix what went wrong.
 ///
 /// Examples:
 /// ---
-/// Fixture f;
-/// assert(open(f, ""));
-/// scope(exit) free(f);
-/// respondError(f.s, id(f), -32_601, "the DOIR server does not handle this method");
-/// assert(responds(f, `"code":-32601`));
+/// Fixture fixture;
+/// assert(open(fixture, ""));
+/// scope(exit) free(fixture);
+/// respondError(fixture.session, id(fixture), -32_601, "the DOIR server does not handle this method");
+/// assert(responds(fixture, `"code":-32601`));
 /// ---
-package(doir) void respondError(ref Session s, bc.json.Value id, long code, const(char)[] message) {
-	bc.json.Document d;
-	auto error = bc.json.setObject(response(d, id), "error");
+package(doir) void respondError(ref Session session, bc.json.Value id, long code, const(char)[] message) {
+	bc.json.Document document;
+	auto error = bc.json.setObject(response(document, id), "error");
 	bc.json.set(error, "code", code);
 	bc.json.set(error, "message", message);
-	send(s, d);
+	send(session, document);
 }
 
 
@@ -141,50 +161,66 @@ package(doir) void respondError(ref Session s, bc.json.Value id, long code, cons
 ///
 /// Examples:
 /// ---
-/// Fixture f;
-/// assert(open(f, ""));
-/// scope(exit) free(f);
-/// assert(find(f.s, "file:///t.doir").open && find(f.s, "file:///u.doir") is null);
+/// Fixture fixture;
+/// assert(open(fixture, ""));
+/// scope(exit) free(fixture);
+/// assert(find(fixture.session, "file:///t.doir").open);
+/// assert(find(fixture.session, "file:///u.doir") is null);
 /// ---
-package(doir) Opened* find(ref Session s, const(char)[] uri) {
-	foreach (ref o; fp.dynarray.slice(s.opened))
-		if (fp.string.slice(o.uri) == uri) return &o;
+package(doir) Opened* find(ref Session session, const(char)[] uri) {
+	foreach (ref opened; fp.dynarray.slice(session.opened))
+		if (fp.string.slice(opened.uri) == uri) return &opened;
 	return null;
 }
 
-/// The open document a request's `params.textDocument.uri` names, or null after answering the request with an error.
+/// The open document a request's `parameters.textDocument.uri` names, or null after answering the request with an error.
 ///
 /// Examples:
 /// ---
-/// Fixture f;
-/// assert(open(f, ""));
-/// scope(exit) free(f);
-/// assert(parse(f, `{"textDocument":{"uri":"file:///t.doir"}}`));
-/// assert(documentOf(f.s, params(f), id(f)) !is null);
-/// assert(parse(f, `{"textDocument":{"uri":"file:///u.doir"}}`));
-/// assert(documentOf(f.s, params(f), id(f)) is null && responds(f, `"code":-32602`));
+/// Fixture fixture;
+/// assert(open(fixture, ""));
+/// scope(exit) free(fixture);
+/// assert(parse(fixture, `{"textDocument":{"uri":"file:///t.doir"}}`));
+/// assert(documentOf(fixture.session, parameters(fixture), id(fixture)) !is null);
+/// assert(parse(fixture, `{"textDocument":{"uri":"file:///u.doir"}}`));
+/// assert(documentOf(fixture.session, parameters(fixture), id(fixture)) is null);
+/// assert(responds(fixture, `"code":-32602`));
 /// ---
-package(doir) Opened* documentOf(ref Session s, bc.json.Value params, bc.json.Value id) {
-	auto o = find(s, bc.json.view(params["textDocument"]["uri"]));
-	if (o !is null && o.open) return o;
-	respondError(s, id, -32_602, "the document is not open; send textDocument/didOpen first");
+/// Decodes the JSON URI value `uriValue` and looks up the matching opened document in `session`, setting `session.refused` on OOM.
+package(doir) Opened* findJsonUri(ref Session session, bc.json.Value uriValue) {
+	const decoded = bc.json.decode(uriValue);
+	if (decoded.isNull) {
+		if (bc.json.exists(uriValue)) session.refused = true;
+		return null;
+	}
+	auto uri = decoded.get;
+	scope(exit) fp.string.free(uri);
+	return find(session, fp.string.slice(uri));
+}
+
+/// Looks up the open document named by `params["textDocument"]["uri"]`, answering `id` with `-32602` or `-32603` if absent or refused.
+package(doir) Opened* documentOf(ref Session session, bc.json.Value parameters, bc.json.Value id) {
+	auto opened = findJsonUri(session, parameters["textDocument"]["uri"]);
+	if (opened !is null && opened.open) return opened;
+	if (session.refused) respondError(session, id, -32_603, "out of memory reading the document URI");
+	else respondError(session, id, -32_602, "the document is not open; send textDocument/didOpen first");
 	return null;
 }
 
-/// The byte offset in `text` of the LSP position `p`, counted in the session's encoding.
+/// The byte offset in `text` of the LSP position `pos`, counted in the session's encoding.
 ///
 /// Examples:
 /// ---
-/// Fixture f;
-/// assert(open(f, "x : T = 1\ny : T = 2\n"));
-/// scope(exit) free(f);
-/// assert(parse(f, `{"line":1,"character":4}`));
-/// assert(offsetAt(f.s, params(f), doir.source.textOf(f.engine, f.s.opened[0].file)) == 14);
+/// Fixture fixture;
+/// assert(open(fixture, "x : T = 1\ny : T = 2\n"));
+/// scope(exit) free(fixture);
+/// assert(parse(fixture, `{"line":1,"character":4}`));
+/// assert(offsetAt(fixture.session, parameters(fixture), doir.source.textOf(fixture.engine, fixture.session.opened[0].file)) == 14);
 /// ---
-package(doir) size_t offsetAt(ref Session s, bc.json.Value p, const fp.rope.Rope text) {
-	immutable rawLine = bc.json.integer(p["line"]).get(0);
-	immutable rawChar = bc.json.integer(p["character"]).get(0);
-	return doir.lsp.positions.offsetOf(text, s.encoding, rawLine < 0 ? 0 : cast(size_t) rawLine, rawChar < 0 ? 0 : cast(size_t) rawChar);
+package(doir) size_t offsetAt(ref Session session, bc.json.Value pos, const fp.rope.Rope text) {
+	immutable rawLine = bc.json.integer(pos["line"]).get(0);
+	immutable rawChar = bc.json.integer(pos["character"]).get(0);
+	return doir.lsp.positions.offsetOf(text, session.encoding, rawLine < 0 ? 0 : cast(size_t) rawLine, rawChar < 0 ? 0 : cast(size_t) rawChar);
 }
 
 
@@ -195,19 +231,18 @@ package(doir) size_t offsetAt(ref Session s, bc.json.Value p, const fp.rope.Rope
 /// Examples:
 /// ---
 /// static import bc.json;
-/// Fixture f;
-/// assert(open(f, "x : T = 1\ny\n"));
-/// scope(exit) free(f);
-/// bc.json.Document d;
-/// scope(exit) bc.json.free(d);
-/// position(f.s, bc.json.setObject(d), doir.source.textOf(f.engine, f.s.opened[0].file), 10);
-/// assert(bc.json.json(d) == `{"line":1,"character":0}`);
+/// Fixture fixture;
+/// assert(open(fixture, "x : T = 1\ny\n"));
+/// scope(exit) free(fixture);
+/// bc.json.Document document;
+/// scope(exit) bc.json.free(document);
+/// position(fixture.session, bc.json.setObject(document), doir.source.textOf(fixture.engine, fixture.session.opened[0].file), 10);
+/// assert(bc.json.json(document) == `{"line":1,"character":0}`);
 /// ---
-package(doir) void position(ref Session s, bc.json.Value into, const fp.rope.Rope text, size_t at) {
-	size_t line, character;
-	doir.lsp.positions.positionOf(s.lines, text, s.encoding, at, line, character);
-	bc.json.set(into, "line", line);
-	bc.json.set(into, "character", character);
+package(doir) void position(ref Session session, bc.json.Value into, const fp.rope.Rope text, size_t at) {
+	immutable pos = doir.lsp.positions.positionOf(session.lines, text, session.encoding, at);
+	bc.json.set(into, "line", pos.line);
+	bc.json.set(into, "character", pos.character);
 }
 
 /// Fills object `into` with bytes `start` to `end` of `text` as an LSP range; an `end` before `start` is taken as `start`.
@@ -215,17 +250,17 @@ package(doir) void position(ref Session s, bc.json.Value into, const fp.rope.Rop
 /// Examples:
 /// ---
 /// static import bc.json;
-/// Fixture f;
-/// assert(open(f, "x : T = 1\n"));
-/// scope(exit) free(f);
-/// bc.json.Document d;
-/// scope(exit) bc.json.free(d);
-/// range(f.s, bc.json.setObject(d), doir.source.textOf(f.engine, f.s.opened[0].file), 4, 5);
-/// assert(bc.json.json(d) == `{"start":{"line":0,"character":4},"end":{"line":0,"character":5}}`);
+/// Fixture fixture;
+/// assert(open(fixture, "x : T = 1\n"));
+/// scope(exit) free(fixture);
+/// bc.json.Document document;
+/// scope(exit) bc.json.free(document);
+/// range(fixture.session, bc.json.setObject(document), doir.source.textOf(fixture.engine, fixture.session.opened[0].file), 4, 5);
+/// assert(bc.json.json(document) == `{"start":{"line":0,"character":4},"end":{"line":0,"character":5}}`);
 /// ---
-package(doir) void range(ref Session s, bc.json.Value into, const fp.rope.Rope text, size_t start, size_t end) {
-	position(s, bc.json.setObject(into, "start"), text, start);
-	position(s, bc.json.setObject(into, "end"), text, end > start ? end : start);
+package(doir) void range(ref Session session, bc.json.Value into, const fp.rope.Rope text, size_t start, size_t end) {
+	position(session, bc.json.setObject(into, "start"), text, start);
+	position(session, bc.json.setObject(into, "end"), text, end > start ? end : start);
 }
 
 
@@ -234,80 +269,84 @@ package(doir) void range(ref Session s, bc.json.Value into, const fp.rope.Rope t
 version (unittest) {
 	static import fp.pointer;
 
-	/// A session with one open document, `file:///t.doir`, for examples and tests: a request's params are parsed into `request` by `parse` and given by `params`, its id is `id`, and what the session sends is read back by `responds`.
+	/// A session with one open document, `file:///t.doir`, for examples and tests: a request's params are parsed into `request` by `parse` and given by `parameters`, its id is `id`, and what the session sends is read back by `responds`.
 	/// Set it up in place with `open`, since the session points into it.
 	package(doir) struct Fixture {
 		ecrs.context.Context store; ///
 		doir.query.QueryEngine engine; ///
 		doir.core.strings.Strings strings; ///
-		Session s; ///
+		Session session; ///
 		bc.json.Document request; /// The params `parse` read last.
 		bc.json.Document requestId; /// The id `id` gives: `1`.
-		private bool live; // whether `open` made the store and engine, which only it may free
-		private fp.io.Pipe pipe;
-		private bc.jsonrpc.Reader reader;
+		bool live; /// Whether `open` made the store and engine, which only it may free.
+		fp.io.Pipe pipe; /// Pipe backing the fixture's session output.
+		bc.jsonrpc.Reader reader; /// Reader draining responses from `pipe`.
 	}
 
-	/// Sets up `f` with `text` committed as its open document.
-	/// False if a pipe or an allocation is refused; `f` must still be freed.
+	/// Sets up `fixture` with `text` committed as its open document.
+	/// False if a pipe or an allocation is refused; `fixture` must still be freed.
 	///
 	/// Examples:
 	/// ---
-	/// Fixture f;
-	/// assert(open(f, "x : T = 1\n"));
-	/// free(f);
+	/// Fixture fixture;
+	/// assert(open(fixture, "x : T = 1\n"));
+	/// free(fixture);
 	/// ---
-	package(doir) bool open(ref Fixture f, const(char)[] text) @trusted {
-		f.store = ecrs.context.create();
-		f.engine = doir.query.create(f.store);
-		f.engine.strings = &f.strings;
-		f.engine.edgesMissing = true;
-		f.live = true;
+	package(doir) bool open(ref Fixture fixture, const(char)[] text) @trusted {
+		fixture.store = ecrs.context.create();
+		fixture.engine = doir.query.create(fixture.store);
+		fixture.engine.strings = &fixture.strings;
+		fixture.engine.edgesMissing = true;
+		fixture.live = true;
 		auto pipe = fp.io.createPipe();
 		if (pipe.isNull) return false;
-		f.pipe = pipe.get;
-		f.s = Session(&f.engine, &f.strings, f.pipe.writing);
-		f.reader = bc.jsonrpc.Reader(f.pipe.reading);
-		f.requestId = bc.json.parse("1").document;
-		if (!bc.json.exists(bc.json.root(f.requestId))) return false;
-		immutable file = doir.source.addFile(f.engine, f.strings, "/t.doir");
-		char* uri = fp.string.clone("file:///t.doir").get(null);
-		if (file == invalidEntity || uri is null || !fp.dynarray.pushBack(f.s.opened, Opened(uri, file, 1, true))) {
+		fixture.pipe = pipe.get;
+		fixture.session = Session(&fixture.engine, &fixture.strings, fixture.pipe.writing);
+		fixture.session.initialized = true;
+		fixture.reader = bc.jsonrpc.Reader(fixture.pipe.reading);
+		fixture.requestId = bc.json.parse("1").document;
+		if (!bc.json.exists(bc.json.root(fixture.requestId))) return false;
+		immutable file = doir.source.addFile(fixture.engine, fixture.strings, "/t.doir");
+		auto uri = fp.string.clone("file:///t.doir").get(fp.string.String.init);
+		if (file == ecrs.registry.invalidEntity || uri.isNull) {
 			fp.string.free(uri);
 			return false;
 		}
-		return doir.source.commit(f.engine, f.strings, file, text) != fp.pointer.allocationRefused;
+		if (!fp.dynarray.pushBack(fixture.session.opened, Opened(uri, file, 1, true))) return false;
+		return doir.source.commit(fixture.engine, fixture.strings, file, text) != fp.pointer.allocationRefused;
 	}
 
-	/// Parses `json` into `f.request`, whose root a handler then takes as its params from `params`.
-	/// False, leaving `f.request` empty, if it is not JSON or on refusal.
+	/// Parses `json` into `fixture.request`, whose root a handler then takes as its params from `parameters`.
+	/// False, leaving `fixture.request` empty, if it is not JSON or on refusal.
 	///
 	/// Examples:
 	/// ---
-	/// Fixture f;
-	/// assert(open(f, ""));
-	/// scope(exit) free(f);
-	/// assert(parse(f, `{"query":"x"}`) && !parse(f, "{"));
+	/// Fixture fixture;
+	/// assert(open(fixture, ""));
+	/// scope(exit) free(fixture);
+	/// assert(parse(fixture, `{"query":"x"}`));
+	/// assert(!parse(fixture, "{"));
 	/// ---
-	package(doir) bool parse(ref Fixture f, const(char)[] json) {
-		bc.json.free(f.request);
+	package(doir) bool parse(ref Fixture fixture, const(char)[] json) {
+		bc.json.free(fixture.request);
 		auto parsed = bc.json.parse(json);
-		f.request = parsed.document;
-		return parsed.status == bc.json.Status.ok;
+		fixture.request = parsed.document;
+		return parsed.error.kind == bc.json.Status.ok;
 	}
 
-	/// The params `parse` read last: `f.request`'s root.
+	/// The params `parse` read last: `fixture.request`'s root.
 	///
 	/// Examples:
 	/// ---
 	/// static import bc.json;
-	/// Fixture f;
-	/// assert(open(f, ""));
-	/// scope(exit) free(f);
-	/// assert(parse(f, `{"query":"x"}`) && bc.json.view(params(f)["query"]) == "x");
+	/// Fixture fixture;
+	/// assert(open(fixture, ""));
+	/// scope(exit) free(fixture);
+	/// assert(parse(fixture, `{"query":"x"}`));
+	/// assert(bc.json.view(parameters(fixture)["query"]) == "x");
 	/// ---
-	package(doir) bc.json.Value params(ref Fixture f) {
-		return bc.json.root(f.request);
+	package(doir) bc.json.Value parameters(ref Fixture fixture) {
+		return bc.json.root(fixture.request);
 	}
 
 	/// The id of the request a test makes: `1`.
@@ -315,66 +354,65 @@ version (unittest) {
 	/// Examples:
 	/// ---
 	/// static import bc.json;
-	/// Fixture f;
-	/// assert(open(f, ""));
-	/// scope(exit) free(f);
-	/// assert(bc.json.integer(id(f)).get == 1);
+	/// Fixture fixture;
+	/// assert(open(fixture, ""));
+	/// scope(exit) free(fixture);
+	/// assert(bc.json.integer(id(fixture)).get == 1);
 	/// ---
-	package(doir) bc.json.Value id(ref Fixture f) {
-		return bc.json.root(f.requestId);
+	package(doir) bc.json.Value id(ref Fixture fixture) {
+		return bc.json.root(fixture.requestId);
 	}
 
 	/// Reads the next message the session sent, which must have been sent; it lasts until the next read.
 	///
 	/// Examples:
 	/// ---
-	/// Fixture f;
-	/// assert(open(f, ""));
-	/// scope(exit) free(f);
-	/// respondNull(f.s, id(f));
-	/// assert(message(f) == `{"jsonrpc":"2.0","id":1,"result":null}`);
+	/// Fixture fixture;
+	/// assert(open(fixture, ""));
+	/// scope(exit) free(fixture);
+	/// respondNull(fixture.session, id(fixture));
+	/// assert(message(fixture) == `{"jsonrpc":"2.0","id":1,"result":null}`);
 	/// ---
-	package(doir) const(char)[] message(ref Fixture f) {
-		return bc.jsonrpc.next(f.reader);
+	package(doir) const(char)[] message(ref Fixture fixture) {
+		return bc.jsonrpc.next(fixture.reader);
 	}
 
 	/// Reads the next message the session sent, which must have been sent, and whether it contains `expected`.
 	///
 	/// Examples:
 	/// ---
-	/// Fixture f;
-	/// assert(open(f, ""));
-	/// scope(exit) free(f);
-	/// respondNull(f.s, id(f));
-	/// assert(responds(f, `"id":1`));
+	/// Fixture fixture;
+	/// assert(open(fixture, ""));
+	/// scope(exit) free(fixture);
+	/// respondNull(fixture.session, id(fixture));
+	/// assert(responds(fixture, `"id":1`));
 	/// ---
-	package(doir) bool responds(ref Fixture f, const(char)[] expected) {
-		return fp.string.contains(message(f), expected);
+	package(doir) bool responds(ref Fixture fixture, const(char)[] expected) {
+		return fp.string.contains(message(fixture), expected);
 	}
 
-	/// Releases everything `f` holds, set up or not.
+	/// Releases everything `fixture` holds, set up or not.
 	///
 	/// Examples:
 	/// ---
-	/// Fixture f;
-	/// free(f);
+	/// Fixture fixture;
+	/// free(fixture);
 	/// ---
-	package(doir) void free(ref Fixture f) @trusted {
-		foreach (ref o; fp.dynarray.slice(f.s.opened)) fp.string.free(o.uri);
-		fp.dynarray.free(f.s.opened);
-		f.s.opened = null;
-		bc.json.free(f.request);
-		bc.json.free(f.requestId);
-		bc.jsonrpc.free(f.reader);
-		immutable int[2] descriptors = [f.pipe.reading, f.pipe.writing];
+	package(doir) void free(ref Fixture fixture) @trusted {
+		foreach (ref opened; fp.dynarray.slice(fixture.session.opened)) fp.string.free(opened.uri);
+		fp.dynarray.free(fixture.session.opened);
+		bc.json.free(fixture.request);
+		bc.json.free(fixture.requestId);
+		bc.jsonrpc.free(fixture.reader);
+		immutable fp.io.Descriptor[2] descriptors = [fixture.pipe.reading, fixture.pipe.writing];
 		foreach (descriptor; descriptors)
-			if (descriptor >= 0) cast(void) fp.io.close(descriptor); // a test's pipe; nothing to recover
-		f.pipe = fp.io.Pipe.init;
-		if (f.live) {
-			doir.query.free(f.engine);
-			doir.core.strings.free(f.strings);
-			ecrs.context.free(f.store);
-			f.live = false;
+			if (descriptor.raw >= 0) cast(void) fp.io.close(descriptor); // a test's pipe; nothing to recover
+		fixture.pipe = fp.io.Pipe.init;
+		if (fixture.live) {
+			doir.query.free(fixture.engine);
+			doir.core.strings.free(fixture.strings);
+			ecrs.context.free(fixture.store);
+			fixture.live = false;
 		}
 	}
 }

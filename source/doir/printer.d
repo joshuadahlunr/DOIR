@@ -27,30 +27,25 @@
 /// ---
 module doir.printer;
 
-static import std.typecons;
-
+static import doir.core.components.ast;
+static import doir.core.components.source;
+static import doir.core.strings;
+static import doir.core.syntax.lexer;
+static import doir.core.syntax.parser;
+static import doir.core.syntax.tables;
+static import doir.engine.locations;
+static import doir.format;
+static import ecrs.context;
+static import ecrs.registry;
 static import fp.dynarray;
 static import fp.pointer;
-static import fp.testing;
-
-version(unittest) static import fp.testing;
 static import fp.string;
 static import fp.string.ascii;
 static import fp.string.numbers;
 static import fp.string.utf;
+static import std.typecons;
 
-static import ecrs.context;
-
-static import doir.core.components.ast;
-static import doir.core.components.source;
-static import doir.format;
-static import doir.core.strings;
-static import doir.engine.locations;
-static import doir.core.syntax.lexer;
-static import doir.core.syntax.parser;
-static import doir.core.syntax.tables;
-
-public import ecrs.registry : EntityId, invalidEntity;
+version(unittest) static import fp.testing;
 
 @nogc nothrow:
 
@@ -61,16 +56,16 @@ public import ecrs.registry : EntityId, invalidEntity;
 private bool lexesAs(const(char)[] text, doir.core.syntax.lexer.TokenKind kind) {
 	if (text.length == 0) return false;
 	auto cursor = doir.core.syntax.lexer.Cursor(text);
-	immutable t = doir.core.syntax.lexer.next(cursor);
-	return t.kind == kind && t.length == text.length;
+	immutable target = doir.core.syntax.lexer.next(cursor);
+	return target.kind == kind && target.length == text.length;
 }
 
 // Whether `escaped` decodes back to exactly `text`, or the check itself could not allocate.
 private bool decodesTo(const(char)[] escaped, const(char)[] text) {
-	char* decoded = null;
+	fp.string.String decoded;
 	scope(exit) fp.string.free(decoded);
-	bool refused;
-	return doir.core.syntax.parser.decodeString(escaped, &decoded, refused) is null && (refused || fp.string.slice(decoded) == text);
+	immutable result = doir.core.syntax.parser.decodeString(escaped, &decoded);
+	return result.error is null && (result.refused || fp.string.slice(decoded) == text);
 }
 
 // Whether `name` lexes as a plain `Identifier` that `doir.core.syntax.parser.nameOf` reads back as itself, so it needs no `%"..."`.
@@ -80,61 +75,78 @@ private bool isPlain(const(char)[] name) {
 		if (name.length < keyword.length || name[0 .. keyword.length] != keyword) continue;
 		size_t after = keyword.length;
 		if (after == name.length) return false;
-		bool valid;
-		immutable next = fp.string.utf.decode(name, after, valid);
-		if (!valid || !doir.core.syntax.lexer.isIdentifierContinue(next)) return false;
+		immutable next = fp.string.utf.decode(name, after);
+		if (!next.valid || !doir.core.syntax.lexer.isIdentifierContinue(next.codepoint)) return false;
 	}
 	size_t i = 0;
-	bool valid;
-	immutable first = fp.string.utf.decode(name, i, valid);
-	if (!valid || (first != '%' && !doir.core.syntax.lexer.isIdentifierStart(first))) return false;
+	immutable first = fp.string.utf.decode(name, i);
+	if (!first.valid || (first.codepoint != '%' && !doir.core.syntax.lexer.isIdentifierStart(first.codepoint))) return false;
 	while (i < name.length) {
-		immutable c = fp.string.utf.decode(name, i, valid);
-		if (!valid || (c != '.' && !doir.core.syntax.lexer.isIdentifierContinue(c))) return false;
+		immutable character = fp.string.utf.decode(name, i);
+		if (!character.valid || (character.codepoint != '.' && !doir.core.syntax.lexer.isIdentifierContinue(character.codepoint))) return false;
 	}
-	assert(lexesAs(name, doir.core.syntax.lexer.TokenKind.identifier), "doir.printer.isPlain: a plain name the lexer does not read as one identifier");
+	assert(lexesAs(name, doir.core.syntax.lexer.TokenKind.identifier), "a plain name the lexer does not read as one identifier");
 	return true;
 }
 
 // Appends `text` as `StringChar`s that decode back to exactly its bytes: well-formed printable UTF-8 as is, everything else escaped.
-private bool appendEscaped(ref char* out_, const(char)[] text) {
+private bool appendEscaped(ref fp.string.String out_, const(char)[] text) {
 	static immutable hex = "0123456789abcdef";
 	bool afterByte = false; // a `\x` escape is greedy, so a hex digit after one is escaped too
-	immutable begin = fp.string.length(out_);
+	immutable begin = fp.string.size(out_);
 	size_t i = 0;
 	while (i < text.length) {
 		immutable start = i;
-		bool valid;
-		immutable c = fp.string.utf.decode(text, i, valid);
-		assert(i > start && i <= text.length, "doir.printer.appendEscaped: decoding did not advance within the text");
-		if (!valid) { // `decode` consumed the one byte, which is escaped
-			immutable b = cast(ubyte) text[start];
-			if (!fp.string.append(out_, "\\x", hex[b >> 4 .. (b >> 4) + 1], hex[b & 15 .. (b & 15) + 1])) return false;
+		immutable decoded = fp.string.utf.decode(text, i);
+		assert(i > start, "decoding did not advance within the text");
+		assert(i <= text.length, "decoding did not advance within the text");
+		if (!decoded.valid) { // `decode` consumed the one byte, which is escaped
+			immutable second = cast(ubyte) text[start];
+			if (!fp.string.append(out_, "\\x", hex[second >> 4 .. (second >> 4) + 1], hex[second & 15 .. (second & 15) + 1])) return false;
 			afterByte = true;
 			continue;
 		}
+		immutable character = decoded.codepoint;
 		const(char)[] named = null;
-		switch (c) {
-			case '"': named = `\"`; break;
-			case '\\': named = `\\`; break;
-			case '\n': named = `\n`; break;
-			case '\t': named = `\t`; break;
-			case '\r': named = `\r`; break;
-			case '\a': named = `\a`; break;
-			case '\b': named = `\b`; break;
-			case '\f': named = `\f`; break;
-			case '\v': named = `\v`; break;
+		switch (character) {
+			case '"':
+				named = `\"`;
+				break;
+			case '\\':
+				named = `\\`;
+				break;
+			case '\n':
+				named = `\n`;
+				break;
+			case '\t':
+				named = `\t`;
+				break;
+			case '\r':
+				named = `\r`;
+				break;
+			case '\a':
+				named = `\a`;
+				break;
+			case '\b':
+				named = `\b`;
+				break;
+			case '\f':
+				named = `\f`;
+				break;
+			case '\v':
+				named = `\v`;
+				break;
 			default: break;
 		}
 		bool ok;
 		if (named !is null) ok = fp.string.concatenate(out_, named);
-		else if (c < 0x20 || c == 0x7F || (afterByte && c < 0x80 && fp.string.ascii.isHexDigit(cast(char) c)))
-			ok = fp.string.append(out_, "\\u00", hex[c >> 4 .. (c >> 4) + 1], hex[c & 15 .. (c & 15) + 1]);
+		else if (character < 0x20 || character == 0x7F || (afterByte && character < 0x80 && fp.string.ascii.isHexDigit(cast(char) character)))
+			ok = fp.string.append(out_, "\\u00", hex[character >> 4 .. (character >> 4) + 1], hex[character & 15 .. (character & 15) + 1]);
 		else ok = fp.string.concatenate(out_, text[start .. i]);
 		if (!ok) return false;
 		afterByte = false;
 	}
-	assert(decodesTo(fp.string.slice(out_)[begin .. $], text), "doir.printer.appendEscaped: the escaped text decodes to other bytes");
+	assert(decodesTo(fp.string.slice(out_)[begin .. $], text), "the escaped text decodes to other bytes");
 	return true;
 }
 
@@ -142,15 +154,15 @@ private bool appendEscaped(ref char* out_, const(char)[] text) {
 private enum string infinityLiteral = "1e999";
 
 // Appends `value`, not a NaN, as a `FloatConstant`: shortest decimal, a point added so it does not lex as an integer, `infinityLiteral` for infinity.
-private bool appendFloat(ref char* out_, double value) {
-	assert(value == value, "doir.printer.appendFloat: a NaN has no literal");
+private bool appendFloat(ref fp.string.String out_, double value) {
+	assert(value == value, "a NaN has no literal");
 	if (value == double.infinity || value == -double.infinity) return fp.string.append(out_, value < 0 ? "-" : "", infinityLiteral);
-	immutable start = fp.string.length(out_);
+	immutable start = fp.string.size(out_);
 	if (!fp.string.numbers.appendFloat(out_, value)) return false;
 	bool point = false;
-	foreach (c; fp.string.slice(out_)[start .. $]) point = point || c == '.' || c == 'e';
+	foreach (character; fp.string.slice(out_)[start .. $]) point = point || character == '.' || character == 'e';
 	if (!point && !fp.string.concatenate(out_, ".0")) return false;
-	assert(lexesAs(fp.string.slice(out_)[start .. $], doir.core.syntax.lexer.TokenKind.float_), "doir.printer.appendFloat: the spelling does not lex as a float");
+	assert(lexesAs(fp.string.slice(out_)[start .. $], doir.core.syntax.lexer.TokenKind.float_), "the spelling does not lex as a float");
 	return true;
 }
 
@@ -158,17 +170,20 @@ private bool appendFloat(ref char* out_, double value) {
 // --- printing ----------------------------------------------------------------
 
 // The printer chooses tokens and where lines end; `doir.format` lays them out, so the two agree on spacing and indentation.
+private enum size_t maxPrintDepth = 4096;
+
 private struct Printer {
 	const(ecrs.context.Context)* store;
 	const(doir.core.strings.Strings)* strings;
-	char* out_;
+	fp.string.String out_;
+	size_t depth;
 	bool attached; // the next token follows the last with no space, as a call's `(` follows its callee
 }
 
 // Starts a token: a space after the last one on its line, unless it is attached.
 private bool space(ref Printer printer) {
-	immutable n = fp.string.length(printer.out_);
-	immutable separate = n && printer.out_[n - 1] != '\n' && !printer.attached;
+	immutable count = fp.string.size(printer.out_);
+	immutable separate = count && printer.out_[count - 1] != '\n' && !printer.attached;
 	printer.attached = false;
 	return !separate || fp.string.append(printer.out_, ' ');
 }
@@ -187,13 +202,13 @@ private bool appendName(ref Printer printer, doir.core.strings.StringId name, bo
 }
 
 // A declaration's or parameter's own name, where a bare `_` spells none.
-private bool appendOwnName(ref Printer printer, EntityId e) {
-	auto name = ecrs.context.findComponent!(doir.core.components.ast.Name)(*printer.store, e);
+private bool appendOwnName(ref Printer printer, ecrs.registry.EntityId entity) {
+	auto name = ecrs.context.findComponent!(doir.core.components.ast.Name)(*printer.store, entity);
 	return name is null ? tokens(printer, "_") : appendName(printer, name.value, doir.core.strings.text(*printer.strings, name.value) == "_");
 }
 
 // The value of `typed`, a declaration or, if `parameter`, a parameter default, whose written type a NaN or an infinity's `N-Limits` call names.
-private bool appendConstant(ref Printer printer, EntityId typed, bool parameter, ref const doir.core.components.ast.ConstantVal value) {
+private bool appendConstant(ref Printer printer, ecrs.registry.EntityId typed, bool parameter, ref const doir.core.components.ast.ConstantVal value) {
 	if (!space(printer)) return false;
 	final switch (value.kind) {
 		case doir.core.components.ast.ConstantVal.Kind.integer:
@@ -212,26 +227,29 @@ private bool appendConstant(ref Printer printer, EntityId typed, bool parameter,
 }
 
 // A parameter's `deduced type` is the interned `deducedTypeName`, which only a parameter may spell bare (`D-Deduce`).
-private bool appendType(ref Printer printer, EntityId e, bool parameter, bool quote = false) {
-	if (auto lookup = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*printer.store, e)) {
+private bool appendType(ref Printer printer, ecrs.registry.EntityId entity, bool parameter, bool quote = false) {
+	if (auto lookup = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*printer.store, entity)) {
 		if (parameter && doir.core.strings.text(*printer.strings, lookup.name) == doir.core.components.ast.deducedTypeName) return tokens(printer, "deduced type");
 		return appendName(printer, lookup.name, quote);
 	}
-	auto typeOf = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*printer.store, e);
-	assert(typeOf !is null, "doir.printer: a typed declaration has neither LookupTypeOf nor an in-place TypeOf");
+	auto typeOf = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*printer.store, entity);
+	assert(typeOf !is null, "a typed declaration has neither LookupTypeOf nor an in-place TypeOf");
 	return appendFunctionType(printer, typeOf.type);
 }
 
 // bounded: doir.core.limits.maxNesting, the deepest function types a commit builds
 // `(a: T, b: U = 5) -> V`, from function type `functionType`'s parameters and return type (`R-Param`, `F-Default`).
-private bool appendFunctionType(ref Printer printer, EntityId functionType) {
+private bool appendFunctionType(ref Printer printer, ecrs.registry.EntityId functionType) {
+	if (printer.depth >= maxPrintDepth) return false;
+	++printer.depth;
+	scope(exit) --printer.depth;
 	if (!tokens(printer, "(")) return false;
-	foreach (i, parameter; fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(*printer.store, functionType).related)) {
+	foreach (i, entry; fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(*printer.store, functionType).related)) {
 		if (i && !tokens(printer, ",")) return false;
-		if (!appendOwnName(printer, parameter) || !tokens(printer, ":") || !appendType(printer, parameter, true)) return false;
-		if (auto constant = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*printer.store, parameter)) {
-			if (!tokens(printer, "=") || !appendConstant(printer, parameter, true, *constant)) return false;
-		} else if (auto value = ecrs.context.findComponent!(doir.core.components.ast.LookupValue)(*printer.store, parameter))
+		if (!appendOwnName(printer, entry) || !tokens(printer, ":") || !appendType(printer, entry, true)) return false;
+		if (auto constant = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*printer.store, entry)) {
+			if (!tokens(printer, "=") || !appendConstant(printer, entry, true, *constant)) return false;
+		} else if (auto value = ecrs.context.findComponent!(doir.core.components.ast.LookupValue)(*printer.store, entry))
 			if (!tokens(printer, "=") || !appendName(printer, value.name)) return false;
 	}
 	if (!tokens(printer, ")")) return false;
@@ -253,57 +271,62 @@ private bool appendAnnotation(ref Printer printer, ref const doir.core.component
 	return fp.string.concatenate(printer.out_, ">");
 }
 
-private bool appendBlock(ref Printer printer, EntityId block) {
-	foreach (e; fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*printer.store, block).related))
-		if (!appendDeclaration(printer, e)) return false;
+private bool appendBlock(ref Printer printer, ecrs.registry.EntityId block) {
+	if (printer.depth >= maxPrintDepth) return false;
+	++printer.depth;
+	scope(exit) --printer.depth;
+	foreach (entity; fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*printer.store, block).related))
+		if (!appendDeclaration(printer, entity)) return false;
+	return true;
+}
+
+private bool appendDeclarationValue(ref Printer printer, ecrs.registry.EntityId entity, uint set, const(doir.core.components.ast.Block)* block, const(doir.core.components.ast.LookupValue)* reference) {
+	auto store = printer.store;
+	if (block !is null) return tokens(printer, "= {\n") && appendBlock(printer, entity) && fp.string.concatenate(printer.out_, "}");
+	if (auto constant = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*store, entity))
+		return tokens(printer, "=") && appendConstant(printer, entity, false, *constant);
+	if (auto callee = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(*store, entity)) {
+		immutable prefix = set & doir.core.components.ast.Flags.Inline ? "inline" : set & doir.core.components.ast.Flags.Flatten ? "flatten" : set & doir.core.components.ast.Flags.Tail ? "tail" : "";
+		if (!tokens(printer, "=") || (prefix.length && !tokens(printer, prefix)) || !appendName(printer, callee.name)) return false;
+		printer.attached = true;
+		if (!tokens(printer, "(")) return false;
+		foreach (i, argument; fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.LookupFunctionInputs)(*store, entity).names))
+			if ((i && !tokens(printer, ",")) || !appendName(printer, argument)) return false;
+		return tokens(printer, ")");
+	}
+	if (reference !is null) return tokens(printer, "=") && appendName(printer, reference.name);
+	if (ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(*store, entity))
+		return tokens(printer, "=") && appendFunctionType(printer, entity);
 	return true;
 }
 
 // One `assignment` of `doir.peg`, the forms `doir.core.builders` documents, ended by a newline.
-private bool appendDeclaration(ref Printer printer, EntityId e) {
+private bool appendDeclaration(ref Printer printer, ecrs.registry.EntityId entity) {
 	auto store = printer.store;
-	auto flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, e);
+	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, entity);
 	immutable set = flags is null ? doir.core.components.ast.Flags.None : flags.flags;
 	if ((set & doir.core.components.ast.Flags.Export) && !tokens(printer, "export")) return false;
-	if (!appendOwnName(printer, e) || !tokens(printer, ":")) return false;
+	if (!appendOwnName(printer, entity) || !tokens(printer, ":")) return false;
 
-	auto block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, e);
-	auto alias_ = ecrs.context.findComponent!(doir.core.components.ast.LookupAlias)(*store, e);
-	auto reference = ecrs.context.findComponent!(doir.core.components.ast.LookupValue)(*store, e);
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, entity);
+	auto alias_ = ecrs.context.findComponent!(doir.core.components.ast.LookupAlias)(*store, entity);
+	auto reference = ecrs.context.findComponent!(doir.core.components.ast.LookupValue)(*store, entity);
 	bool ok;
 	if (set & doir.core.components.ast.Flags.Namespace) ok = tokens(printer, "namespace");
 	else if (alias_ !is null) ok = tokens(printer, "alias =") && appendName(printer, alias_.name);
 	else {
 		// The parser reads `type` and `namespace` before a block, and `alias` before a name, as other forms (`WF-Kind`).
 		bool quote = false;
-		if (auto lookup = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, e)) {
+		if (auto lookup = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, entity)) {
 			const typeName = doir.core.strings.text(*printer.strings, lookup.name);
-			immutable aggregate = ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(*store, e);
+			immutable aggregate = ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(*store, entity);
 			quote = (block !is null && !aggregate && (typeName == "type" || typeName == "namespace")) || (reference !is null && typeName == "alias");
 		}
-		ok = appendType(printer, e, false, quote);
+		ok = appendType(printer, entity, false, quote);
 	}
-	if (!ok) return false;
+	if (!ok || !appendDeclarationValue(printer, entity, set, block, reference)) return false;
 
-	if (block !is null) {
-		if (!tokens(printer, "= {\n") || !appendBlock(printer, e) || !fp.string.concatenate(printer.out_, "}")) return false;
-	} else if (auto constant = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*store, e)) {
-		if (!tokens(printer, "=") || !appendConstant(printer, e, false, *constant)) return false;
-	} else if (auto callee = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(*store, e)) {
-		immutable prefix = set & doir.core.components.ast.Flags.Inline ? "inline" : set & doir.core.components.ast.Flags.Flatten ? "flatten" : set & doir.core.components.ast.Flags.Tail ? "tail" : "";
-		if (!tokens(printer, "=") || (prefix.length && !tokens(printer, prefix)) || !appendName(printer, callee.name)) return false;
-		printer.attached = true;
-		if (!tokens(printer, "(")) return false;
-		foreach (i, argument; fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.LookupFunctionInputs)(*store, e).names.p))
-			if ((i && !tokens(printer, ",")) || !appendName(printer, argument)) return false;
-		if (!tokens(printer, ")")) return false;
-	} else if (reference !is null) {
-		if (!tokens(printer, "=") || !appendName(printer, reference.name)) return false;
-	} else if (ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(*store, e)) {
-		if (!tokens(printer, "=") || !appendFunctionType(printer, e)) return false;
-	}
-
-	if (auto annotation = ecrs.context.findComponent!(doir.core.components.source.SourceAnnotation)(*store, e))
+	if (auto annotation = ecrs.context.findComponent!(doir.core.components.source.SourceAnnotation)(*store, entity))
 		if (!appendAnnotation(printer, *annotation)) return false;
 	return fp.string.concatenate(printer.out_, "\n");
 }
@@ -312,6 +335,13 @@ private bool appendDeclaration(ref Printer printer, EntityId e) {
 /// Parsing the text back builds an equivalent store; see the module documentation for what it leaves out.
 ///
 /// Returns null if an allocation was refused.
+///
+/// Params:
+///   store = Input `store`.
+///   strings = Input `strings`.
+///   block = Input `block`.
+///
+/// Returns: Result of the operation.
 ///
 /// Examples:
 /// ---
@@ -330,12 +360,12 @@ private bool appendDeclaration(ref Printer printer, EntityId e) {
 /// scope(exit) fp.string.free(text);
 /// assert(fp.string.slice(text) == "math : namespace = {\n\tpi : std.f64\n}\n");
 /// ---
-std.typecons.Nullable!(char*) print(ref const ecrs.context.Context store, ref const doir.core.strings.Strings strings, EntityId block) {
-	auto printer = Printer(&store, &strings, null);
+std.typecons.Nullable!(fp.string.String) print(ref const ecrs.context.Context store, ref const doir.core.strings.Strings strings, ecrs.registry.EntityId block) {
+	auto printer = Printer(&store, &strings);
 	scope(exit) fp.string.free(printer.out_);
 	doir.format.Formatted layout;
 	scope(exit) doir.format.free(layout);
-	char* out_ = null;
+	fp.string.String out_;
 	if (!appendBlock(printer, block) || !doir.format.format(fp.string.slice(printer.out_), 0, layout) || !doir.format.apply(fp.string.slice(printer.out_), layout, out_)) {
 		fp.string.free(out_);
 		return typeof(return).init;
@@ -345,42 +375,57 @@ std.typecons.Nullable!(char*) print(ref const ecrs.context.Context store, ref co
 
 
 version(unittest) {
-	static import fp.pointer;
 	static import doir.core.builders;
+	static import doir.core.testing;
 	static import doir.query;
 	static import doir.source;
-	static import doir.core.testing;
+	static import fp.pointer;
 
 	// Commits `text` as a new file and prints its root, which it sets `root` to.
-	private char* reprint(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const(char)[] path, const(char)[] text, out EntityId root) {
+	private fp.string.String reprint(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const(char)[] path, const(char)[] text, out ecrs.registry.EntityId root) {
 		immutable file = doir.source.addFile(engine, strings, path);
-		assert(file != invalidEntity && doir.source.commit(engine, strings, file, text) == 0);
+		assert(file != ecrs.registry.invalidEntity, "file != ecrs.registry.invalidEntity");
+		assert(doir.source.commit(engine, strings, file, text) == 0, "doir.source.commit(engine, strings, file, text) == 0");
 		root = doir.source.rootOf(engine, file);
 		return print(*engine.store, strings, root).get;
 	}
 }
 
-unittest { // spelling: plain names, escapes, floats
-	assert(isPlain("std.u8") && isPlain("%x") && isPlain("α") && isPlain("exported") && isPlain("_x") && isPlain("_"));
-	assert(!isPlain("") && !isPlain("a b") && !isPlain("1x") && !isPlain("export") && !isPlain("export.x") && !isPlain(".x") && !isPlain("\xC3"));
+@system unittest { // spelling: plain names, escapes, floats
+	assert(isPlain("std.u8"), "isPlain(\"std.u8\")");
+	assert(isPlain("%x"), "isPlain(\"%x\")");
+	assert(isPlain("α"), "isPlain(\"α\")");
+	assert(isPlain("exported"), "isPlain(\"exported\")");
+	assert(isPlain("_x"), "isPlain(\"_x\")");
+	assert(isPlain("_"), "isPlain(\"_\")");
+	assert(!isPlain(""), "!isPlain(\"\")");
+	assert(!isPlain("a b"), "!isPlain(\"a b\")");
+	assert(!isPlain("1x"), "!isPlain(\"1x\")");
+	assert(!isPlain("export"), "!isPlain(\"export\")");
+	assert(!isPlain("export.x"), "!isPlain(\"export.x\")");
+	assert(!isPlain(".x"), "!isPlain(\".x\")");
+	assert(!isPlain("\xC3"), "!isPlain(\"\\xC3\")");
 
-	char* s = null;
-	scope(exit) fp.string.free(s);
-	assert(appendEscaped(s, "a\"\\\n\x01é\x80A\x80g\t\r\a\b\f\v"));
-	assert(fp.string.slice(s) == `a\"\\\n\u0001é\x80\u0041\x80g\t\r\a\b\f\v`);
+	fp.string.String state;
+	scope(exit) fp.string.free(state);
+	assert(appendEscaped(state, "a\"\\\n\x01é\x80A\x80g\t\r\a\b\f\v"), "appendEscaped(s, \"a\\\"\\\\\\n\\x01é\\x80A\\x80g\\t\\r\\a\\b\\f\\v\")");
+	assert(fp.string.slice(state) == `a\"\\\n\u0001é\x80\u0041\x80g\t\r\a\b\f\v`, "fp.string.slice(s) == `a\\\"\\\\\\n\\u0001é\\x80\\u0041\\x80g\\t\\r\\...");
 
-	char* f = null;
-	scope(exit) fp.string.free(f);
-	assert(appendFloat(f, 2.5) && appendFloat(f, 3) && appendFloat(f, 0.1) && appendFloat(f, 1e-300));
-	assert(fp.string.slice(f) == "2.53.00.11e-300");
+	fp.string.String fileEntity;
+	scope(exit) fp.string.free(fileEntity);
+	assert(appendFloat(fileEntity, 2.5), "appendFloat(f, 2.5)");
+	assert(appendFloat(fileEntity, 3), "appendFloat(f, 3)");
+	assert(appendFloat(fileEntity, 0.1), "appendFloat(f, 0.1)");
+	assert(appendFloat(fileEntity, 1e-300), "appendFloat(f, 1e-300)");
+	assert(fp.string.slice(fileEntity) == "2.53.00.11e-300", "fp.string.slice(f) == \"2.53.00.11e-300\"");
 	// An infinity prints as a literal, not as `inf`, which lexes as a name, and reads back as itself.
-	fp.string.free(f);
-	f = null;
-	assert(appendFloat(f, double.infinity) && fp.string.slice(f) == infinityLiteral);
-	assert(fp.string.numbers.parseFloat(fp.string.slice(f)).get.value == double.infinity);
+	fp.string.free(fileEntity);
+	assert(appendFloat(fileEntity, double.infinity), "appendFloat(f, double.infinity)");
+	assert(fp.string.slice(fileEntity) == infinityLiteral, "fp.string.slice(f) == infinityLiteral");
+	assert(fp.string.numbers.parseFloat(fp.string.slice(fileEntity)).get.value == double.infinity, "fp.string.numbers.parseFloat(fp.string.slice(f)).get.valu...");
 }
 
-unittest { // every declaration form prints as written and reparses to the same text
+@system unittest { // every declaration form prints as written and reparses to the same text
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
 	auto engine = doir.query.create(store);
@@ -416,41 +461,44 @@ unittest { // every declaration form prints as written and reparses to the same 
 		~ "%\"a b\" : %\"type\" = {\n}\n%\"_\" : %\"alias\" = q\n%\"export.x\" : %\"deduced type\" = namespace\n"
 		~ "empty : () = flatten g()\n";
 
-	EntityId a, b;
-	auto first = reprint(engine, strings, "a.doir", source, a);
+	ecrs.registry.EntityId firstRoot, secondRoot;
+	auto first = reprint(engine, strings, "a.doir", source, firstRoot);
 	scope(exit) fp.string.free(first);
-	assert(fp.string.slice(first) == expected);
-	auto second = reprint(engine, strings, "b.doir", fp.string.slice(first), b);
+	assert(fp.string.slice(first) == expected, "fp.string.slice(first) == expected");
+	auto second = reprint(engine, strings, "b.doir", fp.string.slice(first), secondRoot);
 	scope(exit) fp.string.free(second);
-	assert(fp.string.slice(second) == expected);
+	assert(fp.string.slice(second) == expected, "fp.string.slice(second) == expected");
 
 	// The reparse built the same entities, not just the same text: `%"type"` stayed a block, `%"alias"` a reference, bytes and floats kept their values.
-	const reparsed = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(store, b).related);
-	assert(reparsed.length == 22);
-	assert(ecrs.context.getComponent!(doir.core.components.ast.ConstantVal)(store, reparsed[3]).floatValue == 1e-300);
-	assert(!ecrs.context.hasComponent!(doir.core.components.ast.ConstantVal)(store, reparsed[4]) && ecrs.context.hasComponent!(doir.core.components.ast.LookupCall)(store, reparsed[4]));
-	assert(ecrs.context.getComponent!(doir.core.components.ast.ConstantVal)(store, reparsed[5]).kind == doir.core.components.ast.ConstantVal.Kind.negativeInteger);
-	assert(ecrs.context.getComponent!(doir.core.components.ast.ConstantVal)(store, reparsed[6]).floatValue == -2.5);
-	assert(doir.core.strings.text(strings, ecrs.context.getComponent!(doir.core.components.ast.ConstantVal)(store, reparsed[7]).bytesValue) == "a\tb\x80Aé\"");
-	assert(ecrs.context.getComponent!(doir.core.components.ast.Flags)(store, reparsed[0]).flags == (doir.core.components.ast.Flags.Comptime | doir.core.components.ast.Flags.Export));
-	assert(ecrs.context.hasComponent!(doir.core.components.ast.Block)(store, reparsed[18]) && !ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(store, reparsed[18]));
-	assert(ecrs.context.hasComponent!(doir.core.components.ast.LookupValue)(store, reparsed[19]) && !ecrs.context.hasComponent!(doir.core.components.ast.LookupAlias)(store, reparsed[19]));
-	assert(doir.core.strings.text(strings, ecrs.context.getComponent!(doir.core.components.ast.Name)(store, reparsed[19]).value) == "_");
+	const reparsed = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(store, secondRoot).related);
+	assert(reparsed.length == 22, "reparsed.length == 22");
+	assert(ecrs.context.getComponent!(doir.core.components.ast.ConstantVal)(store, reparsed[3]).floatValue == 1e-300, "ecrs.context.getComponent!(doir.core.components.ast.Const...");
+	assert(!ecrs.context.hasComponent!(doir.core.components.ast.ConstantVal)(store, reparsed[4]), "!ecrs.context.hasComponent!(doir.core.components.ast.Cons...");
+	assert(ecrs.context.hasComponent!(doir.core.components.ast.LookupCall)(store, reparsed[4]), "ecrs.context.hasComponent!(doir.core.components.ast.Looku...");
+	assert(ecrs.context.getComponent!(doir.core.components.ast.ConstantVal)(store, reparsed[5]).kind == doir.core.components.ast.ConstantVal.Kind.negativeInteger, "ecrs.context.getComponent!(doir.core.components.ast.Const...");
+	assert(ecrs.context.getComponent!(doir.core.components.ast.ConstantVal)(store, reparsed[6]).floatValue == -2.5, "ecrs.context.getComponent!(doir.core.components.ast.Const...");
+	assert(doir.core.strings.text(strings, ecrs.context.getComponent!(doir.core.components.ast.ConstantVal)(store, reparsed[7]).bytesValue) == "a\tb\x80Aé\"", "doir.core.strings.text(strings, ecrs.context.getComponent...");
+	assert(ecrs.context.getComponent!(doir.core.components.ast.Flags)(store, reparsed[0]).flags == (doir.core.components.ast.Flags.Comptime | doir.core.components.ast.Flags.Export), "ecrs.context.getComponent!(doir.core.components.ast.Flags...");
+	assert(ecrs.context.hasComponent!(doir.core.components.ast.Block)(store, reparsed[18]), "ecrs.context.hasComponent!(doir.core.components.ast.Block...");
+	assert(!ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(store, reparsed[18]), "!ecrs.context.hasComponent!(doir.core.components.ast.Type...");
+	assert(ecrs.context.hasComponent!(doir.core.components.ast.LookupValue)(store, reparsed[19]), "ecrs.context.hasComponent!(doir.core.components.ast.Looku...");
+	assert(!ecrs.context.hasComponent!(doir.core.components.ast.LookupAlias)(store, reparsed[19]), "!ecrs.context.hasComponent!(doir.core.components.ast.Look...");
+	assert(doir.core.strings.text(strings, ecrs.context.getComponent!(doir.core.components.ast.Name)(store, reparsed[19]).value) == "_", "doir.core.strings.text(strings, ecrs.context.getComponent...");
 
 	// A refused allocation returns null and leaves no text.
-	for (size_t n = 0;; ++n) {
-		assert(n < 1000);
-		auto previous = fp.testing.limitAllocations(n);
-		auto printed = print(store, strings, a);
+	for (size_t count = 0;; ++count) {
+		assert(count < 1000, "n < 1000");
+		auto previous = fp.testing.limitAllocations(count);
+		auto printed = print(store, strings, firstRoot);
 		fp.testing.restoreAllocator(previous);
 		if (printed.isNull) continue;
 		scope(exit) fp.string.free(printed.get);
-		assert(fp.string.slice(printed.get) == expected);
+		assert(fp.string.slice(printed.get) == expected, "fp.string.slice(printed.get) == expected");
 		break;
 	}
 }
 
-unittest { // a NaN, which no literal spells, prints as the N-Limits call on its declaration's type and reparses as that call
+@system unittest { // a NaN, which no literal spells, prints as the N-Limits call on its declaration's type and reparses as that call
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
 	auto engine = doir.query.create(store);
@@ -460,19 +508,21 @@ unittest { // a NaN, which no literal spells, prints as the N-Limits call on its
 
 	auto root = doir.core.builders.createRoot(store);
 	immutable f64 = doir.core.strings.intern(strings, "f64");
-	assert(doir.core.builders.pushConstant(root, doir.core.strings.intern(strings, "nan"), f64, doir.core.components.ast.ConstantVal.float_(double.nan)) != invalidEntity);
+	assert(doir.core.builders.pushConstant(root, doir.core.strings.intern(strings, "nan"), f64, doir.core.components.ast.floatConstant(double.nan)) != ecrs.registry.invalidEntity, "doir.core.builders.pushConstant(root, doir.core.strings.i...");
 	immutable function_ = doir.core.builders.pushFunctionType(root, doir.core.strings.intern(strings, "g"), doir.core.strings.intern(strings, "type"));
 	immutable parameter = doir.core.builders.pushParameter(store, function_, doir.core.strings.intern(strings, "x"), f64);
-	assert(function_ != invalidEntity && parameter != invalidEntity && doir.core.builders.setDefault(store, parameter, doir.core.components.ast.ConstantVal.float_(double.nan)));
+	assert(function_ != ecrs.registry.invalidEntity, "function_ != ecrs.registry.invalidEntity");
+	assert(parameter != ecrs.registry.invalidEntity, "parameter != ecrs.registry.invalidEntity");
+	assert(doir.core.builders.setDefault(store, parameter, doir.core.components.ast.floatConstant(double.nan)), "doir.core.builders.setDefault(store, parameter, doir.core...");
 	auto text = print(store, strings, root.block).get;
 	scope(exit) fp.string.free(text);
 	// A parameter default cannot be a call, so that NaN has no spelling that parses.
-	assert(fp.string.slice(text) == "nan : f64 = std.numbers.not_a_number(f64)\ng : type = (x: f64 = std.numbers.not_a_number(f64))\n");
+	assert(fp.string.slice(text) == "nan : f64 = std.numbers.not_a_number(f64)\ng : type = (x: f64 = std.numbers.not_a_number(f64))\n", "fp.string.slice(text) == \"nan : f64 = std.numbers.not_a_n...");
 
-	EntityId reparsedRoot;
+	ecrs.registry.EntityId reparsedRoot;
 	auto again = reprint(engine, strings, "nan.doir", "nan : f64 = std.numbers.not_a_number(f64)\n", reparsedRoot);
 	scope(exit) fp.string.free(again);
-	assert(fp.string.slice(again) == "nan : f64 = std.numbers.not_a_number(f64)\n");
+	assert(fp.string.slice(again) == "nan : f64 = std.numbers.not_a_number(f64)\n", "fp.string.slice(again) == \"nan : f64 = std.numbers.not_a_...");
 	immutable call = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, reparsedRoot).related[0];
-	assert(doir.core.strings.text(strings, ecrs.context.getComponent!(doir.core.components.ast.LookupCall)(store, call).name) == "std.numbers.not_a_number");
+	assert(doir.core.strings.text(strings, ecrs.context.getComponent!(doir.core.components.ast.LookupCall)(store, call).name) == "std.numbers.not_a_number", "doir.core.strings.text(strings, ecrs.context.getComponent...");
 }

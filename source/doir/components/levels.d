@@ -12,8 +12,7 @@
 module doir.components.levels;
 
 static import doir.query;
-
-public import ecrs.registry : EntityId, invalidEntity;
+static import ecrs.registry;
 
 @nogc nothrow:
 
@@ -26,8 +25,8 @@ struct Rank {
 }
 
 /// Builds the entities of `file` for `level` through `createEntity` and `produce`, and runs its comptime, inside the import query.
-/// Returns its root block, or `invalidEntity` if it cannot be evaluated, having reported why.
-alias EvaluateFunction = EntityId function(ref doir.query.QueryEngine engine, EntityId file, EntityId level) @nogc nothrow;
+/// Returns its root block, or `ecrs.registry.invalidEntity` if it cannot be evaluated, having reported why.
+alias EvaluateFunction = ecrs.registry.EntityId function(ref doir.query.QueryEngine engine, ecrs.registry.EntityId file, ecrs.registry.EntityId level) @nogc nothrow;
 
 /// How a level evaluates a file it imports: its parse and its comptime.
 /// An input on the level entity, set when the tower is built.

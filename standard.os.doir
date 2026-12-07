@@ -61,8 +61,8 @@ os : namespace = {
 		// `permissions` are the POSIX mode bits (0o644, say), used only with `flags.create`; an operating system without them ignores them.
 		open_t : type = (path: std.c_string, flags: std.pointer_sized, permissions: std.pointer_sized) -> result
 		handle_t : type = (h: handle) -> result
-		// Moves up to `length` bytes between the file and `buffer`, and returns how many moved; 0 from `read` is the end of the file.
-		transfer_t : type = (h: handle, buffer: std.byte_pointer, length: std.pointer_sized) -> result
+		// Moves up to `size` bytes between the file and `buffer`, and returns how many moved; 0 from `read` is the end of the file.
+		transfer_t : type = (h: handle, buffer: std.byte_pointer, size: std.pointer_sized) -> result
 		// Returns the new position, in bytes from the start of the file.
 		seek_t : type = (h: handle, offset: std.pointer_difference, origin: std.pointer_sized) -> result
 		path_t : type = (path: std.c_string) -> result
@@ -92,17 +92,17 @@ os : namespace = {
 		// Replaces `to` if it exists.
 		export rename : rename_t
 
-		// Writes all `length` bytes, retrying a write that was interrupted; returns how many were written, fewer only if a write wrote none.
+		// Writes all `size` bytes, retrying a write that was interrupted; returns how many were written, fewer only if a write wrote none.
 		export write_all : transfer_t // Emulated over `files.write` (rule I-Extern).
 		// Reads until `buffer` is full or the file ends, retrying a read that was interrupted; returns how many bytes were read.
 		export read_all : transfer_t // Emulated over `files.read` (rule I-Extern).
-		// The file's length in bytes, leaving its position where it was.
+		// The file's size in bytes, leaving its position where it was.
 		export size : handle_t // Emulated over `files.seek` (rule I-Extern).
 		// Writes the zero-terminated `message` to `standard_output`, without adding a newline.
 		export print : print_t // Emulated over `files.standard_output` and `files.write_all` (rule I-Extern).
 	}
 
-	// The calls that copy a name into the caller's `buffer` return the name's length, and add a zero byte only when the length is below `capacity`, so a result of at least `capacity` asks for a larger buffer.
+	// The calls that copy a name into the caller's `buffer` return the name's size, and add a zero byte only when the size is below `capacity`, so a result of at least `capacity` asks for a larger buffer.
 	directories : namespace = {
 		create_t : type = (path: std.c_string, permissions: std.pointer_sized) -> result
 		path_t : type = (path: std.c_string) -> result
@@ -160,18 +160,18 @@ os : namespace = {
 		}
 
 		page_size_t : type = () -> std.pointer_sized
-		map_t : type = (length: std.pointer_sized, protection: std.pointer_sized) -> std.byte_pointer
-		range_t : type = (address: std.byte_pointer, length: std.pointer_sized) -> result
-		protect_t : type = (address: std.byte_pointer, length: std.pointer_sized, protection: std.pointer_sized) -> result
+		map_t : type = (size: std.pointer_sized, protection: std.pointer_sized) -> std.byte_pointer
+		range_t : type = (address: std.byte_pointer, size: std.pointer_sized) -> result
+		protect_t : type = (address: std.byte_pointer, size: std.pointer_sized, protection: std.pointer_sized) -> result
 		_ : type = std.types.never_comptime(page_size_t)
 		_ : type = std.types.never_comptime(map_t)
 		_ : type = std.types.never_comptime(range_t)
 		_ : type = std.types.never_comptime(protect_t)
 
 		export page_size : page_size_t
-		// Zeroed pages, `length` rounded up to whole pages; null when refused, like `heap.allocate`.
+		// Zeroed pages, `size` rounded up to whole pages; null when refused, like `heap.allocate`.
 		export map : map_t
-		// Releases pages `map` returned; `address` and `length` are those it was given.
+		// Releases pages `map` returned; `address` and `size` are those it was given.
 		export unmap : range_t
 		export protect : protect_t
 	}
@@ -262,9 +262,9 @@ os : namespace = {
 
 	// Software bodies for the prototypes above that are written over others, each taking its prototype's symbol (rules I-Extern, M-SymbolName), as `standard.emulated.doir` does.
 	emulated : namespace = {
-		// The body of `write_all` (`writing` true) and `read_all`: transfers until `length` bytes have moved, a call moves none, or one fails other than by being interrupted.
+		// The body of `write_all` (`writing` true) and `read_all`: transfers until `size` bytes have moved, a call moves none, or one fails other than by being interrupted.
 		// `writing` is comptime, so the `std.if` choosing the call folds (rule C-Splice).
-		repeat_t : type = (writing: std.u1, h: handle, buffer: std.byte_pointer, length: std.pointer_sized) -> result
+		repeat_t : type = (writing: std.u1, h: handle, buffer: std.byte_pointer, size: std.pointer_sized) -> result
 		_ : type = std.functions.always_inline(repeat_t)
 		repeat : repeat_t = {
 			zero : std.pointer_sized = 0
@@ -285,7 +285,7 @@ os : namespace = {
 			_ : std.u1 = std.pointers.store(done_cell, not_done_runtime)
 			more : block = {
 				moved : std.pointer_sized = std.pointers.load(moved_cell)
-				short : std.u1 = std.is_less(moved, length)
+				short : std.u1 = std.is_less(moved, size)
 				stopped : std.u1 = std.pointers.load(done_cell)
 				running : std.u1 = std.logical_not(stopped)
 				going : std.u1 = std.logical_and(short, running)
@@ -295,7 +295,7 @@ os : namespace = {
 				moved : std.pointer_sized = std.pointers.load(moved_cell)
 				moved_signed : std.pointer_difference = std.reinterpret_bits(moved)
 				at : std.byte_pointer = std.pointers.offset(buffer, moved_signed)
-				left : std.pointer_sized = std.subtract(length, moved)
+				left : std.pointer_sized = std.subtract(size, moved)
 				write_some : block = {
 					written : result = files.write(h, at, left)
 					_ : _ = std.block_result(written)
@@ -341,7 +341,7 @@ os : namespace = {
 
 		write_all : files.transfer_t = {
 			writing : std.u1 = std.true
-			out : result = repeat(writing, h, buffer, length)
+			out : result = repeat(writing, h, buffer, size)
 			_ : _ = std.return(out)
 		}
 		write_all_symbol : std.c_string = "std.os.files.write_all"
@@ -349,13 +349,13 @@ os : namespace = {
 
 		read_all : files.transfer_t = {
 			writing : std.u1 = std.false
-			out : result = repeat(writing, h, buffer, length)
+			out : result = repeat(writing, h, buffer, size)
 			_ : _ = std.return(out)
 		}
 		read_all_symbol : std.c_string = "std.os.files.read_all"
 		_ : _ = std.functions.set_symbol_name(read_all, read_all_symbol)
 
-		// Seeks to the current position to learn it, to the end to learn the length, then back.
+		// Seeks to the current position to learn it, to the end to learn the size, then back.
 		size : files.handle_t = {
 			zero : std.pointer_difference = 0
 			zero_runtime : std.pointer_difference = std.comptime_to_runtime(zero)
@@ -366,12 +366,12 @@ os : namespace = {
 			lost : std.u1 = std.is_negative(here)
 			report_here : block = { _ : _ = std.block_result(here) ; }
 			measure : block = {
-				length : result = files.seek(h, zero_runtime, end_runtime)
+				size : result = files.seek(h, zero_runtime, end_runtime)
 				restored : result = files.seek(h, here, start_runtime)
 				restore_failed : std.u1 = std.is_negative(restored)
 				report_restore : block = { _ : _ = std.block_result(restored) ; }
-				report_length : block = { _ : _ = std.block_result(length) ; }
-				answer : result = std.if(restore_failed, report_restore, report_length)
+				report_size : block = { _ : _ = std.block_result(size) ; }
+				answer : result = std.if(restore_failed, report_restore, report_size)
 				_ : _ = std.block_result(answer)
 			}
 			out : result = std.if(lost, report_here, measure)
@@ -388,28 +388,28 @@ os : namespace = {
 			one_runtime : std.pointer_sized = std.comptime_to_runtime(one)
 			nothing_counted : std.pointer_sized = 0
 			nothing_counted_runtime : std.pointer_sized = std.comptime_to_runtime(nothing_counted)
-			length_cell : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
-			_ : std.pointer_sized = std.pointers.store(length_cell, nothing_counted_runtime)
+			size_cell : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(size_cell, nothing_counted_runtime)
 			more : block = {
-				length : std.pointer_sized = std.pointers.load(length_cell)
-				at : std.byte_pointer = std.pointers.element_pointer(message, length)
+				size : std.pointer_sized = std.pointers.load(size_cell)
+				at : std.byte_pointer = std.pointers.element_pointer(message, size)
 				character : std.byte = std.pointers.load(at)
 				going : std.u1 = std.is_not_equal(character, zero_runtime)
 				_ : _ = std.block_result(going)
 			}
 			count : block = {
-				length : std.pointer_sized = std.pointers.load(length_cell)
-				longer : std.pointer_sized = std.add(length, one_runtime)
-				_ : std.pointer_sized = std.pointers.store(length_cell, longer)
+				size : std.pointer_sized = std.pointers.load(size_cell)
+				longer : std.pointer_sized = std.add(size, one_runtime)
+				_ : std.pointer_sized = std.pointers.store(size_cell, longer)
 				_ : _ = std.block_result(std.nothing)
 			}
 			_ : void = std.while(more, count)
-			length : std.pointer_sized = std.pointers.load(length_cell)
+			size : std.pointer_sized = std.pointers.load(size_cell)
 			output : result = files.standard_output()
 			bad_output : std.u1 = std.is_negative(output)
 			report_bad : block = { _ : _ = std.block_result(output) ; }
 			write_message : block = {
-				written : result = files.write_all(output, message, length)
+				written : result = files.write_all(output, message, size)
 				_ : _ = std.block_result(written)
 			}
 			out : result = std.if(bad_output, report_bad, write_message)

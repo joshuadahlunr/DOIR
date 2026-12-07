@@ -1,6 +1,6 @@
 """Writes the VS Code extension's TextMate grammar, the highlighting a .doir file gets before the language server's semantic tokens arrive (roadmap.md Phase 3), with its keywords read from doir.peg so the two cannot drift.
 
-	uv run tools/gen_textmate.py [output]    # default editors/vscode/syntaxes/doir.tmLanguage.json
+Usage: uv run tools/gen_textmate.py [output]    # default editors/vscode/syntaxes/doir.tmLanguage.json
 """
 
 import json

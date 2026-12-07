@@ -11,16 +11,15 @@
 /// auto store = ecrs.context.create();
 /// scope(exit) ecrs.context.free(store);
 /// auto root = doir.core.builders.createRoot(store);
-/// immutable x = doir.core.builders.pushDeclaration(root, doir.core.strings.StringId(1));
+/// immutable declaration = doir.core.builders.pushDeclaration(root, doir.core.strings.StringId(1));
 /// auto evaluation = doir.core.evaluation.Evaluation(&store);
 /// scope(exit) doir.core.evaluation.free(evaluation);
-/// assert(evaluate(evaluation, x, null));
+/// assert(evaluate(evaluation, declaration, null));
 /// ---
 module doir.core.semantics;
 
-static import ecrs.context;
-
 static import doir.core.bootstrap;
+static import doir.core.components.ast;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.positions;
@@ -28,9 +27,8 @@ static import doir.core.profile;
 static import doir.core.resolution;
 static import doir.core.types;
 static import doir.core.typing;
-static import doir.core.components.ast;
-
-public import ecrs.registry : EntityId, invalidEntity;
+static import ecrs.context;
+static import ecrs.registry;
 
 @nogc nothrow:
 
@@ -38,8 +36,8 @@ public import ecrs.registry : EntityId, invalidEntity;
 /// The parser decides `I-Language`, since no frontend is registered; resolution decides the rules of names, aliases and pastes.
 static immutable string[] decidedTags = ["I-Language", "R-Unqual", "R-Qual", "R-Param", "R-Merge", "A-Res", "WF-Unique", "I-Paste", "Q-Cycle", "TF-Self", "V-Literal", "S-Assign", "S-Numeric", "TF-Construct", "D-Deduce", "D-Return", "D-Assert", "F-Default", "P-Core"];
 
-// Whether `declaration` means no more than its resolved names and folded types say: a namespace, a type, an alias, a function type, a prototype or a field.
-private bool decidedByResolution(ref doir.core.evaluation.Evaluation evaluation, EntityId declaration) {
+// Whether `declaration` needs no further evaluation beyond resolution and typing (namespace, type, alias, prototype, or field).
+private bool decidedByResolution(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration) {
 	auto store = evaluation.store;
 	immutable flags = doir.core.types.flagsAt(evaluation, declaration, doir.core.positions.end);
 	if ((flags & doir.core.components.ast.Flags.Namespace) != 0 || ecrs.context.hasComponent!(doir.core.components.ast.LookupAlias)(*store, declaration)) return true;
@@ -54,7 +52,7 @@ private bool decidedByResolution(ref doir.core.evaluation.Evaluation evaluation,
 }
 
 // What a declaration means; false if that cannot be worked out, reported.
-private bool evaluateDeclaration(ref doir.core.evaluation.Evaluation evaluation, EntityId declaration, doir.core.evaluation.ReadLog* log) {
+private bool evaluateDeclaration(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, doir.core.evaluation.ReadLog* log) {
 	if (!doir.core.resolution.resolveDeclaration(evaluation, declaration, log) || !doir.core.bootstrap.reserveBuiltinType(evaluation, declaration)) return false;
 	if (!doir.core.profile.allowed(evaluation, declaration)) return false;
 	final switch (doir.core.bootstrap.fold(evaluation, declaration, log)) {
@@ -97,6 +95,12 @@ private bool evaluateDeclaration(ref doir.core.evaluation.Evaluation evaluation,
 /// The entities it reads go into `log` unless it is null.
 /// Returns false if it has no meaning, reported in `evaluation.diagnostics`, or if an allocation was refused, which sets `evaluation.refused`.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   declaration = The declaration entity id.
+///   log = Optional read log for dependency tracking, or null.
+///
+/// Returns: True on success, or false on failure or allocation refusal.
 /// Examples:
 /// ---
 /// static import ecrs.context;
@@ -107,18 +111,42 @@ private bool evaluateDeclaration(ref doir.core.evaluation.Evaluation evaluation,
 /// scope(exit) doir.core.evaluation.free(evaluation);
 /// doir.core.evaluation.ReadLog log;
 /// scope(exit) doir.core.evaluation.free(log);
-/// immutable e = ecrs.context.addEntity(store);
-/// assert(evaluate(evaluation, e, &log) && log.entities[0] == e);
+/// immutable entity = ecrs.context.addEntity(store);
+/// assert(evaluate(evaluation, entity, &log));
+/// assert(log.entities[0] == entity);
 /// ---
-bool evaluate(ref doir.core.evaluation.Evaluation evaluation, EntityId declaration, doir.core.evaluation.ReadLog* log) {
+bool evaluate(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, doir.core.evaluation.ReadLog* log) {
 	final switch (doir.core.evaluation.begin(evaluation, declaration, doir.core.evaluation.Question.value)) {
 		case doir.core.evaluation.Begun.answered: return true;
 		case doir.core.evaluation.Begun.failed: return false;
 		case doir.core.evaluation.Begun.started: break;
 	}
 	immutable answered = doir.core.evaluation.read(evaluation, log, declaration) && evaluateDeclaration(evaluation, declaration, log);
-	doir.core.evaluation.end(evaluation, declaration, doir.core.evaluation.Question.value, answered);
+	doir.core.evaluation.end(evaluation, declaration, doir.core.evaluation.Question.value, answered ? doir.core.evaluation.Answer.answered : doir.core.evaluation.Answer.failed);
 	// A type's layout is asked once it is answered, so one containing itself is a Q-Cycle of layouts, not of values (S-Field).
 	if (answered && doir.core.types.shapeOf(*evaluation.store, declaration) == doir.core.types.Shape.aggregate) return !doir.core.types.layoutOf(evaluation, declaration).isNull;
 	return answered;
+}
+
+@system unittest {
+	static import doir.core.parse;
+	static import doir.core.strings;
+	static import fp.dynarray;
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	doir.core.positions.Positions positions;
+	scope(exit) doir.core.positions.free(positions);
+	immutable root = doir.core.parse.parse(store, strings, positions, "w : u64 = 8\nu8 : type = compiler.base_type(w, w)\nx : u8 = 42\n").get.root;
+	immutable builtin = doir.core.parse.parse(store, strings, positions, "type : type = {}\nu64 : type\ncompiler : namespace = {\n\tbase_type : (s: u64, a: u64) -> type\n}\n").get.root;
+	immutable u64Entity = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, builtin).related[1];
+	*ecrs.context.addComponent!(doir.core.components.ast.TypeDefinition)(store, u64Entity) = doir.core.components.ast.TypeDefinition(64, 64);
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
+	scope(exit) doir.core.evaluation.free(evaluation);
+	assert(doir.core.evaluation.addLevel(evaluation, root), "program level adds");
+	assert(doir.core.evaluation.addLevel(evaluation, builtin), "builtin level adds");
+	assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => evaluate(state, declaration, null))(evaluation, builtin), "builtin level evaluates");
+	assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => evaluate(state, declaration, null))(evaluation, root), "program level evaluates");
+	assert(fp.dynarray.size(evaluation.diagnostics) == 0, "valid program produces no diagnostics");
 }

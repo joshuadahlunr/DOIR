@@ -11,31 +11,30 @@
 ///     doir --bench file.doir [n]    time n one-line edits to the file (200 by default), committed whole and as edits, and the checks before and after them (`roadmap.md` Phases 2-3)
 module main;
 
+static import bc.threadpool;
+static import diagnose;
+static import doir.bench;
+static import doir.checks;
+static import doir.core.strings;
+static import doir.core.syntax.parser;
+static import doir.lsp.server;
+static import doir.printer;
+static import doir.query;
+static import doir.source;
+static import ecrs.context;
+static import ecrs.registry;
+static import ecrs.schedules;
 static import fp.dynarray;
 static import fp.io;
 static import fp.pointer;
 static import fp.string;
 static import fp.string.numbers;
 
-static import bc.threadpool;
-static import diagnose;
-static import ecrs.context;
-static import ecrs.schedules;
-
-static import doir.bench;
-static import doir.checks;
-static import doir.lsp.server;
-static import doir.core.strings;
-static import doir.printer;
-static import doir.query;
-static import doir.source;
-static import doir.core.syntax.parser;
-
 @nogc nothrow:
 
 // Prints `path: ok` or `path: line L:C: message` for the first syntax error, as `tests/parse_diff.py` reads.
 private bool syntaxOnly(const(char)* path) {
-	auto read = fp.io.readFile(fp.string.slice(path));
+	const read = fp.io.readFile(fp.string.slice(path));
 	if (read.isNull) return false;
 	auto text = read.get;
 	scope(exit) fp.string.free(text);
@@ -47,11 +46,11 @@ private bool syntaxOnly(const(char)* path) {
 		if (error.kind != doir.core.syntax.parser.SyntaxError.Kind.syntax && error.kind != doir.core.syntax.parser.SyntaxError.Kind.nesting) continue;
 		immutable at = diagnose.lineColumn(source, error.at);
 		auto message = doir.core.syntax.parser.describe(syntax, source, error);
-		if (message is null) return false;
+		if (message.isNull) return false;
 		scope(exit) fp.string.free(message);
-		return fp.io.print(path, ": line ", at.line, ':', at.column, ": ", message, '\n');
+		return !fp.io.print(path, ": line ", at.line, ':', at.column, ": ", message, '\n').isNull;
 	}
-	return fp.io.print(path, ": ok\n");
+	return !fp.io.print(path, ": ok\n").isNull;
 }
 
 // Checks one file, as library or program, in its own store, printing its report as `tests/doir_check.py` does.
@@ -68,7 +67,7 @@ private bool checkFile(const(char)* path, bool program) {
 	doir.core.strings.Strings strings;
 	scope(exit) doir.core.strings.free(strings);
 	engine.strings = &strings;
-	auto read = fp.io.readFile(fp.string.slice(path));
+	const read = fp.io.readFile(fp.string.slice(path));
 	if (read.isNull) {
 		cast(void) fp.io.print(path, ": FAIL\n  cannot read the file; check that the path names a readable file\n"); // failing either way
 		return false;
@@ -76,26 +75,26 @@ private bool checkFile(const(char)* path, bool program) {
 	auto text = read.get;
 	scope(exit) fp.string.free(text);
 	immutable file = doir.source.addFile(engine, strings, fp.string.slice(path));
-	if (file == doir.source.invalidEntity || !ecrs.schedules.sequential(engine, doir.source.committing(strings, file, fp.string.slice(text)), doir.checks.Checking(file, program))) {
+	if (file == ecrs.registry.invalidEntity || !ecrs.schedules.sequential(engine, doir.source.committing(strings, file, fp.string.slice(text)), doir.checks.Checking(file, program ? doir.checks.CheckKind.program : doir.checks.CheckKind.library))) {
 		cast(void) fp.io.print(path, ": FAIL\n  out of memory checking the file\n"); // failing either way
 		return false;
 	}
-	immutable n = fp.dynarray.length(manager.diagnostics);
-	bool printed = fp.io.print(path, n ? ": FAIL\n" : ": ok\n");
+	immutable count = fp.dynarray.size(manager.diagnostics);
+	bool printed = !fp.io.print(path, count ? ": FAIL\n" : ": ok\n").isNull;
 	foreach (ref diagnostic; fp.dynarray.slice(manager.diagnostics)) {
-		auto hint = fp.dynarray.length(diagnostic.annotations) ? fp.string.slice(diagnostic.annotations[0].message) : fp.string.slice(diagnostic.note);
-		printed &= fp.io.print("  ", diagnostic.message, " at line ", diagnostic.location.start.line, "; ", hint, '\n');
+		auto hint = fp.dynarray.size(diagnostic.annotations) ? fp.string.slice(diagnostic.annotations[0].message) : fp.string.slice(diagnostic.note);
+		printed &= !fp.io.print("  ", diagnostic.message, " at line ", diagnostic.location.lineColumn.start.line, "; ", hint, '\n').isNull;
 	}
-	return printed && n == 0;
+	return printed && count == 0;
 }
 
 // `--check`: the files after it, a `-g` grammar ignored, those after `-p` checked as programs (L-Entry).
 private int checkFiles(int argc, char** argv) {
 	bool program = false, passed = true;
 	for (int i = 2; i < argc; ++i) {
-		const arg = fp.string.slice(argv[i]);
-		if (arg == "-g") ++i;
-		else if (arg == "-p") program = true;
+		const argument = fp.string.slice(argv[i]);
+		if (argument == "-g") ++i;
+		else if (argument == "-p") program = true;
 		else passed &= checkFile(argv[i], program);
 	}
 	return passed ? 0 : 1;
@@ -106,7 +105,7 @@ private int benchFile(int argc, char** argv) {
 	if (argc != 3 && argc != 4) return 1;
 	ulong rounds = 200;
 	if (argc == 4) {
-		auto parsed = fp.string.numbers.parseUnsigned(fp.string.slice(argv[3]), 10);
+		const parsed = fp.string.numbers.parseUnsigned(fp.string.slice(argv[3]), 10);
 		rounds = parsed.isNull ? 0 : parsed.get.value;
 	}
 	if (rounds == 0 || rounds > uint.max) {
@@ -121,21 +120,21 @@ private int benchFile(int argc, char** argv) {
 private bool reportUnreadable(ref diagnose.Manager manager, const(char)* path) {
 	diagnose.Diagnostic diagnostic;
 	diagnostic.kind = diagnose.Kind.error;
-	diagnostic.message = fp.string.joined("cannot read ", path).get(null);
-	diagnostic.note = fp.string.clone("check that the path names a readable file, not a directory").get(null);
-	if (diagnostic.message !is null && diagnostic.note !is null && diagnose.push(manager, diagnostic) !is null) return true;
+	diagnostic.message = fp.string.joined("cannot read ", path).get(fp.string.String.init);
+	diagnostic.note = fp.string.clone("check that the path names a readable file, not a directory").get(fp.string.String.init);
+	if (!diagnostic.message.isNull && !diagnostic.note.isNull && diagnose.push(manager, diagnostic) !is null) return true;
 	diagnose.free(diagnostic);
 	return false;
 }
 
-private bool checkAndPrint(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const(doir.source.EntityId)[] files, bool printing) {
+private bool checkAndPrint(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const(ecrs.registry.EntityId)[] files, bool printing) {
 	foreach (file; files) {
 		if (!ecrs.schedules.sequential(engine, doir.checks.Checking(file))) {
 			cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory checking\n"); // failing either way
 			return false;
 		}
 		if (!printing) continue;
-		auto printed = doir.printer.print(*engine.store, strings, doir.source.rootOf(engine, file));
+		const printed = doir.printer.print(*engine.store, strings, doir.source.rootOf(engine, file));
 		if (printed.isNull) {
 			cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory printing\n"); // failing either way
 			return false;
@@ -150,13 +149,19 @@ private bool checkAndPrint(ref doir.query.QueryEngine engine, ref doir.core.stri
 /// Parses the files named on the command line; see the module documentation for the modes.
 /// Returns 1 if a file cannot be read or has an error, 0 otherwise.
 /// An unreadable file is reported as a diagnostic, and the other files are still parsed.
+///
+/// Params:
+///   argc = Input `argc`.
+///   argv = Input `argv`.
+///
+/// Returns: Result of the operation.
 extern(C) int main(int argc, char** argv) {
 	if (argc < 2) {
 		cast(void) fp.io.print(fp.io.Console.error, "usage: doir [--syntax | --print] file.doir...\n       doir --check [-g grammar] file.doir... [-p program.doir...]\n       doir --bench file.doir [rounds]\n       doir --lsp\n"); // failing either way
 		return 1;
 	}
 	const mode = fp.string.slice(argv[1]);
-	if (mode == "--lsp") return doir.lsp.server.run(0, 1);
+	if (mode == "--lsp") return doir.lsp.server.run(fp.io.Descriptor(0), fp.io.Descriptor(1));
 	if (mode == "--check") return checkFiles(argc, argv);
 	if (mode == "--syntax") {
 		foreach (i; 2 .. argc)
@@ -181,13 +186,13 @@ extern(C) int main(int argc, char** argv) {
 	scope(exit) doir.core.strings.free(strings);
 	engine.strings = &strings;
 	// libdiagnose borrows each text it prints from, so they live until the end.
-	char** texts = null;
+	fp.dynarray.DynamicArray!(fp.string.String) texts;
 	scope(exit) {
-		foreach (text; fp.dynarray.slice(texts)) fp.string.free(text);
+		foreach (ref text; fp.dynarray.slice(texts)) fp.string.free(text);
 		fp.dynarray.free(texts);
 	}
 
-	doir.source.EntityId* files = null;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) files;
 	scope(exit) fp.dynarray.free(files);
 	foreach (i; printing ? 2 : 1 .. argc) {
 		auto read = fp.io.readFile(fp.string.slice(argv[i]));
@@ -197,13 +202,13 @@ extern(C) int main(int argc, char** argv) {
 			return 1;
 		}
 		auto text = read.get;
+		read.nullify();
 		if (!fp.dynarray.pushBack(texts, text)) {
-			fp.string.free(text);
 			cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory reading ", argv[i], '\n'); // failing either way
 			return 1;
 		}
 		immutable file = doir.source.addFile(engine, strings, fp.string.slice(argv[i]));
-		if (file == doir.source.invalidEntity || !diagnose.addSource(manager, fp.string.slice(argv[i]), fp.string.slice(text))
+		if (file == ecrs.registry.invalidEntity || !diagnose.addSource(manager, fp.string.slice(argv[i]), fp.string.slice(text))
 			|| !fp.dynarray.pushBack(files, file)
 			|| doir.source.commit(engine, strings, file, fp.string.slice(text)) == fp.pointer.allocationRefused) {
 			cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory reading ", argv[i], '\n'); // failing either way
@@ -212,5 +217,6 @@ extern(C) int main(int argc, char** argv) {
 	}
 	if (!checkAndPrint(engine, strings, fp.dynarray.slice(files), printing)) return 1;
 	immutable printed = diagnose.printAll(manager, fp.io.Console.error);
-	return printed && !diagnose.hasErrors(manager) ? 0 : 1;
+	if (printed && !diagnose.hasErrors(manager)) return 0;
+	return 1;
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks D sources against AGENTS.md's layering, naming and wrapper rules, reporting each finding as `file:line: TAG: message; hint`.
+"""Checks D and Python sources against STYLE.md's and AGENTS.md's mechanical rules, reporting each finding as `file:line: TAG: message; hint`.
 
 The rules are shared by libfp and every library built on it; each repository keeps a copy of this tool, with its own `CONFIG` below and the same `PUSHED` registry.
 When code moves into a lower library, add the pattern it replaced to `PUSHED` in every copy, with the replacement as the hint.
@@ -12,35 +12,72 @@ Tags:
 - `LAYER-Import`: an import of a module `CONFIG['forbidden_imports']` names, such as one of a package built on this one.
 - `E-Remap`: a hand-written `remap[` lookup outside libECRS.
 - `ECRS-Write`: a write through a component pointer from a read accessor; use `getForWriting`, `findForWriting` or `setComponent`.
-- `FN-Length`: a function outside the tests whose body is longer than `CONFIG['max_function_lines']`, in a file `CONFIG['any_length']` does not match; let the caller branch and move the straight-line parts into helpers.
+- `FN-size`: a function outside the tests whose body is longer than `CONFIG['max_function_lines']`, in a file `CONFIG['any_size']` does not match; let the caller branch and move the straight-line parts into helpers.
 - `REC-Bound`: a function that calls itself (a call another overload in the file could take does not count) without `// bounded: <the bound>` on the line above its documentation comment.
 - `CMT-Sentence`: a comment line, of any kind, holding more than one sentence; put each on its own line.
 - `CMT-Wrap`: a sentence hard-wrapped onto the next line of its comment; editors here soft-wrap.
+- `CMT-Words`: a line of a plain `//` comment longer than `CONFIG['max_comment_words']` words, a code span counting as one.
+- `IMP-SelectiveAlias`: a selective import that renames a symbol (`import mod : alias = symbol;`).
+- `ASSERT-Message`: an assert, outside the DDoc examples, without a message.
+- `ASSERT-Prefix`: an assert message opening with a `name:` prefix.
+- `ASSERT-Compound`: an assert, examples included, whose condition joins clauses with `&&` (an implication written with `||` is one condition).
+- `NAME-Case`: a declared D name that is not camelCase (a trailing underscore only after a keyword), or a Python name that is not snake_case; C declarations aside.
+- `NAME-Short`: a declared name that is one letter (loop indices `i`, `j`, `k` aside) or an abbreviation in `SHORT_NAMES`, unless `CONFIG['allowed_names']` lists it.
+- `PARAM-Out`: a function returning a result through an `out` parameter.
+- `PARAM-Bool`: a function, neither `private` nor `extern`, taking a `bool` flag.
+- `MEMBER-Function`: a struct or union member function that is not an operator, `@property` accessor or protocol hook, unless `CONFIG['allowed_names']` lists it.
+- `TEST-Annotation`: a `unittest` not marked `@safe` or `@system`.
+- `IMP-Bare`: a bare `import module;`, neither `static`, selective nor a `public` re-export.
+- `INDENT-Spaces`: a line of code indented with spaces rather than tabs.
+- `ORDER-Tests`: a declaration after a library module's first `unittest`, outside the tests.
+- `MEMBER-Private`: a `private` member of a struct, union or mixin template.
+- `NAME-Validate`: a function named `validate` rather than `validateInvariants`.
+- `CMT-Block`: a run of plain `//` comment lines longer than `CONFIG['max_comment_words']` words in all, `wrapper:` and `bounded:` markers aside.
+- `NAME-Short` and `NAME-Case` also cover names declared in DDoc `---` examples and in the `d` code blocks of `CONFIG['markdown']` files.
+- `TERN-Compound`: a ternary whose condition joins clauses.
+- `IF-Packed`: an `if` or loop nested in another on one line, a loop packed onto an `else`, or a `case` arm and its `break` or `return` packed onto one line.
+- `PY-Doc`, `PY-Import`, `PY-Order`: a Python module, public function or class without a docstring (a tool's naming its usage), a `from` or aliased import, and a script not ordered bottom-up ending with `main`.
 - `DUP-Across` (report-only, with `--across`): a function body identical to one in another repository.
+
+`--review` also prints, without failing, findings that need a reader's judgment:
+- `REVIEW-Rhythm`: no blank line after a function's preconditions or before its postconditions.
+- `REVIEW-Tautology`: an assert restating the assignment on the line before it.
+- `REVIEW-Placeholder`: an assert message saying only that something is as expected.
+- `REVIEW-Changelog`: a comment reading as a to-do, a change log, or commented-out code.
+- `REVIEW-CommentName`: a comment naming a one- or two-letter identifier the file does not declare and `CONFIG['allowed_names']` does not list.
+- `REVIEW-Dropped`: a statement that may drop the result of a call that can fail.
+- `REVIEW-UfcsImport`: a selectively imported name that is a type or called bare, not through UFCS.
 
 `--report` prints, for information, how many asserts each module has per function outside its tests.
 
-Usage: python3 tools/lint.py [--report] [--across dir...] [file.d...]   (default sources: CONFIG['sources']; exits 1 on any finding but DUP-Across)
+Usage: python3 tools/lint.py [--report] [--review] [--across dir...] [file.d|file.py|file.md...]   (default sources: CONFIG['sources'], CONFIG['python'] and CONFIG['markdown']; exits 1 on any finding but DUP-Across)
 """
+import ast
 import collections
 import fnmatch
 import glob
 import hashlib
 import os
 import re
+import shutil
+import subprocess
 import sys
 
 
 # --- per-repository configuration ---------------------------------------------
 
 CONFIG = {
-	'sources': ['source/**/*.d'],
+	'sources': ['source/**/*.d', 'tests/**/*.d'],
+	'python': ['tools/*.py'],
+	# Markdown files whose `d` code blocks are checked for names like the sources.
+	'markdown': ['README.md'],
 	'platform': [],
 	'remap_allowed': False,
 	'check_ecrs_writes': True,
 	'max_function_lines': 70,
-	# Files whose functions may be any length: generated code, and example or benchmark programs read top to bottom.
-	'any_length': ['source/doir/core/syntax/tables.d'],
+	'max_comment_words': 25,
+	# Files whose functions may be any size: generated code, and example or benchmark programs read top to bottom.
+	'any_size': ['source/doir/core/syntax/tables.d'],
 	# DOIRcore is below DOIR, so it imports no `doir` module outside `doir.core` (`roadmap.md` Principle 10).
 	'forbidden_imports': [(r'doir\.(?!core\b)', 'import only doir.core modules; DOIR is built on DOIRcore, so move what is needed down into DOIRcore')],
 	'exempt': {
@@ -49,7 +86,12 @@ CONFIG = {
 		'raw-memcmp': [],
 		'raw-byte-hash': [],
 		'snprintf-buffer': [],
+		'hand-written-take-front': [],
 	},
+	# Names STYLE.md's naming and member-function rules accept in this repository, each with the reason in a comment.
+	'allowed_names': [],
+	# Regular expressions matching dscanner output lines this repository accepts, each with the reason in a comment.
+	'dscanner_ignore': [],
 }
 
 
@@ -59,7 +101,7 @@ CRYPTIC = {
 	'malloc': 'allocate', 'realloc': 'resize', 'calloc': 'allocate', 'alloca': 'allocateOnStack',
 	'ctx': 'context', 'mgr': 'manager', 'diag': 'diagnostic', 'fn': 'function or step', 'tok': 'token',
 	'loc': 'location', 'cp': 'codepoint', 'decl': 'declaration', 'da': 'array', 'str': 'text',
-	'outp': 'output', 'srcP': 'source', 'tableP': 'table', 'buf': 'buffer', 'len': 'length',
+	'outp': 'output', 'srcP': 'source', 'tableP': 'table', 'buf': 'buffer', 'len': 'size',
 	'idx': 'index', 'tmp': 'a name for what it holds', 'cnt': 'count', 'msg': 'message', 'ch': 'channel or character',
 }
 
@@ -76,10 +118,10 @@ PUSHED = [
 	('snprintf-buffer', r'\bsnprintf\s*\(', 'snprintf into a local buffer', 'use fp.string.format or fp.string.numbers.appendUnsigned'),
 	('fp-string-ascii', r'\bfp\.string\.(isDigit|isOctalDigit|isHexDigit|isAsciiAlpha|equalIgnoringAsciiCase)\b', 'character class or case-insensitive comparison through fp.string', 'use fp.string.ascii (isDigit, isHexDigit, isLetter, equalIgnoringCase)'),
 	('fp-string-numbers', r'\bfp\.string\.(maxDecimalLength|formatUnsigned|formatSigned|appendUnsigned|appendSigned|appendHex|appendFloat|hexDigitValue|parseUnsigned|parseFloat|Unsigned|Float)\b', 'number formatting or parsing through fp.string', 'use fp.string.numbers'),
-	('fp-string-utf', r'\bfp\.string\.(Utf8Error|encodeUtf8|decodeUtf8|utf8SequenceLength|utf16Length|appendCodepoint|inCodepointRanges|codepoints|utf16|fromCodepoints|fromUtf16)\b', 'UTF-8 or UTF-16 through fp.string', 'use fp.string.utf (EncodeError, encode, decode, sequenceLength, utf16Length, append, inRanges, codepoints, toUtf16, fromCodepoints, fromUtf16)'),
+	('fp-string-utf', r'\bfp\.string\.(Utf8Error|encodeUtf8|decodeUtf8|utf8SequenceLength|utf16Length|appendCodepoint|inCodepointRanges|codepoints|utf16|fromCodepoints|fromUtf16)\b', 'UTF-8 or UTF-16 through fp.string', 'use fp.string.utf (EncodeError, encode, decode, sequenceSize, utf16Size, append, inRanges, codepoints, utf16, fromCodepoints, fromUtf16)'),
 	('renamed-replace-hash', r'\bfp\.string\.replace\s*\(|\bhashBytesFast\b', 'fp.string.replace or fp.algorithms.hashBytesFast, since renamed', 'use fp.string.replaceAll or fp.algorithms.hashShortBytes'),
 	('hand-written-line-break', r'==\s+\|\|\s*\(\s*[\w.]+\[[^\]]+\]\s*==\s+&&\s*\(', 'line break (\\n, \\r\\n or lone \\r) tested by hand', 'use fp.string.breaksLine, lineOf, lineStart or lineEnd'),
-	('hand-written-trim', r'while\s*\(\s*([\w.]+)\.length\s*&&\s*\(\s*\1\[\s*(0|\$\s*-\s*1)\s*\]\s*==', 'leading or trailing characters trimmed by hand', 'use fp.string.trim, trimStart or trimEnd'),
+	('hand-written-trim', r'while\s*\(\s*([\w.]+)\.size\s*&&\s*\(\s*\1\[\s*(0|\$\s*-\s*1)\s*\]\s*==', 'leading or trailing characters trimmed by hand', 'use fp.string.trim, trimStart or trimEnd'),
 	('renamed-fp-file', r'\bfp\.file\b', 'fp.file, since renamed', 'use fp.io'),
 	('inline-generator', r'\*\s*1103515245\b|\*\s*6364136223846793005\b', 'random numbers from a hand-written generator', 'use fp.algorithms.Random'),
 	('hash-table-byte-hooks', r'\bfp\.hashtable\.Config\s*\(\s*&|\.(hashFunction|equalFunction|copyFunction)\s*=', 'hash table slots hashed or compared through byte-level hooks', 'pass an fp.hashtable view (keyOf, hash, equal)'),
@@ -101,7 +143,7 @@ CONTROL = {
 	'if', 'else', 'for', 'foreach', 'foreach_reverse', 'while', 'do', 'switch', 'case', 'default', 'with', 'try', 'catch', 'finally',
 	'synchronized', 'scope', 'version', 'debug', 'unittest', 'struct', 'union', 'class', 'interface', 'enum', 'template', 'mixin',
 	'in', 'out', 'body', 'do', 'static', 'return', 'assert', 'import', 'module', 'alias', 'new', 'delete', 'cast', 'typeof', 'is',
-	'__traits', 'invariant', 'this', 'extern', 'pragma', 'align', 'deprecated',
+	'__traits', 'invariant', 'this', 'extern', 'pragma', 'align', 'deprecated', 'const', 'immutable', 'inout', 'shared',
 }
 
 LEADING_ATTRIBUTE = re.compile(r'^\s*(?:(?:private|public|protected|export|static|override|final|abstract|nothrow|pure|inout|const|immutable|shared|auto|ref|scope|return|__gshared)\b|package(?:\s*\([^)]*\))?|extern\s*\([^)]*\)|pragma\s*\([^)]*\)|deprecated(?:\s*\([^)]*\))?|@\w+(?:\s*\([^)]*\))?)\s*')
@@ -158,7 +200,7 @@ def inside(ranges, offset):
 
 # --- functions -------------------------------------------------------------------
 
-Function = collections.namedtuple('Function', 'name start body body_start parameters')
+Function = collections.namedtuple('Function', 'name start body body_start parameters header')
 
 
 def functions(code):
@@ -189,25 +231,25 @@ def functions(code):
 		if close_at is None:
 			continue
 		name_at = code.rfind(found.group('name'), head_start, open_at - len(header.strip()) + header.strip().find(found.group('name')) + len(found.group('name')))
-		yield Function(found.group('name'), name_at, code[open_at + 1:close_at], open_at + 1, found.group('params'))
+		yield Function(found.group('name'), name_at, code[open_at + 1:close_at], open_at + 1, found.group('params'), code[head_start:open_at])
 
 
 def _top_level(expression):
 	depth = 0
 	out = []
-	for c in expression:
-		if c in '([':
+	for character in expression:
+		if character in '([':
 			depth += 1
-		elif c in ')]':
+		elif character in ')]':
 			depth -= 1
 		elif depth == 0:
-			out.append(c)
+			out.append(character)
 	return ''.join(out)
 
 
 def forwards_only(body):
 	"""Whether `body`, a stripped function body, is one statement that only calls a function or reads a field: no check, loop, operator or second statement."""
-	statements = [s.strip() for s in body.split(';') if s.strip()]
+	statements = [statement.strip() for statement in body.split(';') if statement.strip()]
 	if len(statements) != 1 or '{' in body or body.strip()[-1:] != ';':
 		return False
 	expression = re.sub(r'^return\b', '', statements[0]).strip()
@@ -241,26 +283,26 @@ def comment_lines(text):
 		if match.group(1):
 			yield CommentLine(first, re.sub(r'^//+ ?', '', match.group(1)), own, '///' if match.group(1).startswith('///') else '//')
 			continue
-		for k, line in enumerate(match.group(2)[2:-2].split('\n')):
-			yield CommentLine(first + k, re.sub(r'^\s*[*+]+(?=\s|$) ?', '', line) if k else re.sub(r'^[*+]+ ?', '', line), own, match.start())
+		for index, line in enumerate(match.group(2)[2:-2].split('\n')):
+			yield CommentLine(first + index, re.sub(r'^\s*[*+]+(?=\s|$) ?', '', line) if index else re.sub(r'^[*+]+ ?', '', line), own, match.start())
 
 
 def sentence_breaks(prose):
 	"""The offsets in comment text `prose` where a new sentence starts, skipping code spans, parentheses, ellipses and abbreviations such as `e.g.`; a DDoc macro such as `$(LI …)` is read through."""
 	out, open_brackets, i = [], [], 0
 	while i < len(prose):
-		c = prose[i]
-		if c == '`':
+		character = prose[i]
+		if character == '`':
 			ticks = re.match(r'`+', prose[i:]).group(0)
 			end = prose.find(ticks, i + len(ticks))
 			i = end + len(ticks) if end >= 0 else i + len(ticks)
 			continue
-		if c in '([':
-			open_brackets.append('macro' if c == '(' and prose[i - 1:i] == '$' else 'bracket')
-		elif c in ')]':
+		if character in '([':
+			open_brackets.append('macro' if character == '(' and prose[i - 1:i] == '$' else 'bracket')
+		elif character in ')]':
 			if open_brackets:
 				open_brackets.pop()
-		elif c in '.!?' and 'bracket' not in open_brackets and not (c == '.' and '.' in (prose[i - 1:i], prose[i + 1:i + 2])):
+		elif character in '.!?' and 'bracket' not in open_brackets and not (character == '.' and '.' in (prose[i - 1:i], prose[i + 1:i + 2])):
 			start = re.compile(r'[*_"\']*( +)([A-Z`*\[("_\'$])').match(prose, i + 1)
 			word = prose[:i + 1].rsplit(' ', 1)[-1].lstrip('(*_`')
 			if start and word not in ABBREVIATIONS and not re.fullmatch(r'[A-Z]\.|\d+\.', word):
@@ -274,10 +316,17 @@ def _starts_part(prose):
 	return prose[:1] in (' ', '\t') or re.match(r'([-*+]|\d+[.)])\s|\$\(|\)|[A-Z][\w ]*:(\s|$)|Ditto\b|\w+ = ', stripped) is not None
 
 
-def check_comments(path, text):
-	"""Yields a `CMT-Sentence` finding per comment line holding more than one sentence, and a `CMT-Wrap` finding per line whose sentence runs on to the next line of its comment; DDoc `---` examples are code and skipped."""
+def word_count(prose):
+	"""The words in comment text `prose`, a code span counting as one."""
+	return len(re.sub(r'`[^`]*`', 'code', prose).split())
+
+
+def check_comments(path, text, config):
+	"""Yields a `CMT-Sentence` finding per comment line holding more than one sentence, a `CMT-Wrap` finding per line whose sentence runs on to the next line of its comment, and a `CMT-Words` finding per plain `//` comment line over the word cap; DDoc `---` examples are code and skipped."""
 	example, last, open_sentence = False, None, None
 	for line in comment_lines(text):
+		if line.comment == '//' and word_count(line.prose) > config['max_comment_words']:
+			yield Finding(path, line.line, 'CMT-Words', 'comment line of %d words, over the cap of %d' % (word_count(line.prose), config['max_comment_words']), 'say only the non-obvious point, or move the explanation into the documentation')
 		continues = last is not None and line.own and line.line == last.line + 1 and line.comment == last.comment
 		last = line
 		prose = line.prose.strip()
@@ -341,15 +390,15 @@ def check_wrappers(path, text, code):
 		yield Finding(path, line, 'WRAP-OneLine', '`%s` only forwards to another call or field' % function.name, 'inline it, or rename what it wraps so the direct call reads as well; mark one a protocol requires with `// wrapper: <reason>`')
 
 
-def check_length(path, code, config):
-	"""Yields an `FN-Length` finding for each function outside the tests whose body has more lines than `config['max_function_lines']`."""
-	if any(fnmatch.fnmatch(path, pattern) for pattern in config['any_length']):
+def check_size(path, code, config):
+	"""Yields an `FN-size` finding for each function outside the tests whose body has more lines than `config['max_function_lines']`."""
+	if any(fnmatch.fnmatch(path, pattern) for pattern in config['any_size']):
 		return
 	tests = test_ranges(code)
 	for function in functions(code):
-		length = max(0, function.body.count('\n') - 1)
-		if length > config['max_function_lines'] and not inside(tests, function.start):
-			yield Finding(path, line_of(code, function.start), 'FN-Length', '`%s` is %d lines long, over the limit of %d' % (function.name, length, config['max_function_lines']), 'let it decide the cases and move each straight-line part into a helper defined above it')
+		size = max(0, function.body.count('\n') - 1)
+		if size > config['max_function_lines'] and not inside(tests, function.start):
+			yield Finding(path, line_of(code, function.start), 'FN-size', '`%s` is %d lines long, over the limit of %d' % (function.name, size, config['max_function_lines']), 'let it decide the cases and move each straight-line part into a helper defined above it')
 
 
 def _arguments(code, open_at):
@@ -367,15 +416,15 @@ def _arguments(code, open_at):
 def _split(items):
 	depth = 0
 	parts = ['']
-	for c in items:
-		if c in '([{':
+	for character in items:
+		if character in '([{':
 			depth += 1
-		elif c in ')]}':
+		elif character in ')]}':
 			depth -= 1
-		if c == ',' and depth == 0:
+		if character == ',' and depth == 0:
 			parts.append('')
 		else:
-			parts[-1] += c
+			parts[-1] += character
 	return [part for part in parts if part.strip()]
 
 
@@ -428,7 +477,7 @@ def check_layers(path, code, config):
 		for match in PLATFORM.finditer(code):
 			if inside(tests, match.start()):
 				continue  # a test may provoke the OS directly, as with a signal
-			yield Finding(path, line_of(code, match.start()), 'LAYER-Platform', 'OS API or C runtime used above the platform libraries', 'reach it through libfp, bc-threads, bc-fetch or mizu.ffi (as fp.pointer.copy and fill, fp.string.sliceTerminated, fp.string.numbers.parseFloat, fp.io.print and abort), adding the call there if it is missing')
+			yield Finding(path, line_of(code, match.start()), 'LAYER-Platform', 'OS API or C runtime used above the platform libraries', 'reach it through libfp, bc-threads, bc-fetch or mizu.ffi (as fp.lifecycle.copy and fill, fp.string.sliceTerminated, fp.string.numbers.parseFloat, fp.io.print and abort), adding the call there if it is missing')
 	for rule, pattern, message, hint in PUSHED:
 		if _exempt(config, rule, path):
 			continue
@@ -463,6 +512,388 @@ def check_ecrs_writes(path, code, config):
 				yield Finding(path, line_of(code, function.body_start + write.start()), 'ECRS-Write', 'write through `%s`, from a read accessor' % name, hint)
 
 
+def check_imports(path, code):
+	"""Yields an `IMP-SelectiveAlias` finding for each selective import that renames a symbol (`import mod : alias = symbol;`)."""
+	for match in re.finditer(r'\bimport\s+[^;]*?:([^;]*);', code):
+		if '=' in match.group(1):
+			yield Finding(path, line_of(code, match.start()), 'IMP-SelectiveAlias', 'symbol aliased inside a selective import', 'import the symbol under its real name without `=`')
+
+
+# --- contracts, declarations and members -------------------------------------------
+
+MEMBER_FUNCTIONS = PROTOCOL_HOOKS | {
+	'opBinaryRight', 'opIndexAssign', 'opOpAssign', 'opIndexOpAssign', 'opSliceAssign',
+	'children', 'parent', 'left', 'right', 'height', 'weight', 'retain', 'release', 'makeLeaf', 'makeBinaryNode', 'appendChild', 'removeNode',
+	'lockForReading', 'unlockForReading', 'lockForWriting', 'unlockForWriting',
+}
+
+D_KEYWORDS = CONTROL | {
+	'function', 'delegate', 'ref', 'lazy', 'null', 'true', 'false', 'string', 'super', 'typeid', 'goto', 'throw', 'break', 'continue',
+	'pure', 'nothrow', 'override', 'final', 'abstract', 'private', 'protected', 'public', 'package', 'export', 'auto', 'int', 'uint',
+	'long', 'ulong', 'short', 'ushort', 'byte', 'ubyte', 'char', 'wchar', 'dchar', 'bool', 'float', 'double', 'real', 'void', 'init', 'sizeof',
+}
+
+# Abbreviations spelled out under STYLE.md's naming rule, beyond `CRYPTIC`; one-letter names other than loop indices count too.
+SHORT_NAMES = {
+	'num', 'src', 'dst', 'dest', 'val', 'arr', 'err', 'res', 'ret', 'cur', 'prev', 'nxt', 'elem', 'addr', 'attr', 'cfg', 'lhs', 'rhs',
+	'func', 'cb', 'obj', 'iter', 'req', 'resp', 'arg', 'args', 'param', 'params', 'op', 'rng', 'prog', 'seq', 'pred', 'lo', 'hi', 'mid',
+	'tbl', 'hdr', 'env', 'pc', 'sp', 'iface', 'impl', 'sz', 'ln', 'fmt', 'sep', 'desc',
+}
+
+LOOP_INDICES = {'i', 'j', 'k'}
+
+# A type (a name, a template instance, `const(T)`, with any `*` or `[]` attached) followed by the name it declares.
+DECLARATION = re.compile(r'(?<![\w.!@])((?:[A-Za-z_][\w.]*(?:!\s*(?:\w+|\([^()]*\)))?|\b(?:const|immutable|inout|shared)\s*\([^()]*\))(?:\*|\[[^\]]*\])*)\s+([A-Za-z_]\w*)\s*(?==(?!=)|;|,|\)|\(|\.\.\.)')
+
+NOT_TYPES = (CONTROL | {'goto', 'throw', 'else', 'return', 'case', 'in', 'out', 'is', 'new', 'delete', 'cast', 'alias', 'lazy'}) - {'const', 'immutable', 'inout', 'shared', 'static', 'enum', 'scope'}
+
+
+def _top_level_comma(arguments):
+	depth = 0
+	for index, character in enumerate(arguments):
+		if character in '([{':
+			depth += 1
+		elif character in ')]}':
+			depth -= 1
+		elif character == ',' and depth == 0:
+			return index
+	return -1
+
+
+def _compound(condition):
+	top = _top_level(condition)
+	return '&&' in top and '||' not in top
+
+
+def example_code(text):
+	"""`text` with everything but the code of its DDoc `---` examples blanked, keeping every line number."""
+	lines = [''] * (text.count('\n') + 1)
+	example, last = False, None
+	for line in comment_lines(text):
+		continues = last is not None and line.own and line.line == last.line + 1 and line.comment == last.comment
+		last = line
+		example = continues and example
+		if line.prose.strip().startswith('---'):
+			example = not example
+		elif example:
+			lines[line.line - 1] = line.prose
+	return '\n'.join(lines)
+
+
+def check_asserts(path, text, code):
+	"""Yields `ASSERT-Message`, `ASSERT-Prefix` and `ASSERT-Compound` findings for the asserts in stripped `code`, and `ASSERT-Compound` for those in its DDoc examples."""
+	for match in re.finditer(r'(?<![\w.])(?:static\s+)?assert\s*\(', code):
+		open_at = match.end() - 1
+		arguments = _arguments(code, open_at)
+		comma = _top_level_comma(arguments)
+		line = line_of(code, match.start())
+		if comma < 0:
+			yield Finding(path, line, 'ASSERT-Message', 'assert without a message', 'say in a few words what should hold')
+		elif re.match(r'"[\w.]+\s*:\s', text[open_at + comma + 2:open_at + 1 + len(arguments)].strip()):
+			yield Finding(path, line, 'ASSERT-Prefix', 'assert message starts with a `name:` prefix', 'drop the prefix; the failure already names the file and line')
+		if _compound(arguments if comma < 0 else arguments[:comma]):
+			yield Finding(path, line, 'ASSERT-Compound', 'assert checks more than one condition', 'put each condition in its own assert')
+	examples = strip_code(example_code(text))
+	for match in re.finditer(r'(?<![\w.])(?:static\s+)?assert\s*\(', examples):
+		arguments = _arguments(examples, match.end() - 1)
+		comma = _top_level_comma(arguments)
+		if _compound(arguments if comma < 0 else arguments[:comma]):
+			yield Finding(path, line_of(examples, match.start()), 'ASSERT-Compound', 'example assert checks more than one condition', 'put each condition in its own assert')
+
+
+def external_lines(code):
+	"""The 1-based lines of stripped `code` that declare C names: an `extern(C)` declaration, block or label, less the D-written function bodies inside it (their names, which C callers dictate, stay exempt)."""
+	lines = set()
+	for match in re.finditer(r'\bextern\s*\(\s*(?:C|C\+\+|Windows|System)\s*\)', code):
+		after = re.match(r'[^;{}:]*([;{:])', code[match.end():])
+		if not after:
+			continue
+		end_at = match.end() + after.end()
+		if after.group(1) == '{':
+			close_at = matching_brace(code, end_at - 1)
+			end_at = close_at if close_at is not None else len(code)
+		elif after.group(1) == ':':
+			end_at = len(code)
+		lines.update(range(line_of(code, match.start()), line_of(code, end_at) + 1))
+	for function in functions(code):
+		lines.difference_update(range(line_of(code, function.body_start) + 1, line_of(code, function.body_start + len(function.body)) + 1))
+	return lines
+
+
+def declarations(code):
+	"""Yields `(name, offset)` for each variable, parameter, field, function and `foreach` variable declared in stripped `code`, outside C declarations."""
+	external = external_lines(code)
+	for match in DECLARATION.finditer(code):
+		kind = re.match(r'\w+', match.group(1))
+		if (kind and kind.group(0) in NOT_TYPES) or match.group(2) in D_KEYWORDS or line_of(code, match.start(2)) in external:
+			continue
+		yield match.group(2), match.start(2)
+	for match in re.finditer(r'\bforeach(?:_reverse)?\s*\(([^;()]*(?:\([^()]*\)[^;()]*)*);', code):
+		at = match.start(1)
+		for variable in match.group(1).split(','):
+			words = re.findall(r'[A-Za-z_]\w*', variable)
+			if words:
+				yield words[-1], at + variable.rfind(words[-1])
+			at += len(variable) + 1
+
+
+def check_declared_names(path, code, config):
+	"""Yields one `NAME-Case` finding per declared name that is not camelCase, and one `NAME-Short` finding per short or abbreviated declared name, at its first declaration."""
+	allowed = set(config.get('allowed_names', []))
+	first = collections.OrderedDict()
+	for name, offset in declarations(code):
+		first.setdefault(name, [offset, 0])[1] += 1
+	for name, (offset, count) in first.items():
+		if name in allowed or name == '_':
+			continue
+		base = name[:-1] if name.endswith('_') and name[:-1] in D_KEYWORDS else name
+		if not re.fullmatch(r'[A-Za-z][A-Za-z0-9]*', base):
+			yield Finding(path, line_of(code, offset), 'NAME-Case', '`%s` is not camelCase' % name, 'use camelCase, with a trailing underscore only when the plain name is a keyword')
+		elif name in SHORT_NAMES or (len(name) == 1 and name.islower() and name not in LOOP_INDICES):
+			yield Finding(path, line_of(code, offset), 'NAME-Short', '`%s` is short or abbreviated (%d declarations in this file)' % (name, count), 'spell out what it holds')
+
+
+def check_parameters(path, code):
+	"""Yields a `PARAM-Out` finding for each function taking an `out` parameter, and a `PARAM-Bool` finding for each non-private D function taking a `bool` one, tests aside."""
+	tests = test_ranges(code)
+	for function in functions(code):
+		if inside(tests, function.start):
+			continue
+		parameters = _split(function.parameters)
+		if any(re.match(r'\s*(?:(?:ref|scope|return|const)\s+)*out\s', parameter + ' ') for parameter in parameters):
+			yield Finding(path, line_of(code, function.start), 'PARAM-Out', '`%s` returns a result through an `out` parameter' % function.name, 'return a std.typecons.Nullable or a small result struct')
+		private = re.search(r'\bprivate\b|\bextern\s*\(', function.header)
+		if not private and any(re.match(r'\s*(?:(?:const|immutable|in|scope)\s+)*bool\s+\w+', parameter) for parameter in parameters):
+			yield Finding(path, line_of(code, function.start), 'PARAM-Bool', '`%s` takes a `bool` flag' % function.name, 'take a small named enum so the call site reads without looking up the callee')
+
+
+def check_members(path, code, config):
+	"""Yields a `MEMBER-Function` finding for each struct or union member function, tests aside, that is not an operator, `@property`, hook STYLE.md allows, or name `config['allowed_names']` keeps."""
+	allowed = set(config.get('allowed_names', []))
+	tests = test_ranges(code)
+	aggregates = []
+	for match in re.finditer(r'\b(?:struct|union|mixin\s+template)\s+\w+[^;{}]*\{', code):
+		close_at = matching_brace(code, match.end() - 1)
+		if close_at is not None:
+			aggregates.append((match.end(), close_at))
+	found = list(functions(code))
+	for function in found:
+		enclosing = [aggregate for aggregate in aggregates if aggregate[0] <= function.start <= aggregate[1]]
+		if not enclosing or inside(tests, function.start):
+			continue
+		innermost = max(enclosing)
+		nested = any(innermost[0] < other.body_start <= function.start <= other.body_start + len(other.body) for other in found)
+		if nested or function.name in MEMBER_FUNCTIONS or function.name in allowed or re.match(r'op[A-Z]', function.name) or '@property' in function.header:
+			continue
+		yield Finding(path, line_of(code, function.start), 'MEMBER-Function', '`%s` is a member function' % function.name, 'make it a free function taking the struct by `ref`; members are only operators, `@property` accessors and protocol hooks')
+
+
+def check_compression(path, code):
+	"""Yields `TEST-Annotation` for a unittest not marked `@safe` or `@system`, `TERN-Compound` for a ternary whose condition joins clauses, and `IF-Packed` for an `if`, loop or `case` packed onto one line with another statement."""
+	for match in re.finditer(r'(?<![\w(])unittest\s*\{', code):
+		header = code[max(code.rfind(';', 0, match.start()), code.rfind('{', 0, match.start()), code.rfind('}', 0, match.start())) + 1:match.start()]
+		if not re.search(r'@(?:safe|system)\b', header):
+			yield Finding(path, line_of(code, match.start()), 'TEST-Annotation', 'unittest not annotated `@safe` or `@system`', 'mark it `@safe`, or `@system` if it needs to be')
+	for match in re.finditer(r'\?', code):
+		at = match.start() - 1
+		depth = 0
+		while at >= 0:
+			character = code[at]
+			if character in ')]':
+				depth += 1
+			elif character in '([':
+				if depth == 0:
+					break
+				depth -= 1
+			elif depth == 0 and (character in ';{},?:' or (character == '=' and code[at - 1] not in '=!<>' and code[at + 1] != '=')):
+				break
+			at -= 1
+		condition = _top_level(code[at + 1:match.start()])
+		if '&&' in condition or '||' in condition:
+			yield Finding(path, line_of(code, match.start()), 'TERN-Compound', 'ternary on a compound condition', 'name the condition in an `immutable` first, or use an if/else')
+	for match in re.finditer(r'\b(if|foreach|foreach_reverse|while|for)\s*\(', code):
+		after = code[match.end() - 1 + len(_arguments(code, match.end() - 1)) + 2:]
+		inner = re.match(r'[ \t]*(if|foreach|foreach_reverse|while|for)\s*\(', after)
+		if inner:
+			yield Finding(path, line_of(code, match.start()), 'IF-Packed', '`%s` nested in `%s` on one line' % (inner.group(1), match.group(1)), 'put the inner `%s` on its own line, in braces' % inner.group(1))
+	for match in re.finditer(r'\belse[ \t]+(foreach|foreach_reverse|while|for)\s*\(', code):
+		yield Finding(path, line_of(code, match.start()), 'IF-Packed', '`%s` packed onto one line with `else`' % match.group(1), 'put the loop on its own line, in braces')
+	for match in re.finditer(r'(?m)^[ \t]*case [^:\n]+:[ \t]*\S[^\n]*;[ \t]*(?:break|continue|return[^;\n]*);[ \t]*$', code):
+		yield Finding(path, line_of(code, match.start()), 'IF-Packed', '`case` arm packed onto one line with its `break` or `return`', 'put each statement on its own line')
+
+
+# --- Python --------------------------------------------------------------------------
+
+def _python_names(tree):
+	for node in ast.walk(tree):
+		if isinstance(node, ast.arg):
+			yield node.arg, node.lineno
+		elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+			yield node.id, node.lineno
+		elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+			yield node.name, node.lineno
+
+
+def _python_documentation(path, tree):
+	documentation = ast.get_docstring(tree)
+	if not documentation:
+		yield Finding(path, 1, 'PY-Doc', 'module without a docstring', 'say what the module does')
+	elif any(isinstance(node, ast.If) and 'name' in ast.dump(node.test) for node in tree.body) and 'usage' not in documentation.lower():
+		yield Finding(path, 1, 'PY-Doc', 'tool docstring without a usage line', 'add a `Usage:` line')
+	scopes = [tree] + [node for node in tree.body if isinstance(node, ast.ClassDef)]
+	for scope in scopes:
+		for node in scope.body:
+			if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and not node.name.startswith('_') and not ast.get_docstring(node):
+				yield Finding(path, node.lineno, 'PY-Doc', '`%s` has no docstring' % node.name, 'say what it does and returns')
+
+
+def _python_order(path, tree):
+	defined = {node.name: node.lineno for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
+	functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
+	runs = any(isinstance(node, ast.If) and '__main__' in ast.dump(node.test) for node in tree.body)
+	if runs and functions and functions[-1].name != 'main':
+		yield Finding(path, functions[-1].lineno, 'PY-Order', 'script ends with `%s`, not `main`' % functions[-1].name, 'order it bottom-up, ending with `main`')
+	for node in tree.body:
+		if not isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+			continue
+		used = {inner.id for inner in ast.walk(node) if isinstance(inner, ast.Name) and defined.get(inner.id, 0) > node.lineno}
+		for name in sorted(used):
+			yield Finding(path, node.lineno, 'PY-Order', '`%s` uses `%s`, defined below it' % (node.name, name), 'move `%s` above its first user' % name)
+
+
+def lint_python(path, root, config):
+	"""All findings for the Python source at `path`, relative to repository `root`."""
+	with open(os.path.join(root, path), encoding='utf-8') as source:
+		tree = ast.parse(source.read())
+	findings = list(_python_documentation(path, tree))
+	findings.extend(_python_order(path, tree))
+	for node in ast.walk(tree):
+		if isinstance(node, ast.ImportFrom) and node.module != '__future__':
+			findings.append(Finding(path, node.lineno, 'PY-Import', 'names imported from a module', 'import the module and call qualified'))
+		elif isinstance(node, ast.Import) and any(alias.asname for alias in node.names):
+			findings.append(Finding(path, node.lineno, 'PY-Import', 'module imported under another name', 'import it under its own name'))
+	constants = {target.id for node in tree.body if isinstance(node, ast.Assign) for target in node.targets if isinstance(target, ast.Name)}
+	classes = {node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)}
+	allowed = set(config.get('allowed_names', []))
+	seen = set()
+	for name, line in _python_names(tree):
+		# Dunder methods such as `__init__` are names Python dictates.
+		if name in seen or name in allowed or name in classes or re.fullmatch(r'__\w+__', name):
+			continue
+		seen.add(name)
+		if not re.fullmatch(r'_?[a-z][a-z0-9_]*|_', name) and not (name in constants and re.fullmatch(r'[A-Z][A-Z0-9_]*|[A-Z][A-Za-z0-9]*', name)) and not re.fullmatch(r'do_[A-Z]+', name):
+			findings.append(Finding(path, line, 'NAME-Case', '`%s` is not snake_case' % name, 'use snake_case, with PascalCase classes'))
+		elif name in SHORT_NAMES or (len(name) == 1 and name not in LOOP_INDICES | {'_'}):
+			findings.append(Finding(path, line, 'NAME-Short', '`%s` is short or abbreviated' % name, 'spell out what it holds'))
+	return findings
+
+
+def check_imports_bare(path, code):
+	"""Yields an `IMP-Bare` finding for each import that is neither `static`, selective, renamed nor a `public` re-export."""
+	for match in re.finditer(r'(?<![\w.])import\s+([\w.\s,]+);', code):
+		before = code[:match.start()].rstrip()
+		if before.endswith(('static', 'public')):
+			continue
+		yield Finding(path, line_of(code, match.start()), 'IMP-Bare', 'bare `import %s;`' % match.group(1).strip(), 'use `static import` and qualify, or import the UFCS functions selectively')
+
+
+def check_indentation(path, text, code):
+	"""Yields an `INDENT-Spaces` finding for each line indented with spaces whose first character is code, not part of a comment or string."""
+	for number, (line, stripped) in enumerate(zip(text.split('\n'), code.split('\n')), 1):
+		first = len(line) - len(line.lstrip())
+		if line.startswith(' ') and first < len(stripped) and not stripped[first].isspace():
+			yield Finding(path, number, 'INDENT-Spaces', 'line indented with spaces', 'indent with tabs')
+
+
+def _test_code(code):
+	"""`code` with every test block and `version(unittest)` declaration blanked, newlines kept."""
+	blanked = list(code)
+	ranges = list(test_ranges(code))
+	for match in re.finditer(r'\bversion\s*\(\s*unittest\s*\)\s*(?![{:\s])', code):
+		semicolon = code.find(';', match.end())
+		brace = code.find('{', match.end())
+		if brace != -1 and (semicolon == -1 or brace < semicolon):
+			end = matching_brace(code, brace)
+			ranges.append((match.start(), end if end is not None else len(code)))
+		elif semicolon != -1:
+			ranges.append((match.start(), semicolon))
+	for start, end in ranges:
+		for at in range(start, min(end + 1, len(code))):
+			if blanked[at] != '\n':
+				blanked[at] = ' '
+	return ''.join(blanked)
+
+
+def check_test_order(path, code):
+	"""Yields an `ORDER-Tests` finding for a library module's first declaration after its first `unittest`; files outside `source/` are test or example programs."""
+	if not path.replace(os.sep, '/').startswith('source/'):
+		return
+	first = re.search(r'(?<![\w(])unittest\s*\{', code)
+	if not first:
+		return
+	after = _test_code(code)[first.start():]
+	after = re.sub(r'\b(?:static\s+if|version|debug)\s*\((?:[^()]|\([^()]*\))*\)|@(?:safe|system|trusted)\b|\belse\b|[{}]', ' ', after)
+	leftover = re.search(r'\S', after)
+	if leftover:
+		yield Finding(path, line_of(code, first.start() + leftover.start()), 'ORDER-Tests', 'declaration after the first unittest', 'move it above the tests, into its section; only unittests come last')
+
+
+def check_private_members(path, code):
+	"""Yields a `MEMBER-Private` finding for each `private` member of a struct, union or mixin template, function bodies aside."""
+	bodies = [(function.body_start, function.body_start + len(function.body)) for function in functions(code)]
+	for match in re.finditer(r'\b(?:struct|union|mixin\s+template)\s+\w+[^;{}]*\{', code):
+		close_at = matching_brace(code, match.end() - 1)
+		if close_at is None:
+			continue
+		for private in re.finditer(r'\bprivate\b', code[match.end():close_at]):
+			at = match.end() + private.start()
+			if not inside(bodies, at):
+				yield Finding(path, line_of(code, at), 'MEMBER-Private', '`private` struct member', 'drop `private`; member access control does not exist at the C or DOIR level')
+
+
+def check_validate_name(path, code):
+	"""Yields a `NAME-Validate` finding for each function named `validate`."""
+	for function in functions(code):
+		if function.name == 'validate':
+			yield Finding(path, line_of(code, function.start), 'NAME-Validate', 'invariant checker named `validate`', 'name it `validateInvariants`')
+
+
+def check_comment_blocks(path, text, config):
+	"""Yields a `CMT-Block` finding for each run of own-line `//` comment lines over `config['max_comment_words']` words in all."""
+	run, words, first = None, 0, None
+	for line in list(comment_lines(text)) + [None]:
+		marker = line is not None and re.match(r'\s*(?:wrapper|bounded):', line.prose)
+		joins = line is not None and line.comment == '//' and line.own and not marker and run is not None and line.line == run + 1
+		if not joins:
+			if run is not None and words > config['max_comment_words']:
+				yield Finding(path, first, 'CMT-Block', 'comment of %d words, over the cap of %d' % (words, config['max_comment_words']), 'say only the non-obvious point, or move the explanation into the documentation')
+			run, words, first = None, 0, None
+			if line is not None and line.comment == '//' and line.own and not marker:
+				run, words, first = line.line, word_count(line.prose), line.line
+			continue
+		run, words = line.line, words + word_count(line.prose)
+
+
+def markdown_code(text):
+	"""Markdown `text` with only the lines of its `d` code blocks kept, everything else blanked."""
+	kept = []
+	inside_block = False
+	for line in text.split('\n'):
+		if line.startswith('```'):
+			inside_block = not inside_block and line.strip() == '```d'
+			kept.append('')
+		else:
+			kept.append(line if inside_block else '')
+	return '\n'.join(kept)
+
+
+def lint_markdown(path, root, config):
+	"""Naming findings for the `d` code blocks of the Markdown file at `path`, relative to repository `root`."""
+	with open(os.path.join(root, path), encoding='utf-8') as source:
+		code = strip_code(markdown_code(source.read()))
+	return list(check_declared_names(path, code, config))
+
+
 def lint(path, root, config):
 	"""All findings for the D source at `path`, relative to repository `root`."""
 	with open(os.path.join(root, path), encoding='utf-8') as source:
@@ -471,12 +902,150 @@ def lint(path, root, config):
 	findings = []
 	findings.extend(check_names(path, code))
 	findings.extend(check_wrappers(path, text, code))
-	findings.extend(check_length(path, code, config))
+	findings.extend(check_size(path, code, config))
 	findings.extend(check_recursion(path, text, code))
 	findings.extend(check_layers(path, code, config))
 	findings.extend(check_remap(path, code, config))
 	findings.extend(check_ecrs_writes(path, code, config))
-	findings.extend(check_comments(path, text))
+	findings.extend(check_imports(path, code))
+	findings.extend(check_comments(path, text, config))
+	findings.extend(check_asserts(path, text, code))
+	findings.extend(check_declared_names(path, code, config))
+	findings.extend(check_parameters(path, code))
+	findings.extend(check_members(path, code, config))
+	findings.extend(check_compression(path, code))
+	findings.extend(check_imports_bare(path, code))
+	findings.extend(check_indentation(path, text, code))
+	findings.extend(check_test_order(path, code))
+	findings.extend(check_private_members(path, code))
+	findings.extend(check_validate_name(path, code))
+	findings.extend(check_comment_blocks(path, text, config))
+	findings.extend(check_declared_names(path, strip_code(example_code(text)), config))
+	return findings
+
+
+# --- review (report-only) ------------------------------------------------------------
+
+PLACEHOLDER = re.compile(r'\bexpected\b|condition holds|behaved|invariants hold|as intended|works|is correct|succeeded as')
+
+CHANGELOG = re.compile(r'\b(?:TODO|FIXME|XXX|HACK)\b|\b(?:previously (?:was|were|did|had|used)|used to (?:be|have|include|call|live|take)|was renamed|changed (?:to|from)|no longer)\b', re.I)
+
+# Calls that report failure through their result, whose result a statement must not drop.
+FALLIBLE = re.compile(r'(?:pushBack|pushFront|insert|reserve|growToSize|clone\w*|copyInto|writeAll|writeFile|rehash|create|append\w*|concatenate|format\w*|allocate\w*|openFile|readFile|removeFile|splice|shrinkToFit|grow)')
+
+CONTRACT = re.compile(r'\s*(?:foreach\s*\([^;)]*;[^)]*\)\s*)?(?:static\s+)?assert\s*\(|\s*validateInvariants\s*\(|\s*version\s*\(\s*assert\s*\)\s*assert')
+
+COMMON_SHORT_WORDS = {'i', 'in', 'is', 'to', 'ok', 'on', 'of', 'or', 'if', 'id', 'do', 'bc', 'fp', 'js'}
+
+
+def _statements(numbered_lines):
+	"""Top-level statements of a function body as `[line, text]`, with continuation lines, and the body of a brace-less loop, folded into the line that opens them."""
+	result = []
+	depth = 0
+	folding = False
+	for number, line in numbered_lines:
+		if depth == 0 and not folding:
+			result.append([number, line])
+		else:
+			result[-1][1] += '\n' + line
+		depth += sum(line.count(opening) - line.count(closing) for opening, closing in ('()', '{}', '[]'))
+		depth = max(depth, 0)
+		folding = depth == 0 and re.match(r'\s*(?:foreach|foreach_reverse|for)\s*\(.*\)\s*$', line) is not None
+	return result
+
+
+def _contract(part):
+	"""Whether statement `part` is an assert, a `validateInvariants` check, or a loop over one; an unreachable `assert(0)` is none."""
+	loop = re.match(r'\s*(?:foreach|foreach_reverse|for)\s*\(.*\)\s*\n', part)
+	body = part[loop.end():] if loop else part
+	return CONTRACT.match(body) is not None and not re.match(r'\s*assert\s*\(\s*(?:0|false)\s*[,)]', body)
+
+
+def _comment(part):
+	return part.strip().startswith(('//', '/*', '*'))
+
+
+def _review_rhythm(path, text, code, function):
+	raw = text.split('\n')
+	first = line_of(code, function.body_start)
+	last = line_of(code, function.body_start + len(function.body))
+	parts = _statements([(number, raw[number - 1]) for number in range(first + 1, last)])
+	index = 0
+	while index < len(parts) and (_contract(parts[index][1]) or _comment(parts[index][1])):
+		index += 1
+	contracts = any(_contract(part[1]) for part in parts[:index])
+	if contracts and index < len(parts) and parts[index][1].strip() and not parts[index][1].strip().startswith(('return', '}')):
+		yield Finding(path, parts[index][0], 'REVIEW-Rhythm', '`%s` has no blank line after its preconditions' % function.name, 'separate the preconditions from the body')
+	end = len(parts)
+	while end > 0 and not parts[end - 1][1].strip():
+		end -= 1
+	if end > 0 and parts[end - 1][1].strip().startswith('return'):
+		end -= 1
+	start = end
+	while start > 0 and (_contract(parts[start - 1][1]) or _comment(parts[start - 1][1])):
+		start -= 1
+	contracts = any(_contract(part[1]) for part in parts[start:end])
+	if contracts and index < start < end and parts[start - 1][1].strip():
+		yield Finding(path, parts[start][0], 'REVIEW-Rhythm', '`%s` has no blank line before its postconditions' % function.name, 'separate the postconditions from the body')
+
+
+def _review_asserts(path, text, code):
+	raw = text.split('\n')
+	for match in re.finditer(r'(?<![\w.])assert\s*\(', code):
+		open_at = match.end() - 1
+		arguments = _arguments(code, open_at)
+		comma = _top_level_comma(arguments)
+		line = line_of(code, match.start())
+		if comma >= 0 and PLACEHOLDER.search(text[open_at + comma + 2:open_at + 1 + len(arguments)]):
+			yield Finding(path, line, 'REVIEW-Placeholder', 'assert message says only that something is as expected', 'say what should hold')
+		assignment = re.match(r'\s*(?:auto |const |immutable |\w+ )?([\w.]+) = (.+);\s*$', raw[line - 2]) if line > 1 else None
+		if assignment and re.match(r'\s*assert\(\s*' + re.escape(assignment.group(1)) + r'\s*==\s*' + re.escape(assignment.group(2)) + r'\s*[,)]', raw[line - 1]):
+			yield Finding(path, line, 'REVIEW-Tautology', 'assert restates the assignment before it', 'assert a real contract, or drop it')
+
+
+def _review_comments(path, text, code):
+	for line in comment_lines(text):
+		if CHANGELOG.search(line.prose):
+			yield Finding(path, line.line, 'REVIEW-Changelog', 'comment reads as a to-do or change log', 'say what is true now, or track the work elsewhere')
+		if line.comment == '//' and re.search(r'(?:;|\)\s*\{)\s*$', line.prose) and not re.match(r'\s*(?:wrapper|bounded):', line.prose):
+			yield Finding(path, line.line, 'REVIEW-Changelog', 'comment looks like commented-out code', 'delete it')
+		for name in re.finditer(r'`([a-z]{1,2})(?:\[[^`]*\]|\.[\w.]+)?`', line.prose):
+			declared = re.search(r'[\w\])*]\s+%s\s*[;=,)]|foreach\s*\(\s*(?:\w+\s*,\s*)?%s\s*;|enum\s+\w+\s*\{[^}]*\b%s\b' % ((re.escape(name.group(1)),) * 3), code)
+			if name.group(1) not in COMMON_SHORT_WORDS and name.group(1) not in CONFIG.get('allowed_names', []) and not declared:
+				yield Finding(path, line.line, 'REVIEW-CommentName', 'comment names `%s`, which this file does not declare' % name.group(1), 'name what it refers to')
+
+
+def _review_calls(path, code):
+	tests = test_ranges(code)
+	void_only = {}
+	for statement in re.finditer(r'(?m)^[ \t]*((?:[\w.\[\]]+\.)?(' + FALLIBLE.pattern + r')(?:!\S+?)?\s*\([^;]*\)\s*;)', code):
+		name = statement.group(2)
+		if name not in void_only:
+			kinds = set(re.findall(r'(?m)^[ \t]*(?:(?:static|package|private)[ \t]+)*(\S+)[ \t]+%s[ \t]*(?:\([^)]*\)[ \t]*)?\(' % re.escape(name), code))
+			void_only[name] = kinds - {'else', 'return', 'do'} == {'void'}
+		if not void_only[name] and not inside(tests, statement.start()):
+			yield Finding(path, line_of(code, statement.start()), 'REVIEW-Dropped', 'result of `%s`, which can fail, may be dropped' % name, 'check it, or discard it with `cast(void)` if it is not fallible here')
+	for match in re.finditer(r'(?m)^[ \t]*(?:version\s*\([^)]*\)\s*)?import\s+([\w.]+)\s*:\s*([^;]+);', code):
+		for name in (part.strip() for part in match.group(2).split(',')):
+			calls = len(re.findall(r'(?<![\w.])%s\s*(?:\(|!\s*[\w(])' % re.escape(name), code))
+			declared = len(re.findall(r'\b\w[\w!()\[\]*.]*\s+%s\s*(?:\(|!)' % re.escape(name), code))
+			if name[:1].isupper() or calls > declared:
+				yield Finding(path, line_of(code, match.start()), 'REVIEW-UfcsImport', '`%s` is imported selectively but not called through UFCS' % name, 'qualify it and drop it from the selective import')
+
+
+def review(path, root):
+	"""Findings for the D source at `path`, relative to `root`, that need a reader's judgment; `--review` prints them without failing."""
+	with open(os.path.join(root, path), encoding='utf-8') as source:
+		text = source.read()
+	code = strip_code(text)
+	tests = test_ranges(code)
+	findings = []
+	for function in functions(code):
+		if not inside(tests, function.start):
+			findings.extend(_review_rhythm(path, text, code, function))
+	findings.extend(_review_asserts(path, text, code))
+	findings.extend(_review_comments(path, text, code))
+	findings.extend(_review_calls(path, code))
 	return findings
 
 
@@ -485,7 +1054,7 @@ def lint(path, root, config):
 def _shape(body):
 	tokens = re.findall(r'[A-Za-z_]\w*|\d+|\S', body)
 	keywords = CONTROL | {'return', 'foreach', 'break', 'continue', 'null', 'true', 'false'}
-	return [t if t in keywords or not re.match(r'[A-Za-z_\d]', t) else ('N' if t[0].isdigit() else 'I') for t in tokens]
+	return [token if token in keywords or not re.match(r'[A-Za-z_\d]', token) else ('N' if token[0].isdigit() else 'I') for token in tokens]
 
 
 def duplicates(roots, minimum_tokens=40):
@@ -506,32 +1075,64 @@ def duplicates(roots, minimum_tokens=40):
 	return [group for group in seen.values() if len({entry[0] for entry in group}) > 1]
 
 
+def run_dscanner(root, paths):
+	"""Runs `dscanner --styleCheck` with `dscanner.ini` when both are available, printing the findings `CONFIG['dscanner_ignore']` does not accept and returning whether any remain."""
+	tool = shutil.which('dscanner')
+	config = os.path.join(root, 'dscanner.ini')
+	if not tool or not os.path.exists(config) or not paths:
+		return False
+	result = subprocess.run([tool, '--styleCheck', '--config', config, *paths], cwd=root, capture_output=True, text=True)
+	accepted = [re.compile(pattern) for pattern in CONFIG.get('dscanner_ignore', [])]
+	lines = [line for line in (result.stdout + result.stderr).splitlines() if line.strip() and not any(pattern.search(line) for pattern in accepted)]
+	if lines:
+		print('\n'.join(lines))
+	return bool(lines)
+
+
 def main():
 	"""Lints the sources named on the command line, or `CONFIG['sources']`, and prints each finding."""
 	root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 	arguments = sys.argv[1:]
 	reporting = '--report' in arguments
-	arguments = [a for a in arguments if a != '--report']
+	reviewing = '--review' in arguments
+	arguments = [argument for argument in arguments if argument not in ('--report', '--review')]
 	across = []
 	while '--across' in arguments:
 		at = arguments.index('--across')
 		del arguments[at]
 		while at < len(arguments) and not arguments[at].startswith('-') and not arguments[at].endswith('.d'):
 			across.append(arguments.pop(at))
-	paths = [os.path.relpath(os.path.abspath(a), root) for a in arguments]
+	paths = [os.path.relpath(os.path.abspath(argument), root) for argument in arguments]
 	if not paths:
-		paths = sorted({os.path.relpath(p, root) for pattern in CONFIG['sources'] for p in glob.glob(os.path.join(root, pattern), recursive=True)})
+		patterns = CONFIG['sources'] + CONFIG.get('python', []) + CONFIG.get('markdown', [])
+		paths = sorted({os.path.relpath(found, root) for pattern in patterns for found in glob.glob(os.path.join(root, pattern), recursive=True)})
+	scripts = [path for path in paths if path.endswith('.py')]
+	documents = [path for path in paths if path.endswith('.md')]
+	paths = [path for path in paths if path.endswith('.d')]
 	if reporting:
 		report(paths, root)
 	failed = False
+	for path in scripts:
+		for finding in lint_python(path, root, CONFIG):
+			failed = True
+			print('%s:%d: %s: %s; %s' % finding)
+	for path in documents:
+		for finding in lint_markdown(path, root, CONFIG):
+			failed = True
+			print('%s:%d: %s: %s; %s' % finding)
 	for path in paths:
 		for finding in lint(path, root, CONFIG):
 			failed = True
 			print('%s:%d: %s: %s; %s' % finding)
+		if reviewing:
+			for finding in review(path, root):
+				print('%s:%d: %s: %s; %s' % finding)
+	if run_dscanner(root, paths):
+		failed = True
 	if across:
-		for group in duplicates([root] + [os.path.abspath(a) for a in across]):
+		for group in duplicates([root] + [os.path.abspath(other) for other in across]):
 			first = group[0]
-			others = ', '.join('%s:%d (%s)' % (os.path.join(os.path.basename(r), p), line, name) for r, p, line, name in group[1:])
+			others = ', '.join('%s:%d (%s)' % (os.path.join(os.path.basename(repository), path), line, name) for repository, path, line, name in group[1:])
 			print('%s:%d: DUP-Across: `%s` has the same body as %s; keep one, in the lowest library that has everything it needs' % (os.path.join(os.path.basename(first[0]), first[1]), first[2], first[3], others))
 	sys.exit(1 if failed else 0)
 

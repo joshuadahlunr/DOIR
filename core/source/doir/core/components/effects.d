@@ -6,18 +6,15 @@
 /// static import ecrs.context;
 /// auto store = ecrs.context.create();
 /// scope(exit) ecrs.context.free(store);
-/// immutable e = ecrs.context.addEntity(store);
-/// ecrs.context.addComponent!FrozenFlags(store, e).flags = 1;
-/// assert(ecrs.context.getComponent!FrozenFlags(store, e).flags == 1);
+/// immutable entity = ecrs.context.addEntity(store);
+/// ecrs.context.addComponent!FrozenFlags(store, entity).flags = 1;
+/// assert(ecrs.context.getComponent!FrozenFlags(store, entity).flags == 1);
 /// ---
 module doir.core.components.effects;
 
-static import ecrs.relation;
-static import ecrs.registry;
-
 static import doir.core.logs;
-
-public import ecrs.registry : EntityId, invalidEntity;
+static import ecrs.registry;
+static import ecrs.relation;
 
 @nogc nothrow:
 
@@ -58,6 +55,10 @@ struct Overloads {
 	mixin ecrs.relation.Relates;
 }
 
-unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
-	static assert(ecrs.registry.hasRemapEntities!FlagsLog && ecrs.registry.hasRemapEntities!OverloadsLog && ecrs.registry.hasRemapEntities!OnLog && ecrs.registry.hasRemapEntities!On && ecrs.registry.hasRemapEntities!Overloads);
+@system unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
+	static assert(ecrs.registry.hasRemapEntities!FlagsLog, "FlagsLog must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!OverloadsLog, "OverloadsLog must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!OnLog, "OnLog must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!On, "On must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!Overloads, "Overloads must have remapEntities");
 }

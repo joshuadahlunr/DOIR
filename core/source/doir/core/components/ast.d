@@ -6,21 +6,18 @@
 /// static import ecrs.context;
 /// auto store = ecrs.context.create();
 /// scope(exit) ecrs.context.free(store);
-/// immutable t = ecrs.context.addEntity(store), e = ecrs.context.addEntity(store);
-/// ecrs.context.addComponent!TypeOf(store, e).type = t;
-/// assert(ecrs.context.getComponent!TypeOf(store, e).type == t);
+/// immutable typeEntity = ecrs.context.addEntity(store), entity = ecrs.context.addEntity(store);
+/// ecrs.context.addComponent!TypeOf(store, entity).type = typeEntity;
+/// assert(ecrs.context.getComponent!TypeOf(store, entity).type == typeEntity);
 /// ---
 module doir.core.components.ast;
 
+static import doir.core.strings;
+static import ecrs.context;
+static import ecrs.registry;
+static import ecrs.relation;
 static import fp.dynarray;
 static import fp.lifecycle;
-
-static import ecrs.context;
-static import ecrs.relation;
-static import ecrs.registry;
-
-public import ecrs.registry : EntityId, invalidEntity;
-public import doir.core.strings : StringId;
 
 @nogc nothrow:
 
@@ -29,7 +26,7 @@ public import doir.core.strings : StringId;
 
 /// The interned declaration name; absent for `_` declarations.
 struct Name {
-	StringId value;
+	doir.core.strings.StringId value; /// The interned identifier.
 }
 
 /// The enclosing entity: the block that lists this declaration, the function type that lists this parameter (`R-Param`), or the declaration whose type is this function type written in place (`WF-Par`).
@@ -50,9 +47,9 @@ struct TypeOf {
 /// The layout ⟨size, align, unique⟩ in bits.
 /// The parser writes it zeroed on an aggregate or function type; layout queries fill in size and alignment.
 struct TypeDefinition {
-	size_t size = 0;
-	size_t alignment = 0;
-	size_t unique = ReservedUnique.structural;
+	size_t size = 0; /// Size in bits.
+	size_t alignment = 0; /// Alignment in bits.
+	size_t unique = ReservedUnique.structural; /// Structural or distinct type discriminator.
 }
 
 /// The discriminators the builtin types reserve, so `S-Struct` keeps them apart from every structural type of the same layout (`M-Distinct`, `S-Numeric`, `FP-Type`).
@@ -101,66 +98,108 @@ struct ConstantVal {
 	union {
 		ulong integerValue = 0; /// An integer literal's bit pattern, a negative integer's two's-complement bit pattern, or a character literal's code point.
 		double floatValue; /// A float literal, rounded to its declared type later (`V-Literal`).
-		StringId bytesValue; /// A string literal's bytes after escapes, interned.
+		doir.core.strings.StringId bytesValue; /// A string literal's bytes after escapes, interned.
 	}
+}
 
-	/// An integer or character literal.
-	///
-	/// Examples:
-	/// ---
-	/// assert(ConstantVal.integer(0xFF).integerValue == 255);
-	/// ---
-	static ConstantVal integer(ulong value) @nogc nothrow { ConstantVal c; c.kind = Kind.integer; c.integerValue = value; return c; }
+/// An integer or character literal.
+///
+/// Params:
+///   value = The integer value or character code point.
+///
+/// Returns: A `ConstantVal` of kind `Kind.integer`.
+///
+/// Examples:
+/// ---
+/// assert(integerConstant(0xFF).integerValue == 255);
+/// ---
+ConstantVal integerConstant(ulong value) {
+	ConstantVal result;
+	result.kind = ConstantVal.Kind.integer;
+	result.integerValue = value;
+	return result;
+}
 
-	/// The negative integer `-magnitude`, its bit pattern stored as two's complement.
-	///
-	/// Examples:
-	/// ---
-	/// assert(ConstantVal.negativeInteger(5).kind == ConstantVal.Kind.negativeInteger);
-	/// assert(ConstantVal.negativeInteger(5).integerValue == ulong.max - 4);
-	/// ---
-	static ConstantVal negativeInteger(ulong magnitude) @nogc nothrow { ConstantVal c; c.kind = Kind.negativeInteger; c.integerValue = 0 - magnitude; return c; }
+/// The negative integer `-magnitude`, its bit pattern stored as two's complement.
+///
+/// Params:
+///   magnitude = The positive magnitude to negate.
+///
+/// Returns: A `ConstantVal` of kind `Kind.negativeInteger`.
+///
+/// Examples:
+/// ---
+/// assert(negativeIntegerConstant(5).kind == ConstantVal.Kind.negativeInteger);
+/// assert(negativeIntegerConstant(5).integerValue == ulong.max - 4);
+/// ---
+ConstantVal negativeIntegerConstant(ulong magnitude) {
+	ConstantVal result;
+	result.kind = ConstantVal.Kind.negativeInteger;
+	result.integerValue = 0 - magnitude;
+	return result;
+}
 
-	/// A float literal.
-	///
-	/// Examples:
-	/// ---
-	/// assert(ConstantVal.float_(0.5).kind == ConstantVal.Kind.float_);
-	/// ---
-	static ConstantVal float_(double value) @nogc nothrow { ConstantVal c; c.kind = Kind.float_; c.floatValue = value; return c; }
+/// A float literal.
+///
+/// Params:
+///   value = The floating-point value.
+///
+/// Returns: A `ConstantVal` of kind `Kind.float_`.
+///
+/// Examples:
+/// ---
+/// assert(floatConstant(0.5).kind == ConstantVal.Kind.float_);
+/// ---
+ConstantVal floatConstant(double value) {
+	ConstantVal result;
+	result.kind = ConstantVal.Kind.float_;
+	result.floatValue = value;
+	return result;
+}
 
-	/// A string literal, its bytes already interned.
-	///
-	/// Examples:
-	/// ---
-	/// assert(ConstantVal.bytes(StringId(3)).bytesValue == StringId(3));
-	/// ---
-	static ConstantVal bytes(StringId value) @nogc nothrow { ConstantVal c; c.kind = Kind.bytes; c.bytesValue = value; return c; }
+/// A string literal, its bytes already interned.
+///
+/// Params:
+///   value = The interned byte string identifier.
+///
+/// Returns: A `ConstantVal` of kind `Kind.bytes`.
+///
+/// Examples:
+/// ---
+/// static import doir.core.strings;
+/// assert(bytesConstant(doir.core.strings.StringId(3)).bytesValue == doir.core.strings.StringId(3));
+/// ---
+ConstantVal bytesConstant(doir.core.strings.StringId value) {
+	ConstantVal result;
+	result.kind = ConstantVal.Kind.bytes;
+	result.bytesValue = value;
+	return result;
 }
 
 /// The flag set of Part II §1.
 /// The parser writes `Valueless`, `Namespace`, `Export`, `Comptime` on literals (`C-Constant`) and the call prefixes; every other flag is a comptime effect, positioned by `C-Order`.
 struct Flags {
+	/// Flag bit constants (Part II §1).
 	enum : uint {
-		None = 0,
+		None = 0, /// No flags set.
 		// Bits 0–12 keep the legacy values, which the legacy `mizu.doir` (`tools/mizu_gen.d`) wrote as constants.
-		Valueless = 1 << 0,
-		Namespace = 1 << 1,
-		Export = 1 << 2,
-		Comptime = 1 << 3,
-		AlwaysComptime = 1 << 4,
-		NeverComptime = 1 << 5,
-		ReadOnly = 1 << 6,
-		Union = 1 << 7,
-		Pure = 1 << 8,
-		Inline = 1 << 9,
-		Flatten = 1 << 10,
-		Tail = 1 << 11,
-		SharedBody = 1 << 12,
-		Packed = 1 << 13,
-		Signed = 1 << 14,
-		Float = 1 << 15,
-		NeverInline = 1 << 16,
+		Valueless = 1 << 0, /// Declaration has no value (`x : T`).
+		Namespace = 1 << 1, /// Namespace block.
+		Export = 1 << 2, /// Exported symbol.
+		Comptime = 1 << 3, /// Evaluated at compile time.
+		AlwaysComptime = 1 << 4, /// Must always be evaluated at compile time.
+		NeverComptime = 1 << 5, /// Must never be evaluated at compile time.
+		ReadOnly = 1 << 6, /// Read-only binding.
+		Union = 1 << 7, /// Aggregate fields overlap as a union.
+		Pure = 1 << 8, /// Function has no side effects.
+		Inline = 1 << 9, /// Request inlining.
+		Flatten = 1 << 10, /// Flatten aggregate fields.
+		Tail = 1 << 11, /// Tail call.
+		SharedBody = 1 << 12, /// Function body shared across specializations.
+		Packed = 1 << 13, /// Aggregate has no padding between fields.
+		Signed = 1 << 14, /// Signed integer base type.
+		Float = 1 << 15, /// Floating-point base type.
+		NeverInline = 1 << 16, /// Forbid inlining.
 	}
 
 	uint flags = None; /// The set, one bit per flag.
@@ -174,55 +213,71 @@ enum deducedTypeName = "deduced type";
 
 /// An unresolved type: the interned path written in type position, stood in for by `TypeOf` once resolved.
 struct LookupTypeOf {
-	StringId name;
+	doir.core.strings.StringId name; /// Interned type path.
 }
 
 /// An unresolved return type of a function type, stood in for by `FunctionReturn`.
 struct LookupFunctionReturn {
-	StringId name;
+	doir.core.strings.StringId name; /// Interned return type path.
 }
 
 /// An unresolved callee, stood in for by `Call`.
 struct LookupCall {
-	StringId name;
+	doir.core.strings.StringId name; /// Interned callee path.
 }
 
 /// The unresolved arguments of a call, every one a name (`WF-Arg`), stood in for by `FunctionInputs`.
 struct LookupFunctionInputs {
-	fp.lifecycle.Owned!StringId names; /// The argument names, in order; an owned fp dynarray, compared and hashed by its contents.
+	fp.dynarray.DynamicArray!(doir.core.strings.StringId) names; /// The argument names, in order; an owned fp dynarray, compared and hashed by its contents.
 }
 
 /// The target of `x : alias = y`, stood in for by `Alias` (`A-Res`).
 struct LookupAlias {
-	StringId name;
+	doir.core.strings.StringId name; /// Interned alias target path.
 }
 
 /// A declaration's value or a parameter's default written as a bare name (`x : T = y`), which evaluation binds as an alias or a copy (`A-Bind`).
 struct LookupValue {
-	StringId name;
+	doir.core.strings.StringId name; /// Interned value target path.
 }
 
-unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
-	static assert(ecrs.registry.hasRemapEntities!Parent && ecrs.registry.hasRemapEntities!Block && ecrs.registry.hasRemapEntities!TypeOf && ecrs.registry.hasRemapEntities!Alias && ecrs.registry.hasRemapEntities!FunctionInputs && ecrs.registry.hasRemapEntities!FunctionReturn && ecrs.registry.hasRemapEntities!Call);
+@system unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
+	static assert(ecrs.registry.hasRemapEntities!Parent, "Parent must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!Block, "Block must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!TypeOf, "TypeOf must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!Alias, "Alias must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!FunctionInputs, "FunctionInputs must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!FunctionReturn, "FunctionReturn must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!Call, "Call must have remapEntities");
 }
 
 version(unittest) static import doir.core.testing;
 
-unittest { // literal payloads, and unresolved arguments hashed by content and released with their component
-	assert(ConstantVal.integer(7).kind == ConstantVal.Kind.integer && ConstantVal.integer(7).integerValue == 7);
-	assert(ConstantVal.negativeInteger(7).kind == ConstantVal.Kind.negativeInteger && ConstantVal.negativeInteger(7).integerValue == ulong.max - 6);
-	assert(ConstantVal.float_(0.5).kind == ConstantVal.Kind.float_ && ConstantVal.float_(0.5).floatValue == 0.5);
-	assert(ConstantVal.bytes(StringId(3)).kind == ConstantVal.Kind.bytes && ConstantVal.bytes(StringId(3)).bytesValue == StringId(3));
+@system unittest { // literal payloads, and unresolved arguments hashed by content and released with their component
+	assert(integerConstant(7).kind == ConstantVal.Kind.integer, "integerConstant kind");
+	assert(integerConstant(7).integerValue == 7, "integerConstant value");
+	assert(negativeIntegerConstant(7).kind == ConstantVal.Kind.negativeInteger, "negativeIntegerConstant kind");
+	assert(negativeIntegerConstant(7).integerValue == ulong.max - 6, "negativeIntegerConstant value");
+	assert(floatConstant(0.5).kind == ConstantVal.Kind.float_, "floatConstant kind");
+	assert(floatConstant(0.5).floatValue == 0.5, "floatConstant value");
+	assert(bytesConstant(doir.core.strings.StringId(3)).kind == ConstantVal.Kind.bytes, "bytesConstant kind");
+	assert(bytesConstant(doir.core.strings.StringId(3)).bytesValue == doir.core.strings.StringId(3), "bytesConstant value");
 
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
-	immutable a = doir.core.testing.addEntity(store), b = doir.core.testing.addEntity(store);
-	assert(ecrs.context.addComponent!LookupFunctionInputs(store, a) !is null && ecrs.context.addComponent!LookupFunctionInputs(store, b) !is null);
-	auto x = &ecrs.context.getForWriting!LookupFunctionInputs(store, a), y = &ecrs.context.getForWriting!LookupFunctionInputs(store, b);
-	assert(fp.dynarray.pushBack(x.names.p, StringId(1)) && fp.dynarray.pushBack(y.names.p, StringId(1)));
-	assert(x.names.p !is y.names.p && fp.lifecycle.contentHash(*x) == fp.lifecycle.contentHash(*y) && fp.lifecycle.equal(*x, *y));
-	assert(fp.dynarray.pushBack(y.names.p, StringId(2)));
-	assert(fp.lifecycle.contentHash(*x) != fp.lifecycle.contentHash(*y) && !fp.lifecycle.equal(*x, *y));
-	assert(ecrs.context.removeComponent!LookupFunctionInputs(store, a));
-	assert(!ecrs.context.hasComponent!LookupFunctionInputs(store, a));
+	immutable first = doir.core.testing.addEntity(store), second = doir.core.testing.addEntity(store);
+	assert(ecrs.context.addComponent!LookupFunctionInputs(store, first) !is null, "add first LookupFunctionInputs");
+	assert(ecrs.context.addComponent!LookupFunctionInputs(store, second) !is null, "add second LookupFunctionInputs");
+	auto firstInputs = &ecrs.context.getForWriting!LookupFunctionInputs(store, first);
+	auto secondInputs = &ecrs.context.getForWriting!LookupFunctionInputs(store, second);
+	assert(fp.dynarray.pushBack(firstInputs.names, doir.core.strings.StringId(1)), "push first name");
+	assert(fp.dynarray.pushBack(secondInputs.names, doir.core.strings.StringId(1)), "push second name");
+	assert(firstInputs.names.ptr !is secondInputs.names.ptr, "distinct backing buffers");
+	assert(fp.lifecycle.contentHash(*firstInputs) == fp.lifecycle.contentHash(*secondInputs), "equal inputs hash equal");
+	assert(fp.lifecycle.equal(*firstInputs, *secondInputs), "equal inputs compare equal");
+	assert(fp.dynarray.pushBack(secondInputs.names, doir.core.strings.StringId(2)), "push extra name");
+	assert(fp.lifecycle.contentHash(*firstInputs) != fp.lifecycle.contentHash(*secondInputs), "different inputs hash different");
+	assert(!fp.lifecycle.equal(*firstInputs, *secondInputs), "different inputs compare different");
+	assert(ecrs.context.removeComponent!LookupFunctionInputs(store, first), "remove LookupFunctionInputs");
+	assert(!ecrs.context.hasComponent!LookupFunctionInputs(store, first), "removed LookupFunctionInputs absent");
 }

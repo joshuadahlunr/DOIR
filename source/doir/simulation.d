@@ -6,6 +6,11 @@ module doir.simulation;
 version(unittest):
 
 static import diagnose;
+static import doir.checks;
+static import doir.core.strings;
+static import doir.printer;
+static import doir.query;
+static import doir.source;
 static import ecrs.context;
 static import ecrs.registry;
 static import fp.algorithms;
@@ -16,12 +21,6 @@ static import fp.rope;
 static import fp.string;
 static import fp.testing;
 
-static import doir.checks;
-static import doir.printer;
-static import doir.query;
-static import doir.source;
-static import doir.core.strings;
-
 @nogc nothrow:
 
 private alias EntityId = ecrs.registry.EntityId;
@@ -30,47 +29,47 @@ private alias EntityId = ecrs.registry.EntityId;
 // --- comparing ---------------------------------------------------------------
 
 // Whether `d` and `other` agree in kind, message, location, closing note and context, and each annotation's position and message.
-private bool sameDiagnostic(ref const diagnose.Diagnostic d, ref const diagnose.Diagnostic other) @trusted {
-	if (d.kind != other.kind || fp.string.slice(d.message) != fp.string.slice(other.message)) return false;
-	if (d.location.start != other.location.start || d.location.end != other.location.end) return false;
-	if (fp.string.slice(d.note) != fp.string.slice(other.note) || fp.string.slice(d.contextMessage) != fp.string.slice(other.contextMessage)) return false;
-	if (fp.dynarray.length(d.annotations) != fp.dynarray.length(other.annotations)) return false;
-	foreach (j; 0 .. fp.dynarray.length(d.annotations))
-		if (d.annotations[j].position != other.annotations[j].position || fp.string.slice(d.annotations[j].message) != fp.string.slice(other.annotations[j].message)) return false;
+private bool sameDiagnostic(ref const diagnose.Diagnostic diagnostic, ref const diagnose.Diagnostic other) @trusted {
+	if (diagnostic.kind != other.kind || fp.string.slice(diagnostic.message) != fp.string.slice(other.message)) return false;
+	if (diagnostic.location.lineColumn.start != other.location.lineColumn.start || diagnostic.location.lineColumn.end != other.location.lineColumn.end) return false;
+	if (fp.string.slice(diagnostic.note) != fp.string.slice(other.note) || fp.string.slice(diagnostic.contextMessage) != fp.string.slice(other.contextMessage)) return false;
+	if (fp.dynarray.size(diagnostic.annotations) != fp.dynarray.size(other.annotations)) return false;
+	foreach (j; 0 .. fp.dynarray.size(diagnostic.annotations))
+		if (diagnostic.annotations[j].range.lineColumn != other.annotations[j].range.lineColumn || fp.string.slice(diagnostic.annotations[j].message) != fp.string.slice(other.annotations[j].message)) return false;
 	return true;
 }
 
-/// Whether `a` and `b` hold the same diagnostics in the same order: kind, message, location, closing note and context, and each annotation's position and message.
+/// Whether `first` and `second` hold the same diagnostics in the same order: kind, message, location, closing note and context, and each annotation's position and message.
 ///
 /// Examples:
 /// ---
 /// static import diagnose;
-/// diagnose.Manager a, b;
-/// assert(sameDiagnostics(a, b));
+/// diagnose.Manager first, second;
+/// assert(sameDiagnostics(first, second));
 /// ---
-package(doir) bool sameDiagnostics(ref const diagnose.Manager a, ref const diagnose.Manager b) @trusted {
-	if (fp.dynarray.length(a.diagnostics) != fp.dynarray.length(b.diagnostics)) return false;
-	foreach (i; 0 .. fp.dynarray.length(a.diagnostics))
-		if (!sameDiagnostic(a.diagnostics[i], b.diagnostics[i])) return false;
+package(doir) bool sameDiagnostics(ref const diagnose.Manager first, ref const diagnose.Manager second) @trusted {
+	if (fp.dynarray.size(first.diagnostics) != fp.dynarray.size(second.diagnostics)) return false;
+	foreach (i; 0 .. fp.dynarray.size(first.diagnostics))
+		if (!sameDiagnostic(first.diagnostics[i], second.diagnostics[i])) return false;
 	return true;
 }
 
 
 // Prints one diagnostic of a failed comparison: its location, message, closing note and annotations.
-private void printDiagnostic(const(char)[] side, size_t i, ref const diagnose.Diagnostic d) @trusted {
-	cast(void) fp.io.print(fp.io.Console.error, "  ", side, " #", i, " at ", d.location.start.line, ":", d.location.start.column, " to ", d.location.end.line, ":", d.location.end.column, ": ", fp.string.slice(d.message), "\n");
-	if (d.note !is null) cast(void) fp.io.print(fp.io.Console.error, "    note: ", fp.string.slice(d.note), "\n");
-	foreach (ref a; fp.dynarray.slice(d.annotations)) cast(void) fp.io.print(fp.io.Console.error, "    at ", a.position.line, ":", a.position.column, ": ", fp.string.slice(a.message), "\n");
+private void printDiagnostic(const(char)[] side, size_t i, ref const diagnose.Diagnostic diagnostic) @trusted {
+	cast(void) fp.io.print(fp.io.Console.error, "  ", side, " #", i, " at ", diagnostic.location.lineColumn.start.line, ":", diagnostic.location.lineColumn.start.column, " to ", diagnostic.location.lineColumn.end.line, ":", diagnostic.location.lineColumn.end.column, ": ", fp.string.slice(diagnostic.message), "\n");
+	if (!diagnostic.note.isNull) cast(void) fp.io.print(fp.io.Console.error, "    note: ", fp.string.slice(diagnostic.note), "\n");
+	foreach (ref first; fp.dynarray.slice(diagnostic.annotations)) cast(void) fp.io.print(fp.io.Console.error, "    at ", first.range.lineColumn.start.line, ":", first.range.lineColumn.start.column, ": ", fp.string.slice(first.message), "\n");
 }
 
 // Prints, for a failed comparison, how many diagnostics each side holds and the first that differs, as each side has it.
 private void printDifference(ref const diagnose.Manager edited, ref const diagnose.Manager fresh) @trusted {
-	immutable a = fp.dynarray.length(edited.diagnostics), b = fp.dynarray.length(fresh.diagnostics);
-	cast(void) fp.io.print(fp.io.Console.error, "doir.simulation: the edited engine reports ", a, " diagnostics, a new one ", b, "\n");
-	foreach (i; 0 .. a > b ? a : b) {
-		if (i < a && i < b && sameDiagnostic(edited.diagnostics[i], fresh.diagnostics[i])) continue;
-		if (i < a) printDiagnostic("edited", i, edited.diagnostics[i]);
-		if (i < b) printDiagnostic("new   ", i, fresh.diagnostics[i]);
+	immutable first = fp.dynarray.size(edited.diagnostics), second = fp.dynarray.size(fresh.diagnostics);
+	cast(void) fp.io.print(fp.io.Console.error, "the edited engine reports ", first, " diagnostics, a new one ", second, "\n");
+	foreach (i; 0 .. first > second ? first : second) {
+		if (i < first && i < second && sameDiagnostic(edited.diagnostics[i], fresh.diagnostics[i])) continue;
+		if (i < first) printDiagnostic("edited", i, edited.diagnostics[i]);
+		if (i < second) printDiagnostic("new   ", i, fresh.diagnostics[i]);
 		return;
 	}
 }
@@ -94,7 +93,7 @@ private void open(ref Side side) {
 	side.engine.strings = &side.strings;
 	side.engine.diagnostics = &side.manager;
 	side.file = doir.source.addFile(side.engine, side.strings, "simulated.doir");
-	assert(side.file != doir.source.invalidEntity);
+	assert(side.file != ecrs.registry.invalidEntity, "side.file != ecrs.registry.invalidEntity");
 }
 
 private void close(ref Side side) {
@@ -124,8 +123,8 @@ struct Outcome {
 
 private struct Run {
 	Side edited;
-	char* text; // what the file should hold
-	char* before; // with `trace`, what it held before this step's edit, for a failure to print
+	fp.string.String text; // what the file should hold
+	fp.string.String before; // with `trace`, what it held before this step's edit, for a failure to print
 	fp.algorithms.Random random;
 	ulong seed;
 	size_t step;
@@ -134,9 +133,9 @@ private struct Run {
 }
 
 private noreturn fail(ref Run run, const(char)[] what) {
-	if (run.trace && run.before !is null) cast(void) fp.io.print(fp.io.Console.error, "the text before this step:\n", fp.string.slice(run.before), "\n");
-	cast(void) fp.io.print(fp.io.Console.error, "doir.simulation: seed ", run.seed, ", step ", run.step, ": ", what, "; replay with `bin/doir-simulate --seed ", run.seed, " --seeds 1 --trace`, adding the file if it walked one\n");
-	assert(false, "doir.simulation: the edited engine and a new one disagree");
+	if (run.trace && !run.before.isNull) cast(void) fp.io.print(fp.io.Console.error, "the text before this step:\n", fp.string.slice(run.before), "\n");
+	cast(void) fp.io.print(fp.io.Console.error, "seed ", run.seed, ", step ", run.step, ": ", what, "; replay with `bin/doir-simulate --seed ", run.seed, " --seeds 1 --trace`, adding the file if it walked one\n");
+	assert(false, "the edited engine and a new one disagree");
 }
 
 // The edited engine holds `run.text` and reports what a new engine given that text does: syntax errors, checks and the printed tree.
@@ -161,7 +160,7 @@ private void compare(ref Run run) {
 	if (fp.string.slice(printedEdited.get) != fp.string.slice(printedFresh.get)) fail(run, "the printed trees differ");
 }
 
-// What an edit types in: text that keeps the file well formed, declarations the checks have something to say about, and text that unbalances a block.
+// Edit payloads: well-formed snippets, check-triggering declarations, and unbalanced delimiters.
 private static immutable string[] typed = [
 	"", "", "x", "\n", " ", "1", "v", "q : std.u8 = 1\n", "//c\n", "_ : T = 1\n",
 	"\tw : std.u8 = std.copy(std.u8, v)\n", "\t_ : _ = std.return(std.nothing)\n", "\t_ : _ = std.return(v)\n",
@@ -174,9 +173,9 @@ private struct Edit {
 	const(char)[] replacement;
 }
 
-// A random edit of `run.text`: mostly a few bytes typed or deleted, sometimes a span removed, a line's start chosen so a declaration lands whole, or the text unbalanced.
+// Random edit of `run.text`: short edits, larger deletions, line-start insertions, or unbalanced delimiters.
 private Edit pickEdit(ref Run run) @trusted {
-	immutable size = fp.string.length(run.text);
+	immutable size = fp.string.size(run.text);
 	Edit edit;
 	edit.start = fp.algorithms.randomBelow(run.random, size + 1);
 	if (fp.algorithms.randomChance(run.random, 1, 3)) edit.start = fp.string.lineStart(fp.string.slice(run.text), fp.string.lineOf(fp.string.slice(run.text), edit.start));
@@ -190,7 +189,7 @@ private Edit pickEdit(ref Run run) @trusted {
 private void commit(ref Run run, Edit edit) {
 	if (run.trace) {
 		cast(void) fp.io.print(fp.io.Console.error, "step ", run.step, ": replace bytes ", edit.start, " to ", edit.end, " with \"");
-		foreach (c; edit.replacement) cast(void) fp.io.print(fp.io.Console.error, c == '\n' ? "\\n" : c == '\t' ? "\\t" : c == '"' ? "\\\"" : (&c)[0 .. 1]);
+		foreach (character; edit.replacement) cast(void) fp.io.print(fp.io.Console.error, character == '\n' ? "\\n" : character == '\t' ? "\\t" : character == '"' ? "\\\"" : (&character)[0 .. 1]);
 		cast(void) fp.io.print(fp.io.Console.error, "\"\n");
 	}
 	if (fp.algorithms.randomChance(run.random, 1, 4)) {
@@ -205,8 +204,7 @@ private void commit(ref Run run, Edit edit) {
 	if (doir.source.commitEdit(run.edited.engine, run.edited.strings, run.edited.file, edit.start, edit.end, edit.replacement) == fp.pointer.allocationRefused) fail(run, "a commit failed though nothing refused it");
 }
 
-// Renumbers the edited store by a random permutation that keeps entity 0, or compacts it (`E-Remap`).
-// The file's id is the one this test holds, so it follows.
+// Renumbers or compacts the edited store (`E-Remap`) and updates `run.edited.file`.
 private void renumber(ref Run run) @trusted {
 	++run.outcome.renumberings;
 	immutable compacting = fp.algorithms.randomChance(run.random, 1, 2);
@@ -214,24 +212,24 @@ private void renumber(ref Run run) @trusted {
 	if (compacting) {
 		// Compacting keeps the live entities in order, so the file's new id is how many live ones precede it.
 		EntityId before = 0;
-		foreach (e; ecrs.context.entities(run.edited.store)) before += e < run.edited.file;
+		foreach (entity; ecrs.context.entities(run.edited.store)) before += entity < run.edited.file;
 		if (!doir.query.compact(run.edited.engine)) fail(run, "compacting failed though nothing refused it");
 		run.edited.file = before;
 		return;
 	}
-	immutable n = fp.dynarray.length(run.edited.store.indexTable);
-	size_t* order = null;
+	immutable count = fp.dynarray.size(run.edited.store.indexTable);
+	fp.dynarray.DynamicArray!size_t order;
 	scope(exit) fp.dynarray.free(order);
-	if (fp.dynarray.growToSize(order, n ? n : 1) is null) fail(run, "the test's own allocation was refused");
-	foreach (i; 0 .. n) order[i] = i;
-	foreach_reverse (i; 2 .. n) {
+	if (fp.dynarray.growToSize(order, count ? count : 1) is null) fail(run, "the test's own allocation was refused");
+	foreach (i; 0 .. count) order[i] = i;
+	foreach_reverse (i; 2 .. count) {
 		immutable j = 1 + fp.algorithms.randomBelow(run.random, i);
 		immutable moved = order[i];
 		order[i] = order[j];
 		order[j] = moved;
 	}
-	if (!doir.query.renumber(run.edited.engine, order[0 .. n])) fail(run, "renumbering failed though nothing refused it");
-	run.edited.file = cast(EntityId) fp.algorithms.find(order[0 .. n], cast(size_t) run.edited.file);
+	if (!doir.query.renumber(run.edited.engine, order[0 .. count])) fail(run, "renumbering failed though nothing refused it");
+	run.edited.file = cast(EntityId) fp.algorithms.find(order[0 .. count], cast(size_t) run.edited.file);
 }
 
 // Checks the edited engine under an allocator that refuses partway: whatever that loses, the next check, in a new revision, must report everything.
@@ -263,12 +261,12 @@ Outcome simulate(ulong seed, size_t steps, const(char)[] program, bool trace = f
 	run.trace = trace;
 	open(run.edited);
 	scope(exit) close(run.edited);
-	run.text = fp.string.clone(program).get(null);
+	run.text = fp.string.clone(program).get(fp.string.String.init);
 	scope(exit) {
 		fp.string.free(run.text);
 		fp.string.free(run.before);
 	}
-	if (program.length && run.text is null) fail(run, "the test's own allocation was refused");
+	if (program.length && run.text.isNull) fail(run, "the test's own allocation was refused");
 	if (doir.source.commit(run.edited.engine, run.edited.strings, run.edited.file, program) == fp.pointer.allocationRefused) fail(run, "the first commit failed though nothing refused it");
 	compare(run);
 
@@ -277,10 +275,10 @@ Outcome simulate(ulong seed, size_t steps, const(char)[] program, bool trace = f
 		const edit = pickEdit(run);
 		if (run.trace) {
 			fp.string.free(run.before);
-			run.before = fp.string.clone(fp.string.slice(run.text)).get(null);
+			run.before = fp.string.clone(fp.string.slice(run.text)).get(fp.string.String.init);
 		}
 		commit(run, edit);
-		if (!fp.string.replaceRange(run.text, edit.start, edit.end - edit.start, edit.replacement) && fp.string.length(run.text) != 0) fail(run, "the test's own allocation was refused");
+		if (!fp.string.replaceRange(run.text, edit.start, edit.end - edit.start, edit.replacement) && fp.string.size(run.text) != 0) fail(run, "the test's own allocation was refused");
 		++run.outcome.steps;
 		if (fp.algorithms.randomChance(run.random, 1, 6)) renumber(run);
 		if (fp.algorithms.randomChance(run.random, 1, 5)) checkRationed(run);
@@ -294,36 +292,36 @@ Outcome simulate(ulong seed, size_t steps, const(char)[] program, bool trace = f
 /// Examples:
 /// ---
 /// static import fp.string;
-/// char* program = generate(1);
+/// auto program = generate(1);
 /// scope(exit) fp.string.free(program);
 /// assert(fp.string.contains(program, "namespace", 0));
 /// ---
-char* generate(ulong seed) {
+fp.string.String generate(ulong seed) {
 	auto random = fp.algorithms.createRandom(seed);
-	char* text = null;
+	fp.string.String text;
 	bool ok = true;
-	foreach (n; 0 .. 2 + fp.algorithms.randomBelow(random, 4)) {
-		ok = ok && fp.string.append(text, "n", n, " : namespace = {\n");
-		foreach (f; 0 .. 1 + fp.algorithms.randomBelow(random, 3)) {
-			ok = ok && fp.string.append(text, "\tf", f, " : () -> void = {\n");
+	foreach (namespaceIndex; 0 .. 2 + fp.algorithms.randomBelow(random, 4)) {
+		ok = ok && fp.string.append(text, "n", namespaceIndex, " : namespace = {\n");
+		foreach (functionIndex; 0 .. 1 + fp.algorithms.randomBelow(random, 3)) {
+			ok = ok && fp.string.append(text, "\tf", functionIndex, " : () -> void = {\n");
 			immutable count = 1 + fp.algorithms.randomBelow(random, 4);
-			foreach (d; 0 .. count) {
-				if (fp.algorithms.randomChance(random, 1, 2)) ok = ok && fp.string.append(text, "\t\tv", d, " : std.u8 = ", d, "\n");
-				else ok = ok && fp.string.append(text, "\t\tv", d, " : std.u8 = std.copy(std.u8, v", fp.algorithms.randomBelow(random, count), ")\n");
+			foreach (declIndex; 0 .. count) {
+				if (fp.algorithms.randomChance(random, 1, 2)) ok = ok && fp.string.append(text, "\t\tv", declIndex, " : std.u8 = ", declIndex, "\n");
+				else ok = ok && fp.string.append(text, "\t\tv", declIndex, " : std.u8 = std.copy(std.u8, v", fp.algorithms.randomBelow(random, count), ")\n");
 			}
 			if (!fp.algorithms.randomChance(random, 1, 4)) ok = ok && fp.string.concatenate(text, "\t\t_ : _ = std.return(std.nothing)\n");
 			ok = ok && fp.string.concatenate(text, "\t}\n");
 		}
 		ok = ok && fp.string.concatenate(text, "}\n");
 	}
-	assert(ok, "doir.simulation: the test's own allocation was refused");
+	assert(ok, "the test's own allocation was refused");
 	return text;
 }
 
-unittest { // every seed's walk over a generated program agrees with a new engine at each step, through refused commits and checks and renumberings
+@system unittest { // every seed's walk over a generated program agrees with a new engine at each step, through refused commits and checks and renumberings
 	Outcome total;
 	foreach (seed; 1 .. 31) {
-		char* program = generate(seed);
+		auto program = generate(seed);
 		scope(exit) fp.string.free(program);
 		immutable outcome = simulate(seed, 100, fp.string.slice(program));
 		total.steps += outcome.steps;
@@ -331,6 +329,9 @@ unittest { // every seed's walk over a generated program agrees with a new engin
 		total.refusedChecks += outcome.refusedChecks;
 		total.renumberings += outcome.renumberings;
 	}
-	assert(total.steps == 30 * 100 && total.refusedCommits > 100 && total.refusedChecks > 50 && total.renumberings > 200);
-	assert(simulate(1, 2, "").steps == 2);
+	assert(total.steps == 30 * 100, "total.steps == 30 * 100");
+	assert(total.refusedCommits > 100, "total.refusedCommits > 100");
+	assert(total.refusedChecks > 50, "total.refusedChecks > 50");
+	assert(total.renumberings > 200, "total.renumberings > 200");
+	assert(simulate(1, 2, "").steps == 2, "simulate(1, 2, \"\").steps == 2");
 }

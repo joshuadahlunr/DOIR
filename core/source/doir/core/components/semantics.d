@@ -16,8 +16,6 @@ module doir.core.components.semantics;
 static import ecrs.registry;
 static import ecrs.relation;
 
-public import ecrs.registry : EntityId, invalidEntity;
-
 @nogc nothrow:
 
 /// A block's named entries sorted by name, those of one name in lexical order, so a lookup in it is a binary search (`findIn`, `R-Merge`).
@@ -58,6 +56,10 @@ struct Comptime {
 	ComptimeKind kind; /// Which it is.
 }
 
-unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
-	static assert(ecrs.registry.hasRemapEntities!NameIndex && ecrs.registry.hasRemapEntities!PastedFrom && ecrs.registry.hasRemapEntities!Pasted && ecrs.registry.hasRemapEntities!MadeFor && ecrs.registry.hasRemapEntities!Comptime);
+@system unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
+	static assert(ecrs.registry.hasRemapEntities!NameIndex, "NameIndex must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!PastedFrom, "PastedFrom must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!Pasted, "Pasted must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!MadeFor, "MadeFor must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!Comptime, "Comptime must have remapEntities");
 }

@@ -3,7 +3,8 @@
 ///
 /// Examples:
 /// ---
-/// assert(hookNames.length > 0 && hookNames[0] == "import");
+/// assert(hookNames.length > 0);
+/// assert(hookNames[0] == "import");
 /// ---
 module doir.core.host_names;
 

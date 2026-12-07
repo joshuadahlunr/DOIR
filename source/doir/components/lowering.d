@@ -12,22 +12,19 @@
 /// ---
 module doir.components.lowering;
 
-static import std.typecons;
-
-static import fp.pointer;
-version(unittest) static import fp.testing;
-
-static import ecrs.context;
-static import ecrs.relation;
-static import ecrs.registry;
-
-static import doir.engine.logs;
+static import doir.components.query;
 static import doir.core.logs;
 static import doir.core.positions;
+static import doir.engine.logs;
 static import doir.query;
-static import doir.components.query;
+static import ecrs.context;
+static import ecrs.registry;
+static import ecrs.relation;
+static import fp.pointer;
+static import std.typecons;
 
-public import ecrs.registry : EntityId, invalidEntity;
+version(unittest) static import fp.testing;
+
 
 @nogc nothrow:
 
@@ -50,12 +47,8 @@ struct PhysicalReg {
 	/// Which of the two the binding was given.
 	enum Kind : ubyte { register, spill }
 
-	Kind kind = Kind.register; /// A register or a spill slot.
 	uint value; /// The `PRegId`, or the spill slot's offset.
-}
-
-unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
-	static assert(ecrs.registry.hasRemapEntities!Lowered);
+	Kind kind = Kind.register; /// A register or a spill slot.
 }
 
 
@@ -65,6 +58,12 @@ private enum isPerTarget(C) = is(C == VirtualReg) || is(C == PhysicalReg);
 
 /// The libECRS component id of per-target component `C` (`VirtualReg_τ` or `PhysicalReg_τ`) for target index `target`, registered on first use.
 /// Returns `fp.pointer.notFound` if the registration was refused; no entity can then have the component.
+///
+/// Params:
+///   C = Input `C`.
+///   target = Input `target`.
+///
+/// Returns: Result of the operation.
 ///
 /// Examples:
 /// ---
@@ -81,15 +80,23 @@ size_t perTargetComponent(C)(size_t target) @trusted if (isPerTarget!C) {
 	while ((target /= 10) != 0);
 	char[prefix.length + digits.length + 1] name = void;
 	immutable length = prefix.length + digits.length - first;
-	foreach (i, c; prefix) name[i] = c; // slice copies need druntime under -betterC
-	foreach (i, c; digits[first .. $]) name[prefix.length + i] = c;
+	foreach (i, component; prefix) name[i] = component; // slice copies need druntime under -betterC
+	foreach (i, component; digits[first .. $]) name[prefix.length + i] = component;
 	name[length] = '\0';
 	immutable existing = ecrs.registry.idOf(name.ptr);
 	if (existing != fp.pointer.notFound) return existing;
 	return ecrs.registry.registerType(name[0 .. length], ecrs.registry.freshId(), C.sizeof, ecrs.registry.hooksFor!C());
 }
 
-/// `e`'s per-target component `C` (a `VirtualReg` or `PhysicalReg`) for target index `target`, or null if it has none.
+/// `entity`'s per-target component `C` (a `VirtualReg` or `PhysicalReg`) for target index `target`, or null if it has none.
+///
+/// Params:
+///   C = Input `C`.
+///   store = Input `store`.
+///   entity = Input `entity`.
+///   target = Input `target`.
+///
+/// Returns: Result of the operation.
 ///
 /// Examples:
 /// ---
@@ -98,14 +105,22 @@ size_t perTargetComponent(C)(size_t target) @trusted if (isPerTarget!C) {
 /// scope(exit) ecrs.context.free(store);
 /// assert(findPerTarget!VirtualReg(store, ecrs.context.addEntity(store), 0) is null);
 /// ---
-const(C)* findPerTarget(C)(ref const ecrs.context.Context store, EntityId e, size_t target) @trusted if (isPerTarget!C) {
+const(C)* findPerTarget(C)(ref const ecrs.context.Context store, ecrs.registry.EntityId entity, size_t target) @trusted if (isPerTarget!C) {
 	immutable id = perTargetComponent!C(target);
-	return id == fp.pointer.notFound ? null : cast(const(C)*) ecrs.context.findComponent(store, e, id, C.sizeof);
+	return id == fp.pointer.notFound ? null : cast(const(C)*) ecrs.context.findComponent(store, entity, id, C.sizeof);
 }
 
-/// Gives `e` per-target component `C` for target index `target` on behalf of the running query, the target's lowering, which owns it: a virtual register, or a physical register or spill slot.
-/// `e` must not already have one for that target.
+/// Gives `entity` per-target component `C` for target index `target` on behalf of the running query, the target's lowering, which owns it: a virtual register, or a physical register or spill slot.
+/// `entity` must not already have one for that target.
 /// Returns null on a refused allocation, which fails the running queries (`doir.query.fail`).
+///
+/// Params:
+///   C = Input `C`.
+///   engine = Input `engine`.
+///   entity = Input `entity`.
+///   target = Input `target`.
+///
+/// Returns: Result of the operation.
 ///
 /// Examples:
 /// ---
@@ -116,12 +131,12 @@ const(C)* findPerTarget(C)(ref const ecrs.context.Context store, EntityId e, siz
 /// 	alias Key = ecrs.relation.Relation!1;
 /// 	alias Value = bool;
 /// 	static bool compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
-/// 		immutable e = key.related[0];
-/// 		auto reg = producePerTarget!VirtualReg(engine, e, 1);
-/// 		auto slot = producePerTarget!PhysicalReg(engine, e, 0);
+/// 		immutable entity = key.related[0];
+/// 		auto reg = producePerTarget!VirtualReg(engine, entity, 1);
+/// 		auto slot = producePerTarget!PhysicalReg(engine, entity, 0);
 /// 		if (reg is null || slot is null) return false;
 /// 		reg.id = 9;
-/// 		*slot = PhysicalReg(PhysicalReg.Kind.spill, 16);
+/// 		*slot = PhysicalReg(16, PhysicalReg.Kind.spill);
 /// 		return true;
 /// 	}
 /// }
@@ -129,30 +144,38 @@ const(C)* findPerTarget(C)(ref const ecrs.context.Context store, EntityId e, siz
 /// scope(exit) ecrs.context.free(store);
 /// auto engine = doir.query.create(store);
 /// scope(exit) doir.query.free(engine);
-/// immutable e = ecrs.context.addEntity(store);
-/// assert(*doir.query.query!Assign(engine, Assign.Key([e])));
-/// assert(findPerTarget!VirtualReg(store, e, 1).id == 9 && findPerTarget!VirtualReg(store, e, 0) is null);
-/// assert(findPerTarget!PhysicalReg(store, e, 0).kind == PhysicalReg.Kind.spill);
+/// immutable entity = ecrs.context.addEntity(store);
+/// assert(*doir.query.query!Assign(engine, Assign.Key([entity])));
+/// assert(findPerTarget!VirtualReg(store, entity, 1).id == 9);
+/// assert(findPerTarget!VirtualReg(store, entity, 0) is null);
+/// assert(findPerTarget!PhysicalReg(store, entity, 0).kind == PhysicalReg.Kind.spill);
 /// ---
-C* producePerTarget(C)(ref doir.query.QueryEngine engine, EntityId e, size_t target) @trusted if (isPerTarget!C) {
+C* producePerTarget(C)(ref doir.query.QueryEngine engine, ecrs.registry.EntityId entity, size_t target) @trusted if (isPerTarget!C) {
 	immutable id = perTargetComponent!C(target);
 	if (id == fp.pointer.notFound) {
 		doir.query.fail(engine);
 		return null;
 	}
-	if (!doir.query.recordOutput(engine, doir.components.query.Output([e], id, &doir.query.removeOwnedComponent, &doir.query.hashComponent!C), true)) return null;
+	if (!doir.query.recordOutput(engine, doir.components.query.Output(id, &doir.query.removeOwnedComponent, &doir.query.hashComponent!C, [entity]), doir.query.OutputUniqueness.unique)) return null;
 	doir.query.beginExclusive(engine);
-	auto c = cast(C*) ecrs.context.addComponent(*engine.store, e, id, C.sizeof);
+	auto component = cast(C*) ecrs.context.addComponent(*engine.store, entity, id, C.sizeof);
 	doir.query.endExclusive(engine);
-	if (c is null) doir.query.fail(engine);
-	return c;
+	if (component is null) doir.query.fail(engine);
+	return component;
 }
 
 // --- retirement --------------------------------------------------------------
 
-/// Records that the running query, `target`'s lowering, retired `e` for `target` (`L-Erase`).
+/// Records that the running query, `target`'s lowering, retired `entity` for `target` (`L-Erase`).
 /// The entry is its own, removed when it runs again or is evicted, so the targets of a build retire entities independently.
 /// Returns false on a refused allocation, which fails the running queries (`doir.query.fail`).
+///
+/// Params:
+///   engine = Input `engine`.
+///   entity = Input `entity`.
+///   target = Input `target`.
+///
+/// Returns: Result of the operation.
 ///
 /// Examples:
 /// ---
@@ -163,25 +186,32 @@ C* producePerTarget(C)(ref doir.query.QueryEngine engine, EntityId e, size_t tar
 /// 	alias Key = ecrs.relation.Relation!1;
 /// 	alias Value = bool;
 /// 	static bool compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
-/// 		immutable e = key.related[0];
-/// 		return retire(engine, e, e);
+/// 		immutable entity = key.related[0];
+/// 		return retire(engine, entity, entity);
 /// 	}
 /// }
 /// auto store = ecrs.context.create();
 /// scope(exit) ecrs.context.free(store);
 /// auto engine = doir.query.create(store);
 /// scope(exit) doir.query.free(engine);
-/// immutable e = ecrs.context.addEntity(store);
-/// assert(*doir.query.query!Lower(engine, Lower.Key([e])));
-/// assert(retiredFor(engine, e, e).get);
+/// immutable entity = ecrs.context.addEntity(store);
+/// assert(*doir.query.query!Lower(engine, Lower.Key([entity])));
+/// assert(retiredFor(engine, entity, entity).get);
 /// ---
-bool retire(ref doir.query.QueryEngine engine, EntityId e, EntityId target) {
-	return doir.engine.logs.append!(Lowered, ecrs.relation.Relation!1)(engine, e, doir.core.positions.end, ecrs.relation.Relation!1([target]));
+bool retire(ref doir.query.QueryEngine engine, ecrs.registry.EntityId entity, ecrs.registry.EntityId target) {
+	return doir.engine.logs.append!(Lowered, ecrs.relation.Relation!1)(engine, entity, doir.core.positions.end, ecrs.relation.Relation!1([target]));
 }
 
-/// Whether some lowering retired `e` for `target` (`L-Erase`).
-/// Inside a query, records the read of `e` and of the lowering that retired it.
+/// Whether some lowering retired `entity` for `target` (`L-Erase`).
+/// Inside a query, records the read of `entity` and of the lowering that retired it.
 /// Returns null if the answer may be incomplete, where `doir.engine.logs.fold` returns false.
+///
+/// Params:
+///   engine = Input `engine`.
+///   entity = Input `entity`.
+///   target = Input `target`.
+///
+/// Returns: Result of the operation.
 ///
 /// Examples:
 /// ---
@@ -191,13 +221,13 @@ bool retire(ref doir.query.QueryEngine engine, EntityId e, EntityId target) {
 /// scope(exit) ecrs.context.free(store);
 /// auto engine = doir.query.create(store);
 /// scope(exit) doir.query.free(engine);
-/// immutable e = ecrs.context.addEntity(store);
-/// assert(!retiredFor(engine, e, e).get);
+/// immutable entity = ecrs.context.addEntity(store);
+/// assert(!retiredFor(engine, entity, entity).get);
 /// ---
-std.typecons.Nullable!bool retiredFor(ref doir.query.QueryEngine engine, EntityId e, EntityId target) {
+std.typecons.Nullable!bool retiredFor(ref doir.query.QueryEngine engine, ecrs.registry.EntityId entity, ecrs.registry.EntityId target) {
 	bool retired = false;
-	immutable folded = doir.engine.logs.fold!(Lowered, ecrs.relation.Relation!1)(engine, e, doir.core.positions.end, (ref const ecrs.relation.Relation!1 t) {
-		if (t.related[0] == target) retired = true;
+	immutable folded = doir.engine.logs.fold!(Lowered, ecrs.relation.Relation!1)(engine, entity, doir.core.positions.end, (ref const ecrs.relation.Relation!1 entry) {
+		if (entry.related[0] == target) retired = true;
 	});
 	if (!folded) return typeof(return).init;
 	return typeof(return)(retired);
@@ -222,44 +252,54 @@ version(unittest) {
 			auto physical = producePerTarget!PhysicalReg(engine, key.entity, key.target);
 			if (virtual is null || physical is null) return false;
 			virtual.id = registerBase + cast(uint) key.target;
-			*physical = PhysicalReg(PhysicalReg.Kind.register, cast(uint) key.target);
-			return retire(engine, key.entity, cast(EntityId) (key.target + 100));
+			*physical = PhysicalReg(cast(uint) key.target, PhysicalReg.Kind.register);
+			return retire(engine, key.entity, cast(ecrs.registry.EntityId) (key.target + 100));
 		}
 	}
 }
 
-unittest { // targets own their registers and retirement independently
+@system unittest { // targets own their registers and retirement independently
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
 	auto engine = doir.query.create(store);
 	scope(exit) doir.query.free(engine);
 
-	immutable e = doir.core.testing.addEntity(store);
+	immutable entity = doir.core.testing.addEntity(store);
 	registerBase = 10;
-	assert(*doir.query.query!LowerFor(engine, LowerFor.Key([e], 0)));
-	assert(*doir.query.query!LowerFor(engine, LowerFor.Key([e], 1)));
-	assert(findPerTarget!VirtualReg(store, e, 0).id == 10 && findPerTarget!VirtualReg(store, e, 1).id == 11);
-	assert(findPerTarget!PhysicalReg(store, e, 1).value == 1);
-	assert(retiredFor(engine, e, 100).get && retiredFor(engine, e, 101).get && !retiredFor(engine, e, 102).get);
+	assert(*doir.query.query!LowerFor(engine, LowerFor.Key([entity], 0)), "*doir.query.query!LowerFor(engine, LowerFor.Key([e], 0))");
+	assert(*doir.query.query!LowerFor(engine, LowerFor.Key([entity], 1)), "*doir.query.query!LowerFor(engine, LowerFor.Key([e], 1))");
+	assert(findPerTarget!VirtualReg(store, entity, 0).id == 10, "findPerTarget!VirtualReg(store, e, 0).id == 10");
+	assert(findPerTarget!VirtualReg(store, entity, 1).id == 11, "findPerTarget!VirtualReg(store, e, 1).id == 11");
+	assert(findPerTarget!PhysicalReg(store, entity, 1).value == 1, "findPerTarget!PhysicalReg(store, e, 1).value == 1");
+	assert(retiredFor(engine, entity, 100).get, "retiredFor(engine, e, 100).get");
+	assert(retiredFor(engine, entity, 101).get, "retiredFor(engine, e, 101).get");
+	assert(!retiredFor(engine, entity, 102).get, "!retiredFor(engine, e, 102).get");
 
 	// Evicting one target's lowering removes only that target's parts.
-	doir.query.evict!LowerFor(engine, LowerFor.Key([e], 0));
-	assert(findPerTarget!VirtualReg(store, e, 0) is null && findPerTarget!PhysicalReg(store, e, 0) is null);
-	assert(findPerTarget!VirtualReg(store, e, 1).id == 11);
-	assert(!retiredFor(engine, e, 100).get && retiredFor(engine, e, 101).get);
+	doir.query.evict!LowerFor(engine, LowerFor.Key([entity], 0));
+	assert(findPerTarget!VirtualReg(store, entity, 0) is null, "findPerTarget!VirtualReg(store, e, 0) is null");
+	assert(findPerTarget!PhysicalReg(store, entity, 0) is null, "findPerTarget!PhysicalReg(store, e, 0) is null");
+	assert(findPerTarget!VirtualReg(store, entity, 1).id == 11, "findPerTarget!VirtualReg(store, e, 1).id == 11");
+	assert(!retiredFor(engine, entity, 100).get, "!retiredFor(engine, e, 100).get");
+	assert(retiredFor(engine, entity, 101).get, "retiredFor(engine, e, 101).get");
 	registerBase = 20;
-	assert(*doir.query.query!LowerFor(engine, LowerFor.Key([e], 0)));
-	assert(findPerTarget!VirtualReg(store, e, 0).id == 20 && retiredFor(engine, e, 100).get);
+	assert(*doir.query.query!LowerFor(engine, LowerFor.Key([entity], 0)), "*doir.query.query!LowerFor(engine, LowerFor.Key([e], 0))");
+	assert(findPerTarget!VirtualReg(store, entity, 0).id == 20, "findPerTarget!VirtualReg(store, e, 0).id == 20");
+	assert(retiredFor(engine, entity, 100).get, "retiredFor(engine, e, 100).get");
 
 	// A target whose component ids cannot be registered fails its lowering; each attempt names a fresh target.
 	bool refused = true;
-	for (size_t n = 0; refused; ++n) {
-		assert(n < 100);
-		auto previous = fp.testing.limitAllocations(n);
-		auto lowered = doir.query.query!LowerFor(engine, LowerFor.Key([e], 1000 + n));
+	for (size_t count = 0; refused; ++count) {
+		assert(count < 100, "n < 100");
+		auto previous = fp.testing.limitAllocations(count);
+		auto lowered = doir.query.query!LowerFor(engine, LowerFor.Key([entity], 1000 + count));
 		fp.testing.restoreAllocator(previous);
-		assert(lowered is null ? engine.refused : *lowered);
+		assert(lowered is null ? engine.refused : *lowered, "lowered is null ? engine.refused : *lowered");
 		refused = engine.refused;
 		engine.refused = false;
 	}
+}
+
+@system unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
+	static assert(ecrs.registry.hasRemapEntities!Lowered, "Lowered implements remapEntities");
 }

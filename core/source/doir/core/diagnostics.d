@@ -7,23 +7,21 @@
 /// static import diagnose;
 /// static import ecrs.relation;
 /// immutable Related[1] related = [Related([2], "bound here")];
-/// auto d = create(1, diagnose.Kind.error, "x is read before it is bound", "move the read below the binding", related[]).get;
-/// scope(exit) free(d);
-/// assert(d.subject == 1 && d.annotations[0].target == 2);
+/// auto diagnostic = create(1, diagnose.Kind.error, "x is read before it is bound", "move the read below the binding", related[]).get;
+/// scope(exit) free(diagnostic);
+/// assert(diagnostic.subject == 1);
+/// assert(diagnostic.annotations[0].target == 2);
 /// ---
 module doir.core.diagnostics;
 
-static import std.typecons;
-
+static import diagnose;
+static import ecrs.registry;
+static import ecrs.relation;
 static import fp.dynarray;
 static import fp.string;
+static import std.typecons;
+
 version(unittest) static import fp.testing;
-
-static import diagnose;
-
-static import ecrs.relation;
-
-public import ecrs.registry : EntityId, invalidEntity;
 
 @nogc nothrow:
 
@@ -33,32 +31,37 @@ public import ecrs.registry : EntityId, invalidEntity;
 /// Another entity a diagnostic involves, `target`, drawn as an annotation at it saying what part it plays.
 struct Annotation {
 	mixin ecrs.relation.Relates!"target";
-	char* message = null; /// An owned fp string.
+	fp.string.String message; /// An owned fp string.
 }
 
 /// A diagnostic: the entity it is about, `subject`, or `invalidEntity`, how severe it is, its message, the hint saying how to fix it, and the other entities involved.
 struct Diagnostic {
 	mixin ecrs.relation.Relates!"subject" SubjectRel;
 	diagnose.Kind kind; /// How severe it is.
-	char* message = null; /// An owned fp string.
-	char* hint = null; /// An owned fp string, drawn as an annotation at `subject`, or as the closing note if `subject` has no location.
-	Annotation* annotations = null; /// An owned fp dynarray, an annotation at each other entity involved.
+	fp.string.String message; /// An owned fp string.
+	fp.string.String hint; /// An owned fp string, drawn as an annotation at `subject`, or as the closing note if `subject` has no location.
+	fp.dynarray.DynamicArray!Annotation annotations; /// An owned fp dynarray, an annotation at each other entity involved.
 
 	/// Rewrites `subject` and every annotation target through `remap` (`E-Remap`).
 	///
+	/// Params:
+	///   self = The value whose entity ids are remapped.
+	///   remap = The entity id remapping table.
 	/// Examples:
 	/// ---
+	/// static import ecrs.registry;
 	/// static import diagnose;
 	/// immutable Related[1] related = [Related([2], "bound here")];
-	/// auto d = create(1, diagnose.Kind.error, "bad", "fix", related[]).get;
-	/// scope(exit) free(d);
-	/// immutable EntityId[3] remap = [0, 5, 6];
-	/// Diagnostic.remapEntities(d, remap[]);
-	/// assert(d.subject == 5 && d.annotations[0].target == 6);
+	/// auto diagnostic = create(1, diagnose.Kind.error, "bad", "fix", related[]).get;
+	/// scope(exit) free(diagnostic);
+	/// immutable ecrs.registry.EntityId[3] remap = [0, 5, 6];
+	/// Diagnostic.remapEntities(diagnostic, remap[]);
+	/// assert(diagnostic.subject == 5);
+	/// assert(diagnostic.annotations[0].target == 6);
 	/// ---
-	static void remapEntities(ref Diagnostic self, const(EntityId)[] remap) @nogc nothrow {
+	static void remapEntities(ref Diagnostic self, const(ecrs.registry.EntityId)[] remap) @nogc nothrow {
 		SubjectRel.remapEntities(self, remap);
-		foreach (ref a; fp.dynarray.slice(self.annotations)) Annotation.remapEntities(a, remap);
+		foreach (ref annotation; fp.dynarray.slice(self.annotations)) Annotation.remapEntities(annotation, remap);
 	}
 }
 
@@ -73,66 +76,100 @@ struct Related {
 
 /// Frees what `d` owns, nulling its pointers.
 ///
+/// Params:
+///   diagnostic = The diagnostic to inspect or release.
 /// Examples:
 /// ---
 /// static import fp.string;
 /// static import diagnose;
-/// auto d = Diagnostic([1], diagnose.Kind.error, fp.string.clone("bad").get(null));
-/// free(d);
-/// assert(d.message is null);
+/// auto diagnostic = Diagnostic([1], diagnose.Kind.error, fp.string.clone("bad").get(fp.string.String.init));
+/// free(diagnostic);
+/// assert(diagnostic.message.isNull);
 /// ---
-void free(ref Diagnostic d) {
-	fp.string.free(d.message);
-	fp.string.free(d.hint);
-	foreach (ref a; fp.dynarray.slice(d.annotations)) fp.string.free(a.message);
-	fp.dynarray.free(d.annotations);
-	d.message = d.hint = null;
-	d.annotations = null;
+void free(ref Diagnostic diagnostic) {
+	fp.string.free(diagnostic.message);
+	fp.string.free(diagnostic.hint);
+	fp.dynarray.free(diagnostic.annotations);
 }
 
 /// Makes a diagnostic about `subject` (`invalidEntity` for none), copying `message`, `hint` and each of `related`'s messages.
 /// Every diagnostic says how to fix it, so `hint` and `message` must not be empty, nor any related message or target.
 /// Returns null on a refused allocation, having freed what it copied.
 ///
+/// Params:
+///   subject = The primary subject entity id.
+///   kind = The diagnostic or token kind.
+///   message = The diagnostic message text.
+///   hint = The actionable fix hint text.
+///   related = Optional related annotations.
+///
+/// Returns: The computed value, or an empty `Nullable` if unavailable.
 /// Examples:
 /// ---
+/// static import ecrs.registry;
 /// static import diagnose;
 /// static import fp.string;
-/// auto d = create(invalidEntity, diagnose.Kind.warning, "careful", "be less careless").get;
-/// scope(exit) free(d);
-/// assert(fp.string.slice(d.hint) == "be less careless" && d.annotations is null);
+/// auto diagnostic = create(ecrs.registry.invalidEntity, diagnose.Kind.warning, "careful", "be less careless").get;
+/// scope(exit) free(diagnostic);
+/// assert(fp.string.slice(diagnostic.hint) == "be less careless");
+/// assert(diagnostic.annotations.isNull);
 /// ---
-std.typecons.Nullable!Diagnostic create(EntityId subject, diagnose.Kind kind, const(char)[] message, const(char)[] hint, const(Related)[] related = null) {
+std.typecons.Nullable!Diagnostic create(ecrs.registry.EntityId subject, diagnose.Kind kind, const(char)[] message, const(char)[] hint, const(Related)[] related = null) {
 	assert(hint.length, "every diagnostic says how to fix it");
-	assert(message.length, "doir.core.diagnostics.create: a diagnostic with no message");
-	foreach (r; related) assert(r.message.length && r.target != invalidEntity, "doir.core.diagnostics.create: a related item with no message or no target");
-	auto d = Diagnostic([subject], kind);
-	auto copiedMessage = fp.string.clone(message), copiedHint = fp.string.clone(hint);
-	if (!copiedMessage.isNull) d.message = copiedMessage.get;
-	if (!copiedHint.isNull) d.hint = copiedHint.get;
-	bool made = d.message !is null && d.hint !is null && (related.length == 0 || fp.dynarray.reserve(d.annotations, related.length) !is null);
-	foreach (r; related) {
-		if (!made) break;
-		auto copied = fp.string.clone(r.message);
-		made = !copied.isNull && fp.dynarray.pushBack(d.annotations, Annotation([r.target], copied.get)); // reserved above
-		if (!made && !copied.isNull) fp.string.free(copied.get);
+	assert(message.length, "a diagnostic with no message");
+	foreach (item; related) {
+		assert(item.message.length, "related item must have a message");
+		assert(item.target != ecrs.registry.invalidEntity, "related item must have a valid target");
 	}
-	if (made) return typeof(return)(d);
-	free(d);
+	auto diagnostic = Diagnostic([subject], kind);
+	diagnostic.message = fp.string.clone(message).get(fp.string.String.init);
+	diagnostic.hint = fp.string.clone(hint).get(fp.string.String.init);
+	bool made = !diagnostic.message.isNull && !diagnostic.hint.isNull && (related.length == 0 || fp.dynarray.reserve(diagnostic.annotations, related.length));
+	foreach (relatedItem; related) {
+		if (!made) break;
+		auto copied = fp.string.clone(relatedItem.message);
+		made = !copied.isNull && fp.dynarray.pushBack(diagnostic.annotations, Annotation([relatedItem.target], copied.get)); // reserved above
+	}
+	if (made) return typeof(return)(diagnostic);
+	free(diagnostic);
 	return typeof(return).init;
 }
 
+/// Extracts the leading rule tag (such as `"WF-Unique"` or `"Q-Cycle"`) from a diagnostic message like `"WF-Unique: ..."`, or returns null if `message` has no tag prefix.
+///
+/// Params:
+///   message = diagnostic message text
+/// Returns: slice of the leading rule code, or null when absent.
+///
+/// Examples:
+/// ---
+/// assert(ruleCode("WF-Unique: duplicate name") == "WF-Unique");
+/// assert(ruleCode("plain message") is null);
+/// ---
+const(char)[] ruleCode(const(char)[] message) {
+	foreach (i, character; message) {
+		if (character == ':') return i > 0 ? message[0 .. i] : null;
+		if (!((character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9') || character == '-')) return null;
+	}
+	return null;
+}
 
-unittest { // a refused copy frees what it made and returns null; some budget always suffices
+
+@system unittest { // a refused copy frees what it made and returns null; some budget always suffices
 	immutable Related[2] related = [Related([2], "first"), Related([3], "second")];
 	for (size_t budget = 0;; ++budget) {
 		auto allocator = fp.testing.limitAllocations(budget);
-		auto d = create(1, diagnose.Kind.error, "message", "hint", related[]);
+		auto diagnostic = create(1, diagnose.Kind.error, "message", "hint", related[]);
 		fp.testing.restoreAllocator(allocator);
-		if (d.isNull) continue;
-		scope(exit) free(d.get);
-		assert(fp.string.slice(d.get.message) == "message" && fp.string.slice(d.get.hint) == "hint");
-		assert(fp.dynarray.length(d.get.annotations) == 2 && fp.string.slice(d.get.annotations[1].message) == "second" && d.get.annotations[1].target == 3);
+		if (diagnostic.isNull) continue;
+		scope(exit) free(diagnostic.get);
+		assert(fp.string.slice(diagnostic.get.message) == "message", "fp.string.slice(d.get.message) == \"message\"");
+		assert(fp.string.slice(diagnostic.get.hint) == "hint", "fp.string.slice(d.get.hint) == \"hint\"");
+
+		assert(fp.dynarray.size(diagnostic.get.annotations) == 2, "fp.dynarray.size(d.get.annotations) == 2");
+		assert(fp.string.slice(diagnostic.get.annotations[1].message) == "second", "fp.string.slice(d.get.annotations[1].message) == \"second\"");
+		assert(diagnostic.get.annotations[1].target == 3, "d.get.annotations[1].target == 3");
+
 		break;
 	}
 }

@@ -26,12 +26,12 @@ pragma(crt_destructor) extern(C) void coverageStop() { cast(void) rt_term(); }
 prefixes = ('reference-', 'source-')
 
 
-def describe(*args):
+def describe(*arguments):
 	"""One `dub describe` query, as a list of non-empty lines."""
-	result = subprocess.run(['dub', 'describe', *args, '-c', 'unittest', '--compiler=' + compiler],
+	result = subprocess.run(['dub', 'describe', *arguments, '-c', 'unittest', '--compiler=' + compiler],
 		cwd=root, capture_output=True, text=True)
 	if result.returncode != 0:
-		sys.exit(f"coverage.py: 'dub describe {' '.join(args)}' failed; fix the dub error below, then run again:\n{result.stdout}{result.stderr}")
+		sys.exit(f"coverage.py: 'dub describe {' '.join(arguments)}' failed; fix the dub error below, then run again:\n{result.stdout}{result.stderr}")
 	return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
 
@@ -52,20 +52,20 @@ def compile_command(import_paths, libs, sources, output):
 	version_flag = '-version=' if 'dmd' in os.path.basename(compiler) else '-d-version='
 	# -i compiles only the dependency modules the tests import, so one that does not build as plain D stays out until it is used.
 	# Plain -cov, not -cov=ctfe: nothing here is built during compilation, so counting CTFE would credit lines no test ran.
-	return [compiler, '-cov', '-g', '-i', version_flag + 'DoirCoverage', *('-I' + p for p in import_paths),
+	return [compiler, '-cov', '-g', '-i', version_flag + 'DoirCoverage', *('-I' + path for path in import_paths),
 		*libs, *sources, '-of=' + output]
 
 
 def build_and_run():
 	"""Builds the unit tests with -cov into `bin/coverage` and runs them, then builds the server with -cov into `bin/coverage/server` and runs `tests/lsp_test.py` against it, leaving a `.lst` listing per module in each.
 	Exits on a failed build or test run."""
-	import_paths = [relative_to_root(p) for p in describe('--import-paths')]
-	sources = [relative_to_root(p) for p in describe('--data=source-files', '--data-list')]
+	import_paths = [relative_to_root(path) for path in describe('--import-paths')]
+	sources = [relative_to_root(path) for path in describe('--data=source-files', '--data-list')]
 	if not import_paths or not sources:
 		sys.exit("coverage.py: 'dub describe' produced nothing to build; check that dub.json's unittest configuration builds with `dub build --config=unittest`")
 
 	main_source = os.path.join('source', 'main.d')
-	sources = [s for s in sources if os.path.normpath(s) != main_source]
+	sources = [source for source in sources if os.path.normpath(source) != main_source]
 	libs = ['-L-l' + lib for lib in describe('--data=libs', '--data-list')]
 
 	shutil.rmtree(os.path.join(root, out), ignore_errors=True)
@@ -84,9 +84,9 @@ def build_and_run():
 		sys.exit(f"coverage.py: {exe} failed; fix the failing test below (the full log is {os.path.join(out, 'run.log')}), then run again:\n{run.stdout}{run.stderr}")
 
 	runtime_source = os.path.join(server_out, 'coverage_runtime.d')
-	with open(os.path.join(root, runtime_source), 'w') as f:
-		f.write(server_runtime)
-	server_sources = [s for s in sources if not os.path.normpath(s).startswith('tests' + os.sep)] + [main_source, runtime_source]
+	with open(os.path.join(root, runtime_source), 'w') as handle:
+		handle.write(server_runtime)
+	server_sources = [source for source in sources if not os.path.normpath(source).startswith('tests' + os.sep)] + [main_source, runtime_source]
 	if subprocess.run(compile_command(import_paths, libs, server_sources, server_exe), cwd=root).returncode != 0:
 		sys.exit(1)
 	lsp = subprocess.run([sys.executable, os.path.join('tests', 'lsp_test.py'), server_exe], cwd=root, capture_output=True, text=True)
@@ -98,8 +98,8 @@ def build_and_run():
 
 def read_listing(listing, counts):
 	"""Adds one listing's {line: (hits, text)} to `counts`; a line with no entry was compiled out, so it is not code."""
-	with open(listing, encoding='utf-8', errors='replace') as f:
-		for number, line in enumerate(f, 1):
+	with open(listing, encoding='utf-8', errors='replace') as handle:
+		for number, line in enumerate(handle, 1):
 			hits, bar, text = line.rstrip('\n').partition('|')
 			if not bar or not re.fullmatch(r'\d+', hits.strip()):
 				continue
@@ -124,7 +124,7 @@ def report(files, verbose):
 	"""Prints each file's coverage and the total; with `verbose`, also each uncovered line."""
 	all_covered = all_total = 0
 	for name, counts in files.items():
-		missed = sorted(n for n, (hits, _) in counts.items() if hits == 0)
+		missed = sorted(number for number, (hits, _) in counts.items() if hits == 0)
 		total = len(counts)
 		covered = total - len(missed)
 		if total == 0:
@@ -134,8 +134,8 @@ def report(files, verbose):
 			flag = f'   <-- {len(missed)} uncovered' if missed else ''
 			print(f'{name:<40} {100 * covered / total:6.2f}%  ({covered}/{total}){flag}')
 		if verbose:
-			for n in missed:
-				print(f'      {n:5}: {counts[n][1]}')
+			for number in missed:
+				print(f'      {number:5}: {counts[number][1]}')
 		all_covered += covered
 		all_total += total
 	print('-' * 70)

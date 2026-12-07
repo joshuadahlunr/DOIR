@@ -11,37 +11,33 @@
 /// scope(exit) ecrs.context.free(store);
 /// auto evaluation = Evaluation(&store);
 /// scope(exit) free(evaluation);
-/// immutable e = ecrs.context.addEntity(store);
-/// assert(begin(evaluation, e, Question.value) == Begun.started);
-/// end(evaluation, e, Question.value, true);
-/// assert(begin(evaluation, e, Question.value) == Begun.answered);
+/// immutable entity = ecrs.context.addEntity(store);
+/// assert(begin(evaluation, entity, Question.value) == Begun.started);
+/// end(evaluation, entity, Question.value, Answer.answered);
+/// assert(begin(evaluation, entity, Question.value) == Begun.answered);
 /// ---
 module doir.core.evaluation;
 
-static import std.typecons;
-
+static import diagnose;
+static import doir.core.components.ast;
+static import doir.core.components.source;
+static import doir.core.diagnostics;
+static import doir.core.limits;
+static import doir.core.positions;
+static import doir.core.strings;
+static import ecrs.context;
+static import ecrs.registry;
+static import ecrs.relation;
+static import ecrs.tree;
 static import fp.dynarray;
 static import fp.io;
 static import fp.pointer;
 static import fp.string;
 static import fp.tree;
+static import std.typecons;
+
 version(unittest) static import fp.algorithms;
 version(unittest) static import fp.testing;
-
-static import diagnose;
-
-static import ecrs.context;
-static import ecrs.relation;
-static import ecrs.tree;
-
-static import doir.core.limits;
-static import doir.core.strings;
-static import doir.core.positions;
-static import doir.core.diagnostics;
-static import doir.core.components.ast;
-static import doir.core.components.source;
-
-public import ecrs.registry : EntityId, invalidEntity;
 
 @nogc nothrow:
 
@@ -84,16 +80,18 @@ struct Frame {
 
 /// The entities an entry point read, in the order it read them, so a caller that memoizes the answer knows what it depends on.
 struct ReadLog {
-	EntityId* entities = null; /// An owned fp dynarray.
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) entities; /// An owned fp dynarray.
 }
 
 /// Frees what `log` owns.
 ///
+/// Params:
+///   log = Optional read log for dependency tracking, or null.
 /// Examples:
 /// ---
 /// ReadLog log;
 /// free(log);
-/// assert(log.entities is null);
+/// assert(log.entities.isNull);
 /// ---
 void free(ref ReadLog log) {
 	fp.dynarray.free(log.entities);
@@ -102,12 +100,19 @@ void free(ref ReadLog log) {
 /// A file the evaluation reads: the root block it was parsed under, its path and its text.
 struct File {
 	mixin ecrs.relation.Relates!"root";
-	char* path = null; /// An owned fp string.
-	char* text = null; /// An owned fp string.
+	fp.string.String path; /// An owned fp string.
+	fp.string.String text; /// An owned fp string.
 }
 
 /// How an evaluation reads a file a paste names (`I-Paste`): its text as an owned fp string, or null if it cannot be read.
-alias ReadFile = std.typecons.Nullable!(char*) function(const(char)[] path) @nogc nothrow;
+alias ReadFile = std.typecons.Nullable!(fp.string.String) function(const(char)[] path) @nogc nothrow;
+
+/// A memoized aggregate layout in bits for an entity read at `doir.core.positions.end`.
+struct CachedLayout {
+	ulong size; /// Aggregate size in bits.
+	ulong alignment; /// Aggregate alignment in bits.
+	bool valid; /// Whether this slot holds a computed layout.
+}
 
 /// The evaluation of a store's declarations.
 /// `strings` names declarations in messages, and `positions` orders a cycle's report from its lexically first member; either may be null, which describes entities by id and orders them by id.
@@ -116,21 +121,26 @@ struct Evaluation {
 	doir.core.strings.Strings* strings = null; /// The store's interned names.
 	doir.core.positions.Positions* positions = null; /// The order keys of its declarations' `LexicalPosition`s.
 	size_t chainLimit = doir.core.limits.maxChain; /// How long a chain of answers may grow (`IL-Chain`); tests lower it.
-	Frame* stack = null; /// The questions being answered, the latest last; an owned fp dynarray.
-	State* states = null; /// Each question's state, at `entity * questionCount + question`; an owned fp dynarray, unasked past its end.
-	doir.core.diagnostics.Diagnostic* diagnostics = null; /// What the evaluation reported, in the order it found it; owned.
-	bool refused; /// Whether an allocation was refused, so some answer may be missing without a diagnostic.
-	File* files = null; /// The files evaluated, each root with its path and text; owned, `addFile` adds one.
-	EntityId* levels = null; /// The roots of the build's levels, the program's first and the builtin block's last (`R-Unqual`, `L-Tower`); owned, `addLevel` adds one.
+	fp.dynarray.DynamicArray!Frame stack; /// The questions being answered, the latest last; an owned fp dynarray.
+	fp.dynarray.DynamicArray!State states; /// Each question's state, at `entity * questionCount + question`; an owned fp dynarray, unasked past its end.
+	fp.dynarray.DynamicArray!CachedLayout layouts; /// Memoized aggregate layouts at `doir.core.positions.end`, indexed by `EntityId`.
+	fp.dynarray.DynamicArray!(doir.core.diagnostics.Diagnostic) diagnostics; /// What the evaluation reported, in the order it found it; owned.
+	fp.dynarray.DynamicArray!File files; /// The files evaluated, each root with its path and text; owned, `addFile` adds one.
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) levels; /// The roots of the build's levels, the program's first and the builtin block's last (`R-Unqual`, `L-Tower`); owned, `addLevel` adds one.
 	ReadFile readFile = &fp.io.readFile; /// How a paste reads its file.
 	ulong steps; /// The calls the fold being run has made (`IL-Steps`).
 	size_t freshUniques; /// How many fresh discriminators `doir.core.types.freshUnique` has handed out (`M-Distinct`).
-	EntityId pendingAt = invalidEntity; /// The first entity a question about could not be answered here, such as one needing a comptime host (`roadmap.md` Phase 7), or `invalidEntity`.
 	string pendingReason; /// Why `pendingAt`'s question could not be answered.
+	ecrs.registry.EntityId pendingAt = ecrs.registry.invalidEntity; /// The first entity a question about could not be answered here, such as one needing a comptime host (`roadmap.md` Phase 7), or `invalidEntity`.
+	doir.core.strings.StringId selfId = doir.core.strings.unnamed; /// Cached `StringId` for `"self"`.
+	doir.core.strings.StringId stdImportId = doir.core.strings.unnamed; /// Cached `StringId` for `"std.import"`.
+	bool refused; /// Whether an allocation was refused, so some answer may be missing without a diagnostic.
 }
 
 /// Frees what `evaluation` owns, its diagnostics included.
 ///
+/// Params:
+///   evaluation = The evaluation state.
 /// Examples:
 /// ---
 /// static import ecrs.context;
@@ -138,19 +148,59 @@ struct Evaluation {
 /// scope(exit) ecrs.context.free(store);
 /// auto evaluation = Evaluation(&store);
 /// free(evaluation);
-/// assert(evaluation.states is null);
+/// assert(evaluation.states.isNull);
 /// ---
 void free(ref Evaluation evaluation) {
-	foreach (ref file; fp.dynarray.slice(evaluation.files)) {
-		fp.string.free(file.path);
-		fp.string.free(file.text);
-	}
 	fp.dynarray.free(evaluation.files);
 	fp.dynarray.free(evaluation.levels);
 	fp.dynarray.free(evaluation.stack);
 	fp.dynarray.free(evaluation.states);
-	foreach (ref d; fp.dynarray.slice(evaluation.diagnostics)) doir.core.diagnostics.free(d);
+	fp.dynarray.free(evaluation.layouts);
 	fp.dynarray.free(evaluation.diagnostics);
+}
+
+/// Returns the cached `StringId` of `"self"` in `evaluation.strings`, or `doir.core.strings.unnamed` if not interned.
+///
+/// Params:
+///   evaluation = active evaluation
+/// Returns: interned `StringId` for `"self"`, or `unnamed`.
+///
+/// Examples:
+/// ---
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// assert(selfStringId(evaluation) == doir.core.strings.unnamed);
+/// ---
+doir.core.strings.StringId selfStringId(ref Evaluation evaluation) {
+	if (evaluation.strings is null) return doir.core.strings.unnamed;
+	if (evaluation.selfId == doir.core.strings.unnamed)
+		evaluation.selfId = doir.core.strings.find(*evaluation.strings, "self");
+	return evaluation.selfId;
+}
+
+/// Returns the cached `StringId` of `"std.import"` in `evaluation.strings`, or `doir.core.strings.unnamed` if not interned.
+///
+/// Params:
+///   evaluation = active evaluation
+/// Returns: interned `StringId` for `"std.import"`, or `unnamed`.
+///
+/// Examples:
+/// ---
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// assert(stdImportStringId(evaluation) == doir.core.strings.unnamed);
+/// ---
+doir.core.strings.StringId stdImportStringId(ref Evaluation evaluation) {
+	if (evaluation.strings is null) return doir.core.strings.unnamed;
+	if (evaluation.stdImportId == doir.core.strings.unnamed)
+		evaluation.stdImportId = doir.core.strings.find(*evaluation.strings, "std.import");
+	return evaluation.stdImportId;
 }
 
 
@@ -159,6 +209,13 @@ void free(ref Evaluation evaluation) {
 /// Adds the file parsed under `root`, read from `path`, taking ownership of `text`, an fp string.
 /// Returns false on a refused allocation, leaving `text` the caller's.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   root = The file or block root entity id.
+///   path = The file path.
+///   text = The text slice.
+///
+/// Returns: True on success, or false on failure or allocation refusal.
 /// Examples:
 /// ---
 /// static import ecrs.context;
@@ -171,17 +228,25 @@ void free(ref Evaluation evaluation) {
 /// assert(addFile(evaluation, root, "a.doir", fp.string.clone("x : T").get));
 /// assert(fp.string.slice(fileOf(evaluation, root).path) == "a.doir");
 /// ---
-bool addFile(ref Evaluation evaluation, EntityId root, const(char)[] path, char* text) {
-	assert(root != invalidEntity && fileOf(evaluation, root) is null, "doir.core.evaluation: a file added twice, or with no root");
+bool addFile(ref Evaluation evaluation, ecrs.registry.EntityId root, const(char)[] path, fp.string.String text) {
+	assert(root != ecrs.registry.invalidEntity, "a file added twice, or with no root");
+	assert(fileOf(evaluation, root) is null, "a file added twice, or with no root");
+
+	if (!fp.dynarray.reserve(evaluation.files, fp.dynarray.size(evaluation.files) + 1)) return false;
 	auto copied = fp.string.clone(path);
 	if (copied.isNull) return false;
-	if (fp.dynarray.pushBack(evaluation.files, File([root], copied.get, text))) return true;
-	fp.string.free(copied.get);
-	return false;
+	immutable pushed = fp.dynarray.pushBack(evaluation.files, File([root], copied.get, text));
+	assert(pushed, "reserved file slot accepted the new file");
+	return true;
 }
 
 /// The file parsed under `root`, or null if none was added.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   root = The file or block root entity id.
+///
+/// Returns: The computed result.
 /// Examples:
 /// ---
 /// static import ecrs.context;
@@ -191,7 +256,7 @@ bool addFile(ref Evaluation evaluation, EntityId root, const(char)[] path, char*
 /// scope(exit) free(evaluation);
 /// assert(fileOf(evaluation, ecrs.context.addEntity(store)) is null);
 /// ---
-const(File)* fileOf(ref const Evaluation evaluation, EntityId root) {
+const(File)* fileOf(ref const Evaluation evaluation, ecrs.registry.EntityId root) {
 	foreach (ref file; fp.dynarray.slice(evaluation.files))
 		if (file.root == root) return &file;
 	return null;
@@ -200,6 +265,11 @@ const(File)* fileOf(ref const Evaluation evaluation, EntityId root) {
 /// Adds `root` as the next level down: add the program's root first and the builtin block's last (`L-Tower`).
 /// Returns false on a refused allocation, leaving the levels as they were.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   root = The file or block root entity id.
+///
+/// Returns: True on success, or false on failure or allocation refusal.
 /// Examples:
 /// ---
 /// static import ecrs.context;
@@ -208,16 +278,24 @@ const(File)* fileOf(ref const Evaluation evaluation, EntityId root) {
 /// auto evaluation = Evaluation(&store);
 /// scope(exit) free(evaluation);
 /// immutable program = ecrs.context.addEntity(store), builtin = ecrs.context.addEntity(store);
-/// assert(addLevel(evaluation, program) && addLevel(evaluation, builtin));
+/// assert(addLevel(evaluation, program));
+/// assert(addLevel(evaluation, builtin));
 /// assert(levelOf(evaluation, builtin) == 1);
 /// ---
-bool addLevel(ref Evaluation evaluation, EntityId root) {
-	assert(root != invalidEntity && levelOf(evaluation, root) == fp.pointer.notFound, "doir.core.evaluation: a level added twice, or with no root");
+bool addLevel(ref Evaluation evaluation, ecrs.registry.EntityId root) {
+	assert(root != ecrs.registry.invalidEntity, "a level added twice, or with no root");
+	assert(levelOf(evaluation, root) == fp.pointer.notFound, "a level added twice, or with no root");
+
 	return fp.dynarray.pushBack(evaluation.levels, root);
 }
 
 /// Where `root` is among the levels, 0 for the program's, or `fp.pointer.notFound` if it roots none.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   root = The file or block root entity id.
+///
+/// Returns: The computed numeric result.
 /// Examples:
 /// ---
 /// static import ecrs.context;
@@ -228,7 +306,7 @@ bool addLevel(ref Evaluation evaluation, EntityId root) {
 /// scope(exit) free(evaluation);
 /// assert(levelOf(evaluation, ecrs.context.addEntity(store)) == fp.pointer.notFound);
 /// ---
-size_t levelOf(ref const Evaluation evaluation, EntityId root) {
+size_t levelOf(ref const Evaluation evaluation, ecrs.registry.EntityId root) {
 	foreach (i, level; fp.dynarray.slice(evaluation.levels))
 		if (level == root) return i;
 	return fp.pointer.notFound;
@@ -239,6 +317,12 @@ size_t levelOf(ref const Evaluation evaluation, EntityId root) {
 
 /// The state of `question` about `e`.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   entity = The target entity id.
+///   question = Which evaluation question is being asked.
+///
+/// Returns: The computed result.
 /// Examples:
 /// ---
 /// static import ecrs.context;
@@ -248,20 +332,20 @@ size_t levelOf(ref const Evaluation evaluation, EntityId root) {
 /// scope(exit) free(evaluation);
 /// assert(stateOf(evaluation, ecrs.context.addEntity(store), Question.layout) == State.unasked);
 /// ---
-State stateOf(ref const Evaluation evaluation, EntityId e, Question question) {
-	assert(e != invalidEntity, "doir.core.evaluation: the state of no entity");
-	immutable i = cast(size_t) e * questionCount + question;
-	return i < fp.dynarray.length(evaluation.states) ? evaluation.states[i] : State.unasked;
+State stateOf(ref const Evaluation evaluation, ecrs.registry.EntityId entity, Question question) {
+	assert(entity != ecrs.registry.invalidEntity, "the state of no entity");
+	immutable i = cast(size_t) entity * questionCount + question;
+	return i < fp.dynarray.size(evaluation.states) ? evaluation.states[i] : State.unasked;
 }
 
 // Sets the state of `question` about `e`; false on a refused allocation, leaving the states as they were.
-private bool setState(ref Evaluation evaluation, EntityId e, Question question, State state) {
-	immutable i = cast(size_t) e * questionCount + question;
-	immutable had = fp.dynarray.length(evaluation.states);
+private bool setState(ref Evaluation evaluation, ecrs.registry.EntityId entity, Question question, State state) {
+	immutable i = cast(size_t) entity * questionCount + question;
+	immutable had = fp.dynarray.size(evaluation.states);
 	if (i >= had) {
 		// Growth leaves the new elements as the allocator gave them.
-		if (fp.dynarray.growToSize(evaluation.states, (cast(size_t) e + 1) * questionCount) is null) return false;
-		evaluation.states[had .. fp.dynarray.length(evaluation.states)] = State.unasked;
+		if (!fp.dynarray.growToSize(evaluation.states, (cast(size_t) entity + 1) * questionCount)) return false;
+		fp.dynarray.slice(evaluation.states)[had .. $] = State.unasked;
 	}
 	evaluation.states[i] = state;
 	return true;
@@ -270,6 +354,10 @@ private bool setState(ref Evaluation evaluation, EntityId e, Question question, 
 /// Checks `evaluation`'s invariants: every frame on the stack is running, no question is on it twice, the stack is within `chainLimit`, and every running question is on the stack.
 /// Returns false on the first one broken, for an `assert`.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///
+/// Returns: True on success, or false on failure or allocation refusal.
 /// Examples:
 /// ---
 /// static import ecrs.context;
@@ -277,9 +365,9 @@ private bool setState(ref Evaluation evaluation, EntityId e, Question question, 
 /// scope(exit) ecrs.context.free(store);
 /// auto evaluation = Evaluation(&store);
 /// scope(exit) free(evaluation);
-/// assert(validate(evaluation));
+/// assert(validateInvariants(evaluation));
 /// ---
-bool validate(ref const Evaluation evaluation) {
+bool validateInvariants(ref const Evaluation evaluation) {
 	auto stack = fp.dynarray.slice(evaluation.stack);
 	if (stack.length > evaluation.chainLimit) return false;
 	foreach (i, frame; stack) {
@@ -298,6 +386,12 @@ bool validate(ref const Evaluation evaluation) {
 /// Records that the running entry point read `e`, into `log` unless it is null.
 /// Returns false on a refused allocation, setting `evaluation.refused` and leaving `log` as it was.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   log = Optional read log for dependency tracking, or null.
+///   entity = The target entity id.
+///
+/// Returns: True on success, or false on failure or allocation refusal.
 /// Examples:
 /// ---
 /// static import fp.dynarray;
@@ -308,12 +402,14 @@ bool validate(ref const Evaluation evaluation) {
 /// scope(exit) free(evaluation);
 /// ReadLog log;
 /// scope(exit) free(log);
-/// assert(read(evaluation, &log, 3) && read(evaluation, null, 4));
-/// assert(log.entities[0] == 3 && fp.dynarray.length(log.entities) == 1);
+/// assert(read(evaluation, &log, 3));
+/// assert(read(evaluation, null, 4));
+/// assert(log.entities[0] == 3);
+/// assert(fp.dynarray.size(log.entities) == 1);
 /// ---
-bool read(ref Evaluation evaluation, ReadLog* log, EntityId e) {
-	assert(e != invalidEntity, "doir.core.evaluation: reading no entity");
-	if (log is null || fp.dynarray.pushBack(log.entities, e)) return true;
+bool read(ref Evaluation evaluation, ReadLog* log, ecrs.registry.EntityId entity) {
+	assert(entity != ecrs.registry.invalidEntity, "reading no entity");
+	if (log is null || fp.dynarray.pushBack(log.entities, entity)) return true;
 	evaluation.refused = true;
 	return false;
 }
@@ -324,8 +420,18 @@ bool read(ref Evaluation evaluation, ReadLog* log, EntityId e) {
 /// Reports a diagnostic about `subject` (`invalidEntity` for none), with `hint` saying how to fix it and an annotation at each of `related`.
 /// Returns false on a refused allocation, which loses the diagnostic and sets `evaluation.refused`.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   subject = The primary subject entity id.
+///   kind = The diagnostic or token kind.
+///   message = The diagnostic message text.
+///   hint = The actionable fix hint text.
+///   related = Optional related annotations.
+///
+/// Returns: True on success, or false on failure or allocation refusal.
 /// Examples:
 /// ---
+/// static import ecrs.registry;
 /// static import fp.dynarray;
 /// static import ecrs.context;
 /// static import diagnose;
@@ -333,13 +439,12 @@ bool read(ref Evaluation evaluation, ReadLog* log, EntityId e) {
 /// scope(exit) ecrs.context.free(store);
 /// auto evaluation = Evaluation(&store);
 /// scope(exit) free(evaluation);
-/// assert(report(evaluation, invalidEntity, diagnose.Kind.error, "broken", "fix it"));
-/// assert(fp.dynarray.length(evaluation.diagnostics) == 1);
+/// assert(report(evaluation, ecrs.registry.invalidEntity, diagnose.Kind.error, "broken", "fix it"));
+/// assert(fp.dynarray.size(evaluation.diagnostics) == 1);
 /// ---
-bool report(ref Evaluation evaluation, EntityId subject, diagnose.Kind kind, const(char)[] message, const(char)[] hint, const(doir.core.diagnostics.Related)[] related = null) {
-	auto d = doir.core.diagnostics.create(subject, kind, message, hint, related);
-	if (!d.isNull && fp.dynarray.pushBack(evaluation.diagnostics, d.get)) return true;
-	if (!d.isNull) doir.core.diagnostics.free(d.get);
+bool report(ref Evaluation evaluation, ecrs.registry.EntityId subject, diagnose.Kind kind, const(char)[] message, const(char)[] hint, const(doir.core.diagnostics.Related)[] related = null) {
+	auto diagnostic = doir.core.diagnostics.create(subject, kind, message, hint, related);
+	if (!diagnostic.isNull && fp.dynarray.pushBack(evaluation.diagnostics, diagnostic.get)) return true;
 	evaluation.refused = true;
 	return false;
 }
@@ -348,6 +453,10 @@ bool report(ref Evaluation evaluation, EntityId subject, diagnose.Kind kind, con
 /// Only the first is kept, so the evaluation goes on and a later error is still reported; a caller treats an evaluation with one as neither accepting nor rejecting its program.
 /// It cannot fail.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   entity = The target entity id.
+///   reason = The `reason` argument.
 /// Examples:
 /// ---
 /// static import ecrs.context;
@@ -355,15 +464,18 @@ bool report(ref Evaluation evaluation, EntityId subject, diagnose.Kind kind, con
 /// scope(exit) ecrs.context.free(store);
 /// auto evaluation = Evaluation(&store);
 /// scope(exit) free(evaluation);
-/// immutable e = ecrs.context.addEntity(store);
-/// pending(evaluation, e, "it runs a loop at comptime");
+/// immutable entity = ecrs.context.addEntity(store);
+/// pending(evaluation, entity, "it runs a loop at comptime");
 /// pending(evaluation, ecrs.context.addEntity(store), "a later one");
-/// assert(evaluation.pendingAt == e && evaluation.pendingReason == "it runs a loop at comptime");
+/// assert(evaluation.pendingAt == entity);
+/// assert(evaluation.pendingReason == "it runs a loop at comptime");
 /// ---
-void pending(ref Evaluation evaluation, EntityId e, string reason) {
-	assert(e != invalidEntity && reason.length, "doir.core.evaluation: pending with no entity or no reason");
-	if (evaluation.pendingAt != invalidEntity) return;
-	evaluation.pendingAt = e;
+void pending(ref Evaluation evaluation, ecrs.registry.EntityId entity, string reason) {
+	assert(entity != ecrs.registry.invalidEntity, "pending with no entity or no reason");
+	assert(reason.length, "pending with no entity or no reason");
+
+	if (evaluation.pendingAt != ecrs.registry.invalidEntity) return;
+	evaluation.pendingAt = entity;
 	evaluation.pendingReason = reason;
 }
 
@@ -374,7 +486,7 @@ enum cycleHint = "each answer in this chain needs the next, so none can be found
 enum chainHint = "shorten the chain of answers, such as by giving an intermediate result a declaration of its own";
 
 // Appends a description of `frame` to `into`, such as "the layout of `node`"; false on refusal.
-private bool describe(ref const Evaluation evaluation, Frame frame, ref char* into) {
+private bool describe(ref const Evaluation evaluation, Frame frame, ref fp.string.String into) {
 	if (!fp.string.concatenate(into, questionNames[frame.question])) return false;
 	auto name = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, frame.entity);
 	if (name !is null && evaluation.strings !is null) {
@@ -388,50 +500,52 @@ private bool describe(ref const Evaluation evaluation, Frame frame, ref char* in
 }
 
 // Whether `a` comes before `b`, by order key where both have one and `positions` is known, otherwise by id.
-private bool before(ref const Evaluation evaluation, EntityId a, EntityId b) {
+private bool before(ref const Evaluation evaluation, ecrs.registry.EntityId firstEntity, ecrs.registry.EntityId secondEntity) {
 	if (evaluation.positions !is null) {
-		auto x = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*evaluation.store, a);
-		auto y = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*evaluation.store, b);
-		if (x !is null && y !is null && x.at != y.at) return doir.core.positions.precedes(*evaluation.positions, x.at, y.at);
+		auto firstDecl = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*evaluation.store, firstEntity);
+		auto secondDecl = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*evaluation.store, secondEntity);
+		if (firstDecl !is null && secondDecl !is null && firstDecl.at != secondDecl.at) return doir.core.positions.precedes(*evaluation.positions, firstDecl.at, secondDecl.at);
 	}
-	return a < b;
+	return firstEntity < secondEntity;
 }
 
 // Builds a cycle's message from `chain`, a rotation starting at its lexically first member, and the annotation at every other member; false on refusal.
-private bool describeCycle(ref const Evaluation evaluation, const(Frame)[] chain, ref char* message, ref char** notes) {
+private bool describeCycle(ref const Evaluation evaluation, const(Frame)[] chain, ref fp.string.String message, ref fp.dynarray.DynamicArray!(fp.string.String) notes) {
 	if (!fp.string.concatenate(message, "Q-Cycle: ")) return false;
 	foreach (i, frame; chain) {
 		if (!describe(evaluation, frame, message) || !fp.string.concatenate(message, " needs ")) return false;
 		if (i == 0) continue;
-		char* note = null;
+		fp.string.String note;
 		if (!fp.string.concatenate(note, "this is ") || !describe(evaluation, frame, note) || !fp.string.concatenate(note, ", which needs ")
-			|| !describe(evaluation, chain[(i + 1) % chain.length], note) || !fp.dynarray.pushBack(notes, note)) {
+			|| !describe(evaluation, chain[(i + 1) % chain.length], note)) {
 			fp.string.free(note);
 			return false;
 		}
+		if (!fp.dynarray.pushBack(notes, note)) return false;
 	}
 	return describe(evaluation, chain[0], message);
 }
 
-// Reports the cycle the frames from `from` up close, back to `from` (Q-Cycle), starting it at its lexically first member so every demand order reports one chain.
+// Reports the cycle from `from` up (Q-Cycle), rotated to its lexically first member for deterministic chains.
 private bool reportCycle(ref Evaluation evaluation, size_t from) {
 	auto frames = fp.dynarray.slice(evaluation.stack)[from .. $];
-	assert(frames.length > 0, "doir.core.evaluation: a cycle of no frames");
+	assert(frames.length > 0, "a cycle of no frames");
 	size_t head = 0;
-	foreach (i, frame; frames) if (before(evaluation, frame.entity, frames[head].entity)) head = i;
-	Frame* chain = null;
+	foreach (i, frame; frames) {
+		if (before(evaluation, frame.entity, frames[head].entity)) head = i;
+	}
+	fp.dynarray.DynamicArray!Frame chain;
 	scope(exit) fp.dynarray.free(chain);
 	foreach (i; 0 .. frames.length)
 		if (!fp.dynarray.pushBack(chain, frames[(head + i) % frames.length])) {
 			evaluation.refused = true;
 			return false;
 		}
-	char* message = null;
-	char** notes = null;
-	doir.core.diagnostics.Related* related = null;
+	fp.string.String message;
+	fp.dynarray.DynamicArray!(fp.string.String) notes;
+	fp.dynarray.DynamicArray!(doir.core.diagnostics.Related) related;
 	scope(exit) {
 		fp.string.free(message);
-		foreach (note; fp.dynarray.slice(notes)) fp.string.free(note);
 		fp.dynarray.free(notes);
 		fp.dynarray.free(related);
 	}
@@ -449,7 +563,7 @@ private bool reportChain(ref Evaluation evaluation, Frame frame) {
 		evaluation.refused = true;
 		return false;
 	}
-	char* text = message.get;
+	fp.string.String text = message.get;
 	scope(exit) fp.string.free(text);
 	if (!describe(evaluation, frame, text)) {
 		evaluation.refused = true;
@@ -467,6 +581,12 @@ private bool reportChain(ref Evaluation evaluation, Frame frame) {
 /// A question already running closes a cycle, reported with its chain (`Q-Cycle`), and one past `chainLimit` crosses `IL-Chain`, reported at it; both give `Begun.failed`, as does a refused allocation, which sets `evaluation.refused`.
 /// Only `Begun.started` must be followed by `end`.
 ///
+/// Params:
+///   evaluation = The evaluation state.
+///   entity = The target entity id.
+///   question = Which evaluation question is being asked.
+///
+/// Returns: The computed result.
 /// Examples:
 /// ---
 /// static import fp.dynarray;
@@ -475,28 +595,28 @@ private bool reportChain(ref Evaluation evaluation, Frame frame) {
 /// scope(exit) ecrs.context.free(store);
 /// auto evaluation = Evaluation(&store);
 /// scope(exit) free(evaluation);
-/// immutable a = ecrs.context.addEntity(store);
-/// assert(begin(evaluation, a, Question.layout) == Begun.started);
-/// assert(begin(evaluation, a, Question.layout) == Begun.failed);
-/// end(evaluation, a, Question.layout, false);
-/// assert(fp.dynarray.length(evaluation.diagnostics) == 1);
+/// immutable firstEntity = ecrs.context.addEntity(store);
+/// assert(begin(evaluation, firstEntity, Question.layout) == Begun.started);
+/// assert(begin(evaluation, firstEntity, Question.layout) == Begun.failed);
+/// end(evaluation, firstEntity, Question.layout, Answer.failed);
+/// assert(fp.dynarray.size(evaluation.diagnostics) == 1);
 /// ---
-Begun begin(ref Evaluation evaluation, EntityId e, Question question) {
-	assert(evaluation.chainLimit > 0, "doir.core.evaluation: a chain limit of zero");
-	final switch (stateOf(evaluation, e, question)) {
+Begun begin(ref Evaluation evaluation, ecrs.registry.EntityId entity, Question question) {
+	assert(evaluation.chainLimit > 0, "a chain limit of zero");
+	final switch (stateOf(evaluation, entity, question)) {
 		case State.answered: return Begun.answered;
 		case State.failed: return Begun.failed;
 		case State.running:
 			foreach (i, frame; fp.dynarray.slice(evaluation.stack))
-				if (frame.entity == e && frame.question == question) {
+				if (frame.entity == entity && frame.question == question) {
 					cast(void) reportCycle(evaluation, i); // a refusal sets `refused`
 					return Begun.failed;
 				}
-			assert(false, "doir.core.evaluation: a running question that is not on the stack");
+			assert(false, "a running question that is not on the stack");
 		case State.unasked: break;
 	}
-	immutable frame = Frame([e], question);
-	if (fp.dynarray.length(evaluation.stack) >= evaluation.chainLimit) {
+	immutable frame = Frame([entity], question);
+	if (fp.dynarray.size(evaluation.stack) >= evaluation.chainLimit) {
 		cast(void) reportChain(evaluation, frame); // a refusal sets `refused`
 		return Begun.failed;
 	}
@@ -504,7 +624,7 @@ Begun begin(ref Evaluation evaluation, EntityId e, Question question) {
 		evaluation.refused = true;
 		return Begun.failed;
 	}
-	if (!setState(evaluation, e, question, State.running)) {
+	if (!setState(evaluation, entity, question, State.running)) {
 		fp.dynarray.removeLast(evaluation.stack);
 		evaluation.refused = true;
 		return Begun.failed;
@@ -512,9 +632,21 @@ Begun begin(ref Evaluation evaluation, EntityId e, Question question) {
 	return Begun.started;
 }
 
-/// Finishes answering `question` about `e`, the latest question `begin` started, as answered or failed.
+/// Outcome passed to `end` when finishing a begun question.
+enum Answer : ubyte {
+	answered, /// The question succeeded and wrote its answer.
+	failed, /// The question failed and reported its diagnostic.
+}
+
+/// Finishes answering `question` about `entity`, the latest question `begin` started, as answered or failed.
 /// A failure must already have been reported, or have come from a refused allocation or a question it needed failing.
 /// It cannot fail: `begin` made room for the state it sets.
+///
+/// Params:
+///   evaluation = The evaluation state.
+///   entity = The entity whose question is ending.
+///   question = Which question is ending.
+///   outcome = Whether the question was answered or failed.
 ///
 /// Examples:
 /// ---
@@ -523,44 +655,57 @@ Begun begin(ref Evaluation evaluation, EntityId e, Question question) {
 /// scope(exit) ecrs.context.free(store);
 /// auto evaluation = Evaluation(&store);
 /// scope(exit) free(evaluation);
-/// immutable a = ecrs.context.addEntity(store);
-/// assert(begin(evaluation, a, Question.value) == Begun.started);
-/// end(evaluation, a, Question.value, false);
-/// assert(stateOf(evaluation, a, Question.value) == State.failed);
+/// immutable firstEntity = ecrs.context.addEntity(store);
+/// assert(begin(evaluation, firstEntity, Question.value) == Begun.started);
+/// end(evaluation, firstEntity, Question.value, Answer.failed);
+/// assert(stateOf(evaluation, firstEntity, Question.value) == State.failed);
 /// ---
-void end(ref Evaluation evaluation, EntityId e, Question question, bool answered) {
-	immutable depth = fp.dynarray.length(evaluation.stack);
-	assert(depth > 0 && evaluation.stack[depth - 1].entity == e && evaluation.stack[depth - 1].question == question, "doir.core.evaluation: ending a question that is not the latest begun");
+void end(ref Evaluation evaluation, ecrs.registry.EntityId entity, Question question, Answer outcome) {
+	immutable depth = fp.dynarray.size(evaluation.stack);
+	assert(depth > 0, "ending a question with an empty stack");
+	assert(evaluation.stack[depth - 1].entity == entity, "ending a question for a different entity than the latest begun");
+	assert(evaluation.stack[depth - 1].question == question, "ending a different question than the latest begun");
 	fp.dynarray.removeLast(evaluation.stack);
-	immutable set = setState(evaluation, e, question, answered ? State.answered : State.failed);
-	assert(set, "doir.core.evaluation: begin made room for every state end sets");
+	immutable set = setState(evaluation, entity, question, outcome == Answer.answered ? State.answered : State.failed);
+	assert(set, "begin made room for every state end sets");
 }
 
 /// Calls `answer(evaluation, e)` with every declaration below `root`, in lexical order: preorder, each block's entries in source order (`C-Order`).
 /// `answer` begins and ends `Question.value` itself, so a declaration a forward reference already evaluated is answered at once (`R-Order`).
 /// Returns false if blocks nest deeper than `IL-Nest` allows, which no parse builds, or if `evaluation.refused` is set when it ends; a declaration that fails is reported by `answer`, not here.
 ///
+/// Params:
+///   answer = Callback evaluating one declaration.
+///   evaluation = The evaluation state.
+///   root = The file or block root entity id.
+///
+/// Returns: True on success, or false on failure or allocation refusal.
 /// Examples:
 /// ---
+/// static import ecrs.registry;
 /// static import ecrs.context;
 /// static import doir.core.builders;
 /// static import doir.core.strings;
 /// auto store = ecrs.context.create();
 /// scope(exit) ecrs.context.free(store);
 /// auto root = doir.core.builders.createRoot(store);
-/// immutable x = doir.core.builders.pushDeclaration(root, doir.core.strings.StringId(1));
+/// immutable firstDecl = doir.core.builders.pushDeclaration(root, doir.core.strings.StringId(1));
 /// auto evaluation = Evaluation(&store);
 /// scope(exit) free(evaluation);
 /// size_t seen = 0;
-/// assert(evaluateFile!((ref Evaluation, EntityId e) { seen += e == x; return true; })(evaluation, root.block));
+/// assert(evaluateFile!((ref Evaluation, ecrs.registry.EntityId entity) { seen += entity == firstDecl; return true; })(evaluation, root.block));
 /// assert(seen == 1);
 /// ---
-bool evaluateFile(alias answer)(ref Evaluation evaluation, EntityId root) {
+bool evaluateFile(alias answer)(ref Evaluation evaluation, ecrs.registry.EntityId root) {
+	assert(validateInvariants(evaluation), "evaluation invariants must hold before evaluateFile");
+
 	alias Tree = ecrs.tree.View!(doir.core.components.ast.Block, doir.core.limits.maxNesting + 1);
 	auto declarations = fp.tree.nodes!(fp.tree.Order.preorder)(Tree(evaluation.store), root);
-	foreach (e; declarations)
-		if (e != root) cast(void) answer(evaluation, e); // a failure is reported by `answer`
-	assert(fp.dynarray.length(evaluation.stack) == 0, "doir.core.evaluation: an answer left a question running");
+	foreach (entity; declarations)
+		if (entity != root) cast(void) answer(evaluation, entity); // a failure is reported by `answer`
+
+	assert(validateInvariants(evaluation), "evaluation invariants must hold after evaluateFile");
+	assert(fp.dynarray.size(evaluation.stack) == 0, "an answer left a question running");
 	return declarations.walk.status == fp.tree.Status.ok && !evaluation.refused;
 }
 
@@ -570,34 +715,35 @@ bool evaluateFile(alias answer)(ref Evaluation evaluation, EntityId root) {
 version(unittest) {
 	// A synthetic program: declaration `i` needs the declarations in `needs[i]`, and its answer is one more than the sum of theirs.
 	private struct Program {
-		EntityId[] declarations;
+		ecrs.registry.EntityId[] declarations;
 		ubyte[][] needs;
 		ulong[] values;
 	}
 
 	// Answers `e` as `Program` says, reading what it needs through `log`.
 	// bounded: `IL-Chain`, through `begin`
-	private bool answerOf(ref Evaluation evaluation, ref Program program, EntityId e, ReadLog* log) {
-		immutable i = cast(size_t) (e - program.declarations[0]);
-		final switch (begin(evaluation, e, Question.value)) {
+	private bool answerOf(ref Evaluation evaluation, ref Program program, ecrs.registry.EntityId entity, ReadLog* log) {
+		immutable i = cast(size_t) (entity - program.declarations[0]);
+		final switch (begin(evaluation, entity, Question.value)) {
 			case Begun.answered: return true;
 			case Begun.failed: return false;
 			case Begun.started: break;
 		}
 		ulong value = 1;
 		bool answered = true;
-		foreach (n; program.needs[i]) {
-			immutable needed = program.declarations[n];
+		foreach (declCount; program.needs[i]) {
+			immutable needed = program.declarations[declCount];
 			answered = read(evaluation, log, needed) && answerOf(evaluation, program, needed, null) && answered;
-			value += program.values[n];
+			value += program.values[declCount];
 		}
 		if (answered) program.values[i] = value;
-		end(evaluation, e, Question.value, answered);
-		assert(validate(evaluation));
+		end(evaluation, entity, Question.value, answered ? Answer.answered : Answer.failed);
+		assert(validateInvariants(evaluation), "validateInvariants(evaluation)");
+
 		return answered;
 	}
 
-	// The model: whether declaration `i` reaches a cycle through what it needs, by a depth-first search; `marks` is 1 on the path, 2 done and acyclic, 3 done and cyclic.
+	// DFS cycle model: `marks` is 1 on path, 2 acyclic, 3 cyclic.
 	// bounded: the program's declarations, each entered once
 	private bool reachesCycle(const ubyte[][] needs, size_t i, ubyte[] marks) {
 		if (marks[i] == 1) return true;
@@ -605,13 +751,13 @@ version(unittest) {
 		if (marks[i] == 3) return true;
 		marks[i] = 1;
 		bool cyclic = false;
-		foreach (n; needs[i]) cyclic = reachesCycle(needs, n, marks) || cyclic;
+		foreach (declCount; needs[i]) cyclic = reachesCycle(needs, declCount, marks) || cyclic;
 		marks[i] = cyclic ? 3 : 2;
 		return cyclic;
 	}
 }
 
-unittest { // seeded: in lexical order, in a random demand order and with read logs, the answers, failures and cycle reports agree with a model
+@system unittest { // seeded: in lexical order, in a random demand order and with read logs, the answers, failures and cycle reports agree with a model
 	static import doir.core.builders;
 	enum count = 12;
 	auto random = fp.algorithms.createRandom(0xE7A1);
@@ -619,15 +765,15 @@ unittest { // seeded: in lexical order, in a random demand order and with read l
 		auto store = ecrs.context.create();
 		scope(exit) ecrs.context.free(store);
 		auto root = doir.core.builders.createRoot(store);
-		EntityId[count] declarations;
-		foreach (ref d; declarations) d = doir.core.builders.pushDeclaration(root, doir.core.strings.unnamed);
+		ecrs.registry.EntityId[count] declarations;
+		foreach (ref diagnostic; declarations) diagnostic = doir.core.builders.pushDeclaration(root, doir.core.strings.unnamed);
 		assert(declarations[count - 1] == declarations[0] + count - 1, "the test indexes declarations by id");
 		ubyte[][count] needs;
 		ubyte[3][count] storage;
 		foreach (i; 0 .. count) {
-			immutable n = fp.algorithms.randomBelow(random, 3);
-			foreach (k; 0 .. n) storage[i][k] = cast(ubyte) fp.algorithms.randomBelow(random, count);
-			needs[i] = storage[i][0 .. n];
+			immutable declCount = fp.algorithms.randomBelow(random, 3);
+			foreach (k; 0 .. declCount) storage[i][k] = cast(ubyte) fp.algorithms.randomBelow(random, count);
+			needs[i] = storage[i][0 .. declCount];
 		}
 		ubyte[count] marks = 0;
 		bool[count] cyclic;
@@ -641,15 +787,15 @@ unittest { // seeded: in lexical order, in a random demand order and with read l
 			auto program = Program(declarations[], needs[], values[order][]);
 			ReadLog log;
 			scope(exit) free(log);
-			if (order == 0) assert(evaluateFile!((ref Evaluation ev, EntityId e) => answerOf(ev, program, e, null))(evaluation, root.block));
+			if (order == 0) assert(evaluateFile!((ref Evaluation ev, ecrs.registry.EntityId entity) => answerOf(ev, program, entity, null))(evaluation, root.block), "evaluateFile succeeds");
 			else {
 				size_t[count] demand;
 				foreach (i; 0 .. count) demand[i] = i;
 				foreach (i; 0 .. count) {
 					immutable j = i + fp.algorithms.randomBelow(random, count - i);
-					immutable t = demand[i];
+					immutable targetEntity = demand[i];
 					demand[i] = demand[j];
-					demand[j] = t;
+					demand[j] = targetEntity;
 				}
 				foreach (i; demand) {
 					fp.dynarray.clear(log.entities);
@@ -658,84 +804,113 @@ unittest { // seeded: in lexical order, in a random demand order and with read l
 					if (order != 2) continue;
 					// The log holds exactly what a first answer read, and nothing for one already answered.
 					auto logged = fp.dynarray.slice(log.entities);
-					assert(logged.length == (asked ? 0 : needs[i].length));
-					foreach (k, e; logged) assert(e == declarations[needs[i][k]]);
+					assert(logged.length == (asked ? 0 : needs[i].length), "logged.length == (asked ? 0 : needs[i].length)");
+
+					foreach (k, entity; logged) assert(entity == declarations[needs[i][k]], "logged read matches dependency");
 				}
 			}
-			foreach (i; 0 .. count) assert((stateOf(evaluation, declarations[i], Question.value) == State.failed) == cyclic[i]);
-			foreach (ref d; fp.dynarray.slice(evaluation.diagnostics)) {
-				assert(fp.string.startsWith(fp.string.slice(d.message), "Q-Cycle: ") && fp.string.slice(d.hint) == cycleHint);
-				assert(cyclic[d.subject - declarations[0]]);
-				foreach (ref a; fp.dynarray.slice(d.annotations)) assert(cyclic[a.target - declarations[0]] && fp.string.slice(a.message).length);
+			foreach (i; 0 .. count) assert((stateOf(evaluation, declarations[i], Question.value) == State.failed) == cyclic[i], "failure state matches cycle model");
+			foreach (ref diagnostic; fp.dynarray.slice(evaluation.diagnostics)) {
+				assert(fp.string.startsWith(fp.string.slice(diagnostic.message), "Q-Cycle: "), "fp.string.startsWith(fp.string.slice(d.message), \"Q-Cycle: \")");
+				assert(fp.string.slice(diagnostic.hint) == cycleHint, "fp.string.slice(d.hint) == cycleHint");
+
+				assert(cyclic[diagnostic.subject - declarations[0]], "cyclic[d.subject - declarations[0]]");
+
+				foreach (ref firstEntity; fp.dynarray.slice(diagnostic.annotations)) {
+					assert(cyclic[firstEntity.target - declarations[0]], "cycle annotation targets cyclic declaration");
+					assert(fp.string.slice(firstEntity.message).length, "cycle annotation has message");
+				}
 			}
-			reports[order] = fp.dynarray.length(evaluation.diagnostics);
-			assert(!evaluation.refused && validate(evaluation));
+			reports[order] = fp.dynarray.size(evaluation.diagnostics);
+			assert(!evaluation.refused, "!evaluation.refused");
+			assert(validateInvariants(evaluation), "validateInvariants(evaluation)");
+
 		}
-		assert(values[0] == values[1] && values[0] == values[2], "every demand order gives every answer the same value");
+		assert(values[0] == values[1], "every demand order gives every answer the same value");
+		assert(values[0] == values[2], "every demand order gives every answer the same value");
+
 		bool anyCycle = false;
-		foreach (c; cyclic) anyCycle |= c;
-		foreach (r; reports) assert((r > 0) == anyCycle);
+		foreach (thirdEntity; cyclic) anyCycle |= thirdEntity;
+		foreach (reportCount; reports) assert((reportCount > 0) == anyCycle, "cycle report presence matches model");
 	}
 }
 
-unittest { // a cycle is reported once, from its lexically first member, with each other member annotated; a long chain is IL-Chain
+@system unittest { // a cycle is reported once, from its lexically first member, with each other member annotated; a long chain is IL-Chain
 	static import doir.core.builders;
 	doir.core.strings.Strings strings;
 	scope(exit) doir.core.strings.free(strings);
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
 	auto root = doir.core.builders.createRoot(store);
-	immutable a = doir.core.builders.pushDeclaration(root, doir.core.strings.intern(strings, "a"));
-	immutable b = doir.core.builders.pushDeclaration(root, doir.core.strings.intern(strings, "b"));
-	immutable EntityId[2] starts = [b, a];
+	immutable firstEntity = doir.core.builders.pushDeclaration(root, doir.core.strings.intern(strings, "a"));
+	immutable secondEntity = doir.core.builders.pushDeclaration(root, doir.core.strings.intern(strings, "b"));
+	immutable ecrs.registry.EntityId[2] starts = [secondEntity, firstEntity];
 	foreach (start; starts) {
 		auto evaluation = Evaluation(&store, &strings);
 		scope(exit) free(evaluation);
-		immutable other = start == a ? b : a;
-		assert(begin(evaluation, start, Question.resolution) == Begun.started);
-		assert(begin(evaluation, other, Question.resolution) == Begun.started);
-		assert(begin(evaluation, start, Question.resolution) == Begun.failed);
-		end(evaluation, other, Question.resolution, false);
-		end(evaluation, start, Question.resolution, false);
+		immutable other = start == firstEntity ? secondEntity : firstEntity;
+		assert(begin(evaluation, start, Question.resolution) == Begun.started, "begin(evaluation, start, Question.resolution) == Begun.started");
+
+		assert(begin(evaluation, other, Question.resolution) == Begun.started, "begin(evaluation, other, Question.resolution) == Begun.started");
+
+		assert(begin(evaluation, start, Question.resolution) == Begun.failed, "begin(evaluation, start, Question.resolution) == Begun.failed");
+
+		end(evaluation, other, Question.resolution, Answer.failed);
+		end(evaluation, start, Question.resolution, Answer.failed);
 		assert(begin(evaluation, other, Question.resolution) == Begun.failed, "a failed question is not asked again");
-		assert(fp.dynarray.length(evaluation.diagnostics) == 1);
-		auto d = evaluation.diagnostics[0];
-		assert(d.subject == a, "the chain starts at its lexically first member, whichever was asked first");
-		assert(fp.string.slice(d.message) == "Q-Cycle: the resolution of `a` needs the resolution of `b` needs the resolution of `a`");
-		assert(fp.dynarray.length(d.annotations) == 1 && d.annotations[0].target == b);
-		assert(fp.string.slice(d.annotations[0].message) == "this is the resolution of `b`, which needs the resolution of `a`");
+		assert(fp.dynarray.size(evaluation.diagnostics) == 1, "fp.dynarray.size(evaluation.diagnostics) == 1");
+
+		auto diagnostic = evaluation.diagnostics[0];
+		assert(diagnostic.subject == firstEntity, "the chain starts at its lexically first member, whichever was asked first");
+		assert(fp.string.slice(diagnostic.message) == "Q-Cycle: the resolution of `a` needs the resolution of `b` needs the resolution of `a`", "fp.string.slice(d.message) == \"Q-Cycle: the resolution of `a...");
+
+		assert(fp.dynarray.size(diagnostic.annotations) == 1, "fp.dynarray.size(d.annotations) == 1");
+		assert(diagnostic.annotations[0].target == secondEntity, "d.annotations[0].target == b");
+
+		assert(fp.string.slice(diagnostic.annotations[0].message) == "this is the resolution of `b`, which needs the resolution of `a`", "fp.string.slice(d.annotations[0].message) == \"this is the re...");
+
 	}
 
 	// Past the chain limit, the question that crosses it is reported, annotated with where the chain started.
 	auto evaluation = Evaluation(&store, &strings);
 	scope(exit) free(evaluation);
 	evaluation.chainLimit = 1;
-	assert(begin(evaluation, a, Question.layout) == Begun.started);
-	assert(begin(evaluation, b, Question.layout) == Begun.failed);
-	end(evaluation, a, Question.layout, false);
-	auto d = evaluation.diagnostics[0];
-	assert(d.subject == b && fp.string.startsWith(fp.string.slice(d.message), "IL-Chain: ") && fp.string.slice(d.hint) == chainHint);
-	assert(d.annotations[0].target == a && fp.string.slice(d.annotations[0].message) == "the chain starts here");
+	assert(begin(evaluation, firstEntity, Question.layout) == Begun.started, "begin(evaluation, a, Question.layout) == Begun.started");
+
+	assert(begin(evaluation, secondEntity, Question.layout) == Begun.failed, "begin(evaluation, b, Question.layout) == Begun.failed");
+
+	end(evaluation, firstEntity, Question.layout, Answer.failed);
+	auto diagnostic = evaluation.diagnostics[0];
+	assert(diagnostic.subject == secondEntity, "d.subject == b");
+	assert(fp.string.startsWith(fp.string.slice(diagnostic.message), "IL-Chain: "), "fp.string.startsWith(fp.string.slice(d.message), \"IL-Chain: \")");
+	assert(fp.string.slice(diagnostic.hint) == chainHint, "fp.string.slice(d.hint) == chainHint");
+
+	assert(diagnostic.annotations[0].target == firstEntity, "d.annotations[0].target == a");
+	assert(fp.string.slice(diagnostic.annotations[0].message) == "the chain starts here", "fp.string.slice(d.annotations[0].message) == \"the chain star...");
+
 }
 
-unittest { // a refused allocation fails the question, sets refused, and leaves the stack and states consistent
+@system unittest { // a refused allocation fails the question, sets refused, and leaves the stack and states consistent
 	static import doir.core.builders;
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
 	auto root = doir.core.builders.createRoot(store);
-	immutable a = doir.core.builders.pushDeclaration(root, doir.core.strings.unnamed);
+	immutable firstEntity = doir.core.builders.pushDeclaration(root, doir.core.strings.unnamed);
 	for (size_t budget = 0;; ++budget) {
 		auto evaluation = Evaluation(&store);
 		scope(exit) free(evaluation);
 		auto allocator = fp.testing.limitAllocations(budget);
-		immutable begun = begin(evaluation, a, Question.value);
-		immutable cycled = begun == Begun.started ? begin(evaluation, a, Question.value) : Begun.failed;
-		if (begun == Begun.started) end(evaluation, a, Question.value, false);
+		immutable begun = begin(evaluation, firstEntity, Question.value);
+		immutable cycled = begun == Begun.started ? begin(evaluation, firstEntity, Question.value) : Begun.failed;
+		if (begun == Begun.started) end(evaluation, firstEntity, Question.value, Answer.failed);
 		fp.testing.restoreAllocator(allocator);
-		assert(validate(evaluation));
-		assert(begun == Begun.started || evaluation.refused);
-		if (begun == Begun.started && cycled == Begun.failed && fp.dynarray.length(evaluation.diagnostics) == 1) {
-			assert(!evaluation.refused);
+		assert(validateInvariants(evaluation), "validateInvariants(evaluation)");
+
+		assert(begun == Begun.started || evaluation.refused, "begun == Begun.started || evaluation.refused");
+
+		if (begun == Begun.started && cycled == Begun.failed && fp.dynarray.size(evaluation.diagnostics) == 1) {
+			assert(!evaluation.refused, "!evaluation.refused");
+
 			break;
 		}
 	}

@@ -7,11 +7,12 @@
 ///
 /// Examples:
 /// ---
+/// static import ecrs.registry;
 /// static import ecrs.context;
 /// static import doir.query;
 /// static import doir.core.components.ast;
 /// static import doir.components.levels;
-/// static EntityId empty(ref doir.query.QueryEngine engine, EntityId file, EntityId level) @nogc nothrow {
+/// static ecrs.registry.EntityId empty(ref doir.query.QueryEngine engine, ecrs.registry.EntityId file, ecrs.registry.EntityId level) @nogc nothrow {
 /// 	immutable root = doir.query.createEntity(engine, file);
 /// 	cast(void) doir.query.produce!(doir.core.components.ast.Block)(engine, root);
 /// 	return root;
@@ -27,30 +28,28 @@
 /// ---
 module doir.imports;
 
-static import fp.dynarray;
-
 static import diagnose;
-static import ecrs.context;
-static import ecrs.relation;
-
-static import doir.core.diagnostics;
-static import doir.core.strings;
+static import doir.components.levels;
+static import doir.components.source;
 static import doir.core.builders;
 static import doir.core.components.ast;
 static import doir.core.components.effects;
-static import doir.components.levels;
-static import doir.components.source;
+static import doir.core.diagnostics;
+static import doir.core.strings;
 static import doir.effects;
+static import doir.names;
 static import doir.query;
-
-public import ecrs.registry : EntityId, invalidEntity;
+static import ecrs.context;
+static import ecrs.registry;
+static import ecrs.relation;
+static import fp.dynarray;
 
 @nogc nothrow:
 
 
 // --- queries -----------------------------------------------------------------
 
-/// The import of `file` into `level`: its root block, evaluated by the level's `LevelEvaluator` and frozen (`I-Import`, `L-Freeze`), or `invalidEntity` if the level has no evaluator or the evaluation failed.
+/// The import of `file` into `level`: its root block, evaluated by the level's `LevelEvaluator` and frozen (`I-Import`, `L-Freeze`), or `ecrs.registry.invalidEntity` if the level has no evaluator or the evaluation failed.
 struct Import {
 	/// The imported file's input entity and the importing level.
 	struct Key {
@@ -63,8 +62,15 @@ struct Import {
 
 	/// Evaluates and freezes the file.
 	///
+	/// Params:
+	///   engine = Input `engine`.
+	///   key = Input `key`.
+	///
+	/// Returns: Result of the operation.
+	///
 	/// Examples:
 	/// ---
+	/// static import ecrs.registry;
 	/// static import ecrs.context;
 	/// static import doir.query;
 	/// auto store = ecrs.context.create();
@@ -72,28 +78,37 @@ struct Import {
 	/// auto engine = doir.query.create(store);
 	/// scope(exit) doir.query.free(engine);
 	/// immutable file = ecrs.context.addEntity(store), level = ecrs.context.addEntity(store);
-	/// assert(doir.query.query!Import(engine, Import.Key([file, level])).root == invalidEntity);
+	/// assert(doir.query.query!Import(engine, Import.Key([file, level])).root == ecrs.registry.invalidEntity);
 	/// ---
 	static Value compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
-		if (!doir.query.read(engine, key.file) || !doir.query.read(engine, key.level)) return Value([invalidEntity]);
+		if (!doir.query.read(engine, key.file) || !doir.query.read(engine, key.level)) return Value([ecrs.registry.invalidEntity]);
 		auto evaluator = ecrs.context.findComponent!(doir.components.levels.LevelEvaluator)(*engine.store, key.level);
 		if (evaluator is null) {
 			cast(void) doir.query.report(engine, key.file, diagnose.Kind.error, "I-Import: the importing level cannot evaluate files", "import the file from a level that declares an evaluator, or give this level one"); // a refusal fails this query
-			return Value([invalidEntity]);
+			return Value([ecrs.registry.invalidEntity]);
 		}
 		immutable root = evaluator.evaluate(engine, key.file, key.level);
-		if (root == invalidEntity || !doir.effects.freezeLevel(engine, root)) return Value([invalidEntity]);
+		if (root == ecrs.registry.invalidEntity || !doir.effects.freezeLevel(engine, root)) return Value([ecrs.registry.invalidEntity]);
 		return Value([root]);
 	}
 }
 
-/// The exported declaration named `name` that one of `block`'s imports into `level` makes visible, or `invalidEntity` if none does (`I-Import`, `I-Export`).
+/// The exported declaration named `name` that one of `block`'s imports into `level` makes visible, or `ecrs.registry.invalidEntity` if none does (`I-Import`, `I-Export`).
 /// A lookup that misses `block`'s own declarations calls it, demanding the block's imports as a forward reference demands a declaration (`R-Order`), so the import is visible on every line.
 /// Two imports that make one name visible as different entities are a collision, reported (`WF-Unique`); the first is returned.
 /// An import that is a cycle (`Q-Cycle`) makes nothing visible.
 ///
+/// Params:
+///   engine = Input `engine`.
+///   block = Input `block`.
+///   level = Input `level`.
+///   name = Input `name`.
+///
+/// Returns: Result of the operation.
+///
 /// Examples:
 /// ---
+/// static import ecrs.registry;
 /// static import ecrs.context;
 /// static import doir.query;
 /// static import doir.core.strings;
@@ -102,28 +117,24 @@ struct Import {
 /// auto engine = doir.query.create(store);
 /// scope(exit) doir.query.free(engine);
 /// immutable block = ecrs.context.addEntity(store), level = ecrs.context.addEntity(store);
-/// assert(findImported(engine, block, level, doir.core.strings.StringId(0)) == invalidEntity);
+/// assert(findImported(engine, block, level, doir.core.strings.StringId(0)) == ecrs.registry.invalidEntity);
 /// ---
-EntityId findImported(ref doir.query.QueryEngine engine, EntityId block, EntityId level, doir.core.strings.StringId name) {
-	if (!doir.query.read(engine, block)) return invalidEntity;
+ecrs.registry.EntityId findImported(ref doir.query.QueryEngine engine, ecrs.registry.EntityId block, ecrs.registry.EntityId level, doir.core.strings.StringId name) {
+	if (!doir.query.read(engine, block)) return ecrs.registry.invalidEntity;
 	auto imports = ecrs.context.findComponent!(doir.components.source.Imports)(*engine.store, block);
-	if (imports is null) return invalidEntity;
-	EntityId found = invalidEntity;
-	immutable n = fp.dynarray.length(imports.related);
-	foreach (i; 0 .. n) {
+	if (imports is null) return ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId found = ecrs.registry.invalidEntity;
+	immutable nameId = fp.dynarray.size(imports.related);
+	foreach (i; 0 .. nameId) {
 		immutable file = ecrs.context.getComponent!(doir.components.source.Imports)(*engine.store, block).related[i];
 		auto root = doir.query.query!Import(engine, Import.Key([file, level]));
-		if (root is null || root.root == invalidEntity) continue;
-		foreach (e; fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*engine.store, root.root).related)) {
-			auto declared = ecrs.context.findComponent!(doir.core.components.ast.Name)(*engine.store, e);
-			if (declared is null || declared.value != name
-				|| !(doir.effects.flags(engine, e) & doir.core.components.ast.Flags.Export))
-				continue;
-			if (found == invalidEntity) found = e;
-			else if (found != e) {
-				immutable doir.core.diagnostics.Related[1] first = [doir.core.diagnostics.Related([found], "first made visible here")];
-				cast(void) doir.query.report(engine, e, diagnose.Kind.error, "WF-Unique: two imports make the same name visible", "rename or stop exporting one of the two, or drop one of the imports", first[]); // a refusal fails the running queries or sets engine.refused
-			}
+		if (root is null || root.root == ecrs.registry.invalidEntity) continue;
+		immutable entity = doir.names.entryNamed(engine, root.root, name);
+		if (entity == ecrs.registry.invalidEntity || !(doir.effects.flags(engine, entity) & doir.core.components.ast.Flags.Export)) continue;
+		if (found == ecrs.registry.invalidEntity) found = entity;
+		else if (found != entity) {
+			immutable doir.core.diagnostics.Related[1] first = [doir.core.diagnostics.Related([found], "first made visible here")];
+			cast(void) doir.query.report(engine, entity, diagnose.Kind.error, "WF-Unique: two imports make the same name visible", "rename or stop exporting one of the two, or drop one of the imports", first[]); // a refusal fails the running queries or sets engine.refused
 		}
 	}
 	return found;
@@ -131,49 +142,48 @@ EntityId findImported(ref doir.query.QueryEngine engine, EntityId block, EntityI
 
 
 version(unittest) {
-	static import fp.string;
-	static import doir.query;
-
-	static import doir.core.testing;
 	static import doir.core.positions;
+	static import doir.core.testing;
+	static import doir.query;
+	static import fp.string;
 
 	private __gshared doir.core.strings.Strings strings;
-	private __gshared EntityId fileA, fileB, fileC;
+	private __gshared ecrs.registry.EntityId fileA, fileB, fileC;
 	private __gshared uint modifier = doir.core.components.ast.Flags.ReadOnly;
 	private __gshared int evaluations, readerRuns;
 
 	// B and C hold `export t : type = {} ; _ : _ = std.pointers.read_only(t)`; C adds an unexported `u`.
-	private EntityId evaluate(ref doir.query.QueryEngine engine, EntityId file, EntityId level) {
+	private ecrs.registry.EntityId evaluate(ref doir.query.QueryEngine engine, ecrs.registry.EntityId file, ecrs.registry.EntityId level) {
 		++evaluations;
-		assert(doir.query.read(engine, file));
+		assert(doir.query.read(engine, file), "doir.query.read(engine, file)");
 		immutable root = doir.query.createEntity(engine, file);
 		auto block = doir.query.produce!(doir.core.components.ast.Block)(engine, root);
-		assert(block !is null);
+		assert(block !is null, "block !is null");
 		if (auto imports = ecrs.context.findComponent!(doir.components.source.Imports)(*engine.store, file))
 			foreach (other; fp.dynarray.slice(imports.related)) {
-				auto imported = doir.query.query!Import(engine, Import.Key([other, level]));
-				if (imported is null || imported.root == invalidEntity) return invalidEntity;
+				const imported = doir.query.query!Import(engine, Import.Key([other, level]));
+				if (imported is null || imported.root == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
 			}
 		if (file != fileB && file != fileC) return root;
 
-		immutable t = doir.query.createEntity(engine, file);
-		doir.query.produce!(doir.core.components.ast.Name)(engine, t).value = doir.core.strings.intern(strings, "t");
-		doir.query.produce!(doir.core.components.ast.Parent)(engine, t).parent = root;
-		doir.query.produce!(doir.core.components.ast.Flags)(engine, t).flags = doir.core.components.ast.Flags.Export;
-		immutable pushed = fp.dynarray.pushBack(block.related, t);
-		assert(pushed);
+		immutable target = doir.query.createEntity(engine, file);
+		doir.query.produce!(doir.core.components.ast.Name)(engine, target).value = doir.core.strings.intern(strings, "t");
+		doir.query.produce!(doir.core.components.ast.Parent)(engine, target).parent = root;
+		doir.query.produce!(doir.core.components.ast.Flags)(engine, target).flags = doir.core.components.ast.Flags.Export;
+		immutable pushed = fp.dynarray.pushBack(block.related, target);
+		assert(pushed, "pushed");
 		if (file == fileC) {
-			immutable u = doir.query.createEntity(engine, file);
-			doir.query.produce!(doir.core.components.ast.Name)(engine, u).value = doir.core.strings.intern(strings, "u");
-			doir.query.produce!(doir.core.components.ast.Parent)(engine, u).parent = root;
-			immutable pushedU = fp.dynarray.pushBack(block.related, u);
-			assert(pushedU);
+			immutable usingEntity = doir.query.createEntity(engine, file);
+			doir.query.produce!(doir.core.components.ast.Name)(engine, usingEntity).value = doir.core.strings.intern(strings, "u");
+			doir.query.produce!(doir.core.components.ast.Parent)(engine, usingEntity).parent = root;
+			immutable pushedU = fp.dynarray.pushBack(block.related, usingEntity);
+			assert(pushedU, "pushedU");
 		}
 		immutable pt = doir.core.positions.between(engine.positions, doir.core.positions.root, doir.core.positions.end, doir.core.positions.end);
 		immutable pm = doir.core.positions.between(engine.positions, doir.core.positions.root, pt, doir.core.positions.end);
-		assert(doir.effects.applyFlags(engine, t, pm, modifier));
+		assert(doir.effects.applyFlags(engine, target, pm, modifier), "doir.effects.applyFlags(engine, t, pm, modifier)");
 		// Inside B, a read on t's own line still sees it unmodified.
-		assert(doir.effects.flagsAt(engine, t, pt).get == doir.core.components.ast.Flags.Export);
+		assert(doir.effects.flagsAt(engine, target, pt).get == doir.core.components.ast.Flags.Export, "doir.effects.flagsAt(engine, t, pt).get == doir.core.comp...");
 		return root;
 	}
 
@@ -185,13 +195,13 @@ version(unittest) {
 		alias Value = uint;
 		static uint compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
 			++readerRuns;
-			immutable t = findImported(engine, key.block, key.level, doir.core.strings.intern(strings, "t"));
-			return t == invalidEntity ? 0 : doir.effects.flags(engine, t);
+			immutable target = findImported(engine, key.block, key.level, doir.core.strings.intern(strings, "t"));
+			return target == ecrs.registry.invalidEntity ? 0 : doir.effects.flags(engine, target);
 		}
 	}
 }
 
-unittest { // an imported file arrives finished, once per level, and its edits stop at unchanged importers
+@system unittest { // an imported file arrives finished, once per level, and its edits stop at unchanged importers
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
 	diagnose.Manager manager;
@@ -210,71 +220,75 @@ unittest { // an imported file arrives finished, once per level, and its edits s
 	doir.core.testing.addComponent!(doir.components.levels.LevelEvaluator)(store, other).evaluate = &evaluate;
 	auto rootA = doir.core.builders.createRoot(store);
 	immutable pushed = fp.dynarray.pushBack(doir.core.testing.addComponent!(doir.components.source.Imports)(store, rootA.block).related, fileB);
-	assert(pushed);
-	immutable EntityId[5] inputs = [fileA, fileB, level, other, rootA.block];
-	foreach (e; inputs) assert(doir.query.markChanged(engine, e));
+	assert(pushed, "pushed");
+	immutable ecrs.registry.EntityId[5] inputs = [fileA, fileB, level, other, rootA.block];
+	foreach (entity; inputs) assert(doir.query.markChanged(engine, entity), "doir.query.markChanged(engine, e)");
 
 	// A read of the imported type, whatever line it is on, sees every modifier the imported file applied.
 	evaluations = readerRuns = 0;
-	assert(*doir.query.query!ReadImported(engine, ReadImported.Key([rootA.block, level])) == (doir.core.components.ast.Flags.Export | doir.core.components.ast.Flags.ReadOnly));
-	assert(evaluations == 1);
-	assert(!ecrs.context.hasComponent!(doir.core.components.effects.FlagsLog)(store, rootA.block));
+	assert(*doir.query.query!ReadImported(engine, ReadImported.Key([rootA.block, level])) == (doir.core.components.ast.Flags.Export | doir.core.components.ast.Flags.ReadOnly), "*doir.query.query!ReadImported(engine, ReadImported.Key([...");
+	assert(evaluations == 1, "evaluations == 1");
+	assert(!ecrs.context.hasComponent!(doir.core.components.effects.FlagsLog)(store, rootA.block), "!ecrs.context.hasComponent!(doir.core.components.effects....");
 
 	// Another level importing the same file gets its own copy.
 	immutable here = doir.query.query!Import(engine, Import.Key([fileB, level])).root;
 	immutable there = doir.query.query!Import(engine, Import.Key([fileB, other])).root;
-	assert(here != there && evaluations == 2);
+	assert(here != there, "here != there");
+	assert(evaluations == 2, "evaluations == 2");
 
 	// Editing the file without changing what it makes re-runs the import, and early cutoff stops at the importer.
 	doir.query.beginRevision(engine);
-	assert(doir.query.markChanged(engine, fileB));
-	assert(*doir.query.query!ReadImported(engine, ReadImported.Key([rootA.block, level])) == (doir.core.components.ast.Flags.Export | doir.core.components.ast.Flags.ReadOnly));
-	assert(evaluations == 3 && readerRuns == 1);
-	assert(doir.query.query!Import(engine, Import.Key([fileB, level])).root == here);
+	assert(doir.query.markChanged(engine, fileB), "doir.query.markChanged(engine, fileB)");
+	assert(*doir.query.query!ReadImported(engine, ReadImported.Key([rootA.block, level])) == (doir.core.components.ast.Flags.Export | doir.core.components.ast.Flags.ReadOnly), "*doir.query.query!ReadImported(engine, ReadImported.Key([...");
+	assert(evaluations == 3, "evaluations == 3");
+	assert(readerRuns == 1, "readerRuns == 1");
+	assert(doir.query.query!Import(engine, Import.Key([fileB, level])).root == here, "doir.query.query!Import(engine, Import.Key([fileB, level]...");
 
 	// An edit that changes the modifier reaches the importer.
 	doir.query.beginRevision(engine);
 	modifier = doir.core.components.ast.Flags.Packed;
-	assert(doir.query.markChanged(engine, fileB));
-	assert(*doir.query.query!ReadImported(engine, ReadImported.Key([rootA.block, level])) == (doir.core.components.ast.Flags.Export | doir.core.components.ast.Flags.Packed));
-	assert(readerRuns == 2);
+	assert(doir.query.markChanged(engine, fileB), "doir.query.markChanged(engine, fileB)");
+	assert(*doir.query.query!ReadImported(engine, ReadImported.Key([rootA.block, level])) == (doir.core.components.ast.Flags.Export | doir.core.components.ast.Flags.Packed), "*doir.query.query!ReadImported(engine, ReadImported.Key([...");
+	assert(readerRuns == 2, "readerRuns == 2");
 	modifier = doir.core.components.ast.Flags.ReadOnly;
 
 	// Two imports that make `t` visible as different entities collide (WF-Unique); the first, B's, still Packed from its last edit, wins.
-	assert(fp.dynarray.length(manager.diagnostics) == 0);
+	assert(fp.dynarray.size(manager.diagnostics) == 0, "fp.dynarray.size(manager.diagnostics) == 0");
 	doir.query.beginRevision(engine);
 	fileC = doir.core.testing.addEntity(store);
 	doir.core.testing.addComponent!(doir.components.source.SourceFile)(store, fileC).path = doir.core.strings.intern(strings, "c.doir");
 	auto rootD = doir.core.builders.createRoot(store);
 	auto both = &doir.core.testing.addComponent!(doir.components.source.Imports)(store, rootD.block).related;
-	assert(fp.dynarray.pushBack(*both, fileB) && fp.dynarray.pushBack(*both, fileC));
-	assert(doir.query.markChanged(engine, fileC));
-	assert(doir.query.markChanged(engine, rootD.block));
-	assert(*doir.query.query!ReadImported(engine, ReadImported.Key([rootD.block, level])) == (doir.core.components.ast.Flags.Export | doir.core.components.ast.Flags.Packed));
-	assert(fp.dynarray.length(manager.diagnostics) == 1);
-	assert(fp.string.slice(manager.diagnostics[0].message) == "WF-Unique: two imports make the same name visible");
-	assert(fp.string.slice(manager.diagnostics[0].note) == "rename or stop exporting one of the two, or drop one of the imports"); // the evaluated entities have no location
-	assert(findImported(engine, rootD.block, level, doir.core.strings.intern(strings, "u")) == invalidEntity); // I-Export
+	assert(fp.dynarray.pushBack(*both, fileB), "fp.dynarray.pushBack(*both, fileB)");
+	assert(fp.dynarray.pushBack(*both, fileC), "fp.dynarray.pushBack(*both, fileC)");
+	assert(doir.query.markChanged(engine, fileC), "doir.query.markChanged(engine, fileC)");
+	assert(doir.query.markChanged(engine, rootD.block), "doir.query.markChanged(engine, rootD.block)");
+	assert(*doir.query.query!ReadImported(engine, ReadImported.Key([rootD.block, level])) == (doir.core.components.ast.Flags.Export | doir.core.components.ast.Flags.Packed), "*doir.query.query!ReadImported(engine, ReadImported.Key([...");
+	assert(fp.dynarray.size(manager.diagnostics) == 1, "fp.dynarray.size(manager.diagnostics) == 1");
+	assert(fp.string.slice(manager.diagnostics[0].message) == "WF-Unique: two imports make the same name visible", "fp.string.slice(manager.diagnostics[0].message) == \"WF-Un...");
+	assert(fp.string.slice(manager.diagnostics[0].note) == "rename or stop exporting one of the two, or drop one of the imports", "fp.string.slice(manager.diagnostics[0].note) == \"rename o..."); // the evaluated entities have no location
+	assert(findImported(engine, rootD.block, level, doir.core.strings.intern(strings, "u")) == ecrs.registry.invalidEntity, "findImported(engine, rootD.block, level, doir.core.string..."); // I-Export
 
 	// A level without an evaluator cannot import, and the failed import makes nothing visible.
 	immutable bare = doir.core.testing.addEntity(store);
-	assert(doir.query.markChanged(engine, bare));
-	assert(*doir.query.query!ReadImported(engine, ReadImported.Key([rootA.block, bare])) == 0);
-	assert(fp.dynarray.length(manager.diagnostics) == 2);
-	assert(fp.string.slice(manager.diagnostics[1].message) == "I-Import: the importing level cannot evaluate files");
-	assert(fp.string.slice(manager.diagnostics[1].note) == "import the file from a level that declares an evaluator, or give this level one");
+	assert(doir.query.markChanged(engine, bare), "doir.query.markChanged(engine, bare)");
+	assert(*doir.query.query!ReadImported(engine, ReadImported.Key([rootA.block, bare])) == 0, "*doir.query.query!ReadImported(engine, ReadImported.Key([...");
+	assert(fp.dynarray.size(manager.diagnostics) == 2, "fp.dynarray.size(manager.diagnostics) == 2");
+	assert(fp.string.slice(manager.diagnostics[1].message) == "I-Import: the importing level cannot evaluate files", "fp.string.slice(manager.diagnostics[1].message) == \"I-Imp...");
+	assert(fp.string.slice(manager.diagnostics[1].note) == "import the file from a level that declares an evaluator, or give this level one", "fp.string.slice(manager.diagnostics[1].note) == \"import t...");
 	diagnose.clear(manager);
 
 	// Two files that import each other are a cycle.
 	doir.query.beginRevision(engine);
 	immutable bImportsA = fp.dynarray.pushBack(doir.core.testing.addComponent!(doir.components.source.Imports)(store, fileB).related, fileA);
 	immutable aImportsB = fp.dynarray.pushBack(doir.core.testing.addComponent!(doir.components.source.Imports)(store, fileA).related, fileB);
-	assert(bImportsA && aImportsB);
-	assert(doir.query.markChanged(engine, fileA));
-	assert(doir.query.markChanged(engine, fileB));
-	assert(doir.query.query!Import(engine, Import.Key([fileA, level])).root == invalidEntity);
-	assert(fp.dynarray.length(manager.diagnostics) == 1);
+	assert(bImportsA, "bImportsA");
+	assert(aImportsB, "aImportsB");
+	assert(doir.query.markChanged(engine, fileA), "doir.query.markChanged(engine, fileA)");
+	assert(doir.query.markChanged(engine, fileB), "doir.query.markChanged(engine, fileB)");
+	assert(doir.query.query!Import(engine, Import.Key([fileA, level])).root == ecrs.registry.invalidEntity, "doir.query.query!Import(engine, Import.Key([fileA, level]...");
+	assert(fp.dynarray.size(manager.diagnostics) == 1, "fp.dynarray.size(manager.diagnostics) == 1");
 	enum prefix = "Q-Cycle: a query needs its own answer: Import -> Import -> Import";
-	assert(fp.string.slice(manager.diagnostics[0].message) == prefix);
-	assert(fp.string.slice(manager.diagnostics[0].note) == doir.query.cycleHint);
+	assert(fp.string.slice(manager.diagnostics[0].message) == prefix, "fp.string.slice(manager.diagnostics[0].message) == prefix");
+	assert(fp.string.slice(manager.diagnostics[0].note) == doir.query.cycleHint, "fp.string.slice(manager.diagnostics[0].note) == doir.quer...");
 }

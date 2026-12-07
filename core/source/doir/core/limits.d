@@ -3,7 +3,8 @@
 ///
 /// Examples:
 /// ---
-/// static assert(maxNesting == 256 && maxChain == 1024);
+/// static assert(maxNesting == 256);
+/// static assert(maxChain == 1024);
 /// ---
 module doir.core.limits;
 
@@ -27,7 +28,7 @@ enum size_t maxPack = 256;
 /// `IL-Deduce`: type constructors applied to one another that deduction peels (`D-Assert`).
 enum size_t maxDeduce = 64;
 
-unittest { // every limit is at least the minimum IL-Limit sets
+@system unittest { // every limit is at least the minimum IL-Limit sets
 	static assert(maxNesting >= 256, "IL-Nest: an implementation accepts at least 256 nested blocks and function types");
 	static assert(maxChain >= 1024, "IL-Chain: an implementation follows chains of at least 1024 answers");
 	static assert(maxSteps >= 1UL << 24, "IL-Steps: an implementation runs at least 2^24 steps of one comptime evaluation");

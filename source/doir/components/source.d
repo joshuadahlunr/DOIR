@@ -7,21 +7,17 @@
 /// static import ecrs.context;
 /// auto store = ecrs.context.create();
 /// scope(exit) ecrs.context.free(store);
-/// immutable e = ecrs.context.addEntity(store), root = ecrs.context.addEntity(store);
-/// ecrs.context.addComponent!FileRoot(store, e).root = root;
-/// assert(ecrs.context.getComponent!FileRoot(store, e).root == root);
+/// immutable entity = ecrs.context.addEntity(store), root = ecrs.context.addEntity(store);
+/// ecrs.context.addComponent!FileRoot(store, entity).root = root;
+/// assert(ecrs.context.getComponent!FileRoot(store, entity).root == root);
 /// ---
 module doir.components.source;
 
-static import fp.rope;
-
-static import ecrs.relation;
-static import ecrs.registry;
-
+static import doir.core.positions;
 static import doir.core.strings;
-
-public import ecrs.registry : EntityId, invalidEntity;
-public import doir.core.positions : Position;
+static import ecrs.registry;
+static import ecrs.relation;
+static import fp.rope;
 
 @nogc nothrow:
 
@@ -77,6 +73,9 @@ struct ParsedParts {
 }
 
 
-unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
-	static assert(ecrs.registry.hasRemapEntities!FileRoot && ecrs.registry.hasRemapEntities!InFile && ecrs.registry.hasRemapEntities!Imports && ecrs.registry.hasRemapEntities!ParsedParts);
+@system unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
+	static assert(ecrs.registry.hasRemapEntities!FileRoot, "ecrs.registry.hasRemapEntities!FileRoot");
+	static assert(ecrs.registry.hasRemapEntities!InFile, "ecrs.registry.hasRemapEntities!InFile");
+	static assert(ecrs.registry.hasRemapEntities!Imports, "ecrs.registry.hasRemapEntities!Imports");
+	static assert(ecrs.registry.hasRemapEntities!ParsedParts, "ecrs.registry.hasRemapEntities!ParsedParts");
 }

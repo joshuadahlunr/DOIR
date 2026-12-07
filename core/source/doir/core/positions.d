@@ -10,19 +10,21 @@
 /// ---
 /// Positions positions;
 /// scope(exit) free(positions);
-/// immutable a = between(positions, root, end, end);
-/// immutable c = between(positions, root, a, end);
-/// immutable b = between(positions, root, a, c);
-/// immutable inA = between(positions, a, end, end);
-/// assert(precedes(positions, a, inA) && precedes(positions, inA, b) && precedes(positions, b, c));
+/// immutable firstPos = between(positions, root, end, end);
+/// immutable thirdPos = between(positions, root, firstPos, end);
+/// immutable secondPos = between(positions, root, firstPos, thirdPos);
+/// immutable inA = between(positions, firstPos, end, end);
+/// assert(precedes(positions, firstPos, inA));
+/// assert(precedes(positions, inA, secondPos));
+/// assert(precedes(positions, secondPos, thirdPos));
 /// ---
 module doir.core.positions;
 
-static import fp.pointer;
-version(unittest) static import fp.testing;
-
 static import bc.interner;
+static import fp.lifecycle;
+static import fp.pointer;
 
+version(unittest) static import fp.testing;
 
 @nogc nothrow:
 
@@ -52,49 +54,80 @@ private enum ulong maxDigit = ulong.max - 1;
 /// Any thread may make positions at once (`bc.interner`); `free` it from one thread.
 /// It holds no entity ids, so `E-Remap` leaves it alone.
 struct Positions {
-	private bc.interner.Interner!ulong keys; // the key of Position(i + 1) is id i; root has no storage
+	bc.interner.Interner!ulong keys; /// Underlying order-key interner (the key of `Position(i + 1)` is id `i`; `root` has no storage).
+}
+
+/// Checks `positions`'s internal interner invariants.
+///
+/// Params:
+///   positions = position table to validate
+/// Returns: true if the underlying interner invariants hold.
+///
+/// Examples:
+/// ---
+/// Positions positions;
+/// assert(validateInvariants(positions));
+/// ---
+bool validateInvariants(ref const Positions positions) {
+	return bc.interner.validateInvariants(positions.keys);
 }
 
 
 // --- queries -----------------------------------------------------------------
 
-private const(ulong)[] digitsOf(ref const Positions positions, Position p) @trusted {
-	if (p == root) return null;
-	assert(p != end);
-	return bc.interner.items(positions.keys, p.value - 1);
+private const(ulong)[] digitsOf(ref const Positions positions, Position position) @trusted {
+	if (position == root) return null;
+	assert(position != end, "p != end");
+
+	return bc.interner.items(positions.keys, position.value - 1);
 }
 
 /// Orders `a` and `b`: negative if `a` comes first, zero if they are the same position, positive otherwise.
 /// `end` comes after every other position.
 ///
+/// Params:
+///   positions = The lexical position table.
+///   firstPos = The first lexical position.
+///   secondPos = The second lexical position.
+///
+/// Returns: The computed numeric result.
 /// Examples:
 /// ---
 /// Positions positions;
 /// scope(exit) free(positions);
-/// immutable a = between(positions, root, end, end);
-/// assert(compare(positions, root, a) < 0 && compare(positions, a, end) < 0 && compare(positions, a, a) == 0);
+/// immutable firstPos = between(positions, root, end, end);
+/// assert(compare(positions, root, firstPos) < 0);
+/// assert(compare(positions, firstPos, end) < 0);
+/// assert(compare(positions, firstPos, firstPos) == 0);
 /// ---
-int compare(ref const Positions positions, Position a, Position b) {
-	if (a == b) return 0;
-	if (a == end) return 1;
-	if (b == end) return -1;
-	auto x = digitsOf(positions, a), y = digitsOf(positions, b);
-	foreach (i; 0 .. x.length < y.length ? x.length : y.length)
-		if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
-	return x.length < y.length ? -1 : 1;
+int compare(ref const Positions positions, Position firstPos, Position secondPos) {
+	if (firstPos == secondPos) return 0;
+	if (firstPos == end) return 1;
+	if (secondPos == end) return -1;
+	auto midPos = digitsOf(positions, firstPos), y = digitsOf(positions, secondPos);
+	foreach (i; 0 .. midPos.length < y.length ? midPos.length : y.length)
+		if (midPos[i] != y[i]) return midPos[i] < y[i] ? -1 : 1;
+	return midPos.length < y.length ? -1 : 1;
 }
 
 /// Whether `a` comes strictly before `b`: whether an effect at `a` is visible to a read at `b` (`C-Order`, `L-Freeze`).
 ///
+/// Params:
+///   positions = The lexical position table.
+///   firstPos = The first lexical position.
+///   secondPos = The second lexical position.
+///
+/// Returns: True on success, or false on failure or allocation refusal.
 /// Examples:
 /// ---
 /// Positions positions;
 /// scope(exit) free(positions);
-/// immutable a = between(positions, root, end, end);
-/// assert(precedes(positions, a, end) && !precedes(positions, a, a));
+/// immutable firstPos = between(positions, root, end, end);
+/// assert(precedes(positions, firstPos, end));
+/// assert(!precedes(positions, firstPos, firstPos));
 /// ---
-bool precedes(ref const Positions positions, Position a, Position b) {
-	return compare(positions, a, b) < 0;
+bool precedes(ref const Positions positions, Position firstPos, Position secondPos) {
+	return compare(positions, firstPos, secondPos) < 0;
 }
 
 
@@ -103,15 +136,18 @@ bool precedes(ref const Positions positions, Position a, Position b) {
 private Position intern(ref Positions positions, const(ulong)[] digits) {
 	immutable id = bc.interner.intern(positions.keys, digits);
 	if (id == bc.interner.refused) return refused;
-	assert(id + 1 < refused.value, "doir.core.positions: more keys than a Position can name");
+	assert(id + 1 < refused.value, "more keys than a Position can name");
 	return Position(id + 1);
 }
 
 // The segment of `child`'s key below `parent`, without its terminating 0.
 private const(ulong)[] localOf(ref const Positions positions, Position parent, Position child) {
-	auto p = digitsOf(positions, parent), c = digitsOf(positions, child);
-	assert(c.length > p.length && c[0 .. p.length] == p && c[$ - 1] == 0, "doir.core.positions: sibling is not a child of parent");
-	return c[p.length .. $ - 1];
+	auto position = digitsOf(positions, parent), thirdPos = digitsOf(positions, child);
+	assert(thirdPos.length > position.length, "sibling is not a child of parent");
+	assert(thirdPos[0 .. position.length] == position, "sibling is not a child of parent");
+	assert(thirdPos[$ - 1] == 0, "sibling is not a child of parent");
+
+	return thirdPos[position.length .. $ - 1];
 }
 
 /// A new position for a child of `parent`, after sibling `previous` and before sibling `next`; pass `end` for either to leave that side open.
@@ -120,6 +156,13 @@ private const(ulong)[] localOf(ref const Positions positions, Position parent, P
 ///
 /// Returns `refused` if allocation fails, leaving `positions` as it was.
 ///
+/// Params:
+///   positions = The lexical position table.
+///   parent = The `parent` argument.
+///   previous = The `previous` argument.
+///   next = The `next` argument.
+///
+/// Returns: The computed result.
 /// Examples:
 /// ---
 /// Positions positions;
@@ -132,37 +175,40 @@ private const(ulong)[] localOf(ref const Positions positions, Position parent, P
 Position between(ref Positions positions, Position parent, Position previous, Position next) @trusted {
 	auto low = previous == end ? null : localOf(positions, parent, previous);
 	auto high = next == end ? null : localOf(positions, parent, next);
-	assert(previous == end || next == end || precedes(positions, previous, next));
+	assert(previous == end || next == end || precedes(positions, previous, next), "previous == end || next == end || precedes(positions, previou...");
+
 
 	auto prefix = digitsOf(positions, parent);
 	// The loop ends at most two digits past the longer sibling's, and a 0 terminates the key.
 	immutable capacity = prefix.length + (low.length > high.length ? low.length : high.length) + 3;
 	mixin fp.pointer.allocateOnStack!(ulong, "digits", "capacity");
-	fp.pointer.copy(digits[0 .. prefix.length], prefix);
+	fp.lifecycle.copy(digits[0 .. prefix.length], prefix);
 	size_t count = prefix.length;
 	bool bounded = next != end;
 	for (size_t i = 0;; ++i) {
 		// Past the end of `low`, a virtual 0 sits below every digit.
-		immutable ulong a = i < low.length ? low[i] : 0;
-		assert(!bounded || i < high.length);
-		immutable ulong b = bounded ? high[i] : maxDigit + 1;
-		ulong middle = a + (b - a) / 2;
+		immutable ulong firstPos = i < low.length ? low[i] : 0;
+		assert(!bounded || i < high.length, "!bounded || i < high.length");
+
+		immutable ulong secondPos = bounded ? high[i] : maxDigit + 1;
+		ulong middle = firstPos + (secondPos - firstPos) / 2;
 		if (middle < 2) middle = 2; // a key never ends in digit 1
 		ulong digit;
 		bool done = false;
-		if (a == b) digit = a;
-		else if (middle > a && middle < b) {
+		if (firstPos == secondPos) digit = firstPos;
+		else if (middle > firstPos && middle < secondPos) {
 			digit = middle;
 			done = true;
-		} else if (a == 0) {
+		} else if (firstPos == 0) {
 			// `low` has ended and `b` is 1 or 2: take 1, which leaves `high` behind only if `b` is 2.
 			digit = 1;
-			if (b > 1) bounded = false;
+			if (secondPos > 1) bounded = false;
 		} else {
-			digit = a;
+			digit = firstPos;
 			bounded = false;
 		}
-		assert(count < capacity - 1);
+		assert(count < capacity - 1, "count < capacity - 1");
+
 		digits[count++] = digit;
 		if (done) break;
 	}
@@ -172,6 +218,8 @@ Position between(ref Positions positions, Position parent, Position previous, Po
 
 /// Releases every key and the table, leaving `positions` empty and reusable.
 ///
+/// Params:
+///   positions = The lexical position table.
 /// Examples:
 /// ---
 /// Positions positions;
@@ -184,42 +232,49 @@ void free(ref Positions positions) {
 
 
 
-unittest {
+@system unittest {
 	Positions positions;
 	scope(exit) free(positions);
 
 	// Repeated insertion at the front, at the back and in one gap keeps a strict order.
-	enum n = 200;
-	Position[n * 3] order;
+	enum nodeCount = 200;
+	Position[nodeCount * 3] order;
 	size_t count = 0;
 	Position first = between(positions, root, end, end), last = first;
 	order[count++] = first;
-	foreach (i; 0 .. n) {
+	foreach (i; 0 .. nodeCount) {
 		first = between(positions, root, end, first);
 		last = between(positions, root, last, end);
 		order[count++] = first;
 		order[count++] = last;
 	}
 	Position low = first, high = between(positions, root, first, end);
-	foreach (i; 0 .. n) {
+	foreach (i; 0 .. nodeCount) {
 		immutable middle = between(positions, root, low, high);
-		assert(precedes(positions, low, middle) && precedes(positions, middle, high));
+		assert(precedes(positions, low, middle), "precedes(positions, low, middle)");
+		assert(precedes(positions, middle, high), "precedes(positions, middle, high)");
+
 		if (i % 2) low = middle; else high = middle;
 	}
 	foreach (i; 0 .. count)
 		foreach (j; 0 .. count)
-			assert((compare(positions, order[i], order[j]) == 0) == (order[i] == order[j]));
+			assert((compare(positions, order[i], order[j]) == 0) == (order[i] == order[j]), "(compare(positions, order[i], order[j]) == 0) == (order[i] ==...");
+
 
 	// Children sort after their parent and before its next sibling, at any depth.
-	immutable a = between(positions, root, end, end);
-	immutable b = between(positions, root, a, end);
-	immutable ab = between(positions, root, a, b);
-	immutable inA = between(positions, a, end, end);
-	immutable deep = between(positions, inA, end, end);
-	immutable inAb = between(positions, ab, end, end);
-	assert(precedes(positions, a, inA) && precedes(positions, inA, deep) && precedes(positions, deep, ab));
-	assert(precedes(positions, ab, inAb) && precedes(positions, inAb, b));
-	assert(precedes(positions, root, a) && precedes(positions, b, end));
+	immutable left = between(positions, root, end, end);
+	immutable right = between(positions, root, left, end);
+	immutable middle = between(positions, root, left, right);
+	immutable inLeft = between(positions, left, end, end);
+	immutable deep = between(positions, inLeft, end, end);
+	immutable inMiddle = between(positions, middle, end, end);
+	assert(precedes(positions, left, inLeft), "left precedes its child");
+	assert(precedes(positions, inLeft, deep), "inLeft precedes deep");
+	assert(precedes(positions, deep, middle), "deep precedes middle");
+	assert(precedes(positions, middle, inMiddle), "middle precedes its child");
+	assert(precedes(positions, inMiddle, right), "inMiddle precedes right");
+	assert(precedes(positions, root, left), "root precedes left");
+	assert(precedes(positions, right, end), "right precedes end");
 
 	// A refused allocation at any step leaves the positions as they were; budgets cover every step at every table size.
 	Positions rationed;
@@ -231,11 +286,14 @@ unittest {
 			immutable next = between(rationed, root, previous, end);
 			fp.testing.restoreAllocator(allocator);
 			if (next != refused) {
-				assert(next.value == i + 1 && (previous == end || precedes(rationed, previous, next)));
+				assert(next.value == i + 1, "next.value == i + 1");
+				assert((previous == end || precedes(rationed, previous, next)), "(previous == end || precedes(rationed, previous, next))");
+
 				previous = next;
 				break;
 			}
-			assert(bc.interner.count(rationed.keys) == i);
+			assert(bc.interner.count(rationed.keys) == i, "bc.interner.count(rationed.keys) == i");
+
 		}
 	}
 }

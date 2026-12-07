@@ -5,7 +5,7 @@
 # ///
 """Generates DOIRcore's `core/source/doir/core/syntax/tables.d` from `doir.peg`: the code point ranges of `UnicodeIdentifierStart`, `UnicodeIdentifierContinue` and the non-newline whitespace of `wsc`, and the words of `Keywords`, so the lexer matches the grammar exactly (`roadmap.md` Phase 2).
 
-    uv run tools/gen_tables.py            # rewrite the module
+Usage: uv run tools/gen_tables.py            # rewrite the module
     uv run tools/gen_tables.py --check    # exit 1 if the module is out of date
 """
 
@@ -20,33 +20,33 @@ GRAMMAR = ROOT / "doir.peg"
 OUTPUT = ROOT / "core" / "source" / "doir" / "core" / "syntax" / "tables.d"
 
 
-def classes(op, out):
-	"""Collects the (first, last) code point ranges of every character class under `op`."""
-	if op.op == pe.operators.Operator.CLS:
-		for first, last in op.args[0]:
+def classes(operator, out):
+	"""Collects the (first, last) code point ranges of every character class under `operator`."""
+	if operator.op == pe.operators.Operator.CLS:
+		for first, last in operator.args[0]:
 			out.append((ord(first), ord(last if last is not None else first)))
 		return
-	for arg in op.args:
-		if isinstance(arg, list):
-			for a in arg:
-				if hasattr(a, "op"):
-					classes(a, out)
-		elif hasattr(arg, "op"):
-			classes(arg, out)
+	for operand in operator.args:
+		if isinstance(operand, list):
+			for item in operand:
+				if hasattr(item, "op"):
+					classes(item, out)
+		elif hasattr(operand, "op"):
+			classes(operand, out)
 
 
-def literals(op, out):
-	"""Collects the string of every literal under `op`."""
-	if op.op == pe.operators.Operator.LIT:
-		out.append(op.args[0])
+def literals(operator, out):
+	"""Collects the string of every literal under `operator`."""
+	if operator.op == pe.operators.Operator.LIT:
+		out.append(operator.args[0])
 		return
-	for arg in op.args:
-		if isinstance(arg, list):
-			for a in arg:
-				if hasattr(a, "op"):
-					literals(a, out)
-		elif hasattr(arg, "op"):
-			literals(arg, out)
+	for operand in operator.args:
+		if isinstance(operand, list):
+			for item in operand:
+				if hasattr(item, "op"):
+					literals(item, out)
+		elif hasattr(operand, "op"):
+			literals(operand, out)
 
 
 def merged(ranges):
@@ -62,7 +62,7 @@ def merged(ranges):
 
 def table(name, doc, ranges):
 	"""The D declaration of the range table `name`, documented by `doc`."""
-	rows = "".join(f"\t[0x{a:X}, 0x{b:X}],\n" for a, b in ranges)
+	rows = "".join(f"\t[0x{first:X}, 0x{last:X}],\n" for first, last in ranges)
 	return f"/// {doc}\nimmutable uint[2][{len(ranges)}] {name} = [\n{rows}];\n"
 
 
@@ -76,8 +76,8 @@ Raises `pe.Error` if the grammar does not compile."""
 	classes(definitions["wsc"], space)
 	literals(definitions["Keywords"], words)
 	# `wsc` also matches comments, which are not classes; newlines are `Terminator`s, never in `wsc`.
-	assert all(c not in (0x0A, 0x0D) for r in space for c in r)
-	keywords = "".join(f'\t"{w}",\n' for w in words)
+	assert all(code not in (0x0A, 0x0D) for span in space for code in span)
+	keywords = "".join(f'\t"{word}",\n' for word in words)
 	return (
 		"/// Character tables generated from `doir.peg` by `tools/gen_tables.py`; do not edit.\n"
 		"/// Each table is sorted, non-overlapping inclusive code point ranges, searched by `doir.core.syntax.lexer`.\n"

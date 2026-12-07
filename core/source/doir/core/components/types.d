@@ -12,12 +12,10 @@
 /// ---
 module doir.core.components.types;
 
+static import doir.core.strings;
 static import ecrs.context;
-static import ecrs.relation;
 static import ecrs.registry;
-
-public import ecrs.registry : EntityId, invalidEntity;
-public import doir.core.strings : StringId;
+static import ecrs.relation;
 
 @nogc nothrow:
 
@@ -26,7 +24,7 @@ public import doir.core.strings : StringId;
 
 /// The ABI symbol of a function or static: the `R-Mangle` name unless `M-SymbolName` set one.
 struct SymbolName {
-	StringId value; /// The interned symbol.
+	doir.core.strings.StringId value; /// The interned symbol.
 }
 
 /// A pointer or array type: ⟨pointee, length⟩, a length of 0 being a pointer and any other an array of that many elements.
@@ -35,13 +33,13 @@ struct Pointer {
 	ulong length = 0; /// 0 for a pointer, the element count for an array.
 }
 
-unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
-	static assert(ecrs.registry.hasRemapEntities!Pointer);
+@system unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
+	static assert(ecrs.registry.hasRemapEntities!Pointer, "Pointer must have remapEntities");
 }
 
 version(unittest) static import doir.core.testing;
 
-unittest { // Pointer holds an entity id, which a compaction rewrites (E-Remap)
+@system unittest { // Pointer holds an entity id, which a compaction rewrites (E-Remap)
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
 
@@ -49,9 +47,13 @@ unittest { // Pointer holds an entity id, which a compaction rewrites (E-Remap)
 	immutable pointee = doir.core.testing.addEntity(store);
 	immutable ptr = doir.core.testing.addEntity(store);
 	doir.core.testing.addComponent!Pointer(store, ptr) = Pointer([pointee], 0);
-	assert(ecrs.context.removeEntity(store, spare));
-	assert(ecrs.context.compact(store));
-	immutable moved = cast(EntityId) (ptr - 1);
-	assert(ecrs.context.getComponent!Pointer(store, moved).pointee == pointee - 1);
-	assert(ecrs.context.getComponent!Pointer(store, moved).length == 0);
+	assert(ecrs.context.removeEntity(store, spare), "ecrs.context.removeEntity(store, spare)");
+
+	assert(ecrs.context.compact(store), "ecrs.context.compact(store)");
+
+	immutable moved = cast(ecrs.registry.EntityId) (ptr - 1);
+	assert(ecrs.context.getComponent!Pointer(store, moved).pointee == pointee - 1, "ecrs.context.getComponent!Pointer(store, moved).pointee == po...");
+
+	assert(ecrs.context.getComponent!Pointer(store, moved).length == 0, "ecrs.context.getComponent!Pointer(store, moved).length == 0");
+
 }

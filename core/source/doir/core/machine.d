@@ -30,11 +30,27 @@ private enum string common =
 	"\tf32 : type = compiler.float_base_type(%32, %32)\n" ~
 	"\tf64 : type = compiler.float_base_type(%64, %64)\n";
 
-version(D_LP64) private enum string pointers = "\tpointer_sized : alias = u64\n\tpointer_difference : alias = i64\n";
-else private enum string pointers = "\tpointer_sized : alias = u32\n\tpointer_difference : alias = i32\n";
+private enum string pointers = size_t.sizeof == 8
+	? "\tpointer_sized : alias = u64\n\tpointer_difference : alias = i64\n"
+	: "\tpointer_sized : alias = u32\n\tpointer_difference : alias = i32\n";
 
-version(LittleEndian) private enum string order = "\tbyte_order : compiler.pointer_sized = 0\n}\n";
-else private enum string order = "\tbyte_order : compiler.pointer_sized = 1\n}\n";
+private enum string order = () {
+	version(LittleEndian) return "\tbyte_order : compiler.pointer_sized = 0\n}\n";
+	else return "\tbyte_order : compiler.pointer_sized = 1\n}\n";
+}();
 
 /// The machine level's source text.
 static immutable string source = common ~ pointers ~ order;
+
+@system unittest {
+	static import fp.string;
+	static if (size_t.sizeof == 8) {
+		assert(fp.string.contains(source, "pointer_sized : alias = u64", 0), "64-bit host uses u64 for pointer_sized");
+		assert(fp.string.contains(source, "pointer_difference : alias = i64", 0), "64-bit host uses i64 for pointer_difference");
+	} else {
+		assert(fp.string.contains(source, "pointer_sized : alias = u32", 0), "32-bit host uses u32 for pointer_sized");
+		assert(fp.string.contains(source, "pointer_difference : alias = i32", 0), "32-bit host uses i32 for pointer_difference");
+	}
+	version(LittleEndian) assert(fp.string.contains(source, "byte_order : compiler.pointer_sized = 0", 0), "little-endian host sets byte_order to 0");
+	else assert(fp.string.contains(source, "byte_order : compiler.pointer_sized = 1", 0), "big-endian host sets byte_order to 1");
+}

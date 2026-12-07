@@ -32,17 +32,17 @@ emulated : namespace = {
 		_ : _ = std.return(out)
 	}
 
-	// The bytes between the start of a heap loop result and its element 0: the length, rounded up to the alignment of `Element` (rule B-Loop).
+	// The bytes between the start of a heap loop result and its element 0: the size, rounded up to the alignment of `Element` (rule B-Loop).
 	header_t : type = (Element: type) -> std.pointer_sized
 	_ : type = std.types.always_comptime(header_t)
 	header_bytes : header_t = {
-		length_bits : std.pointer_sized = std.types.size_bits(std.pointer_sized)
-		length_bytes : std.pointer_sized = bytes_for_bits(length_bits)
+		size_bits : std.pointer_sized = std.types.size_bits(std.pointer_sized)
+		size_bytes : std.pointer_sized = bytes_for_bits(size_bits)
 		alignment_bits : std.pointer_sized = std.types.align_bits(Element)
 		alignment : std.pointer_sized = bytes_for_bits(alignment_bits)
 		one : std.pointer_sized = 1
 		slack : std.pointer_sized = std.subtract(alignment, one)
-		padded : std.pointer_sized = std.add(length_bytes, slack)
+		padded : std.pointer_sized = std.add(size_bytes, slack)
 		units : std.pointer_sized = std.divide(padded, alignment)
 		out : std.pointer_sized = std.multiply(units, alignment)
 		_ : _ = std.return(out)
@@ -2225,7 +2225,7 @@ emulated : namespace = {
 			values : Tret = std.pointers.load(storage)
 			_ : _ = std.block_result(values)
 		}
-		// One pushed cell of three words, length, capacity and block address, so the deferred release pops it on every exit.
+		// One pushed cell of three words, size, capacity and block address, so the deferred release pops it on every exit.
 		into_heap : block = {
 			Element : type = std.types.element(Tret)
 			element_bits : std.pointer_sized = std.types.stride_bits(Element)
@@ -2262,12 +2262,12 @@ emulated : namespace = {
 			null_runtime : std.byte_pointer = std.comptime_to_runtime(null_block)
 			null_bits : std.pointer_sized = std.reinterpret_bits(null_runtime)
 			state_raw : std.byte_pointer = std.stack.push(state_bytes_runtime, word_alignment_runtime)
-			length_slot : std.pointer_sized_pointer = std.reinterpret_bits(state_raw)
-			capacity_slot : std.pointer_sized_pointer = std.pointers.element_pointer(length_slot, one_runtime)
-			block_slot : std.pointer_sized_pointer = std.pointers.element_pointer(length_slot, two_runtime)
+			size_slot : std.pointer_sized_pointer = std.reinterpret_bits(state_raw)
+			capacity_slot : std.pointer_sized_pointer = std.pointers.element_pointer(size_slot, one_runtime)
+			block_slot : std.pointer_sized_pointer = std.pointers.element_pointer(size_slot, two_runtime)
 			first_block : std.byte_pointer = std.os.heap.allocate(first_bytes_runtime, alignment_runtime)
 			first_block_bits : std.pointer_sized = std.reinterpret_bits(first_block)
-			_ : std.pointer_sized = std.pointers.store(length_slot, zero_runtime)
+			_ : std.pointer_sized = std.pointers.store(size_slot, zero_runtime)
 			_ : std.pointer_sized = std.pointers.store(capacity_slot, first_capacity_runtime)
 			_ : std.pointer_sized = std.pointers.store(block_slot, first_block_bits)
 			// Frees the block unless the loop finished and handed it on, which clears the slot (rule B-Return).
@@ -2281,13 +2281,13 @@ emulated : namespace = {
 			_ : void = std.defer(release)
 			store_each : block = {
 				value : Element = std.run_block(body)
-				length : std.pointer_sized = std.pointers.load(length_slot)
+				size : std.pointer_sized = std.pointers.load(size_slot)
 				capacity : std.pointer_sized = std.pointers.load(capacity_slot)
 				held_bits : std.pointer_sized = std.pointers.load(block_slot)
 				held : std.byte_pointer = std.reinterpret_bits(held_bits)
 				refused_before : std.u1 = std.pointers.is_null(held)
 				present : std.u1 = std.logical_not(refused_before)
-				full : std.u1 = std.is_equal(length, capacity)
+				full : std.u1 = std.is_equal(size, capacity)
 				must_grow : std.u1 = std.logical_and(present, full)
 				grow : block = {
 					doubled : std.pointer_sized = std.add(capacity, capacity)
@@ -2317,14 +2317,14 @@ emulated : namespace = {
 				place : block = {
 					first : std.byte_pointer = std.pointers.offset(current, header_offset_runtime)
 					elements : Tret = std.reinterpret_bits(first)
-					slot : Tret = std.pointers.element_pointer(elements, length)
+					slot : Tret = std.pointers.element_pointer(elements, size)
 					_ : Element = std.pointers.store(slot, value)
 					_ : _ = std.block_result(std.nothing)
 				}
 				drop : block = { _ : _ = std.block_result(std.nothing) ; }
 				_ : void = std.if(refused_now, drop, place)
-				next : std.pointer_sized = std.add(length, one_runtime)
-				_ : std.pointer_sized = std.pointers.store(length_slot, next)
+				next : std.pointer_sized = std.add(size, one_runtime)
+				_ : std.pointer_sized = std.pointers.store(size_slot, next)
 				_ : _ = std.block_result(std.nothing)
 			}
 			_ : void = std.while(condition, store_each)
@@ -2337,9 +2337,9 @@ emulated : namespace = {
 				_ : _ = std.block_result(null_result_runtime)
 			}
 			hand_on : block = {
-				length : std.pointer_sized = std.pointers.load(length_slot)
-				length_cell : std.pointer_sized_pointer = std.reinterpret_bits(final)
-				_ : std.pointer_sized = std.pointers.store(length_cell, length)
+				size : std.pointer_sized = std.pointers.load(size_slot)
+				size_cell : std.pointer_sized_pointer = std.reinterpret_bits(final)
+				_ : std.pointer_sized = std.pointers.store(size_cell, size)
 				_ : std.pointer_sized = std.pointers.store(block_slot, null_bits)
 				first : std.byte_pointer = std.pointers.offset(final, header_offset_runtime)
 				elements : Tret = std.reinterpret_bits(first)
@@ -2398,18 +2398,18 @@ emulated : namespace = {
 		_ : _ = std.return(out)
 	}
 
-	loop_length : (Tptr: deduced type, result: Tptr) -> std.pointer_sized = {
+	loop_size : (Tptr: deduced type, result: Tptr) -> std.pointer_sized = {
 		Element : type = std.types.pointed_to_type(Tptr)
 		back : std.pointer_difference = back_to_header(Element)
 		back_runtime : std.pointer_difference = std.comptime_to_runtime(back)
 		first : std.byte_pointer = std.reinterpret_bits(result)
 		start : std.byte_pointer = std.pointers.offset(first, back_runtime)
-		length_cell : std.pointer_sized_pointer = std.reinterpret_bits(start)
-		out : std.pointer_sized = std.pointers.load(length_cell)
+		size_cell : std.pointer_sized_pointer = std.reinterpret_bits(start)
+		out : std.pointer_sized = std.pointers.load(size_cell)
 		_ : _ = std.return(out)
 	}
-	loop_length_symbol : std.c_string = "std.loop_length"
-	_ : _ = std.functions.set_symbol_name(loop_length, loop_length_symbol)
+	loop_size_symbol : std.c_string = "std.loop_size"
+	_ : _ = std.functions.set_symbol_name(loop_size, loop_size_symbol)
 
 	// A null result, from a refused allocation, has nothing to free, as `std.os.heap.free` of null does nothing (rule MEM-Heap).
 	free_loop_result : (Tptr: deduced type, result: Tptr) -> void = {

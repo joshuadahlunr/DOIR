@@ -6,21 +6,18 @@
 /// ---
 module doir.bench;
 
-static import std.algorithm.sorting;
-
+static import bc.thread;
+static import bc.threadpool;
+static import doir.checks;
+static import doir.core.strings;
+static import doir.query;
+static import doir.source;
+static import ecrs.context;
+static import ecrs.registry;
 static import fp.io;
 static import fp.pointer;
 static import fp.string;
-
-static import bc.thread;
-static import bc.threadpool;
-static import ecrs.context;
-static import ecrs.registry;
-
-static import doir.checks;
-static import doir.query;
-static import doir.source;
-static import doir.core.strings;
+static import std.algorithm.sorting;
 
 @nogc nothrow:
 
@@ -61,23 +58,23 @@ private enum string benchLine = "bench_edit : T = 1\n";
 // Returns 0, or 1 on refusal.
 private int benchChecks(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ecrs.registry.EntityId file, const(char)* path, size_t at, ulong[] times) {
 	engine.strings = &strings;
-	immutable checkStart = bc.thread.monotonicMicroseconds();
+	immutable checkStart = (bc.thread.monotonicNanoseconds() / 1_000);
 	if (!doir.checks.check(engine, file)) return 1;
-	immutable firstCheck = bc.thread.monotonicMicroseconds() - checkStart;
-	immutable edgesStart = bc.thread.monotonicMicroseconds();
+	immutable firstCheck = (bc.thread.monotonicNanoseconds() / 1_000) - checkStart;
+	immutable edgesStart = (bc.thread.monotonicNanoseconds() / 1_000);
 	if (!doir.query.buildDependents(engine)) return 1;
-	immutable edges = bc.thread.monotonicMicroseconds() - edgesStart;
+	immutable edges = (bc.thread.monotonicNanoseconds() / 1_000) - edgesStart;
 	doir.query.beginRevision(engine);
-	immutable recheckStart = bc.thread.monotonicMicroseconds();
+	immutable recheckStart = (bc.thread.monotonicNanoseconds() / 1_000);
 	if (!doir.checks.check(engine, file)) return 1;
-	immutable recheck = bc.thread.monotonicMicroseconds() - recheckStart;
+	immutable recheck = (bc.thread.monotonicNanoseconds() / 1_000) - recheckStart;
 	immutable checkRounds = times.length < 20 ? times.length : 20;
 	foreach (i; 0 .. checkRounds) {
 		immutable result = i % 2 ? doir.source.commitEdit(engine, strings, file, at, at + benchLine.length, "") : doir.source.commitEdit(engine, strings, file, at, at, benchLine);
 		if (result == fp.pointer.allocationRefused) return 1;
-		immutable t = bc.thread.monotonicMicroseconds();
+		immutable total = (bc.thread.monotonicNanoseconds() / 1_000);
 		if (!doir.checks.check(engine, file)) return 1;
-		times[i] = bc.thread.monotonicMicroseconds() - t;
+		times[i] = (bc.thread.monotonicNanoseconds() / 1_000) - total;
 	}
 	immutable checks = summarize(times[0 .. checkRounds]);
 	auto checked = fp.string.format("%s: checks first %.3f ms, then edges built in %.3f ms; unchanged %.3f ms; after an edit: median %.3f ms, worst %.3f ms\n", path, firstCheck / 1000.0, edges / 1000.0, recheck / 1000.0, checks.median, checks.worst);
@@ -91,19 +88,25 @@ private int benchChecks(ref doir.query.QueryEngine engine, ref doir.core.strings
 ///
 /// Returns 0, or 1 if the file cannot be read or an allocation was refused.
 ///
+/// Params:
+///   path = Input `path`.
+///   rounds = Input `rounds`.
+///
+/// Returns: Result of the operation.
+///
 /// Examples:
 /// ---
 /// assert(bench("no/such/file.doir", 2) == 1);
 /// ---
 int bench(const(char)* path, size_t rounds) {
-	auto read = fp.io.readFile(fp.string.slice(path));
+	const read = fp.io.readFile(fp.string.slice(path));
 	if (read.isNull) return 1;
 	auto text = read.get;
 	scope(exit) fp.string.free(text);
 	auto original = fp.string.slice(text);
 	immutable at = middleDeclaration(original);
-	auto edited = fp.string.joined(original[0 .. at], benchLine, original[at .. $]).get(null);
-	if (edited is null) return 1;
+	auto edited = fp.string.joined(original[0 .. at], benchLine, original[at .. $]).get(fp.string.String.init);
+	if (edited.isNull) return 1;
 	scope(exit) fp.string.free(edited);
 
 	auto store = ecrs.context.create();
@@ -118,29 +121,29 @@ int bench(const(char)* path, size_t rounds) {
 	doir.core.strings.Strings strings;
 	scope(exit) doir.core.strings.free(strings);
 	immutable file = doir.source.addFile(engine, strings, fp.string.slice(path));
-	if (file == doir.source.invalidEntity) return 1;
+	if (file == ecrs.registry.invalidEntity) return 1;
 
-	immutable start = bc.thread.monotonicMicroseconds();
+	immutable start = (bc.thread.monotonicNanoseconds() / 1_000);
 	if (doir.source.commit(engine, strings, file, original) == fp.pointer.allocationRefused) return 1;
-	immutable first = bc.thread.monotonicMicroseconds() - start;
+	immutable first = (bc.thread.monotonicNanoseconds() / 1_000) - start;
 
 	auto times = fp.pointer.allocate!ulong(rounds);
 	if (times is null) return 1;
 	scope(exit) fp.pointer.free(times);
 	// Alternating makes every commit a one-line edit: an insertion, then its removal.
 	foreach (i; 0 .. rounds) {
-		immutable t = bc.thread.monotonicMicroseconds();
+		immutable total = (bc.thread.monotonicNanoseconds() / 1_000);
 		if (doir.source.commit(engine, strings, file, fp.string.slice(i % 2 ? text : edited)) == fp.pointer.allocationRefused) return 1;
-		times[i] = bc.thread.monotonicMicroseconds() - t;
+		times[i] = (bc.thread.monotonicNanoseconds() / 1_000) - total;
 	}
 	immutable whole = summarize(times[0 .. rounds]);
 	// Ensure edits start from the original text even when `rounds` is odd.
 	if (rounds % 2 && doir.source.commit(engine, strings, file, original) == fp.pointer.allocationRefused) return 1;
 	foreach (i; 0 .. rounds) {
-		immutable t = bc.thread.monotonicMicroseconds();
+		immutable total = (bc.thread.monotonicNanoseconds() / 1_000);
 		immutable result = i % 2 ? doir.source.commitEdit(engine, strings, file, at, at + benchLine.length, "") : doir.source.commitEdit(engine, strings, file, at, at, benchLine);
 		if (result == fp.pointer.allocationRefused) return 1;
-		times[i] = bc.thread.monotonicMicroseconds() - t;
+		times[i] = (bc.thread.monotonicNanoseconds() / 1_000) - total;
 	}
 	immutable edit = summarize(times[0 .. rounds]);
 	if (rounds % 2 && doir.source.commit(engine, strings, file, original) == fp.pointer.allocationRefused) return 1;
@@ -154,16 +157,18 @@ int bench(const(char)* path, size_t rounds) {
 }
 
 
-unittest { // middleDeclaration finds a declaration past the middle, stays in bounds on a 1-byte text, and looks only a little way into each line
-	assert(middleDeclaration("") == 0 && middleDeclaration("x") == 1);
-	assert(middleDeclaration("a : T = 1\nb : T = 2\nc : T = 3\n") == 20);
-	assert(middleDeclaration("a : T\nnot one\n") == 14);
+@system unittest { // middleDeclaration finds a declaration past the middle, stays in bounds on a 1-byte text, and looks only a little way into each line
+	assert(middleDeclaration("") == 0, "middleDeclaration(\"\") == 0");
+	assert(middleDeclaration("x") == 1, "middleDeclaration(\"x\") == 1");
+	assert(middleDeclaration("a : T = 1\nb : T = 2\nc : T = 3\n") == 20, "middleDeclaration(\"a : T = 1\\nb : T = 2\\nc : T = 3\\n\") == 20");
+	assert(middleDeclaration("a : T\nnot one\n") == 14, "middleDeclaration(\"a : T\\nnot one\\n\") == 14");
 	char[4096] long_;
 	long_[] = 'a';
 	long_[2048] = '\n';
 	long_[$ - 4 .. $] = " : T";
-	assert(middleDeclaration(long_[]) == long_.length); // the colon is too far into its line
+	assert(middleDeclaration(long_[]) == long_.length, "middleDeclaration(long_[]) == long_.length"); // the colon is too far into its line
 	ulong[5] times = [5000, 1000, 3000, 2000, 4000];
 	immutable summary = summarize(times[]);
-	assert(summary.median == 3 && summary.worst == 5);
+	assert(summary.median == 3, "summary.median == 3");
+	assert(summary.worst == 5, "summary.worst == 5");
 }

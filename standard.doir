@@ -196,12 +196,12 @@ std : namespace = {
 		}
 
 		// The element count of an array type built by `array`; ill-formed otherwise.
-		array_length_t : type = (T: type) -> pointer_sized
-		_ : type = always_comptime(array_length_t)
-		_ : type = functions.always_inline(array_length_t)
-		export array_length : array_length_t = {
+		array_size_t : type = (T: type) -> pointer_sized
+		_ : type = always_comptime(array_size_t)
+		_ : type = functions.always_inline(array_size_t)
+		export array_size : array_size_t = {
 			entity : meta.entity = meta.entity_of(T)
-			out : pointer_sized = meta.types.array_length(entity)
+			out : pointer_sized = meta.types.array_size(entity)
 			_ : _ = std.return(out)
 		}
 
@@ -412,9 +412,9 @@ std : namespace = {
 			export element : inner_type_t
 
 			// The element count of an array entity built by `array`; ill-formed otherwise.
-			array_length_t : type = (e: entity) -> pointer_sized
-			_ : type = std.types.always_comptime(array_length_t)
-			export array_length : array_length_t
+			array_size_t : type = (e: entity) -> pointer_sized
+			_ : type = std.types.always_comptime(array_size_t)
+			export array_size : array_size_t
 
 			// Field enumeration over the type's block (rule RF-Fields).
 			field_count_t : type = (e: entity) -> pointer_sized
@@ -880,11 +880,11 @@ std : namespace = {
 	export defer : (body: block) -> void
 
 	// `condition` yields a u1 and `init` and `step` yield `nothing`.
-	// A body yielding `nothing` returns void; otherwise the destination names `array(T, n)` for a comptime count or `pointer(T)` for a heap result with a length header (rule B-Loop).
+	// A body yielding `nothing` returns void; otherwise the destination names `array(T, n)` for a comptime count or `pointer(T)` for a heap result with a size header (rule B-Loop).
 	export while : (condition: block, body: block) -> _
 	export for : (init: block, condition: block, step: block, body: block) -> _ // Emulated over `while` (rule I-Extern).
 	// The count stored before element 0 of a heap loop result, and the call that frees it (rule B-Loop).
-	export loop_length : (Tptr: deduced type, result: Tptr) -> pointer_sized // Emulated over `pointers.load`, `pointers.offset` and `reinterpret_bits` (rule I-Extern).
+	export loop_size : (Tptr: deduced type, result: Tptr) -> pointer_sized // Emulated over `pointers.load`, `pointers.offset` and `reinterpret_bits` (rule I-Extern).
 	export free_loop_result : (Tptr: deduced type, result: Tptr) -> void // Emulated over `os.heap.free`, `if`, `pointers.is_null`, `pointers.offset` and `reinterpret_bits` (rule I-Extern).
 	// Both blocks yield the type the destination names (rules B-If, D-Return).
 	export if : (condition: u1, then: block, else: block) -> _ // Emulated over `jump_to`, `jump_to_if`, `place_label`, `pointers.load`, `pointers.store`, `reinterpret_bits`, `stack.pop` and `stack.push` (rule I-Extern).
