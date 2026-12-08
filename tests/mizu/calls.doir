@@ -1,0 +1,60 @@
+// Functions that survive inlining (`C-Inline`): each is emitted once after the program's lines and called through the machine's calling convention (`T-Sig`), with its arguments in argument registers and its value in the return register.
+// expect: u64 = 6
+// expect: u64 = 11
+// expect: u64 = 14
+// expect: u64 = 7
+// expect: u64 = 100
+add_one_t : type = (a: std.numbers.u64) -> std.numbers.u64
+add_one : add_one_t = {
+	one : std.numbers.u64 = 1
+	one_runtime : std.numbers.u64 = std.comptime_to_runtime(one)
+	sum : std.numbers.u64 = std.integer.add(a, one_runtime)
+	_ : _ = std.return(sum)
+}
+
+// Calls another emitted function, so its return address is saved and restored around the inner call, and `b` outlives a call that passes `a` in the first argument register.
+add_two_and_multiply_t : type = (a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64
+add_two_and_multiply : add_two_and_multiply_t = {
+	once : std.numbers.u64 = add_one(a)
+	twice : std.numbers.u64 = add_one(once)
+	product : std.numbers.u64 = std.integer.multiply(twice, b)
+	_ : _ = std.return(product)
+}
+
+// Returns from inside a runtime branch, and from the end.
+clamp_t : type = (v: std.numbers.u64, limit: std.numbers.u64) -> std.numbers.u64
+clamp : clamp_t = {
+	over : std.u1 = std.integer.is_greater(v, limit)
+	cut : block = {
+		_ : _ = std.return(limit)
+	}
+	keep : block = {
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(over, cut, keep)
+	_ : _ = std.return(v)
+}
+
+five_constant : std.numbers.u64 = 5
+five : std.numbers.u64 = std.comptime_to_runtime(five_constant)
+six : std.numbers.u64 = add_one(five)
+_ : _ = mizu.debug_print(six)
+ten_constant : std.numbers.u64 = 10
+ten : std.numbers.u64 = std.comptime_to_runtime(ten_constant)
+eleven : std.numbers.u64 = add_one(ten)
+_ : _ = mizu.debug_print(eleven)
+two_constant : std.numbers.u64 = 2
+two : std.numbers.u64 = std.comptime_to_runtime(two_constant)
+fourteen : std.numbers.u64 = add_two_and_multiply(five, two)
+_ : _ = mizu.debug_print(fourteen)
+seven_constant : std.numbers.u64 = 7
+limit_seven : std.numbers.u64 = std.comptime_to_runtime(seven_constant)
+seven : std.numbers.u64 = clamp(fourteen, limit_seven)
+_ : _ = mizu.debug_print(seven)
+hundred_constant : std.numbers.u64 = 100
+hundred : std.numbers.u64 = std.comptime_to_runtime(hundred_constant)
+thousand_constant : std.numbers.u64 = 1000
+thousand : std.numbers.u64 = std.comptime_to_runtime(thousand_constant)
+kept : std.numbers.u64 = clamp(hundred, thousand)
+_ : _ = mizu.debug_print(kept)
+_ : _ = std.halt()

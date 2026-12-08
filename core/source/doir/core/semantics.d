@@ -45,9 +45,12 @@ private bool decidedByResolution(ref doir.core.evaluation.Evaluation evaluation,
 	immutable shape = doir.core.types.shapeOf(*store, declaration);
 	// A pointer the core constructed (M-Ctor) is a type with no value to evaluate, as an aggregate or function type is.
 	if (shape == doir.core.types.Shape.aggregate || shape == doir.core.types.Shape.function_ || shape == doir.core.types.Shape.pointer) return !ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, declaration);
-	// A block's value is the block; its lines are evaluated where it is spliced (B-Inline).
+	// A block's or function's value is itself; its lines are evaluated where it is spliced or per call (B-Inline, C-FnType).
 	auto declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, declaration);
-	if (declared !is null && ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, declaration) && doir.core.types.through(*store, declared.type) == doir.core.resolution.builtinNamed(evaluation, "block")) return true;
+	if (declared !is null && ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, declaration)) {
+		immutable type = doir.core.types.through(*store, declared.type);
+		if (type == doir.core.resolution.builtinNamed(evaluation, "block") || doir.core.types.shapeOf(*store, type) == doir.core.types.Shape.function_) return true;
+	}
 	if ((flags & doir.core.components.ast.Flags.Valueless) == 0) return false;
 	// A valueless declaration of a function type is a prototype (I-Extern); one in a type definition, a field; one in a function type, a parameter.
 	auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, declaration);
@@ -83,6 +86,8 @@ private bool evaluateDeclaration(ref doir.core.evaluation.Evaluation evaluation,
 				case doir.core.folding.Folding.folded: return true;
 				case doir.core.folding.Folding.failed: return false;
 				case doir.core.folding.Folding.notACall, doir.core.folding.Folding.pending:
+					// A body's line is run per call (C-Inline).
+					if (doir.core.folding.isPerCall(evaluation, declaration)) return true;
 					// A program's line that runs as code is lowered for the host target (L-Entry, L-Lower).
 					if (doir.core.folding.isRuntimeCall(evaluation, declaration)) {
 						if (ecrs.context.setComponent(*evaluation.store, declaration, doir.core.components.semantics.Runtime.init) && doir.core.evaluation.wrote!(doir.core.components.semantics.Runtime)(evaluation, declaration)) return true;

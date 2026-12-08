@@ -43,11 +43,29 @@ enum ulong noRegister = ulong.max;
 /// How deep lowering inlines bodies and blocks inside one another before it stops, pending calls that survive inlining (`roadmap.md` Phase 7c).
 enum size_t maxDepth = 64;
 
+/// Which class a register range is.
+enum ClassKind : ubyte {
+	callerSaved, /// `compiler.assembler.caller_saved_registers`.
+	argument, /// `argument_registers`, where a call passes its arguments; never given to a value.
+	calleeSaved, /// `callee_saved_registers`.
+}
+
 /// A range of registers a machine declared as one of its classes (`compiler.assembler.caller_saved_registers` and the others), at the call that declared it.
 struct Class {
 	mixin ecrs.relation.Relates!"site";
 	ulong first; /// Its first register.
 	ulong last; /// Its last register, inclusive.
+	ClassKind kind; /// Which class.
+}
+
+/// A function that survives inlining, emitted once after the program's lines (`L-Lower`).
+struct Function {
+	mixin ecrs.relation.Relates!"routine";
+}
+
+/// A call of an emitted function, from another or from the program, which a recursion check reads.
+struct CallEdge {
+	mixin ecrs.relation.Relates!("caller", "callee", "site");
 }
 
 /// What an entity is bound to while lowering: a comptime value, or a runtime value in a register.
@@ -71,6 +89,10 @@ struct Lowering {
 	ecrs.registry.EntityId current = ecrs.registry.invalidEntity; /// The line whose callee's body is running, whose value `return_register` names.
 	ulong currentRegister = noRegister; /// The register `current` was given, or `noRegister` until the body asks for it.
 	ecrs.registry.EntityId host = ecrs.registry.invalidEntity; /// The host target backend's root.
+	ecrs.registry.EntityId standard = ecrs.registry.invalidEntity; /// The root of `std`'s level, whose functions are always inlined.
+	fp.dynarray.DynamicArray!Function functions; /// The functions to emit, in the order first called; owned.
+	fp.dynarray.DynamicArray!CallEdge calls; /// Every call of an emitted function; owned.
+	ecrs.registry.EntityId emitting = ecrs.registry.invalidEntity; /// The function whose body is being emitted, whose `std.return` is `emit_return`.
 	ulong registers; /// How many registers were given out.
 	size_t lines; /// How many of the program's lines were lowered.
 }
@@ -96,6 +118,8 @@ void free(ref Lowering lowering) {
 	fp.dynarray.free(lowering.classes);
 	fp.dynarray.free(lowering.bindings);
 	fp.dynarray.free(lowering.labels);
+	fp.dynarray.free(lowering.functions);
+	fp.dynarray.free(lowering.calls);
 }
 
 /// The register holding `value`'s latest runtime binding, or `noRegister`.
@@ -162,7 +186,7 @@ doir.core.host.HookResult fold(ref Lowering lowering, ref doir.core.evaluation.E
 	}
 	if (path == "assembler.register_for") {
 		immutable runtime = given.length == 2 && given[1].kind == doir.core.components.semantics.ComptimeKind.entity;
-		immutable named = runtime ? registerOf(lowering, given[1].entity) : noRegister;
+		immutable named = runtime ? registerFor(lowering, evaluation, given[1].entity) : noRegister;
 		if (named != noRegister) return number(named, result);
 		return failWith(evaluation, call, "REG-Phys: `register_for` gives the register of a runtime value, and this argument is not one", "pass it a parameter bound to a runtime value; a constant needs `std.comptime_to_runtime` first");
 	}
@@ -172,22 +196,40 @@ doir.core.host.HookResult fold(ref Lowering lowering, ref doir.core.evaluation.E
 		if (placed != 0) return number(placed, result);
 		return failWith(evaluation, call, "B-Label: this names no label lowering placed", "pass a declaration bound to `std.place_label()`, in the body running for a call");
 	}
+	if (path == "argument_count" || path == "argument") {
+		// A call's arguments, which the calling convention passes (L-Mono, T-Sig).
+		immutable named = given.length != 0 && given[0].kind == doir.core.components.semantics.ComptimeKind.entity;
+		auto inputs = named ? ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*evaluation.store, given[0].entity) : null;
+		const arguments = inputs is null ? null : fp.dynarray.slice(inputs.related);
+		if (path == "argument_count") {
+			// A count the machine compares and adds to, so it carries the type its line declares (C-Interpret).
+			result = doir.core.components.semantics.Comptime([typeWritten(evaluation, call)], arguments.length, doir.core.components.semantics.ComptimeKind.integer);
+			return doir.core.host.HookResult.done;
+		}
+		if (given.length == 2 && given[1].bits < arguments.length) {
+			result = doir.core.components.semantics.Comptime([arguments[given[1].bits]], 0, doir.core.components.semantics.ComptimeKind.entity);
+			return doir.core.host.HookResult.done;
+		}
+		return failWith(evaluation, call, "T-Sig: `argument` names no argument of this call", "ask for an index below `argument_count(call)`");
+	}
 	doir.core.evaluation.pending(evaluation, call, "pinning and sharing registers need the register allocator (roadmap.md Phase 9)");
 	return doir.core.host.HookResult.pending;
 }
 
-/// Lowers each `Runtime` line of `program`'s root in lexical order onto the host target whose backend is `host`, then runs its `compiler_impl.write_object` if a line was lowered.
+/// Lowers each `Runtime` line of `program`'s root in lexical order onto the host target whose backend is `host`, then emits each function that survived inlining, then runs the host's `compiler_impl.write_object` if a line was lowered.
 ///
 /// Params:
 ///   lowering = The lowering.
 ///   evaluation = The build's evaluation, every level evaluated.
 ///   program = The program's root.
 ///   host = The host target backend's root.
+///   standard = The root of `std`'s level, or `invalidEntity`.
 ///
 /// Returns: How it went.
 /// Examples:
 /// ---
 /// static import ecrs.context;
+/// static import ecrs.registry;
 /// static import doir.core.evaluation;
 /// auto store = ecrs.context.create();
 /// scope(exit) ecrs.context.free(store);
@@ -195,41 +237,45 @@ doir.core.host.HookResult fold(ref Lowering lowering, ref doir.core.evaluation.E
 /// scope(exit) doir.core.evaluation.free(evaluation);
 /// Lowering lowering;
 /// scope(exit) free(lowering);
-/// assert(lower(lowering, evaluation, ecrs.context.addEntity(store), ecrs.context.addEntity(store)) == Lowered.done);
+/// assert(lower(lowering, evaluation, ecrs.context.addEntity(store), ecrs.context.addEntity(store), ecrs.registry.invalidEntity) == Lowered.done);
 /// ---
-Lowered lower(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId program, ecrs.registry.EntityId host) {
+Lowered lower(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId program, ecrs.registry.EntityId host, ecrs.registry.EntityId standard) {
 	auto store = evaluation.store;
 	lowering.host = host;
+	lowering.standard = standard;
 	auto block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, program);
 	if (block is null) return Lowered.done;
 	if (!numberLabels(lowering, evaluation, fp.dynarray.slice(block.related))) return refusedLowering(evaluation);
 	foreach (line; fp.dynarray.slice(block.related)) {
 		if (!ecrs.context.hasComponent!(doir.core.components.semantics.Runtime)(*store, line)) continue;
 		Yield yield;
-		immutable lowered = lowerLine(lowering, evaluation, line, 0, yield);
+		immutable lowered = lowerLine(lowering, evaluation, line, 0, false, yield);
 		if (lowered != Lowered.done) return lowered;
 		++lowering.lines;
 	}
 	if (lowering.lines == 0) return Lowered.done;
+	immutable emitted = emitFunctions(lowering, evaluation);
+	if (emitted != Lowered.done) return emitted;
 	static immutable string[2] writer = ["compiler_impl", "write_object"];
 	immutable write = findPath(evaluation, host, writer[]);
 	if (write == ecrs.registry.invalidEntity) return failed(evaluation, program, "O-Format: the host target has no `compiler_impl.write_object`, so the program's code is never written", "paste an executable format into the host's backend namespace beside its machine");
-	Yield yield;
-	return inlineBody(lowering, evaluation, program, write, null, 0, yield);
+	return inlineBody(lowering, evaluation, program, write, null, 0);
 }
 
 
 // --- the walk ----------------------------------------------------------------
 
-// What a block or body handed back: nothing yet, or the binding of its `block_result` or `return`.
+// What a block or body handed back: nothing yet, or the binding of its `block_result` or `return`; an emitted function's return has already jumped back.
 private struct Yield {
 	bool yielded;
+	bool returned;
+	bool emitted;
 	Binding value;
 }
 
-// Lowers `entries` in order until one hands a value back; numbers their labels first, since a jump may name a later one.
+// Lowers `entries`, a machine's body if `machine`, until one hands a value back; numbers their labels first, so a jump may name a later one.
 // bounded: `maxDepth`, which `lowerLine` checks before nesting
-private Lowered lowerEntries(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, const(ecrs.registry.EntityId)[] entries, size_t depth, ref Yield yield) {
+private Lowered lowerEntries(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, const(ecrs.registry.EntityId)[] entries, size_t depth, bool machine, ref Yield yield) {
 	auto store = evaluation.store;
 	if (!numberLabels(lowering, evaluation, entries)) return refusedLowering(evaluation);
 	foreach (entry; entries) {
@@ -244,7 +290,7 @@ private Lowered lowerEntries(ref Lowering lowering, ref doir.core.evaluation.Eva
 			if (!constant.isNull && !fp.dynarray.pushBack(lowering.bindings, Binding([entry, ecrs.registry.invalidEntity], constant.get, noRegister))) return refusedLowering(evaluation);
 			continue;
 		}
-		immutable lowered = lowerLine(lowering, evaluation, entry, depth, yield);
+		immutable lowered = lowerLine(lowering, evaluation, entry, depth, machine, yield);
 		if (lowered != Lowered.done || yield.yielded) return lowered;
 	}
 	return Lowered.done;
@@ -252,10 +298,10 @@ private Lowered lowerEntries(ref Lowering lowering, ref doir.core.evaluation.Eva
 
 // Lowers the call `line` holds: folds a comptime one, splices `run_block` and comptime `if` blocks, ends at a terminator, else inlines its callee.
 // bounded: `maxDepth`, checked before each nesting
-private Lowered lowerLine(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, size_t depth, ref Yield yield) {
+private Lowered lowerLine(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, size_t depth, bool machine, ref Yield yield) {
 	auto store = evaluation.store;
 	if (depth >= maxDepth) {
-		doir.core.evaluation.pending(evaluation, line, "a call that survives inlining needs code of its own, which roadmap.md Phase 7c's fourth slice emits");
+		doir.core.evaluation.pending(evaluation, line, "lowering inlines bodies no deeper than this; a function inlined into itself needs a call of its own");
 		return Lowered.pending;
 	}
 	doir.core.types.demand(evaluation, line);
@@ -282,23 +328,26 @@ private Lowered lowerLine(ref Lowering lowering, ref doir.core.evaluation.Evalua
 	if (doir.core.profile.builtinPath(evaluation, callee, builtinBuffer).length != 0) return foldLine(lowering, evaluation, line, given[0 .. arguments.length], true);
 	if (path == "return" || path == "block_result") {
 		yield.yielded = true;
+		yield.returned = path == "return";
 		if (arguments.length == 1) yield.value = given[0];
-		return Lowered.done;
+		// The emitted function's own return jumps back where it is (WF-Term).
+		if (!yield.returned || lowering.emitting == ecrs.registry.invalidEntity || enclosingFunction(evaluation, line) != lowering.emitting) return Lowered.done;
+		yield.emitted = true;
+		return emitReturn(lowering, evaluation, line, yield.value, arguments.length == 1, depth);
 	}
-	if (path == "run_block" && arguments.length == 1) return splice(lowering, evaluation, line, given[0], depth);
+	if (path == "run_block" && arguments.length == 1) return splice(lowering, evaluation, line, given[0], depth, machine, yield);
 	immutable comptimeCondition = path == "if" && arguments.length == 3 && given[0].register == noRegister && given[0].value.kind == doir.core.components.semantics.ComptimeKind.integer;
-	if (comptimeCondition) return splice(lowering, evaluation, line, given[0].value.bits ? given[1] : given[2], depth);
-	// A machine's body for a std primitive emits code; comptime runs the primitive's own semantics instead (C-Interpret), so it never folds here.
-	immutable primitive = path.length != 0 && ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, callee) && within(*store, callee, lowering.host);
+	if (comptimeCondition) return splice(lowering, evaluation, line, given[0].value.bits ? given[1] : given[2], depth, false, yield);
 	// A loop runs its blocks at run time; one that folds needs a comptime host (B-Loop, roadmap.md Phase 7d).
 	immutable loop = path == "while" || path == "for";
-	if (!runtime && !primitive && !loop && (doir.core.folding.calleeFlags(evaluation, line) & doir.core.components.ast.Flags.NeverComptime) == 0) return foldLine(lowering, evaluation, line, given[0 .. arguments.length], false);
+	if (!runtime && !loop && (doir.core.folding.calleeFlags(evaluation, line) & doir.core.components.ast.Flags.NeverComptime) == 0) return foldLine(lowering, evaluation, line, given[0 .. arguments.length], false);
 	immutable definition = definitionOf(evaluation, callee, lowering.host);
 	if (definition == ecrs.registry.invalidEntity) {
 		doir.core.evaluation.pending(evaluation, line, "the host target gives this callee no body to lower it with yet (roadmap.md Phase 7c)");
 		return Lowered.pending;
 	}
-	return inlineBody(lowering, evaluation, line, definition, given[0 .. arguments.length], depth, yield);
+	if (survives(lowering, evaluation, definition)) return emitCall(lowering, evaluation, line, definition, given[0 .. arguments.length], depth);
+	return inlineBody(lowering, evaluation, line, definition, given[0 .. arguments.length], depth);
 }
 
 // The most arguments a lowered call may pass.
@@ -321,20 +370,27 @@ private Lowered foldLine(ref Lowering lowering, ref doir.core.evaluation.Evaluat
 	}
 }
 
-// Lowers the block `chosen` names where `line` is, and binds the line to what the block hands back.
+// Lowers the block `chosen` names at `line`, binding the line to its `block_result`; a `return` ends an emitted function's branch, or else the caller.
 // bounded: `maxDepth`, through `lowerEntries`
-private Lowered splice(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, ref const Binding chosen, size_t depth) {
+private Lowered splice(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, ref const Binding chosen, size_t depth, bool branch, ref Yield yield) {
 	auto block = chosen.register != noRegister ? null : ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, chosen.value.entity);
 	if (block is null) return failed(evaluation, line, "B-Inline: this splices something that is not a block", "pass a block declared with `: block = { ... }`");
 	Yield inner;
-	immutable lowered = lowerEntries(lowering, evaluation, fp.dynarray.slice(block.related), depth + 1, inner);
+	immutable lowered = lowerEntries(lowering, evaluation, fp.dynarray.slice(block.related), depth + 1, false, inner);
 	if (lowered != Lowered.done || !inner.yielded) return lowered;
-	return rebind(lowering, line, inner.value) ? Lowered.done : refusedLowering(evaluation);
+	if (!inner.returned) return rebind(lowering, line, inner.value) ? Lowered.done : refusedLowering(evaluation);
+	if (branch && inner.emitted) return Lowered.done;
+	if (!branch) {
+		yield = inner;
+		return Lowered.done;
+	}
+	doir.core.evaluation.pending(evaluation, line, "a return inside a runtime branch of an inlined function needs a join, which lowering does not build yet; leave the function without always_inline");
+	return Lowered.pending;
 }
 
 // Inlines `definition`'s body for `line`, parameters bound to `given` (D-Deduce); the line takes the register the body asks for, or the value it hands back.
 // bounded: `maxDepth`, through `lowerEntries`
-private Lowered inlineBody(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, ecrs.registry.EntityId definition, const(Binding)[] given, size_t depth, ref Yield caller) {
+private Lowered inlineBody(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, ecrs.registry.EntityId definition, const(Binding)[] given, size_t depth) {
 	auto store = evaluation.store;
 	immutable bound = bindParameters(lowering, evaluation, definition, given);
 	if (bound == Bound.refused) return refusedLowering(evaluation);
@@ -343,12 +399,148 @@ private Lowered inlineBody(ref Lowering lowering, ref doir.core.evaluation.Evalu
 	lowering.current = line;
 	lowering.currentRegister = noRegister;
 	Yield inner;
-	immutable lowered = lowerEntries(lowering, evaluation, fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, definition).related), depth + 1, inner);
+	immutable lowered = lowerEntries(lowering, evaluation, fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, definition).related), depth + 1, within(*store, definition, lowering.host), inner);
 	immutable asked = lowering.currentRegister;
 	lowering.current = savedLine;
 	lowering.currentRegister = savedRegister;
 	if (lowered != Lowered.done || asked != noRegister || !inner.yielded) return lowered;
 	return rebind(lowering, line, inner.value) ? Lowered.done : refusedLowering(evaluation);
+}
+
+// Whether `definition` is called rather than inlined: declared outside std and the backend, not always-inline, nothing deduced (C-Inline, C-Specialize).
+private bool survives(ref const Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId definition) {
+	auto store = evaluation.store;
+	if (within(*store, definition, lowering.host) || within(*store, definition, lowering.standard)) return false;
+	immutable type = typeWritten(evaluation, definition);
+	if (doir.core.types.shapeOf(*store, type) != doir.core.types.Shape.function_) return false;
+	if (doir.core.types.flagsAt(evaluation, type, doir.core.positions.end) & doir.core.components.ast.Flags.Inline) return false;
+	auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, type);
+	immutable deduced = doir.core.resolution.builtinNamed(evaluation, "deduced_type");
+	if (inputs !is null)
+		foreach (parameter; fp.dynarray.slice(inputs.related))
+			if (typeWritten(evaluation, parameter) == deduced) return false;
+	return true;
+}
+
+// Emits a call of `function` at `line` through the host's `compiler_impl.call`, queueing the function to be emitted once (T-Sig).
+private Lowered emitCall(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, ecrs.registry.EntityId routine, const(Binding)[] given, size_t depth) {
+	foreach (ref argument; given)
+		if (argument.register == noRegister) return failed(evaluation, line, "WF-ToRuntime: a call that is emitted passes only runtime values, and this argument is a constant", "convert it with `std.comptime_to_runtime` first");
+	if (given.length > argumentRegisters(lowering, evaluation)) return failed(evaluation, line, "T-Sig: this call passes more arguments than the target has argument registers, and nothing is passed in memory until roadmap.md Phase 9", "pass fewer arguments");
+	bool queued = false;
+	foreach (ref emitted; fp.dynarray.slice(lowering.functions)) queued |= emitted.routine == routine;
+	if (!queued && !fp.dynarray.pushBack(lowering.functions, Function([routine]))) return refusedLowering(evaluation);
+	if (!queued && !fp.dynarray.pushBack(lowering.labels, Label([routine], fp.dynarray.size(lowering.labels) + 1))) return refusedLowering(evaluation);
+	if (!fp.dynarray.pushBack(lowering.calls, CallEdge([lowering.emitting, routine, line]))) return refusedLowering(evaluation);
+	immutable hook = hookNamed(lowering, evaluation, "call");
+	if (hook == ecrs.registry.invalidEntity) return failed(evaluation, line, "T-Sig: the host target has no `compiler_impl.call`, so a call that survives inlining cannot be emitted", "give the machine its calling-convention hooks, or mark the function always_inline");
+	immutable Binding[2] handles = [Binding([routine, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime([routine], 0, doir.core.components.semantics.ComptimeKind.entity), noRegister), Binding([line, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime([line], 0, doir.core.components.semantics.ComptimeKind.entity), noRegister)];
+	immutable called = inlineBody(lowering, evaluation, line, hook, handles[], depth);
+	if (called != Lowered.done) return called;
+	const result = bindingOf(lowering, line);
+	if (result is null || result.register == noRegister) return Lowered.done;
+	// The call's register holds the function's value, of the type the line declares.
+	return fp.dynarray.pushBack(lowering.bindings, Binding([line, typeWritten(evaluation, line)], doir.core.components.semantics.Comptime.init, result.register)) ? Lowered.done : refusedLowering(evaluation);
+}
+
+// Emits the emitted function's `return` at `line`: `compiler_impl.emit_return` for a value, the epilogue alone for none (WF-Term).
+private Lowered emitReturn(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, ref const Binding value, bool hasValue, size_t depth) {
+	immutable routine = lowering.emitting;
+	immutable nothing = !hasValue || (value.register == noRegister && value.value.kind == doir.core.components.semantics.ComptimeKind.none);
+	if (!nothing && value.register == noRegister) return failed(evaluation, line, "WF-ToRuntime: an emitted function returns a runtime value, and this is a constant", "convert it with `std.comptime_to_runtime` first");
+	immutable hook = hookNamed(lowering, evaluation, nothing ? "epilogue" : "emit_return");
+	if (hook == ecrs.registry.invalidEntity) return failed(evaluation, line, "T-Sig: the host target has no `compiler_impl.emit_return` or `epilogue`, so a function that survives inlining cannot return", "give the machine its calling-convention hooks");
+	if (nothing) {
+		immutable Binding[1] frame = [Binding([routine, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime([routine], 0, doir.core.components.semantics.ComptimeKind.entity), noRegister)];
+		return inlineBody(lowering, evaluation, line, hook, frame[], depth);
+	}
+	immutable Binding[2] returned = [value, Binding([routine, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime([routine], 0, doir.core.components.semantics.ComptimeKind.entity), noRegister)];
+	return inlineBody(lowering, evaluation, line, hook, returned[], depth);
+}
+
+// Emits each queued function once, as bodies queue more: entry label, prologue, parameters, body, and a teardown if it runs off its end.
+private Lowered emitFunctions(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation) {
+	auto store = evaluation.store;
+	static immutable string[2] placing = ["std", "place_label"];
+	immutable place = findPath(evaluation, lowering.host, placing[]);
+	immutable prologue = hookNamed(lowering, evaluation, "prologue"), epilogue = hookNamed(lowering, evaluation, "epilogue");
+	for (size_t i = 0; i < fp.dynarray.size(lowering.functions); ++i) {
+		immutable routine = lowering.functions[i].routine;
+		if (place == ecrs.registry.invalidEntity || prologue == ecrs.registry.invalidEntity || epilogue == ecrs.registry.invalidEntity) return failed(evaluation, routine, "T-Sig: the host target has no `std.place_label`, `compiler_impl.prologue` or `epilogue`, so this function cannot be emitted", "give the machine its calling-convention hooks, or mark the function always_inline");
+		lowering.emitting = routine;
+		scope(exit) lowering.emitting = ecrs.registry.invalidEntity;
+		immutable Binding[1] frame = [Binding([routine, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime([routine], 0, doir.core.components.semantics.ComptimeKind.entity), noRegister)];
+		Lowered lowered = inlineBody(lowering, evaluation, routine, place, null, 0);
+		if (lowered == Lowered.done) lowered = inlineBody(lowering, evaluation, routine, prologue, frame[], 0);
+		if (lowered != Lowered.done) return lowered;
+		lowered = copyParameters(lowering, evaluation, routine);
+		if (lowered != Lowered.done) return lowered;
+		Yield yield;
+		lowered = lowerEntries(lowering, evaluation, fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, routine).related), 1, false, yield);
+		if (lowered == Lowered.done && !yield.emitted) lowered = inlineBody(lowering, evaluation, routine, epilogue, frame[], 0);
+		if (lowered != Lowered.done) return lowered;
+	}
+	return recursion(lowering, evaluation);
+}
+
+// Copies each parameter of `routine` out of its argument register with the host's `std.copy`, so a call in the body cannot overwrite it.
+private Lowered copyParameters(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId routine) {
+	static immutable string[2] copying = ["std", "copy"];
+	immutable copy = findPath(evaluation, lowering.host, copying[]);
+	if (copy == ecrs.registry.invalidEntity) return failed(evaluation, routine, "T-Sig: the host target has no `std.copy`, so an emitted function cannot keep its parameters", "give the machine a body for `std.copy`");
+	auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*evaluation.store, typeWritten(evaluation, routine));
+	if (inputs is null) return Lowered.done;
+	immutable first = firstArgumentRegister(lowering, evaluation);
+	foreach (slot, parameter; fp.dynarray.slice(inputs.related)) {
+		immutable type = typeWritten(evaluation, parameter);
+		immutable Binding[2] moved = [Binding([type, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime([type], 0, doir.core.components.semantics.ComptimeKind.entity), noRegister), Binding([parameter, type], doir.core.components.semantics.Comptime.init, first + slot)];
+		immutable copied = inlineBody(lowering, evaluation, parameter, copy, moved[], 1);
+		if (copied != Lowered.done) return copied;
+	}
+	return Lowered.done;
+}
+
+// Pending at a call that reaches its own function again: its registers would be overwritten, and saving them is roadmap.md Phase 9's.
+private Lowered recursion(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation) {
+	auto calls = fp.dynarray.slice(lowering.calls);
+	foreach (ref start; calls) {
+		if (start.caller == ecrs.registry.invalidEntity) continue;
+		// Follows calls out of `start.callee`, at most one step per edge, looking for `start.caller`.
+		ecrs.registry.EntityId[64] reached;
+		size_t count = 1;
+		reached[0] = start.callee;
+		for (size_t at = 0; at < count; ++at)
+			foreach (ref next; calls) {
+				if (next.caller != reached[at]) continue;
+				if (next.callee == start.caller) {
+					doir.core.evaluation.pending(evaluation, start.site, "a function that calls itself needs its registers saved across the call, which roadmap.md Phase 9's allocator does");
+					return Lowered.pending;
+				}
+				bool seen = false;
+				foreach (earlier; reached[0 .. count]) seen |= earlier == next.callee;
+				if (!seen && count < reached.length) reached[count++] = next.callee;
+			}
+	}
+	return Lowered.done;
+}
+
+// The host's `compiler_impl` hook `name`; invalid if it has none with a body.
+private ecrs.registry.EntityId hookNamed(ref const Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, string name) {
+	const(char[])[2] path = ["compiler_impl", name];
+	return findPath(evaluation, lowering.host, path[]);
+}
+
+// The function whose body `line` is in, through any blocks; invalid at a root.
+private ecrs.registry.EntityId enclosingFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line) {
+	auto store = evaluation.store;
+	ecrs.registry.EntityId at = line;
+	foreach (climb; 0 .. 2 * doir.core.limits.maxNesting + 2) {
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
+		if (parent is null) return ecrs.registry.invalidEntity;
+		at = parent.parent;
+		if (doir.core.types.shapeOf(*store, typeWritten(evaluation, at)) == doir.core.types.Shape.function_) return at;
+	}
+	return ecrs.registry.invalidEntity;
 }
 
 private enum Bound : ubyte {
@@ -531,11 +723,31 @@ private bool within(ref const ecrs.context.Context store, ecrs.registry.EntityId
 	return false;
 }
 
-// The next register no value holds, from the host's classes in the order it declared them; `noRegister` past them.
+// The register of the runtime value `entity` names, through an alias; `noRegister` if it names none.
+private ulong registerFor(ref const Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
+	immutable direct = registerOf(lowering, entity);
+	return direct != noRegister ? direct : registerOf(lowering, doir.core.types.through(*evaluation.store, entity));
+}
+
+// The host's first argument register, where a call's first argument goes; `noRegister` if it declares none.
+private ulong firstArgumentRegister(ref const Lowering lowering, ref doir.core.evaluation.Evaluation evaluation) {
+	foreach (ref class_; fp.dynarray.slice(lowering.classes))
+		if (class_.kind == ClassKind.argument && within(*evaluation.store, class_.site, lowering.host)) return class_.first;
+	return noRegister;
+}
+
+// How many argument registers the host's first argument class has.
+private ulong argumentRegisters(ref const Lowering lowering, ref doir.core.evaluation.Evaluation evaluation) {
+	foreach (ref class_; fp.dynarray.slice(lowering.classes))
+		if (class_.kind == ClassKind.argument && within(*evaluation.store, class_.site, lowering.host) && class_.last >= class_.first) return class_.last - class_.first + 1;
+	return 0;
+}
+
+// The next register no value holds, from the host's classes but its argument registers, in declared order; `noRegister` past them.
 private ulong nextRegister(ref const Lowering lowering, ref doir.core.evaluation.Evaluation evaluation) {
 	ulong skip = lowering.registers;
 	foreach (ref class_; fp.dynarray.slice(lowering.classes)) {
-		if (!within(*evaluation.store, class_.site, lowering.host) || class_.last < class_.first) continue;
+		if (class_.kind == ClassKind.argument || !within(*evaluation.store, class_.site, lowering.host) || class_.last < class_.first) continue;
 		immutable size = class_.last - class_.first + 1;
 		if (skip < size) return class_.first + skip;
 		skip -= size;
@@ -557,7 +769,7 @@ private ulong nextRegister(ref const Lowering lowering, ref doir.core.evaluation
 	immutable host = ecrs.context.addEntity(store), line = ecrs.context.addEntity(store), argument = ecrs.context.addEntity(store), call = ecrs.context.addEntity(store);
 	*ecrs.context.addComponent!(doir.core.components.ast.Parent)(store, call) = doir.core.components.ast.Parent([host]);
 	lowering.host = host;
-	assert(fp.dynarray.pushBack(lowering.classes, Class([call], 1, 20)), "the host declares t0 to t19");
+	assert(fp.dynarray.pushBack(lowering.classes, Class([call], 1, 20, ClassKind.callerSaved)), "the host declares t0 to t19");
 	assert(fp.dynarray.pushBack(lowering.bindings, Binding([argument, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime.init, 7)), "the argument is in t6");
 
 	doir.core.components.semantics.Comptime result;

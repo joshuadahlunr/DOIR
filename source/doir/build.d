@@ -227,7 +227,7 @@ Outcome evaluate(ref Build build) {
 	evaluation.pendingAt = ecrs.registry.invalidEntity;
 	cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, true))(*evaluation, build.subject); // `refused` says if it failed
 	if (!evaluation.refused && evaluation.pendingAt == ecrs.registry.invalidEntity && !reportedError(build) && fp.dynarray.size(build.tower.levels) > build.tower.host)
-		cast(void) doir.lowering.lower(build.lowering, *evaluation, build.subject, build.tower.levels[build.tower.host].root); // what it finds is reported, or pending
+		cast(void) doir.lowering.lower(build.lowering, *evaluation, build.subject, build.tower.levels[build.tower.host].root, standardRoot(build)); // what it finds is reported, or pending
 	if (!gatherDiagnostics(build)) evaluation.refused = true;
 	cast(void) doir.emission.finishContributions(*evaluation, build.emission); // what it finds is reported
 	if (evaluation.refused || build.engine.refused) return Outcome.refused;
@@ -497,6 +497,12 @@ private bool demand(ref Build build, ecrs.registry.EntityId declaration, bool co
 	return evaluated.outcome != doir.semantics.Outcome.failed;
 }
 
+// The root of `std`'s level, or invalid if the build has none.
+private ecrs.registry.EntityId standardRoot(ref const Build build) {
+	if (build.tower.standard >= fp.dynarray.size(build.tower.levels)) return ecrs.registry.invalidEntity;
+	return build.tower.levels[build.tower.standard].root;
+}
+
 // Whether some query reported an error, before `gatherDiagnostics` copies them.
 private bool reportedError(ref Build build) {
 	foreach (ref diagnostic; fp.dynarray.slice(build.semantics.evaluation.diagnostics))
@@ -610,11 +616,12 @@ private extern(C) doir.core.host.HookResult foldBuiltin(void* host, ecrs.registr
 		*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], value, doir.core.components.semantics.ComptimeKind.integer);
 		return doir.core.host.HookResult.done;
 	}
-	if (path == "indicate_return" || path == "assembler.register_for" || path == "assembler.return_register" || path == "assembler.placed_label" || path == "assembler.label_number" || path == "assembler.pin_register" || path == "assembler.share_register")
+	if (path == "indicate_return" || path == "argument_count" || path == "argument" || path == "assembler.register_for" || path == "assembler.return_register" || path == "assembler.placed_label" || path == "assembler.label_number" || path == "assembler.pin_register" || path == "assembler.share_register")
 		return doir.lowering.fold(build.lowering, *evaluation, call, path, given, *result);
 	if (fp.string.startsWith(path, "assembler.") && path != "assembler.bit_order") {
 		// A class call is its first register; lowering gives registers out of the classes (REG-Phys).
-		if (fp.string.endsWith(path, "_registers") && count == 2 && !fp.dynarray.pushBack(build.lowering.classes, doir.lowering.Class([site], given[0].bits, given[1].bits))) return doir.core.host.HookResult.failed;
+		immutable kind = path == "assembler.argument_registers" ? doir.lowering.ClassKind.argument : path == "assembler.callee_saved_registers" ? doir.lowering.ClassKind.calleeSaved : doir.lowering.ClassKind.callerSaved;
+		if (fp.string.endsWith(path, "_registers") && count == 2 && !fp.dynarray.pushBack(build.lowering.classes, doir.lowering.Class([site], given[0].bits, given[1].bits, kind))) return doir.core.host.HookResult.failed;
 		*result = count ? given[0] : doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 0, doir.core.components.semantics.ComptimeKind.integer);
 		return doir.core.host.HookResult.done;
 	}
@@ -914,4 +921,26 @@ version(unittest) {
 	}
 	assert(labels == 2, "two labels are marked in the code");
 	assert(branches == 1, "and one conditional branch reaches one of them");
+}
+
+@system unittest { // a function that survives inlining is emitted once however often it is called, and one that calls itself leaves the build pending (C-Inline, T-Sig)
+	{
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "p.doir", "f_t : type = (a: std.numbers.u64) -> std.numbers.u64\nf : f_t = {\n\t_ : _ = std.return(a)\n}\n"
+			~ "c : std.numbers.u64 = 5\nr : std.numbers.u64 = std.comptime_to_runtime(c)\nx : std.numbers.u64 = f(r)\ny : std.numbers.u64 = f(x)\n_ : _ = std.halt()\n"), "the build opens");
+		assert(evaluate(build) == Outcome.built, "the program builds");
+		assert(fp.dynarray.size(build.lowering.functions) == 1, "f is emitted once");
+		assert(fp.dynarray.size(build.lowering.calls) == 2, "and called twice");
+		assert(doir.lowering.registerOf(build.lowering, entry(build, 4)) != doir.lowering.registerOf(build.lowering, entry(build, 5)), "each call's value has its own register");
+	}
+	{
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "p.doir", "f_t : type = (a: std.numbers.u64) -> std.numbers.u64\nf : f_t = {\n\tb : std.numbers.u64 = f(a)\n\t_ : _ = std.return(b)\n}\n"
+			~ "c : std.numbers.u64 = 5\nr : std.numbers.u64 = std.comptime_to_runtime(c)\nx : std.numbers.u64 = f(r)\n_ : _ = std.halt()\n"), "the build opens");
+		assert(evaluate(build) == Outcome.pending, "recursion waits for saved registers");
+		assert(fp.string.contains(build.semantics.evaluation.pendingReason, "calls itself"), "and says so");
+		assert(artifactsOf(build).length == 0, "nothing is written");
+	}
 }

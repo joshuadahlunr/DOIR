@@ -210,9 +210,8 @@ private struct HookLookup {
 	bool listed;
 }
 
-// The hook `callee` is: a bodyless declaration of std that the host table implements (H-Hook); null otherwise.
+// The hook `callee` is: a std declaration the host table implements, even one a machine gives a body (H-Hook, C-Interpret); null otherwise.
 private HookLookup hookOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee) {
-	if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, callee)) return HookLookup.init;
 	char[256] buffer;
 	const path = pathBelowStd(evaluation, callee, buffer);
 	if (path.length == 0) return HookLookup.init;
@@ -483,6 +482,27 @@ private bool inProgram(ref doir.core.evaluation.Evaluation evaluation, ecrs.regi
 		if (type is null || through(*store, type.type) != doir.core.resolution.builtinNamed(evaluation, "block")) return false;
 	}
 	return false;
+}
+
+/// Whether `declaration` is a line of a function body that lowering runs per call, so not folding where it is declared leaves nothing pending (`C-Inline`, `L-Lower`): only with `evaluation.program` set.
+///
+/// Params:
+///   evaluation = The evaluation state.
+///   declaration = A declaration.
+///
+/// Returns: True if it is folded or lowered per call.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import doir.core.evaluation;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(!isPerCall(evaluation, ecrs.context.addEntity(store)));
+/// ---
+bool isPerCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration) {
+	return evaluation.program != ecrs.registry.invalidEntity && insideBody(evaluation, declaration);
 }
 
 /// Whether the typed call `declaration` holds, which did not fold, runs as code (`C-Call`, `L-Entry`): it is a line of `evaluation.program`'s root or of a block in it, not of a function body, and its callee is never comptime, is std's `block_result`, `return`, `if`, `while` or `for`, or is passed a `Runtime` argument.

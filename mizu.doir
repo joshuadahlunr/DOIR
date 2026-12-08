@@ -65,7 +65,8 @@ export machine : namespace = {
 // Mizu's encoders and the extensions a program may call beyond `std` (`T-Device`); lowering runs the bodies, and the encoders write into `object.code`.
 export mizu : namespace = {
 	// One opcode, as `mizu.serialize.SerializationOpcode` lays it out: the instruction's id, the out, a and b registers, then two bytes of padding.
-	emit_opcode_t : type = (id: compiler.pointer_sized, out: compiler.assembler.register, a: compiler.assembler.register, b: compiler.assembler.register) -> compiler.pointer_sized
+	// Each field takes any integer, so a register a body computes as a number is written as it is.
+	emit_opcode_t : type = (Tout: deduced type, Ta: deduced type, Tb: deduced type, id: compiler.pointer_sized, out: Tout, a: Ta, b: Tb) -> compiler.pointer_sized
 	emit_opcode : emit_opcode_t = {
 		%64 : compiler.pointer_sized = 64
 		%16 : compiler.pointer_sized = 16
@@ -79,7 +80,7 @@ export mizu : namespace = {
 	}
 
 	// An opcode whose a and b fields hold one 32-bit immediate, the low half in a (`mizu.opcode.immediate`).
-	emit_immediate_t : type = (id: compiler.pointer_sized, out: compiler.assembler.register, immediate: compiler.pointer_sized) -> compiler.pointer_sized
+	emit_immediate_t : type = (Tout: deduced type, id: compiler.pointer_sized, out: Tout, immediate: compiler.pointer_sized) -> compiler.pointer_sized
 	emit_immediate : emit_immediate_t = {
 		%64 : compiler.pointer_sized = 64
 		%32 : compiler.pointer_sized = 32
@@ -109,26 +110,60 @@ export compiler_impl : namespace = {
 	// `function` is a declaration handle, not a value: a call site cannot name a label buried in the callee's body (`R-Unqual` walks outward only), so lowering hands over the function itself.
 	frame_t : type = (function: compiler.entity)
 	_ : type = compiler.never_comptime(frame_t)
-	// Frame setup below `function`'s entry label; spills the return address.
-	prologue : frame_t
-	// Teardown below `function`'s exit label; reloads the return address and jumps through it.
-	epilogue : frame_t
+	// Frame setup below `function`'s entry label: saves the return address in the function's own register, since registers are not reused until roadmap.md Phase 9 and so nothing else writes it.
+	prologue : frame_t = {
+		saved : compiler.assembler.register = compiler.assembler.return_register(compiler.entity)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, saved, machine.ra, machine.x0)
+	}
+	// Teardown: jumps back through the saved return address.
+	epilogue : frame_t = {
+		saved : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, function)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.x0, saved, machine.x0)
+	}
 
 	// One move per argument, into the register its position names.
 	// Recursive, since each argument lands in a different register: `i` is the slot as much as the index.
 	pass_arguments_t : type = (call: compiler.entity, i: machine.pointer_sized)
 	_ : type = compiler.never_comptime(pass_arguments_t)
-	pass_arguments : pass_arguments_t
+	pass_arguments : pass_arguments_t = {
+		count : compiler.pointer_sized = compiler.argument_count(call)
+		more : machine.u1 = std.integer.is_less(i, count)
+		pass_one : block = {
+			argument : compiler.entity = compiler.argument(call, i)
+			from : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, argument)
+			first : machine.pointer_sized = 22	// a0
+			slot : machine.pointer_sized = std.integer.add(first, i)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, slot, from, machine.x0)
+			one : machine.pointer_sized = 1
+			next : machine.pointer_sized = std.integer.add(i, one)
+			_ : void = pass_arguments(call, next)
+		}
+		passed : block = {}
+		_ : void = std.if(more, pass_one, passed)
+	}
 
 	// Passes the call's arguments, leaves the return address in the return-address register for the prologue to spill, and jumps to `function`'s entry label.
 	transfer_t : type = (function: compiler.entity, call: compiler.entity)
 	_ : type = compiler.never_comptime(transfer_t)
-	call : transfer_t
+	// The call's own register holds the entry's address for the jump, then the result, copied out of `a0`.
+	call : transfer_t = {
+		zero : machine.pointer_sized = 0
+		_ : void = pass_arguments(call, zero)
+		number : compiler.pointer_sized = compiler.assembler.label_number(function)
+		out : compiler.assembler.register = compiler.assembler.return_register(compiler.pointer_sized)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, out, number)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.ra, out, machine.x0)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, out, machine.a0, machine.x0)
+	}
 
-	// Moves `value` into the return register and jumps to the exit label, so one teardown serves every exit point (`WF-Term`).
+	// Moves `value` into the return register, `a0`, and tears the frame down there: Mizu's teardown is one jump, so each exit point has its own (`WF-Term`).
 	emit_return_t : type = (T: deduced type, value: T, function: compiler.entity)
 	_ : type = compiler.never_comptime(emit_return_t)
-	emit_return : emit_return_t
+	emit_return : emit_return_t = {
+		from : compiler.assembler.register = compiler.assembler.register_for(T, value)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.a0, from, machine.x0)
+		_ : void = epilogue(function)
+	}
 
 	// Bridge hooks (`T-Bridge`), needed only in a build with several targets; each side writes its half.
 	// Emits `function` as an entry point other targets can call.
@@ -150,9 +185,16 @@ export std : namespace = {
 	}
 
 	reinterpret_bits : (Tin: deduced type, in: Tin, Tout: deduced type) -> Tout
-	copy : (T: type, v: T) -> T
+	// A move: Mizu has none, so it adds zero.
+	copy : (T: type, v: T) -> T = {
+		out : compiler.assembler.register = compiler.assembler.return_register(T)
+		from : compiler.assembler.register = compiler.assembler.register_for(T, v)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, out, from, machine.x0)
+	}
 	// Loads the constant into the value's register, a 32-bit immediate at a time (`C-ToRuntime`).
-	comptime_to_runtime : (T: deduced type, v: T) -> T = {
+	comptime_to_runtime_t : type = (T: deduced type, v: T) -> T
+	_ : type = compiler.never_comptime(comptime_to_runtime_t)
+	comptime_to_runtime : comptime_to_runtime_t = {
 		out : compiler.assembler.register = compiler.assembler.return_register(T)
 		%32 : compiler.pointer_sized = 32
 		high : compiler.pointer_sized = compiler.shift_right(v, %32)
@@ -167,23 +209,31 @@ export std : namespace = {
 	return : (T: deduced type, value: T) -> T
 	block_result : (T: deduced type, value: T) -> T
 	// Mizu marks a label with its `label` instruction and finds it by number at run time (`mizu.instructions.core.findLabel`), so a jump needs no offset patched in.
-	place_label : () -> compiler.entity = {
+	place_label_t : type = () -> compiler.entity
+	_ : type = compiler.never_comptime(place_label_t)
+	place_label : place_label_t = {
 		number : compiler.pointer_sized = compiler.assembler.placed_label()
 		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.label, machine.x0, number)
 	}
-	halt : () = {
+	halt_t : type = ()
+	_ : type = compiler.never_comptime(halt_t)
+	halt : halt_t = {
 		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.halt, machine.x0, machine.x0, machine.x0)
 	}
 	jump_relative : (instructions_to_jump: machine.pointer_sized) -> compiler.byte_pointer
 	// The destination's address lands in the jump's own register, which is the value it hands back.
-	jump_to : (destination: compiler.entity) -> compiler.byte_pointer = {
+	jump_to_t : type = (destination: compiler.entity) -> compiler.byte_pointer
+	_ : type = compiler.never_comptime(jump_to_t)
+	jump_to : jump_to_t = {
 		number : compiler.pointer_sized = compiler.assembler.label_number(destination)
 		found : compiler.assembler.register = compiler.assembler.return_register(compiler.byte_pointer)
 		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, found, number)
 		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.x0, found, machine.x0)
 	}
 	jump_relative_if : (condition: machine.u1, instructions_to_jump: machine.pointer_sized) -> compiler.byte_pointer
-	jump_to_if : (condition: machine.u1, destination: compiler.entity) -> compiler.byte_pointer = {
+	jump_to_if_t : type = (condition: machine.u1, destination: compiler.entity) -> compiler.byte_pointer
+	_ : type = compiler.never_comptime(jump_to_if_t)
+	jump_to_if : jump_to_if_t = {
 		number : compiler.pointer_sized = compiler.assembler.label_number(destination)
 		tested : compiler.assembler.register = compiler.assembler.register_for(machine.u1, condition)
 		found : compiler.assembler.register = compiler.assembler.return_register(compiler.byte_pointer)

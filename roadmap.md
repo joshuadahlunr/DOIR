@@ -385,7 +385,7 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
     Phase 15 extends it to the full `T-Legal` verifier.
   - The comptime-aware LSP features Phase 3 deferred: hover with deduced types, and references and rename over the `std.meta` entity queries.
     Hover at a position reads the comptime state at that position (`L-Freeze`).
-- **Where it stands (2026-12-08):** 7a, the tower, done; 7b, the incremental bridge, done but for commits of a build's files through `doir.source`; 7c, the Mizu backend, rebuilt rather than ported, has its first three slices; 7d (Mizu as the comptime host) and 7e (comptime-aware LSP) remain.
+- **Where it stands (2026-12-08):** 7a, the tower, done; 7b, the incremental bridge, done but for commits of a build's files through `doir.source`; 7c, the Mizu backend, rebuilt rather than ported, has its first four slices; 7d (Mizu as the comptime host) and 7e (comptime-aware LSP) remain.
   A build is now the builtin block, the backends file (`reference/backends.doir`, a `backends…` case, or the one a `// backends:` line names), `standard.doir` and the file it is for, in one store.
   `doir.tower` reads the tower from them before anything is evaluated (`L-Scan`): every `make`, `this_file`, `lower_to`, `check`, `bind_pass` and `set_host` at level scope, its arguments resolved by name across the files, then the implicit edges, cycles, ranks, two ways down, `L-Mono`, the host, and each target `std` sits over checked against `sig(std)` (`T-Sig`) and for a second pasted operating system or format (`OS-Target`).
   A build with no target gets the default backend, the prototype machine freestanding with the flat format, read as `reference/default_backend.doir` (`T-Value`).
@@ -417,7 +417,13 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
   `mizu.doir` has `place_label`, `jump_to`, `jump_to_if`, and `if` and `while` for blocks that hand back nothing; DOIRcore treats a block declaration as decided, and lowers the program's `if`, `while`, `for` and block terminators.
   `tests/mizu/branches.doir` checks a runtime and a comptime `if`, a forward jump, a loop left by a jump and a loop never entered.
   A block handing a value back through `if`, and a loop counting in memory, wait for memory (slice 5).
-  Next: calls of functions that survive inlining (slice 4).
+  7c's fourth slice: calls.
+  A function the program or a library declares, not always-inline and with nothing deduced, survives inlining (`C-Inline`): each call runs the host's `compiler_impl.call`, which `pass_arguments` (recursive, its slot computed at comptime through `compiler.argument_count` and `argument`) fills, and the function is queued and emitted once after the program's lines: its entry label, `prologue`, its parameters copied out of the argument registers with the host's `std.copy`, its body, where its own `std.return` is `emit_return`, and an `epilogue` if it runs off its end.
+  Mizu saves the return address in a register of the function's own (registers are not reused until Phase 9), passes arguments in `a0`… and returns in `a0`, and tears down at each return; the naive allocator never gives out the argument registers.
+  A function that reaches itself through calls leaves the build pending until Phase 9 saves registers, and a return inside a runtime branch of an inlined function is pending until inlining builds a join.
+  DOIRcore decides a function definition by resolution and leaves a line of a function body to be run per call (`isPerCall`), and a host hook now runs a std primitive even where a machine gives it a body (`C-Interpret`), so Mizu's integer bodies fold at comptime with the host's semantics; `mizu.doir`'s emitting primitives carry `std`'s `never_comptime`, and its encoders take any integer for each field.
+  `tests/mizu/calls.doir` checks calls, a call inside a called function, and returns from a runtime branch.
+  Next: memory and floats (slice 5).
 - **Verification:** `standard.doir` loads over the mizu level; fold compile-time expressions; a comptime loop that never ends, and one that allocates without freeing, each stop with their `IL-` diagnostic, and accept cases at each limit's minimum compile (`IL-Limit`); after lowering, every Level 1 entity's `Lowered` relation holds the target, still answers queries, and is read by no level-0 rewrite or emission; editing a machine-level constant re-runs only the `std` queries that read it; hovering a type on a line above a modifier applied to it shows the type unmodified.
 
 ### Phase 8: Core Lowering and the Native Backend
