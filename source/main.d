@@ -141,7 +141,7 @@ private bool checkBuild(const(char)* path, const(char)[] text, doir.build.Role r
 		case doir.build.Outcome.built: return !fp.io.print(path, ": ok\n").isNull;
 		case doir.build.Outcome.pending:
 			cast(void) fp.io.print(path, ": pending\n"); // best effort
-			cast(void) printLine("  ", build.evaluation.pendingReason, doir.build.locate(build, build.evaluation.pendingAt), doir.build.pendingHint); // best effort
+			cast(void) printLine("  ", build.semantics.evaluation.pendingReason, doir.build.locate(build, build.semantics.evaluation.pendingAt), doir.build.pendingHint); // best effort
 			return true;
 		case doir.build.Outcome.refused:
 			cast(void) fp.io.print(path, ": FAIL\n  out of memory building the file\n"); // failing either way
@@ -149,7 +149,7 @@ private bool checkBuild(const(char)* path, const(char)[] text, doir.build.Role r
 		case doir.build.Outcome.failed: break;
 	}
 	cast(void) fp.io.print(path, ": FAIL\n"); // failing either way
-	foreach (ref diagnostic; fp.dynarray.slice(build.evaluation.diagnostics)) {
+	foreach (ref diagnostic; fp.dynarray.slice(build.semantics.evaluation.diagnostics)) {
 		cast(void) printLine("  ", fp.string.slice(diagnostic.message), doir.build.locate(build, diagnostic.subject), fp.string.slice(diagnostic.hint), fp.string.slice(path)); // best effort
 		foreach (ref annotation; fp.dynarray.slice(diagnostic.annotations)) cast(void) printLine("    ", fp.string.slice(annotation.message), doir.build.locate(build, annotation.target), null, fp.string.slice(path)); // best effort
 	}
@@ -273,28 +273,48 @@ private bool commitFile(ref doir.query.QueryEngine engine, ref doir.core.strings
 		&& doir.source.commit(engine, strings, file, fp.string.slice(text)) != fp.pointer.allocationRefused;
 }
 
-// Builds each file as its own program, writing their files only if all succeed and `writing` (O-Artifact).
-// False only on refusal.
-private bool buildAll(doir.build.Build[] builds, const(char*)[] paths, const(fp.string.String)[] texts, ref const Inputs inputs, bool writing, doir.build.Prelude prelude, ref diagnose.Manager manager) {
+// bounded: the files named on the command line
+// Builds each file from `at` on, a stack frame each, since the heap cannot align a build; writes and prints in the last (O-Artifact).
+private int buildAll(size_t at, bool built, doir.build.Build*[] builds, const(char*)[] paths, const(fp.string.String)[] texts, ref const Inputs inputs, bool writing, doir.build.Prelude prelude, ref diagnose.Manager manager) {
 	assert(builds.length == paths.length, "one build per file");
 	assert(texts.length == paths.length, "every file was read");
 
-	bool built = true;
-	foreach (i, ref build; builds) {
-		if (!doir.build.open(build, prelude, fp.string.slice(paths[i]), fp.string.slice(texts[i]), doir.build.Role.program, fp.dynarray.slice(inputs.defines))) return false;
+	if (at < builds.length) {
+		doir.build.Build build;
+		scope(exit) doir.build.free(build);
+		builds[at] = &build;
+		if (!doir.build.open(build, prelude, fp.string.slice(paths[at]), fp.string.slice(texts[at]), doir.build.Role.program, fp.dynarray.slice(inputs.defines))) return outOfMemory();
 		immutable outcome = doir.build.evaluate(build);
-		if (outcome == doir.build.Outcome.refused || !doir.build.report(build, manager)) return false;
-		built &= outcome == doir.build.Outcome.built;
+		if (outcome == doir.build.Outcome.refused || !doir.build.report(build, manager)) return outOfMemory();
+		return buildAll(at + 1, built && outcome == doir.build.Outcome.built, builds, paths, texts, inputs, writing, prelude, manager);
 	}
-	if (!built || !writing) return true;
+	if (built && writing && !writeAll(builds, manager)) return outOfMemory();
+	return printAll(manager);
+}
+
+// Writes every build's files, removing them all if one cannot be written; false only on refusal.
+private bool writeAll(const(doir.build.Build*)[] builds, ref diagnose.Manager manager) {
 	if (!doir.build.reportSharedPaths(builds, manager)) return diagnose.hasErrors(manager);
-	foreach (i, ref build; builds) {
-		immutable written = doir.build.writeArtifacts(build, ".");
+	foreach (i, build; builds) {
+		immutable written = doir.build.writeArtifacts(*build, ".");
 		if (written.failed == fp.pointer.notFound) continue;
-		foreach (ref earlier; builds[0 .. i]) cast(void) doir.build.removeArtifacts(earlier, "."); // best effort; the build already failed
-		return reportUnwritable(manager, ".", doir.build.artifactsOf(build)[written.failed]);
+		foreach (earlier; builds[0 .. i]) cast(void) doir.build.removeArtifacts(*earlier, "."); // best effort; the build already failed
+		return reportUnwritable(manager, ".", doir.build.artifactsOf(*build)[written.failed]);
 	}
 	return true;
+}
+
+// Says that building ran out of memory; the exit code.
+private int outOfMemory() {
+	cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory building\n"); // failing either way
+	return 1;
+}
+
+// Prints every diagnostic; the exit code, 1 if one is an error or printing failed.
+private int printAll(ref diagnose.Manager manager) {
+	immutable printed = diagnose.printAll(manager, fp.io.Console.error);
+	if (printed && !diagnose.hasErrors(manager)) return 0;
+	return 1;
 }
 
 // Reports that `artifact` cannot be written under `output`; false if that report was refused.
@@ -317,11 +337,6 @@ private fp.string.String preludeOf(const(char)[] executable) {
 	if (fp.string.concatenate(directory, executable[0 .. end]) && fp.string.concatenate(directory, "../")) return directory;
 	fp.string.free(directory);
 	return fp.string.String.init;
-}
-
-private void freeBuilds(ref doir.build.Build* builds) {
-	foreach (ref build; fp.pointer.slice(builds)) doir.build.free(build);
-	fp.pointer.free(builds);
 }
 
 /// Parses the files named on the command line; see the module documentation for the modes.
@@ -396,17 +411,9 @@ private int compile(int argc, char** argv, int first, bool printing, bool writin
 		return 1;
 	}
 	if (!checkAndPrint(engine, strings, fp.dynarray.slice(files), printing)) return 1;
-	// The builds outlive the printing below, which borrows their texts.
-	doir.build.Build* builds = null;
-	scope(exit) freeBuilds(builds);
-	if (!printing && !diagnose.hasErrors(manager) && fp.dynarray.size(inputs.paths) != 0) {
-		builds = fp.pointer.allocate!(doir.build.Build)(fp.dynarray.size(inputs.paths));
-		if (builds is null || !buildAll(fp.pointer.slice(builds), fp.dynarray.slice(inputs.paths), fp.dynarray.slice(texts), inputs, writing, prelude, manager)) {
-			cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory building\n"); // failing either way
-			return 1;
-		}
-	}
-	immutable printed = diagnose.printAll(manager, fp.io.Console.error);
-	if (printed && !diagnose.hasErrors(manager)) return 0;
-	return 1;
+	if (printing || diagnose.hasErrors(manager) || fp.dynarray.size(inputs.paths) == 0) return printAll(manager);
+	auto builds = fp.pointer.allocate!(doir.build.Build*)(fp.dynarray.size(inputs.paths));
+	scope(exit) fp.pointer.free(builds);
+	if (builds is null) return outOfMemory();
+	return buildAll(0, true, fp.pointer.slice(builds), fp.dynarray.slice(inputs.paths), fp.dynarray.slice(texts), inputs, writing, prelude, manager);
 }

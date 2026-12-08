@@ -40,11 +40,13 @@ static import doir.core.folding;
 static import doir.core.profile;
 static import doir.core.semantics;
 static import doir.core.types;
+static import doir.effects;
 static import doir.query;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
 static import fp.dynarray;
+static import fp.pointer;
 static import fp.string;
 static import std.algorithm.mutation;
 static import std.typecons;
@@ -65,6 +67,7 @@ struct Semantics {
 	doir.core.evaluation.Evaluation evaluation; /// Over the engine's store, under the full profile; owned.
 	doir.query.QueryEngine* engine; /// The engine, borrowed.
 	doir.query.Revision revision; /// The revision the evaluation's layout memo was made in.
+	ulong frozen; /// Which levels are frozen (`L-Freeze`), a bit per level index of the evaluation.
 }
 
 /// How a declaration's evaluation went.
@@ -74,8 +77,9 @@ enum Outcome : ubyte {
 	pending, /// It needs what the full compiler does not do yet, said by `Evaluated.reason`.
 }
 
-/// The value of `Evaluate`: how the evaluation went, and why it is pending if it is.
+/// The value of `Evaluate`: how the evaluation went, and why and where it is pending if it is.
 struct Evaluated {
+	mixin ecrs.relation.Relates!"at"; /// The call it is pending at, or `invalidEntity`.
 	Outcome outcome; /// How it went.
 	string reason; /// Why it is pending, a static string; empty otherwise.
 }
@@ -135,6 +139,102 @@ void free(ref Semantics semantics) {
 	if (semantics.engine !is null && semantics.engine.semantics is &semantics) semantics.engine.semantics = null;
 	semantics.engine = null;
 	doir.core.evaluation.free(semantics.evaluation);
+}
+
+
+// --- freezing ----------------------------------------------------------------
+
+/// `freeze_level`: once level `level`'s comptime has run, folds its effect logs into the components readers in other levels read by entity alone (`L-Freeze`, `doir.effects.freezeLevel`), and marks it frozen.
+/// It is an input commit, not a query: it starts a revision, and marks an entity changed only where a folded value differs from the last freeze, so early cutoff reaches across levels.
+/// Returns false on a refused allocation, leaving the level unfrozen.
+///
+/// Params:
+///   semantics = Attached semantics, with no query running.
+///   level = The level's index in the evaluation, below `doir.core.evaluation.maxTowerLevels`.
+///
+/// Returns: True on success, or false on allocation refusal.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import doir.query;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// Semantics semantics;
+/// scope(exit) free(semantics);
+/// immutable ecrs.registry.EntityId[1] levels = [ecrs.context.addEntity(store)];
+/// assert(attach(semantics, engine, levels[]));
+/// assert(freezeLevel(semantics, 0));
+/// assert(isFrozen(semantics, 0));
+/// ---
+bool freezeLevel(ref Semantics semantics, size_t level) {
+	assert(level < fp.dynarray.size(semantics.evaluation.levels), "freezing a level the evaluation does not have");
+	assert(doir.query.currentQuery(*semantics.engine) == ecrs.registry.invalidEntity, "freezing a level inside a query");
+
+	doir.query.beginRevision(*semantics.engine);
+	if (!doir.effects.freezeLevel(*semantics.engine, semantics.evaluation.levels[level])) return false;
+	semantics.frozen |= 1UL << level;
+	return true;
+}
+
+/// Whether level `level` is frozen: its comptime has run and no edit has reached it since (`L-Freeze`).
+///
+/// Params:
+///   semantics = Semantics.
+///   level = A level's index.
+///
+/// Returns: True if it is frozen.
+/// Examples:
+/// ---
+/// Semantics semantics;
+/// assert(!isFrozen(semantics, 0));
+/// ---
+bool isFrozen(ref const Semantics semantics, size_t level) {
+	return level < doir.core.evaluation.maxTowerLevels && (semantics.frozen & (1UL << level)) != 0;
+}
+
+/// Unfreezes the level rooted at `root`, which an edit reached, and every level above it, those that see it through any chain of levels (`L-Freeze`); a flag per level, walking no dependency edge.
+/// A root that is no level unfreezes nothing.
+///
+/// Params:
+///   semantics = Attached semantics.
+///   root = The root of the level the edit changed.
+/// Examples:
+/// ---
+/// static import doir.query;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// Semantics semantics;
+/// scope(exit) free(semantics);
+/// immutable ecrs.registry.EntityId[2] levels = [ecrs.context.addEntity(store), ecrs.context.addEntity(store)];
+/// assert(attach(semantics, engine, levels[]));
+/// assert(freezeLevel(semantics, 1));
+/// assert(freezeLevel(semantics, 0));
+/// unfreeze(semantics, levels[1]);
+/// assert(!isFrozen(semantics, 0));
+/// assert(!isFrozen(semantics, 1));
+/// ---
+void unfreeze(ref Semantics semantics, ecrs.registry.EntityId root) {
+	immutable edited = doir.core.evaluation.levelOf(semantics.evaluation, root);
+	if (edited == fp.pointer.notFound || edited >= doir.core.evaluation.maxTowerLevels) return;
+	ulong reached = 1UL << edited;
+	immutable count = fp.dynarray.size(semantics.evaluation.levels);
+	// A level above one reached is reached; each round adds at least one level or ends.
+	foreach (round; 0 .. count) {
+		immutable before = reached;
+		foreach (from; 0 .. count)
+			foreach (to; 0 .. count)
+				if ((reached & (1UL << to)) && doir.core.evaluation.sees(semantics.evaluation, from, to)) reached |= 1UL << from;
+		if (reached == before) break;
+	}
+	semantics.frozen &= ~reached;
+	assert(!isFrozen(semantics, edited), "the edited level stays frozen");
 }
 
 
@@ -268,8 +368,8 @@ private Evaluated evaluateOwned(ref Semantics semantics, ecrs.registry.EntityId 
 	evaluation.pendingAt = ecrs.registry.invalidEntity;
 	immutable answered = doir.core.semantics.evaluate(*evaluation, declaration, &reads);
 
-	Evaluated result = Evaluated(answered ? Outcome.answered : Outcome.failed);
-	if (evaluation.pendingAt != ecrs.registry.invalidEntity) result = Evaluated(Outcome.pending, evaluation.pendingReason);
+	Evaluated result = Evaluated([ecrs.registry.invalidEntity], answered ? Outcome.answered : Outcome.failed);
+	if (evaluation.pendingAt != ecrs.registry.invalidEntity) result = Evaluated([evaluation.pendingAt], Outcome.pending, evaluation.pendingReason);
 	// What it wrote is recorded even when it failed, so a re-run strips it.
 	foreach (ref item; fp.dynarray.slice(writes.items))
 		if (!doir.query.recordOutput(*engine, doir.components.query.Output(item.component, item.strip, item.hash, [item.entity]), doir.query.OutputUniqueness.shared_)) return result;
@@ -464,4 +564,24 @@ version(unittest) {
 			assert(fp.string.slice(warm) == fp.string.slice(fresh), "incremental equals cold");
 		}
 	}
+}
+
+@system unittest { // freezing is per level; an edit of the library unfreezes it and the program above it, not the builtin block beneath (L-Freeze)
+	Fixture fixture;
+	setUp(fixture, libraryText, programText);
+	scope(exit) tearDown(fixture);
+	fp.string.free(describe(fixture));
+	foreach_reverse (level; 0 .. 3) assert(freezeLevel(fixture.semantics, level), "each level freezes, the lowest first");
+	foreach (level; 0 .. 3) assert(isFrozen(fixture.semantics, level), "every level is frozen");
+	commit(fixture, libraryText, programText);
+	unfreeze(fixture.semantics, doir.source.rootOf(fixture.engine, fixture.files[1]));
+	assert(!isFrozen(fixture.semantics, 1), "the edited library is not frozen");
+	assert(!isFrozen(fixture.semantics, 0), "nor the program above it");
+	assert(isFrozen(fixture.semantics, 2), "the builtin block beneath it stays frozen");
+	unfreeze(fixture.semantics, ecrs.context.addEntity(fixture.store));
+	assert(isFrozen(fixture.semantics, 2), "an entity that is no level unfreezes nothing");
+	assert(freezeLevel(fixture.semantics, 1), "the library re-freezes after the edit");
+	assert(freezeLevel(fixture.semantics, 0), "and the program");
+	fp.string.free(describe(fixture));
+	assert(isFrozen(fixture.semantics, 0), "answers read after the freeze leave it frozen");
 }

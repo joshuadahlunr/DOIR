@@ -45,7 +45,8 @@ Three reference codebases guide implementation (`rustc-architecture.md` summariz
 
 Entrypoint is `source/main.d`: `doir [-D"declaration"]... file.doir...` checks and builds each file (`doir.build`), `doir check` does so writing nothing, and `doir lsp` serves the language server; the test tools use the hidden modes `--corpus [--build]`, `--syntax`, `--print` and `--bench`.
 Keep the command line minimal: configuration belongs in the build's DOIR source, and the only outside input is a `-D` declaration, appended to the builtin block (`doir.core.paste.appendText`) so every level sees it; never add a user-facing option.
-`source/doir/build.d` is a build (`roadmap.md` Phases 6 and 7): the builtin block, the backends file, `standard.doir` and the file the build is for, read from the checkout above `bin/`, evaluated by DOIRcore under the full profile, with the bodyless `compiler` builtins folded through its `builtinHook`.
+`source/doir/build.d` is a build (`roadmap.md` Phases 6 and 7): the builtin block, the backends file, `standard.doir` and the file the build is for, read from the checkout above `bin/`, evaluated by DOIRcore under the full profile, one `doir.semantics.Evaluate` query per declaration, with the bodyless `compiler` builtins folded through its `builtinHook`.
+`source/doir/semantics.d` runs the core inside the query engine: its read log becomes `Reads`, its writes `Outputs`, and `freezeLevel`/`unfreeze` are `freeze_level` (`L-Freeze`).
 `source/doir/tower.d` reads the build's tower from source before evaluation (`L-Scan`), and `source/doir/emission.d` folds the output builtins.
 `--corpus --build` builds a `backends…` case, or a file that lowers a level onto builtin, as the build's backends file.
 `reference/compiler.doir` is built into `bin/doir` through dub's `stringImportPaths`, so edit it there and rebuild.

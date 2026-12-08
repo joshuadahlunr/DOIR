@@ -40,6 +40,7 @@ static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
 static import fp.dynarray;
+static import fp.hashtable;
 static import fp.pointer;
 static import fp.string;
 
@@ -236,6 +237,7 @@ bool finishTower(ref Tower tower, ref doir.core.evaluation.Evaluation evaluation
 		return doir.core.evaluation.report(evaluation, tower.levels[1].root, diagnose.Kind.error, "L-Tower: this build has more levels than the compiler can rank", "join some of the build's levels, or split the build");
 	}
 	auto scan = Scan(&tower, &evaluation, tower.levels[0].root, null, evaluation.store, evaluation.strings);
+	scope(exit) fp.hashtable.free(scan.holding);
 	return scan.pastes() && scan.implicitEdges() && scan.cycles() && (tower.failed || (scan.ranks() && scan.waysDown() && scan.upward() && scan.chooseHost() && scan.checkBindings() && scan.signatures()));
 }
 
@@ -388,6 +390,23 @@ private struct Scan {
 	const(ecrs.registry.EntityId)[] files;
 	ecrs.context.Context* store; // The evaluation's.
 	doir.core.strings.Strings* strings; // The evaluation's.
+	fp.hashtable.HashTable!Holding holding; // Which levels declare each name at their root, made on first use; owned.
+}
+
+// The levels that declare `name` at their root, a bit per level index.
+private struct Holding {
+	doir.core.strings.StringId name;
+	ulong levels;
+}
+
+private struct ByHoldingName {
+	alias Slot = Holding;
+	alias Key = doir.core.strings.StringId;
+
+	@nogc nothrow:
+	ref const(Key) keyOf(return ref const Slot slot) const { return slot.name; }
+	size_t hash(ref const Key key) const { return key.value * 0x9e37_79b9_7f4a_7c15UL; }
+	bool equal(ref const Key first, ref const Key second) const { return first == second; }
 }
 
 private bool fail(ref Scan scan, ecrs.registry.EntityId subject, const(char)[] message, const(char)[] hint, const(doir.core.diagnostics.Related)[] related = null) {
@@ -779,8 +798,34 @@ private ulong reach(ref Scan scan, size_t index) {
 	return seen;
 }
 
-// The levels holding a declaration named `segment` at their root, the builtin block included.
+// The levels holding a declaration named `segment` at their root, the builtin block included, through an index made on first use.
 private ulong holders(ref Scan scan, doir.core.strings.StringId segment) {
+	if (scan.holding.isNull && !scan.indexHolders()) return scan.holdersByWalking(segment);
+	auto found = fp.hashtable.find(ByHoldingName(), scan.holding, segment);
+	return found is null ? 0 : found.levels;
+}
+
+// Indexes the names each level declares at its root; false on refusal, leaving no index.
+private bool indexHolders(ref Scan scan) {
+	auto made = fp.hashtable.create!Holding();
+	if (made.isNull) return false;
+	foreach (i, ref level; fp.dynarray.slice(scan.tower.levels))
+		foreach (child; scan.childrenOf(level.root)) {
+			immutable name = scan.nameOf(child);
+			if (name == doir.core.strings.unnamed) continue;
+			auto slot = fp.hashtable.find(ByHoldingName(), made, name);
+			if (slot is null) slot = fp.hashtable.insert(ByHoldingName(), made, Holding(name, 0));
+			if (slot is null) {
+				fp.hashtable.free(made);
+				return false;
+			}
+			slot.levels |= 1UL << i;
+		}
+	scan.holding = made;
+	return true;
+}
+
+private ulong holdersByWalking(ref Scan scan, doir.core.strings.StringId segment) {
 	ulong found = 0;
 	foreach (i, ref level; fp.dynarray.slice(scan.tower.levels))
 		foreach (child; scan.childrenOf(level.root))
