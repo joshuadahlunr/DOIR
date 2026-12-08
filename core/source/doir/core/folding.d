@@ -115,7 +115,18 @@ std.typecons.Nullable!(doir.core.components.semantics.Comptime) valueOf(ref doir
 	// A function, a namespace or a block is named as the binding it is (C-FnType).
 	auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, target);
 	if (type !is null && doir.core.types.shapeOf(*store, through(*store, type.type)) == doir.core.types.Shape.function_) return typeof(return)(doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.entity));
+	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, target);
+	if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Namespace) != 0) return typeof(return)(doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.entity));
+	// `compiler.levels.builtin` is the builtin block as a level (L-Tower, T-Value).
+	if (isBuiltinLevel(evaluation, target)) return typeof(return)(doir.core.components.semantics.Comptime([fp.dynarray.slice(evaluation.levels)[$ - 1]], 0, doir.core.components.semantics.ComptimeKind.entity));
 	return typeof(return).init;
+}
+
+// Whether `entity` is the builtin block's valueless `levels.builtin`.
+private bool isBuiltinLevel(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
+	if (fp.dynarray.size(evaluation.levels) == 0 || ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, entity)) return false;
+	char[128] buffer;
+	return doir.core.profile.builtinPath(evaluation, entity, buffer) == "levels.builtin";
 }
 
 // The value `e` has in `frame`, an inlined body's bindings, before the value it has anywhere.

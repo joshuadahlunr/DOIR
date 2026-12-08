@@ -247,12 +247,29 @@ private void reportAbsent(ref doir.core.evaluation.Evaluation evaluation, ecrs.r
 	scope(exit) fp.string.free(message);
 	immutable target = ecrs.context.getComponent!(doir.core.components.ast.LookupAlias)(*evaluation.store, alias_).name;
 	const spelled = evaluation.strings is null ? "its target" : doir.core.strings.text(*evaluation.strings, target);
-	if (!fp.string.concatenate(message, "A-Res: this uses an alias of `") || !fp.string.concatenate(message, spelled) || !fp.string.concatenate(message, "`, which no declaration visible from the alias declares")) {
+	immutable optional = isOptionalFeature(spelled);
+	immutable written = optional
+		? fp.string.concatenate(message, "T-Optional: this uses an alias of `") && fp.string.concatenate(message, spelled) && fp.string.concatenate(message, "`, an optional feature the target does not provide")
+		: fp.string.concatenate(message, "A-Res: this uses an alias of `") && fp.string.concatenate(message, spelled) && fp.string.concatenate(message, "`, which no declaration visible from the alias declares");
+	if (!written) {
 		evaluation.refused = true;
 		return;
 	}
 	immutable doir.core.diagnostics.Related[1] at = [doir.core.diagnostics.Related([alias_], "the alias is declared here, naming what does not exist")];
-	cast(void) doir.core.evaluation.report(evaluation, subject, diagnose.Kind.error, fp.string.slice(message), absentHint, subject == alias_ ? null : at[]); // a refusal sets `refused`
+	cast(void) doir.core.evaluation.report(evaluation, subject, diagnose.Kind.error, fp.string.slice(message), optional ? optionalHint : absentHint, subject == alias_ ? null : at[]); // a refusal sets `refused`
+}
+
+/// How to fix a use of an optional feature the target lacks (`T-Optional`).
+enum optionalHint = "ask first with std.numbers.integer_available or float_available and put the use in the branch that runs when it is there, or build for a target that provides it";
+
+/// The machine names a target may leave out (`T-Optional`): `opt(std)`, every width but those `T-Sig` requires.
+static immutable string[9] optionalFeatures = ["machine.u16", "machine.u32", "machine.u64", "machine.i8", "machine.i16", "machine.i32", "machine.i64", "machine.f32", "machine.f64"];
+
+// Whether `path` names an optional machine feature (T-Optional).
+private bool isOptionalFeature(const(char)[] path) {
+	foreach (feature; optionalFeatures)
+		if (path == feature) return true;
+	return false;
 }
 
 // bounded: `IL-Chain`, through `doir.core.evaluation.begin`
@@ -389,6 +406,7 @@ private Found lookupFirst(ref doir.core.evaluation.Evaluation evaluation, ecrs.r
 	immutable level = doir.core.evaluation.levelOf(evaluation, at);
 	auto levels = fp.dynarray.slice(evaluation.levels);
 	foreach (j; (level == fp.pointer.notFound ? 0 : level + 1) .. levels.length) {
+		if (level != fp.pointer.notFound && !doir.core.evaluation.sees(evaluation, level, j)) continue;
 		foreach (entity; namedIn(evaluation, levels[j], name)) {
 			if (j + 1 == levels.length) return found(entity);
 			// A lower level's root is seen only through its namespaces (R-Unqual).
@@ -399,15 +417,31 @@ private Found lookupFirst(ref doir.core.evaluation.Evaluation evaluation, ecrs.r
 	return Found([ecrs.registry.invalidEntity], importsOnTheWay(evaluation, from) ? Outcome.pending : Outcome.missing);
 }
 
+// How many namespaces one merged namespace may be written as (R-Merge); more are not searched.
+private enum size_t maxMerged = 32;
+
+// `entity` and every namespace it merges with (R-Merge), including those of its name in any block its parent merges with: `std.integer` in two `std` blocks.
+// bounded: maxMerged entries, and the nesting of namespaces, each step one block outward
+private const(ecrs.registry.EntityId)[] mergedGroup(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, ref ecrs.registry.EntityId[maxMerged] buffer) {
+	auto store = evaluation.store;
+	auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, entity);
+	immutable name = nameOf(*store, entity);
+	buffer[0] = entity;
+	if (!isNamespace(*store, entity) || parent is null || name == doir.core.strings.unnamed) return buffer[0 .. 1];
+	ecrs.registry.EntityId[maxMerged] parents;
+	size_t count = 0;
+	foreach (block; mergedGroup(evaluation, parent.parent, parents))
+		foreach (candidate; namedIn(evaluation, block, name))
+			if (count < buffer.length && isNamespace(*store, candidate)) buffer[count++] = candidate;
+	if (count == 0) buffer[count++] = entity;
+	return buffer[0 .. count];
+}
+
 // Member named `name` of `e`: searches merged namespaces of `e`'s name (R-Merge) or `e`'s target (R-Qual).
 private Found member(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, ecrs.registry.EntityId from, doir.core.strings.StringId name, doir.core.evaluation.ReadLog* log) {
 	auto store = evaluation.store;
-	auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, entity);
-	immutable merged = isNamespace(*store, entity) && parent !is null && nameOf(*store, entity) != doir.core.strings.unnamed;
-	ecrs.registry.EntityId[1] alone = [entity];
-	const(ecrs.registry.EntityId)[] group = merged ? namedIn(evaluation, parent.parent, nameOf(*store, entity)) : alone[];
-	foreach (groupEntry; group) {
-		if (merged && !isNamespace(*store, groupEntry)) continue;
+	ecrs.registry.EntityId[maxMerged] buffer;
+	foreach (groupEntry; mergedGroup(evaluation, entity, buffer)) {
 		auto through = alpha(evaluation, groupEntry, from, log);
 		if (through.outcome != Outcome.found) return through;
 		auto named = namedIn(evaluation, through.entity, name);
@@ -873,6 +907,36 @@ version(unittest) {
 	assert(!resolveDeclaration(fixture.evaluation, at(fixture, fixture.root, 7), null), "a cycle is reported once");
 	assert(fp.dynarray.size(fixture.evaluation.diagnostics) == 2, "a cycle is reported once");
 
+}
+
+@system unittest { // a namespace nested in merged namespaces merges too, and a level sees only the levels setBelow leaves it (R-Merge, R-Unqual, L-Tower)
+	static immutable string[2] lowerLevels = ["beside : namespace = {\n\tk : type = {}\n}\n", "type : type = {}\nnamespace : type = {}\n"];
+	Fixture fixture;
+	setUp(fixture, "s : namespace = {\n\tinner : namespace = {\n\t\ta : type = {}\n\t}\n}\ns : namespace = {\n\tinner : namespace = {\n\t\tb : type = {}\n\t}\n}\nuse_a : s.inner.a\nuse_b : s.inner.b\nnear : beside.k\n", lowerLevels[]);
+	scope(exit) tearDown(fixture);
+	immutable first = at(fixture, fixture.root, 0, 0, 0), second = at(fixture, fixture.root, 1, 0, 0);
+	assert(resolveDeclaration(fixture.evaluation, at(fixture, fixture.root, 2), null), "a path into the first block resolves");
+	assert(typeOf(fixture, at(fixture, fixture.root, 2)) == first, "to the first block's member");
+	assert(resolveDeclaration(fixture.evaluation, at(fixture, fixture.root, 3), null), "a path into the second block's nested namespace resolves");
+	assert(typeOf(fixture, at(fixture, fixture.root, 3)) == second, "through the merged `inner`");
+	assert(resolveDeclaration(fixture.evaluation, at(fixture, fixture.root, 4), null), "a level sees every level after it by default");
+
+	assert(doir.core.evaluation.setBelow(fixture.evaluation, 0, 1UL << 2), "the program sees only the builtin level");
+	immutable beside = doir.core.strings.intern(fixture.strings, "beside");
+	assert(lookup(fixture.evaluation, fixture.root, beside, null).outcome == Outcome.missing, "a level setBelow leaves out is not searched");
+}
+
+@system unittest { // a use of an alias of an optional machine feature the target lacks is a T-Optional error at the use (T-Optional)
+	Fixture fixture;
+	setUp(fixture, "machine : namespace = {\n\tu8 : type = {}\n}\nf32 : alias = machine.f32\nhalf : f32\n");
+	scope(exit) tearDown(fixture);
+	assert(resolveDeclaration(fixture.evaluation, at(fixture, fixture.root, 1), null), "declaring the alias is well formed");
+	assert(fp.dynarray.size(fixture.evaluation.diagnostics) == 0, "and reports nothing");
+	assert(!resolveDeclaration(fixture.evaluation, at(fixture, fixture.root, 2), null), "using it fails");
+	auto absent = fixture.evaluation.diagnostics[0];
+	assert(fp.string.startsWith(fp.string.slice(absent.message), "T-Optional: this uses an alias of `machine.f32`"), "naming the optional feature");
+	assert(fp.string.slice(absent.hint) == optionalHint, "with a hint to ask first");
+	assert(absent.subject == at(fixture, fixture.root, 2), "at the use");
 }
 
 @system unittest { // reports: an unknown name, a missing later segment, another function's parameter, a name declared twice, merged members declared twice

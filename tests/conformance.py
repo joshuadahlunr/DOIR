@@ -124,7 +124,8 @@ def main():
 		passed = status == "ok"
 		text = "\n".join(lines)
 		if case in support:
-			if status not in ("ok", "pending"):
+			# A support file is part of the builds that name it, not a build of its own, so it only has to parse.
+			if status not in ("ok", "pending") and "syntax error" in text:
 				failures.append(f"FAIL support/{case.name}\n{text}")
 			continue
 		tag, name, expectation, _ = parsed[case]

@@ -66,7 +66,7 @@ private enum CheckDepth : ubyte {
 
 // Checks one file, as library or program, in its own store, printing its report as `tests/doir_check.py` does.
 // False if it fails or cannot be read.
-private bool checkFile(const(char)* path, bool program, CheckDepth depth) {
+private bool checkFile(const(char)* path, bool program, CheckDepth depth, doir.build.Prelude prelude) {
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
 	diagnose.Manager manager;
@@ -91,7 +91,7 @@ private bool checkFile(const(char)* path, bool program, CheckDepth depth) {
 		return false;
 	}
 	immutable count = fp.dynarray.size(manager.diagnostics);
-	if (count == 0 && depth == CheckDepth.build) return checkBuild(path, fp.string.slice(text));
+	if (count == 0 && depth == CheckDepth.build) return checkBuild(path, fp.string.slice(text), program ? doir.build.Role.program : roleOf(fp.string.slice(path), fp.string.slice(text)), prelude);
 	bool printed = !fp.io.print(path, count ? ": FAIL\n" : ": ok\n").isNull;
 	foreach (ref diagnostic; fp.dynarray.slice(manager.diagnostics)) {
 		auto hint = fp.dynarray.size(diagnostic.annotations) ? fp.string.slice(diagnostic.annotations[0].message) : fp.string.slice(diagnostic.note);
@@ -100,20 +100,32 @@ private bool checkFile(const(char)* path, bool program, CheckDepth depth) {
 	return printed && count == 0;
 }
 
-// Prints `  message at line L; hint`, the line left out when `where` is null.
-private bool printLine(const(char)[] indent, const(char)[] message, std.typecons.Nullable!(diagnose.Location) where, const(char)[] hint) {
+// Prints `  message at line L; hint`, the line left out when `where` is null and its file named when it is not `checked`.
+private bool printLine(const(char)[] indent, const(char)[] message, std.typecons.Nullable!(diagnose.Location) where, const(char)[] hint, const(char)[] checked = null) {
 	bool printed = !fp.io.print(indent, message).isNull;
-	if (!where.isNull) printed &= !fp.io.print(" at line ", where.get.lineColumn.start.line).isNull;
+	if (!where.isNull && checked !is null && where.get.lineColumn.file != checked) printed &= !fp.io.print(" at ", where.get.lineColumn.file, " line ", where.get.lineColumn.start.line).isNull;
+	else if (!where.isNull) printed &= !fp.io.print(" at line ", where.get.lineColumn.start.line).isNull;
 	if (hint.length) printed &= !fp.io.print("; ", hint).isNull;
 	return printed && !fp.io.print('\n').isNull;
 }
 
+// A non-program file's role: backends if its case name says so or it lowers a level onto builtin, else a library.
+private doir.build.Role roleOf(const(char)[] path, const(char)[] text) {
+	size_t start = path.length;
+	while (start > 0 && path[start - 1] != '/' && path[start - 1] != '\\') --start;
+	const name = path[start .. $];
+	size_t dot = 0;
+	while (dot < name.length && name[dot] != '.') ++dot;
+	if (fp.string.startsWith(name[dot == name.length ? dot : dot + 1 .. $], "backends")) return doir.build.Role.backends;
+	return fp.string.contains(text, ", compiler.levels.builtin,") ? doir.build.Role.backends : doir.build.Role.library;
+}
+
 // Builds the file at `path` as `doir` would, writing nothing, and prints `path: ok`, `path: FAIL` and its diagnostics, or `path: pending` and why.
 // False if it fails.
-private bool checkBuild(const(char)* path, const(char)[] text) {
+private bool checkBuild(const(char)* path, const(char)[] text, doir.build.Role role, doir.build.Prelude prelude) {
 	doir.build.Build build;
 	scope(exit) doir.build.free(build);
-	if (!doir.build.open(build, fp.string.slice(path), text)) {
+	if (!doir.build.open(build, prelude, fp.string.slice(path), text, role)) {
 		cast(void) fp.io.print(path, ": FAIL\n  out of memory building the file\n"); // failing either way
 		return false;
 	}
@@ -130,14 +142,14 @@ private bool checkBuild(const(char)* path, const(char)[] text) {
 	}
 	cast(void) fp.io.print(path, ": FAIL\n"); // failing either way
 	foreach (ref diagnostic; fp.dynarray.slice(build.evaluation.diagnostics)) {
-		cast(void) printLine("  ", fp.string.slice(diagnostic.message), doir.build.locate(build, diagnostic.subject), fp.string.slice(diagnostic.hint)); // best effort
-		foreach (ref annotation; fp.dynarray.slice(diagnostic.annotations)) cast(void) printLine("    ", fp.string.slice(annotation.message), doir.build.locate(build, annotation.target), null); // best effort
+		cast(void) printLine("  ", fp.string.slice(diagnostic.message), doir.build.locate(build, diagnostic.subject), fp.string.slice(diagnostic.hint), fp.string.slice(path)); // best effort
+		foreach (ref annotation; fp.dynarray.slice(diagnostic.annotations)) cast(void) printLine("    ", fp.string.slice(annotation.message), doir.build.locate(build, annotation.target), null, fp.string.slice(path)); // best effort
 	}
 	return false;
 }
 
 // `--check`: checks each file, a program after `-p` (L-Entry), building it too after `--build`; `--tags` lists the rules builds decide.
-private int checkFiles(int argc, char** argv) {
+private int checkFiles(int argc, char** argv, doir.build.Prelude prelude) {
 	CheckDepth depth = CheckDepth.tree;
 	for (int i = 2; i < argc; ++i)
 		if (fp.string.slice(argv[i]) == "--build") depth = CheckDepth.build;
@@ -152,7 +164,7 @@ private int checkFiles(int argc, char** argv) {
 		const argument = fp.string.slice(argv[i]);
 		if (argument == "-g") ++i;
 		else if (argument == "-p") program = true;
-		else if (argument != "--build") passed &= checkFile(argv[i], program, depth);
+		else if (argument != "--build") passed &= checkFile(argv[i], program, depth, prelude);
 	}
 	return passed ? 0 : 1;
 }
@@ -241,13 +253,13 @@ private bool commitFile(ref doir.query.QueryEngine engine, ref doir.core.strings
 
 // Builds each file as its own program (roadmap.md Phase 6), writing their files under `output` only if all succeed (O-Artifact).
 // False only on refusal.
-private bool buildAll(doir.build.Build[] builds, const(char*)[] paths, const(fp.string.String)[] texts, const(char)[] output, ref diagnose.Manager manager) {
+private bool buildAll(doir.build.Build[] builds, const(char*)[] paths, const(fp.string.String)[] texts, const(char)[] output, doir.build.Prelude prelude, ref diagnose.Manager manager) {
 	assert(builds.length == paths.length, "one build per file");
 	assert(texts.length == paths.length, "every file was read");
 
 	bool built = true;
 	foreach (i, ref build; builds) {
-		if (!doir.build.open(build, fp.string.slice(paths[i]), fp.string.slice(texts[i]))) return false;
+		if (!doir.build.open(build, prelude, fp.string.slice(paths[i]), fp.string.slice(texts[i]))) return false;
 		immutable outcome = doir.build.evaluate(build);
 		if (outcome == doir.build.Outcome.refused || !doir.build.report(build, manager)) return false;
 		built &= outcome == doir.build.Outcome.built;
@@ -275,6 +287,16 @@ private bool reportUnwritable(ref diagnose.Manager manager, const(char)[] output
 	return false;
 }
 
+// The checkout holding `bin/doir`, one directory above the executable's, where `standard.doir` and `reference/` are; an owned fp string, null on refusal.
+private fp.string.String preludeOf(const(char)[] executable) {
+	size_t end = executable.length;
+	while (end > 0 && executable[end - 1] != '/' && executable[end - 1] != '\\') --end;
+	fp.string.String directory;
+	if (fp.string.concatenate(directory, executable[0 .. end]) && fp.string.concatenate(directory, "../")) return directory;
+	fp.string.free(directory);
+	return fp.string.String.init;
+}
+
 private void freeBuilds(ref doir.build.Build* builds) {
 	foreach (ref build; fp.pointer.slice(builds)) doir.build.free(build);
 	fp.pointer.free(builds);
@@ -296,7 +318,13 @@ extern(C) int main(int argc, char** argv) {
 	}
 	const mode = fp.string.slice(argv[1]);
 	if (mode == "--lsp") return doir.lsp.server.run(fp.io.Descriptor(0), fp.io.Descriptor(1));
-	if (mode == "--check") return checkFiles(argc, argv);
+	auto prelude = preludeOf(fp.string.slice(argv[0]));
+	scope(exit) fp.string.free(prelude);
+	if (prelude.isNull) {
+		cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory finding standard.doir\n"); // failing either way
+		return 1;
+	}
+	if (mode == "--check") return checkFiles(argc, argv, doir.build.Prelude(fp.string.slice(prelude)));
 	if (mode == "--syntax") {
 		foreach (i; 2 .. argc)
 			if (!syntaxOnly(argv[i])) return 1;
@@ -345,7 +373,7 @@ extern(C) int main(int argc, char** argv) {
 	scope(exit) freeBuilds(builds);
 	if (!printing && !diagnose.hasErrors(manager) && fp.dynarray.size(inputs.paths) != 0) {
 		builds = fp.pointer.allocate!(doir.build.Build)(fp.dynarray.size(inputs.paths));
-		if (builds is null || !buildAll(fp.pointer.slice(builds), fp.dynarray.slice(inputs.paths), fp.dynarray.slice(texts), inputs.output, manager)) {
+		if (builds is null || !buildAll(fp.pointer.slice(builds), fp.dynarray.slice(inputs.paths), fp.dynarray.slice(texts), inputs.output, doir.build.Prelude(fp.string.slice(prelude)), manager)) {
 			cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory building\n"); // failing either way
 			return 1;
 		}

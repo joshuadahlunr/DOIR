@@ -60,6 +60,9 @@ private ecrs.registry.EntityId typeOf(ref doir.core.evaluation.Evaluation evalua
 	auto store = evaluation.store;
 	doir.core.types.demand(evaluation, entity);
 	if (deduced(evaluation, entity)) return doir.core.resolution.builtinNamed(evaluation, "type");
+	// A namespace passed as a value, as to `compiler.levels.make`, is of type `namespace`, whether or not its own type has been resolved.
+	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, through(*store, entity));
+	if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Namespace) != 0) return doir.core.resolution.builtinNamed(evaluation, "namespace");
 	auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, through(*store, entity));
 	if (type is null) type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, entity);
 	// A type a constructor made is declared nowhere, and is of type `type` all the same.
@@ -421,6 +424,18 @@ private void reportUnsolved(ref doir.core.evaluation.Evaluation evaluation, ecrs
 	reportBuilt(evaluation, call, parts[], entities[], unsolvedHint, related[]);
 }
 
+// Whether `call` spreads values into `last`, a trailing pack: extra arguments, or one non-pack in its place, which the core does not type yet (F-Pack).
+private bool spreadsIntoPack(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId last, size_t count) {
+	auto store = evaluation.store;
+	immutable pack = doir.core.resolution.builtinNamed(evaluation, "pack");
+	const written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, last);
+	if (pack == ecrs.registry.invalidEntity || written is null || through(*store, written.type) != pack) return false;
+	auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, call);
+	auto passed = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	if (passed.length != count) return passed.length > count;
+	return typeOf(evaluation, passed[$ - 1]) != pack;
+}
+
 // Types a call of function `callee`, of function type `functionType`.
 private Typed typeFunctionCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId callee, ecrs.registry.EntityId functionType) {
 	auto store = evaluation.store;
@@ -436,6 +451,8 @@ private Typed typeFunctionCall(ref doir.core.evaluation.Evaluation evaluation, e
 		if (type is null && written !is null && doir.core.strings.text(*evaluation.strings, written.name) == "pack") return Typed.pending;
 		explicit[count++] = parameter;
 	}
+	// Values spread into a trailing pack are not typed yet (F-Pack); a pack forwarded whole is.
+	if (count > 0 && spreadsIntoPack(evaluation, call, explicit[count - 1], count)) return Typed.pending;
 	ecrs.registry.EntityId[maxParameters] arguments;
 	if (!argumentsOf(evaluation, call, callee, explicit[0 .. count], arguments)) return Typed.failed;
 	Bindings bindings;

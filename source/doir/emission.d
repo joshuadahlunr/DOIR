@@ -1,7 +1,7 @@
 /// Level-0 emission (`roadmap.md` Phase 6): the sections comptime makes and writes into, and the files it asks for, as the full profile's bootstrap builtins (`H-Boot`, `P-Full`).
 /// `fold` is the `doir.core.evaluation.Evaluation.builtinHook` that runs `compiler.sections.make`, `emit`, `emit_bytes`, `emit_bits`, `reserve`, `position`, `patch`, `emit_artifact` and `assembler.bit_order` on the `Emission` in `builtinContext`, as the core folds each call in lexical order (`C-Order`).
 /// With no backend there is no placement, so each section is one contribution, all the build wrote to it (`O-Fixup`).
-/// The builtins a writer reads after placement, relocations and the tower are left pending until `roadmap.md` Phase 7.
+/// The builtins a writer reads after placement, relocations and libraries are left pending until `roadmap.md` Phase 9.
 ///
 /// Examples:
 /// ---
@@ -148,15 +148,49 @@ extern(C) doir.core.host.HookResult fold(void* host, ecrs.registry.EntityId site
 	assert(evaluation.builtinContext !is null, "folding with no emission");
 	assert(result !is null, "folding with nowhere for the value");
 
-	auto emission = cast(Emission*) evaluation.builtinContext;
+	return foldWith(*evaluation, *cast(Emission*) evaluation.builtinContext, call, prototype, arguments[0 .. count], result);
+}
+
+/// `fold` with the emission given rather than read from the evaluation's `builtinContext`, for a hook that folds other builtins too and passes the output builtins on.
+///
+/// Params:
+///   evaluation = The evaluation folding the call.
+///   emission = What the build emitted so far.
+///   call = The declaration holding the call.
+///   prototype = The builtin's declaration.
+///   arguments = The call's written arguments, as comptime values.
+///   result = Where the call's value goes.
+///
+/// Returns: How the call went.
+/// Examples:
+/// ---
+/// static import doir.core.components.semantics;
+/// static import doir.core.evaluation;
+/// static import doir.core.host;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// Emission emission;
+/// scope(exit) free(emission);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable call = ecrs.context.addEntity(store);
+/// doir.core.components.semantics.Comptime result;
+/// assert(foldWith(evaluation, emission, call, ecrs.context.addEntity(store), null, &result) == doir.core.host.HookResult.pending);
+/// ---
+doir.core.host.HookResult foldWith(ref doir.core.evaluation.Evaluation evaluation, ref Emission emission, ecrs.registry.EntityId call, ecrs.registry.EntityId prototype, const(doir.core.components.semantics.Comptime)[] arguments, doir.core.components.semantics.Comptime* result) {
+	assert(call != ecrs.registry.invalidEntity, "folding for no declaration");
+	assert(result !is null, "folding with nowhere for the value");
+
+	immutable count = arguments.length;
 	char[128] buffer;
-	immutable builtin = builtinOf(doir.core.profile.builtinPath(*evaluation, prototype, buffer));
+	immutable builtin = builtinOf(doir.core.profile.builtinPath(evaluation, prototype, buffer));
 	if (builtin == Builtin.none || count != arities[builtin]) {
-		doir.core.evaluation.pending(*evaluation, call, "this compiler builtin reads placed sections, relocates, or builds the tower, which roadmap.md Phase 7 implements");
+		doir.core.evaluation.pending(evaluation, call, "this compiler builtin reads placed sections, relocates or loads a library, which roadmap.md Phase 9 implements");
 		return doir.core.host.HookResult.pending;
 	}
-	auto state = Fold(evaluation, emission, call, arguments[0 .. count], result);
-	result.related = [typeOf(*evaluation, call)];
+	auto state = Fold(&evaluation, &emission, call, arguments, result);
+	result.related = [typeOf(evaluation, call)];
 	result.kind = doir.core.components.semantics.ComptimeKind.integer;
 	final switch (builtin) {
 		case Builtin.none: assert(false, "an unknown builtin is pending above");
@@ -714,6 +748,6 @@ version(unittest) {
 	Fixture fixture;
 	scope(exit) tearDown(fixture);
 	assert(run(fixture, "_ : compiler.section = compiler.sections.copy(s, s)\n"), "a pending call is not a failure");
-	assert(fixture.evaluation.pendingAt == entry(fixture, 4), "the copy waits for Phase 7");
-	assert(fp.string.contains(fixture.evaluation.pendingReason, "Phase 7"), "and says so");
+	assert(fixture.evaluation.pendingAt == entry(fixture, 4), "the copy waits for Phase 9");
+	assert(fp.string.contains(fixture.evaluation.pendingReason, "Phase 9"), "and says so");
 }

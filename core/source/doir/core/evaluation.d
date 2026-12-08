@@ -129,6 +129,7 @@ struct Evaluation {
 	fp.dynarray.DynamicArray!(doir.core.diagnostics.Diagnostic) diagnostics; /// What the evaluation reported, in the order it found it; owned.
 	fp.dynarray.DynamicArray!File files; /// The files evaluated, each root with its path and text; owned, `addFile` adds one.
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) levels; /// The roots of the build's levels, the program's first and the builtin block's last (`R-Unqual`, `L-Tower`); owned, `addLevel` adds one.
+	fp.dynarray.DynamicArray!ulong below; /// Which levels each level sees beneath it, a bit per level index (`setBelow`); owned, and empty while every level sees all those after it.
 	ReadFile readFile = &fp.io.readFile; /// How a paste reads its file.
 	ulong steps; /// The calls the fold being run has made (`IL-Steps`).
 	size_t freshUniques; /// How many fresh discriminators `doir.core.types.freshUnique` has handed out (`M-Distinct`).
@@ -158,6 +159,7 @@ struct Evaluation {
 void free(ref Evaluation evaluation) {
 	fp.dynarray.free(evaluation.files);
 	fp.dynarray.free(evaluation.levels);
+	fp.dynarray.free(evaluation.below);
 	fp.dynarray.free(evaluation.stack);
 	fp.dynarray.free(evaluation.states);
 	fp.dynarray.free(evaluation.layouts);
@@ -315,6 +317,72 @@ size_t levelOf(ref const Evaluation evaluation, ecrs.registry.EntityId root) {
 	foreach (i, level; fp.dynarray.slice(evaluation.levels))
 		if (level == root) return i;
 	return fp.pointer.notFound;
+}
+
+/// How many levels a tower set by `setBelow` may have: each level's set is one word.
+enum size_t maxTowerLevels = 64;
+
+/// Makes level `level` see beneath it exactly the levels whose bits `mask` sets, bit `j` for the level at index `j` (`L-Tower`, `R-Unqual`): a tower that is a DAG rather than a chain, as DOIR's scan finds one (`L-Scan`).
+/// Until it is called a level sees every level added after it, as the core profile's chain does.
+/// Returns false on a refused allocation, leaving the sets as they were.
+///
+/// Params:
+///   evaluation = The evaluation state, its levels added.
+///   level = The index of the level, below `maxTowerLevels`.
+///   mask = The levels it sees, each after it.
+///
+/// Returns: True on success, or false on allocation refusal.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// foreach (i; 0 .. 3) assert(addLevel(evaluation, ecrs.context.addEntity(store)));
+/// assert(sees(evaluation, 0, 1));
+/// assert(setBelow(evaluation, 0, 1UL << 2));
+/// assert(!sees(evaluation, 0, 1));
+/// assert(sees(evaluation, 0, 2));
+/// ---
+bool setBelow(ref Evaluation evaluation, size_t level, ulong mask) {
+	immutable count = fp.dynarray.size(evaluation.levels);
+	assert(count <= maxTowerLevels, "a tower of more levels than one word holds");
+	assert(level < count, "setting what a level that was never added sees");
+	assert((mask & ((2UL << level) - 1)) == 0, "a level sees only levels after it");
+
+	if (fp.dynarray.size(evaluation.below) < count) {
+		immutable old = fp.dynarray.size(evaluation.below);
+		if (fp.dynarray.resize(evaluation.below, count) is null) return false;
+		foreach (i; old .. count) evaluation.below[i] = ~((2UL << i) - 1);
+	}
+	evaluation.below[level] = mask;
+	return true;
+}
+
+/// Whether level `from` sees level `to` beneath it (`R-Unqual`): `to` comes after it, and `setBelow` left it in its set.
+///
+/// Params:
+///   evaluation = The evaluation state.
+///   from = The index of the level looking down.
+///   to = The index of a level after it.
+///
+/// Returns: True if names at `to`'s root are visible from `from`.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// foreach (i; 0 .. 2) assert(addLevel(evaluation, ecrs.context.addEntity(store)));
+/// assert(sees(evaluation, 0, 1));
+/// assert(!sees(evaluation, 1, 0));
+/// ---
+bool sees(ref const Evaluation evaluation, size_t from, size_t to) {
+	if (to <= from) return false;
+	if (from >= fp.dynarray.size(evaluation.below)) return true;
+	return to < 64 && (evaluation.below[from] & (1UL << to)) != 0;
 }
 
 

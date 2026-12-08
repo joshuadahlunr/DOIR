@@ -44,7 +44,9 @@ Three reference codebases guide implementation (`rustc-architecture.md` summariz
 | Coverage | `python3 tools/coverage.py` |
 
 Entrypoint is `source/main.d`: `doir [-o directory] file.doir...` (check and build each file, `doir.build`), `--print`, `--syntax`, `--check [--build]`, `--bench`.
-`source/doir/build.d` and `source/doir/emission.d` are the level-0 build (`roadmap.md` Phase 6): DOIRcore under the full profile, with the output builtins folded through its `builtinHook`.
+`source/doir/build.d` is a build (`roadmap.md` Phases 6 and 7): the builtin block, the backends file, `standard.doir` and the file the build is for, read from the checkout above `bin/`, evaluated by DOIRcore under the full profile, with the bodyless `compiler` builtins folded through its `builtinHook`.
+`source/doir/tower.d` reads the build's tower from source before evaluation (`L-Scan`), and `source/doir/emission.d` folds the output builtins.
+`--check --build` builds a `backends…` case, or a file that lowers a level onto builtin, as the build's backends file.
 `reference/compiler.doir` is built into `bin/doir` through dub's `stringImportPaths`, so edit it there and rebuild.
 `core/source/doir/core/syntax/tables.d` is generated from `doir.peg` via `tools/gen_tables.py`; never hand-edit it.
 
