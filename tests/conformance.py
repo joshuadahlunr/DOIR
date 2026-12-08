@@ -16,14 +16,14 @@ Files under `support/` are what cases import or build on; they must parse.
 `doir_check` parses and checks the few rules its diagnostics name.
 A reject case for one of those rules must fail naming its tag; for a rule it checks only in part (`PARTIAL`), a case it passes is pending instead.
 A reject case for any other rule must parse cleanly and is counted as pending: it waits for the compiler, and a syntax error or another rule's diagnostic means the case is broken.
-Runs `tests/doir_check.py` through `uv`, unless `--checker` names another command, split as a shell would (`--checker "bin/doir --check"`).
+Runs `tests/doir_check.py` through `uv`, unless `--checker` names another command, split as a shell would (`--checker "bin/doir --corpus"`).
 
 The corpus says which profile each case is for (`P-Core`): the tags of the tower, targets and output (`FULL_TAGS`, and every `O-` tag) and every `backends...` case are the full profile's, every other case the core's, and a `// profile: core` or `// profile: full` line overrides that.
 `--profile` runs only one profile's cases.
 `--profile core` asks the checker for the tags it decides in full (`checker --tags`), as DOIRcore's driver answers; a reject case for any other tag that it passes is pending, and a case it reports as `pending`, waiting for a comptime host or a rule not built yet, is pending whatever it expects.
-Any other run with `--checker` asks it too, adding what it answers to doir_check's tags, as `bin/doir --check --build` answers with the output rules its level-0 build decides (`roadmap.md` Phase 6).
+Any other run with `--checker` asks it too, adding what it answers to doir_check's tags, as `bin/doir --corpus --build` answers with the output rules its level-0 build decides (`roadmap.md` Phase 6).
 
-    python3 tests/conformance.py [--checker "bin/doir --check [--build]"] [--profile core|full] [--pending]
+    python3 tests/conformance.py [--checker "bin/doir --corpus [--build]"] [--profile core|full] [--pending]
 """
 
 import argparse
@@ -86,7 +86,7 @@ def build_problems(case):
 def main():
 	"""Runs the corpus and prints each failing case; returns 1 if any fails."""
 	parser = argparse.ArgumentParser()
-	parser.add_argument("--checker", help="the command to check with, split as a shell would, as in \"bin/doir --check\"")
+	parser.add_argument("--checker", help="the command to check with, split as a shell would, as in \"bin/doir --corpus\"")
 	parser.add_argument("--profile", choices=("core", "full"), help="run only the cases for this profile (P-Core, P-Full)")
 	parser.add_argument("--pending", action="store_true", help="list the pending cases")
 	args = parser.parse_args()
@@ -102,7 +102,7 @@ def main():
 	run = subprocess.run(checker + ["-g", str(ROOT / "doir.peg")] + files + ["-p"] + programs, capture_output=True, text=True)
 	reports = results(run.stdout)
 	if not reports:
-		print(f"{checker[0]}: reported no results (exit {run.returncode}); check that --checker names a command taking doir_check's arguments, as \"bin/doir --check\" does\n{run.stderr}", file=sys.stderr)
+		print(f"{checker[0]}: reported no results (exit {run.returncode}); check that --checker names a command taking doir_check's arguments, as \"bin/doir --corpus\" does\n{run.stderr}", file=sys.stderr)
 		return 1
 	if args.profile == "core":
 		asked = subprocess.run(checker + ["--tags"], capture_output=True, text=True)
@@ -114,7 +114,7 @@ def main():
 	else:
 		checked, partial = checked_tags(), PARTIAL
 		if args.checker:
-			# A checker that builds, as `bin/doir --check --build` does, decides more rules than doir_check's, and says which.
+			# A checker that builds, as `bin/doir --corpus --build` does, decides more rules than doir_check's, and says which.
 			asked = subprocess.run(checker + ["--tags"], capture_output=True, text=True)
 			if asked.returncode == 0:
 				checked |= set(asked.stdout.split())

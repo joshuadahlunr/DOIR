@@ -1,4 +1,4 @@
-"""Drives `bin/doir --lsp` over the Language Server Protocol and checks what it answers (roadmap.md Phase 3): position encodings, diagnostics on open and after incremental edits, the store-backed requests, lifecycle and errors.
+"""Drives `bin/doir lsp` over the Language Server Protocol and checks what it answers (roadmap.md Phase 3): position encodings, diagnostics on open and after incremental edits, the store-backed requests, lifecycle and errors.
 
 	uv run tests/lsp_test.py [path/to/doir]    # default bin/doir; exits 1 on the first failure
 """
@@ -12,10 +12,10 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 class Client:
-	"""One `doir --lsp` process and the messages it sent that no check has consumed yet."""
+	"""One `doir lsp` process and the messages it sent that no check has consumed yet."""
 
 	def __init__(self, server, encodings, initialization_options=None):
-		self.process = subprocess.Popen([str(server), "--lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+		self.process = subprocess.Popen([str(server), "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 		self.pending = []
 		self.next_id = 1
 		result = self.request("initialize", {"processId": None, "rootUri": None, "capabilities": {"general": {"positionEncodings": encodings}}, "initializationOptions": initialization_options})

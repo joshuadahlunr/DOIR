@@ -1,11 +1,11 @@
 # DOIR for Visual Studio Code
 
-Language support for `.doir` files: syntax highlighting, filetype settings, and the compiler's language server, `doir --lsp`, for diagnostics, completion, hover, go-to-definition and formatting.
+Language support for `.doir` files: syntax highlighting, filetype settings, and the compiler's language server, `doir lsp`, for diagnostics, completion, hover, go-to-definition and formatting.
 
 ## Requirements
 
 - Visual Studio Code 1.90 or later.
-- The `doir` executable, with `--lsp` support, on `PATH`.
+- The `doir` executable, with the `lsp` mode, on `PATH`.
 
 Build the compiler from the repository root:
 
@@ -49,7 +49,7 @@ The extension contributes these settings under `doir`:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `doir.serverPath` | `doir` | The executable run as `doir --lsp`. Use an absolute path if `doir` is not on `PATH`. |
+| `doir.serverPath` | `doir` | The executable run as `doir lsp`. Use an absolute path if `doir` is not on `PATH`. |
 | `doir.format.minify` | `false` | Format Document writes the file on one line; comments, indentation and blank lines go, and a statement-ending newline becomes `;`. Range and on-type formatting ignore it. |
 | `doir.format.semicolons` | `kept` | What formatting does with a `;` that ends a statement: `kept`, `newlines` or `newlinesAfterBraces`. |
 | `doir.format.definitionColons` | `spaced` | Whether a definition's `:` has a space before it: `spaced` (`name : type`) or `attached` (`name: type`). |

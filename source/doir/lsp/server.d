@@ -1,4 +1,4 @@
-/// The DOIR language server (`roadmap.md` Phase 3), `doir --lsp`: one server for every editor, speaking LSP over a pair of file descriptors.
+/// The DOIR language server (`roadmap.md` Phase 3), `doir lsp`: one server for every editor, speaking LSP over a pair of file descriptors.
 /// It keeps each open document as a file in the store, commits each edit with `doir.source.commitEdit`, so a keystroke costs in proportion to the block it is in, and publishes the file's diagnostics once a burst of edits has been drained.
 /// Each request beyond the lifecycle and document sync is answered by a module of `doir.lsp.features`.
 ///
@@ -177,8 +177,8 @@ private void publishStale(ref doir.lsp.session.Session session) {
 	foreach (ref opened; fp.dynarray.slice(session.opened)) {
 		if (!opened.stale) continue;
 		session.engine.refused = false;
-		if (opened.open && !doir.source.reportSyntaxErrors(*session.engine, opened.file, manager)) cast(void) fp.io.print(fp.io.Console.error, "doir --lsp: out of memory gathering diagnostics\n");
-		if (opened.open && !doir.checks.check(*session.engine, opened.file)) cast(void) fp.io.print(fp.io.Console.error, "doir --lsp: out of memory checking a document\n");
+		if (opened.open && !doir.source.reportSyntaxErrors(*session.engine, opened.file, manager)) cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory gathering diagnostics\n");
+		if (opened.open && !doir.checks.check(*session.engine, opened.file)) cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory checking a document\n");
 	}
 	foreach (ref opened; fp.dynarray.slice(session.opened)) {
 		if (!opened.stale) continue;
@@ -196,8 +196,8 @@ private void publish(ref doir.lsp.session.Session session, ref doir.lsp.session.
 		session.engine.diagnostics = &manager;
 		scope(exit) session.engine.diagnostics = null;
 		session.engine.refused = false;
-		if (!doir.source.reportSyntaxErrors(*session.engine, opened.file, manager)) cast(void) fp.io.print(fp.io.Console.error, "doir --lsp: out of memory gathering diagnostics\n");
-		if (!doir.checks.check(*session.engine, opened.file)) cast(void) fp.io.print(fp.io.Console.error, "doir --lsp: out of memory checking a document\n");
+		if (!doir.source.reportSyntaxErrors(*session.engine, opened.file, manager)) cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory gathering diagnostics\n");
+		if (!doir.checks.check(*session.engine, opened.file)) cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory checking a document\n");
 	}
 	sendDiagnostics(session, opened, manager);
 }
@@ -249,7 +249,7 @@ private void initialize(ref doir.lsp.session.Session session, bc.json.Value para
 // Commits `text` whole as `o`'s new contents; false on refusal.
 private bool commitWhole(ref doir.lsp.session.Session session, ref doir.lsp.session.Opened opened, const(char)[] text) {
 	if (doir.source.commit(*session.engine, *session.strings, opened.file, text) != fp.pointer.allocationRefused) return true;
-	cast(void) fp.io.print(fp.io.Console.error, "doir --lsp: out of memory committing a document; it keeps its previous text\n");
+	cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory committing a document; it keeps its previous text\n");
 	return false;
 }
 
@@ -261,7 +261,7 @@ private void didOpen(ref doir.lsp.session.Session session, bc.json.Value paramet
 	scope(exit) fp.string.free(text);
 	if (decodedUri.isNull || decodedText.isNull || uri.isNull) {
 		fp.string.free(uri);
-		cast(void) fp.io.print(fp.io.Console.error, "doir --lsp: out of memory, or no URI, opening a document\n");
+		cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory, or no URI, opening a document\n");
 		return;
 	}
 	auto opened = doir.lsp.session.find(session, fp.string.slice(uri));
@@ -273,11 +273,11 @@ private void didOpen(ref doir.lsp.session.Session session, bc.json.Value paramet
 		immutable file = path.isNull ? ecrs.registry.invalidEntity : doir.source.addFile(*session.engine, *session.strings, fp.string.slice(path));
 		if (file == ecrs.registry.invalidEntity) {
 			fp.string.free(uri);
-			cast(void) fp.io.print(fp.io.Console.error, "doir --lsp: out of memory opening a document\n");
+			cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory opening a document\n");
 			return;
 		}
 		if (!fp.dynarray.pushBack(session.opened, doir.lsp.session.Opened(uri, file))) {
-			cast(void) fp.io.print(fp.io.Console.error, "doir --lsp: out of memory opening a document\n");
+			cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory opening a document\n");
 			return;
 		}
 		opened = &session.opened[fp.dynarray.size(session.opened) - 1];
@@ -304,7 +304,7 @@ private void didChange(ref doir.lsp.session.Session session, bc.json.Value param
 	auto document = parameters["textDocument"];
 	auto opened = doir.lsp.session.findJsonUri(session, document["uri"]);
 	if (opened is null || !opened.open) {
-		cast(void) fp.io.print(fp.io.Console.error, "doir --lsp: a change to a document that is not open\n");
+		cast(void) fp.io.print(fp.io.Console.error, "doir lsp: a change to a document that is not open\n");
 		return;
 	}
 	opened.version_ = bc.json.integer(document["version"]).get(opened.version_);
@@ -314,7 +314,7 @@ private void didChange(ref doir.lsp.session.Session session, bc.json.Value param
 		auto text = decoded.get(fp.string.String.init);
 		scope(exit) fp.string.free(text);
 		if (decoded.isNull) {
-			cast(void) fp.io.print(fp.io.Console.error, "doir --lsp: out of memory reading a change; the document is out of step until it is reopened\n");
+			cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory reading a change; the document is out of step until it is reopened\n");
 			return;
 		}
 		auto range = change["range"];
@@ -333,7 +333,7 @@ private void didChange(ref doir.lsp.session.Session session, bc.json.Value param
 		}
 		if (at[1] < at[0]) at[1] = at[0];
 		if (doir.source.commitEdit(*session.engine, *session.strings, opened.file, at[0], at[1], fp.string.slice(text)) == fp.pointer.allocationRefused)
-			cast(void) fp.io.print(fp.io.Console.error, "doir --lsp: out of memory committing a change; the document keeps its previous text\n");
+			cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory committing a change; the document keeps its previous text\n");
 	}
 }
 
@@ -405,7 +405,7 @@ private bool handle(ref doir.lsp.session.Session session, const(char)[] message)
 	scope(exit) bc.json.free(parsed.document);
 	if (parsed.error.kind != bc.json.Status.ok) {
 		if (parsed.error.kind != bc.json.Status.outOfMemory) doir.lsp.session.respondError(session, bc.json.Value.init, -32_700, "the message is not JSON");
-		else cast(void) fp.io.print(fp.io.Console.error, "doir --lsp: out of memory parsing a message\n");
+		else cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory parsing a message\n");
 		return false;
 	}
 	auto request = bc.json.root(parsed.document);
@@ -498,7 +498,7 @@ int run(fp.io.Descriptor input, fp.io.Descriptor output) {
 		if (handle(session, message)) return session.shutdown ? 0 : 1;
 		// A burst of edits is drained before any diagnostics go out, so typing commits each keystroke but publishes once.
 		if (!bc.jsonrpc.buffered(reader)) publishStale(session);
-		if (engine.edgesMissing && !bc.jsonrpc.buffered(reader) && !doir.query.buildDependents(engine)) cast(void) fp.io.print(fp.io.Console.error, "doir --lsp: out of memory building reverse dependency edges; edits re-check by walking dependencies\n");
+		if (engine.edgesMissing && !bc.jsonrpc.buffered(reader) && !doir.query.buildDependents(engine)) cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory building reverse dependency edges; edits re-check by walking dependencies\n");
 	}
 	return session.shutdown ? 0 : 1;
 }

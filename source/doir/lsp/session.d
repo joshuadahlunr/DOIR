@@ -89,7 +89,7 @@ package(doir) bool validateInvariants(ref const Session session) @trusted {
 /// ---
 package(doir) void send(ref Session session, ref bc.json.Document document) {
 	scope(exit) bc.json.free(document);
-	if (document.refused) cast(void) fp.io.print(fp.io.Console.error, "doir --lsp: out of memory writing a message; it was dropped\n");
+	if (document.refused) cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory writing a message; it was dropped\n");
 	else if ((session.refused || session.engine.refused) && bc.json.exists(bc.json.root(document)["result"])) {
 		auto id = bc.json.root(document)["id"];
 		bc.json.Document error;
@@ -97,7 +97,7 @@ package(doir) void send(ref Session session, ref bc.json.Document document) {
 		bc.json.set(body, "code", -32_603);
 		bc.json.set(body, "message", "out of memory answering the request; close some documents, then send it again");
 		send(session, error);
-	} else if (!bc.jsonrpc.send(session.output, bc.json.json(document))) cast(void) fp.io.print(fp.io.Console.error, "doir --lsp: cannot write to the client\n");
+	} else if (!bc.jsonrpc.send(session.output, bc.json.json(document))) cast(void) fp.io.print(fp.io.Console.error, "doir lsp: cannot write to the client\n");
 }
 
 /// Makes `document` a response to the request `id`, `null` if it is missing, and returns it for the caller to set its `"result"` and `send` it.

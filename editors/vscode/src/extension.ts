@@ -1,4 +1,4 @@
-// Starts DOIR's language server, `doir --lsp`, for .doir files; `doir.serverPath` names the executable, and `doir.format` the formatter's options.
+// Starts DOIR's language server, `doir lsp`, for .doir files; `doir.serverPath` names the executable, and `doir.format` the formatter's options.
 import * as vscode from "vscode";
 import { LanguageClient, LanguageClientOptions, ServerOptions } from "vscode-languageclient/node";
 
@@ -6,7 +6,7 @@ let client: LanguageClient | undefined;
 
 export async function activate(_context: vscode.ExtensionContext): Promise<void> {
 	const command = vscode.workspace.getConfiguration("doir").get<string>("serverPath", "doir");
-	const server: ServerOptions = { command, args: ["--lsp"] };
+	const server: ServerOptions = { command, args: ["lsp"] };
 	// The server reads `doir.format` from its initialization options, then from each configuration change the client synchronizes.
 	const options: LanguageClientOptions = {
 		documentSelector: [{ language: "doir" }],

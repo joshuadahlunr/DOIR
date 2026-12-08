@@ -87,27 +87,33 @@ private fp.string.String resolvedPath(ref doir.core.evaluation.Evaluation evalua
 	return fp.string.String.init;
 }
 
-// Where in `block` the declarations pasted after `paste` are keyed: under the block, after the paste, before the entry after it.
-private doir.core.parse.Placement placementAfter(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block, size_t at) {
+// Where in `block` declarations inserted at index `into` are keyed: under the block, after the entry before, before the entry there.
+private doir.core.parse.Placement placementAt(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block, size_t into) {
 	auto store = evaluation.store;
 	auto entries = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, block).related);
 	doir.core.parse.Placement placement;
 	if (auto key = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*store, block)) placement.under = key.at;
-	if (auto key = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*store, entries[at])) placement.after = key.at;
-	if (at + 1 < entries.length)
-		if (auto key = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*store, entries[at + 1])) placement.before = key.at;
+	if (into > 0)
+		if (auto key = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*store, entries[into - 1])) placement.after = key.at;
+	if (into < entries.length)
+		if (auto key = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*store, entries[into])) placement.before = key.at;
 	return placement;
 }
 
 // Moves the declarations parsed under `pastedRoot` into `block` right after its entry `at`, marking each with where it came from; false on refusal.
 private bool moveInto(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId pastedRoot, ecrs.registry.EntityId block, size_t at) {
+	return moveTo(evaluation, pastedRoot, block, at + 1);
+}
+
+// Moves the declarations parsed under `pastedRoot` into `block` at index `into`, marking each with where it came from; false on refusal.
+private bool moveTo(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId pastedRoot, ecrs.registry.EntityId block, size_t into) {
 	auto store = evaluation.store;
 	auto moved = &ecrs.context.getForWriting!(doir.core.components.ast.Block)(*store, pastedRoot);
 	auto items = fp.dynarray.slice(moved.related);
 	immutable count = items.length;
 	if (count > 0) {
 		auto destination = &ecrs.context.getForWriting!(doir.core.components.ast.Block)(*store, block);
-		auto slot = fp.dynarray.insertUninitialized(destination.related, at + 1, count);
+		auto slot = fp.dynarray.insertUninitialized(destination.related, into, count);
 		if (slot is null) return false;
 		foreach (k, entry; items) {
 			slot[k] = entry;
@@ -117,7 +123,7 @@ private bool moveInto(ref doir.core.evaluation.Evaluation evaluation, ecrs.regis
 					cast(void) ecrs.context.setComponent!(doir.core.components.ast.Parent)(*store, items[j], doir.core.components.ast.Parent([pastedRoot]));
 					cast(void) ecrs.context.removeComponent!(doir.core.components.semantics.PastedFrom)(*store, items[j]);
 				}
-				fp.dynarray.removeRange(ecrs.context.getForWriting!(doir.core.components.ast.Block)(*store, block).related, at + 1, count);
+				fp.dynarray.removeRange(ecrs.context.getForWriting!(doir.core.components.ast.Block)(*store, block).related, into, count);
 				return false;
 			}
 		}
@@ -154,7 +160,7 @@ private ecrs.registry.EntityId pasteOne(ref doir.core.evaluation.Evaluation eval
 	immutable block = ecrs.context.getComponent!(doir.core.components.ast.Parent)(*store, paste).parent;
 	immutable at = fp.algorithms.find(fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, block).related), paste);
 	assert(at != fp.pointer.notFound, "a paste missing from its block (WF-Par)");
-	auto parsed = doir.core.parse.parse(*store, *evaluation.strings, *evaluation.positions, fp.string.slice(text.get), placementAfter(evaluation, block, at));
+	auto parsed = doir.core.parse.parse(*store, *evaluation.strings, *evaluation.positions, fp.string.slice(text.get), placementAt(evaluation, block, at + 1));
 	if (parsed.isNull || !doir.core.evaluation.addFile(evaluation, parsed.get.root, fp.string.slice(full), text.get)) {
 		fp.string.free(text.get);
 		evaluation.refused = true;
@@ -165,6 +171,103 @@ private ecrs.registry.EntityId pasteOne(ref doir.core.evaluation.Evaluation eval
 		return ecrs.registry.invalidEntity;
 	}
 	return parsed.get.root;
+}
+
+// wrapper: the two ends of a block are the pastes a caller asks for by name; `pasteTextAt` is the one body
+/// Pastes `text` as if a file at `path` were pasted at the end of `block` (`I-Paste`): its declarations follow the block's last entry, keyed after it (`C-Order`), and are located in `text` under `path`.
+/// The full compiler appends the declarations given on its command line (`-D`) to the builtin block this way, so every level sees them.
+/// Returns the root the text was parsed under, whose syntax errors stay on it, or invalid on a refused allocation, which sets `evaluation.refused`.
+///
+/// Params:
+///   evaluation = The evaluation state, with strings and positions.
+///   block = The block pasted into.
+///   path = What diagnostics name the text.
+///   text = The declarations, copied.
+///
+/// Returns: The root the text was parsed under.
+/// Examples:
+/// ---
+/// static import doir.core.components.ast;
+/// static import doir.core.evaluation;
+/// static import doir.core.parse;
+/// static import doir.core.positions;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// doir.core.positions.Positions positions;
+/// scope(exit) doir.core.positions.free(positions);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable block = doir.core.parse.parse(store, strings, positions, "a : T\n").get.root;
+/// assert(appendText(evaluation, block, "extra", "b : T\n") != ecrs.registry.invalidEntity);
+/// immutable added = doir.core.strings.find(strings, "b");
+/// assert(ecrs.context.getComponent!(doir.core.components.ast.Name)(store, ecrs.context.getComponent!(doir.core.components.ast.Block)(store, block).related[1]).value == added);
+/// ---
+ecrs.registry.EntityId appendText(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block, const(char)[] path, const(char)[] text) {
+	return pasteTextAt(evaluation, block, fp.dynarray.size(ecrs.context.getComponent!(doir.core.components.ast.Block)(*evaluation.store, block).related), path, text);
+}
+
+// wrapper: the two ends of a block are the pastes a caller asks for by name; `pasteTextAt` is the one body
+/// Pastes `text` as if a file at `path` were pasted at the start of `block` (`I-Paste`): its declarations precede the block's first entry, keyed before it (`C-Order`), and are located in `text` under `path`.
+/// Returns the root the text was parsed under, whose syntax errors stay on it, or invalid on a refused allocation, which sets `evaluation.refused`.
+///
+/// Params:
+///   evaluation = The evaluation state, with strings and positions.
+///   block = The block pasted into.
+///   path = What diagnostics name the text.
+///   text = The declarations, copied.
+///
+/// Returns: The root the text was parsed under.
+/// Examples:
+/// ---
+/// static import doir.core.components.ast;
+/// static import doir.core.evaluation;
+/// static import doir.core.parse;
+/// static import doir.core.positions;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// doir.core.positions.Positions positions;
+/// scope(exit) doir.core.positions.free(positions);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable block = doir.core.parse.parse(store, strings, positions, "a : T\n").get.root;
+/// assert(prependText(evaluation, block, "extra", "b : T\n") != ecrs.registry.invalidEntity);
+/// immutable added = doir.core.strings.find(strings, "b");
+/// assert(ecrs.context.getComponent!(doir.core.components.ast.Name)(store, ecrs.context.getComponent!(doir.core.components.ast.Block)(store, block).related[0]).value == added);
+/// ---
+ecrs.registry.EntityId prependText(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block, const(char)[] path, const(char)[] text) {
+	return pasteTextAt(evaluation, block, 0, path, text);
+}
+
+// Pastes `text`, located under `path`, into `block` at index `into`; the root it was parsed under, or invalid on refusal.
+private ecrs.registry.EntityId pasteTextAt(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block, size_t into, const(char)[] path, const(char)[] text) {
+	assert(evaluation.strings !is null, "pasting text with no strings");
+	assert(evaluation.positions !is null, "pasting text with no positions");
+	assert(into <= fp.dynarray.size(ecrs.context.getComponent!(doir.core.components.ast.Block)(*evaluation.store, block).related), "pasting past the block's end");
+
+	auto owned = fp.string.clone(text);
+	if (owned.isNull && text.length != 0) {
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	auto parsed = doir.core.parse.parse(*evaluation.store, *evaluation.strings, *evaluation.positions, text, placementAt(evaluation, block, into));
+	if (parsed.isNull || !doir.core.evaluation.addFile(evaluation, parsed.get.root, path, owned.isNull ? fp.string.String.init : owned.get)) {
+		if (!owned.isNull) fp.string.free(owned.get);
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	if (moveTo(evaluation, parsed.get.root, block, into)) return parsed.get.root;
+	evaluation.refused = true;
+	return ecrs.registry.invalidEntity;
 }
 
 // Pushes every paste declared in the subtree of each of `roots`, preorder, at `depth`; false on refusal.

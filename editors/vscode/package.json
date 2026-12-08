@@ -1,7 +1,7 @@
 {
 	"name": "doir",
 	"displayName": "DOIR",
-	"description": "DOIR language support through the compiler's language server, `doir --lsp`",
+	"description": "DOIR language support through the compiler's language server, `doir lsp`",
 	"version": "0.1.0",
 	"publisher": "doir-lang",
 	"license": "MIT",
@@ -16,7 +16,7 @@
 		"configuration": {
 			"title": "DOIR",
 			"properties": {
-				"doir.serverPath": { "type": "string", "default": "doir", "description": "The doir executable the extension runs as `doir --lsp`." },
+				"doir.serverPath": { "type": "string", "default": "doir", "description": "The doir executable the extension runs as `doir lsp`." },
 				"doir.format.minify": { "type": "boolean", "default": false, "description": "Format Document writes the file on one line: comments, indentation and blank lines go, and a newline that ends a statement becomes `;`. Range and on-type formatting ignore it." },
 				"doir.format.semicolons": {
 					"type": "string",

@@ -112,6 +112,7 @@ struct Written {
 ///   path = The file's path, which diagnostics name and pastes are relative to.
 ///   text = The file's text, copied.
 ///   role = What the file is in the build.
+///   defines = Declarations given on the command line (`-D`), each one line, pasted at the end of the builtin block, so every level sees them and they name only what it declares.
 ///
 /// Returns: True on success, or false on allocation refusal.
 /// Examples:
@@ -122,7 +123,7 @@ struct Written {
 /// assert(open(build, Prelude.init, "a.doir", "x : compiler.pointer_sized = 1\n"));
 /// assert(build.subject != ecrs.registry.invalidEntity);
 /// ---
-bool open(ref Build build, const Prelude prelude, const(char)[] path, const(char)[] text, Role role = Role.program) {
+bool open(ref Build build, const Prelude prelude, const(char)[] path, const(char)[] text, Role role = Role.program, const(char[])[] defines = null) {
 	assert(fp.dynarray.size(build.evaluation.levels) == 0, "opening a build twice");
 
 	build.store = ecrs.context.create();
@@ -150,6 +151,7 @@ bool open(ref Build build, const Prelude prelude, const(char)[] path, const(char
 	immutable standardRoot = readFile(build, fp.string.slice(standard.get));
 	if (standardRoot == refusedRoot) return false;
 	if (standardRoot != ecrs.registry.invalidEntity) files[count++] = standardRoot;
+	if (defines.length && !addDefines(build, builtin, defines)) return false;
 	if (build.unreadable || hasSyntaxErrors(build)) return true;
 
 	if (!doir.tower.readTower(build.tower, build.evaluation, builtin, files[0 .. count])) return false;
@@ -371,6 +373,8 @@ bool reportSharedPaths(const(Build)[] builds, ref diagnose.Manager manager) {
 bool report(ref const Build build, ref diagnose.Manager manager) {
 	foreach (ref file; fp.dynarray.slice(build.evaluation.files))
 		if (!diagnose.addSource(manager, fp.string.slice(file.path), fp.string.slice(file.text))) return false;
+	foreach (ref file; fp.dynarray.slice(build.evaluation.files))
+		if (fp.string.slice(file.path) == definesFile && !reportSyntaxErrors(build, file, manager)) return false;
 	foreach (ref diagnostic; fp.dynarray.slice(build.evaluation.diagnostics))
 		if (!reportOne(build, manager, diagnostic)) return false;
 	if (build.evaluation.pendingAt == ecrs.registry.invalidEntity) return true;
@@ -423,6 +427,18 @@ private ecrs.registry.EntityId addFile(ref Build build, const(char)[] path, cons
 	}
 	if (!doir.core.paste.pasteFiles(build.evaluation, parsed.get.root)) return ecrs.registry.invalidEntity;
 	return parsed.get.root;
+}
+
+/// The path a build's `-D` declarations are reported at.
+enum definesFile = "command line (-D)";
+
+// Pastes the `-D` declarations, a line each, at the end of the builtin block (I-Paste); false on refusal.
+private bool addDefines(ref Build build, ecrs.registry.EntityId builtin, const(char[])[] defines) {
+	fp.string.String text;
+	scope(exit) fp.string.free(text);
+	foreach (line; defines)
+		if (!fp.string.concatenate(text, line) || !fp.string.concatenate(text, "\n")) return false;
+	return doir.core.paste.appendText(build.evaluation, builtin, definesFile, fp.string.slice(text)) != ecrs.registry.invalidEntity;
 }
 
 // Reads and adds the file at `path`: its root; invalid if it cannot be read, which is reported; notFound on refusal.
@@ -553,6 +569,27 @@ private bool removeArtifact(const(char)[] directory, ref const doir.emission.Art
 	if (path.isNull) return false;
 	scope(exit) fp.string.free(path.get);
 	return fp.io.removeFile(fp.string.slice(path.get));
+}
+
+// Reports the syntax errors of `file`, the -D text, whose parse no commit reports; false on refusal.
+private bool reportSyntaxErrors(ref const Build build, ref const doir.core.evaluation.File file, ref diagnose.Manager manager) {
+	const errors = ecrs.context.findComponent!(doir.core.components.source.SyntaxErrors)(build.store, file.root);
+	if (errors is null) return true;
+	const text = fp.string.slice(file.text);
+	foreach (ref error; fp.dynarray.slice(errors.errors)) {
+		diagnose.Diagnostic out_;
+		out_.kind = diagnose.Kind.error;
+		immutable at = diagnose.lineColumn(text, error.at);
+		out_.location = diagnose.Location(diagnose.LineColumnRange(fp.string.slice(file.path), at, at));
+		auto message = fp.string.joined("in a -D declaration, ", fp.string.slice(error.message));
+		auto hint = fp.string.clone(fp.string.slice(error.hint).length ? fp.string.slice(error.hint) : "give -D one whole declaration, as in -D\"platform_windows : compiler.pointer_sized = 1\"");
+		if (!message.isNull) out_.message = message.get;
+		if (!hint.isNull) out_.note = hint.get;
+		if (!message.isNull && !hint.isNull && diagnose.push(manager, out_) !is null) continue;
+		diagnose.free(out_);
+		return false;
+	}
+	return true;
 }
 
 // Reports that `artifact` of `build` writes the path `first` of `earlier` already does.
@@ -721,4 +758,32 @@ version(unittest) {
 	assert(fp.dynarray.size(build.evaluation.diagnostics) == 1, "with one diagnostic");
 	assert(fp.string.startsWith(fp.string.slice(build.evaluation.diagnostics[0].message), "L-Lower: builtin is the bottom"), "the scan's");
 	assert(doir.core.evaluation.levelOf(build.evaluation, build.subject) == fp.pointer.notFound, "and no level was added for evaluation");
+}
+
+@system unittest { // -D declarations join the builtin block, so the backends file, std and the program all see them, and their diagnostics name the command line
+	static immutable string[1] defines = ["platform_windows : compiler.pointer_sized = 1"];
+	{
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "p.doir", "windows : compiler.pointer_sized = platform_windows\nx : std.u8 = 1\n", Role.program, defines[]), "the program's build opens");
+		assert(!build.tower.failed, "the tower is well formed");
+		assert(evaluate(build) != Outcome.failed, "the program reads the flag");
+	}
+	{
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "backends.doir", "named : compiler.pointer_sized = platform_windows\n", Role.backends, defines[]), "the backends file's build opens");
+		assert(!build.tower.failed, "the tower is well formed");
+		foreach (ref diagnostic; fp.dynarray.slice(build.evaluation.diagnostics)) assert(diagnostic.kind != diagnose.Kind.error, "the backends file reads the flag");
+	}
+	{
+		static immutable string[1] broken = ["platform_windows : compiler.pointer_sized ="];
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "p.doir", "x : compiler.pointer_sized = 1\n", Role.program, broken[]), "the build opens");
+		assert(evaluate(build) == Outcome.failed, "a malformed -D fails the build");
+		bool named = false;
+		foreach (ref file; fp.dynarray.slice(build.evaluation.files)) named |= fp.string.slice(file.path) == definesFile;
+		assert(named, "with its text under the command line's name");
+	}
 }

@@ -1,11 +1,11 @@
 # DOIR for Neovim
 
-Language support for `.doir` files: filetype detection, `//` comments, and the compiler's language server, `doir --lsp`, for diagnostics, completion, hover, go-to-definition and formatting.
+Language support for `.doir` files: filetype detection, `//` comments, and the compiler's language server, `doir lsp`, for diagnostics, completion, hover, go-to-definition and formatting.
 
 ## Requirements
 
 - Neovim 0.11 or later (the plugin uses `vim.lsp.enable`).
-- The `doir` executable, with `--lsp` support, on `PATH`.
+- The `doir` executable, with the `lsp` mode, on `PATH`.
 
 Build the compiler from the repository root:
 
@@ -48,7 +48,7 @@ Every value below is the default:
 
 ```lua
 vim.lsp.config('doir', {
-    cmd = { 'doir', '--lsp' },
+    cmd = { 'doir', 'lsp' },
     settings = {
         doir = {
             format = {

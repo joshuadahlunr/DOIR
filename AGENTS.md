@@ -36,17 +36,18 @@ Three reference codebases guide implementation (`rustc-architecture.md` summariz
 | Generated tables | `uv run tools/gen_tables.py --check` |
 | DOIR documentation | `uv run tools/doir_doc.py --check` |
 | Conformance corpus | `uv run tests/conformance.py` |
-| Full-profile conformance | `uv run tests/conformance.py --checker "bin/doir --check --build" --profile full` (build `bin/doir` first) |
+| Full-profile conformance | `uv run tests/conformance.py --checker "bin/doir --corpus --build" --profile full` (build `bin/doir` first) |
 | Parser differential | `uv run tests/parse_diff.py` (build `bin/doir` first) |
 | Software float model | `uv run tests/software_float.py` |
 | Language server | `uv run tests/lsp_test.py` (build `bin/doir` first) |
 | Editing simulation | `dub build --config=simulate --build=unittest --compiler=ldc2 && bin/doir-simulate [--seed S] [--seeds K] [--steps N] [--trace] [file.doir...]` |
 | Coverage | `python3 tools/coverage.py` |
 
-Entrypoint is `source/main.d`: `doir [-o directory] file.doir...` (check and build each file, `doir.build`), `--print`, `--syntax`, `--check [--build]`, `--bench`.
+Entrypoint is `source/main.d`: `doir [-D"declaration"]... file.doir...` checks and builds each file (`doir.build`), `doir check` does so writing nothing, and `doir lsp` serves the language server; the test tools use the hidden modes `--corpus [--build]`, `--syntax`, `--print` and `--bench`.
+Keep the command line minimal: configuration belongs in the build's DOIR source, and the only outside input is a `-D` declaration, appended to the builtin block (`doir.core.paste.appendText`) so every level sees it; never add a user-facing option.
 `source/doir/build.d` is a build (`roadmap.md` Phases 6 and 7): the builtin block, the backends file, `standard.doir` and the file the build is for, read from the checkout above `bin/`, evaluated by DOIRcore under the full profile, with the bodyless `compiler` builtins folded through its `builtinHook`.
 `source/doir/tower.d` reads the build's tower from source before evaluation (`L-Scan`), and `source/doir/emission.d` folds the output builtins.
-`--check --build` builds a `backends…` case, or a file that lowers a level onto builtin, as the build's backends file.
+`--corpus --build` builds a `backends…` case, or a file that lowers a level onto builtin, as the build's backends file.
 `reference/compiler.doir` is built into `bin/doir` through dub's `stringImportPaths`, so edit it there and rebuild.
 `core/source/doir/core/syntax/tables.d` is generated from `doir.peg` via `tools/gen_tables.py`; never hand-edit it.
 

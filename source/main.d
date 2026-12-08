@@ -1,16 +1,24 @@
-/// The `doir` executable.
-/// Each file is committed into the store (`doir.source`) and checked, then built as a program of its own (`doir.build`, `roadmap.md` Phase 6), and its diagnostics are printed through libdiagnose.
+/// The `doir` executable: a mode, then files.
+/// Each file is committed into the store (`doir.source`) and checked, then built as a program of its own (`doir.build`), and its diagnostics are printed through libdiagnose.
+/// What a build needs configured belongs in its DOIR source, its backends file or the script that explains how to compile, not on the command line; the one input from outside is a declaration given with `-D`, which every level sees, such as a platform flag the backends file reads.
 ///
-///     doir [-o directory] file.doir...
-///                                   parse, check and build each file, writing the files the builds ask for under the directory (`.` by default) only if every build succeeds (`O-Artifact`); exit 1 if any file has an error
-///     doir --print file.doir...     parse, report, and print each file's program back as DOIR source (`doir.printer`)
-///     doir --syntax file.doir...    print each file's first syntax error, as `tests/parse_diff.py` compares with `doir.peg`
-///     doir --check [--build] [-g grammar] file.doir...
-///     [-p program.doir...]
-///                                   check each file, printing `path: ok` or `path: FAIL` and its diagnostics, as `tests/doir_check.py` does (`tests/conformance.py --checker`); after `--build`, build each file that passes too, writing nothing, and print `path: pending` for one this phase cannot decide
-///     doir --check --build --tags   print the rule tags a build decides in full, one per line
-///     doir --lsp                    serve the Language Server Protocol on stdin and stdout (`doir.lsp.server`)
-///     doir --bench file.doir [n]    time n one-line edits to the file (200 by default), committed whole and as edits, and the checks before and after them (`roadmap.md` Phases 2-3)
+///     doir [-D"declaration"]... file.doir...
+///                                   check and build each file, writing the files the builds ask for, relative to the working directory, only if every build succeeds (`O-Artifact`); exit 1 if any file has an error
+///     doir check [-D"declaration"]... file.doir...
+///                                   check and evaluate each file as a build would, writing nothing
+///     doir lsp                      serve the Language Server Protocol on stdin and stdout (`doir.lsp.server`)
+///
+/// A `-D` declaration is one line of DOIR, `-D"platform_windows : compiler.pointer_sized = 1"` or `-D "..."`, appended to the builtin block (`doir.core.paste.appendText`), so it names only what that declares.
+///
+/// The test tools use modes the usage text leaves out:
+///
+///     doir --corpus [--build] [-g grammar] file.doir... [-p program.doir...]
+///                                   check each file, printing `path: ok` or `path: FAIL` and its diagnostics, as `tests/doir_check.py` does (`tests/conformance.py --checker`); after `--build`, build each file that passes too, writing nothing, and print `path: pending` for one the compiler cannot decide yet
+///     doir --corpus --build --tags
+///                                   print the rule tags a build decides in full, one per line
+///     doir --syntax file.doir... print each file's first syntax error, as `tests/parse_diff.py` compares with `doir.peg`
+///     doir --print file.doir...  parse, report, and print each file's program back as DOIR source (`doir.printer`)
+///     doir --bench file.doir [n] time n one-line edits to the file (200 by default), committed whole and as edits, and the checks before and after them (`roadmap.md` Phases 2-3)
 module main;
 
 static import bc.threadpool;
@@ -58,7 +66,7 @@ private bool syntaxOnly(const(char)* path) {
 	return !fp.io.print(path, ": ok\n").isNull;
 }
 
-// How far `--check` goes: the rules `tests/doir_check.py` checks, or those and then the file's level-0 build (`--build`, roadmap.md Phase 6).
+// How far `--corpus` goes: the rules `tests/doir_check.py` checks, or those and then the file's level-0 build (`--build`, roadmap.md Phase 6).
 private enum CheckDepth : ubyte {
 	tree,
 	build,
@@ -148,7 +156,7 @@ private bool checkBuild(const(char)* path, const(char)[] text, doir.build.Role r
 	return false;
 }
 
-// `--check`: checks each file, a program after `-p` (L-Entry), building it too after `--build`; `--tags` lists the rules builds decide.
+// `--corpus`: checks each file, a program after `-p` (L-Entry), building it too after `--build`; `--tags` lists the rules builds decide.
 private int checkFiles(int argc, char** argv, doir.build.Prelude prelude) {
 	CheckDepth depth = CheckDepth.tree;
 	for (int i = 2; i < argc; ++i)
@@ -215,21 +223,35 @@ private bool checkAndPrint(ref doir.query.QueryEngine engine, ref doir.core.stri
 	return true;
 }
 
-// The files a build or `--print` names, and the directory `-o` names for what a build writes (O-Artifact).
+// The files a mode names and the declarations `-D` gives.
 private struct Inputs {
 	fp.dynarray.DynamicArray!(const(char)*) paths;
-	const(char)[] output = ".";
+	fp.dynarray.DynamicArray!(const(char)[]) defines;
 }
 
-// Reads the arguments from `first` on into `inputs`; false on refusal or a `-o` with no directory after it.
+// Reads the arguments from `first` on into `inputs`, a `-D` declaration attached or next.
+// False, printed, on refusal, an empty `-D` or another option.
 private bool readInputs(ref Inputs inputs, int argc, char** argv, int first) {
 	for (int i = first; i < argc; ++i) {
-		if (fp.string.slice(argv[i]) != "-o") {
-			if (!fp.dynarray.pushBack(inputs.paths, cast(const(char)*) argv[i])) return false;
-			continue;
+		const argument = fp.string.slice(argv[i]);
+		if (!fp.string.startsWith(argument, "-")) {
+			if (fp.dynarray.pushBack(inputs.paths, cast(const(char)*) argv[i])) continue;
+			cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory reading the arguments\n"); // failing either way
+			return false;
 		}
-		if (++i == argc) return false;
-		inputs.output = fp.string.slice(argv[i]);
+		if (!fp.string.startsWith(argument, "-D")) {
+			cast(void) fp.io.print(fp.io.Console.error, "doir: `", argument, "` is not an option; configure the build in its DOIR source, or give a declaration with -D\"name : type = value\"\n"); // failing either way
+			return false;
+		}
+		const(char)[] declaration = argument[2 .. $];
+		if (declaration.length == 0 && ++i < argc) declaration = fp.string.slice(argv[i]);
+		if (declaration.length == 0) {
+			cast(void) fp.io.print(fp.io.Console.error, "doir: -D needs a declaration, as in -D\"platform_windows : compiler.pointer_sized = 1\"\n"); // failing either way
+			return false;
+		}
+		if (fp.dynarray.pushBack(inputs.defines, declaration)) continue;
+		cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory reading the arguments\n"); // failing either way
+		return false;
 	}
 	return true;
 }
@@ -251,26 +273,26 @@ private bool commitFile(ref doir.query.QueryEngine engine, ref doir.core.strings
 		&& doir.source.commit(engine, strings, file, fp.string.slice(text)) != fp.pointer.allocationRefused;
 }
 
-// Builds each file as its own program (roadmap.md Phase 6), writing their files under `output` only if all succeed (O-Artifact).
+// Builds each file as its own program, writing their files only if all succeed and `writing` (O-Artifact).
 // False only on refusal.
-private bool buildAll(doir.build.Build[] builds, const(char*)[] paths, const(fp.string.String)[] texts, const(char)[] output, doir.build.Prelude prelude, ref diagnose.Manager manager) {
+private bool buildAll(doir.build.Build[] builds, const(char*)[] paths, const(fp.string.String)[] texts, ref const Inputs inputs, bool writing, doir.build.Prelude prelude, ref diagnose.Manager manager) {
 	assert(builds.length == paths.length, "one build per file");
 	assert(texts.length == paths.length, "every file was read");
 
 	bool built = true;
 	foreach (i, ref build; builds) {
-		if (!doir.build.open(build, prelude, fp.string.slice(paths[i]), fp.string.slice(texts[i]))) return false;
+		if (!doir.build.open(build, prelude, fp.string.slice(paths[i]), fp.string.slice(texts[i]), doir.build.Role.program, fp.dynarray.slice(inputs.defines))) return false;
 		immutable outcome = doir.build.evaluate(build);
 		if (outcome == doir.build.Outcome.refused || !doir.build.report(build, manager)) return false;
 		built &= outcome == doir.build.Outcome.built;
 	}
-	if (!built) return true;
+	if (!built || !writing) return true;
 	if (!doir.build.reportSharedPaths(builds, manager)) return diagnose.hasErrors(manager);
 	foreach (i, ref build; builds) {
-		immutable written = doir.build.writeArtifacts(build, output);
+		immutable written = doir.build.writeArtifacts(build, ".");
 		if (written.failed == fp.pointer.notFound) continue;
-		foreach (ref earlier; builds[0 .. i]) cast(void) doir.build.removeArtifacts(earlier, output); // best effort; the build already failed
-		return reportUnwritable(manager, output, doir.build.artifactsOf(build)[written.failed]);
+		foreach (ref earlier; builds[0 .. i]) cast(void) doir.build.removeArtifacts(earlier, "."); // best effort; the build already failed
+		return reportUnwritable(manager, ".", doir.build.artifactsOf(build)[written.failed]);
 	}
 	return true;
 }
@@ -313,26 +335,32 @@ private void freeBuilds(ref doir.build.Build* builds) {
 /// Returns: Result of the operation.
 extern(C) int main(int argc, char** argv) {
 	if (argc < 2) {
-		cast(void) fp.io.print(fp.io.Console.error, "usage: doir [-o directory] file.doir...\n       doir [--syntax | --print] file.doir...\n       doir --check [--build] [-g grammar] file.doir... [-p program.doir...]\n       doir --check --build --tags\n       doir --bench file.doir [rounds]\n       doir --lsp\n"); // failing either way
+		cast(void) fp.io.print(fp.io.Console.error, "usage: doir [-D\"declaration\"]... file.doir...\n       doir check [-D\"declaration\"]... file.doir...\n       doir lsp\n"); // failing either way
 		return 1;
 	}
 	const mode = fp.string.slice(argv[1]);
-	if (mode == "--lsp") return doir.lsp.server.run(fp.io.Descriptor(0), fp.io.Descriptor(1));
+	if (mode == "lsp") return doir.lsp.server.run(fp.io.Descriptor(0), fp.io.Descriptor(1));
 	auto prelude = preludeOf(fp.string.slice(argv[0]));
 	scope(exit) fp.string.free(prelude);
 	if (prelude.isNull) {
 		cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory finding standard.doir\n"); // failing either way
 		return 1;
 	}
-	if (mode == "--check") return checkFiles(argc, argv, doir.build.Prelude(fp.string.slice(prelude)));
+	if (mode == "--corpus") return checkFiles(argc, argv, doir.build.Prelude(fp.string.slice(prelude)));
 	if (mode == "--syntax") {
 		foreach (i; 2 .. argc)
 			if (!syntaxOnly(argv[i])) return 1;
 		return 0;
 	}
 	if (mode == "--bench") return benchFile(argc, argv);
-
 	immutable printing = mode == "--print";
+	immutable checking = mode == "check";
+	immutable named = printing || checking;
+	return compile(argc, argv, named ? 2 : 1, printing, !checking, doir.build.Prelude(fp.string.slice(prelude)));
+}
+
+// Commits, checks and builds the files named from `first` on, printing them after `printing`, writing after `writing`; the exit status.
+private int compile(int argc, char** argv, int first, bool printing, bool writing, doir.build.Prelude prelude) {
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
 	diagnose.Manager manager;
@@ -354,11 +382,11 @@ extern(C) int main(int argc, char** argv) {
 		fp.dynarray.free(texts);
 	}
 	Inputs inputs;
-	scope(exit) fp.dynarray.free(inputs.paths);
-	if (!readInputs(inputs, argc, argv, printing ? 2 : 1)) {
-		cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory reading the arguments, or `-o` names no directory\n"); // failing either way
-		return 1;
+	scope(exit) {
+		fp.dynarray.free(inputs.paths);
+		fp.dynarray.free(inputs.defines);
 	}
+	if (!readInputs(inputs, argc, argv, first)) return 1;
 
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) files;
 	scope(exit) fp.dynarray.free(files);
@@ -373,7 +401,7 @@ extern(C) int main(int argc, char** argv) {
 	scope(exit) freeBuilds(builds);
 	if (!printing && !diagnose.hasErrors(manager) && fp.dynarray.size(inputs.paths) != 0) {
 		builds = fp.pointer.allocate!(doir.build.Build)(fp.dynarray.size(inputs.paths));
-		if (builds is null || !buildAll(fp.pointer.slice(builds), fp.dynarray.slice(inputs.paths), fp.dynarray.slice(texts), inputs.output, doir.build.Prelude(fp.string.slice(prelude)), manager)) {
+		if (builds is null || !buildAll(fp.pointer.slice(builds), fp.dynarray.slice(inputs.paths), fp.dynarray.slice(texts), inputs, writing, prelude, manager)) {
 			cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory building\n"); // failing either way
 			return 1;
 		}
