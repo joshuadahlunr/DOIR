@@ -55,7 +55,7 @@ export machine : namespace = {
 	// Mizu stores every word least significant byte first, and its opcodes' fields are whole words, so its bits fill bytes least significant first too (`O-Bits`).
 	_ : compiler.pointer_sized = compiler.assembler.bit_order(compiler.assembler.least_significant_first)
 
-	// The passes of the edges onto and out of Mizu (`L-Lower`), named until Phase 7c's descent defines them.
+	// The passes of the edges onto and out of Mizu (`L-Lower`): those `doir.lowering` provides, run in this order.
 	schedule : compiler.byte_pointer = "sequential(inline_functions, assign_registers, materialize_immediates, materialize_labels, lower_functions)"
 
 	// Closes the register classes; the return and yield registers are named per type, not per class.

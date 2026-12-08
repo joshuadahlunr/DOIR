@@ -31,9 +31,9 @@ static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
 static import fp.dynarray;
+static import fp.string;
 static import std.typecons;
 
-version(unittest) static import fp.string;
 
 @nogc nothrow:
 
@@ -93,6 +93,7 @@ struct Lowering {
 	fp.dynarray.DynamicArray!Function functions; /// The functions to emit, in the order first called; owned.
 	fp.dynarray.DynamicArray!CallEdge calls; /// Every call of an emitted function; owned.
 	ecrs.registry.EntityId emitting = ecrs.registry.invalidEntity; /// The function whose body is being emitted, whose `std.return` is `emit_return`.
+	size_t emittedFunctions; /// How many queued functions `lower_functions` emitted.
 	ulong registers; /// How many registers were given out.
 	size_t lines; /// How many of the program's lines were lowered.
 }
@@ -216,7 +217,12 @@ doir.core.host.HookResult fold(ref Lowering lowering, ref doir.core.evaluation.E
 	return doir.core.host.HookResult.pending;
 }
 
-/// Lowers each `Runtime` line of `program`'s root in lexical order onto the host target whose backend is `host`, then emits each function that survived inlining, then runs the host's `compiler_impl.write_object` if a line was lowered.
+/// The passes lowering provides (`L-Lower`), which an edge onto builtin names in its pass list, `sequential(...)` or one name.
+/// `inline_functions` lowers the program's lines, inlining what does not survive, and `lower_functions` emits what does; registers, immediates and labels are assigned and materialized as the machine's bodies run inside them, so those three passes check what the two left.
+static immutable string[5] providedPasses = ["inline_functions", "assign_registers", "materialize_immediates", "materialize_labels", "lower_functions"];
+
+/// Runs the passes `passes` names, in order, lowering each `Runtime` line of `program`'s root onto the host target whose backend is `host`, then runs the host's `compiler_impl.write_object` if a line was lowered.
+/// A name lowering does not provide is an error at `edge`, the `lower_to` call whose list it is.
 ///
 /// Params:
 ///   lowering = The lowering.
@@ -224,6 +230,8 @@ doir.core.host.HookResult fold(ref Lowering lowering, ref doir.core.evaluation.E
 ///   program = The program's root.
 ///   host = The host target backend's root.
 ///   standard = The root of `std`'s level, or `invalidEntity`.
+///   passes = The pass list of the host's edge onto builtin.
+///   edge = That edge's `lower_to` call, where an error goes.
 ///
 /// Returns: How it went.
 /// Examples:
@@ -237,12 +245,38 @@ doir.core.host.HookResult fold(ref Lowering lowering, ref doir.core.evaluation.E
 /// scope(exit) doir.core.evaluation.free(evaluation);
 /// Lowering lowering;
 /// scope(exit) free(lowering);
-/// assert(lower(lowering, evaluation, ecrs.context.addEntity(store), ecrs.context.addEntity(store), ecrs.registry.invalidEntity) == Lowered.done);
+/// immutable program = ecrs.context.addEntity(store);
+/// assert(lower(lowering, evaluation, program, ecrs.context.addEntity(store), ecrs.registry.invalidEntity, "sequential(inline_functions, lower_functions)", program) == Lowered.done);
 /// ---
-Lowered lower(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId program, ecrs.registry.EntityId host, ecrs.registry.EntityId standard) {
-	auto store = evaluation.store;
+Lowered lower(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId program, ecrs.registry.EntityId host, ecrs.registry.EntityId standard, const(char)[] passes, ecrs.registry.EntityId edge) {
 	lowering.host = host;
 	lowering.standard = standard;
+	const(char)[][providedPasses.length] order;
+	immutable count = parsePasses(passes, order);
+	if (count == 0) return failed(evaluation, edge, "L-Lower: this pass list names no pass, or one lowering does not provide", "write `sequential(...)` over inline_functions, assign_registers, materialize_immediates, materialize_labels and lower_functions");
+	bool inlined = false;
+	foreach (name; order[0 .. count]) {
+		Lowered ran = Lowered.done;
+		if (name == "inline_functions") {
+			ran = lowerProgram(lowering, evaluation, program);
+			inlined = true;
+		} else if (name == "lower_functions") ran = emitFunctions(lowering, evaluation);
+		else if (name == "assign_registers") ran = checkRegisters(lowering, evaluation, program);
+		else if (name == "materialize_labels") ran = checkLabels(lowering, evaluation, program);
+		if (ran != Lowered.done) return ran;
+	}
+	if (!inlined && hasRuntimeLine(evaluation, program)) return failed(evaluation, edge, "L-Lower: the host's edge onto builtin has no `inline_functions`, so the program's runtime lines are never lowered", "add `inline_functions` to its pass list");
+	if (lowering.lines == 0) return Lowered.done;
+	if (fp.dynarray.size(lowering.functions) != 0 && lowering.emittedFunctions == 0) return failed(evaluation, edge, "L-Lower: the program calls functions that survive inlining, and the host's edge onto builtin has no `lower_functions` after `inline_functions`", "add `lower_functions` to its pass list, after `inline_functions`");
+	static immutable string[2] writer = ["compiler_impl", "write_object"];
+	immutable write = findPath(evaluation, host, writer[]);
+	if (write == ecrs.registry.invalidEntity) return failed(evaluation, program, "O-Format: the host target has no `compiler_impl.write_object`, so the program's code is never written", "paste an executable format into the host's backend namespace beside its machine");
+	return inlineBody(lowering, evaluation, program, write, null, 0);
+}
+
+// `inline_functions`: lowers each `Runtime` line of the program's root in lexical order (L-Entry).
+private Lowered lowerProgram(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId program) {
+	auto store = evaluation.store;
 	auto block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, program);
 	if (block is null) return Lowered.done;
 	if (!numberLabels(lowering, evaluation, fp.dynarray.slice(block.related))) return refusedLowering(evaluation);
@@ -253,13 +287,67 @@ Lowered lower(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluat
 		if (lowered != Lowered.done) return lowered;
 		++lowering.lines;
 	}
-	if (lowering.lines == 0) return Lowered.done;
-	immutable emitted = emitFunctions(lowering, evaluation);
-	if (emitted != Lowered.done) return emitted;
-	static immutable string[2] writer = ["compiler_impl", "write_object"];
-	immutable write = findPath(evaluation, host, writer[]);
-	if (write == ecrs.registry.invalidEntity) return failed(evaluation, program, "O-Format: the host target has no `compiler_impl.write_object`, so the program's code is never written", "paste an executable format into the host's backend namespace beside its machine");
-	return inlineBody(lowering, evaluation, program, write, null, 0);
+	return Lowered.done;
+}
+
+// `assign_registers`: every runtime line of the program's root that declares a value with bits is bound to a register or a value (REG-Virt).
+private Lowered checkRegisters(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId program) {
+	auto store = evaluation.store;
+	auto block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, program);
+	if (block is null || lowering.lines == 0) return Lowered.done;
+	foreach (line; fp.dynarray.slice(block.related)) {
+		if (!ecrs.context.hasComponent!(doir.core.components.semantics.Runtime)(*store, line)) continue;
+		const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*store, typeWritten(evaluation, line));
+		if (definition !is null && definition.size != 0 && bindingOf(lowering, line) is null) return failed(evaluation, line, "REG-Virt: this runtime value was given no register", "have the machine's body for its callee ask for `return_register`, or hand a value back");
+	}
+	return Lowered.done;
+}
+
+// `materialize_labels`: every label of the program's root was numbered where it is placed (B-Label).
+private Lowered checkLabels(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId program) {
+	auto store = evaluation.store;
+	auto block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, program);
+	if (block is null || lowering.lines == 0) return Lowered.done;
+	foreach (line; fp.dynarray.slice(block.related)) {
+		const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, line);
+		char[256] buffer;
+		if (call is null || doir.core.folding.stdPath(evaluation, doir.core.types.through(*store, call.callee), buffer) != "place_label") continue;
+		if (numberOf(lowering, line) == 0) return failed(evaluation, line, "B-Label: this label was never numbered", "place labels with `std.place_label()` at a block's level");
+	}
+	return Lowered.done;
+}
+
+// Whether the program's root has a line marked `Runtime`.
+private bool hasRuntimeLine(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId program) {
+	auto block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, program);
+	if (block is null) return false;
+	foreach (line; fp.dynarray.slice(block.related))
+		if (ecrs.context.hasComponent!(doir.core.components.semantics.Runtime)(*evaluation.store, line)) return true;
+	return false;
+}
+
+// The pass names `passes` lists, `sequential(a, b)` or one name, into `order`; 0 if it is malformed or names one lowering does not provide.
+private size_t parsePasses(const(char)[] passes, ref const(char)[][providedPasses.length] order) {
+	const(char)[] list = trimmed(passes);
+	if (fp.string.startsWith(list, "sequential(") && list.length > "sequential(".length && list[$ - 1] == ')') list = list["sequential(".length .. $ - 1];
+	size_t count = 0;
+	size_t start = 0;
+	foreach (i; 0 .. list.length + 1) {
+		if (i < list.length && list[i] != ',') continue;
+		const name = trimmed(list[start .. i]);
+		start = i + 1;
+		bool provided = false;
+		foreach (known; providedPasses) provided |= known == name;
+		if (!provided || count == order.length) return 0;
+		order[count++] = name;
+	}
+	return count;
+}
+
+private const(char)[] trimmed(const(char)[] text) {
+	while (text.length && (text[0] == ' ' || text[0] == '\t')) text = text[1 .. $];
+	while (text.length && (text[$ - 1] == ' ' || text[$ - 1] == '\t')) text = text[0 .. $ - 1];
+	return text;
 }
 
 
@@ -479,6 +567,7 @@ private Lowered emitFunctions(ref Lowering lowering, ref doir.core.evaluation.Ev
 		lowered = lowerEntries(lowering, evaluation, fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, routine).related), 1, false, yield);
 		if (lowered == Lowered.done && !yield.emitted) lowered = inlineBody(lowering, evaluation, routine, epilogue, frame[], 0);
 		if (lowered != Lowered.done) return lowered;
+		++lowering.emittedFunctions;
 	}
 	return recursion(lowering, evaluation);
 }
@@ -803,4 +892,19 @@ private ulong nextRegister(ref const Lowering lowering, ref doir.core.evaluation
 	immutable doir.core.components.semantics.Comptime[1] unplaced = [doir.core.components.semantics.Comptime([argument], 0, doir.core.components.semantics.ComptimeKind.entity)];
 	assert(fold(lowering, evaluation, call, "assembler.label_number", unplaced[], result) == doir.core.host.HookResult.failed, "an unplaced one has none");
 	assert(fold(lowering, evaluation, call, "assembler.pin_register", null, result) == doir.core.host.HookResult.pending, "pinning waits for the allocator");
+}
+
+@system unittest { // a pass list naming a pass lowering does not provide fails at its edge; a program with no runtime line needs no inlining (L-Lower)
+	static import ecrs.context;
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	auto evaluation = doir.core.evaluation.Evaluation(&store);
+	scope(exit) doir.core.evaluation.free(evaluation);
+	Lowering lowering;
+	scope(exit) free(lowering);
+	immutable program = ecrs.context.addEntity(store), host = ecrs.context.addEntity(store), edge = ecrs.context.addEntity(store);
+	assert(lower(lowering, evaluation, program, host, ecrs.registry.invalidEntity, "sequential(inline_functions, unroll_loops)", edge) == Lowered.failed, "an unknown pass fails");
+	assert(evaluation.diagnostics[0].subject == edge, "at the edge");
+	assert(fp.string.contains(fp.string.slice(evaluation.diagnostics[0].hint), "lower_functions"), "and the hint names the passes there are");
+	assert(lower(lowering, evaluation, program, host, ecrs.registry.invalidEntity, "lower_functions", edge) == Lowered.done, "a program with no runtime line needs no inlining");
 }

@@ -15,12 +15,14 @@
 module doir.build;
 
 static import diagnose;
+static import doir.components.lowering;
 static import doir.components.query;
 static import doir.core.components.ast;
 static import doir.core.components.semantics;
 static import doir.core.components.source;
 static import doir.core.diagnostics;
 static import doir.core.evaluation;
+static import doir.core.folding;
 static import doir.core.host;
 static import doir.core.locations;
 static import doir.core.parse;
@@ -35,6 +37,7 @@ static import doir.semantics;
 static import doir.tower;
 static import ecrs.context;
 static import ecrs.registry;
+static import ecrs.relation;
 static import ecrs.storage;
 static import fp.dynarray;
 static import fp.io;
@@ -226,14 +229,50 @@ Outcome evaluate(ref Build build) {
 	}
 	evaluation.pendingAt = ecrs.registry.invalidEntity;
 	cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, true))(*evaluation, build.subject); // `refused` says if it failed
-	if (!evaluation.refused && evaluation.pendingAt == ecrs.registry.invalidEntity && !reportedError(build) && fp.dynarray.size(build.tower.levels) > build.tower.host)
-		cast(void) doir.lowering.lower(build.lowering, *evaluation, build.subject, build.tower.levels[build.tower.host].root, standardRoot(build)); // what it finds is reported, or pending
+	immutable lowers = evaluation.program != ecrs.registry.invalidEntity && fp.dynarray.size(build.tower.levels) > build.tower.host;
+	if (lowers && !evaluation.refused && evaluation.pendingAt == ecrs.registry.invalidEntity && !reportedError(build))
+		if (doir.query.query!LowerProgram(build.engine, LowerProgram.Key([build.subject, build.tower.levels[build.tower.host].root])) is null) evaluation.refused = true;
 	if (!gatherDiagnostics(build)) evaluation.refused = true;
 	cast(void) doir.emission.finishContributions(*evaluation, build.emission); // what it finds is reported
 	if (evaluation.refused || build.engine.refused) return Outcome.refused;
 	foreach (ref diagnostic; fp.dynarray.slice(evaluation.diagnostics))
 		if (diagnostic.kind == diagnose.Kind.error) return Outcome.failed;
 	return evaluation.pendingAt == ecrs.registry.invalidEntity ? Outcome.built : Outcome.pending;
+}
+
+/// The program's lowering onto the host target, as the query that owns what it retires (`L-Lower`, `L-Erase`): it runs the passes of the host's edge onto builtin (`doir.lowering.lower`), then retires each of the program's declarations for the target.
+/// Afterwards no query of a level beneath the program may have read one, which it checks on the engine's dependency graph.
+/// A build runs it once, after every level is evaluated; what lowering emits is not yet owned by queries (`roadmap.md` Phase 9), so it must not run twice.
+struct LowerProgram {
+	alias Key = ecrs.relation.Relation!2; /// The program's root, and the host target backend's root, which names the target.
+	alias Value = doir.lowering.Lowered; /// How it went.
+
+	/// Lowers and retires.
+	///
+	/// Params:
+	///   engine = The build's engine.
+	///   key = The program and the target.
+	///
+	/// Returns: How lowering went.
+	/// Examples:
+	/// ---
+	/// Build build;
+	/// scope(exit) free(build);
+	/// assert(open(build, Prelude.init, "a.doir", "x : std.u8 = 1\n"));
+	/// assert(evaluate(build) == Outcome.built);
+	/// ---
+	static Value compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
+		auto evaluation = &(cast(doir.semantics.Semantics*) engine.semantics).evaluation;
+		auto build = cast(Build*) evaluation.builtinContext;
+		// An implicit edge, as the default backend's, has no list, so it runs every pass lowering provides, in order.
+		const edge = hostEdge(*build);
+		const passes = edge is null ? "sequential(inline_functions, assign_registers, materialize_immediates, materialize_labels, lower_functions)" : passesOf(*build, *edge);
+		immutable site = edge is null ? key.related[1] : edge.site;
+		immutable lowered = doir.lowering.lower(build.lowering, *evaluation, key.related[0], key.related[1], standardRoot(*build), passes, site);
+		if (lowered != doir.lowering.Lowered.done || build.lowering.lines == 0) return lowered;
+		if (!retireAll(engine, key.related[0], key.related[1])) return doir.lowering.Lowered.failed;
+		return readBarrier(*build, key.related[0]) ? lowered : doir.lowering.Lowered.failed;
+	}
 }
 
 /// `type_of`: the type `declaration` is declared with, through its aliases, evaluating it first if it has not been (`R-Order`), as the build's `doir.semantics.Evaluate` query.
@@ -501,6 +540,69 @@ private bool demand(ref Build build, ecrs.registry.EntityId declaration, bool co
 private ecrs.registry.EntityId standardRoot(ref const Build build) {
 	if (build.tower.standard >= fp.dynarray.size(build.tower.levels)) return ecrs.registry.invalidEntity;
 	return build.tower.levels[build.tower.standard].root;
+}
+
+// The host target's edge onto builtin, whose pass list lowering runs; null if it has none written.
+private const(doir.tower.Edge)* hostEdge(ref const Build build) {
+	foreach (ref edge; fp.dynarray.slice(build.tower.edges))
+		if (edge.explicit && edge.from == build.tower.host && edge.to == 0) return &edge;
+	return null;
+}
+
+// The text of an edge's pass list, a string literal its `passes` declaration is bound to; empty if it is none.
+private const(char)[] passesOf(ref Build build, ref const doir.tower.Edge edge) {
+	if (edge.passes == ecrs.registry.invalidEntity) return null;
+	const value = doir.core.folding.valueOf(build.semantics.evaluation, edge.passes);
+	if (value.isNull || value.get.kind != doir.core.components.semantics.ComptimeKind.bytes) return null;
+	return doir.core.strings.text(build.strings, doir.core.strings.StringId(cast(uint) value.get.bits));
+}
+
+// Retires every declaration in the program, through its blocks and bodies, for `target` (L-Erase); false on refusal.
+private bool retireAll(ref doir.query.QueryEngine engine, ecrs.registry.EntityId program, ecrs.registry.EntityId target) {
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) pending;
+	scope(exit) fp.dynarray.free(pending);
+	if (!fp.dynarray.pushBack(pending, program)) return false;
+	while (fp.dynarray.size(pending) != 0) {
+		immutable block = pending[fp.dynarray.size(pending) - 1];
+		cast(void) fp.dynarray.removeLast(pending, 1); // just checked non-empty
+		const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*engine.store, block);
+		if (entries is null) continue;
+		foreach (entry; fp.dynarray.slice(entries.related))
+			if (!doir.components.lowering.retire(engine, entry, target) || !fp.dynarray.pushBack(pending, entry)) return false;
+	}
+	return true;
+}
+
+// The L-Erase read barrier: no query but the program's own read a declaration lowering retired; false if one did, reported.
+private bool readBarrier(ref Build build, ecrs.registry.EntityId program) {
+	immutable id = ecrs.registry.componentId!(doir.components.query.Reads)();
+	auto storage = id == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) build.store, id);
+	if (storage is null) return true;
+	immutable evaluates = ecrs.registry.componentId!(doir.components.query.QueryKey!(doir.semantics.Evaluate))();
+	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
+		if (owner == ecrs.registry.invalidEntity) continue;
+		// Only a declaration's evaluation belongs to a level; the program's own may read it.
+		const key = ecrs.context.findComponent!(doir.components.query.QueryKey!(doir.semantics.Evaluate))(build.store, owner);
+		if (evaluates == fp.pointer.notFound || key is null || within(build, key.key.related[0], program)) continue;
+		foreach (read; fp.dynarray.slice(ecrs.context.getComponent!(doir.components.query.Reads)(build.store, owner).related)) {
+			if (!within(build, read, program) || read == program) continue;
+			cast(void) doir.core.evaluation.report(build.semantics.evaluation, key.key.related[0], diagnose.Kind.error, "L-Erase: this declaration, beneath the program, reads one of the program's, which lowering retired", "name only what this level and those beneath it declare (L-Mono)"); // a refusal sets `refused`
+			return false;
+		}
+	}
+	return true;
+}
+
+// Whether `entity` is `root` or declared inside it.
+private bool within(ref const Build build, ecrs.registry.EntityId entity, ecrs.registry.EntityId root) {
+	ecrs.registry.EntityId at = entity;
+	foreach (climb; 0 .. doir.core.locations.maxClimb) {
+		if (at == root) return true;
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(build.store, at);
+		if (parent is null) return false;
+		at = parent.parent;
+	}
+	return false;
 }
 
 // Whether some query reported an error, before `gatherDiagnostics` copies them.
@@ -885,6 +987,9 @@ version(unittest) {
 	assert(bytes[58] == 1, "t0");
 	assert(bytes[60] == 1, "plus t0");
 	assert(bytes[64] == 0x03, "then halts");
+	immutable target = build.tower.levels[build.tower.host].root;
+	assert(doir.components.lowering.retiredFor(build.engine, entry(build, 2), target).get, "lowering retired the program's declarations for the host (L-Erase)");
+	assert(!doir.components.lowering.retiredFor(build.engine, target, target).get, "and nothing of the levels beneath");
 }
 
 @system unittest { // a std primitive the host gives no body leaves the build pending at its line; a program with no runtime line writes nothing (L-Lower)
