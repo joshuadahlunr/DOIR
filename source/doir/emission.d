@@ -433,8 +433,9 @@ private doir.core.host.HookResult write(ref Fold fold, Builtin builtin) {
 		}
 		return done(fold, text.length == 0 ? 0 : cast(ubyte) text[$ - 1]);
 	}
-	const value = integerAt(fold, 1);
-	if (value.isNull) return reject(fold, "O-Bits: the value written is not a number", "pass a name bound to an integer");
+	// A float is written as its bits, as an encoder loads a float constant (O-Bits).
+	const value = fold.arguments[1].kind == doir.core.components.semantics.ComptimeKind.float_ ? typeof(integerAt(fold, 1))(fold.arguments[1].bits) : integerAt(fold, 1);
+	if (value.isNull) return reject(fold, "O-Bits: the value written is not a number", "pass a name bound to an integer or a float");
 	if (builtin == Builtin.emit) {
 		immutable written = appendBits(fold, *section, value.get & 0xFF, 8);
 		return written == doir.core.host.HookResult.done ? done(fold, value.get & 0xFF) : written;

@@ -1,0 +1,27 @@
+// Floats on Mizu's float instructions (N-Float, N-FloatConvert): binary64 and binary32 arithmetic and comparison, and conversions between floats and integers.
+// expect: u64 = 4613937818241073152, i64 = 4613937818241073152, f64 = 3
+// expect: u64 = 4612811918334230528, i64 = 4612811918334230528, f64 = 2.5
+// expect: u64 = 1
+// expect: u64 = 3
+// expect: u64 = 1084227584
+// expect: u64 = 4617315517961601024, i64 = 4617315517961601024, f64 = 5
+one_and_a_half : std.numbers.f64 = 1.5
+x : std.numbers.f64 = std.comptime_to_runtime(one_and_a_half)
+doubled : std.numbers.f64 = std.float.add(x, x)
+_ : _ = mizu.debug_print(doubled)
+one_constant : std.numbers.f64 = 1.0
+one : std.numbers.f64 = std.comptime_to_runtime(one_constant)
+difference : std.numbers.f64 = std.float.subtract(doubled, x)
+plus_one : std.numbers.f64 = std.float.add(difference, one)
+_ : _ = mizu.debug_print(plus_one)
+smaller : std.u1 = std.float.is_less(x, doubled)
+_ : _ = mizu.debug_print(smaller)
+truncated : std.numbers.u64 = std.numbers.float_convert(doubled)
+_ : _ = mizu.debug_print(truncated)
+five_constant : std.numbers.u64 = 5
+five : std.numbers.u64 = std.comptime_to_runtime(five_constant)
+five_single : std.numbers.f32 = std.numbers.float_convert(five)
+_ : _ = mizu.debug_print(five_single)
+five_double : std.numbers.f64 = std.numbers.float_convert(five_single)
+_ : _ = mizu.debug_print(five_double)
+_ : _ = std.halt()

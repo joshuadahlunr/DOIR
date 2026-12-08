@@ -392,7 +392,7 @@ private Lowered splice(ref Lowering lowering, ref doir.core.evaluation.Evaluatio
 // bounded: `maxDepth`, through `lowerEntries`
 private Lowered inlineBody(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, ecrs.registry.EntityId definition, const(Binding)[] given, size_t depth) {
 	auto store = evaluation.store;
-	immutable bound = bindParameters(lowering, evaluation, definition, given);
+	immutable bound = bindParameters(lowering, evaluation, line, definition, given);
 	if (bound == Bound.refused) return refusedLowering(evaluation);
 	if (bound == Bound.mismatched) return failed(evaluation, line, "L-Lower: this call's arguments do not match the parameters of the body lowering inlines for it", "declare the target's body with the parameters of the prototype it defines");
 	immutable savedLine = lowering.current, savedRegister = lowering.currentRegister;
@@ -549,12 +549,14 @@ private enum Bound : ubyte {
 	refused,
 }
 
-// Binds `definition`'s explicit parameters to `given` in order, then each deduced one to the type of the first argument it types.
-private Bound bindParameters(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId definition, const(Binding)[] given) {
+// Binds `definition`'s explicit parameters to `given` in order, then each deduced one to the type of the first argument it types, or else of `line`.
+private Bound bindParameters(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, ecrs.registry.EntityId definition, const(Binding)[] given) {
 	auto store = evaluation.store;
 	auto declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, definition);
 	if (declared is null) return given.length == 0 ? Bound.done : Bound.mismatched;
-	auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, doir.core.types.through(*store, declared.type));
+	immutable functionType = doir.core.types.through(*store, declared.type);
+	auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, functionType);
+	const returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*store, functionType);
 	const formal = inputs is null ? null : fp.dynarray.slice(inputs.related);
 	immutable deduced = doir.core.resolution.builtinNamed(evaluation, "deduced_type");
 	size_t next = 0;
@@ -568,13 +570,16 @@ private Bound bindParameters(ref Lowering lowering, ref doir.core.evaluation.Eva
 	if (next != given.length) return Bound.mismatched;
 	foreach (parameter; formal) {
 		if (typeWritten(evaluation, parameter) != deduced) continue;
+		// The return type it is, from the line's declared type (D-Return), unless an argument's type says first.
+		ecrs.registry.EntityId type = ecrs.registry.invalidEntity;
+		if (returned !is null && returned.type == parameter) type = typeWritten(evaluation, line);
 		foreach (typed; formal) {
 			const written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, typed);
 			if (written is null || written.type != parameter) continue;
-			immutable type = typeOfBinding(lowering, evaluation, typed);
-			if (!fp.dynarray.pushBack(lowering.bindings, Binding([parameter, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime([type], 0, doir.core.components.semantics.ComptimeKind.entity), noRegister))) return Bound.refused;
+			type = typeOfBinding(lowering, evaluation, typed);
 			break;
 		}
+		if (type != ecrs.registry.invalidEntity && !fp.dynarray.pushBack(lowering.bindings, Binding([parameter, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime([type], 0, doir.core.components.semantics.ComptimeKind.entity), noRegister))) return Bound.refused;
 	}
 	return Bound.done;
 }

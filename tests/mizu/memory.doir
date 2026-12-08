@@ -1,0 +1,72 @@
+// Memory on Mizu's stack (MEM-Stack, B-Loop): a counter lives in a stack cell, since a loop's blocks share nothing across iterations but memory, and each block reloads it.
+// expect: u64 = 2
+// expect: u64 = 1
+// expect: u64 = 0
+// expect: u64 = 7
+// expect: u64 = 10
+// expect: u64 = 11
+// expect: u64 = 12
+u64_pointer : type = std.types.pointer(std.numbers.u64)
+counter : u64_pointer = std.stack.allocate(std.numbers.u64)
+three_constant : std.numbers.u64 = 3
+three : std.numbers.u64 = std.comptime_to_runtime(three_constant)
+_ : std.numbers.u64 = std.pointers.store(counter, three)
+
+more : block = {
+	current : std.numbers.u64 = std.pointers.load(counter)
+	zero : std.numbers.u64 = 0
+	zero_runtime : std.numbers.u64 = std.comptime_to_runtime(zero)
+	going : std.u1 = std.integer.is_not_equal(current, zero_runtime)
+	_ : _ = std.block_result(going)
+}
+count_down : block = {
+	current : std.numbers.u64 = std.pointers.load(counter)
+	one : std.numbers.u64 = 1
+	one_runtime : std.numbers.u64 = std.comptime_to_runtime(one)
+	next : std.numbers.u64 = std.integer.subtract(current, one_runtime)
+	_ : std.numbers.u64 = std.pointers.store(counter, next)
+	_ : _ = mizu.debug_print(next)
+	_ : _ = std.block_result(std.nothing)
+}
+_ : void = std.while(more, count_down)
+
+// A byte stored and loaded through a pointer moves eight bits, and an unsigned byte wraps.
+u8_pointer : type = std.types.pointer(std.u8)
+cell : u8_pointer = std.stack.allocate(std.u8)
+big_constant : std.numbers.u64 = 263
+big : std.numbers.u64 = std.comptime_to_runtime(big_constant)
+narrowed : std.u8 = std.numbers.truncate(big)
+_ : std.u8 = std.pointers.store(cell, narrowed)
+loaded : std.u8 = std.pointers.load(cell)
+_ : _ = mizu.debug_print(loaded)
+
+// A `for` over a cell from 10 up to 13: its blocks are the initialization, the condition, the step and the body.
+index : u64_pointer = std.stack.allocate(std.numbers.u64)
+start : block = {
+	ten : std.numbers.u64 = 10
+	ten_runtime : std.numbers.u64 = std.comptime_to_runtime(ten)
+	_ : std.numbers.u64 = std.pointers.store(index, ten_runtime)
+	_ : _ = std.block_result(std.nothing)
+}
+below_thirteen : block = {
+	current : std.numbers.u64 = std.pointers.load(index)
+	thirteen : std.numbers.u64 = 13
+	thirteen_runtime : std.numbers.u64 = std.comptime_to_runtime(thirteen)
+	going : std.u1 = std.integer.is_less(current, thirteen_runtime)
+	_ : _ = std.block_result(going)
+}
+step_up : block = {
+	current : std.numbers.u64 = std.pointers.load(index)
+	one : std.numbers.u64 = 1
+	one_runtime : std.numbers.u64 = std.comptime_to_runtime(one)
+	next : std.numbers.u64 = std.integer.add(current, one_runtime)
+	_ : std.numbers.u64 = std.pointers.store(index, next)
+	_ : _ = std.block_result(std.nothing)
+}
+print_index : block = {
+	current : std.numbers.u64 = std.pointers.load(index)
+	_ : _ = mizu.debug_print(current)
+	_ : _ = std.block_result(std.nothing)
+}
+_ : void = std.for(start, below_thirteen, step_up, print_index)
+_ : _ = std.halt()

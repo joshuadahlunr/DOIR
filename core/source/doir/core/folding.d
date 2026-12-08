@@ -280,6 +280,14 @@ private Folding dispatch(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	return inline(evaluation, site, callee, values, depth + 1, result);
 }
 
+// A number a hook handed back untyped takes the type `declaration` declares, so a primitive reading its width can use it (C-Interpret).
+private void typeByDestination(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, ref doir.core.components.semantics.Comptime value) {
+	immutable number = value.kind == doir.core.components.semantics.ComptimeKind.integer || value.kind == doir.core.components.semantics.ComptimeKind.float_;
+	if (!number || value.entity != ecrs.registry.invalidEntity) return;
+	auto declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, declaration);
+	if (declared !is null) value.entity = through(*evaluation.store, declared.type);
+}
+
 // Binds `callee`'s explicit parameters to `values`, in order, in `frame`; false if they do not match.
 private bool bindParameters(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)[] values, ref Frame frame) {
 	auto store = evaluation.store;
@@ -351,6 +359,7 @@ private Folding runDeclarations(ref doir.core.evaluation.Evaluation evaluation, 
 			} else {
 				immutable folded = foldCall(evaluation, site, entity, &frame, depth, value);
 				if (folded != Folding.folded) return folded;
+				typeByDestination(evaluation, entity, value);
 			}
 		} else {
 			const named = valueIn(evaluation, &frame, entity);
@@ -426,6 +435,7 @@ Folding fold(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Entit
 	immutable site = declaration;
 	immutable folded = foldCall(evaluation, site, declaration, null, 0, value);
 	if (folded != Folding.folded) return folded;
+	typeByDestination(evaluation, declaration, value);
 	if (!ecrs.context.setComponent!(doir.core.components.semantics.Comptime)(*store, declaration, value) || !doir.core.evaluation.wrote!(doir.core.components.semantics.Comptime)(evaluation, declaration)) {
 		evaluation.refused = true;
 		return Folding.failed;
@@ -568,7 +578,9 @@ Folding foldCallWith(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 	if (evaluation.strings is null) return Folding.pending;
 	immutable priorSteps = evaluation.steps;
 	scope(exit) if (priorSteps == 0) evaluation.steps = 0;
-	return dispatch(evaluation, site, declaration, through(*evaluation.store, call.callee), values, 0, result);
+	immutable folded = dispatch(evaluation, site, declaration, through(*evaluation.store, call.callee), values, 0, result);
+	if (folded == Folding.folded) typeByDestination(evaluation, declaration, result);
+	return folded;
 }
 
 // --- tests -------------------------------------------------------------------
@@ -644,7 +656,8 @@ version(unittest) {
 	assert(valueOf(fixture.evaluation, entry(fixture, 4)).get.bits == 0, "a read above the modifier sees the type unmodified (M-Lexical)");
 	assert(valueOf(fixture.evaluation, entry(fixture, 6)).get.bits == 1, "a read above the modifier sees the type unmodified (M-Lexical)");
 
-	assert(valueOf(fixture.evaluation, entry(fixture, 9)).get == doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 1, doir.core.components.semantics.ComptimeKind.integer), "valueOf(f.evaluation, entry(f, 9)).get == doir.core.component...");
+	assert(valueOf(fixture.evaluation, entry(fixture, 9)).get.bits == 1, "the two pointers are one type");
+	assert(valueOf(fixture.evaluation, entry(fixture, 9)).get.entity == doir.core.types.through(fixture.store, ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(fixture.store, entry(fixture, 9)).type), "and a hook's untyped number takes its destination's type (C-Interpret)");
 
 	assert(valueOf(fixture.evaluation, entry(fixture, 11)).get.bits == 8, "a packed record of one u8 is eight bits");
 }

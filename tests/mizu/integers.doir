@@ -14,6 +14,9 @@
 // expect: u64 = 1
 // expect: u64 = 18446744073709551610
 // expect: u64 = 0
+// expect: u64 = 1
+// expect: u64 = 18446744073709551614
+// expect: u64 = 4
 five_constant : std.numbers.u64 = 5
 three_constant : std.numbers.u64 = 3
 big_constant : std.numbers.u64 = 0x100000005
@@ -53,4 +56,24 @@ _ : _ = mizu.debug_print(complement)
 neither : std.u1 = std.logical_not(greater)
 _ : _ = mizu.debug_print(neither)
 
+
+// Signed operands pick Mizu's signed instructions, and an unsigned byte wraps.
+minus_one_constant : std.numbers.i64 = -1
+one_constant : std.numbers.i64 = 1
+minus_six_constant : std.numbers.i64 = -6
+three_signed_constant : std.numbers.i64 = 3
+minus_one : std.numbers.i64 = std.comptime_to_runtime(minus_one_constant)
+one_signed : std.numbers.i64 = std.comptime_to_runtime(one_constant)
+minus_six : std.numbers.i64 = std.comptime_to_runtime(minus_six_constant)
+three_signed : std.numbers.i64 = std.comptime_to_runtime(three_signed_constant)
+below : std.u1 = std.integer.is_less(minus_one, one_signed)
+_ : _ = mizu.debug_print(below)
+signed_quotient : std.numbers.i64 = std.integer.divide(minus_six, three_signed)
+_ : _ = mizu.debug_print(signed_quotient)
+two_fifty_constant : std.u8 = 250
+ten_constant : std.u8 = 10
+two_fifty : std.u8 = std.comptime_to_runtime(two_fifty_constant)
+ten : std.u8 = std.comptime_to_runtime(ten_constant)
+wrapped : std.u8 = std.integer.add(two_fifty, ten)
+_ : _ = mizu.debug_print(wrapped)
 _ : _ = std.halt()
