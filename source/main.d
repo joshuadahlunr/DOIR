@@ -1,12 +1,14 @@
 /// The `doir` executable.
-/// For now it parses: each file is committed into the store (`doir.source`) and its diagnostics are printed through libdiagnose.
+/// Each file is committed into the store (`doir.source`) and checked, then built as a program of its own (`doir.build`, `roadmap.md` Phase 6), and its diagnostics are printed through libdiagnose.
 ///
-///     doir file.doir...             parse and report; exit 1 if any file has an error
+///     doir [-o directory] file.doir...
+///                                   parse, check and build each file, writing the files the builds ask for under the directory (`.` by default) only if every build succeeds (`O-Artifact`); exit 1 if any file has an error
 ///     doir --print file.doir...     parse, report, and print each file's program back as DOIR source (`doir.printer`)
 ///     doir --syntax file.doir...    print each file's first syntax error, as `tests/parse_diff.py` compares with `doir.peg`
-///     doir --check [-g grammar] file.doir...
+///     doir --check [--build] [-g grammar] file.doir...
 ///     [-p program.doir...]
-///                                   check each file, printing `path: ok` or `path: FAIL` and its diagnostics, as `tests/doir_check.py` does (`tests/conformance.py --checker`)
+///                                   check each file, printing `path: ok` or `path: FAIL` and its diagnostics, as `tests/doir_check.py` does (`tests/conformance.py --checker`); after `--build`, build each file that passes too, writing nothing, and print `path: pending` for one this phase cannot decide
+///     doir --check --build --tags   print the rule tags a build decides in full, one per line
 ///     doir --lsp                    serve the Language Server Protocol on stdin and stdout (`doir.lsp.server`)
 ///     doir --bench file.doir [n]    time n one-line edits to the file (200 by default), committed whole and as edits, and the checks before and after them (`roadmap.md` Phases 2-3)
 module main;
@@ -14,9 +16,11 @@ module main;
 static import bc.threadpool;
 static import diagnose;
 static import doir.bench;
+static import doir.build;
 static import doir.checks;
 static import doir.core.strings;
 static import doir.core.syntax.parser;
+static import doir.emission;
 static import doir.lsp.server;
 static import doir.printer;
 static import doir.query;
@@ -29,6 +33,7 @@ static import fp.io;
 static import fp.pointer;
 static import fp.string;
 static import fp.string.numbers;
+static import std.typecons;
 
 @nogc nothrow:
 
@@ -53,9 +58,15 @@ private bool syntaxOnly(const(char)* path) {
 	return !fp.io.print(path, ": ok\n").isNull;
 }
 
+// How far `--check` goes: the rules `tests/doir_check.py` checks, or those and then the file's level-0 build (`--build`, roadmap.md Phase 6).
+private enum CheckDepth : ubyte {
+	tree,
+	build,
+}
+
 // Checks one file, as library or program, in its own store, printing its report as `tests/doir_check.py` does.
 // False if it fails or cannot be read.
-private bool checkFile(const(char)* path, bool program) {
+private bool checkFile(const(char)* path, bool program, CheckDepth depth) {
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
 	diagnose.Manager manager;
@@ -80,6 +91,7 @@ private bool checkFile(const(char)* path, bool program) {
 		return false;
 	}
 	immutable count = fp.dynarray.size(manager.diagnostics);
+	if (count == 0 && depth == CheckDepth.build) return checkBuild(path, fp.string.slice(text));
 	bool printed = !fp.io.print(path, count ? ": FAIL\n" : ": ok\n").isNull;
 	foreach (ref diagnostic; fp.dynarray.slice(manager.diagnostics)) {
 		auto hint = fp.dynarray.size(diagnostic.annotations) ? fp.string.slice(diagnostic.annotations[0].message) : fp.string.slice(diagnostic.note);
@@ -88,14 +100,59 @@ private bool checkFile(const(char)* path, bool program) {
 	return printed && count == 0;
 }
 
-// `--check`: the files after it, a `-g` grammar ignored, those after `-p` checked as programs (L-Entry).
+// Prints `  message at line L; hint`, the line left out when `where` is null.
+private bool printLine(const(char)[] indent, const(char)[] message, std.typecons.Nullable!(diagnose.Location) where, const(char)[] hint) {
+	bool printed = !fp.io.print(indent, message).isNull;
+	if (!where.isNull) printed &= !fp.io.print(" at line ", where.get.lineColumn.start.line).isNull;
+	if (hint.length) printed &= !fp.io.print("; ", hint).isNull;
+	return printed && !fp.io.print('\n').isNull;
+}
+
+// Builds the file at `path` as `doir` would, writing nothing, and prints `path: ok`, `path: FAIL` and its diagnostics, or `path: pending` and why.
+// False if it fails.
+private bool checkBuild(const(char)* path, const(char)[] text) {
+	doir.build.Build build;
+	scope(exit) doir.build.free(build);
+	if (!doir.build.open(build, fp.string.slice(path), text)) {
+		cast(void) fp.io.print(path, ": FAIL\n  out of memory building the file\n"); // failing either way
+		return false;
+	}
+	final switch (doir.build.evaluate(build)) {
+		case doir.build.Outcome.built: return !fp.io.print(path, ": ok\n").isNull;
+		case doir.build.Outcome.pending:
+			cast(void) fp.io.print(path, ": pending\n"); // best effort
+			cast(void) printLine("  ", build.evaluation.pendingReason, doir.build.locate(build, build.evaluation.pendingAt), doir.build.pendingHint); // best effort
+			return true;
+		case doir.build.Outcome.refused:
+			cast(void) fp.io.print(path, ": FAIL\n  out of memory building the file\n"); // failing either way
+			return false;
+		case doir.build.Outcome.failed: break;
+	}
+	cast(void) fp.io.print(path, ": FAIL\n"); // failing either way
+	foreach (ref diagnostic; fp.dynarray.slice(build.evaluation.diagnostics)) {
+		cast(void) printLine("  ", fp.string.slice(diagnostic.message), doir.build.locate(build, diagnostic.subject), fp.string.slice(diagnostic.hint)); // best effort
+		foreach (ref annotation; fp.dynarray.slice(diagnostic.annotations)) cast(void) printLine("    ", fp.string.slice(annotation.message), doir.build.locate(build, annotation.target), null); // best effort
+	}
+	return false;
+}
+
+// `--check`: checks each file, a program after `-p` (L-Entry), building it too after `--build`; `--tags` lists the rules builds decide.
 private int checkFiles(int argc, char** argv) {
+	CheckDepth depth = CheckDepth.tree;
+	for (int i = 2; i < argc; ++i)
+		if (fp.string.slice(argv[i]) == "--build") depth = CheckDepth.build;
+	for (int i = 2; i < argc; ++i) {
+		if (fp.string.slice(argv[i]) != "--tags") continue;
+		if (depth == CheckDepth.build)
+			foreach (tag; doir.build.decidedTags) cast(void) fp.io.print(tag, '\n'); // best effort
+		return 0;
+	}
 	bool program = false, passed = true;
 	for (int i = 2; i < argc; ++i) {
 		const argument = fp.string.slice(argv[i]);
 		if (argument == "-g") ++i;
 		else if (argument == "-p") program = true;
-		else passed &= checkFile(argv[i], program);
+		else if (argument != "--build") passed &= checkFile(argv[i], program, depth);
 	}
 	return passed ? 0 : 1;
 }
@@ -146,6 +203,83 @@ private bool checkAndPrint(ref doir.query.QueryEngine engine, ref doir.core.stri
 	return true;
 }
 
+// The files a build or `--print` names, and the directory `-o` names for what a build writes (O-Artifact).
+private struct Inputs {
+	fp.dynarray.DynamicArray!(const(char)*) paths;
+	const(char)[] output = ".";
+}
+
+// Reads the arguments from `first` on into `inputs`; false on refusal or a `-o` with no directory after it.
+private bool readInputs(ref Inputs inputs, int argc, char** argv, int first) {
+	for (int i = first; i < argc; ++i) {
+		if (fp.string.slice(argv[i]) != "-o") {
+			if (!fp.dynarray.pushBack(inputs.paths, cast(const(char)*) argv[i])) return false;
+			continue;
+		}
+		if (++i == argc) return false;
+		inputs.output = fp.string.slice(argv[i]);
+	}
+	return true;
+}
+
+// Reads and commits the file at `path`, keeping its text; an unreadable one is reported.
+// False only on refusal.
+private bool commitFile(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ref diagnose.Manager manager, const(char)* path, ref fp.dynarray.DynamicArray!(fp.string.String) texts, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) files) {
+	auto read = fp.io.readFile(fp.string.slice(path));
+	if (read.isNull) return reportUnreadable(manager, path);
+	auto text = read.get;
+	read.nullify();
+	if (!fp.dynarray.pushBack(texts, text)) {
+		fp.string.free(text);
+		return false;
+	}
+	immutable file = doir.source.addFile(engine, strings, fp.string.slice(path));
+	return file != ecrs.registry.invalidEntity && diagnose.addSource(manager, fp.string.slice(path), fp.string.slice(text))
+		&& fp.dynarray.pushBack(files, file)
+		&& doir.source.commit(engine, strings, file, fp.string.slice(text)) != fp.pointer.allocationRefused;
+}
+
+// Builds each file as its own program (roadmap.md Phase 6), writing their files under `output` only if all succeed (O-Artifact).
+// False only on refusal.
+private bool buildAll(doir.build.Build[] builds, const(char*)[] paths, const(fp.string.String)[] texts, const(char)[] output, ref diagnose.Manager manager) {
+	assert(builds.length == paths.length, "one build per file");
+	assert(texts.length == paths.length, "every file was read");
+
+	bool built = true;
+	foreach (i, ref build; builds) {
+		if (!doir.build.open(build, fp.string.slice(paths[i]), fp.string.slice(texts[i]))) return false;
+		immutable outcome = doir.build.evaluate(build);
+		if (outcome == doir.build.Outcome.refused || !doir.build.report(build, manager)) return false;
+		built &= outcome == doir.build.Outcome.built;
+	}
+	if (!built) return true;
+	if (!doir.build.reportSharedPaths(builds, manager)) return diagnose.hasErrors(manager);
+	foreach (i, ref build; builds) {
+		immutable written = doir.build.writeArtifacts(build, output);
+		if (written.failed == fp.pointer.notFound) continue;
+		foreach (ref earlier; builds[0 .. i]) cast(void) doir.build.removeArtifacts(earlier, output); // best effort; the build already failed
+		return reportUnwritable(manager, output, doir.build.artifactsOf(build)[written.failed]);
+	}
+	return true;
+}
+
+// Reports that `artifact` cannot be written under `output`; false if that report was refused.
+private bool reportUnwritable(ref diagnose.Manager manager, const(char)[] output, ref const doir.emission.Artifact artifact) {
+	diagnose.Diagnostic diagnostic;
+	diagnostic.kind = diagnose.Kind.error;
+	diagnostic.code = "O-Artifact";
+	diagnostic.message = fp.string.joined("O-Artifact: cannot write `", artifact.path, "` under `", output, "`, so no file of the build is written").get(fp.string.String.init);
+	diagnostic.note = fp.string.clone("check that the output directory and the path's directories under it exist and are writable").get(fp.string.String.init);
+	if (!diagnostic.message.isNull && !diagnostic.note.isNull && diagnose.push(manager, diagnostic) !is null) return true;
+	diagnose.free(diagnostic);
+	return false;
+}
+
+private void freeBuilds(ref doir.build.Build* builds) {
+	foreach (ref build; fp.pointer.slice(builds)) doir.build.free(build);
+	fp.pointer.free(builds);
+}
+
 /// Parses the files named on the command line; see the module documentation for the modes.
 /// Returns 1 if a file cannot be read or has an error, 0 otherwise.
 /// An unreadable file is reported as a diagnostic, and the other files are still parsed.
@@ -157,7 +291,7 @@ private bool checkAndPrint(ref doir.query.QueryEngine engine, ref doir.core.stri
 /// Returns: Result of the operation.
 extern(C) int main(int argc, char** argv) {
 	if (argc < 2) {
-		cast(void) fp.io.print(fp.io.Console.error, "usage: doir [--syntax | --print] file.doir...\n       doir --check [-g grammar] file.doir... [-p program.doir...]\n       doir --bench file.doir [rounds]\n       doir --lsp\n"); // failing either way
+		cast(void) fp.io.print(fp.io.Console.error, "usage: doir [-o directory] file.doir...\n       doir [--syntax | --print] file.doir...\n       doir --check [--build] [-g grammar] file.doir... [-p program.doir...]\n       doir --check --build --tags\n       doir --bench file.doir [rounds]\n       doir --lsp\n"); // failing either way
 		return 1;
 	}
 	const mode = fp.string.slice(argv[1]);
@@ -191,31 +325,31 @@ extern(C) int main(int argc, char** argv) {
 		foreach (ref text; fp.dynarray.slice(texts)) fp.string.free(text);
 		fp.dynarray.free(texts);
 	}
+	Inputs inputs;
+	scope(exit) fp.dynarray.free(inputs.paths);
+	if (!readInputs(inputs, argc, argv, printing ? 2 : 1)) {
+		cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory reading the arguments, or `-o` names no directory\n"); // failing either way
+		return 1;
+	}
 
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) files;
 	scope(exit) fp.dynarray.free(files);
-	foreach (i; printing ? 2 : 1 .. argc) {
-		auto read = fp.io.readFile(fp.string.slice(argv[i]));
-		if (read.isNull) {
-			if (reportUnreadable(manager, argv[i])) continue;
-			cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory reading ", argv[i], '\n'); // failing either way
-			return 1;
-		}
-		auto text = read.get;
-		read.nullify();
-		if (!fp.dynarray.pushBack(texts, text)) {
-			cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory reading ", argv[i], '\n'); // failing either way
-			return 1;
-		}
-		immutable file = doir.source.addFile(engine, strings, fp.string.slice(argv[i]));
-		if (file == ecrs.registry.invalidEntity || !diagnose.addSource(manager, fp.string.slice(argv[i]), fp.string.slice(text))
-			|| !fp.dynarray.pushBack(files, file)
-			|| doir.source.commit(engine, strings, file, fp.string.slice(text)) == fp.pointer.allocationRefused) {
-			cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory reading ", argv[i], '\n'); // failing either way
+	foreach (path; fp.dynarray.slice(inputs.paths)) {
+		if (commitFile(engine, strings, manager, path, texts, files)) continue;
+		cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory reading ", path, '\n'); // failing either way
+		return 1;
+	}
+	if (!checkAndPrint(engine, strings, fp.dynarray.slice(files), printing)) return 1;
+	// The builds outlive the printing below, which borrows their texts.
+	doir.build.Build* builds = null;
+	scope(exit) freeBuilds(builds);
+	if (!printing && !diagnose.hasErrors(manager) && fp.dynarray.size(inputs.paths) != 0) {
+		builds = fp.pointer.allocate!(doir.build.Build)(fp.dynarray.size(inputs.paths));
+		if (builds is null || !buildAll(fp.pointer.slice(builds), fp.dynarray.slice(inputs.paths), fp.dynarray.slice(texts), inputs.output, manager)) {
+			cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory building\n"); // failing either way
 			return 1;
 		}
 	}
-	if (!checkAndPrint(engine, strings, fp.dynarray.slice(files), printing)) return 1;
 	immutable printed = diagnose.printAll(manager, fp.io.Console.error);
 	if (printed && !diagnose.hasErrors(manager)) return 0;
 	return 1;

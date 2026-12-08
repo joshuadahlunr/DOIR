@@ -36,19 +36,21 @@ static import ecrs.registry;
 /// The parser decides `I-Language`, since no frontend is registered; resolution decides the rules of names, aliases and pastes.
 static immutable string[] decidedTags = ["I-Language", "R-Unqual", "R-Qual", "R-Param", "R-Merge", "A-Res", "WF-Unique", "I-Paste", "Q-Cycle", "TF-Self", "V-Literal", "S-Assign", "S-Numeric", "TF-Construct", "D-Deduce", "D-Return", "D-Assert", "F-Default", "P-Core"];
 
-// Whether `declaration` needs no further evaluation beyond resolution and typing (namespace, type, alias, prototype, or field).
+// Whether `declaration` needs no further evaluation beyond resolution and typing (namespace, type, alias, prototype, field, parameter, or constructed pointer).
 private bool decidedByResolution(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration) {
 	auto store = evaluation.store;
 	immutable flags = doir.core.types.flagsAt(evaluation, declaration, doir.core.positions.end);
 	if ((flags & doir.core.components.ast.Flags.Namespace) != 0 || ecrs.context.hasComponent!(doir.core.components.ast.LookupAlias)(*store, declaration)) return true;
 	immutable shape = doir.core.types.shapeOf(*store, declaration);
-	if (shape == doir.core.types.Shape.aggregate || shape == doir.core.types.Shape.function_) return !ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, declaration);
+	// A pointer the core constructed (M-Ctor) is a type with no value to evaluate, as an aggregate or function type is.
+	if (shape == doir.core.types.Shape.aggregate || shape == doir.core.types.Shape.function_ || shape == doir.core.types.Shape.pointer) return !ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, declaration);
 	if ((flags & doir.core.components.ast.Flags.Valueless) == 0) return false;
-	// A valueless declaration of a function type is a prototype (I-Extern); one in a type definition, a field.
+	// A valueless declaration of a function type is a prototype (I-Extern); one in a type definition, a field; one in a function type, a parameter.
 	auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, declaration);
 	auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, declaration);
+	immutable enclosing = parent is null ? doir.core.types.Shape.none : doir.core.types.shapeOf(*store, parent.parent);
 	return (type !is null && doir.core.types.shapeOf(*store, type.type) == doir.core.types.Shape.function_)
-		|| (parent !is null && doir.core.types.shapeOf(*store, parent.parent) == doir.core.types.Shape.aggregate);
+		|| enclosing == doir.core.types.Shape.aggregate || enclosing == doir.core.types.Shape.function_;
 }
 
 // What a declaration means; false if that cannot be worked out, reported.
@@ -149,4 +151,35 @@ bool evaluate(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Enti
 	assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => evaluate(state, declaration, null))(evaluation, builtin), "builtin level evaluates");
 	assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => evaluate(state, declaration, null))(evaluation, root), "program level evaluates");
 	assert(fp.dynarray.size(evaluation.diagnostics) == 0, "valid program produces no diagnostics");
+}
+
+@system unittest { // a pointer type the core constructs, and a parameter typing a call demands, are answered rather than left pending (M-Ctor, TF-FnType)
+	static import doir.core.parse;
+	static import doir.core.strings;
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	doir.core.positions.Positions positions;
+	scope(exit) doir.core.positions.free(positions);
+	immutable root = doir.core.parse.parse(store, strings, positions, "p : type = compiler.pointer(word)\n").get.root;
+	immutable builtin = doir.core.parse.parse(store, strings, positions, "type : type = {}\nword : type = {}\ncompiler : namespace = {\n\tpointer : (T: type) -> type\n\tkeep : (kept: type) -> type\n}\n").get.root;
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
+	scope(exit) doir.core.evaluation.free(evaluation);
+	assert(doir.core.evaluation.addLevel(evaluation, root), "program level adds");
+	assert(doir.core.evaluation.addLevel(evaluation, builtin), "builtin level adds");
+	assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => evaluate(state, declaration, null))(evaluation, builtin), "builtin level evaluates");
+	evaluation.pendingAt = ecrs.registry.invalidEntity;
+	assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => evaluate(state, declaration, null))(evaluation, root), "program level evaluates");
+	immutable pointer = doir.core.types.through(store, ecrs.context.getComponent!(doir.core.components.ast.Block)(store, root).related[0]);
+	assert(doir.core.types.shapeOf(store, pointer) == doir.core.types.Shape.pointer, "p aliases the constructed pointer");
+	assert(evaluate(evaluation, pointer, null), "the pointer evaluates");
+	assert(evaluation.pendingAt == ecrs.registry.invalidEntity, "and nothing is pending");
+
+	auto compiler = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, builtin).related[2];
+	immutable keep = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, compiler).related[1];
+	immutable keepType = doir.core.types.through(store, ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(store, keep).type);
+	immutable kept = ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(store, keepType).related[0];
+	assert(evaluate(evaluation, kept, null), "the parameter evaluates");
+	assert(evaluation.pendingAt == ecrs.registry.invalidEntity, "a parameter is answered, as a field is");
 }

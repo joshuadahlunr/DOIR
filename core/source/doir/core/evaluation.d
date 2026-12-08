@@ -22,8 +22,10 @@ static import diagnose;
 static import doir.core.components.ast;
 static import doir.core.components.source;
 static import doir.core.diagnostics;
+static import doir.core.host;
 static import doir.core.limits;
 static import doir.core.positions;
+static import doir.core.profile;
 static import doir.core.strings;
 static import ecrs.context;
 static import ecrs.registry;
@@ -135,6 +137,9 @@ struct Evaluation {
 	doir.core.strings.StringId selfId = doir.core.strings.unnamed; /// Cached `StringId` for `"self"`.
 	doir.core.strings.StringId stdImportId = doir.core.strings.unnamed; /// Cached `StringId` for `"std.import"`.
 	bool refused; /// Whether an allocation was refused, so some answer may be missing without a diagnostic.
+	doir.core.profile.Profile profile = doir.core.profile.Profile.core; /// Which profile evaluates (`P-Core`, `P-Full`).
+	doir.core.host.Hook builtinHook = null; /// Folds a bodyless `compiler` builtin the core does not, such as the full profile's output builtins (`H-Boot`); null folds none.
+	void* builtinContext = null; /// What `builtinHook` works on, borrowed from whoever set it.
 }
 
 /// Frees what `evaluation` owns, its diagnostics included.

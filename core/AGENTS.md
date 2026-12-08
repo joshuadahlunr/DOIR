@@ -36,6 +36,7 @@ Read `STYLE.md` before writing or reviewing code.
   Only the machine the core runs on is a target (`T-Intrinsic`), with Mizu as the portable fallback and the second comptime host (`H-Det`).
 - **The core profile.**
   A call the core profile rejects is reported as `P-Core`, annotated at the call, with a hint saying the program needs the full compiler.
+  DOIR evaluates with `Evaluation.profile` set to `Profile.full`, which rejects nothing, and folds the bodyless `compiler` builtins the core does not through `Evaluation.builtinHook`; the core never implements those itself.
 - **Generated code.**
   `source/doir/core/syntax/tables.d` comes from `../doir.peg` through `../tools/gen_tables.py`; never hand-edit it.
 

@@ -21,8 +21,9 @@ Runs `tests/doir_check.py` through `uv`, unless `--checker` names another comman
 The corpus says which profile each case is for (`P-Core`): the tags of the tower, targets and output (`FULL_TAGS`, and every `O-` tag) and every `backends...` case are the full profile's, every other case the core's, and a `// profile: core` or `// profile: full` line overrides that.
 `--profile` runs only one profile's cases.
 `--profile core` asks the checker for the tags it decides in full (`checker --tags`), as DOIRcore's driver answers; a reject case for any other tag that it passes is pending, and a case it reports as `pending`, waiting for a comptime host or a rule not built yet, is pending whatever it expects.
+Any other run with `--checker` asks it too, adding what it answers to doir_check's tags, as `bin/doir --check --build` answers with the output rules its level-0 build decides (`roadmap.md` Phase 6).
 
-    python3 tests/conformance.py [--checker "bin/doir --check"] [--profile core|full] [--pending]
+    python3 tests/conformance.py [--checker "bin/doir --check [--build]"] [--profile core|full] [--pending]
 """
 
 import argparse
@@ -112,6 +113,11 @@ def main():
 		checked, partial = set(asked.stdout.split()), {parsed[c][0] for c in cases}
 	else:
 		checked, partial = checked_tags(), PARTIAL
+		if args.checker:
+			# A checker that builds, as `bin/doir --check --build` does, decides more rules than doir_check's, and says which.
+			asked = subprocess.run(checker + ["--tags"], capture_output=True, text=True)
+			if asked.returncode == 0:
+				checked |= set(asked.stdout.split())
 	failures, pending = [], []
 	for case in cases + support:
 		status, lines = reports.get(str(case), ("FAIL", [f"{case}: no result"]))

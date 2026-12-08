@@ -337,6 +337,15 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
 - **Verification:** Compile `test_string.doir`, which emits into a section and writes it to `res.bin` itself with `compiler.emit_artifact`.
   A ModRM byte written as fields of 2, 3 and 3 bits most significant first equals the byte written whole, and a 32-bit word written least significant first equals its little-endian bytes; each `O-Section`, `O-Bits`, `O-Fixup` and `O-Artifact` reject case fails with its annotation and hint, and a failed build writes no file.
   The build makes no target and there is no backend yet to supply the default, so nothing runs the root as a script (`L-Entry`): every line folds, and the root needs no terminator until Phase 7.
+- **Where it stands (2026-12-07):** done.
+  `bin/doir [-o directory] file.doir` builds `test_string.doir` into an 11-byte `res.bin` holding `Hello World`.
+  DOIRcore evaluates under a profile (`P-Core`, `P-Full`): under the full one it rejects no call, and folds a bodyless `compiler` builtin through `Evaluation.builtinHook`, which DOIR fills with `doir.emission.fold`.
+  `doir.build` runs one build: the builtin block (`reference/compiler.doir`, built into the executable) and the program, evaluated once in lexical order in a store of the build's own.
+  Its `typeOf` and `artifactsOf` are `type_of` and `emit_object` of the default target; memoizing them over DOIR's store, with the core's read log as `Reads`, is Phase 7's.
+  Each file named is its own build, and the files are written only once every build succeeds; one that cannot be written removes those written before it.
+  A program that names `std` is left pending with a warning, since `std` loads over a target's level from Phase 7, and so are the builtins a writer reads after placement, relocations and the tower.
+  `tests/conformance.py --checker "bin/doir --check --build" --profile full` decides 16 of the full profile's cases, every one as the corpus says, the `O-Section`, `O-Bits`, `O-Fixup` and `O-Artifact` ones among them, and leaves 30 pending for the tower, targets and `std`; `tools/test_all.py` runs it.
+  Two core fixes came with it: a pointer the core constructs and a function type's parameter, each evaluated on demand, were left pending rather than answered.
 
 ### Phase 7: Comptime Host ABI & Level 1 (`mizu`)
 - **Goal:** Implement two-level ascent/descent and VM comptime execution via the host ABI.

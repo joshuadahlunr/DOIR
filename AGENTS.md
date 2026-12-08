@@ -36,13 +36,16 @@ Three reference codebases guide implementation (`rustc-architecture.md` summariz
 | Generated tables | `uv run tools/gen_tables.py --check` |
 | DOIR documentation | `uv run tools/doir_doc.py --check` |
 | Conformance corpus | `uv run tests/conformance.py` |
+| Full-profile conformance | `uv run tests/conformance.py --checker "bin/doir --check --build" --profile full` (build `bin/doir` first) |
 | Parser differential | `uv run tests/parse_diff.py` (build `bin/doir` first) |
 | Software float model | `uv run tests/software_float.py` |
 | Language server | `uv run tests/lsp_test.py` (build `bin/doir` first) |
 | Editing simulation | `dub build --config=simulate --build=unittest --compiler=ldc2 && bin/doir-simulate [--seed S] [--seeds K] [--steps N] [--trace] [file.doir...]` |
 | Coverage | `python3 tools/coverage.py` |
 
-Entrypoint is `source/main.d`: `doir file.doir...`, `--print`, `--syntax`, `--check`, `--bench`.
+Entrypoint is `source/main.d`: `doir [-o directory] file.doir...` (check and build each file, `doir.build`), `--print`, `--syntax`, `--check [--build]`, `--bench`.
+`source/doir/build.d` and `source/doir/emission.d` are the level-0 build (`roadmap.md` Phase 6): DOIRcore under the full profile, with the output builtins folded through its `builtinHook`.
+`reference/compiler.doir` is built into `bin/doir` through dub's `stringImportPaths`, so edit it there and rebuild.
 `core/source/doir/core/syntax/tables.d` is generated from `doir.peg` via `tools/gen_tables.py`; never hand-edit it.
 
 ## Architectural Mandates

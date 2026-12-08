@@ -1,0 +1,719 @@
+/// Level-0 emission (`roadmap.md` Phase 6): the sections comptime makes and writes into, and the files it asks for, as the full profile's bootstrap builtins (`H-Boot`, `P-Full`).
+/// `fold` is the `doir.core.evaluation.Evaluation.builtinHook` that runs `compiler.sections.make`, `emit`, `emit_bytes`, `emit_bits`, `reserve`, `position`, `patch`, `emit_artifact` and `assembler.bit_order` on the `Emission` in `builtinContext`, as the core folds each call in lexical order (`C-Order`).
+/// With no backend there is no placement, so each section is one contribution, all the build wrote to it (`O-Fixup`).
+/// The builtins a writer reads after placement, relocations and the tower are left pending until `roadmap.md` Phase 7.
+///
+/// Examples:
+/// ---
+/// static import fp.dynarray;
+/// Emission emission;
+/// scope(exit) free(emission);
+/// assert(fp.dynarray.size(emission.sections) == 0);
+/// assert(validateInvariants(emission));
+/// ---
+module doir.emission;
+
+static import diagnose;
+static import doir.core.components.ast;
+static import doir.core.components.semantics;
+static import doir.core.diagnostics;
+static import doir.core.evaluation;
+static import doir.core.host;
+static import doir.core.profile;
+static import doir.core.strings;
+static import ecrs.context;
+static import ecrs.registry;
+static import ecrs.relation;
+static import fp.dynarray;
+static import fp.string;
+static import std.typecons;
+
+version(unittest) static import fp.testing;
+
+@nogc nothrow:
+
+/// The flag bits of `compiler.sections.make` (`reference/compiler.doir`).
+enum SectionFlags : ulong {
+	executable = 1, /// The section holds code.
+	writable = 2, /// The program may write it.
+	zeroFilled = 4, /// It holds a size and no bytes; only `compiler.reserve` writes it (`O-Section`).
+}
+
+/// The order `compiler.emit_bits` fills a byte in, as `compiler.assembler.bit_order` declares it (`O-Bits`).
+enum BitOrder : ubyte {
+	undeclared, /// Nothing declared one; only whole bytes may be written.
+	mostSignificantFirst, /// `compiler.assembler.most_significant_first`, as x86 draws its fields.
+	leastSignificantFirst, /// `compiler.assembler.least_significant_first`, as ARM and RISC-V lay out a word.
+}
+
+/// The most bytes one section holds; a write past it is ill-formed rather than an allocation the host cannot make.
+enum size_t maxSectionBytes = size_t(1) << 31;
+
+/// A section comptime made, and what has been written to it.
+struct Section {
+	mixin ecrs.relation.Relates!("made", "lastWrite");
+	fp.string.String name; /// Its name as `make` was given it; owned.
+	fp.dynarray.DynamicArray!ubyte bytes; /// The whole bytes written, in order; owned, and empty for a zero-filled section.
+	ulong flags; /// Its `SectionFlags`.
+	ulong alignment; /// Its alignment in bytes, a power of two.
+	ulong reserved; /// A zero-filled section's size in bytes.
+	ubyte partial; /// The bits of the byte being filled, placed where the bit order puts them.
+	ubyte partialBits; /// How many bits of that byte are written, from 0 to 7.
+	bool partialReported; /// Whether a call needing a byte boundary has already reported this partial byte (`O-Fixup`).
+}
+
+/// A file the build writes once it succeeds (`O-Artifact`): `section`'s bytes, at `path` under the output directory.
+struct Artifact {
+	mixin ecrs.relation.Relates!"site";
+	fp.string.String path; /// Relative, with no `..` component; owned.
+	size_t section; /// The index of the section in `Emission.sections`.
+}
+
+/// What a build's comptime has emitted: its sections, the files it asked for, and the bit order it declared.
+struct Emission {
+	mixin ecrs.relation.Relates!"bitOrderSite";
+	fp.dynarray.DynamicArray!Section sections; /// Indexed by the handle `make` gave back; owned.
+	fp.dynarray.DynamicArray!Artifact artifacts; /// In the order they were asked for; owned.
+	BitOrder bitOrder; /// The order declared at `bitOrderSite`, or `undeclared`.
+}
+
+/// How to fix a write that would grow a section past `maxSectionBytes`.
+enum sizeHint = "split the output across more sections, or emit less";
+
+/// How to fix a partial byte left where a whole one is needed.
+enum partialByteHint = "write the rest of the byte with `compiler.emit_bits` first, so the section's cursor is at a byte boundary";
+
+
+// --- lifecycle ---------------------------------------------------------------
+
+/// Frees what `emission` owns, leaving it empty.
+///
+/// Params:
+///   emission = The emission to free.
+/// Examples:
+/// ---
+/// Emission emission;
+/// free(emission);
+/// assert(emission.sections.isNull);
+/// ---
+void free(ref Emission emission) {
+	foreach (ref section; fp.dynarray.slice(emission.sections)) {
+		fp.string.free(section.name);
+		fp.dynarray.free(section.bytes);
+	}
+	foreach (ref artifact; fp.dynarray.slice(emission.artifacts)) fp.string.free(artifact.path);
+	fp.dynarray.free(emission.sections);
+	fp.dynarray.free(emission.artifacts);
+	emission.bitOrder = BitOrder.undeclared;
+}
+
+
+// --- folding -----------------------------------------------------------------
+
+/// Folds a call of a level-0 output builtin, the `doir.core.evaluation.Evaluation.builtinHook` of the full profile: `host` is the evaluation, whose `builtinContext` is the `Emission`, and `prototype` the builtin.
+/// A builtin this phase does not run leaves the call pending, with the reason.
+/// Returns `HookResult.failed` for an ill-formed call, reported at `call`, and on a refused allocation, which sets the evaluation's `refused`.
+///
+/// Params:
+///   host = The `doir.core.evaluation.Evaluation` folding the call.
+///   site = The declaration being folded.
+///   call = The declaration holding the call.
+///   prototype = The builtin's declaration.
+///   arguments = The call's written arguments, as comptime values.
+///   count = How many there are.
+///   result = Where the call's value goes.
+///
+/// Returns: How the call went.
+/// Examples:
+/// ---
+/// static import doir.core.components.semantics;
+/// static import doir.core.evaluation;
+/// static import doir.core.host;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// Emission emission;
+/// scope(exit) free(emission);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// evaluation.builtinContext = &emission;
+/// immutable call = ecrs.context.addEntity(store);
+/// doir.core.components.semantics.Comptime result;
+/// assert(fold(&evaluation, call, call, ecrs.context.addEntity(store), null, 0, &result) == doir.core.host.HookResult.pending);
+/// ---
+extern(C) doir.core.host.HookResult fold(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId prototype, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	auto evaluation = cast(doir.core.evaluation.Evaluation*) host;
+	assert(evaluation !is null, "folding with no evaluation");
+	assert(site != ecrs.registry.invalidEntity, "folding for no declaration");
+	assert(evaluation.builtinContext !is null, "folding with no emission");
+	assert(result !is null, "folding with nowhere for the value");
+
+	auto emission = cast(Emission*) evaluation.builtinContext;
+	char[128] buffer;
+	immutable builtin = builtinOf(doir.core.profile.builtinPath(*evaluation, prototype, buffer));
+	if (builtin == Builtin.none || count != arities[builtin]) {
+		doir.core.evaluation.pending(*evaluation, call, "this compiler builtin reads placed sections, relocates, or builds the tower, which roadmap.md Phase 7 implements");
+		return doir.core.host.HookResult.pending;
+	}
+	auto state = Fold(evaluation, emission, call, arguments[0 .. count], result);
+	result.related = [typeOf(*evaluation, call)];
+	result.kind = doir.core.components.semantics.ComptimeKind.integer;
+	final switch (builtin) {
+		case Builtin.none: assert(false, "an unknown builtin is pending above");
+		case Builtin.make: return make(state);
+		case Builtin.emit, Builtin.emitBytes, Builtin.emitBits, Builtin.reserve: return write(state, builtin);
+		case Builtin.position, Builtin.patch: return fixup(state, builtin);
+		case Builtin.emitArtifact: return emitArtifact(state);
+		case Builtin.bitOrder: return declareBitOrder(state);
+	}
+}
+
+/// Reports every section the build left with a partial byte, at the write that left it (`O-Fixup`), since the end of a contribution is at a byte boundary; one a call already reported is not reported again.
+/// Returns false if any was reported, or a report was refused, which sets the evaluation's `refused`.
+///
+/// Params:
+///   evaluation = The evaluation the build ran.
+///   emission = What it emitted.
+///
+/// Returns: True if every section ends at a byte boundary.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// Emission emission;
+/// assert(finishContributions(evaluation, emission));
+/// ---
+bool finishContributions(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission) {
+	assert(validateInvariants(emission), "emission invariants hold before finishing");
+
+	bool whole = true;
+	foreach (ref section; fp.dynarray.slice(emission.sections)) {
+		if (section.partialBits == 0) continue;
+		whole = false;
+		if (section.partialReported) continue;
+		auto message = fp.string.joined("O-Fixup: section `", section.name, "` ends inside a byte, ", 8 - section.partialBits, " of its bits still missing");
+		if (message.isNull) {
+			evaluation.refused = true;
+			return false;
+		}
+		scope(exit) fp.string.free(message.get);
+		const doir.core.diagnostics.Related[1] made = [doir.core.diagnostics.Related([section.made], "the section is made here")];
+		cast(void) doir.core.evaluation.report(evaluation, section.lastWrite, diagnose.Kind.error, fp.string.slice(message.get), partialByteHint, made[]); // a refusal sets `refused`
+	}
+	return whole;
+}
+
+
+// --- queries -----------------------------------------------------------------
+
+/// The whole bytes written to `section`, in order; empty for a zero-filled section, whose file is `size` zeros.
+///
+/// Params:
+///   section = The section.
+///
+/// Returns: The bytes written to it.
+/// Examples:
+/// ---
+/// Section section;
+/// assert(contents(section).length == 0);
+/// ---
+const(ubyte)[] contents(ref const Section section) {
+	return fp.dynarray.slice(section.bytes);
+}
+
+/// The size of `section` in bytes: its whole bytes written, or its reserved size if it is zero-filled.
+///
+/// Params:
+///   section = The section.
+///
+/// Returns: Its size in bytes.
+/// Examples:
+/// ---
+/// Section section;
+/// section.flags = SectionFlags.zeroFilled;
+/// section.reserved = 64;
+/// assert(size(section) == 64);
+/// ---
+ulong size(ref const Section section) {
+	return (section.flags & SectionFlags.zeroFilled) != 0 ? section.reserved : fp.dynarray.size(section.bytes);
+}
+
+/// Whether `emission` is consistent: every section's alignment a power of two, a zero-filled one holding no bytes, a partial byte under 8 bits, and every artifact naming a section.
+///
+/// Params:
+///   emission = The emission.
+///
+/// Returns: True if it is consistent.
+/// Examples:
+/// ---
+/// Emission emission;
+/// assert(validateInvariants(emission));
+/// ---
+bool validateInvariants(ref const Emission emission) {
+	bool ok = true;
+	foreach (ref section; fp.dynarray.slice(emission.sections)) {
+		ok = ok && section.alignment != 0 && (section.alignment & (section.alignment - 1)) == 0;
+		ok = ok && section.partialBits < 8;
+		ok = ok && ((section.flags & SectionFlags.zeroFilled) == 0 || fp.dynarray.size(section.bytes) == 0);
+		ok = ok && size(section) <= maxSectionBytes;
+	}
+	foreach (ref artifact; fp.dynarray.slice(emission.artifacts)) ok = ok && artifact.section < fp.dynarray.size(emission.sections) && !artifact.path.isNull;
+	return ok;
+}
+
+
+// --- helpers -----------------------------------------------------------------
+
+private enum Builtin : ubyte {
+	none,
+	make,
+	emit,
+	emitBytes,
+	emitBits,
+	reserve,
+	position,
+	patch,
+	emitArtifact,
+	bitOrder,
+}
+
+private static immutable string[Builtin.max + 1] builtinNames = ["", "sections.make", "emit", "emit_bytes", "emit_bits", "reserve", "position", "patch", "emit_artifact", "assembler.bit_order"];
+
+// How many arguments each builtin takes, as `reference/compiler.doir` declares it.
+private static immutable size_t[Builtin.max + 1] arities = [0, 3, 2, 2, 3, 2, 1, 3, 2, 1];
+
+// What a call being folded works on.
+private struct Fold {
+	doir.core.evaluation.Evaluation* evaluation;
+	Emission* emission;
+	ecrs.registry.EntityId call;
+	const(doir.core.components.semantics.Comptime)[] arguments;
+	doir.core.components.semantics.Comptime* result;
+}
+
+private Builtin builtinOf(const(char)[] path) {
+	foreach (i, name; builtinNames)
+		if (i != 0 && name == path) return cast(Builtin) i;
+	return Builtin.none;
+}
+
+// The type `call` is declared with, so its value carries it as a number does.
+private ecrs.registry.EntityId typeOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call) {
+	auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, call);
+	return type is null ? ecrs.registry.invalidEntity : type.type;
+}
+
+// Reports the call as ill-formed; always `failed`.
+private doir.core.host.HookResult reject(ref Fold fold, const(char)[] message, const(char)[] hint, const(doir.core.diagnostics.Related)[] related = null) {
+	cast(void) doir.core.evaluation.report(*fold.evaluation, fold.call, diagnose.Kind.error, message, hint, related); // a refusal sets `refused`
+	return doir.core.host.HookResult.failed;
+}
+
+// As `reject`, with a message joined from `pieces`.
+private doir.core.host.HookResult rejectJoined(Args...)(ref Fold fold, const(char)[] hint, const(doir.core.diagnostics.Related)[] related, Args pieces) {
+	auto message = fp.string.joined(pieces);
+	if (message.isNull) return refuse(fold);
+	scope(exit) fp.string.free(message.get);
+	return reject(fold, fp.string.slice(message.get), hint, related);
+}
+
+private doir.core.host.HookResult refuse(ref Fold fold) {
+	fold.evaluation.refused = true;
+	return doir.core.host.HookResult.failed;
+}
+
+private doir.core.host.HookResult done(ref Fold fold, ulong value) {
+	fold.result.bits = value;
+	return doir.core.host.HookResult.done;
+}
+
+// The integer argument `i`; null if it is not one.
+private std.typecons.Nullable!ulong integerAt(ref Fold fold, size_t i) {
+	const argument = fold.arguments[i];
+	if (argument.kind != doir.core.components.semantics.ComptimeKind.integer) return typeof(return).init;
+	return typeof(return)(argument.bits);
+}
+
+// The text of string argument `i`; null if it is not a string.
+private const(char)[] bytesAt(ref Fold fold, size_t i) {
+	const argument = fold.arguments[i];
+	if (argument.kind != doir.core.components.semantics.ComptimeKind.bytes || fold.evaluation.strings is null) return null;
+	return doir.core.strings.text(*fold.evaluation.strings, doir.core.strings.StringId(cast(uint) argument.bits));
+}
+
+// The section argument `i` names; null, reported, if it names none.
+private Section* sectionAt(ref Fold fold, size_t i) {
+	const handle = integerAt(fold, i);
+	if (!handle.isNull && handle.get < fp.dynarray.size(fold.emission.sections)) return &fold.emission.sections[cast(size_t) handle.get];
+	cast(void) reject(fold, "O-Section: this argument is not a section `compiler.sections.make` made", "pass a section made by `compiler.sections.make`");
+	return null;
+}
+
+// `compiler.sections.make(name, flags, alignment)`: a fresh section, its handle the call's value (O-Section).
+private doir.core.host.HookResult make(ref Fold fold) {
+	const name = bytesAt(fold, 0);
+	const flags = integerAt(fold, 1), alignment = integerAt(fold, 2);
+	if (name is null || flags.isNull || alignment.isNull) return reject(fold, "O-Section: a section is made from a name, flags and an alignment", "pass a string, a `compiler.sections` flag word and an alignment in bytes");
+	if (alignment.get == 0 || (alignment.get & (alignment.get - 1)) != 0) return rejectJoined(fold, "give an alignment that is a power of two, such as 1, 8 or 16", null, "O-Section: a section's alignment must be a power of two, and ", alignment.get, " is not");
+	Section section;
+	section.made = fold.call;
+	section.lastWrite = fold.call;
+	section.flags = flags.get;
+	section.alignment = alignment.get;
+	std.typecons.Nullable!(fp.string.String) copied;
+	copied = fp.string.clone(name);
+	if (copied.isNull && name.length != 0) return refuse(fold);
+	if (!copied.isNull) section.name = copied.get;
+	immutable handle = fp.dynarray.size(fold.emission.sections);
+	if (!fp.dynarray.pushBack(fold.emission.sections, section)) {
+		fp.string.free(section.name);
+		return refuse(fold);
+	}
+
+	assert(validateInvariants(*fold.emission), "a made section leaves the emission consistent");
+	return done(fold, handle);
+}
+
+// `emit`, `emit_bytes`, `emit_bits` and `reserve`: append at the section's cursor (O-Bits, O-Section).
+private doir.core.host.HookResult write(ref Fold fold, Builtin builtin) {
+	auto section = sectionAt(fold, 0);
+	if (section is null) return doir.core.host.HookResult.failed;
+	immutable zeroFilled = (section.flags & SectionFlags.zeroFilled) != 0;
+	if (builtin == Builtin.reserve) return reserve(fold, *section);
+	if (zeroFilled) {
+		const doir.core.diagnostics.Related[1] made = [doir.core.diagnostics.Related([section.made], "the section is made zero-filled here")];
+		return reject(fold, "O-Section: a zero-filled section holds a size and no bytes, so it cannot be written", "grow it with `compiler.reserve` instead", made[]);
+	}
+	if (builtin == Builtin.emitBytes) {
+		const text = bytesAt(fold, 1);
+		if (text is null) return reject(fold, "O-Bits: `compiler.emit_bytes` writes a string's bytes", "pass a name bound to a string literal");
+		foreach (character; text) {
+			immutable written = appendBits(fold, *section, cast(ubyte) character, 8);
+			if (written != doir.core.host.HookResult.done) return written;
+		}
+		return done(fold, text.length == 0 ? 0 : cast(ubyte) text[$ - 1]);
+	}
+	const value = integerAt(fold, 1);
+	if (value.isNull) return reject(fold, "O-Bits: the value written is not a number", "pass a name bound to an integer");
+	if (builtin == Builtin.emit) {
+		immutable written = appendBits(fold, *section, value.get & 0xFF, 8);
+		return written == doir.core.host.HookResult.done ? done(fold, value.get & 0xFF) : written;
+	}
+	const count = integerAt(fold, 2);
+	if (count.isNull || count.get == 0 || count.get > 64) return rejectJoined(fold, "write between 1 and 64 bits; a wider value is several writes", null, "O-Bits: `compiler.emit_bits` writes from 1 to 64 bits, not ", count.isNull ? 0 : count.get);
+	immutable written = appendBits(fold, *section, value.get, cast(ubyte) count.get);
+	return written == doir.core.host.HookResult.done ? done(fold, value.get) : written;
+}
+
+// Appends the low `count` bits of `value` to `section` in the declared bit order (O-Bits).
+private doir.core.host.HookResult appendBits(ref Fold fold, ref Section section, ulong value, ubyte count) {
+	assert(count >= 1, "a write of no bits");
+	assert(count <= 64, "a write wider than a word");
+
+	immutable whole = section.partialBits == 0 && count == 8;
+	if (!whole && fold.emission.bitOrder == BitOrder.undeclared) return rejectJoined(fold, "declare the target's order with `compiler.assembler.bit_order`", null, "O-Bits: this writes ", count, " bits from bit ", section.partialBits, " of a byte, and no bit order says how they fill it");
+	if (fp.dynarray.size(section.bytes) + (section.partialBits + count) / 8 > maxSectionBytes) return rejectJoined(fold, sizeHint, null, "O-Section: this write grows section `", section.name, "` past the ", maxSectionBytes, " bytes one section holds");
+	immutable mostFirst = fold.emission.bitOrder != BitOrder.leastSignificantFirst;
+	foreach (step; 0 .. count) {
+		immutable bit = cast(ubyte) ((value >> (mostFirst ? count - 1 - step : step)) & 1);
+		section.partial |= cast(ubyte) (bit << (mostFirst ? 7 - section.partialBits : section.partialBits));
+		if (++section.partialBits < 8) continue;
+		if (!fp.dynarray.pushBack(section.bytes, section.partial)) return refuse(fold);
+		section.partial = 0;
+		section.partialBits = 0;
+		section.partialReported = false;
+	}
+	section.lastWrite = fold.call;
+
+	assert(section.partialBits < 8, "a filled byte is appended");
+	return doir.core.host.HookResult.done;
+}
+
+// `compiler.reserve(s, size)`: grows a zero-filled section, or appends zeros to any other; the value is where they start.
+private doir.core.host.HookResult reserve(ref Fold fold, ref Section section) {
+	const amount = integerAt(fold, 1);
+	if (amount.isNull) return reject(fold, "O-Section: `compiler.reserve` takes a size in bytes", "pass a name bound to an integer");
+	immutable start = size(section);
+	if (amount.get > maxSectionBytes - start) return rejectJoined(fold, sizeHint, null, "O-Section: this reserve grows section `", section.name, "` past the ", maxSectionBytes, " bytes one section holds");
+	if ((section.flags & SectionFlags.zeroFilled) != 0) {
+		section.reserved += amount.get;
+		section.lastWrite = fold.call;
+		return done(fold, start);
+	}
+	if (section.partialBits != 0) return rejectPartial(fold, section, "`compiler.reserve`");
+	foreach (zero; 0 .. amount.get) {
+		immutable written = appendBits(fold, section, 0, 8);
+		if (written != doir.core.host.HookResult.done) return written;
+	}
+	return done(fold, start);
+}
+
+private doir.core.host.HookResult rejectPartial(ref Fold fold, ref Section section, const(char)[] what) {
+	section.partialReported = true;
+	const doir.core.diagnostics.Related[1] left = [doir.core.diagnostics.Related([section.lastWrite], "this write left the partial byte")];
+	return rejectJoined(fold, partialByteHint, left[], "O-Fixup: ", what, " needs a byte boundary, and section `", section.name, "` is ", section.partialBits, " bits into a byte, ", 8 - section.partialBits, " still missing");
+}
+
+// `compiler.position(s)` and `compiler.patch(s, offset, b)`, within the section's one contribution (O-Fixup).
+private doir.core.host.HookResult fixup(ref Fold fold, Builtin builtin) {
+	auto section = sectionAt(fold, 0);
+	if (section is null) return doir.core.host.HookResult.failed;
+	if (section.partialBits != 0) return rejectPartial(fold, *section, builtin == Builtin.position ? "`compiler.position`" : "`compiler.patch`");
+	if (builtin == Builtin.position) return done(fold, size(*section));
+	if ((section.flags & SectionFlags.zeroFilled) != 0) {
+		const doir.core.diagnostics.Related[1] made = [doir.core.diagnostics.Related([section.made], "the section is made zero-filled here")];
+		return reject(fold, "O-Section: a zero-filled section holds a size and no bytes, so it cannot be patched", "patch a section that is not zero-filled", made[]);
+	}
+	const offset = integerAt(fold, 1), value = integerAt(fold, 2);
+	if (offset.isNull || value.isNull) return reject(fold, "O-Fixup: `compiler.patch` takes an offset and a byte", "pass names bound to integers");
+	immutable written = fp.dynarray.size(section.bytes);
+	if (offset.get >= written) return rejectJoined(fold, "patch a byte already written: emit a placeholder first, and patch its position", null, "O-Fixup: this patches offset ", offset.get, ", past the ", written, " bytes of the contribution to section `", section.name, "`");
+	section.bytes[cast(size_t) offset.get] = cast(ubyte) value.get;
+	return done(fold, value.get & 0xFF);
+}
+
+// `compiler.emit_artifact(s, path)`: records the file the build writes once it succeeds (O-Artifact).
+private doir.core.host.HookResult emitArtifact(ref Fold fold) {
+	const handle = integerAt(fold, 0);
+	if (sectionAt(fold, 0) is null) return doir.core.host.HookResult.failed;
+	const path = bytesAt(fold, 1);
+	if (path is null) return reject(fold, "O-Artifact: a file's path is a string", "pass a name bound to a string literal");
+	immutable problem = pathProblem(path);
+	if (problem.length) return rejectJoined(fold, "name a path relative to the output directory, below it, such as `image.bin` or `out/image.bin`", null, "O-Artifact: the path `", path, "` ", problem);
+	foreach (ref earlier; fp.dynarray.slice(fold.emission.artifacts)) {
+		if (fp.string.slice(earlier.path) != path) continue;
+		const doir.core.diagnostics.Related[1] first = [doir.core.diagnostics.Related([earlier.site], "the path is first written here")];
+		return rejectJoined(fold, "give one of the files another name", first[], "O-Artifact: the build writes `", path, "` twice, and each file is written once");
+	}
+	Artifact artifact;
+	artifact.site = fold.call;
+	artifact.section = cast(size_t) handle.get;
+	std.typecons.Nullable!(fp.string.String) copied;
+	copied = fp.string.clone(path);
+	if (copied.isNull) return refuse(fold);
+	artifact.path = copied.get;
+	if (!fp.dynarray.pushBack(fold.emission.artifacts, artifact)) {
+		fp.string.free(artifact.path);
+		return refuse(fold);
+	}
+	return done(fold, handle.get);
+}
+
+// Why `path` may not name a file under the output directory, or empty if it may.
+private string pathProblem(const(char)[] path) {
+	if (path.length == 0) return "is empty";
+	if (path[0] == '/' || path[0] == '\\' || (path.length >= 2 && path[1] == ':')) return "is absolute";
+	size_t start = 0;
+	foreach (i; 0 .. path.length + 1) {
+		if (i < path.length && path[i] != '/' && path[i] != '\\') continue;
+		if (path[start .. i] == "..") return "leaves the output directory through `..`";
+		if (i == start) return "has an empty component";
+		start = i + 1;
+	}
+	return null;
+}
+
+// `compiler.assembler.bit_order(order)`: the one order the target's bits fill a byte in (O-Bits).
+private doir.core.host.HookResult declareBitOrder(ref Fold fold) {
+	const order = integerAt(fold, 0);
+	if (order.isNull || order.get > 1) return reject(fold, "O-Bits: a bit order is `compiler.assembler.most_significant_first` or `least_significant_first`", "pass one of those two");
+	if (fold.emission.bitOrder != BitOrder.undeclared) {
+		const doir.core.diagnostics.Related[1] first = [doir.core.diagnostics.Related([fold.emission.bitOrderSite], "the bit order is first declared here")];
+		return reject(fold, "O-Bits: a target has one bit order, and this declares a second", "remove one of the declarations", first[]);
+	}
+	fold.emission.bitOrder = order.get == 0 ? BitOrder.mostSignificantFirst : BitOrder.leastSignificantFirst;
+	fold.emission.bitOrderSite = fold.call;
+	return done(fold, order.get);
+}
+
+
+// --- tests -------------------------------------------------------------------
+
+version(unittest) {
+	static import doir.core.parse;
+	static import doir.core.paste;
+	static import doir.core.positions;
+	static import doir.core.semantics;
+
+	// A builtin block with the output builtins over two base types, as `reference/compiler.doir` declares them.
+	private enum builtinText = "type : type = {}\nnamespace : type = {}\ncompiler : namespace = {\n\tbase_type : (size_bits: pointer_sized, align_bits: pointer_sized) -> type\n\tcomptime_base_type : (size_bits: pointer_sized, align_bits: pointer_sized) -> type\n\tpointer : (T: type) -> type\n"
+		~ "\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n\t%8 : pointer_sized = 8\n\tbyte : type = base_type(%8, %8)\n\tbyte_pointer : type = pointer(byte)\n\tsection : type = comptime_base_type(%64, %64)\n"
+		~ "\temit_artifact : (s: section, path: byte_pointer) -> section\n\tsections : namespace = {\n\t\tmake : (name: byte_pointer, flags: pointer_sized, alignment: pointer_sized) -> section\n\t\tcopy : (into: section, source: section) -> section\n\t}\n"
+		~ "\temit : (s: section, b: byte) -> byte\n\temit_bytes : (s: section, bytes: byte_pointer) -> byte\n\temit_bits : (s: section, value: pointer_sized, count: pointer_sized) -> pointer_sized\n\treserve : (s: section, size: pointer_sized) -> pointer_sized\n"
+		~ "\tposition : (s: section) -> pointer_sized\n\tpatch : (s: section, offset: pointer_sized, b: byte) -> byte\n"
+		~ "\tassembler : namespace = {\n\t\tmost_significant_first : pointer_sized = 0\n\t\tleast_significant_first : pointer_sized = 1\n\t\tbit_order : (order: pointer_sized) -> pointer_sized\n\t}\n}\n";
+
+	// The program's prelude: a section `s` with flags `f` and alignment `a`, and the numbers the tests write.
+	private enum preludeText = "n : compiler.byte_pointer = \"s\"\nf : compiler.pointer_sized = 0\na : compiler.pointer_sized = 1\ns : compiler.section = compiler.sections.make(n, f, a)\n";
+
+	private struct Fixture {
+		ecrs.context.Context store;
+		doir.core.strings.Strings strings;
+		doir.core.positions.Positions positions;
+		doir.core.evaluation.Evaluation evaluation;
+		Emission emission;
+		ecrs.registry.EntityId root;
+	}
+
+	// Parses `text` after the prelude, and the builtin block, and evaluates the builtin block under the full profile.
+	private void setUp(ref Fixture fixture, const(char)[] text) {
+		fixture.store = ecrs.context.create();
+		fixture.evaluation = doir.core.evaluation.Evaluation(&fixture.store, &fixture.strings, &fixture.positions);
+		fixture.evaluation.profile = doir.core.profile.Profile.full;
+		fixture.evaluation.builtinHook = &fold;
+		fixture.evaluation.builtinContext = &fixture.emission;
+		auto program = fp.string.joined(preludeText, text).get;
+		scope(exit) fp.string.free(program);
+		fixture.root = doir.core.parse.parse(fixture.store, fixture.strings, fixture.positions, fp.string.slice(program)).get.root;
+		immutable builtin = doir.core.parse.parse(fixture.store, fixture.strings, fixture.positions, builtinText).get.root;
+		assert(doir.core.evaluation.addLevel(fixture.evaluation, fixture.root), "program level adds");
+		assert(doir.core.evaluation.addLevel(fixture.evaluation, builtin), "builtin level adds");
+		assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => doir.core.semantics.evaluate(state, declaration, null))(fixture.evaluation, builtin), "the builtin level evaluates");
+		fixture.evaluation.pendingAt = ecrs.registry.invalidEntity; // what the builtin level leaves pending is not the program's
+	}
+
+	// Evaluates the program; false only on a refusal, its errors reported.
+	private bool evaluateProgram(ref Fixture fixture) {
+		return doir.core.evaluation.evaluateFile!((ref state, declaration) => doir.core.semantics.evaluate(state, declaration, null))(fixture.evaluation, fixture.root);
+	}
+
+	private bool run(ref Fixture fixture, const(char)[] text) {
+		setUp(fixture, text);
+		return evaluateProgram(fixture);
+	}
+
+	private void tearDown(ref Fixture fixture) {
+		free(fixture.emission);
+		doir.core.evaluation.free(fixture.evaluation);
+		doir.core.positions.free(fixture.positions);
+		doir.core.strings.free(fixture.strings);
+		ecrs.context.free(fixture.store);
+	}
+
+	private const(doir.core.diagnostics.Diagnostic)[] diagnosticsOf(ref Fixture fixture) {
+		return fp.dynarray.slice(fixture.evaluation.diagnostics);
+	}
+
+	private ecrs.registry.EntityId entry(ref Fixture fixture, size_t i) {
+		return ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.root).related[i];
+	}
+}
+
+@system unittest { // whole bytes need no bit order; emit_bytes writes a string; ModRM as 2, 3 and 3 bits, most significant first, is one byte (O-Bits)
+	Fixture fixture;
+	scope(exit) tearDown(fixture);
+	assert(run(fixture, "h : compiler.byte = 0x48\n_ : compiler.byte = compiler.emit(s, h)\nt : compiler.byte_pointer = \"i!\"\n_ : compiler.byte = compiler.emit_bytes(s, t)\n"
+		~ "_ : compiler.pointer_sized = compiler.assembler.bit_order(compiler.assembler.most_significant_first)\nm : compiler.pointer_sized = 3\nw2 : compiler.pointer_sized = 2\nr : compiler.pointer_sized = 1\nz : compiler.pointer_sized = 0\nw3 : compiler.pointer_sized = 3\n"
+		~ "_ : compiler.pointer_sized = compiler.emit_bits(s, m, w2)\n_ : compiler.pointer_sized = compiler.emit_bits(s, r, w3)\n_ : compiler.pointer_sized = compiler.emit_bits(s, z, w3)\nat : compiler.pointer_sized = compiler.position(s)\n"), "the program evaluates");
+	assert(diagnosticsOf(fixture).length == 0, "nothing is reported");
+	assert(fixture.evaluation.pendingAt == ecrs.registry.invalidEntity, "and nothing is pending");
+	immutable ubyte[4] expected = [0x48, 'i', '!', 0xC8];
+	assert(contents(fixture.emission.sections[0]) == expected[], "the bytes are written in order, ModRM whole");
+	assert(fp.dynarray.size(fixture.emission.sections) == 1, "one section is made");
+	assert(fp.string.slice(fixture.emission.sections[0].name) == "s", "the section keeps its name");
+	immutable at = ecrs.context.getComponent!(doir.core.components.semantics.Comptime)(fixture.store, entry(fixture, 17));
+	assert(at.bits == 4, "position is the size of the contribution");
+	assert(fixture.emission.bitOrder == BitOrder.mostSignificantFirst, "the declared order is kept");
+}
+
+@system unittest { // least significant first lays a 32-bit word out little-endian; patch overwrites a written byte; reserve appends zeros (O-Bits, O-Fixup)
+	Fixture fixture;
+	scope(exit) tearDown(fixture);
+	assert(run(fixture, "_ : compiler.pointer_sized = compiler.assembler.bit_order(compiler.assembler.least_significant_first)\nword : compiler.pointer_sized = 0x11223344\nw32 : compiler.pointer_sized = 32\n"
+		~ "_ : compiler.pointer_sized = compiler.emit_bits(s, word, w32)\none : compiler.pointer_sized = 1\nb : compiler.byte = 0xAA\n_ : compiler.byte = compiler.patch(s, one, b)\ntwo : compiler.pointer_sized = 2\nstart : compiler.pointer_sized = compiler.reserve(s, two)\n"), "the program evaluates");
+	assert(diagnosticsOf(fixture).length == 0, "nothing is reported");
+	assert(fixture.evaluation.pendingAt == ecrs.registry.invalidEntity, "and nothing is pending");
+	immutable ubyte[6] expected = [0x44, 0xAA, 0x22, 0x11, 0, 0];
+	assert(contents(fixture.emission.sections[0]) == expected[], "the word is little-endian, byte 1 patched, two zeros reserved");
+	assert(ecrs.context.getComponent!(doir.core.components.semantics.Comptime)(fixture.store, entry(fixture, 12)).bits == 4, "reserve gives where its zeros start");
+}
+
+@system unittest { // a zero-filled section takes reserve and no other write; a partial byte without a bit order, or at position, is reported (O-Section, O-Bits, O-Fixup)
+	Fixture fixture;
+	scope(exit) tearDown(fixture);
+	assert(run(fixture, "zn : compiler.byte_pointer = \".bss\"\nzf : compiler.pointer_sized = 4\nzeros : compiler.section = compiler.sections.make(zn, zf, a)\nk : compiler.pointer_sized = 64\n_ : compiler.pointer_sized = compiler.reserve(zeros, k)\n"
+		~ "one : compiler.byte = 1\n_ : compiler.byte = compiler.emit(zeros, one)\nthree : compiler.pointer_sized = 3\n_ : compiler.pointer_sized = compiler.emit_bits(s, three, three)\n"), "the program evaluates, its errors reported");
+	auto reported = diagnosticsOf(fixture);
+	assert(reported.length == 2, "the write to the zero-filled section and the unordered partial byte");
+	assert(fp.string.startsWith(fp.string.slice(reported[0].message), "O-Section: "), "a zero-filled write is O-Section");
+	assert(reported[0].subject == entry(fixture, 10), "it is reported at the write");
+	assert(fp.dynarray.size(reported[0].annotations) == 1, "it annotates the section's make");
+	assert(reported[0].annotations[0].target == entry(fixture, 6), "the annotation is at the make");
+	assert(fp.string.slice(reported[0].hint) == "grow it with `compiler.reserve` instead", "the hint names reserve");
+	assert(fp.string.startsWith(fp.string.slice(reported[1].message), "O-Bits: "), "an unordered partial byte is O-Bits");
+	assert(fp.string.contains(fp.string.slice(reported[1].hint), "bit_order"), "the hint names bit_order");
+	assert(size(fixture.emission.sections[1]) == 64, "reserve grows the zero-filled section");
+	assert(contents(fixture.emission.sections[1]).length == 0, "and gives it no bytes");
+}
+
+@system unittest { // position inside a byte, a patch past the contribution, a count of 0, two bit orders, and an unended byte are reported (O-Fixup, O-Bits)
+	Fixture fixture;
+	scope(exit) tearDown(fixture);
+	assert(run(fixture, "_ : compiler.pointer_sized = compiler.assembler.bit_order(compiler.assembler.most_significant_first)\n_ : compiler.pointer_sized = compiler.assembler.bit_order(compiler.assembler.most_significant_first)\n"
+		~ "v : compiler.pointer_sized = 5\nthree : compiler.pointer_sized = 3\nnone : compiler.pointer_sized = 0\n_ : compiler.pointer_sized = compiler.emit_bits(s, v, none)\n"
+		~ "_ : compiler.pointer_sized = compiler.emit_bits(s, v, three)\n_ : compiler.pointer_sized = compiler.position(s)\n"), "the program evaluates, its errors reported");
+	assert(!finishContributions(fixture.evaluation, fixture.emission), "the section ends inside a byte");
+	auto reported = diagnosticsOf(fixture);
+	assert(reported.length == 3, "two bit orders, a count of 0, and position in a byte, which the end does not report again");
+	assert(fp.string.startsWith(fp.string.slice(reported[0].message), "O-Bits: "), "a second bit order is O-Bits");
+	assert(reported[0].annotations[0].target == entry(fixture, 4), "it annotates the first declaration");
+	assert(fp.string.contains(fp.string.slice(reported[1].message), "not 0"), "a count of 0 names it");
+	assert(fp.string.startsWith(fp.string.slice(reported[2].message), "O-Fixup: "), "position in a byte is O-Fixup");
+	assert(fp.string.contains(fp.string.slice(reported[2].message), "5 still missing"), "it gives the bits still missing");
+	assert(reported[2].annotations[0].target == entry(fixture, 10), "it annotates the write that left the byte");
+
+	Fixture unended;
+	scope(exit) tearDown(unended);
+	assert(run(unended, "_ : compiler.pointer_sized = compiler.assembler.bit_order(compiler.assembler.least_significant_first)\nv : compiler.pointer_sized = 5\nthree : compiler.pointer_sized = 3\n_ : compiler.pointer_sized = compiler.emit_bits(s, v, three)\n"), "the program evaluates");
+	assert(!finishContributions(unended.evaluation, unended.emission), "a section left inside a byte is reported at the end");
+	assert(diagnosticsOf(unended).length == 1, "once");
+	assert(diagnosticsOf(unended)[0].subject == entry(unended, 7), "at the write that left the byte");
+	assert(fp.string.slice(diagnosticsOf(unended)[0].hint) == partialByteHint, "with the hint to finish the byte");
+	assert(diagnosticsOf(unended)[0].annotations[0].target == entry(unended, 3), "annotating the section's make");
+
+	Fixture past;
+	scope(exit) tearDown(past);
+	assert(run(past, "p : compiler.byte = 0\n_ : compiler.byte = compiler.emit(s, p)\nfar : compiler.pointer_sized = 1\nt : compiler.byte = 0xEB\n_ : compiler.byte = compiler.patch(s, far, t)\n"), "the program evaluates, its errors reported");
+	assert(diagnosticsOf(past).length == 1, "the patch past the contribution");
+	assert(fp.string.contains(fp.string.slice(diagnosticsOf(past)[0].message), "past the 1 bytes"), "it gives the contribution's size");
+}
+
+@system unittest { // artifacts: a relative path is recorded; an absolute one, one through `..`, and one written twice are reported, the last annotating both (O-Artifact)
+	Fixture fixture;
+	scope(exit) tearDown(fixture);
+	assert(run(fixture, "good : compiler.byte_pointer = \"out/image.bin\"\n_ : compiler.section = compiler.emit_artifact(s, good)\nagain : compiler.byte_pointer = \"out/image.bin\"\n_ : compiler.section = compiler.emit_artifact(s, again)\n"
+		~ "root : compiler.byte_pointer = \"/tmp/x\"\n_ : compiler.section = compiler.emit_artifact(s, root)\nup : compiler.byte_pointer = \"a/../../x\"\n_ : compiler.section = compiler.emit_artifact(s, up)\n"), "the program evaluates, its errors reported");
+	assert(fp.dynarray.size(fixture.emission.artifacts) == 1, "only the good path is recorded");
+	assert(fp.string.slice(fixture.emission.artifacts[0].path) == "out/image.bin", "with its path");
+	auto reported = diagnosticsOf(fixture);
+	assert(reported.length == 3, "the second write, the absolute path and the `..`");
+	assert(reported[0].annotations[0].target == entry(fixture, 5), "the second write annotates the first");
+	assert(fp.string.contains(fp.string.slice(reported[1].message), "is absolute"), "an absolute path is named");
+	assert(fp.string.contains(fp.string.slice(reported[2].message), "`..`"), "a path through `..` is named");
+	assert(pathProblem("a//b").length != 0, "an empty component is refused");
+	assert(pathProblem("a\\b.bin") is null, "a backslash separates components");
+	assert(pathProblem("C:x") == "is absolute", "a drive letter is absolute");
+}
+
+@system unittest { // a refused allocation fails the fold and sets refused, leaving the emission consistent; a builtin Phase 6 does not run is pending
+	foreach (limit; 0 .. 16) {
+		Fixture fixture;
+		scope(exit) tearDown(fixture);
+		setUp(fixture, "h : compiler.byte = 1\n_ : compiler.byte = compiler.emit(s, h)\n");
+		bool evaluated;
+		auto previous = fp.testing.limitAllocations(limit);
+		evaluated = evaluateProgram(fixture);
+		fp.testing.restoreAllocator(previous);
+		assert(evaluated || fixture.evaluation.refused, "a failure is a refusal");
+		assert(validateInvariants(fixture.emission), "a refusal leaves the emission consistent");
+	}
+	Fixture fixture;
+	scope(exit) tearDown(fixture);
+	assert(run(fixture, "_ : compiler.section = compiler.sections.copy(s, s)\n"), "a pending call is not a failure");
+	assert(fixture.evaluation.pendingAt == entry(fixture, 4), "the copy waits for Phase 7");
+	assert(fp.string.contains(fixture.evaluation.pendingReason, "Phase 7"), "and says so");
+}

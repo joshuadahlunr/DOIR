@@ -24,6 +24,7 @@ static import doir.core.evaluation;
 static import doir.core.host;
 static import doir.core.host_names;
 static import doir.core.limits;
+static import doir.core.profile;
 static import doir.core.resolution;
 static import doir.core.strings;
 static import doir.core.types;
@@ -184,7 +185,23 @@ private HookLookup hookOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.r
 	return HookLookup(doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision), listed);
 }
 
+// Whether `callee` is a bodyless `compiler` builtin that `Evaluation.builtinHook` folds (H-Boot, P-Full).
+private bool isHookedBuiltin(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee) {
+	if (evaluation.builtinHook is null || ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, callee)) return false;
+	char[128] buffer;
+	return doir.core.profile.builtinPath(evaluation, callee, buffer).length != 0;
+}
+
 // --- folding -----------------------------------------------------------------
+
+// Folds a call of the builtin `callee` through `Evaluation.builtinHook`, its value going to `result`.
+private Folding foldBuiltin(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId declaration, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)[] values, ref doir.core.components.semantics.Comptime result) {
+	final switch (evaluation.builtinHook(&evaluation, site, declaration, callee, values.ptr, values.length, &result)) {
+		case doir.core.host.HookResult.done: return Folding.folded;
+		case doir.core.host.HookResult.failed: return Folding.failed;
+		case doir.core.host.HookResult.pending: return Folding.pending;
+	}
+}
 
 // Folds the call `d` holds, at `site`, its arguments read in `frame`; its value goes to `result`.
 // bounded: `IL-Chain`, the depth `inline` asserts
@@ -219,6 +236,7 @@ private Folding foldCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 		}
 	}
 	if (lookup.listed) return Folding.pending;
+	if (isHookedBuiltin(evaluation, callee)) return foldBuiltin(evaluation, site, declaration, callee, fp.dynarray.slice(values), result);
 	return inline(evaluation, site, callee, fp.dynarray.slice(values), depth + 1, result);
 }
 
@@ -506,4 +524,40 @@ version(unittest) {
 	assert(fp.string.slice(undefined.hint) == doir.core.host.undefinedHint, "fp.string.slice(undefined.hint) == doir.core.host.undefinedHint");
 	assert(undefined.subject == entry(fixture, 13), "undefined.subject == entry(f, 13)");
 
+}
+
+@system unittest { // a bodyless `compiler` builtin folds through `builtinHook` once one is set, and waits for a host while none is (H-Boot, P-Full)
+	static extern(C) doir.core.host.HookResult identity(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @nogc nothrow {
+		++*cast(size_t*) (cast(doir.core.evaluation.Evaluation*) host).builtinContext;
+		if (count != 1) return doir.core.host.HookResult.failed;
+		*result = arguments[0];
+		return doir.core.host.HookResult.done;
+	}
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	doir.core.positions.Positions positions;
+	scope(exit) doir.core.positions.free(positions);
+	immutable program = doir.core.parse.parse(store, strings, positions, "held : type = {}\nfirst : type = compiler.identity(held)\nsecond : type = compiler.identity(held)\n").get.root;
+	immutable builtin = doir.core.parse.parse(store, strings, positions, "type : type = {}\nnamespace : type = {}\ncompiler : namespace = {\n\tidentity : (v: type) -> type\n}\n").get.root;
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
+	scope(exit) doir.core.evaluation.free(evaluation);
+	assert(doir.core.evaluation.addLevel(evaluation, program), "program level adds");
+	assert(doir.core.evaluation.addLevel(evaluation, builtin), "builtin level adds");
+	auto entries = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(store, program).related);
+	assert(doir.core.semantics.evaluate(evaluation, entries[0], null), "the held type evaluates");
+
+	assert(doir.core.semantics.evaluate(evaluation, entries[1], null), "an unhooked builtin waits rather than fails");
+	assert(evaluation.pendingAt != ecrs.registry.invalidEntity, "with no hook the call waits for a host");
+	assert(!ecrs.context.hasComponent!(doir.core.components.semantics.Comptime)(store, entries[1]), "with no hook nothing is folded");
+
+	size_t calls;
+	calls = 0;
+	evaluation.builtinHook = &identity;
+	evaluation.builtinContext = &calls;
+	assert(doir.core.semantics.evaluate(evaluation, entries[2], null), "a hooked builtin folds");
+	assert(calls == 1, "the hook runs once for the one call");
+	assert(through(store, entries[2]) == entries[0], "the type the hook hands back is aliased (A-Bind)");
+	assert(fp.dynarray.size(evaluation.diagnostics) == 0, "folding through the hook reports nothing");
 }

@@ -34,14 +34,39 @@ version(unittest) static import fp.testing;
 /// How to fix a call the core profile rejects.
 enum fullCompilerHint = "run this program with the full compiler, `doir`, which builds towers of levels, compiles for several targets and writes output files (P-Full)";
 
+/// Which profile an evaluation runs under (`P-Core`, `P-Full`).
+enum Profile : ubyte {
+	core, /// DOIRcore's: a fixed tower, `std` built in, and no output; `allowed` rejects the rest.
+	full, /// DOIR's: every call is allowed, and the output builtins fold through `doir.core.evaluation.Evaluation.builtinHook`.
+}
+
 /// The builtins that build a tower, below `compiler`.
 static immutable string[6] towerBuiltins = ["levels.make", "levels.lower_to", "levels.check", "levels.bind_pass", "levels.set_host", "levels.bundle"];
 
 /// The output builtins and the namespaces of them, below `compiler` (`O-Section`, `O-Bits`, `O-Fixup`, `O-Artifact`, `O-Format`).
 static immutable string[13] outputBuiltins = ["emit_artifact", "emit", "emit_bytes", "emit_bits", "reserve", "position", "patch", "relocate", "sections.", "relocations.", "symbols.", "artifacts.", "assembler.bit_order"];
 
-// The path of `e` below the builtin block's `compiler` namespace, written into `buffer`; empty if it is not there.
-private const(char)[] builtinPath(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, ref char[128] buffer) {
+/// The path of `entity` below the builtin block's `compiler` namespace, such as `sections.make`, written into `buffer`.
+/// Returns an empty slice if it is not there, or if the path does not fit `buffer`.
+///
+/// Params:
+///   evaluation = The evaluation state.
+///   entity = The target entity id.
+///   buffer = Where the path is written.
+///
+/// Returns: The path, a slice of `buffer`, or empty.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import doir.core.evaluation;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// char[128] buffer;
+/// assert(builtinPath(evaluation, ecrs.context.addEntity(store), buffer).length == 0);
+/// ---
+const(char)[] builtinPath(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, ref char[128] buffer) {
 	auto store = evaluation.store;
 	auto levels = fp.dynarray.slice(evaluation.levels);
 	if (levels.length == 0 || evaluation.strings is null) return null;
@@ -114,7 +139,7 @@ private bool isStd(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry
 }
 
 /// Whether the call `declaration` holds, its callee resolved, is one the core profile allows (`P-Core`); a call it rejects is reported at the declaration.
-/// A declaration that calls nothing is allowed.
+/// A declaration that calls nothing is allowed, and so is every call under the full profile (`P-Full`).
 /// Returns false for a rejected call, and on a refused allocation while reporting it, which sets `evaluation.refused`.
 ///
 /// Params:
@@ -135,7 +160,7 @@ private bool isStd(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry
 bool allowed(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration) {
 	auto store = evaluation.store;
 	auto call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, declaration);
-	if (call is null || evaluation.strings is null) return true;
+	if (call is null || evaluation.strings is null || evaluation.profile == Profile.full) return true;
 	immutable callee = doir.core.types.through(*store, call.callee);
 	char[128] buffer;
 	const path = builtinPath(evaluation, callee, buffer);
@@ -203,6 +228,12 @@ bool allowed(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Entit
 		assert(item.subject == entries[4] || item.subject == entries[5] || item.subject == entries[6] || item.subject == entries[8], "each rejection is at the call");
 	}
 	assert(reported == 4, "make, an output builtin, an import of standard.doir and compile_for with another target");
+	evaluation.profile = Profile.full;
+	foreach (entry; entries) assert(allowed(evaluation, entry), "the full profile allows every call (P-Full)");
+	char[128] buffer;
+	auto call = ecrs.context.getComponent!(doir.core.components.ast.Call)(store, entries[5]);
+	assert(builtinPath(evaluation, doir.core.types.through(store, call.callee), buffer) == "sections.make", "a builtin's path is below compiler");
+	assert(builtinPath(evaluation, entries[0], buffer).length == 0, "a program declaration has no builtin path");
 	assert(namesStandard("standard.doir"), "plain standard.doir matches");
 	assert(namesStandard("a\\standard.doir"), "windows path standard.doir matches");
 	assert(!namesStandard("standard.doir.bak"), "non-standard suffix does not match");

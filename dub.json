@@ -9,6 +9,9 @@
 	"importPaths": [
 		"source"
 	],
+	"stringImportPaths": [
+		"reference"
+	],
 	"dependencies": {
 		"bc-fetch": {
 			"repository": "git+https://github.com/doir-lang/bc-fetch",
