@@ -1,6 +1,6 @@
 /// A build (`roadmap.md` Phases 6 and 7): the builtin block, the backends file, `standard.doir` and the file the build is for, read into one store, their tower read from them before anything is evaluated (`L-Scan`, `doir.tower`), and the levels evaluated once each, the lowest first (`L-Stage`), by DOIRcore under the full profile (`P-Full`).
 /// The output builtins fold through `doir.emission` and the tower's through `doir.tower`, and the files the build asks for are written only once it succeeds (`O-Artifact`).
-/// A build with no target gets the default backend, Mizu with the freestanding operating system and the flat format (`T-Value`), but no backend lowers anything until descent is built, so its artifacts are the sections comptime emitted.
+/// A build with no target gets the default backend, Mizu with the freestanding operating system and Mizu's portable binary (`T-Value`), but no backend lowers anything until descent is built, so its artifacts are the sections comptime emitted.
 /// Each declaration is evaluated as its `doir.semantics.Evaluate` query, on a query engine over the build's store, so `typeOf` is the memoized `type_of`; `artifactsOf` is `emit_object`.
 ///
 /// Examples:
@@ -54,11 +54,12 @@ enum builtinFile = "reference/compiler.doir";
 /// The rule tags whose every case a build decides, for `tests/conformance.py --profile full`; a reject case for any other tag that it passes is pending.
 static immutable string[14] decidedTags = ["O-Section", "O-Bits", "O-Fixup", "O-Artifact", "L-Scan", "L-Lower", "L-Tower", "L-Sema", "L-Bind", "L-Mono", "T-Value", "OS-Target", "T-Sig", "T-Optional"];
 
-/// The default backend a build with no target gets (`T-Value`): Mizu with the freestanding operating system and the flat format, as `reference/backends.doir` pairs them, read as if it were `reference/default_backend.doir`.
-enum defaultBackendText = "// The default backend (T-Value): the prototype machine, freestanding, writing a flat image.\n"
-	~ "machine_path : compiler.byte_pointer = \"machine.doir\"\n_ : compiler.pointer_sized = compiler.paste_file(machine_path)\n"
+/// The default backend a build with no target gets (`T-Value`): Mizu with the freestanding operating system and Mizu's portable binary, as `reference/backends.doir` pairs them, read as if it were `reference/default_backend.doir`.
+enum defaultBackendText = "// The default backend (T-Value): Mizu, freestanding, writing Mizu's portable binary.\n"
+	~ "machine_path : compiler.byte_pointer = \"../mizu.doir\"\n_ : compiler.pointer_sized = compiler.paste_file(machine_path)\n"
 	~ "os_path : compiler.byte_pointer = \"../os.freestanding.doir\"\n_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
-	~ "format_path : compiler.byte_pointer = \"../format.flat.doir\"\noutput_path : compiler.byte_pointer = \"mizu.bin\"\n_ : compiler.pointer_sized = compiler.paste_file(format_path)\n";
+	~ "format_path : compiler.byte_pointer = \"../format.mizu.doir\"\noutput_path : compiler.byte_pointer = \"program.mizu\"\n"
+	~ "table_hash : alias = instructions.table_hash\nformat_version : alias = instructions.format_version\n_ : compiler.pointer_sized = compiler.paste_file(format_path)\n";
 
 /// Where a build finds the files every build has beside the builtin block: `standard.doir` and `reference/`.
 struct Prelude {

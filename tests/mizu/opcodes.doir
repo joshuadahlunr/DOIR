@@ -1,0 +1,25 @@
+// The smallest Mizu program, written opcode by opcode into the code section: load 40 into t0, print it, halt (`format.mizu.doir`, `mizu.instructions.doir`).
+// Each opcode is 16 bytes, as `mizu.serialize.SerializationOpcode` lays it out: the instruction's id, the out, a and b registers, then padding.
+// expect: u64 = 40
+%64 : compiler.pointer_sized = 64
+%16 : compiler.pointer_sized = 16
+%0 : compiler.pointer_sized = 0
+t0 : compiler.pointer_sized = 1
+forty : compiler.pointer_sized = 40
+
+_ : compiler.pointer_sized = compiler.emit_bits(object.code, instructions.core.load_immediate, %64)
+_ : compiler.pointer_sized = compiler.emit_bits(object.code, t0, %16)
+_ : compiler.pointer_sized = compiler.emit_bits(object.code, forty, %16)
+_ : compiler.pointer_sized = compiler.emit_bits(object.code, %0, %16)
+_ : compiler.pointer_sized = compiler.emit_bits(object.code, %0, %16)
+
+_ : compiler.pointer_sized = compiler.emit_bits(object.code, instructions.core.debug_print, %64)
+_ : compiler.pointer_sized = compiler.emit_bits(object.code, %0, %16)
+_ : compiler.pointer_sized = compiler.emit_bits(object.code, t0, %16)
+_ : compiler.pointer_sized = compiler.emit_bits(object.code, %0, %16)
+_ : compiler.pointer_sized = compiler.emit_bits(object.code, %0, %16)
+
+_ : compiler.pointer_sized = compiler.emit_bits(object.code, instructions.core.halt, %64)
+_ : compiler.pointer_sized = compiler.emit_bits(object.code, %0, %64)
+
+written : compiler.pointer_sized = compiler_impl.write_object()

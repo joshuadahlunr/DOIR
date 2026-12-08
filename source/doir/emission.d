@@ -199,6 +199,7 @@ doir.core.host.HookResult foldWith(ref doir.core.evaluation.Evaluation evaluatio
 		case Builtin.position, Builtin.patch: return fixup(state, builtin);
 		case Builtin.emitArtifact: return emitArtifact(state);
 		case Builtin.bitOrder: return declareBitOrder(state);
+		case Builtin.copy: return copy(state);
 	}
 }
 
@@ -313,12 +314,13 @@ private enum Builtin : ubyte {
 	patch,
 	emitArtifact,
 	bitOrder,
+	copy,
 }
 
-private static immutable string[Builtin.max + 1] builtinNames = ["", "sections.make", "emit", "emit_bytes", "emit_bits", "reserve", "position", "patch", "emit_artifact", "assembler.bit_order"];
+private static immutable string[Builtin.max + 1] builtinNames = ["", "sections.make", "emit", "emit_bytes", "emit_bits", "reserve", "position", "patch", "emit_artifact", "assembler.bit_order", "sections.copy"];
 
 // How many arguments each builtin takes, as `reference/compiler.doir` declares it.
-private static immutable size_t[Builtin.max + 1] arities = [0, 3, 2, 2, 3, 2, 1, 3, 2, 1];
+private static immutable size_t[Builtin.max + 1] arities = [0, 3, 2, 2, 3, 2, 1, 3, 2, 1, 2];
 
 // What a call being folded works on.
 private struct Fold {
@@ -486,6 +488,34 @@ private doir.core.host.HookResult reserve(ref Fold fold, ref Section section) {
 	return done(fold, start);
 }
 
+// `compiler.sections.copy(to, from)`: appends every byte of `from`, or its size in zeros if it is zero-filled, to `to`; the value is `to` (O-Format).
+private doir.core.host.HookResult copy(ref Fold fold) {
+	auto to = sectionAt(fold, 0);
+	if (to is null) return doir.core.host.HookResult.failed;
+	auto from = sectionAt(fold, 1);
+	if (from is null) return doir.core.host.HookResult.failed;
+	if (to is from) return reject(fold, "O-Format: a section cannot be copied into itself", "copy it into a section of its own, made for the file");
+	if ((to.flags & SectionFlags.zeroFilled) != 0) {
+		const doir.core.diagnostics.Related[1] made = [doir.core.diagnostics.Related([to.made], "the section is made zero-filled here")];
+		return reject(fold, "O-Section: a zero-filled section holds a size and no bytes, so nothing can be copied into it", "copy into a section that is not zero-filled", made[]);
+	}
+	if (to.partialBits != 0) return rejectPartial(fold, *to, "`compiler.sections.copy`");
+	if (from.partialBits != 0) return rejectPartial(fold, *from, "`compiler.sections.copy`");
+	immutable added = size(*from);
+	if (added > maxSectionBytes - fp.dynarray.size(to.bytes)) return rejectJoined(fold, sizeHint, null, "O-Section: this copy grows section `", to.name, "` past the ", maxSectionBytes, " bytes one section holds");
+	immutable start = fp.dynarray.size(to.bytes);
+	if ((from.flags & SectionFlags.zeroFilled) == 0) {
+		if (!fp.dynarray.concatenate(to.bytes, fp.dynarray.slice(from.bytes))) return refuse(fold);
+	} else {
+		if (fp.dynarray.resize(to.bytes, cast(size_t) (start + added)) is null) return refuse(fold);
+		fp.dynarray.slice(to.bytes)[start .. $] = 0; // new elements are uninitialized
+	}
+	to.lastWrite = fold.call;
+
+	assert(to.partialBits == 0, "a copy keeps the byte boundary");
+	return done(fold, integerAt(fold, 0).get);
+}
+
 private doir.core.host.HookResult rejectPartial(ref Fold fold, ref Section section, const(char)[] what) {
 	section.partialReported = true;
 	const doir.core.diagnostics.Related[1] left = [doir.core.diagnostics.Related([section.lastWrite], "this write left the partial byte")];
@@ -576,7 +606,7 @@ version(unittest) {
 	// A builtin block with the output builtins over two base types, as `reference/compiler.doir` declares them.
 	private enum builtinText = "type : type = {}\nnamespace : type = {}\ncompiler : namespace = {\n\tbase_type : (size_bits: pointer_sized, align_bits: pointer_sized) -> type\n\tcomptime_base_type : (size_bits: pointer_sized, align_bits: pointer_sized) -> type\n\tpointer : (T: type) -> type\n"
 		~ "\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n\t%8 : pointer_sized = 8\n\tbyte : type = base_type(%8, %8)\n\tbyte_pointer : type = pointer(byte)\n\tsection : type = comptime_base_type(%64, %64)\n"
-		~ "\temit_artifact : (s: section, path: byte_pointer) -> section\n\tsections : namespace = {\n\t\tmake : (name: byte_pointer, flags: pointer_sized, alignment: pointer_sized) -> section\n\t\tcopy : (into: section, source: section) -> section\n\t}\n"
+		~ "\temit_artifact : (s: section, path: byte_pointer) -> section\n\tsections : namespace = {\n\t\tmake : (name: byte_pointer, flags: pointer_sized, alignment: pointer_sized) -> section\n\t\tcopy : (into: section, source: section) -> section\n\t\tsize : (s: section) -> pointer_sized\n\t}\n"
 		~ "\temit : (s: section, b: byte) -> byte\n\temit_bytes : (s: section, bytes: byte_pointer) -> byte\n\temit_bits : (s: section, value: pointer_sized, count: pointer_sized) -> pointer_sized\n\treserve : (s: section, size: pointer_sized) -> pointer_sized\n"
 		~ "\tposition : (s: section) -> pointer_sized\n\tpatch : (s: section, offset: pointer_sized, b: byte) -> byte\n"
 		~ "\tassembler : namespace = {\n\t\tmost_significant_first : pointer_sized = 0\n\t\tleast_significant_first : pointer_sized = 1\n\t\tbit_order : (order: pointer_sized) -> pointer_sized\n\t}\n}\n";
@@ -747,7 +777,21 @@ version(unittest) {
 	}
 	Fixture fixture;
 	scope(exit) tearDown(fixture);
-	assert(run(fixture, "_ : compiler.section = compiler.sections.copy(s, s)\n"), "a pending call is not a failure");
-	assert(fixture.evaluation.pendingAt == entry(fixture, 4), "the copy waits for Phase 9");
+	assert(run(fixture, "_ : compiler.pointer_sized = compiler.sections.size(s)\n"), "a pending call is not a failure");
+	assert(fixture.evaluation.pendingAt == entry(fixture, 4), "reading a placed size waits for Phase 9");
 	assert(fp.string.contains(fixture.evaluation.pendingReason, "Phase 9"), "and says so");
+}
+
+@system unittest { // copy appends a section's bytes, and a zero-filled section's size in zeros; a section copied into itself is reported (O-Format)
+	Fixture fixture;
+	scope(exit) tearDown(fixture);
+	assert(run(fixture, "h : compiler.byte_pointer = \"hi\"\n_ : compiler.byte = compiler.emit_bytes(s, h)\nzn : compiler.byte_pointer = \"z\"\nzf : compiler.pointer_sized = 4\nzeros : compiler.section = compiler.sections.make(zn, zf, a)\n"
+		~ "k : compiler.pointer_sized = 3\n_ : compiler.pointer_sized = compiler.reserve(zeros, k)\nfn : compiler.byte_pointer = \"file\"\nfile : compiler.section = compiler.sections.make(fn, f, a)\n"
+		~ "_ : compiler.section = compiler.sections.copy(file, s)\n_ : compiler.section = compiler.sections.copy(file, zeros)\n_ : compiler.section = compiler.sections.copy(file, file)\n"), "the program evaluates, its error reported");
+	auto reported = diagnosticsOf(fixture);
+	assert(reported.length == 1, "only the copy into itself is reported");
+	assert(fp.string.startsWith(fp.string.slice(reported[0].message), "O-Format: a section cannot be copied into itself"), "with its rule");
+	assert(fp.string.slice(reported[0].hint).length != 0, "and a hint");
+	immutable ubyte[5] expected = ['h', 'i', 0, 0, 0];
+	assert(contents(fixture.emission.sections[2]) == expected[], "the file holds the bytes, then the zeros");
 }

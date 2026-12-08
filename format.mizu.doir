@@ -1,0 +1,48 @@
+// Mizu's portable binary (rules O-Format, O-Section): a 16-byte header, the program's opcodes, an all-zero opcode that ends them, then the bytes the program finds at the bottom of its stack (`mizu.portable_format`).
+// Only Mizu loads it, so it pairs with the Mizu machine (`mizu.doir`) and any operating system that needs no loader of its own (rule OS-Target).
+// What its header needs of the machine, `table_hash` and `format_version`, and the path it writes, `output_path`, it reads from names the backends file defines beside the paste (rule O-Artifact).
+// Constants, data and zeros all become the stack's first bytes, so the three roles share one section; code is a section apart, since the terminator goes between.
+
+export object : namespace = {
+	code_name : compiler.byte_pointer = "code"
+	code_flags : compiler.pointer_sized = 1	// executable
+	opcode_bytes : compiler.pointer_sized = 16
+	code : compiler.section = compiler.sections.make(code_name, code_flags, opcode_bytes)
+
+	stack_name : compiler.byte_pointer = "stack"
+	stack_flags : compiler.pointer_sized = 2	// writable
+	stack_alignment : compiler.pointer_sized = 8
+	stack : compiler.section = compiler.sections.make(stack_name, stack_flags, stack_alignment)
+
+	// The roles of `reference/format.doir` beside `code`, all the stack's first bytes; zeros are written out, so `reserve` fills them.
+	read_only : alias = stack
+	data : alias = stack
+	zero : alias = stack
+
+	dynamic_imports : compiler.pointer_sized = 0
+}
+
+export compiler_impl : namespace = {
+	// Writes the header, the code, the terminator and the stack's first bytes as one file, little-endian as Mizu reads them.
+	write_object : () -> compiler.pointer_sized = {
+		file_name : compiler.byte_pointer = "mizu"
+		file_flags : compiler.pointer_sized = 0
+		file_alignment : compiler.pointer_sized = 16
+		file : compiler.section = compiler.sections.make(file_name, file_flags, file_alignment)
+		%64 : compiler.pointer_sized = 64
+		%16 : compiler.pointer_sized = 16
+		%0 : compiler.pointer_sized = 0
+		magic : compiler.byte_pointer = "MIZU"
+		_ : compiler.pointer_sized = compiler.emit_bits(file, table_hash, %64)
+		_ : compiler.byte = compiler.emit_bytes(file, magic)
+		_ : compiler.pointer_sized = compiler.emit_bits(file, format_version, %16)
+		_ : compiler.pointer_sized = compiler.emit_bits(file, %0, %16)
+		_ : compiler.section = compiler.sections.copy(file, object.code)
+		_ : compiler.pointer_sized = compiler.emit_bits(file, %0, %64)
+		_ : compiler.pointer_sized = compiler.emit_bits(file, %0, %64)
+		_ : compiler.section = compiler.sections.copy(file, object.stack)
+		_ : compiler.section = compiler.emit_artifact(file, output_path)
+		files : compiler.pointer_sized = 1
+		_ : _ = std.return(files)
+	}
+}

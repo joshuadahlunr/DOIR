@@ -1,4 +1,4 @@
-// O-Bits: x86's ModRM for `mov rax, rcx` (`mod 11, reg 001, rm 000`) written as fields, most significant first, is the byte 0xC8.
+// O-Bits: x86's ModRM for `mov rax, rcx` (`mod 11, reg 001, rm 000`) written as fields, most significant first, is the byte 0xC8; the backend's machine declares no bit order, so this is the target's one. backends: support/minimal-backend.doir
 scratch_name : compiler.byte_pointer = "scratch"
 scratch_flags : compiler.pointer_sized = 0
 scratch_alignment : compiler.pointer_sized = 1

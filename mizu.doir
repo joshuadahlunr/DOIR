@@ -1,0 +1,262 @@
+// The Mizu backend (`roadmap.md` Phase 7c): the Mizu VM as a machine, written to satisfy `reference/machine.doir` (`T-Sig`), against Mizu's own instruction set.
+// A backends file pastes it into a namespace beside an operating system and `format.mizu.doir` (`OS-Target`, `O-Format`), makes that namespace a level and lowers it onto `compiler.levels.builtin` (`reference/backends.doir`).
+// Its instruction ids are those of `mizu.instructions.doir`, generated from the Mizu that runs its binaries (`tools/gen_mizu.d`), so the two cannot drift.
+// Primitives without a body are symbols lowering does not reach yet (`I-Extern`); each slice of Phase 7c gives more of them Mizu instructions.
+// Its signatures name only level-0 and machine entities (`L-Mono`).
+
+// Mizu's instruction ids and the table hash its binaries carry; `format.mizu.doir` writes the hash into each binary's header.
+export instructions : namespace = {
+	path : compiler.byte_pointer = "mizu.instructions.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(path)
+}
+
+// Primitive types (`T-Sig`).
+// Widths are the target's, not the host's: `H-Target` makes comptime layouts use the target's, and `compiler.pointer_sized` is only the host word the widths are written in.
+export machine : namespace = {
+	%1 : compiler.pointer_sized = 1
+	%8 : compiler.pointer_sized = 8
+	%32 : compiler.pointer_sized = 32
+	%64 : compiler.pointer_sized = 64
+
+	// The type of comparisons and logical operations.
+	u1 : type = compiler.base_type(%1, %1)
+	// The type of `std.byte`.
+	u8 : type = compiler.base_type(%8, %8)
+	u32 : type = compiler.base_type(%32, %32)
+	u64 : type = compiler.base_type(%64, %64)
+
+	// Exactly one of u32 and u64 is the target's pointer width; the machine picks it.
+	pointer_sized : alias = u64
+
+	// Signed and as wide as a pointer (S-Numeric): a type of its own, not `pointer_sized`.
+	i64 : type = compiler.signed_base_type(%64, %64)
+	pointer_difference : alias = i64
+
+	// Byte order of every value in memory, comptime memory included (T-Sig, H-Target): 0 little-endian, 1 big-endian.
+	byte_order : compiler.pointer_sized = 0
+
+	// Registers (`REG-Phys`, Part I §7): every allocatable one is a comptime value of the compiler's `register` type.
+	// Mizu has 256 (`mizu.opcode.Registers`): `x0`, twenty temporaries, the return address, then the argument registers; these are the class bounds.
+	x0 : compiler.assembler.register = 0
+	t0 : compiler.assembler.register = 1
+	t19 : compiler.assembler.register = 20
+	ra : compiler.assembler.register = 21
+	a0 : compiler.assembler.register = 22
+	a7 : compiler.assembler.register = 29
+	a8 : compiler.assembler.register = 30
+	a233 : compiler.assembler.register = 255
+
+	// Register classes, as ranges; a repeated call adds a range.
+	// `x0` and `ra` are in no class, so the allocatable set is discontiguous.
+	_ : compiler.assembler.register = compiler.assembler.caller_saved_registers(t0, t19)
+	_ : compiler.assembler.register = compiler.assembler.argument_registers(a0, a7)
+	_ : compiler.assembler.register = compiler.assembler.callee_saved_registers(a8, a233)
+
+	// Mizu stores every word least significant byte first, and its opcodes' fields are whole words, so its bits fill bytes least significant first too (`O-Bits`).
+	_ : compiler.pointer_sized = compiler.assembler.bit_order(compiler.assembler.least_significant_first)
+
+	// The passes of the edges onto and out of Mizu (`L-Lower`), named until Phase 7c's descent defines them.
+	schedule : compiler.byte_pointer = "sequential(inline_functions, assign_registers, materialize_immediates, materialize_labels, lower_functions)"
+
+	// Closes the register classes; the return and yield registers are named per type, not per class.
+	_ : compiler.assembler.register = compiler.assembler.begin_register_allocation()
+}
+
+// The calling-convention hooks (`T-Sig`): the five primitives a machine supplies for `std` to emit a function that inlining and folding did not remove.
+// The compiler calls them itself while lowering.
+// Each carries NeverComptime: every argument is known at compile time, so without it the evaluator would run them and emit nothing.
+// `compiler.entity` is the handle `std.meta.entity` aliases, so `L-Mono` holds.
+export compiler_impl : namespace = {
+	// `function` is a declaration handle, not a value: a call site cannot name a label buried in the callee's body (`R-Unqual` walks outward only), so lowering hands over the function itself.
+	frame_t : type = (function: compiler.entity)
+	_ : type = compiler.never_comptime(frame_t)
+	// Frame setup below `function`'s entry label; spills the return address.
+	prologue : frame_t
+	// Teardown below `function`'s exit label; reloads the return address and jumps through it.
+	epilogue : frame_t
+
+	// One move per argument, into the register its position names.
+	// Recursive, since each argument lands in a different register: `i` is the slot as much as the index.
+	pass_arguments_t : type = (call: compiler.entity, i: machine.pointer_sized)
+	_ : type = compiler.never_comptime(pass_arguments_t)
+	pass_arguments : pass_arguments_t
+
+	// Passes the call's arguments, leaves the return address in the return-address register for the prologue to spill, and jumps to `function`'s entry label.
+	transfer_t : type = (function: compiler.entity, call: compiler.entity)
+	_ : type = compiler.never_comptime(transfer_t)
+	call : transfer_t
+
+	// Moves `value` into the return register and jumps to the exit label, so one teardown serves every exit point (`WF-Term`).
+	emit_return_t : type = (T: deduced type, value: T, function: compiler.entity)
+	_ : type = compiler.never_comptime(emit_return_t)
+	emit_return : emit_return_t
+
+	// Bridge hooks (`T-Bridge`), needed only in a build with several targets; each side writes its half.
+	// Emits `function` as an entry point other targets can call.
+	export_entry : frame_t
+	// One namespace per target this backend calls into, named after the declaration holding the target (`targets.spirv` gives `bridges.spirv`).
+	// Its `call : transfer_t` marshals arguments and result, replacing `call` above for a callee live only there; a target with no namespace here cannot be called from this one.
+	// Mizu calls no other target, so it declares none.
+	bridges : namespace = {}
+}
+
+// Backend primitives (`T-Sig`, `I-Extern`): the bodyless prototypes of `standard.doir` that are neither host hooks nor emulated, under the same names, so `R-Mangle` gives them the same symbols.
+// Their flags are `std`'s.
+// Host hooks are the compiler's, on every target (`H-Hook`, `reference/host.doir`); the wrappers of `std.types`, `std.functions` and `std.numbers` already have bodies, and the emulated names are in the next `std` block.
+export std : namespace = {
+	// Width changes (N-Convert).
+	numbers : namespace = {
+		widen : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout
+		truncate : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout
+	}
+
+	reinterpret_bits : (Tin: deduced type, in: Tin, Tout: deduced type) -> Tout
+	copy : (T: type, v: T) -> T
+	comptime_to_runtime : (T: deduced type, v: T) -> T
+
+	// Splicing, deferral, terminators, and the labels and jumps the emulated control flow is built from (B-Inline, B-Defer, B-Label).
+	// A label is `std.label`, a distinct copy of the entity handle (B-Label).
+	run_block : (body: block) -> _
+	defer : (body: block) -> void
+	return : (T: deduced type, value: T) -> T
+	block_result : (T: deduced type, value: T) -> T
+	place_label : () -> compiler.entity
+	halt : ()
+	jump_relative : (instructions_to_jump: machine.pointer_sized) -> compiler.byte_pointer
+	jump_to : (destination: compiler.entity) -> compiler.byte_pointer
+	jump_relative_if : (condition: machine.u1, instructions_to_jump: machine.pointer_sized) -> compiler.byte_pointer
+	jump_to_if : (condition: machine.u1, destination: compiler.entity) -> compiler.byte_pointer
+
+	pointers : namespace = {
+		load : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr) -> Tvalue
+		store : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue) -> Tvalue
+		offset : (Tptr: deduced type, pointer: Tptr, byte_offset: machine.pointer_difference) -> Tptr
+		load_field : (Tptr: deduced type, Tvalue: deduced type, object: Tptr, field: compiler.entity) -> Tvalue
+		store_field : (Tptr: deduced type, Tvalue: deduced type, object: Tptr, field: compiler.entity, value: Tvalue) -> Tvalue
+		null : (Tptr: deduced type) -> Tptr
+	}
+
+	// The runtime stack (MEM-Stack); `alignment` is in bytes, a power of two.
+	// `load` and `store` are offsets from `top`, which a body called out of line would read from its own frame, so they are not emulated.
+	stack : namespace = {
+		load : (T: deduced type, stack_offset: machine.pointer_sized) -> T
+		store : (T: deduced type, value: T, stack_offset: machine.pointer_sized) -> T
+		push : (amount: machine.pointer_sized, alignment: machine.pointer_sized) -> compiler.byte_pointer
+		pop : (amount: machine.pointer_sized) -> compiler.byte_pointer
+		allocate : (T: type) -> _
+		top : () -> compiler.byte_pointer
+	}
+
+	// The arithmetic every emulated body is written over (Part II §13): one adder, a complete pair of bitwise operations, and one ordering, all on integers (N-Kind).
+	// `is_less` also orders pointers, as unsigned addresses (N-Operand).
+	integer : namespace = {
+		add : (T: deduced type, a: T, b: T) -> T
+		is_less : (T: deduced type, a: T, b: T) -> machine.u1
+	}
+	bitwise_and : (T: deduced type, a: T, b: T) -> T
+	bitwise_not : (T: deduced type, v: T) -> T
+}
+
+// Emulated unless defined here (`I-Extern`): `standard.emulated.doir` gives each a software body over the primitives above, and a definition here replaces it for every operand type the operation takes.
+// The operations over both kinds are split by kind (N-Kind), so a machine with no float unit defines the `integer` ones it has instructions for and none of `float`, and every float operation runs in software.
+// The software floats need an unsigned integer as wide as the float; a machine with a float type and no such integer defines `float` itself.
+// Mizu has an instruction for each, so it will define them all.
+export std : namespace = {
+	// Whether an operation would leave its type's range (N-Overflow).
+	would_overflow : namespace = {
+		add : (T: deduced type, a: T, b: T) -> machine.u1
+		subtract : (T: deduced type, a: T, b: T) -> machine.u1
+		multiply : (T: deduced type, a: T, b: T) -> machine.u1
+		divide : (T: deduced type, a: T, b: T) -> machine.u1
+		remainder : (T: deduced type, a: T, b: T) -> machine.u1
+		shift_left : (T: deduced type, a: T, b: T) -> machine.u1
+		negate : (T: deduced type, v: T) -> machine.u1
+		truncate : (Tout: deduced type, Tin: deduced type, v: Tin) -> machine.u1
+	}
+
+	// Control flow over labels and jumps (B-If, B-Loop), and the heap loop result's header (B-Loop).
+	if : (condition: machine.u1, then: block, else: block) -> _
+	while : (condition: block, body: block) -> _
+	for : (init: block, condition: block, step: block, body: block) -> _
+	loop_length : (Tptr: deduced type, result: Tptr) -> machine.pointer_sized
+	free_loop_result : (Tptr: deduced type, result: Tptr) -> void
+
+	pointers : namespace = {
+		element_pointer : (Tptr: deduced type, pointer: Tptr, index: machine.pointer_sized) -> Tptr
+		difference : (Tptr: deduced type, a: Tptr, b: Tptr) -> machine.pointer_difference
+		is_null : (Tptr: deduced type, pointer: Tptr) -> machine.u1
+	}
+
+	integer : namespace = {
+		is_equal : (T: deduced type, a: T, b: T) -> machine.u1
+		is_not_equal : (T: deduced type, a: T, b: T) -> machine.u1
+		is_less_equal : (T: deduced type, a: T, b: T) -> machine.u1
+		is_greater : (T: deduced type, a: T, b: T) -> machine.u1
+		is_greater_equal : (T: deduced type, a: T, b: T) -> machine.u1
+		subtract : (T: deduced type, a: T, b: T) -> T
+		multiply : (T: deduced type, a: T, b: T) -> T
+		divide : (T: deduced type, a: T, b: T) -> T
+		remainder : (T: deduced type, a: T, b: T) -> T
+		negate : (T: deduced type, v: T) -> T
+		max : (T: deduced type, a: T, b: T) -> T
+		min : (T: deduced type, a: T, b: T) -> T
+		is_negative : (T: deduced type, v: T) -> machine.u1
+		is_positive : (T: deduced type, v: T) -> machine.u1
+	}
+
+	// IEEE 754 (N-Float), the whole family in software unless defined here.
+	float : namespace = {
+		is_equal : (T: deduced type, a: T, b: T) -> machine.u1
+		is_not_equal : (T: deduced type, a: T, b: T) -> machine.u1
+		is_less : (T: deduced type, a: T, b: T) -> machine.u1
+		is_less_equal : (T: deduced type, a: T, b: T) -> machine.u1
+		is_greater : (T: deduced type, a: T, b: T) -> machine.u1
+		is_greater_equal : (T: deduced type, a: T, b: T) -> machine.u1
+		add : (T: deduced type, a: T, b: T) -> T
+		subtract : (T: deduced type, a: T, b: T) -> T
+		multiply : (T: deduced type, a: T, b: T) -> T
+		divide : (T: deduced type, a: T, b: T) -> T
+		remainder : (T: deduced type, a: T, b: T) -> T
+		negate : (T: deduced type, v: T) -> T
+		max : (T: deduced type, a: T, b: T) -> T
+		min : (T: deduced type, a: T, b: T) -> T
+		is_negative : (T: deduced type, v: T) -> machine.u1
+		is_positive : (T: deduced type, v: T) -> machine.u1
+	}
+
+	// Only with a float type (T-Optional), and in software unless defined here.
+	numbers : namespace = {
+		float_convert : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout
+	}
+	square_root : (T: deduced type, v: T) -> T
+
+	shift_left : (T: deduced type, a: T, b: T) -> T
+	shift_right : (T: deduced type, a: T, b: T) -> T
+	bitwise_xor : (T: deduced type, a: T, b: T) -> T
+	bitwise_or : (T: deduced type, a: T, b: T) -> T
+	logical_not : (v: machine.u1) -> machine.u1
+	logical_and : (a: machine.u1, b: machine.u1) -> machine.u1
+	logical_or : (a: machine.u1, b: machine.u1) -> machine.u1
+	is_infinite : (T: deduced type, v: T) -> machine.u1
+	is_not_a_number : (T: deduced type, v: T) -> machine.u1
+}
+
+// Optional features (T-Optional): a machine may provide any or none, and one it provides has exactly this shape.
+// `std.numbers` aliases each either way; `integer_available` and `float_available` ask first.
+// Mizu provides all of them.
+export machine : namespace = {
+	%16 : compiler.pointer_sized = 16
+
+	// Unsigned integers other than the pointer width; u32 above is a 32-bit target's required one.
+	u16 : type = compiler.base_type(%16, %16)
+
+	// Signed integers; the pointer-wide one is `pointer_difference`.
+	i8 : type = compiler.signed_base_type(%8, %8)
+	i16 : type = compiler.signed_base_type(%16, %16)
+	i32 : type = compiler.signed_base_type(%32, %32)
+
+	// IEEE 754 binary32 and binary64 (N-Float).
+	// Declaring one needs no float unit: the type is only storage, and `standard.emulated.doir` gives every float operation a software body.
+	f32 : type = compiler.float_base_type(%32, %32)
+	f64 : type = compiler.float_base_type(%64, %64)
+}

@@ -67,7 +67,7 @@ import sys
 # --- per-repository configuration ---------------------------------------------
 
 CONFIG = {
-	'sources': ['source/**/*.d', 'tests/**/*.d'],
+	'sources': ['source/**/*.d', 'tests/**/*.d', 'tools/**/*.d'],
 	'python': ['tools/*.py'],
 	# Markdown files whose `d` code blocks are checked for names like the sources.
 	'markdown': ['README.md'],

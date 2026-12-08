@@ -95,6 +95,16 @@
 			],
 			"targetPath": "bin",
 			"targetName": "doir-simulate"
+		},
+		{
+			"name": "gen-mizu",
+			"targetType": "executable",
+			"mainSourceFile": "tools/gen_mizu.d",
+			"excludedSourceFiles": [
+				"source/**"
+			],
+			"targetPath": "bin",
+			"targetName": "gen-mizu"
 		}
 	],
 	"subConfigurations": {
