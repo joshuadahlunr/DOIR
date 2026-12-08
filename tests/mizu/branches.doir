@@ -1,0 +1,68 @@
+// Selection, iteration and jumps lowered to Mizu's labels and branches (`B-If`, `B-Loop`, `B-Label`): a runtime condition picks a block, a comptime one splices it (`C-Splice`), and a forward jump skips a line.
+// expect: u64 = 111
+// expect: u64 = 222
+// expect: u64 = 333
+// expect: u64 = 444
+// expect: u64 = 555
+true_constant : std.u1 = 1
+false_constant : std.u1 = 0
+yes : std.u1 = std.comptime_to_runtime(true_constant)
+no : std.u1 = std.comptime_to_runtime(false_constant)
+
+say_111 : block = {
+	n : std.numbers.u64 = 111
+	n_runtime : std.numbers.u64 = std.comptime_to_runtime(n)
+	_ : _ = mizu.debug_print(n_runtime)
+	_ : _ = std.block_result(std.nothing)
+}
+say_222 : block = {
+	n : std.numbers.u64 = 222
+	n_runtime : std.numbers.u64 = std.comptime_to_runtime(n)
+	_ : _ = mizu.debug_print(n_runtime)
+	_ : _ = std.block_result(std.nothing)
+}
+say_333 : block = {
+	n : std.numbers.u64 = 333
+	n_runtime : std.numbers.u64 = std.comptime_to_runtime(n)
+	_ : _ = mizu.debug_print(n_runtime)
+	_ : _ = std.block_result(std.nothing)
+}
+say_999 : block = {
+	n : std.numbers.u64 = 999
+	n_runtime : std.numbers.u64 = std.comptime_to_runtime(n)
+	_ : _ = mizu.debug_print(n_runtime)
+	_ : _ = std.block_result(std.nothing)
+}
+
+_ : void = std.if(yes, say_111, say_999)
+_ : void = std.if(no, say_999, say_222)
+_ : void = std.if(true_constant, say_333, say_999)
+
+_ : std.byte_pointer = std.jump_to(after)
+skipped : std.numbers.u64 = 999
+skipped_runtime : std.numbers.u64 = std.comptime_to_runtime(skipped)
+_ : _ = mizu.debug_print(skipped_runtime)
+after : std.label = std.place_label()
+
+four : std.numbers.u64 = 444
+four_runtime : std.numbers.u64 = std.comptime_to_runtime(four)
+_ : _ = mizu.debug_print(four_runtime)
+
+// A loop that never stops, left by a jump to a label after it, and a loop whose condition is false at once.
+staying : block = {
+	_ : _ = std.block_result(yes)
+}
+say_555_and_leave : block = {
+	n : std.numbers.u64 = 555
+	n_runtime : std.numbers.u64 = std.comptime_to_runtime(n)
+	_ : _ = mizu.debug_print(n_runtime)
+	_ : std.byte_pointer = std.jump_to(left)
+	_ : _ = std.block_result(std.nothing)
+}
+_ : void = std.while(staying, say_555_and_leave)
+left : std.label = std.place_label()
+leaving : block = {
+	_ : _ = std.block_result(no)
+}
+_ : void = std.while(leaving, say_999)
+_ : _ = std.halt()

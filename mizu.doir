@@ -166,14 +166,30 @@ export std : namespace = {
 	defer : (body: block) -> void
 	return : (T: deduced type, value: T) -> T
 	block_result : (T: deduced type, value: T) -> T
-	place_label : () -> compiler.entity
+	// Mizu marks a label with its `label` instruction and finds it by number at run time (`mizu.instructions.core.findLabel`), so a jump needs no offset patched in.
+	place_label : () -> compiler.entity = {
+		number : compiler.pointer_sized = compiler.assembler.placed_label()
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.label, machine.x0, number)
+	}
 	halt : () = {
 		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.halt, machine.x0, machine.x0, machine.x0)
 	}
 	jump_relative : (instructions_to_jump: machine.pointer_sized) -> compiler.byte_pointer
-	jump_to : (destination: compiler.entity) -> compiler.byte_pointer
+	// The destination's address lands in the jump's own register, which is the value it hands back.
+	jump_to : (destination: compiler.entity) -> compiler.byte_pointer = {
+		number : compiler.pointer_sized = compiler.assembler.label_number(destination)
+		found : compiler.assembler.register = compiler.assembler.return_register(compiler.byte_pointer)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, found, number)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.x0, found, machine.x0)
+	}
 	jump_relative_if : (condition: machine.u1, instructions_to_jump: machine.pointer_sized) -> compiler.byte_pointer
-	jump_to_if : (condition: machine.u1, destination: compiler.entity) -> compiler.byte_pointer
+	jump_to_if : (condition: machine.u1, destination: compiler.entity) -> compiler.byte_pointer = {
+		number : compiler.pointer_sized = compiler.assembler.label_number(destination)
+		tested : compiler.assembler.register = compiler.assembler.register_for(machine.u1, condition)
+		found : compiler.assembler.register = compiler.assembler.return_register(compiler.byte_pointer)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, found, number)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.branch_to, machine.x0, tested, found)
+	}
 
 	pointers : namespace = {
 		load : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr) -> Tvalue
@@ -247,8 +263,24 @@ export std : namespace = {
 	}
 
 	// Control flow over labels and jumps (B-If, B-Loop), and the heap loop result's header (B-Loop).
-	if : (condition: machine.u1, then: block, else: block) -> _
-	while : (condition: block, body: block) -> _
+	// Selection and iteration over labels and jumps (B-If, B-Loop, B-Label), for blocks that hand back nothing; a block handing back a value waits for memory (roadmap.md Phase 7c).
+	if : (condition: machine.u1, then: block, else: block) -> _ = {
+		_ : compiler.byte_pointer = std.jump_to_if(condition, take_then)
+		_ : void = std.run_block(else)
+		_ : compiler.byte_pointer = std.jump_to(done)
+		take_then : compiler.entity = std.place_label()
+		_ : void = std.run_block(then)
+		done : compiler.entity = std.place_label()
+	}
+	while : (condition: block, body: block) -> _ = {
+		again : compiler.entity = std.place_label()
+		going : machine.u1 = std.run_block(condition)
+		stopping : machine.u1 = std.logical_not(going)
+		_ : compiler.byte_pointer = std.jump_to_if(stopping, done)
+		_ : void = std.run_block(body)
+		_ : compiler.byte_pointer = std.jump_to(again)
+		done : compiler.entity = std.place_label()
+	}
 	for : (init: block, condition: block, step: block, body: block) -> _
 	loop_length : (Tptr: deduced type, result: Tptr) -> machine.pointer_sized
 	free_loop_result : (Tptr: deduced type, result: Tptr) -> void

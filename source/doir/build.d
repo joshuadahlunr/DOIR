@@ -610,7 +610,7 @@ private extern(C) doir.core.host.HookResult foldBuiltin(void* host, ecrs.registr
 		*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], value, doir.core.components.semantics.ComptimeKind.integer);
 		return doir.core.host.HookResult.done;
 	}
-	if (path == "indicate_return" || path == "assembler.register_for" || path == "assembler.return_register" || path == "assembler.pin_register" || path == "assembler.share_register")
+	if (path == "indicate_return" || path == "assembler.register_for" || path == "assembler.return_register" || path == "assembler.placed_label" || path == "assembler.label_number" || path == "assembler.pin_register" || path == "assembler.share_register")
 		return doir.lowering.fold(build.lowering, *evaluation, call, path, given, *result);
 	if (fp.string.startsWith(path, "assembler.") && path != "assembler.bit_order") {
 		// A class call is its first register; lowering gives registers out of the classes (REG-Phys).
@@ -897,4 +897,21 @@ version(unittest) {
 		assert(build.lowering.lines == 0, "and lowers nothing");
 		assert(artifactsOf(build).length == 0, "and writes nothing");
 	}
+}
+
+@system unittest { // a runtime std.if lowers to the host's branch over two labels it numbers, and a comptime one splices its block alone (B-If, B-Label, C-Splice)
+	Build build;
+	scope(exit) free(build);
+	assert(open(build, Prelude.init, "p.doir", "c : std.u1 = 1\nr : std.u1 = std.comptime_to_runtime(c)\nb : block = {\n\t_ : _ = std.block_result(std.nothing)\n}\n"
+		~ "_ : void = std.if(r, b, b)\n_ : void = std.if(c, b, b)\n_ : _ = std.halt()\n"), "the build opens");
+	assert(evaluate(build) == Outcome.built, "the program builds");
+	assert(fp.dynarray.size(build.lowering.labels) == 2, "only the runtime if places labels");
+	const bytes = doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]);
+	size_t labels = 0, branches = 0;
+	for (size_t at = 16; at + 16 <= bytes.length; at += 16) {
+		labels += bytes[at] == 0x01;
+		branches += bytes[at] == 0x1e;
+	}
+	assert(labels == 2, "two labels are marked in the code");
+	assert(branches == 1, "and one conditional branch reaches one of them");
 }

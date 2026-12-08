@@ -240,6 +240,13 @@ compiler : namespace = {
 		pin_register_t : type = (T: type, value: T, register: register) -> register	// SharedBody
 		pin_register : pin_register_t
 
+		// Labels for a machine that marks them in its code and finds them by number (B-Label): the number of the label the line being lowered places, and of a named label.
+		// Each placement has its own number, so a body inlined twice places two labels.
+		placed_label_t : type = () -> pointer_sized	// Comptime
+		placed_label : placed_label_t
+		label_number_t : type = (label: entity) -> pointer_sized	// Comptime
+		label_number : label_number_t
+
 		// Two assignments, one register.
 		// Unsafe because the live ranges are merged without checking whether that loses a value the program still wanted.
 		share_register_t : type = (T: type, a: T, b: T) -> T	// SharedBody
