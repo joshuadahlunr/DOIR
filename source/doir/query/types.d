@@ -251,6 +251,7 @@ struct QueryEngine {
 	/// The engine borrows it.
 	bc.threadpool.ThreadPool* workers = null;
 	doir.core.strings.Strings* strings = null; /// The interned names its queries read, as checks read declarations' names; the engine borrows it.
+	void* semantics = null; /// The `doir.semantics.Semantics` its semantic queries share, borrowed; null until one is attached.
 	/// Set while the reverse dependency edges (`ReadBy`) are not kept: when a refused allocation lost one, or from the start for an engine that defers them, as one that never sees an edit should.
 	/// Meanwhile queries record none, and no query is reused without checking its dependencies, since a change may not reach it.
 	/// `buildDependents` builds them all and clears it.

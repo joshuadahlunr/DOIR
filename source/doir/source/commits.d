@@ -6,6 +6,7 @@ static import diagnose;
 static import doir.components.query;
 static import doir.components.source;
 static import doir.core.components.ast;
+static import doir.core.components.semantics;
 static import doir.core.components.source;
 static import doir.core.diagnostics;
 static import doir.core.limits;
@@ -604,7 +605,10 @@ private bool finishBlock(ref Commit commitState, ecrs.registry.EntityId block, c
 	list.related = entries;
 	entries = typeof(entries).init;
 	if (!ecrs.context.setComponent!(doir.core.components.ast.Block)(*commitState.store, block, list)) return false;
-	return !differs || doir.query.markChanged(*commitState.engine, block);
+	if (!differs) return true;
+	// The names indexed from the old entries no longer describe the block; the next lookup indexes it again (R-Unqual).
+	if (ecrs.context.hasComponent!(doir.core.components.semantics.NameIndex)(*commitState.store, block)) cast(void) ecrs.context.removeComponent!(doir.core.components.semantics.NameIndex)(*commitState.store, block); // removal outside a transaction cannot fail
+	return doir.query.markChanged(*commitState.engine, block);
 }
 
 // Matches records `low` to `high` of `c.syntax`, `block`'s contents, against `old` and writes them, recursing; `parentStart` and `oldBase` locate the block.

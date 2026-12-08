@@ -33,6 +33,7 @@ static import ecrs.relation;
 static import ecrs.tree;
 static import fp.dynarray;
 static import fp.io;
+static import fp.lifecycle;
 static import fp.pointer;
 static import fp.string;
 static import fp.tree;
@@ -99,6 +100,45 @@ void free(ref ReadLog log) {
 	fp.dynarray.free(log.entities);
 }
 
+/// Removes what one writer wrote of component `component` on `entity`, as a caller that owns the core's writes strips them before re-running it.
+alias StripFunction = void function(ref ecrs.context.Context store, ecrs.registry.EntityId entity, size_t component, ecrs.registry.EntityId owner) @nogc nothrow;
+
+/// Hashes what one writer wrote of component `component` on `entity`, so a re-run that writes the same thing is seen to.
+alias HashFunction = size_t function(ref const ecrs.context.Context store, ecrs.registry.EntityId entity, size_t component, ecrs.registry.EntityId owner) @nogc nothrow;
+
+/// A component an entry point wrote on `entity`, with how to remove and hash what it wrote, for a caller that owns the core's writes, as DOIR's queries do.
+struct Written {
+	mixin ecrs.relation.Relates!"entity";
+	size_t component; /// Its libECRS component id.
+	StripFunction strip; /// Removes it, or the writer's entries of a log.
+	HashFunction hash; /// Hashes it, or the writer's entries of a log.
+}
+
+/// The components an entry point wrote, in the order it wrote them.
+struct WriteLog {
+	fp.dynarray.DynamicArray!Written items; /// An owned fp dynarray.
+}
+
+/// Frees what `log` owns.
+///
+/// Params:
+///   log = The write log.
+/// Examples:
+/// ---
+/// WriteLog log;
+/// free(log);
+/// assert(log.items.isNull);
+/// ---
+void free(ref WriteLog log) {
+	fp.dynarray.free(log.items);
+}
+
+/// Evaluates `declaration`'s value for the core, in place of evaluating it here, when the caller memoizes each declaration's answer itself, as DOIR's queries do; false if it could not be answered.
+alias DemandHook = bool function(void* context, ecrs.registry.EntityId declaration) @nogc nothrow;
+
+/// Creates an entity the core makes while evaluating, such as a constructed type, for a caller that owns what it creates; `invalidEntity` on refusal.
+alias CreateHook = ecrs.registry.EntityId function(void* context, ecrs.registry.EntityId origin) @nogc nothrow;
+
 /// A file the evaluation reads: the root block it was parsed under, its path and its text.
 struct File {
 	mixin ecrs.relation.Relates!"root";
@@ -141,6 +181,11 @@ struct Evaluation {
 	doir.core.profile.Profile profile = doir.core.profile.Profile.core; /// Which profile evaluates (`P-Core`, `P-Full`).
 	doir.core.host.Hook builtinHook = null; /// Folds a bodyless `compiler` builtin the core does not, such as the full profile's output builtins (`H-Boot`); null folds none.
 	void* builtinContext = null; /// What `builtinHook` works on, borrowed from whoever set it.
+	WriteLog* writes = null; /// Where the components written go, or null when the core owns what it writes.
+	DemandHook demandHook = null; /// Evaluates another declaration on demand in place of the core, or null.
+	CreateHook createHook = null; /// Creates the entities the core makes, or null to add them to the store.
+	void* hookContext = null; /// What `demandHook` and `createHook` work on, borrowed.
+	ecrs.registry.EntityId logOwner = ecrs.registry.invalidEntity; /// The owner of the effect-log entries written, in place of the declaration that writes them, or `invalidEntity`.
 }
 
 /// Frees what `evaluation` owns, its diagnostics included.
@@ -485,6 +530,140 @@ bool read(ref Evaluation evaluation, ReadLog* log, ecrs.registry.EntityId entity
 	if (log is null || fp.dynarray.pushBack(log.entities, entity)) return true;
 	evaluation.refused = true;
 	return false;
+}
+
+
+// --- writing -----------------------------------------------------------------
+
+/// Removes a whole component `component` from `entity`, the `StripFunction` of a component one writer owns.
+///
+/// Params:
+///   store = The store.
+///   entity = The entity written.
+///   component = Its libECRS component id.
+///   owner = The writer, unused: the whole component is its.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// immutable entity = ecrs.context.addEntity(store);
+/// *ecrs.context.addComponent!int(store, entity) = 1;
+/// stripWhole(store, entity, ecrs.registry.componentId!int(), ecrs.registry.invalidEntity);
+/// assert(!ecrs.context.hasComponent!int(store, entity));
+/// ---
+void stripWhole(ref ecrs.context.Context store, ecrs.registry.EntityId entity, size_t component, ecrs.registry.EntityId owner) {
+	cast(void) owner;
+	if (ecrs.context.hasComponent(store, entity, component)) cast(void) ecrs.context.removeComponent(store, entity, component); // outside a transaction removal cannot fail
+}
+
+/// Hashes a whole component `C` on `entity`, the `HashFunction` of a component one writer owns; 0 if it has none.
+///
+/// Params:
+///   C = The component type.
+///   store = The store.
+///   entity = The entity written.
+///   component = Its libECRS component id, which is `C`'s.
+///   owner = The writer, unused.
+///
+/// Returns: The hash.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// immutable entity = ecrs.context.addEntity(store);
+/// assert(hashWhole!int(store, entity, ecrs.registry.componentId!int(), ecrs.registry.invalidEntity) == 0);
+/// ---
+size_t hashWhole(C)(ref const ecrs.context.Context store, ecrs.registry.EntityId entity, size_t component, ecrs.registry.EntityId owner) {
+	cast(void) owner;
+	assert(component == ecrs.registry.componentId!C(), "hashing a component as another");
+	const found = ecrs.context.findComponent!C(store, entity);
+	return found is null ? 0 : fp.lifecycle.contentHash(*found);
+}
+
+// wrapper: every write site but a log's records a whole component, so this names that case once
+/// Records that the evaluation wrote component `C` on `entity`, whole, for a caller that owns its writes (`writes`); a no-op when it has none.
+/// Returns false on a refused allocation, which sets `refused`.
+///
+/// Params:
+///   C = The component type.
+///   evaluation = The evaluation state.
+///   entity = The entity written.
+///
+/// Returns: True on success, or false on allocation refusal.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import fp.dynarray;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// WriteLog log;
+/// scope(exit) free(log);
+/// evaluation.writes = &log;
+/// assert(wrote!int(evaluation, ecrs.context.addEntity(store)));
+/// assert(fp.dynarray.size(log.items) == 1);
+/// ---
+bool wrote(C)(ref Evaluation evaluation, ecrs.registry.EntityId entity) {
+	return wroteWith(evaluation, entity, ecrs.registry.componentId!C(), &stripWhole, &hashWhole!C);
+}
+
+/// Records that the evaluation wrote to component `component` on `entity`, stripped and hashed by `strip` and `hash`, as a log's entries are; a no-op without `writes`.
+/// Returns false on a refused allocation, which sets `refused`.
+///
+/// Params:
+///   evaluation = The evaluation state.
+///   entity = The entity written.
+///   component = Its libECRS component id.
+///   strip = Removes what this writer wrote.
+///   hash = Hashes what this writer wrote.
+///
+/// Returns: True on success, or false on allocation refusal.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// assert(wroteWith(evaluation, ecrs.context.addEntity(store), 0, &stripWhole, &hashWhole!int));
+/// ---
+bool wroteWith(ref Evaluation evaluation, ecrs.registry.EntityId entity, size_t component, StripFunction strip, HashFunction hash) {
+	assert(entity != ecrs.registry.invalidEntity, "writing to no entity");
+	if (evaluation.writes is null) return true;
+	foreach (ref item; fp.dynarray.slice(evaluation.writes.items))
+		if (item.entity == entity && item.component == component) return true;
+	if (fp.dynarray.pushBack(evaluation.writes.items, Written([entity], component, strip, hash))) return true;
+	evaluation.refused = true;
+	return false;
+}
+
+/// Creates an entity the evaluation makes while evaluating, derived from `origin`: through `createHook` when a caller owns what it creates, else in the store.
+/// Returns `invalidEntity` on a refused allocation, which sets `refused`.
+///
+/// Params:
+///   evaluation = The evaluation state.
+///   origin = The entity it is derived from, such as the call that constructed it.
+///
+/// Returns: The new entity.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// assert(createEntity(evaluation, ecrs.registry.invalidEntity) != ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId createEntity(ref Evaluation evaluation, ecrs.registry.EntityId origin) {
+	immutable made = evaluation.createHook is null ? ecrs.context.addEntity(*evaluation.store) : evaluation.createHook(evaluation.hookContext, origin);
+	if (made == ecrs.registry.invalidEntity) evaluation.refused = true;
+	return made;
 }
 
 

@@ -20,6 +20,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"doir.checks",
 	"doir.emission",
 	"doir.tower",
+	"doir.semantics",
 	"doir.build",
 	"doir.schedules",
 	"doir.printer",

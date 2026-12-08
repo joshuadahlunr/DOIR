@@ -131,7 +131,8 @@ private Folded foldBaseType(ref doir.core.evaluation.Evaluation evaluation, ecrs
 			flags = doir.core.components.ast.Flags.Float;
 			break;
 	}
-	if (!ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(*store, declaration, doir.core.components.ast.TypeDefinition(cast(size_t) size.integerValue, cast(size_t) alignment.integerValue, unique))) {
+	if (!ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(*store, declaration, doir.core.components.ast.TypeDefinition(cast(size_t) size.integerValue, cast(size_t) alignment.integerValue, unique))
+		|| !doir.core.evaluation.wrote!(doir.core.components.ast.TypeDefinition)(evaluation, declaration)) {
 		evaluation.refused = true;
 		return Folded.failed;
 	}
@@ -156,7 +157,7 @@ private Folded foldPointer(ref doir.core.evaluation.Evaluation evaluation, ecrs.
 	}
 	immutable pointer = doir.core.types.constructed(evaluation, callee, declaration, arguments[0], 0, doir.core.components.ast.ReservedUnique.structural, doir.core.types.Layout(pointerBits, pointerBits));
 	if (pointer == ecrs.registry.invalidEntity) return Folded.failed;
-	if (ecrs.context.setComponent!(doir.core.components.ast.Alias)(*store, declaration, doir.core.components.ast.Alias([pointer]))) return Folded.folded;
+	if (ecrs.context.setComponent!(doir.core.components.ast.Alias)(*store, declaration, doir.core.components.ast.Alias([pointer])) && doir.core.evaluation.wrote!(doir.core.components.ast.Alias)(evaluation, declaration)) return Folded.folded;
 	evaluation.refused = true;
 	return Folded.failed;
 }

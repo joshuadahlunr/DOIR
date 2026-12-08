@@ -178,6 +178,7 @@ private bool buildIndex(ref doir.core.evaluation.Evaluation evaluation, ecrs.reg
 		}
 	std.algorithm.sorting.sort!((ref firstEntity, ref secondEntity) => firstEntity.name.value != secondEntity.name.value ? firstEntity.name.value < secondEntity.name.value : firstEntity.index < secondEntity.index)(fp.dynarray.slice(named));
 	auto index = ecrs.context.ensureComponent!(doir.core.components.semantics.NameIndex)(*store, block);
+	if (index !is null && !doir.core.evaluation.wrote!(doir.core.components.semantics.NameIndex)(evaluation, block)) return false;
 	if (index is null || (fp.dynarray.size(named) && !fp.dynarray.reserve(index.related, fp.dynarray.size(named)))) {
 		if (index !is null) cast(void) ecrs.context.removeComponent!(doir.core.components.semantics.NameIndex)(*store, block);
 		evaluation.refused = true;
@@ -311,7 +312,7 @@ Found alpha(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Entity
 	if (target.outcome == Outcome.missing) reportAbsent(evaluation, subject, entity);
 	Found result = target.outcome == Outcome.found ? Found([ecrs.registry.invalidEntity], Outcome.found) : Found([ecrs.registry.invalidEntity], target.outcome == Outcome.missing ? Outcome.failed : target.outcome);
 	if (target.outcome == Outcome.found) {
-		if (!ecrs.context.setComponent!(doir.core.components.ast.Alias)(*store, entity, doir.core.components.ast.Alias([target.entity]))) {
+		if (!ecrs.context.setComponent!(doir.core.components.ast.Alias)(*store, entity, doir.core.components.ast.Alias([target.entity])) || !doir.core.evaluation.wrote!(doir.core.components.ast.Alias)(evaluation, entity)) {
 			evaluation.refused = true;
 			result = Found([ecrs.registry.invalidEntity], Outcome.failed);
 		} else result = alpha(evaluation, target.entity, subject, log);
@@ -708,7 +709,7 @@ Found resolveType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.
 	if (text == "_") return Found([ecrs.registry.invalidEntity], Outcome.pending);
 	Found type = text == doir.core.components.ast.deducedTypeName ? found(builtinNamed(evaluation, "deduced_type")) : resolveName(evaluation, entity, subject, written.name, log);
 	if (type.outcome == Outcome.found && type.entity == ecrs.registry.invalidEntity) return Found([ecrs.registry.invalidEntity], Outcome.missing);
-	if (type.outcome == Outcome.found && !ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, entity, doir.core.components.ast.TypeOf([type.entity]))) {
+	if (type.outcome == Outcome.found && (!ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, entity, doir.core.components.ast.TypeOf([type.entity])) || !doir.core.evaluation.wrote!(doir.core.components.ast.TypeOf)(evaluation, entity))) {
 		evaluation.refused = true;
 		return Found([ecrs.registry.invalidEntity], Outcome.failed);
 	}
@@ -741,7 +742,7 @@ private bool resolveFunctionType(ref doir.core.evaluation.Evaluation evaluation,
 	immutable own = parameterNamed(*store, fixture, name);
 	auto type = own != ecrs.registry.invalidEntity ? found(own) : resolveName(evaluation, fixture, fixture, name, log);
 	if (type.outcome != Outcome.found) return resolved && type.outcome != Outcome.failed;
-	if (ecrs.context.setComponent!(doir.core.components.ast.FunctionReturn)(*store, fixture, doir.core.components.ast.FunctionReturn([type.entity]))) return resolved;
+	if (ecrs.context.setComponent!(doir.core.components.ast.FunctionReturn)(*store, fixture, doir.core.components.ast.FunctionReturn([type.entity])) && doir.core.evaluation.wrote!(doir.core.components.ast.FunctionReturn)(evaluation, fixture)) return resolved;
 	evaluation.refused = true;
 	return false;
 }
@@ -764,7 +765,8 @@ private bool resolveCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 			}
 		}
 	if (!resolved || callee.outcome != Outcome.found || ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(*store, entity)) return resolved;
-	if (ecrs.context.setComponent!(doir.core.components.ast.Call)(*store, entity, doir.core.components.ast.Call([callee.entity])) && ecrs.context.setComponent!(doir.core.components.ast.FunctionInputs)(*store, entity, inputs)) {
+	if (ecrs.context.setComponent!(doir.core.components.ast.Call)(*store, entity, doir.core.components.ast.Call([callee.entity])) && ecrs.context.setComponent!(doir.core.components.ast.FunctionInputs)(*store, entity, inputs)
+		&& doir.core.evaluation.wrote!(doir.core.components.ast.Call)(evaluation, entity) && doir.core.evaluation.wrote!(doir.core.components.ast.FunctionInputs)(evaluation, entity)) {
 		owned = false;
 		return true;
 	}

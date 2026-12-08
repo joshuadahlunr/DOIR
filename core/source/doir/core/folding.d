@@ -395,7 +395,7 @@ Folding fold(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Entit
 	immutable site = declaration;
 	immutable folded = foldCall(evaluation, site, declaration, null, 0, value);
 	if (folded != Folding.folded) return folded;
-	if (!ecrs.context.setComponent!(doir.core.components.semantics.Comptime)(*store, declaration, value)) {
+	if (!ecrs.context.setComponent!(doir.core.components.semantics.Comptime)(*store, declaration, value) || !doir.core.evaluation.wrote!(doir.core.components.semantics.Comptime)(evaluation, declaration)) {
 		evaluation.refused = true;
 		return Folding.failed;
 	}
@@ -406,7 +406,7 @@ Folding fold(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Entit
 	immutable placeholder = written !is null && doir.core.strings.text(*evaluation.strings, written.name) == "_";
 	immutable typed = type !is null && through(*store, type.type) == doir.core.resolution.builtinNamed(evaluation, "type");
 	if (!placeholder && !typed) return Folding.folded;
-	if (ecrs.context.setComponent!(doir.core.components.ast.Alias)(*store, declaration, doir.core.components.ast.Alias([value.entity]))) return Folding.folded;
+	if (ecrs.context.setComponent!(doir.core.components.ast.Alias)(*store, declaration, doir.core.components.ast.Alias([value.entity])) && doir.core.evaluation.wrote!(doir.core.components.ast.Alias)(evaluation, declaration)) return Folding.folded;
 	evaluation.refused = true;
 	return Folding.failed;
 }

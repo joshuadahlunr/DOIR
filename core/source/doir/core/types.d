@@ -64,7 +64,10 @@ version(unittest) static import fp.testing;
 /// assert(doir.core.evaluation.stateOf(evaluation, entity, doir.core.evaluation.Question.value) != doir.core.evaluation.State.unasked);
 /// ---
 void demand(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
-	if (doir.core.evaluation.stateOf(evaluation, entity, doir.core.evaluation.Question.value) == doir.core.evaluation.State.unasked) cast(void) doir.core.semantics.evaluate(evaluation, entity, null); // a failure is reported there
+	if (doir.core.evaluation.stateOf(evaluation, entity, doir.core.evaluation.Question.value) != doir.core.evaluation.State.unasked) return;
+	// A caller that memoizes each declaration's answer evaluates it, so the writes and reads are that answer's.
+	if (evaluation.demandHook !is null && evaluation.demandHook(evaluation.hookContext, entity)) return;
+	if (evaluation.demandHook is null) cast(void) doir.core.semantics.evaluate(evaluation, entity, null); // a failure is reported there
 }
 
 /// What `t` stands for once every `Alias` on the chain is followed, bounded by `IL-Chain`.
@@ -686,17 +689,20 @@ ecrs.registry.EntityId constructed(ref doir.core.evaluation.Evaluation evaluatio
 	assert(layout.size <= size_t.max, "a constructed type beyond the host's words");
 	assert(layout.alignment <= size_t.max, "a constructed type beyond the host's words");
 
-	immutable made = ecrs.context.addEntity(*store);
+	immutable made = doir.core.evaluation.createEntity(evaluation, site);
 	FormerResult entry;
 	immutable built = made != ecrs.registry.invalidEntity
 		&& ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(*store, made, doir.core.components.ast.TypeDefinition(cast(size_t) layout.size, cast(size_t) layout.alignment, unique))
 		&& ecrs.context.setComponent!(doir.core.components.types.Pointer)(*store, made, doir.core.components.types.Pointer([pointee], length))
 		&& ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, made, doir.core.components.semantics.MadeFor([site]))
+		&& doir.core.evaluation.wrote!(doir.core.components.ast.TypeDefinition)(evaluation, made)
+		&& doir.core.evaluation.wrote!(doir.core.components.types.Pointer)(evaluation, made)
+		&& doir.core.evaluation.wrote!(doir.core.components.semantics.MadeFor)(evaluation, made)
 		&& fp.dynarray.pushBack(entry.related, made) && fp.dynarray.pushBack(entry.related, pointee);
 	auto results = built ? ecrs.context.ensureComponent!FormerResults(*store, former) : null;
-	if (results !is null && fp.dynarray.pushBack(results.entries, entry)) return made;
+	if (results !is null && fp.dynarray.pushBack(results.entries, entry) && doir.core.evaluation.wrote!FormerResults(evaluation, former)) return made;
 	entry.finalize();
-	if (made != ecrs.registry.invalidEntity) ecrs.context.removeEntity(*store, made);
+	if (made != ecrs.registry.invalidEntity && evaluation.createHook is null) ecrs.context.removeEntity(*store, made);
 	evaluation.refused = true;
 	return ecrs.registry.invalidEntity;
 }

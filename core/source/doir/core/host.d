@@ -170,17 +170,19 @@ private extern(C) HookResult distinctCopy(void* host, ecrs.registry.EntityId sit
 	if (layout.isNull) return HookResult.failed;
 	immutable shape = doir.core.types.shapeOf(*store, typeEntity);
 	if (shape == doir.core.types.Shape.aggregate || shape == doir.core.types.Shape.function_) return HookResult.pending;
-	immutable copy = ecrs.context.addEntity(*store);
+	immutable copy = doir.core.evaluation.createEntity(*evaluation, site);
 	immutable unique = doir.core.types.freshUnique(*evaluation);
 	bool made = copy != ecrs.registry.invalidEntity
 		&& ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(*store, copy, doir.core.components.ast.TypeDefinition(cast(size_t) layout.get.size, cast(size_t) layout.get.alignment, unique))
-		&& ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, copy, doir.core.components.semantics.MadeFor([site]));
+		&& ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, copy, doir.core.components.semantics.MadeFor([site]))
+		&& doir.core.evaluation.wrote!(doir.core.components.ast.TypeDefinition)(*evaluation, copy)
+		&& doir.core.evaluation.wrote!(doir.core.components.semantics.MadeFor)(*evaluation, copy);
 	if (auto pointer = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*store, typeEntity))
-		made = made && ecrs.context.setComponent!(doir.core.components.types.Pointer)(*store, copy, *pointer);
+		made = made && ecrs.context.setComponent!(doir.core.components.types.Pointer)(*store, copy, *pointer) && doir.core.evaluation.wrote!(doir.core.components.types.Pointer)(*evaluation, copy);
 	immutable flags = doir.core.types.flagsAt(*evaluation, typeEntity, positionOf(*evaluation, site));
-	made = made && (flags == 0 || ecrs.context.setComponent!(doir.core.components.ast.Flags)(*store, copy, doir.core.components.ast.Flags(flags)));
+	made = made && (flags == 0 || (ecrs.context.setComponent!(doir.core.components.ast.Flags)(*store, copy, doir.core.components.ast.Flags(flags)) && doir.core.evaluation.wrote!(doir.core.components.ast.Flags)(*evaluation, copy)));
 	if (made) return answer(result, doir.core.components.semantics.Comptime([copy], 0, doir.core.components.semantics.ComptimeKind.entity));
-	if (copy != ecrs.registry.invalidEntity) ecrs.context.removeEntity(*store, copy);
+	if (copy != ecrs.registry.invalidEntity && evaluation.createHook is null) ecrs.context.removeEntity(*store, copy);
 	evaluation.refused = true;
 	return HookResult.failed;
 }

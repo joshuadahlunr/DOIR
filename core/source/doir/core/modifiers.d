@@ -187,14 +187,17 @@ bool apply(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityI
 		}
 	const key = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*store, caseItem);
 	immutable at = key is null ? doir.core.positions.end : key.at;
+	// A caller that owns what the core writes owns each entry too, so a re-run strips only its own (M-Flag).
+	immutable owner = evaluation.logOwner == ecrs.registry.invalidEntity ? caseItem : evaluation.logOwner;
 	auto log = ecrs.context.ensureComponent!(doir.core.components.effects.FlagsLog)(*store, target);
-	if (log !is null && (evaluation.positions is null ? fp.dynarray.pushBack(log.entries, doir.core.logs.Entry!uint([caseItem], at, flag))
-		: doir.core.logs.insertInOrder(*evaluation.positions, log.entries, doir.core.logs.Entry!uint([caseItem], at, flag)))) {
-		if (ecrs.context.setComponent!(doir.core.components.ast.Alias)(*store, caseItem, doir.core.components.ast.Alias([target]))) {
+	if (log !is null && (evaluation.positions is null ? fp.dynarray.pushBack(log.entries, doir.core.logs.Entry!uint([owner], at, flag))
+		: doir.core.logs.insertInOrder(*evaluation.positions, log.entries, doir.core.logs.Entry!uint([owner], at, flag)))
+		&& doir.core.evaluation.wroteWith(evaluation, target, ecrs.registry.componentId!(doir.core.components.effects.FlagsLog)(), &doir.core.logs.removeOwnerEntries!(doir.core.components.effects.FlagsLog), &doir.core.logs.ownerHash!(doir.core.components.effects.FlagsLog))) {
+		if (ecrs.context.setComponent!(doir.core.components.ast.Alias)(*store, caseItem, doir.core.components.ast.Alias([target])) && doir.core.evaluation.wrote!(doir.core.components.ast.Alias)(evaluation, caseItem)) {
 			if (target < fp.dynarray.size(evaluation.layouts)) evaluation.layouts[target].valid = false;
 			return true;
 		}
-		doir.core.logs.removeOwnerEntries!(doir.core.components.effects.FlagsLog)(*store, target, 0, caseItem);
+		doir.core.logs.removeOwnerEntries!(doir.core.components.effects.FlagsLog)(*store, target, 0, owner);
 	}
 	evaluation.refused = true;
 	return false;
@@ -230,7 +233,7 @@ bool freeze(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Entity
 	foreach (entity; ecrs.storage.slotOwnersOf(*storage)) {
 		if (entity == ecrs.registry.invalidEntity || rootOf(*store, entity) != root) continue;
 		immutable flags = doir.core.types.flagsAt(evaluation, entity, doir.core.positions.end);
-		if (!ecrs.context.setComponent!(doir.core.components.effects.FrozenFlags)(*store, entity, doir.core.components.effects.FrozenFlags(flags))) {
+		if (!ecrs.context.setComponent!(doir.core.components.effects.FrozenFlags)(*store, entity, doir.core.components.effects.FrozenFlags(flags)) || !doir.core.evaluation.wrote!(doir.core.components.effects.FrozenFlags)(evaluation, entity)) {
 			evaluation.refused = true;
 			return false;
 		}

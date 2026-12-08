@@ -1,0 +1,467 @@
+/// The semantics as memoized queries (`roadmap.md` Phase 7b, Principle 10): DOIRcore evaluates one declaration per query, over the engine's store, and the query keeps what that evaluation read as its `Reads` and what it wrote as its `Outputs`.
+/// `Evaluate` is the unit: it runs `doir.core.semantics.evaluate` on its declaration with a state of its own, so an answer another query owns is never taken on trust; the core's demand of another declaration becomes that declaration's `Evaluate` (`R-Order`), a cycle between them a query cycle (`Q-Cycle`).
+/// Every component the core writes is recorded as an output of the query that wrote it, and each effect-log entry is owned by it (`M-Flag`, `C-Order`), so an edit re-runs only the evaluations that read what changed, and a re-run that writes the same thing stops there (early cutoff).
+/// The core's diagnostics become the query's, reported once per revision.
+/// `typeOf` and `comptimeValue` read a declaration's answer: `type_of` and `evaluate_comptime`.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.ast;
+/// static import doir.core.strings;
+/// static import doir.query;
+/// static import doir.source;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// engine.strings = &strings;
+/// immutable file = doir.source.addFile(engine, strings, "a.doir");
+/// assert(doir.source.commit(engine, strings, file, "type : type = {}\nt : type = {}\nx : t\n") == 0);
+/// Semantics semantics;
+/// scope(exit) free(semantics);
+/// immutable ecrs.registry.EntityId[1] levels = [doir.source.rootOf(engine, file)];
+/// assert(attach(semantics, engine, levels[]));
+/// immutable typed = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, levels[0]).related[2];
+/// assert(typeOf(engine, typed) == ecrs.context.getComponent!(doir.core.components.ast.Block)(store, levels[0]).related[1]);
+/// ---
+module doir.semantics;
+
+static import diagnose;
+static import doir.components.query;
+static import doir.core.components.ast;
+static import doir.core.components.semantics;
+static import doir.core.diagnostics;
+static import doir.core.evaluation;
+static import doir.core.folding;
+static import doir.core.profile;
+static import doir.core.semantics;
+static import doir.core.types;
+static import doir.query;
+static import ecrs.context;
+static import ecrs.registry;
+static import ecrs.relation;
+static import fp.dynarray;
+static import fp.string;
+static import std.algorithm.mutation;
+static import std.typecons;
+
+version(unittest) {
+	static import doir.core.strings;
+	static import doir.source;
+	static import fp.algorithms;
+}
+
+@nogc nothrow:
+
+
+// --- types -------------------------------------------------------------------
+
+/// The core evaluation the semantic queries of one engine share, and the engine; it holds a pointer into itself, so it must not move between `attach` and `free`.
+struct Semantics {
+	doir.core.evaluation.Evaluation evaluation; /// Over the engine's store, under the full profile; owned.
+	doir.query.QueryEngine* engine; /// The engine, borrowed.
+	doir.query.Revision revision; /// The revision the evaluation's layout memo was made in.
+}
+
+/// How a declaration's evaluation went.
+enum Outcome : ubyte {
+	answered, /// It has its answer.
+	failed, /// It has none, and why was reported.
+	pending, /// It needs what the full compiler does not do yet, said by `Evaluated.reason`.
+}
+
+/// The value of `Evaluate`: how the evaluation went, and why it is pending if it is.
+struct Evaluated {
+	Outcome outcome; /// How it went.
+	string reason; /// Why it is pending, a static string; empty otherwise.
+}
+
+
+// --- lifecycle ---------------------------------------------------------------
+
+/// Attaches `semantics` to `engine`, whose store holds `levels`, the roots of the build's levels, the highest first and the builtin block last (`L-Tower`); the queries of `engine` evaluate through it from now on.
+/// Returns false on a refused allocation.
+///
+/// Params:
+///   semantics = Empty; it must not move afterwards.
+///   engine = The engine, whose `strings` are set.
+///   levels = The levels' roots.
+///
+/// Returns: True on success, or false on allocation refusal.
+/// Examples:
+/// ---
+/// static import doir.query;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// Semantics semantics;
+/// scope(exit) free(semantics);
+/// assert(attach(semantics, engine, null));
+/// assert(engine.semantics is &semantics);
+/// ---
+bool attach(ref Semantics semantics, ref doir.query.QueryEngine engine, const(ecrs.registry.EntityId)[] levels) {
+	assert(engine.semantics is null, "attaching two semantics to one engine");
+
+	semantics.engine = &engine;
+	semantics.revision = engine.revision;
+	semantics.evaluation = doir.core.evaluation.Evaluation(engine.store, engine.strings, &engine.positions);
+	semantics.evaluation.profile = doir.core.profile.Profile.full;
+	semantics.evaluation.demandHook = &demandValue;
+	semantics.evaluation.createHook = &createOwned;
+	semantics.evaluation.hookContext = &semantics;
+	foreach (root; levels)
+		if (!doir.core.evaluation.addLevel(semantics.evaluation, root)) return false;
+	engine.semantics = &semantics;
+	return true;
+}
+
+/// Frees what `semantics` owns and detaches it from its engine.
+///
+/// Params:
+///   semantics = Semantics.
+/// Examples:
+/// ---
+/// Semantics semantics;
+/// free(semantics);
+/// assert(semantics.engine is null);
+/// ---
+void free(ref Semantics semantics) {
+	if (semantics.engine !is null && semantics.engine.semantics is &semantics) semantics.engine.semantics = null;
+	semantics.engine = null;
+	doir.core.evaluation.free(semantics.evaluation);
+}
+
+
+// --- queries -----------------------------------------------------------------
+
+/// Evaluates one declaration with DOIRcore, recording what it read as `Reads` and what it wrote as `Outputs`.
+struct Evaluate {
+	alias Key = ecrs.relation.Relation!1; /// The declaration.
+	alias Value = Evaluated; /// How it went.
+
+	/// Runs the core on the declaration `key` names, under the engine's attached `Semantics`.
+	///
+	/// Params:
+	///   engine = The engine, with semantics attached.
+	///   key = The declaration.
+	///
+	/// Returns: How it went.
+	/// Examples:
+	/// ---
+	/// static import doir.query;
+	/// static import ecrs.context;
+	/// auto store = ecrs.context.create();
+	/// scope(exit) ecrs.context.free(store);
+	/// auto engine = doir.query.create(store);
+	/// scope(exit) doir.query.free(engine);
+	/// Semantics semantics;
+	/// scope(exit) free(semantics);
+	/// assert(attach(semantics, engine, null));
+	/// assert(doir.query.query!Evaluate(engine, Evaluate.Key([ecrs.context.addEntity(store)])) !is null);
+	/// ---
+	static Evaluated compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
+		auto semantics = cast(Semantics*) engine.semantics;
+		assert(semantics !is null, "a semantic query with no semantics attached");
+		return evaluateOwned(*semantics, key.related[0]);
+	}
+}
+
+/// `type_of`: the type `declaration` is declared with, through its aliases, evaluating it first (`R-Order`); `invalidEntity` if it has none or could not be evaluated, which is reported.
+///
+/// Params:
+///   engine = The engine, with semantics attached.
+///   declaration = A declaration of its store.
+///
+/// Returns: Its type's entity, or `invalidEntity`.
+/// Examples:
+/// ---
+/// static import doir.query;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// Semantics semantics;
+/// scope(exit) free(semantics);
+/// assert(attach(semantics, engine, null));
+/// assert(typeOf(engine, ecrs.context.addEntity(store)) == ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId typeOf(ref doir.query.QueryEngine engine, ecrs.registry.EntityId declaration) {
+	const evaluated = doir.query.query!Evaluate(engine, Evaluate.Key([declaration]));
+	if (evaluated is null || evaluated.outcome == Outcome.failed || !doir.query.read(engine, declaration)) return ecrs.registry.invalidEntity;
+	const type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*engine.store, declaration);
+	return type is null ? ecrs.registry.invalidEntity : doir.core.types.through(*engine.store, type.type);
+}
+
+/// `evaluate_comptime`: the value `declaration` folds to, evaluating it first (`C-Order`); null if it folds to none.
+///
+/// Params:
+///   engine = The engine, with semantics attached.
+///   declaration = A declaration of its store.
+///
+/// Returns: Its value, or an empty `Nullable`.
+/// Examples:
+/// ---
+/// static import doir.query;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// Semantics semantics;
+/// scope(exit) free(semantics);
+/// assert(attach(semantics, engine, null));
+/// assert(comptimeValue(engine, ecrs.context.addEntity(store)).isNull);
+/// ---
+std.typecons.Nullable!(doir.core.components.semantics.Comptime) comptimeValue(ref doir.query.QueryEngine engine, ecrs.registry.EntityId declaration) {
+	const evaluated = doir.query.query!Evaluate(engine, Evaluate.Key([declaration]));
+	if (evaluated is null || evaluated.outcome != Outcome.answered || !doir.query.read(engine, declaration)) return typeof(return).init;
+	const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*engine.store, declaration);
+	if (folded !is null) return typeof(return)(*folded);
+	return doir.core.folding.valueOf((cast(Semantics*) engine.semantics).evaluation, declaration);
+}
+
+
+// --- helpers -----------------------------------------------------------------
+
+version(unittest) private __gshared size_t runs; // How many evaluations ran, for the tests of what an edit re-runs.
+
+// Runs the core on `declaration` as the running query: a state of its own, its reads, writes and diagnostics the query's.
+private Evaluated evaluateOwned(ref Semantics semantics, ecrs.registry.EntityId declaration) {
+	version(unittest) ++runs;
+	auto evaluation = &semantics.evaluation;
+	auto engine = semantics.engine;
+	// A memo of layouts made before an edit may be stale; the evaluations that made it re-run as the edit reaches them.
+	if (semantics.revision != engine.revision) {
+		fp.dynarray.free(evaluation.layouts);
+		semantics.revision = engine.revision;
+	}
+	// Moved out and back, not copied: the run's own states and log replace them meanwhile.
+	typeof(evaluation.states) outerStates;
+	std.algorithm.mutation.swap(outerStates, evaluation.states);
+	doir.core.evaluation.WriteLog* outerWrites = null;
+	std.algorithm.mutation.swap(outerWrites, evaluation.writes);
+	immutable outerOwner = evaluation.logOwner, outerPendingAt = evaluation.pendingAt;
+	immutable outerReason = evaluation.pendingReason;
+	immutable reported = fp.dynarray.size(evaluation.diagnostics);
+	doir.core.evaluation.WriteLog writes;
+	doir.core.evaluation.ReadLog reads;
+	scope(exit) {
+		doir.core.evaluation.free(writes);
+		doir.core.evaluation.free(reads);
+		fp.dynarray.free(evaluation.states);
+		std.algorithm.mutation.swap(outerStates, evaluation.states);
+		std.algorithm.mutation.swap(outerWrites, evaluation.writes);
+		evaluation.logOwner = outerOwner;
+		evaluation.pendingAt = outerPendingAt;
+		evaluation.pendingReason = outerReason;
+	}
+	evaluation.writes = &writes;
+	evaluation.logOwner = doir.query.currentQuery(*engine);
+	evaluation.pendingAt = ecrs.registry.invalidEntity;
+	immutable answered = doir.core.semantics.evaluate(*evaluation, declaration, &reads);
+
+	Evaluated result = Evaluated(answered ? Outcome.answered : Outcome.failed);
+	if (evaluation.pendingAt != ecrs.registry.invalidEntity) result = Evaluated(Outcome.pending, evaluation.pendingReason);
+	// What it wrote is recorded even when it failed, so a re-run strips it.
+	foreach (ref item; fp.dynarray.slice(writes.items))
+		if (!doir.query.recordOutput(*engine, doir.components.query.Output(item.component, item.strip, item.hash, [item.entity]), doir.query.OutputUniqueness.shared_)) return result;
+	foreach (entity; fp.dynarray.slice(reads.entities))
+		if (entity != declaration && !doir.query.read(*engine, entity)) return result;
+	if (!doir.query.read(*engine, declaration)) return result;
+	reportThrough(*engine, *evaluation, reported);
+	if (evaluation.refused) {
+		evaluation.refused = false;
+		doir.query.fail(*engine);
+	}
+	return result;
+}
+
+// Moves the diagnostics the core reported since `from` to the running query (Q-Cycle, and every rule the core checks).
+private void reportThrough(ref doir.query.QueryEngine engine, ref doir.core.evaluation.Evaluation evaluation, size_t from) {
+	auto diagnostics = fp.dynarray.slice(evaluation.diagnostics);
+	foreach (ref diagnostic; diagnostics[from .. $]) {
+		doir.core.diagnostics.Related[8] related;
+		size_t count = 0;
+		foreach (ref annotation; fp.dynarray.slice(diagnostic.annotations))
+			if (count < related.length) related[count++] = doir.core.diagnostics.Related([annotation.target], fp.string.slice(annotation.message));
+		cast(void) doir.query.report(engine, diagnostic.subject, diagnostic.kind, fp.string.slice(diagnostic.message), fp.string.slice(diagnostic.hint), related[0 .. count]); // a refusal fails the running queries
+	}
+	foreach (ref diagnostic; diagnostics[from .. $]) doir.core.diagnostics.free(diagnostic);
+	cast(void) fp.dynarray.removeLast(evaluation.diagnostics, diagnostics.length - from);
+}
+
+// The core's demand of another declaration, as that declaration's query.
+private bool demandValue(void* context, ecrs.registry.EntityId declaration) {
+	auto semantics = cast(Semantics*) context;
+	const evaluated = doir.query.query!Evaluate(*semantics.engine, Evaluate.Key([declaration]));
+	return evaluated !is null && evaluated.outcome != Outcome.failed;
+}
+
+// An entity the core makes, owned by the running query, so its re-run hands back the same id.
+private ecrs.registry.EntityId createOwned(void* context, ecrs.registry.EntityId origin) {
+	auto semantics = cast(Semantics*) context;
+	return doir.query.createEntity(*semantics.engine, origin);
+}
+
+
+// --- tests -------------------------------------------------------------------
+
+version(unittest) {
+	static import doir.build;
+	static import fp.io;
+
+	// A build of the builtin block and two files in one engine: `lib.doir` below `main.doir`.
+	private struct Fixture {
+		ecrs.context.Context store;
+		doir.query.QueryEngine engine;
+		doir.core.strings.Strings strings;
+		diagnose.Manager manager;
+		Semantics semantics;
+		ecrs.registry.EntityId[3] files;
+	}
+
+	private void setUp(ref Fixture fixture, const(char)[] lib, const(char)[] main) {
+		fixture.store = ecrs.context.create();
+		fixture.engine = doir.query.create(fixture.store);
+		fixture.engine.strings = &fixture.strings;
+		fixture.engine.diagnostics = &fixture.manager;
+		static immutable string[3] paths = ["main.doir", "lib.doir", "compiler.doir"];
+		foreach (i, path; paths) fixture.files[i] = doir.source.addFile(fixture.engine, fixture.strings, path);
+		assert(doir.source.commit(fixture.engine, fixture.strings, fixture.files[2], doir.build.builtinText) == 0, "the builtin block commits");
+		commit(fixture, lib, main);
+		immutable ecrs.registry.EntityId[3] levels = [doir.source.rootOf(fixture.engine, fixture.files[0]), doir.source.rootOf(fixture.engine, fixture.files[1]), doir.source.rootOf(fixture.engine, fixture.files[2])];
+		assert(attach(fixture.semantics, fixture.engine, levels[]), "the semantics attach");
+	}
+
+	private void commit(ref Fixture fixture, const(char)[] lib, const(char)[] main) {
+		assert(doir.source.commit(fixture.engine, fixture.strings, fixture.files[1], lib) == 0, "the library commits");
+		assert(doir.source.commit(fixture.engine, fixture.strings, fixture.files[0], main) == 0, "the program commits");
+	}
+
+	private void tearDown(ref Fixture fixture) {
+		free(fixture.semantics);
+		diagnose.free(fixture.manager);
+		doir.query.free(fixture.engine);
+		doir.core.strings.free(fixture.strings);
+		ecrs.context.free(fixture.store);
+	}
+
+	// Appends `parts` to `into`.
+	private void put(ref fp.string.String into, const(char)[][] parts...) {
+		foreach (part; parts) assert(fp.string.concatenate(into, part), "the description grows");
+	}
+
+	// Appends ` <prefix><number>` to `into`.
+	private void putNumber(ref fp.string.String into, string prefix, ulong number) {
+		auto text = fp.string.format(" %s%llu", prefix.ptr, number);
+		assert(!text.isNull, "the number formats");
+		put(into, fp.string.slice(text.get));
+		fp.string.free(text.get);
+	}
+
+	// Appends one line per declaration of `block`, the library's and then the program's: its name, outcome, type and value; nested namespaces too.
+	private void describeBlock(ref Fixture fixture, ecrs.registry.EntityId block, ref fp.string.String into) {
+		foreach (entity; fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, block).related)) {
+			const name = ecrs.context.findComponent!(doir.core.components.ast.Name)(fixture.store, entity);
+			put(into, name is null ? "_" : doir.core.strings.text(fixture.strings, name.value));
+			const evaluated = doir.query.query!Evaluate(fixture.engine, Evaluate.Key([entity]));
+			assert(evaluated !is null, "the evaluation is answered");
+			static immutable string[3] outcomes = [" answered", " failed", " pending"];
+			put(into, outcomes[evaluated.outcome]);
+			// What a reader of the declaration sees, through an alias it is (A-Transparent).
+			immutable seen = doir.core.types.through(fixture.store, entity);
+			immutable type = typeOf(fixture.engine, seen);
+			const typeName = type == ecrs.registry.invalidEntity ? null : ecrs.context.findComponent!(doir.core.components.ast.Name)(fixture.store, type);
+			put(into, " : ", typeName is null ? "?" : doir.core.strings.text(fixture.strings, typeName.value));
+			auto value = comptimeValue(fixture.engine, seen);
+			if (!value.isNull && value.get.kind == doir.core.components.semantics.ComptimeKind.integer) putNumber(into, "= ", value.get.bits);
+			const layout = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(fixture.store, seen);
+			if (layout !is null && layout.size) putNumber(into, "size ", layout.size);
+			put(into, "\n");
+			const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(fixture.store, entity);
+			if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Namespace)) describeBlock(fixture, entity, into);
+		}
+	}
+
+	// The fixture's answers and the diagnostics they report, as text.
+	private fp.string.String describe(ref Fixture fixture) {
+		diagnose.free(fixture.manager);
+		fixture.manager = diagnose.Manager.init;
+		fp.string.String into;
+		describeBlock(fixture, doir.source.rootOf(fixture.engine, fixture.files[1]), into);
+		describeBlock(fixture, doir.source.rootOf(fixture.engine, fixture.files[0]), into);
+		foreach (ref diagnostic; fp.dynarray.slice(fixture.manager.diagnostics)) put(into, "! ", fp.string.slice(diagnostic.message), "\n");
+		return into;
+	}
+
+	private enum string libraryText = "machine : namespace = {\n\t%8 : compiler.pointer_sized = 8\n\tu8 : type = compiler.base_type(%8, %8)\n\twidth : compiler.pointer_sized = 16\n}\n";
+	private enum string programText = "a : machine.u8 = 1\np : type = compiler.pointer(machine.u8)\nq : p\nt : type = compiler.base_type(machine.width, machine.width)\nunrelated : compiler.pointer_sized = 9\n";
+}
+
+@system unittest { // each declaration is answered by its own evaluation, a forward reference through the other's (R-Order), and an edit re-runs only what read the edited declaration
+	Fixture fixture;
+	setUp(fixture, libraryText, programText);
+	scope(exit) tearDown(fixture);
+	auto before = describe(fixture);
+	scope(exit) fp.string.free(before);
+	assert(fp.string.contains(fp.string.slice(before), "a answered : u8"), "a is typed by the library's u8");
+	assert(fp.string.contains(fp.string.slice(before), "t answered : type size 16"), "t is as wide as the library's width");
+	assert(fp.string.contains(fp.string.slice(before), "unrelated answered : pointer_sized = 9"), "unrelated folds");
+
+	// The width changes: its own evaluation and t's re-run; a's, p's, q's and unrelated's do not.
+	commit(fixture, "machine : namespace = {\n\t%8 : compiler.pointer_sized = 8\n\tu8 : type = compiler.base_type(%8, %8)\n\twidth : compiler.pointer_sized = 32\n}\n", programText);
+	immutable beforeRuns = runs;
+	auto after = describe(fixture);
+	scope(exit) fp.string.free(after);
+	assert(fp.string.contains(fp.string.slice(after), "t answered : type size 32"), "t sees the new width");
+	assert(fp.string.contains(fp.string.slice(after), "a answered : u8"), "a is still typed");
+	assert(runs - beforeRuns <= 3, "only the width's evaluation and its readers re-run");
+}
+
+@system unittest { // two aliases of each other are a cycle where one is used, reported with its chain (Q-Cycle)
+	Fixture fixture;
+	setUp(fixture, libraryText, "x : alias = y\ny : alias = x\nuse : x\n");
+	scope(exit) tearDown(fixture);
+	auto described = describe(fixture);
+	scope(exit) fp.string.free(described);
+	assert(fp.string.contains(fp.string.slice(described), "Q-Cycle"), "the cycle is reported");
+}
+
+@system unittest { // seeded: after each random edit, the incremental answers and diagnostics equal those of a cold build of the same text
+	static immutable string[6] widths = ["1", "4", "8", "16", "32", "64"];
+	static immutable string[5] programs = [programText,
+		"a : machine.u8 = 2\np : type = compiler.pointer(machine.u8)\nq : p\nt : type = compiler.base_type(machine.width, machine.width)\nunrelated : compiler.pointer_sized = 9\n",
+		"t : type = compiler.base_type(machine.width, machine.width)\na : machine.u8 = 1\n",
+		"a : machine.missing = 1\nunrelated : compiler.pointer_sized = 9\n",
+		"p : type = compiler.pointer(machine.u8)\npp : type = compiler.pointer(p)\nq : pp\n"];
+	foreach (seed; 0 .. 8) {
+		auto random = fp.algorithms.createRandom(seed + 1);
+		Fixture incremental;
+		setUp(incremental, libraryText, programText);
+		scope(exit) tearDown(incremental);
+		fp.string.free(describe(incremental));
+		foreach (step; 0 .. 6) {
+			auto lib = fp.string.joined("machine : namespace = {\n\t%8 : compiler.pointer_sized = 8\n\tu8 : type = compiler.base_type(%8, %8)\n\twidth : compiler.pointer_sized = ", widths[fp.algorithms.randomBelow(random, widths.length)], "\n}\n").get;
+			scope(exit) fp.string.free(lib);
+			const main = programs[fp.algorithms.randomBelow(random, programs.length)];
+			commit(incremental, fp.string.slice(lib), main);
+			auto warm = describe(incremental);
+			scope(exit) fp.string.free(warm);
+			Fixture cold;
+			setUp(cold, fp.string.slice(lib), main);
+			scope(exit) tearDown(cold);
+			auto fresh = describe(cold);
+			scope(exit) fp.string.free(fresh);
+			if (fp.string.slice(warm) != fp.string.slice(fresh)) cast(void) fp.io.print("seed ", seed, " step ", step, "\nincremental:\n", warm, "cold:\n", fresh);
+			assert(fp.string.slice(warm) == fp.string.slice(fresh), "incremental equals cold");
+		}
+	}
+}
