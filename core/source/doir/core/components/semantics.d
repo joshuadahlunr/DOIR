@@ -15,6 +15,7 @@ module doir.core.components.semantics;
 
 static import ecrs.registry;
 static import ecrs.relation;
+static import ecrs.storage;
 
 @nogc nothrow:
 
@@ -37,6 +38,13 @@ struct Pasted {
 /// Marks an entity evaluation made for `declaration`, such as a former's result, so it belongs to that declaration's level (`L-Tower`) and a diagnostic about it is located there.
 struct MadeFor {
 	mixin ecrs.relation.Relates!"declaration";
+}
+
+/// Marks a top-level call of the program that runs as code rather than folding (`C-Call`, `L-Entry`): its callee is never comptime, or an argument is itself runtime.
+/// Lowering emits it, in lexical order, for the host target (`L-Lower`).
+struct Runtime {
+	ecrs.storage.Tag tag; /// A tag carries nothing.
+	alias tag this;
 }
 
 /// What a comptime value is.

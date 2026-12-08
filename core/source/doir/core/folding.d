@@ -24,6 +24,7 @@ static import doir.core.evaluation;
 static import doir.core.host;
 static import doir.core.host_names;
 static import doir.core.limits;
+static import doir.core.positions;
 static import doir.core.profile;
 static import doir.core.resolution;
 static import doir.core.strings;
@@ -287,9 +288,9 @@ private bool bindParameters(ref doir.core.evaluation.Evaluation evaluation, ecrs
 	return next == values.length;
 }
 
-// Folds `entries` in order until std's `terminator` (`return` or `block_result`) yields a value, splicing comptime `std.if` blocks (C-Splice).
+// Folds `entries` in order until std's `terminator` (`return` or `block_result`) yields a value, splicing comptime `std.if` blocks (C-Splice); `toEnd` also ends at the end.
 // bounded: `IL-Chain`, the depth `inline` asserts
-private Folding runDeclarations(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(ecrs.registry.EntityId)[] entries, string terminator, ref Frame frame, size_t depth, ref doir.core.components.semantics.Comptime result) {
+private Folding runDeclarations(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(ecrs.registry.EntityId)[] entries, string terminator, ref Frame frame, size_t depth, ref doir.core.components.semantics.Comptime result, bool toEnd = false) {
 	auto store = evaluation.store;
 	foreach (entity; entries) {
 		// A body's declarations are resolved as declarations; their values are folded here, once per call.
@@ -333,7 +334,7 @@ private Folding runDeclarations(ref doir.core.evaluation.Evaluation evaluation, 
 			return Folding.failed;
 		}
 	}
-	return Folding.pending;
+	return toEnd ? Folding.folded : Folding.pending;
 }
 
 // Inlines `callee`'s straight-line body with its parameters bound to `values`, folding each declaration in order until `std.return` (C-Inline).
@@ -389,6 +390,8 @@ Folding fold(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Entit
 	auto store = evaluation.store;
 	if (!ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, declaration)) return Folding.notACall;
 	if (evaluation.strings is null || insideBody(evaluation, declaration)) return Folding.pending;
+	// A never-comptime callee is never folded where the compiler would emit the call (C-Call, C-Interpret).
+	if (calleeFlags(evaluation, declaration) & doir.core.components.ast.Flags.NeverComptime) return Folding.pending;
 	immutable priorSteps = evaluation.steps;
 	scope(exit) if (priorSteps == 0) evaluation.steps = 0;
 	doir.core.components.semantics.Comptime value;
@@ -412,11 +415,89 @@ Folding fold(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Entit
 }
 
 
+// The flags of the function type `declaration`'s callee is declared with; 0 if it has none.
+private uint calleeFlags(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration) {
+	auto store = evaluation.store;
+	auto call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, declaration);
+	if (call is null) return 0;
+	auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, through(*store, call.callee));
+	if (type is null) return 0;
+	return doir.core.types.flagsAt(evaluation, through(*store, type.type), doir.core.positions.end);
+}
+
+/// Whether the typed call `declaration` holds, which did not fold, runs as code (`C-Call`, `L-Entry`): it is a line of `evaluation.program`'s root, and its callee is never comptime or one of its arguments is `Runtime`.
+///
+/// Params:
+///   evaluation = The evaluation state.
+///   declaration = A typed call that did not fold.
+///
+/// Returns: True if it is runtime code.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import doir.core.evaluation;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(!isRuntimeCall(evaluation, ecrs.context.addEntity(store)));
+/// ---
+bool isRuntimeCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration) {
+	auto store = evaluation.store;
+	if (evaluation.program == ecrs.registry.invalidEntity) return false;
+	const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, declaration);
+	if (parent is null || parent.parent != evaluation.program || !ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, declaration)) return false;
+	if (calleeFlags(evaluation, declaration) & doir.core.components.ast.Flags.NeverComptime) return true;
+	auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, declaration);
+	if (inputs is null) return false;
+	foreach (argument; fp.dynarray.slice(inputs.related))
+		if (ecrs.context.hasComponent!(doir.core.components.semantics.Runtime)(*store, through(*store, argument))) return true;
+	return false;
+}
+
+/// Runs `callee`'s body once, each of `parameters` bound to the value at its index, folding its declarations in order to its end or its `std.return`, as lowering runs a machine's body to emit a call as code (`L-Lower`, `C-Interpret`).
+/// A parameter bound to a `ComptimeKind.entity` value naming a runtime binding stands for the register holding it (`compiler.assembler.register_for`).
+///
+/// Params:
+///   evaluation = The evaluation state.
+///   site = The call being lowered, where a diagnostic goes.
+///   callee = The function whose body runs.
+///   parameters = Its parameters, deduced ones included.
+///   values = What each is bound to.
+///
+/// Returns: `Folding.folded` once the body ran, `Folding.pending` if some call in it cannot fold, or `Folding.failed`, reported.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import doir.core.evaluation;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable callee = ecrs.context.addEntity(store);
+/// assert(runBody(evaluation, callee, callee, null, null) == Folding.pending);
+/// ---
+Folding runBody(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId callee, const(ecrs.registry.EntityId)[] parameters, const(doir.core.components.semantics.Comptime)[] values) {
+	assert(parameters.length == values.length, "a value for each parameter");
+	auto body_ = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, callee);
+	if (body_ is null || evaluation.strings is null) return Folding.pending;
+	immutable priorSteps = evaluation.steps;
+	scope(exit) if (priorSteps == 0) evaluation.steps = 0;
+	Frame frame;
+	scope(exit) fp.dynarray.free(frame.bound);
+	foreach (i, parameter; parameters)
+		if (!fp.dynarray.pushBack(frame.bound, Bound(parameter, values[i]))) {
+			evaluation.refused = true;
+			return Folding.failed;
+		}
+	doir.core.components.semantics.Comptime result;
+	return runDeclarations(evaluation, site, fp.dynarray.slice(body_.related), "return", frame, 0, result, true);
+}
+
 // --- tests -------------------------------------------------------------------
 
 version(unittest) {
 	static import doir.core.parse;
-	static import doir.core.positions;
 	static import doir.core.semantics;
 
 	private enum builtinText = "type : type = {}\ndeduced_type : type = {}\nnamespace : type = {}\nblock : type = {}\ncompiler : namespace = {\n\tbase_type : type\n\tpointer : type\n}\n";

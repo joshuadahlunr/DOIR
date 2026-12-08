@@ -158,6 +158,7 @@ void free(ref Semantics semantics) {
 /// static import doir.core.evaluation;
 /// static import doir.query;
 /// static import ecrs.context;
+/// static import ecrs.registry;
 /// auto store = ecrs.context.create();
 /// scope(exit) ecrs.context.free(store);
 /// auto engine = doir.query.create(store);

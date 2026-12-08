@@ -311,7 +311,7 @@ Under `H-Boot` this list is the bootstrap: every name below is there because the
 | `compiler.sections.set_address`                                                               | `(s: section, address: pointer_sized) -> section`               | Fixes the address a section is placed at (`O-Format`).                                                     |
 | `compiler.emit`                                                                               | `(s: section, b: byte) -> byte`                                 | Appends one byte to a section (`O-Section`).                                                               |
 | `compiler.emit_bytes`                                                                         | `(s: section, bytes: byte_pointer) -> byte`                     | Appends a string of bytes to a section.                                                                    |
-| `compiler.emit_bits`                                                                          | `(s: section, value: pointer_sized, count: pointer_sized) -> pointer_sized` | Appends the low `count` bits of `value`, in the target's bit order (`O-Bits`).                 |
+| `compiler.emit_bits`                                                                          | `(T: deduced type, s: section, value: T, count: pointer_sized) -> pointer_sized` | Appends the low `count` bits of `value`, an integer of at most 64 bits such as a register, in the target's bit order (`O-Bits`). |
 | `compiler.emit_artifact`                                                                      | `(s: section, path: byte_pointer) -> section`                   | Writes section `s` to the file `path` under the build's output directory, once the build succeeds (`O-Artifact`). |
 | `compiler.reserve`                                                                            | `(s: section, size: pointer_sized) -> pointer_sized`            | Appends `size` zero bytes; the only write a zero-filled section accepts (`O-Section`).                     |
 | `compiler.position`                                                                           | `(s: section) -> pointer_sized`                                 | Offset of the cursor in the current contribution to `s` (`O-Fixup`).                                       |
@@ -2218,7 +2218,6 @@ The entries below describe the legacy compiler (`tree/D`) and the references ext
 | ---- | ---------- | ------ |
 | [AT-Set] | `std.attributes.mark` stores a fresh opaque marker and offers no way to store a chosen entity. | Hook attributes must name a function, so attributes were redesigned as types (`AT-Type`, `AT-Set`). |
 | [C-Specialize] | Specialization is keyed on argument types only, so comptime value arguments share one body and are not bound in it. | The waterfall had no partial evaluation of a call with mixed arguments; a comptime walk over a type's fields cannot be unrolled without it. |
-| [C-Valid] | `compiler.assembler.register_for` is declared `(T: pointer_sized, value: pointer_sized) -> register` in [`reference/compiler.doir`](reference/compiler.doir), as the legacy builtin block built it, not `(T: type, value: T)`. | The legacy builder only ever needed the register number, so the type was carried as a word. |
 
 ### Core profile
 

@@ -1,7 +1,7 @@
 // The Mizu backend (`roadmap.md` Phase 7c): the Mizu VM as a machine, written to satisfy `reference/machine.doir` (`T-Sig`), against Mizu's own instruction set.
 // A backends file pastes it into a namespace beside an operating system and `format.mizu.doir` (`OS-Target`, `O-Format`), makes that namespace a level and lowers it onto `compiler.levels.builtin` (`reference/backends.doir`).
 // Its instruction ids are those of `mizu.instructions.doir`, generated from the Mizu that runs its binaries (`tools/gen_mizu.d`), so the two cannot drift.
-// Primitives without a body are symbols lowering does not reach yet (`I-Extern`); each slice of Phase 7c gives more of them Mizu instructions.
+// Lowering runs a primitive's body once per call to emit its instructions (`L-Lower`); a primitive without one is a symbol lowering does not reach yet (`I-Extern`).
 // Its signatures name only level-0 and machine entities (`L-Mono`).
 
 // Mizu's instruction ids and the table hash its binaries carry; `format.mizu.doir` writes the hash into each binary's header.
@@ -62,6 +62,45 @@ export machine : namespace = {
 	_ : compiler.assembler.register = compiler.assembler.begin_register_allocation()
 }
 
+// Mizu's encoders and the extensions a program may call beyond `std` (`T-Device`); lowering runs the bodies, and the encoders write into `object.code`.
+export mizu : namespace = {
+	// One opcode, as `mizu.serialize.SerializationOpcode` lays it out: the instruction's id, the out, a and b registers, then two bytes of padding.
+	emit_opcode_t : type = (id: compiler.pointer_sized, out: compiler.assembler.register, a: compiler.assembler.register, b: compiler.assembler.register) -> compiler.pointer_sized
+	emit_opcode : emit_opcode_t = {
+		%64 : compiler.pointer_sized = 64
+		%16 : compiler.pointer_sized = 16
+		%0 : compiler.pointer_sized = 0
+		_ : compiler.pointer_sized = compiler.emit_bits(object.code, id, %64)
+		_ : compiler.pointer_sized = compiler.emit_bits(object.code, out, %16)
+		_ : compiler.pointer_sized = compiler.emit_bits(object.code, a, %16)
+		_ : compiler.pointer_sized = compiler.emit_bits(object.code, b, %16)
+		_ : compiler.pointer_sized = compiler.emit_bits(object.code, %0, %16)
+		_ : _ = std.return(id)
+	}
+
+	// An opcode whose a and b fields hold one 32-bit immediate, the low half in a (`mizu.opcode.immediate`).
+	emit_immediate_t : type = (id: compiler.pointer_sized, out: compiler.assembler.register, immediate: compiler.pointer_sized) -> compiler.pointer_sized
+	emit_immediate : emit_immediate_t = {
+		%64 : compiler.pointer_sized = 64
+		%32 : compiler.pointer_sized = 32
+		%16 : compiler.pointer_sized = 16
+		%0 : compiler.pointer_sized = 0
+		_ : compiler.pointer_sized = compiler.emit_bits(object.code, id, %64)
+		_ : compiler.pointer_sized = compiler.emit_bits(object.code, out, %16)
+		_ : compiler.pointer_sized = compiler.emit_bits(object.code, immediate, %32)
+		_ : compiler.pointer_sized = compiler.emit_bits(object.code, %0, %16)
+		_ : _ = std.return(id)
+	}
+
+	// Prints `value` as each of Mizu's number types, one line (`mizu.instructions.core.debugPrint`).
+	debug_print_t : type = (T: deduced type, value: T)
+	_ : type = compiler.never_comptime(debug_print_t)
+	debug_print : debug_print_t = {
+		a : compiler.assembler.register = compiler.assembler.register_for(T, value)
+		_ : compiler.pointer_sized = emit_opcode(instructions.core.debug_print, machine.x0, a, machine.x0)
+	}
+}
+
 // The calling-convention hooks (`T-Sig`): the five primitives a machine supplies for `std` to emit a function that inlining and folding did not remove.
 // The compiler calls them itself while lowering.
 // Each carries NeverComptime: every argument is known at compile time, so without it the evaluator would run them and emit nothing.
@@ -112,7 +151,14 @@ export std : namespace = {
 
 	reinterpret_bits : (Tin: deduced type, in: Tin, Tout: deduced type) -> Tout
 	copy : (T: type, v: T) -> T
-	comptime_to_runtime : (T: deduced type, v: T) -> T
+	// Loads the constant into the value's register, a 32-bit immediate at a time (`C-ToRuntime`).
+	comptime_to_runtime : (T: deduced type, v: T) -> T = {
+		out : compiler.assembler.register = compiler.assembler.return_register(T)
+		%32 : compiler.pointer_sized = 32
+		high : compiler.pointer_sized = compiler.shift_right(v, %32)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, out, v)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_upper_immediate, out, high)
+	}
 
 	// Splicing, deferral, terminators, and the labels and jumps the emulated control flow is built from (B-Inline, B-Defer, B-Label).
 	// A label is `std.label`, a distinct copy of the entity handle (B-Label).
@@ -121,7 +167,9 @@ export std : namespace = {
 	return : (T: deduced type, value: T) -> T
 	block_result : (T: deduced type, value: T) -> T
 	place_label : () -> compiler.entity
-	halt : ()
+	halt : () = {
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.halt, machine.x0, machine.x0, machine.x0)
+	}
 	jump_relative : (instructions_to_jump: machine.pointer_sized) -> compiler.byte_pointer
 	jump_to : (destination: compiler.entity) -> compiler.byte_pointer
 	jump_relative_if : (condition: machine.u1, instructions_to_jump: machine.pointer_sized) -> compiler.byte_pointer
@@ -150,17 +198,41 @@ export std : namespace = {
 	// The arithmetic every emulated body is written over (Part II §13): one adder, a complete pair of bitwise operations, and one ordering, all on integers (N-Kind).
 	// `is_less` also orders pointers, as unsigned addresses (N-Operand).
 	integer : namespace = {
-		add : (T: deduced type, a: T, b: T) -> T
-		is_less : (T: deduced type, a: T, b: T) -> machine.u1
+		add : (T: deduced type, a: T, b: T) -> T = {
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, out, left, right)
+		}
+		is_less : (T: deduced type, a: T, b: T) -> machine.u1 = {
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.set_if_less, out, left, right)
+		}
 	}
-	bitwise_and : (T: deduced type, a: T, b: T) -> T
-	bitwise_not : (T: deduced type, v: T) -> T
+	bitwise_and : (T: deduced type, a: T, b: T) -> T = {
+		out : compiler.assembler.register = compiler.assembler.return_register(T)
+		left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+		right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_and, out, left, right)
+	}
+	// Mizu has no complement, so it is an exclusive or with all ones, loaded into the result first.
+	bitwise_not : (T: deduced type, v: T) -> T = {
+		out : compiler.assembler.register = compiler.assembler.return_register(T)
+		operand : compiler.assembler.register = compiler.assembler.register_for(T, v)
+		ones : compiler.pointer_sized = 0xFFFFFFFF
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, out, ones)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_upper_immediate, out, ones)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_xor, out, out, operand)
+	}
 }
 
 // Emulated unless defined here (`I-Extern`): `standard.emulated.doir` gives each a software body over the primitives above, and a definition here replaces it for every operand type the operation takes.
 // The operations over both kinds are split by kind (N-Kind), so a machine with no float unit defines the `integer` ones it has instructions for and none of `float`, and every float operation runs in software.
 // The software floats need an unsigned integer as wide as the float; a machine with a float type and no such integer defines `float` itself.
-// Mizu has an instruction for each, so it will define them all.
+// Mizu's integer instructions are 64-bit and unsigned, so until conversions are lowered (roadmap.md Phase 7c) these bodies are exact only for unsigned 64-bit operands and `u1`.
+// What Mizu has no single instruction for, such as `max` and the overflow tests, stays emulated.
 export std : namespace = {
 	// Whether an operation would leave its type's range (N-Overflow).
 	would_overflow : namespace = {
@@ -188,16 +260,67 @@ export std : namespace = {
 	}
 
 	integer : namespace = {
-		is_equal : (T: deduced type, a: T, b: T) -> machine.u1
-		is_not_equal : (T: deduced type, a: T, b: T) -> machine.u1
-		is_less_equal : (T: deduced type, a: T, b: T) -> machine.u1
-		is_greater : (T: deduced type, a: T, b: T) -> machine.u1
-		is_greater_equal : (T: deduced type, a: T, b: T) -> machine.u1
-		subtract : (T: deduced type, a: T, b: T) -> T
-		multiply : (T: deduced type, a: T, b: T) -> T
-		divide : (T: deduced type, a: T, b: T) -> T
-		remainder : (T: deduced type, a: T, b: T) -> T
-		negate : (T: deduced type, v: T) -> T
+		is_equal : (T: deduced type, a: T, b: T) -> machine.u1 = {
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.set_if_equal, out, left, right)
+		}
+		is_not_equal : (T: deduced type, a: T, b: T) -> machine.u1 = {
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.set_if_not_equal, out, left, right)
+		}
+		// `a <= b` is `b >= a`, and `a > b` is `b < a`.
+		is_less_equal : (T: deduced type, a: T, b: T) -> machine.u1 = {
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.set_if_greater_equal, out, left, right)
+		}
+		is_greater : (T: deduced type, a: T, b: T) -> machine.u1 = {
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.set_if_less, out, left, right)
+		}
+		is_greater_equal : (T: deduced type, a: T, b: T) -> machine.u1 = {
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.set_if_greater_equal, out, left, right)
+		}
+		subtract : (T: deduced type, a: T, b: T) -> T = {
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.subtract, out, left, right)
+		}
+		multiply : (T: deduced type, a: T, b: T) -> T = {
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.multiply, out, left, right)
+		}
+		divide : (T: deduced type, a: T, b: T) -> T = {
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.divide, out, left, right)
+		}
+		remainder : (T: deduced type, a: T, b: T) -> T = {
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.remainder, out, left, right)
+		}
+		// Zero minus the value, `x0` reading as zero.
+		negate : (T: deduced type, v: T) -> T = {
+			out : compiler.assembler.register = compiler.assembler.return_register(T)
+			operand : compiler.assembler.register = compiler.assembler.register_for(T, v)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.subtract, out, machine.x0, operand)
+		}
 		max : (T: deduced type, a: T, b: T) -> T
 		min : (T: deduced type, a: T, b: T) -> T
 		is_negative : (T: deduced type, v: T) -> machine.u1
@@ -230,13 +353,50 @@ export std : namespace = {
 	}
 	square_root : (T: deduced type, v: T) -> T
 
-	shift_left : (T: deduced type, a: T, b: T) -> T
-	shift_right : (T: deduced type, a: T, b: T) -> T
-	bitwise_xor : (T: deduced type, a: T, b: T) -> T
-	bitwise_or : (T: deduced type, a: T, b: T) -> T
-	logical_not : (v: machine.u1) -> machine.u1
-	logical_and : (a: machine.u1, b: machine.u1) -> machine.u1
-	logical_or : (a: machine.u1, b: machine.u1) -> machine.u1
+	shift_left : (T: deduced type, a: T, b: T) -> T = {
+		out : compiler.assembler.register = compiler.assembler.return_register(T)
+		left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+		right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.shift_left, out, left, right)
+	}
+	shift_right : (T: deduced type, a: T, b: T) -> T = {
+		out : compiler.assembler.register = compiler.assembler.return_register(T)
+		left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+		right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.shift_right_logical, out, left, right)
+	}
+	bitwise_xor : (T: deduced type, a: T, b: T) -> T = {
+		out : compiler.assembler.register = compiler.assembler.return_register(T)
+		left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+		right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_xor, out, left, right)
+	}
+	bitwise_or : (T: deduced type, a: T, b: T) -> T = {
+		out : compiler.assembler.register = compiler.assembler.return_register(T)
+		left : compiler.assembler.register = compiler.assembler.register_for(T, a)
+		right : compiler.assembler.register = compiler.assembler.register_for(T, b)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_or, out, left, right)
+	}
+	// One minus the value, which is 0 or 1.
+	logical_not : (v: machine.u1) -> machine.u1 = {
+		out : compiler.assembler.register = compiler.assembler.return_register(machine.u1)
+		operand : compiler.assembler.register = compiler.assembler.register_for(machine.u1, v)
+		one : compiler.pointer_sized = 1
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, out, one)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_xor, out, out, operand)
+	}
+	logical_and : (a: machine.u1, b: machine.u1) -> machine.u1 = {
+		out : compiler.assembler.register = compiler.assembler.return_register(machine.u1)
+		left : compiler.assembler.register = compiler.assembler.register_for(machine.u1, a)
+		right : compiler.assembler.register = compiler.assembler.register_for(machine.u1, b)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_and, out, left, right)
+	}
+	logical_or : (a: machine.u1, b: machine.u1) -> machine.u1 = {
+		out : compiler.assembler.register = compiler.assembler.return_register(machine.u1)
+		left : compiler.assembler.register = compiler.assembler.register_for(machine.u1, a)
+		right : compiler.assembler.register = compiler.assembler.register_for(machine.u1, b)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_or, out, left, right)
+	}
 	is_infinite : (T: deduced type, v: T) -> machine.u1
 	is_not_a_number : (T: deduced type, v: T) -> machine.u1
 }

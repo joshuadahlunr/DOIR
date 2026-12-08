@@ -29,6 +29,7 @@ static import doir.core.profile;
 static import doir.core.strings;
 static import doir.core.types;
 static import doir.emission;
+static import doir.lowering;
 static import doir.query;
 static import doir.semantics;
 static import doir.tower;
@@ -92,6 +93,7 @@ struct Build {
 	doir.semantics.Semantics semantics; /// The core's evaluation under the full profile, which the engine's `Evaluate` queries run; owned.
 	doir.emission.Emission emission; /// What their comptime emitted; owned.
 	doir.tower.Tower tower; /// Their tower; owned.
+	doir.lowering.Lowering lowering; /// The program's runtime lines lowered for the host target; owned.
 	ecrs.registry.EntityId subject = ecrs.registry.invalidEntity; /// The root of the file the build is for.
 	bool unreadable; /// Whether a file every build has could not be read, which is reported.
 }
@@ -139,6 +141,7 @@ bool open(ref Build build, const Prelude prelude, const(char)[] path, const(char
 	immutable builtin = addFile(build, builtinFile, builtinText);
 	build.subject = addFile(build, path, text);
 	if (builtin == ecrs.registry.invalidEntity || build.subject == ecrs.registry.invalidEntity) return false;
+	if (role == Role.program) build.semantics.evaluation.program = build.subject; // only a program's root runs (L-Entry)
 	ecrs.registry.EntityId[3] files = [build.subject, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity];
 	size_t count = 1;
 	if (role != Role.backends) {
@@ -183,6 +186,7 @@ bool open(ref Build build, const Prelude prelude, const(char)[] path, const(char
 /// ---
 void free(ref Build build) {
 	doir.tower.free(build.tower);
+	doir.lowering.free(build.lowering);
 	doir.emission.free(build.emission);
 	doir.semantics.free(build.semantics);
 	if (build.engine.store !is null) doir.query.free(build.engine);
@@ -222,6 +226,8 @@ Outcome evaluate(ref Build build) {
 	}
 	evaluation.pendingAt = ecrs.registry.invalidEntity;
 	cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, true))(*evaluation, build.subject); // `refused` says if it failed
+	if (!evaluation.refused && evaluation.pendingAt == ecrs.registry.invalidEntity && !reportedError(build) && fp.dynarray.size(build.tower.levels) > build.tower.host)
+		cast(void) doir.lowering.lower(build.lowering, *evaluation, build.subject, build.tower.levels[build.tower.host].root); // what it finds is reported, or pending
 	if (!gatherDiagnostics(build)) evaluation.refused = true;
 	cast(void) doir.emission.finishContributions(*evaluation, build.emission); // what it finds is reported
 	if (evaluation.refused || build.engine.refused) return Outcome.refused;
@@ -491,6 +497,21 @@ private bool demand(ref Build build, ecrs.registry.EntityId declaration, bool co
 	return evaluated.outcome != doir.semantics.Outcome.failed;
 }
 
+// Whether some query reported an error, before `gatherDiagnostics` copies them.
+private bool reportedError(ref Build build) {
+	foreach (ref diagnostic; fp.dynarray.slice(build.semantics.evaluation.diagnostics))
+		if (diagnostic.kind == diagnose.Kind.error) return true;
+	immutable id = ecrs.registry.componentId!(doir.components.query.QueryDiagnostics)();
+	auto storage = id == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) build.store, id);
+	if (storage is null) return false;
+	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
+		if (owner == ecrs.registry.invalidEntity) continue;
+		foreach (ref diagnostic; fp.dynarray.slice(ecrs.context.getComponent!(doir.components.query.QueryDiagnostics)(build.store, owner).items))
+			if (diagnostic.kind == diagnose.Kind.error) return true;
+	}
+	return false;
+}
+
 // Copies what every query reported into the build's diagnostics, in the order the queries were first demanded; false on refusal.
 private bool gatherDiagnostics(ref Build build) {
 	immutable id = ecrs.registry.componentId!(doir.components.query.QueryDiagnostics)();
@@ -582,8 +603,18 @@ private extern(C) doir.core.host.HookResult foldBuiltin(void* host, ecrs.registr
 		*result = doir.core.components.semantics.Comptime([declared is null ? ecrs.registry.invalidEntity : doir.core.types.through(*evaluation.store, declared.type)], 0, doir.core.components.semantics.ComptimeKind.integer);
 		return doir.core.host.HookResult.done;
 	}
+	if ((path == "shift_right" && count == 2) || (path == "truncate_to_byte" && count == 1)) {
+		// The encoders' two layout operations, on host words (H-Boot).
+		ulong value = given[0].bits & 0xFF;
+		if (count == 2) value = given[1].bits >= 64 ? 0 : given[0].bits >> given[1].bits;
+		*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], value, doir.core.components.semantics.ComptimeKind.integer);
+		return doir.core.host.HookResult.done;
+	}
+	if (path == "indicate_return" || path == "assembler.register_for" || path == "assembler.return_register" || path == "assembler.pin_register" || path == "assembler.share_register")
+		return doir.lowering.fold(build.lowering, *evaluation, call, path, given, *result);
 	if (fp.string.startsWith(path, "assembler.") && path != "assembler.bit_order") {
-		// The register classes are read by the allocator (roadmap.md Phase 9); until then a class call is its first register.
+		// A class call is its first register; lowering gives registers out of the classes (REG-Phys).
+		if (fp.string.endsWith(path, "_registers") && count == 2 && !fp.dynarray.pushBack(build.lowering.classes, doir.lowering.Class([site], given[0].bits, given[1].bits))) return doir.core.host.HookResult.failed;
 		*result = count ? given[0] : doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 0, doir.core.components.semantics.ComptimeKind.integer);
 		return doir.core.host.HookResult.done;
 	}
@@ -823,5 +854,47 @@ version(unittest) {
 		bool named = false;
 		foreach (ref file; fp.dynarray.slice(build.semantics.evaluation.files)) named |= fp.string.slice(file.path) == definesFile;
 		assert(named, "with its text under the command line's name");
+	}
+}
+
+@system unittest { // a program's runtime lines lower in order to Mizu's opcodes, each value in its own register, and the format writes it (L-Entry, L-Lower, REG-Phys)
+	Build build;
+	scope(exit) free(build);
+	assert(open(build, Prelude.init, "p.doir", "x : std.numbers.u64 = 5\ny : std.numbers.u64 = std.comptime_to_runtime(x)\nz : std.numbers.u64 = std.integer.add(y, y)\n_ : _ = std.halt()\n"), "the build opens");
+	assert(evaluate(build) == Outcome.built, "the program builds");
+	assert(build.lowering.lines == 3, "its three runtime lines are lowered");
+	assert(doir.lowering.registerOf(build.lowering, entry(build, 1)) == 1, "the first value gets t0");
+	assert(doir.lowering.registerOf(build.lowering, entry(build, 2)) == 2, "the second t1");
+	assert(doir.lowering.registerOf(build.lowering, entry(build, 3)) == doir.lowering.noRegister, "a line with no value gets none");
+	auto artifacts = artifactsOf(build);
+	assert(artifacts.length == 1, "write_object asks for one file");
+	assert(fp.string.slice(artifacts[0].path) == "program.mizu", "at the backends file's path");
+	const bytes = doir.emission.contents(build.emission.sections[artifacts[0].section]);
+	assert(bytes.length == 16 + 4 * 16 + 16, "the header, two loads, the add, the halt and the terminator");
+	assert(bytes[16] == 0x06, "the constant loads its low half");
+	assert(bytes[32] == 0x07, "then its high half");
+	assert(bytes[48] == 0x25, "then adds");
+	assert(bytes[56] == 2, "into t1");
+	assert(bytes[58] == 1, "t0");
+	assert(bytes[60] == 1, "plus t0");
+	assert(bytes[64] == 0x03, "then halts");
+}
+
+@system unittest { // a std primitive the host gives no body leaves the build pending at its line; a program with no runtime line writes nothing (L-Lower)
+	{
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "p.doir", "x : std.numbers.u64 = 5\ny : std.numbers.u64 = std.comptime_to_runtime(x)\nz : std.numbers.u64 = std.integer.max(y, y)\n"), "the build opens");
+		assert(evaluate(build) == Outcome.pending, "max is emulated, which lowering does not reach yet");
+		assert(build.semantics.evaluation.pendingAt == entry(build, 2), "pending at its line");
+		assert(artifactsOf(build).length == 0, "nothing is written");
+	}
+	{
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "p.doir", "x : std.numbers.u64 = 5\n"), "the build opens");
+		assert(evaluate(build) == Outcome.built, "a comptime program builds");
+		assert(build.lowering.lines == 0, "and lowers nothing");
+		assert(artifactsOf(build).length == 0, "and writes nothing");
 	}
 }

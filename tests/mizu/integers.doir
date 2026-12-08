@@ -1,0 +1,56 @@
+// Mizu's integer instructions, lowered from a program's runtime lines (`L-Entry`, `L-Lower`): each constant crosses to runtime once (`C-ToRuntime`), and each result is printed.
+// expect: u64 = 4294967301
+// expect: u64 = 8
+// expect: u64 = 2
+// expect: u64 = 15
+// expect: u64 = 1
+// expect: u64 = 2
+// expect: u64 = 1
+// expect: u64 = 0
+// expect: u64 = 1
+// expect: u64 = 1
+// expect: u64 = 40
+// expect: u64 = 18446744073709551611
+// expect: u64 = 1
+// expect: u64 = 18446744073709551610
+// expect: u64 = 0
+five_constant : std.numbers.u64 = 5
+three_constant : std.numbers.u64 = 3
+big_constant : std.numbers.u64 = 0x100000005
+five : std.numbers.u64 = std.comptime_to_runtime(five_constant)
+three : std.numbers.u64 = std.comptime_to_runtime(three_constant)
+big : std.numbers.u64 = std.comptime_to_runtime(big_constant)
+_ : _ = mizu.debug_print(big)
+
+sum : std.numbers.u64 = std.integer.add(five, three)
+_ : _ = mizu.debug_print(sum)
+difference : std.numbers.u64 = std.integer.subtract(five, three)
+_ : _ = mizu.debug_print(difference)
+product : std.numbers.u64 = std.integer.multiply(five, three)
+_ : _ = mizu.debug_print(product)
+quotient : std.numbers.u64 = std.integer.divide(five, three)
+_ : _ = mizu.debug_print(quotient)
+remainder : std.numbers.u64 = std.integer.remainder(five, three)
+_ : _ = mizu.debug_print(remainder)
+
+greater : std.u1 = std.integer.is_greater(five, three)
+_ : _ = mizu.debug_print(greater)
+less : std.u1 = std.integer.is_less(five, three)
+_ : _ = mizu.debug_print(less)
+not_equal : std.u1 = std.integer.is_not_equal(five, three)
+_ : _ = mizu.debug_print(not_equal)
+at_least : std.u1 = std.integer.is_greater_equal(five, five)
+_ : _ = mizu.debug_print(at_least)
+
+shifted : std.numbers.u64 = std.shift_left(five, three)
+_ : _ = mizu.debug_print(shifted)
+negated : std.numbers.u64 = std.integer.negate(five)
+_ : _ = mizu.debug_print(negated)
+both : std.numbers.u64 = std.bitwise_and(five, three)
+_ : _ = mizu.debug_print(both)
+complement : std.numbers.u64 = std.bitwise_not(five)
+_ : _ = mizu.debug_print(complement)
+neither : std.u1 = std.logical_not(greater)
+_ : _ = mizu.debug_print(neither)
+
+_ : _ = std.halt()

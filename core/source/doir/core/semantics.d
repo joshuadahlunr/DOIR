@@ -20,6 +20,7 @@ module doir.core.semantics;
 
 static import doir.core.bootstrap;
 static import doir.core.components.ast;
+static import doir.core.components.semantics;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.positions;
@@ -79,7 +80,13 @@ private bool evaluateDeclaration(ref doir.core.evaluation.Evaluation evaluation,
 				case doir.core.folding.Folding.folded: return true;
 				case doir.core.folding.Folding.failed: return false;
 				case doir.core.folding.Folding.notACall, doir.core.folding.Folding.pending:
-					// A call that does not fold here is run by a comptime host or as code (roadmap.md Phases 7 and 8).
+					// A program's line that runs as code is lowered for the host target (L-Entry, L-Lower).
+					if (doir.core.folding.isRuntimeCall(evaluation, declaration)) {
+						if (ecrs.context.setComponent(*evaluation.store, declaration, doir.core.components.semantics.Runtime.init) && doir.core.evaluation.wrote!(doir.core.components.semantics.Runtime)(evaluation, declaration)) return true;
+						evaluation.refused = true;
+						return false;
+					}
+					// Any other call that does not fold here is run by a comptime host (roadmap.md Phase 7d).
 					doir.core.evaluation.pending(evaluation, declaration, "the call is typed, but running it needs a comptime host or code generation");
 					return true;
 			}
@@ -182,4 +189,34 @@ bool evaluate(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Enti
 	immutable kept = ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(store, keepType).related[0];
 	assert(evaluate(evaluation, kept, null), "the parameter evaluates");
 	assert(evaluation.pendingAt == ecrs.registry.invalidEntity, "a parameter is answered, as a field is");
+}
+
+@system unittest { // a program line calling a never-comptime function, or passing a runtime value, is runtime code, not pending; elsewhere it stays pending (C-Call, L-Entry)
+	static import doir.core.components.semantics;
+	static import doir.core.parse;
+	static import doir.core.strings;
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	doir.core.positions.Positions positions;
+	scope(exit) doir.core.positions.free(positions);
+	immutable root = doir.core.parse.parse(store, strings, positions, "w : u64 = 8\nu8 : type = compiler.base_type(w, w)\nf_t : type = (v: u8) -> u8\n_ : type = compiler.never_comptime(f_t)\nf : f_t\nk : (v: u8) -> u8\n"
+		~ "x : u8 = 1\ny : u8 = f(x)\nz : u8 = k(y)\nc : u8 = k(x)\n").get.root;
+	immutable builtin = doir.core.parse.parse(store, strings, positions, "type : type = {}\nu64 : type\ncompiler : namespace = {\n\tbase_type : (s: u64, a: u64) -> type\n\tnever_comptime : (T: type) -> type\n}\n").get.root;
+	immutable u64Entity = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, builtin).related[1];
+	*ecrs.context.addComponent!(doir.core.components.ast.TypeDefinition)(store, u64Entity) = doir.core.components.ast.TypeDefinition(64, 64);
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
+	scope(exit) doir.core.evaluation.free(evaluation);
+	evaluation.program = root;
+	assert(doir.core.evaluation.addLevel(evaluation, root), "program level adds");
+	assert(doir.core.evaluation.addLevel(evaluation, builtin), "builtin level adds");
+	assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => evaluate(state, declaration, null))(evaluation, builtin), "builtin level evaluates");
+	evaluation.pendingAt = ecrs.registry.invalidEntity;
+	assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => evaluate(state, declaration, null))(evaluation, root), "program level evaluates");
+	auto lines = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, root).related;
+	assert(ecrs.context.hasComponent!(doir.core.components.semantics.Runtime)(store, lines[7]), "a never-comptime callee runs as code");
+	assert(ecrs.context.hasComponent!(doir.core.components.semantics.Runtime)(store, lines[8]), "so does a call passing its runtime value");
+	assert(!ecrs.context.hasComponent!(doir.core.components.semantics.Runtime)(store, lines[9]), "a bodyless call of constants is not code");
+	assert(evaluation.pendingAt == lines[9], "it waits for a comptime host");
 }

@@ -179,6 +179,7 @@ struct Evaluation {
 	doir.core.strings.StringId stdImportId = doir.core.strings.unnamed; /// Cached `StringId` for `"std.import"`.
 	bool refused; /// Whether an allocation was refused, so some answer may be missing without a diagnostic.
 	doir.core.profile.Profile profile = doir.core.profile.Profile.core; /// Which profile evaluates (`P-Core`, `P-Full`).
+	ecrs.registry.EntityId program = ecrs.registry.invalidEntity; /// The root whose top-level runtime calls are code to lower (`L-Entry`), or `invalidEntity`, leaving them pending.
 	doir.core.host.Hook builtinHook = null; /// Folds a bodyless `compiler` builtin the core does not, such as the full profile's output builtins (`H-Boot`); null folds none.
 	void* builtinContext = null; /// What `builtinHook` works on, borrowed from whoever set it.
 	WriteLog* writes = null; /// Where the components written go, or null when the core owns what it writes.

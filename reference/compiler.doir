@@ -102,8 +102,8 @@ compiler : namespace = {
 	emit : emit_t
 	emit_bytes_t : type = (s: section, bytes: byte_pointer) -> byte	// Comptime
 	emit_bytes : emit_bytes_t
-	// Appends the low `count` bits of `value`, `count` from 1 to 64.
-	emit_bits_t : type = (s: section, value: pointer_sized, count: pointer_sized) -> pointer_sized	// Comptime
+	// Appends the low `count` bits of `value`, `count` from 1 to 64; `value` is any integer of at most 64 bits, so an encoder writes a register as it is.
+	emit_bits_t : type = (T: deduced type, s: section, value: T, count: pointer_sized) -> pointer_sized	// Comptime
 	emit_bits : emit_bits_t
 	// Appends `size` zero bytes; the only write a zero-filled section accepts, which stores its size and no bytes.
 	reserve_t : type = (s: section, size: pointer_sized) -> pointer_sized	// Comptime
@@ -228,9 +228,8 @@ compiler : namespace = {
 	assembler : namespace = {
 		register : type = comptime_base_type(%64, %64)	// reuses the 64 above
 
-		// NOTE: the legacy builtin block builds this from the (64, 64) pair, not from a real (type, value) pair.
-		// Kept as written (C-Valid, `doir.spec.md` Part III); Part I §7 gives the intended `(T: type, value: T)`.
-		register_for_t : type = (T: pointer_sized, value: pointer_sized) -> register	// Comptime
+		// The register holding a runtime value while lowering runs a body for it; it receives the binding, not its value (C-Valid, REG-Phys).
+		register_for_t : type = (T: type, value: T) -> register	// Comptime
 		register_for : register_for_t
 
 		return_register_t : type = (_: type) -> register	// Comptime
