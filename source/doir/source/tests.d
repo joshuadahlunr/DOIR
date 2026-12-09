@@ -174,7 +174,7 @@ version(unittest) {
 	doir.core.strings.Strings strings;
 	scope(exit) doir.core.strings.free(strings);
 
-	foreach (path; ["standard.doir", "standard.emulated.doir", "test.doir", "test_call.doir"]) {
+	foreach (path; ["std/standard.doir", "std/standard.emulated.doir", "tests/legacy/test.doir", "tests/legacy/test_call.doir"]) {
 		auto text = fp.io.readFile(path).get;
 		scope(exit) fp.string.free(text);
 		immutable file = addFile(engine, strings, path);
@@ -219,7 +219,7 @@ version(unittest) {
 
 	// Order keys follow preorder across a whole file.
 	immutable standard = addFile(engine, strings, "again.doir");
-	auto text = fp.io.readFile("standard.doir").get;
+	auto text = fp.io.readFile("std/standard.doir").get;
 	scope(exit) fp.string.free(text);
 	assert(commit(engine, strings, standard, fp.string.slice(text)) == 0, "commit(engine, strings, standard, fp.string.slice(text)) ...");
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) all;
@@ -807,7 +807,7 @@ version(unittest) {
 	static immutable string[] breaking = ["}", "{", "/*", "*/", "\"", "\"\"\""];
 	auto random = fp.algorithms.createRandom(7);
 	size_t next() { return cast(size_t) fp.algorithms.nextRandom(random); }
-	foreach (path; ["standard.doir", "test.doir", "test_call.doir"]) {
+	foreach (path; ["std/standard.doir", "tests/legacy/test.doir", "tests/legacy/test_call.doir"]) {
 		auto read = fp.io.readFile(path).get;
 		scope(exit) fp.string.free(read);
 		auto storeA = ecrs.context.create(), storeB = ecrs.context.create();
@@ -998,7 +998,7 @@ version(unittest) {
 	scope(exit) bc.threadpool.free(pool);
 	deferBuilds = true;
 	scope(exit) deferBuilds = false;
-	foreach (source; ["standard.doir", "test_call.doir", "crafted", "unfinished"]) {
+	foreach (source; ["std/standard.doir", "tests/legacy/test_call.doir", "crafted", "unfinished"]) {
 		auto original = source == "crafted" ? fp.string.clone(crafted).get(fp.string.String.init) : source == "unfinished" ? fp.string.clone(unfinished).get(fp.string.String.init) : fp.io.readFile(source).get;
 		scope(exit) fp.string.free(original);
 		foreach (size; [1, 40, 600]) {

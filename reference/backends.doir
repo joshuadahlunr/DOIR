@@ -6,11 +6,11 @@
 // The format is chosen apart from both (`O-Format`): Mizu's portable binary here, which only Mizu loads, so its header's `table_hash` comes from the machine's instruction table.
 // What the format reads of the target, the path of each file it writes and header constants such as ELF's `elf_machine`, is defined here beside the paste, so neither the machine nor the operating system names the format (`O-Artifact`).
 mizu_backend : namespace = {
-	machine_path : compiler.byte_pointer = "../mizu.doir"
+	machine_path : compiler.byte_pointer = "../machines/mizu.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(machine_path)
-	os_path : compiler.byte_pointer = "../os.freestanding.doir"
+	os_path : compiler.byte_pointer = "../os/os.freestanding.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(os_path)
-	format_path : compiler.byte_pointer = "../format.mizu.doir"
+	format_path : compiler.byte_pointer = "../formats/format.mizu.doir"
 	output_path : compiler.byte_pointer = "program.mizu"
 	table_hash : alias = instructions.table_hash
 	format_version : alias = instructions.format_version

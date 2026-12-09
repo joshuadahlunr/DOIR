@@ -61,9 +61,9 @@ static immutable string[15] decidedTags = ["O-Section", "O-Bits", "O-Fixup", "O-
 
 /// The default backend a build with no target gets (`T-Value`): Mizu with the freestanding operating system and Mizu's portable binary, as `reference/backends.doir` pairs them, read as if it were `reference/default_backend.doir`.
 enum defaultBackendText = "// The default backend (T-Value): Mizu, freestanding, writing Mizu's portable binary.\n"
-	~ "machine_path : compiler.byte_pointer = \"../mizu.doir\"\n_ : compiler.pointer_sized = compiler.paste_file(machine_path)\n"
-	~ "os_path : compiler.byte_pointer = \"../os.freestanding.doir\"\n_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
-	~ "format_path : compiler.byte_pointer = \"../format.mizu.doir\"\noutput_path : compiler.byte_pointer = \"program.mizu\"\n"
+	~ "machine_path : compiler.byte_pointer = \"../machines/mizu.doir\"\n_ : compiler.pointer_sized = compiler.paste_file(machine_path)\n"
+	~ "os_path : compiler.byte_pointer = \"../os/os.freestanding.doir\"\n_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
+	~ "format_path : compiler.byte_pointer = \"../formats/format.mizu.doir\"\noutput_path : compiler.byte_pointer = \"program.mizu\"\n"
 	~ "table_hash : alias = instructions.table_hash\nformat_version : alias = instructions.format_version\n_ : compiler.pointer_sized = compiler.paste_file(format_path)\n";
 
 /// Where a build finds the files every build has beside the builtin block: `standard.doir` and `reference/`.
@@ -160,7 +160,7 @@ bool open(ref Build build, const Prelude prelude, const(char)[] path, const(char
 		if (root == refusedRoot) return false;
 		if (root != ecrs.registry.invalidEntity) files[count++] = root;
 	}
-	auto standard = fp.string.joined(prelude.directory, "standard.doir");
+	auto standard = fp.string.joined(prelude.directory, "std/standard.doir");
 	if (standard.isNull) return false;
 	scope(exit) fp.string.free(standard.get);
 	immutable standardRoot = readFile(build, fp.string.slice(standard.get));

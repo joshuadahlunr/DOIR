@@ -1,4 +1,4 @@
-// Mizu's instruction ids, written by `tools/gen_mizu.d` from `mizu.lookup.defaultLookup`; regenerate it with `bin/gen-mizu mizu.instructions.doir`, never by hand.
+// Mizu's instruction ids, written by `tools/gen_mizu.d` from `mizu.lookup.defaultLookup`; regenerate it with `bin/gen-mizu machines/mizu.instructions.doir`, never by hand.
 // A Mizu binary's header carries `table_hash`, and Mizu refuses a binary whose table differs from its own (`mizu.serialize.fromBinary`).
 // Each id is named after its instruction in snake_case, in the namespace of its module; `mizu.doir` pastes this file.
 

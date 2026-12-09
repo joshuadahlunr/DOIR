@@ -527,7 +527,7 @@ version(unittest) {
 	scope(exit) fp.string.free(commented);
 	assert(fp.string.slice(commented) == "n : namespace = // c\n{\n}\n", "fp.string.slice(commented) == \"n : namespace = // c\\n{\\n}\\n\"");
 	// The corpus formats without changing what it parses to (only its layout), and the printer agrees with the formatter on layout.
-	static immutable string[12] corpus = ["standard.doir", "standard.os.doir", "os.linux.doir", "os.windows.doir", "os.freestanding.doir", "format.flat.doir", "reference/compiler.doir", "reference/format.doir", "reference/machine.doir", "reference/operating_system.doir", "reference/host.doir", "reference/backends.doir"];
+	static immutable string[12] corpus = ["std/standard.doir", "std/standard.os.doir", "os/os.linux.doir", "os/os.windows.doir", "os/os.freestanding.doir", "formats/format.flat.doir", "reference/compiler.doir", "reference/format.doir", "reference/machine.doir", "reference/operating_system.doir", "reference/host.doir", "reference/backends.doir"];
 	foreach (path; corpus) {
 		static import doir.source;
 		auto text = fp.io.readFile(path).get;

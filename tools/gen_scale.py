@@ -14,7 +14,7 @@ def main():
 	"""Writes the benchmark file; returns 0."""
 	lines = int(sys.argv[1]) if len(sys.argv) > 1 else 1_000_000
 	output = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT / "bin" / "scale.doir"
-	source = (ROOT / "standard.doir").read_text(encoding="utf-8")
+	source = (ROOT / "std" / "standard.doir").read_text(encoding="utf-8")
 	per_copy = source.count("\n") + 2
 	copies = -(-lines // per_copy)
 	output.parent.mkdir(parents=True, exist_ok=True)

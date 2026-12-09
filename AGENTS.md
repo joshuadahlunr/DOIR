@@ -40,7 +40,7 @@ Three reference codebases guide implementation (`rustc-architecture.md` summariz
 | Parser differential | `uv run tests/parse_diff.py` (build `bin/doir` first) |
 | Software float model | `uv run tests/software_float.py` |
 | Language server | `uv run tests/lsp_test.py` (build `bin/doir` first) |
-| Mizu instruction table | `dub build --config=gen-mizu --compiler=ldc2 && bin/gen-mizu --check mizu.instructions.doir` (write it without `--check` after Mizu changes) |
+| Mizu instruction table | `dub build --config=gen-mizu --compiler=ldc2 && bin/gen-mizu --check machines/mizu.instructions.doir` (write it without `--check` after Mizu changes) |
 | Mizu programs | `uv run tests/mizu_run.py` (build `bin/doir` first; runs on MizuRunner, `$MIZU_RUNNER` or `mizu` on `PATH`, else skipped) |
 | Editing simulation | `dub build --config=simulate --build=unittest --compiler=ldc2 && bin/doir-simulate [--seed S] [--seeds K] [--steps N] [--trace] [file.doir...]` |
 | Coverage | `python3 tools/coverage.py` |
@@ -102,8 +102,9 @@ DOIR's debug and unittest builds are optimized, since Mizu's dispatch needs tail
 
 - `doir.spec.md`: The normative language specification.
   Cite rule tags (`M-Flag`, `R-Unqual`, `L-Stage`, `D-Deduce`, …) in code and commits; rule tags do not count toward the 25-word comment cap.
-- `standard.doir` and `standard.os.doir` (pasted into `std` as `std.os`): The canonical interfaces.
-  A target is a machine, an operating system (`os.linux.doir`, `os.windows.doir`, `os.freestanding.doir`, matching `reference/operating_system.doir`), and an executable format (`format.flat.doir`, matching `reference/format.doir`) pasted into one backend namespace (`OS-Target`); never put format sections or headers in an OS or machine (`O-Format`).
+- `std/standard.doir` and `std/standard.os.doir` (pasted into `std` as `std.os`): The canonical interfaces; `std/standard.emulated.doir` holds the software bodies.
+  A target is a machine (`machines/`), an operating system (`os/os.linux.doir`, `os.windows.doir`, `os.freestanding.doir`, matching `reference/operating_system.doir`), and an executable format (`formats/format.flat.doir`, `format.mizu.doir`, matching `reference/format.doir`) pasted into one backend namespace (`OS-Target`); never put format sections or headers in an OS or machine (`O-Format`).
+  `tests/legacy/` keeps the legacy compiler's programs, which do not build here.
 - If code contradicts `doir.spec.md`, the spec wins unless recorded in Part III (Divergences).
 - `roadmap.md` is the build plan; `rustc-architecture.md`, `roslyn-architecture.md`, and `ir-design.md` are references, not mandates.
 

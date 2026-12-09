@@ -182,7 +182,7 @@ extern(C) int main(int argc, char** argv) {
 	const(char)[] directory = null;
 	for (int i = 1; i + 1 < argc; ++i)
 		if (fp.string.slice(argv[i]) == "--prelude") directory = fp.string.slice(argv[i + 1]);
-	Prelude prelude = Prelude(preludeFile(fp.string.slice(argv[0]), directory, "reference/compiler.doir"), preludeFile(fp.string.slice(argv[0]), directory, "standard.doir"));
+	Prelude prelude = Prelude(preludeFile(fp.string.slice(argv[0]), directory, "reference/compiler.doir"), preludeFile(fp.string.slice(argv[0]), directory, "std/standard.doir"));
 	scope(exit) {
 		fp.string.free(prelude.compilerPath);
 		fp.string.free(prelude.standardPath);

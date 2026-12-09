@@ -20,7 +20,7 @@ static import mizu.serialize;
 extern(C) int main(int argc, char** argv) {
 	immutable checking = argc == 3 && fp.string.slice(argv[1]) == "--check";
 	if (argc != 2 && !checking) {
-		cast(void) fp.io.print(fp.io.Console.error, "usage: gen-mizu [--check] mizu.instructions.doir\n"); // failing either way
+		cast(void) fp.io.print(fp.io.Console.error, "usage: gen-mizu [--check] machines/mizu.instructions.doir\n"); // failing either way
 		return 2;
 	}
 	const path = fp.string.slice(argv[argc - 1]);
@@ -42,7 +42,7 @@ extern(C) int main(int argc, char** argv) {
 // Appends the whole file to `text`; false on refusal.
 private bool describe(ref fp.string.String text) {
 	alias table = mizu.lookup.defaultLookup;
-	bool ok = fp.string.concatenate(text, "// Mizu's instruction ids, written by `tools/gen_mizu.d` from `mizu.lookup.defaultLookup`; regenerate it with `bin/gen-mizu mizu.instructions.doir`, never by hand.\n"
+	bool ok = fp.string.concatenate(text, "// Mizu's instruction ids, written by `tools/gen_mizu.d` from `mizu.lookup.defaultLookup`; regenerate it with `bin/gen-mizu machines/mizu.instructions.doir`, never by hand.\n"
 		~ "// A Mizu binary's header carries `table_hash`, and Mizu refuses a binary whose table differs from its own (`mizu.serialize.fromBinary`).\n"
 		~ "// Each id is named after its instruction in snake_case, in the namespace of its module; `mizu.doir` pastes this file.\n\n");
 	ok = ok && putNumber(text, "table_hash", table.tableHash, "");

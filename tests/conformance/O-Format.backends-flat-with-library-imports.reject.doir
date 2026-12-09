@@ -2,9 +2,9 @@
 linux_flat_backend : namespace = {
 	machine_path : compiler.byte_pointer = "../../reference/machine.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(machine_path)
-	os_path : compiler.byte_pointer = "../../os.linux.doir"
+	os_path : compiler.byte_pointer = "../../os/os.linux.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(os_path)
-	format_path : compiler.byte_pointer = "../../format.flat.doir"
+	format_path : compiler.byte_pointer = "../../formats/format.flat.doir"
 	output_path : compiler.byte_pointer = "linux.bin"
 	_ : compiler.pointer_sized = compiler.paste_file(format_path)
 }

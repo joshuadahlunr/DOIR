@@ -57,7 +57,7 @@ def main():
 		print("bin/doir is missing; run dub build --compiler=ldc2", file=sys.stderr)
 		return 1
 	files = [pathlib.Path(a) for a in sys.argv[1:]] or (
-		[ROOT / "standard.doir", ROOT / "test.doir", ROOT / "test_call.doir"]
+		[ROOT / "std" / "standard.doir", ROOT / "tests" / "legacy" / "test.doir", ROOT / "tests" / "legacy" / "test_call.doir"]
 		+ sorted((ROOT / "tests" / "conformance").rglob("*.doir"))
 		+ sorted((ROOT / "tests" / "syntax").glob("*.doir")))
 	parser = doir_grammar.load(doir_grammar.GRAMMAR)

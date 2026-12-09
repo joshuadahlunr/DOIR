@@ -247,7 +247,7 @@ def main() -> int:
 	cli.add_argument("--check", action="store_true", help="report comments that break AGENTS.md instead of writing documentation")
 	cli.add_argument("files", nargs="*", type=pathlib.Path, help="DOIR files (default: standard.doir, standard.emulated.doir, standard.os.doir, os.*.doir, format.*.doir, mizu.doir and reference/*.doir)")
 	opts = cli.parse_args()
-	files = opts.files or [doir_grammar.ROOT / "standard.doir", doir_grammar.ROOT / "standard.emulated.doir", doir_grammar.ROOT / "standard.os.doir"] + sorted(doir_grammar.ROOT.glob("os.*.doir")) + sorted(doir_grammar.ROOT.glob("format.*.doir")) + [doir_grammar.ROOT / "mizu.doir"] + sorted((doir_grammar.ROOT / "reference").glob("*.doir"))
+	files = opts.files or [doir_grammar.ROOT / "std" / "standard.doir", doir_grammar.ROOT / "std" / "standard.emulated.doir", doir_grammar.ROOT / "std" / "standard.os.doir"] + sorted(doir_grammar.ROOT.glob("os/os.*.doir")) + sorted(doir_grammar.ROOT.glob("formats/format.*.doir")) + [doir_grammar.ROOT / "machines" / "mizu.doir"] + sorted((doir_grammar.ROOT / "reference").glob("*.doir"))
 	try:
 		parser = doir_grammar.load(doir_grammar.GRAMMAR)
 	except pe.Error as exc:

@@ -2,7 +2,7 @@
 
 ```sh
 DFLAGS="--frame-pointer=all" dub build --config=doir --compiler=ldc2 --build=release-debug --force
-perf record --call-graph fp -e cpu_core/cycles/ -- ./bin/doir test.doir # the run to profile
+perf record --call-graph fp -e cpu_core/cycles/ -- ./bin/doir tests/legacy/test.doir # the run to profile
 perf script > perf.script
 FlameGraph/stackcollapse-perf.pl perf.script > perf.folded
 FlameGraph/flamegraph.pl perf.folded > perf.svg
