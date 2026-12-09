@@ -17,6 +17,7 @@ module doir.build;
 static import diagnose;
 static import doir.components.lowering;
 static import doir.components.query;
+static import doir.comptime;
 static import doir.core.components.ast;
 static import doir.core.components.semantics;
 static import doir.core.components.source;
@@ -56,7 +57,7 @@ enum builtinText = import("compiler.doir");
 enum builtinFile = "reference/compiler.doir";
 
 /// The rule tags whose every case a build decides, for `tests/conformance.py --profile full`; a reject case for any other tag that it passes is pending.
-static immutable string[14] decidedTags = ["O-Section", "O-Bits", "O-Fixup", "O-Artifact", "L-Scan", "L-Lower", "L-Tower", "L-Sema", "L-Bind", "L-Mono", "T-Value", "OS-Target", "T-Sig", "T-Optional"];
+static immutable string[15] decidedTags = ["O-Section", "O-Bits", "O-Fixup", "O-Artifact", "L-Scan", "L-Lower", "L-Tower", "L-Sema", "L-Bind", "L-Mono", "T-Value", "OS-Target", "T-Sig", "T-Optional", "IL-Steps"];
 
 /// The default backend a build with no target gets (`T-Value`): Mizu with the freestanding operating system and Mizu's portable binary, as `reference/backends.doir` pairs them, read as if it were `reference/default_backend.doir`.
 enum defaultBackendText = "// The default backend (T-Value): Mizu, freestanding, writing Mizu's portable binary.\n"
@@ -97,6 +98,8 @@ struct Build {
 	doir.emission.Emission emission; /// What their comptime emitted; owned.
 	doir.tower.Tower tower; /// Their tower; owned.
 	doir.lowering.Lowering lowering; /// The program's runtime lines lowered for the host target; owned.
+	doir.lowering.Lowering* active; /// The lowering the builtins work on, a comptime run's while one compiles, or null for `lowering`.
+	doir.comptime.Host comptime; /// Runs the comptime calls the core cannot fold on Mizu (`roadmap.md` Phase 7d); set its `timeout` after `open`.
 	ecrs.registry.EntityId subject = ecrs.registry.invalidEntity; /// The root of the file the build is for.
 	bool unreadable; /// Whether a file every build has could not be read, which is reported.
 }
@@ -140,9 +143,11 @@ bool open(ref Build build, const Prelude prelude, const(char)[] path, const(char
 	if (!doir.semantics.attach(build.semantics, build.engine, null)) return false;
 	build.semantics.evaluation.builtinHook = &foldBuiltin;
 	build.semantics.evaluation.builtinContext = &build;
+	build.semantics.evaluation.comptimeHook = &runComptime;
 
 	immutable builtin = addFile(build, builtinFile, builtinText);
 	build.subject = addFile(build, path, text);
+	build.comptime.programBytes = text.length;
 	if (builtin == ecrs.registry.invalidEntity || build.subject == ecrs.registry.invalidEntity) return false;
 	if (role == Role.program) build.semantics.evaluation.program = build.subject; // only a program's root runs (L-Entry)
 	ecrs.registry.EntityId[3] files = [build.subject, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity];
@@ -719,15 +724,46 @@ private extern(C) doir.core.host.HookResult foldBuiltin(void* host, ecrs.registr
 		return doir.core.host.HookResult.done;
 	}
 	if (path == "indicate_return" || path == "argument_count" || path == "argument" || path == "assembler.register_for" || path == "assembler.return_register" || path == "assembler.placed_label" || path == "assembler.label_number" || path == "assembler.pin_register" || path == "assembler.share_register")
-		return doir.lowering.fold(build.lowering, *evaluation, call, path, given, *result);
+		return doir.lowering.fold(*activeLowering(*build), *evaluation, call, path, given, *result);
 	if (fp.string.startsWith(path, "assembler.") && path != "assembler.bit_order") {
 		// A class call is its first register; lowering gives registers out of the classes (REG-Phys).
 		immutable kind = path == "assembler.argument_registers" ? doir.lowering.ClassKind.argument : path == "assembler.callee_saved_registers" ? doir.lowering.ClassKind.calleeSaved : doir.lowering.ClassKind.callerSaved;
-		if (fp.string.endsWith(path, "_registers") && count == 2 && !fp.dynarray.pushBack(build.lowering.classes, doir.lowering.Class([site], given[0].bits, given[1].bits, kind))) return doir.core.host.HookResult.failed;
+		if (fp.string.endsWith(path, "_registers") && count == 2 && !fp.dynarray.pushBack(activeLowering(*build).classes, doir.lowering.Class([site], given[0].bits, given[1].bits, kind))) return doir.core.host.HookResult.failed;
 		*result = count ? given[0] : doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 0, doir.core.components.semantics.ComptimeKind.integer);
 		return doir.core.host.HookResult.done;
 	}
 	return doir.emission.foldWith(*evaluation, build.emission, call, prototype, given, result);
+}
+
+// The lowering the builtins work on now.
+private doir.lowering.Lowering* activeLowering(ref Build build) {
+	return build.active is null ? &build.lowering : build.active;
+}
+
+// The evaluation's `comptimeHook`: runs a call the core cannot fold on Mizu, compiled by a scratch lowering holding the host's register classes (C-Interpret).
+private extern(C) doir.core.host.HookResult runComptime(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId call, ecrs.registry.EntityId prototype, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	auto evaluation = cast(doir.core.evaluation.Evaluation*) host;
+	assert(evaluation !is null, "running with no evaluation");
+	assert(evaluation.builtinContext !is null, "running with no build");
+	assert(result !is null, "running with nowhere for the value");
+
+	auto build = cast(Build*) evaluation.builtinContext;
+	if (build.tower.host >= fp.dynarray.size(build.tower.levels)) {
+		doir.core.evaluation.pending(*evaluation, call, "the build has no host target to run this comptime call on");
+		return doir.core.host.HookResult.pending;
+	}
+	doir.lowering.Lowering scratch;
+	scope(exit) doir.lowering.free(scratch);
+	scratch.comptime = true;
+	foreach (ref class_; fp.dynarray.slice(build.lowering.classes))
+		if (!fp.dynarray.pushBack(scratch.classes, class_)) {
+			evaluation.refused = true;
+			return doir.core.host.HookResult.failed;
+		}
+	scratch.outer = build.active;
+	build.active = &scratch;
+	scope(exit) build.active = scratch.outer;
+	return doir.comptime.evaluate(build.comptime, *evaluation, build.emission, scratch, build.tower.levels[build.tower.host].root, standardRoot(*build), call, prototype, arguments[0 .. count], *result);
 }
 
 private bool writeArtifact(ref const Build build, const(char)[] directory, ref const doir.emission.Artifact artifact) {
@@ -1047,5 +1083,34 @@ version(unittest) {
 		assert(evaluate(build) == Outcome.pending, "recursion waits for saved registers");
 		assert(fp.string.contains(build.semantics.evaluation.pendingReason, "calls itself"), "and says so");
 		assert(artifactsOf(build).length == 0, "nothing is written");
+	}
+}
+
+@system unittest { // a looping comptime call runs on Mizu, its code cut back out, and an endless one stops at its time limit (C-Interpret, IL-Steps)
+	enum loop(string limit) = "u64_pointer : type = std.types.pointer(std.numbers.u64)\nspin : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
+		~ "\tcell : u64_pointer = std.stack.allocate(std.numbers.u64)\n\t_ : std.numbers.u64 = std.pointers.store(cell, n)\n"
+		~ "\tmore : block = {\n\t\tcurrent : std.numbers.u64 = std.pointers.load(cell)\n\t\tlimit : std.numbers.u64 = " ~ limit ~ "\n\t\tgoing : std.u1 = std.integer.is_less(current, limit)\n\t\t_ : _ = std.block_result(going)\n\t}\n"
+		~ "\tstep : block = {\n\t\tcurrent : std.numbers.u64 = std.pointers.load(cell)\n\t\tone : std.numbers.u64 = 1\n\t\tnext : std.numbers.u64 = std.integer.add(current, one)\n\t\t_ : std.numbers.u64 = std.pointers.store(cell, next)\n\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
+		~ "\t_ : void = std.while(more, step)\n\tresult : std.numbers.u64 = std.pointers.load(cell)\n\t_ : _ = std.return(result)\n}\n"
+		~ "zero : std.numbers.u64 = 0\nr : std.numbers.u64 = spin(zero)\n";
+	{
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "p.doir", loop!"40"), "the build opens");
+		assert(evaluate(build) == Outcome.built, "the loop runs at comptime");
+		const value = doir.core.folding.valueOf(build.semantics.evaluation, entry(build, 3));
+		assert(!value.isNull, "the call has a value");
+		assert(value.get.bits == 40, "and counts to 40 on Mizu");
+		assert(build.comptime.runs == 1, "in one run");
+		foreach (ref section; fp.dynarray.slice(build.emission.sections)) assert(doir.emission.size(section) == 0 || fp.string.slice(section.name) == "stack", "its code is cut back out of the host's sections");
+	}
+	{
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "p.doir", loop!"18446744073709551615"), "the build opens");
+		build.comptime.timeout = 0.05;
+		assert(evaluate(build) == Outcome.failed, "a loop past the time limit fails");
+		assert(fp.string.contains(fp.string.slice(build.semantics.evaluation.diagnostics[0].message), "IL-Steps"), "with IL-Steps");
+		assert(fp.string.contains(fp.string.slice(build.semantics.evaluation.diagnostics[0].hint), "--comptime-timeout"), "and the hint names the flag");
 	}
 }

@@ -277,7 +277,15 @@ private Folding dispatch(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	}
 	if (lookup.listed) return Folding.pending;
 	if (isHookedBuiltin(evaluation, callee)) return foldBuiltin(evaluation, site, declaration, callee, values, result);
-	return inline(evaluation, site, callee, values, depth + 1, result);
+	immutable inlined = inline(evaluation, site, callee, values, depth + 1, result);
+	// A body the core cannot fold runs whole on the comptime host, once per evaluation, not per nested call (C-Interpret).
+	if (inlined != Folding.pending || depth != 0 || evaluation.comptimeHook is null) return inlined;
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, callee)) return inlined;
+	final switch (evaluation.comptimeHook(&evaluation, site, declaration, callee, values.ptr, values.length, &result)) {
+		case doir.core.host.HookResult.done: return Folding.folded;
+		case doir.core.host.HookResult.failed: return Folding.failed;
+		case doir.core.host.HookResult.pending: return Folding.pending;
+	}
 }
 
 // A number a hook handed back untyped takes the type `declaration` declares, so a primitive reading its width can use it (C-Interpret).

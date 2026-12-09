@@ -3,7 +3,8 @@ squares : (limit: std.pointer_sized) -> std.pointer_sized = {
 	cell : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
 	init : block = {
 		zero : std.pointer_sized = 0
-		_ : std.pointer_sized = std.pointers.store(cell, zero)
+		zero_runtime : std.pointer_sized = std.comptime_to_runtime(zero)
+		_ : std.pointer_sized = std.pointers.store(cell, zero_runtime)
 		_ : _ = std.block_result(std.nothing)
 	}
 	condition : block = {
@@ -14,7 +15,8 @@ squares : (limit: std.pointer_sized) -> std.pointer_sized = {
 	step : block = {
 		i : std.pointer_sized = std.pointers.load(cell)
 		one : std.pointer_sized = 1
-		next : std.pointer_sized = std.add(i, one)
+		one_runtime : std.pointer_sized = std.comptime_to_runtime(one)
+		next : std.pointer_sized = std.add(i, one_runtime)
 		_ : std.pointer_sized = std.pointers.store(cell, next)
 		_ : _ = std.block_result(std.nothing)
 	}

@@ -1,0 +1,15 @@
+// IL-Steps: `spin`'s loop never ends, so its comptime evaluation stops at the limit with a diagnostic, not a hang.
+// profile: full
+spin : (n: std.numbers.u64) -> std.numbers.u64 = {
+	forever : block = {
+		yes : std.u1 = 1
+		_ : _ = std.block_result(yes)
+	}
+	nothing_done : block = {
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(forever, nothing_done)
+	_ : _ = std.return(n)
+}
+one : std.numbers.u64 = 1
+r : std.numbers.u64 = spin(one)

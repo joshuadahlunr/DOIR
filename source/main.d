@@ -2,13 +2,14 @@
 /// Each file is committed into the store (`doir.source`) and checked, then built as a program of its own (`doir.build`), and its diagnostics are printed through libdiagnose.
 /// What a build needs configured belongs in its DOIR source, its backends file or the script that explains how to compile, not on the command line; the one input from outside is a declaration given with `-D`, which every level sees, such as a platform flag the backends file reads.
 ///
-///     doir [-D"declaration"]... file.doir...
+///     doir [-D"declaration"]... [--comptime-timeout seconds] file.doir...
 ///                                   check and build each file, writing the files the builds ask for, relative to the working directory, only if every build succeeds (`O-Artifact`); exit 1 if any file has an error
-///     doir check [-D"declaration"]... file.doir...
+///     doir check [-D"declaration"]... [--comptime-timeout seconds] file.doir...
 ///                                   check and evaluate each file as a build would, writing nothing
 ///     doir lsp                      serve the Language Server Protocol on stdin and stdout (`doir.lsp.server`)
 ///
 /// A `-D` declaration is one line of DOIR, `-D"platform_windows : compiler.pointer_sized = 1"` or `-D "..."`, appended to the builtin block (`doir.core.paste.appendText`), so it names only what that declares.
+/// `--comptime-timeout` gives the seconds, such as `2.5`, one comptime evaluation may run on Mizu before it is stopped (`IL-Steps`, `doir.comptime`), in place of the limit guessed from each program's size.
 ///
 /// The test tools use modes the usage text leaves out:
 ///
@@ -223,20 +224,31 @@ private bool checkAndPrint(ref doir.query.QueryEngine engine, ref doir.core.stri
 	return true;
 }
 
-// The files a mode names and the declarations `-D` gives.
+// The files a mode names, the declarations `-D` gives, and the comptime time limit, 0 to guess it.
 private struct Inputs {
 	fp.dynarray.DynamicArray!(const(char)*) paths;
 	fp.dynarray.DynamicArray!(const(char)[]) defines;
+	double comptimeTimeout = 0;
 }
 
-// Reads the arguments from `first` on into `inputs`, a `-D` declaration attached or next.
-// False, printed, on refusal, an empty `-D` or another option.
+// Reads the arguments from `first` on into `inputs`, with `-D` and `--comptime-timeout`.
+// False, printed, on refusal, an empty `-D`, a bad timeout, or another option.
 private bool readInputs(ref Inputs inputs, int argc, char** argv, int first) {
 	for (int i = first; i < argc; ++i) {
 		const argument = fp.string.slice(argv[i]);
 		if (!fp.string.startsWith(argument, "-")) {
 			if (fp.dynarray.pushBack(inputs.paths, cast(const(char)*) argv[i])) continue;
 			cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory reading the arguments\n"); // failing either way
+			return false;
+		}
+		if (argument == "--comptime-timeout") {
+			const seconds = ++i < argc ? fp.string.numbers.parseFloat(fp.string.slice(argv[i])) : typeof(fp.string.numbers.parseFloat("")).init;
+			// Written as a negation, so NaN is refused too.
+			if (!seconds.isNull && !(seconds.get.value <= 0) && seconds.get.value < 1e9) {
+				inputs.comptimeTimeout = seconds.get.value;
+				continue;
+			}
+			cast(void) fp.io.print(fp.io.Console.error, "doir: --comptime-timeout needs a number of seconds above zero, as in --comptime-timeout 2.5\n"); // failing either way
 			return false;
 		}
 		if (!fp.string.startsWith(argument, "-D")) {
@@ -284,6 +296,7 @@ private int buildAll(size_t at, bool built, doir.build.Build*[] builds, const(ch
 		scope(exit) doir.build.free(build);
 		builds[at] = &build;
 		if (!doir.build.open(build, prelude, fp.string.slice(paths[at]), fp.string.slice(texts[at]), doir.build.Role.program, fp.dynarray.slice(inputs.defines))) return outOfMemory();
+		build.comptime.timeout = inputs.comptimeTimeout;
 		immutable outcome = doir.build.evaluate(build);
 		if (outcome == doir.build.Outcome.refused || !doir.build.report(build, manager)) return outOfMemory();
 		return buildAll(at + 1, built && outcome == doir.build.Outcome.built, builds, paths, texts, inputs, writing, prelude, manager);
@@ -350,17 +363,17 @@ private fp.string.String preludeOf(const(char)[] executable) {
 /// Returns: Result of the operation.
 extern(C) int main(int argc, char** argv) {
 	if (argc < 2) {
-		cast(void) fp.io.print(fp.io.Console.error, "usage: doir [-D\"declaration\"]... file.doir...\n       doir check [-D\"declaration\"]... file.doir...\n       doir lsp\n"); // failing either way
+		cast(void) fp.io.print(fp.io.Console.error, "usage: doir [-D\"declaration\"]... [--comptime-timeout seconds] file.doir...\n       doir check [-D\"declaration\"]... [--comptime-timeout seconds] file.doir...\n       doir lsp\n"); // failing either way
 		return 1;
 	}
 	const mode = fp.string.slice(argv[1]);
-	if (mode == "lsp") return doir.lsp.server.run(fp.io.Descriptor(0), fp.io.Descriptor(1));
 	auto prelude = preludeOf(fp.string.slice(argv[0]));
 	scope(exit) fp.string.free(prelude);
 	if (prelude.isNull) {
 		cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory finding standard.doir\n"); // failing either way
 		return 1;
 	}
+	if (mode == "lsp") return doir.lsp.server.run(fp.io.Descriptor(0), fp.io.Descriptor(1), fp.string.slice(prelude));
 	if (mode == "--corpus") return checkFiles(argc, argv, doir.build.Prelude(fp.string.slice(prelude)));
 	if (mode == "--syntax") {
 		foreach (i; 2 .. argc)

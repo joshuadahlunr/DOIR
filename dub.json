@@ -48,6 +48,10 @@
 		"-betterC",
 		"-checkaction=C"
 	],
+	"buildTypes": {
+		"debug": { "buildOptions": ["debugMode", "debugInfo", "optimize"] },
+		"unittest": { "buildOptions": ["unittests", "debugMode", "debugInfo", "optimize"] }
+	},
 	"configurations": [
 		{
 			"name": "doir",

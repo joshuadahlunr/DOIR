@@ -77,6 +77,21 @@ struct Emission {
 	BitOrder bitOrder; /// The order declared at `bitOrderSite`, or `undeclared`.
 }
 
+/// Where one section ended when `mark` was taken.
+struct SectionEnd {
+	size_t bytes; /// Its whole bytes.
+	ulong reserved; /// Its zero-filled size.
+	ubyte partial; /// Its partial byte.
+	ubyte partialBits; /// How many bits of it were written.
+	bool partialReported; /// Whether that byte was reported.
+}
+
+/// Where everything `Emission` holds ended, so `rewind` can cut back what was written since, as the comptime host does with the code it compiles to run (`roadmap.md` Phase 7d).
+struct Mark {
+	fp.dynarray.DynamicArray!SectionEnd ends; /// One per section there was, in order; owned.
+	size_t artifacts; /// How many artifacts there were.
+}
+
 /// How to fix a write that would grow a section past `maxSectionBytes`.
 enum sizeHint = "split the output across more sections, or emit less";
 
@@ -105,6 +120,71 @@ void free(ref Emission emission) {
 	fp.dynarray.free(emission.sections);
 	fp.dynarray.free(emission.artifacts);
 	emission.bitOrder = BitOrder.undeclared;
+}
+
+
+/// Takes a `Mark` of where `emission` ends now.
+///
+/// Params:
+///   emission = The emission.
+///   mark = Where the mark goes; `rewind` frees it.
+///
+/// Returns: False if an allocation was refused, leaving `mark` empty.
+/// Examples:
+/// ---
+/// Emission emission;
+/// scope(exit) free(emission);
+/// Mark mark;
+/// assert(take(emission, mark));
+/// rewind(emission, mark);
+/// assert(validateInvariants(emission));
+/// ---
+bool take(ref const Emission emission, ref Mark mark) {
+	mark.artifacts = fp.dynarray.size(emission.artifacts);
+	foreach (ref section; fp.dynarray.slice(emission.sections))
+		if (!fp.dynarray.pushBack(mark.ends, SectionEnd(fp.dynarray.size(section.bytes), section.reserved, section.partial, section.partialBits, section.partialReported))) {
+			fp.dynarray.free(mark.ends);
+			return false;
+		}
+	return true;
+}
+
+/// Cuts `emission` back to `mark`: what was written to each section since is dropped, and the sections and artifacts made since are freed; then frees `mark`.
+///
+/// Params:
+///   emission = The emission `mark` was taken of.
+///   mark = The mark.
+/// Examples:
+/// ---
+/// Emission emission;
+/// scope(exit) free(emission);
+/// Mark mark;
+/// assert(take(emission, mark));
+/// rewind(emission, mark);
+/// assert(mark.ends.isNull);
+/// ---
+void rewind(ref Emission emission, ref Mark mark) {
+	immutable kept = fp.dynarray.size(mark.ends);
+	assert(kept <= fp.dynarray.size(emission.sections), "a mark of this emission");
+	assert(mark.artifacts <= fp.dynarray.size(emission.artifacts), "a mark of this emission's artifacts");
+	foreach (ref section; fp.dynarray.slice(emission.sections)[kept .. $]) {
+		fp.string.free(section.name);
+		fp.dynarray.free(section.bytes);
+	}
+	cast(void) fp.dynarray.resize(emission.sections, kept); // shrinking allocates nothing
+	foreach (ref artifact; fp.dynarray.slice(emission.artifacts)[mark.artifacts .. $]) fp.string.free(artifact.path);
+	cast(void) fp.dynarray.resize(emission.artifacts, mark.artifacts);
+	foreach (i, ref end; fp.dynarray.slice(mark.ends)) {
+		auto section = &emission.sections[i];
+		assert(end.bytes <= fp.dynarray.size(section.bytes), "a section only grows");
+		cast(void) fp.dynarray.resize(section.bytes, end.bytes);
+		section.reserved = end.reserved;
+		section.partial = end.partial;
+		section.partialBits = end.partialBits;
+		section.partialReported = end.partialReported;
+	}
+	fp.dynarray.free(mark.ends);
+	assert(validateInvariants(emission), "a rewound emission is consistent");
 }
 
 

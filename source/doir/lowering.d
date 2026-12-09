@@ -96,6 +96,8 @@ struct Lowering {
 	size_t emittedFunctions; /// How many queued functions `lower_functions` emitted.
 	ulong registers; /// How many registers were given out.
 	size_t lines; /// How many of the program's lines were lowered.
+	bool comptime; /// Whether this compiles a comptime evaluation for the comptime host, where a constant meeting runtime code is loaded into a register (`C-Interpret`).
+	Lowering* outer; /// The lowering the builtins worked on before this comptime one, which they return to after it, borrowed; null for none.
 }
 
 /// How lowering went.
@@ -189,6 +191,12 @@ doir.core.host.HookResult fold(ref Lowering lowering, ref doir.core.evaluation.E
 		immutable runtime = given.length == 2 && given[1].kind == doir.core.components.semantics.ComptimeKind.entity;
 		immutable named = runtime ? registerFor(lowering, evaluation, given[1].entity) : noRegister;
 		if (named != noRegister) return number(named, result);
+		// Inside a comptime evaluation there is no stage to cross, so a constant is loaded where runtime code needs it (C-Interpret).
+		const constant = constantGiven(lowering, evaluation, given);
+		if (!constant.isNull) return load(lowering, evaluation, call, constant.get, result);
+		// A constant reaching a primitive's operand is the program's mistake, at the line being lowered (WF-ToRuntime).
+		immutable number = given.length == 2 && (given[1].kind == doir.core.components.semantics.ComptimeKind.integer || given[1].kind == doir.core.components.semantics.ComptimeKind.float_);
+		if (number && lowering.current != ecrs.registry.invalidEntity) return failWith(evaluation, lowering.current, "WF-ToRuntime: a constant is an operand of runtime code here, without `std.comptime_to_runtime`", "name the constant and convert it with `std.comptime_to_runtime` first");
 		return failWith(evaluation, call, "REG-Phys: `register_for` gives the register of a runtime value, and this argument is not one", "pass it a parameter bound to a runtime value; a constant needs `std.comptime_to_runtime` first");
 	}
 	if (path == "assembler.placed_label" || path == "assembler.label_number") {
@@ -272,6 +280,66 @@ Lowered lower(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluat
 	immutable write = findPath(evaluation, host, writer[]);
 	if (write == ecrs.registry.invalidEntity) return failed(evaluation, program, "O-Format: the host target has no `compiler_impl.write_object`, so the program's code is never written", "paste an executable format into the host's backend namespace beside its machine");
 	return inlineBody(lowering, evaluation, program, write, null, 0);
+}
+
+/// Compiles a comptime call for the comptime host (`C-Interpret`, `roadmap.md` Phase 7d): each argument's value loaded into a register, the call, a halt, then every function it calls.
+/// `lowering` must be a fresh one in comptime mode holding the host's register classes; `value` gets what the call hands back, a register or a constant.
+/// Its code goes where the host's encoders write, which the caller cuts back out.
+///
+/// Params:
+///   lowering = A fresh lowering, `comptime` set.
+///   evaluation = The build's evaluation.
+///   call = The declaration holding the call.
+///   routine = The function it calls, which has a body.
+///   values = Its arguments' values, one per written argument.
+///   host = The host target backend's root.
+///   standard = The root of `std`'s level, or `invalidEntity`.
+///   value = Where the call's value goes.
+///
+/// Returns: How it went.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// static import doir.core.evaluation;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// Lowering lowering;
+/// scope(exit) free(lowering);
+/// lowering.comptime = true;
+/// immutable call = ecrs.context.addEntity(store), host = ecrs.context.addEntity(store);
+/// Binding value;
+/// assert(compileCall(lowering, evaluation, call, call, null, host, ecrs.registry.invalidEntity, value) == Lowered.pending, "a host with no std.halt cannot stop the run");
+/// ---
+Lowered compileCall(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId routine, const(doir.core.components.semantics.Comptime)[] values, ecrs.registry.EntityId host, ecrs.registry.EntityId standard, ref Binding value) {
+	assert(lowering.comptime, "a comptime call compiles in comptime mode");
+	lowering.host = host;
+	lowering.standard = standard;
+	static immutable string[2] halting = ["std", "halt"];
+	immutable halt = findPath(evaluation, host, halting[]);
+	auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*evaluation.store, call);
+	const arguments = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	if (halt == ecrs.registry.invalidEntity || arguments.length != values.length || values.length > maxArguments) {
+		doir.core.evaluation.pending(evaluation, call, "the comptime host compiles only a call whose arguments it can bind, on a target with `std.halt`");
+		return Lowered.pending;
+	}
+	Binding[maxArguments] given;
+	foreach (i, argument; arguments) {
+		given[i] = Binding([argument, values[i].entity], values[i], noRegister);
+		if (!fp.dynarray.pushBack(lowering.bindings, given[i])) return refusedLowering(evaluation);
+	}
+	immutable called = survives(lowering, evaluation, routine) ? emitCall(lowering, evaluation, call, routine, given[0 .. values.length], 1) : inlineBody(lowering, evaluation, call, routine, given[0 .. values.length], 1);
+	if (called != Lowered.done) return called;
+	const result = bindingOf(lowering, call);
+	if (result is null) {
+		doir.core.evaluation.pending(evaluation, call, "this call hands no value back that the comptime host can read");
+		return Lowered.pending;
+	}
+	value = *result;
+	immutable halted = inlineBody(lowering, evaluation, call, halt, null, 1);
+	return halted == Lowered.done ? emitFunctions(lowering, evaluation) : halted;
 }
 
 // `inline_functions`: lowers each `Runtime` line of the program's root in lexical order (L-Entry).
@@ -513,7 +581,7 @@ private bool survives(ref const Lowering lowering, ref doir.core.evaluation.Eval
 // Emits a call of `function` at `line` through the host's `compiler_impl.call`, queueing the function to be emitted once (T-Sig).
 private Lowered emitCall(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, ecrs.registry.EntityId routine, const(Binding)[] given, size_t depth) {
 	foreach (ref argument; given)
-		if (argument.register == noRegister) return failed(evaluation, line, "WF-ToRuntime: a call that is emitted passes only runtime values, and this argument is a constant", "convert it with `std.comptime_to_runtime` first");
+		if (argument.register == noRegister && !lowering.comptime) return failed(evaluation, line, "WF-ToRuntime: a call that is emitted passes only runtime values, and this argument is a constant", "convert it with `std.comptime_to_runtime` first");
 	if (given.length > argumentRegisters(lowering, evaluation)) return failed(evaluation, line, "T-Sig: this call passes more arguments than the target has argument registers, and nothing is passed in memory until roadmap.md Phase 9", "pass fewer arguments");
 	bool queued = false;
 	foreach (ref emitted; fp.dynarray.slice(lowering.functions)) queued |= emitted.routine == routine;
@@ -535,7 +603,7 @@ private Lowered emitCall(ref Lowering lowering, ref doir.core.evaluation.Evaluat
 private Lowered emitReturn(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, ref const Binding value, bool hasValue, size_t depth) {
 	immutable routine = lowering.emitting;
 	immutable nothing = !hasValue || (value.register == noRegister && value.value.kind == doir.core.components.semantics.ComptimeKind.none);
-	if (!nothing && value.register == noRegister) return failed(evaluation, line, "WF-ToRuntime: an emitted function returns a runtime value, and this is a constant", "convert it with `std.comptime_to_runtime` first");
+	if (!nothing && value.register == noRegister && !lowering.comptime) return failed(evaluation, line, "WF-ToRuntime: an emitted function returns a runtime value, and this is a constant", "convert it with `std.comptime_to_runtime` first");
 	immutable hook = hookNamed(lowering, evaluation, nothing ? "epilogue" : "emit_return");
 	if (hook == ecrs.registry.invalidEntity) return failed(evaluation, line, "T-Sig: the host target has no `compiler_impl.emit_return` or `epilogue`, so a function that survives inlining cannot return", "give the machine its calling-convention hooks");
 	if (nothing) {
@@ -675,6 +743,43 @@ private Bound bindParameters(ref Lowering lowering, ref doir.core.evaluation.Eva
 
 
 // --- helpers -----------------------------------------------------------------
+
+// The number a `register_for` names while compiling a comptime evaluation, given or bound to its argument; null outside one, or for anything else.
+private std.typecons.Nullable!(doir.core.components.semantics.Comptime) constantGiven(ref const Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, const(doir.core.components.semantics.Comptime)[] given) {
+	if (!lowering.comptime || given.length != 2) return typeof(return).init;
+	doir.core.components.semantics.Comptime value = given[1];
+	if (value.kind == doir.core.components.semantics.ComptimeKind.entity) {
+		const bound = lookUp(lowering, evaluation, value.entity);
+		if (bound.isNull || bound.get.register != noRegister) return typeof(return).init;
+		value = bound.get.value;
+	}
+	immutable number = value.kind == doir.core.components.semantics.ComptimeKind.integer || value.kind == doir.core.components.semantics.ComptimeKind.float_;
+	if (!number) return typeof(return).init;
+	// An untyped number takes the type `register_for` is asked for, which the load's width needs.
+	if (value.entity == ecrs.registry.invalidEntity && given[0].kind == doir.core.components.semantics.ComptimeKind.entity) value.entity = given[0].entity;
+	if (value.entity == ecrs.registry.invalidEntity) return typeof(return).init;
+	return typeof(return)(value);
+}
+
+// Loads `value` into a register of its own with the host's `comptime_to_runtime`, keyed to `call`, the `register_for` asking; its register.
+private doir.core.host.HookResult load(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, doir.core.components.semantics.Comptime value, ref doir.core.components.semantics.Comptime result) {
+	static immutable string[2] converting = ["std", "comptime_to_runtime"];
+	immutable convert = findPath(evaluation, lowering.host, converting[]);
+	if (convert == ecrs.registry.invalidEntity) {
+		doir.core.evaluation.pending(evaluation, call, "the host target has no `std.comptime_to_runtime` to load a constant with");
+		return doir.core.host.HookResult.pending;
+	}
+	immutable Binding[1] given = [Binding([call, value.entity], value, noRegister)];
+	final switch (inlineBody(lowering, evaluation, call, convert, given[], 1)) {
+		case Lowered.done: break;
+		case Lowered.failed: return doir.core.host.HookResult.failed;
+		case Lowered.pending: return doir.core.host.HookResult.pending;
+	}
+	immutable register = registerOf(lowering, call);
+	if (register != noRegister) return number(register, result);
+	doir.core.evaluation.pending(evaluation, call, "the host's `std.comptime_to_runtime` gave the constant no register");
+	return doir.core.host.HookResult.pending;
+}
 
 private const(Binding)* bindingOf(ref const Lowering lowering, ecrs.registry.EntityId entity) {
 	auto bindings = fp.dynarray.slice(lowering.bindings);

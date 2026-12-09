@@ -182,6 +182,7 @@ struct Evaluation {
 	ecrs.registry.EntityId program = ecrs.registry.invalidEntity; /// The root whose top-level runtime calls are code to lower (`L-Entry`), or `invalidEntity`, leaving them pending.
 	doir.core.host.Hook builtinHook = null; /// Folds a bodyless `compiler` builtin the core does not, such as the full profile's output builtins (`H-Boot`); null folds none.
 	void* builtinContext = null; /// What `builtinHook` works on, borrowed from whoever set it.
+	doir.core.host.Hook comptimeHook = null; /// Runs a call of a function whose body the core cannot fold, on a comptime host (`C-Interpret`, `roadmap.md` Phase 7d); null leaves it pending.
 	WriteLog* writes = null; /// Where the components written go, or null when the core owns what it writes.
 	DemandHook demandHook = null; /// Evaluates another declaration on demand in place of the core, or null.
 	CreateHook createHook = null; /// Creates the entities the core makes, or null to add them to the store.
