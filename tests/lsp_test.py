@@ -187,9 +187,9 @@ def test_features(server):
 	target = client.request("textDocument/definition", {"textDocument": {"uri": uri}, "position": {"line": 7, "character": 18}})
 	check(target and target["range"]["start"] == {"line": 2, "character": 1}, f"math.pi resolved to {target}", "a dotted name descends into math")
 	hover = client.request("textDocument/hover", {"textDocument": {"uri": uri}, "position": {"line": 4, "character": 14}})
-	check(hover and hover["contents"]["value"] == "```doir\npi : f64 = 3.14\n```\n\nthe circle constant", f"hover {hover}", "hover shows the declaration and its trailing comment")
+	check(hover and hover["contents"]["value"].startswith("```doir\npi : f64 = 3.14\n```\n\nthe circle constant"), f"hover {hover}", "hover shows the declaration and its trailing comment")
 	hover = client.request("textDocument/hover", {"textDocument": {"uri": uri}, "position": {"line": 1, "character": 0}})
-	check(hover and hover["contents"]["value"] == "```doir\nmath : namespace = { … }\n```\n\na comment", f"hover {hover}", "hover shows a block's header, not its body, and the comment directly above it")
+	check(hover and hover["contents"]["value"].startswith("```doir\nmath : namespace = { … }\n```\n\na comment"), f"hover {hover}", "hover shows a block's header, not its body, and the comment directly above it")
 	ranges = client.request("textDocument/selectionRange", {"textDocument": {"uri": uri}, "positions": [{"line": 4, "character": 14}]})
 	starts, level = [], ranges[0]
 	while level:
@@ -292,6 +292,41 @@ def test_features(server):
 	check(client.close() == 0, "the server did not exit cleanly", "exit after shutdown should return 0")
 
 
+def test_comptime(server):
+	"""Hover says what a build gives a declaration, a deduced type and a folded value included, and a type's modifiers as they are at the hovered line (L-Freeze); references and rename reach a name passed to std.meta.entity_of (roadmap.md Phase 7e)."""
+	client = Client(server, ["utf-8"])
+	uri = "file:///comptime.doir"
+	text = ("unary_t : type = (v: std.u8) -> std.u8\n"
+		"before : type = unary_t\n"
+		"_ : type = std.types.never_comptime(unary_t)\n"
+		"after : type = unary_t\n"
+		"x : std.u8 = 5\n"
+		"y : _ = std.copy(std.u8, x)\n"
+		"e : std.meta.entity = std.meta.entity_of(x)\n")
+	open_document(client, uri, text)
+	def hover(line, character):
+		result = client.request("textDocument/hover", {"textDocument": {"uri": uri}, "position": {"line": line, "character": character}})
+		return result["contents"]["value"] if result else ""
+	above, below = hover(1, 17), hover(3, 16)
+	check("modifiers here: none" in above, f"hovering unary_t above its modifier showed {above!r}", "a type read above `never_comptime` is unmodified there (L-Freeze)")
+	check("modifiers here: never_comptime" in below, f"hovering unary_t below its modifier showed {below!r}", "below the modifier the type carries it")
+	deduced = hover(5, 0)
+	check("type: `u8`" in deduced, f"hovering y showed {deduced!r}", "y's `_` type is deduced from std.copy's result")
+	check("value: `5`" in hover(4, 0), "hovering x did not show its value", "a comptime value shows in hover")
+	found = client.request("textDocument/references", {"textDocument": {"uri": uri}, "position": {"line": 4, "character": 0}, "context": {"includeDeclaration": True}})
+	lines = sorted(r["range"]["start"]["line"] for r in found or [])
+	check(lines == [4, 5, 6], f"references to x are on lines {lines}", "x is declared on line 4 and read by std.copy and std.meta.entity_of")
+	prepared = client.request("textDocument/prepareRename", {"textDocument": {"uri": uri}, "position": {"line": 6, "character": 41}})
+	check(prepared and prepared["placeholder"] == "x", f"prepareRename inside entity_of(x) answered {prepared}", "the name passed to std.meta.entity_of renames x")
+	renamed = client.request("textDocument/rename", {"textDocument": {"uri": uri}, "position": {"line": 6, "character": 41}, "newName": "count"})
+	edited = apply_edits(text, renamed["changes"][uri])
+	check("count : std.u8 = 5" in edited and "std.copy(std.u8, count)" in edited and "std.meta.entity_of(count)" in edited, f"renaming through std.meta.entity_of gave {edited!r}", "every place x resolves to is renamed")
+	client.send({"jsonrpc": "2.0", "id": 98, "method": "textDocument/rename", "params": {"textDocument": {"uri": uri}, "position": {"line": 4, "character": 0}, "newName": "a.b"}})
+	refused = client.wait(lambda m: m.get("id") == 98)
+	check(refused.get("error", {}).get("code") == -32602, f"renaming to a dotted name answered {refused}", "a new name must be one identifier")
+	check(client.close() == 0, "the server did not exit cleanly", "exit after shutdown should return 0")
+
+
 def test_errors(server):
 	"""Unknown requests and malformed messages get JSON-RPC errors; exiting without shutdown exits 1."""
 	client = Client(server, [])
@@ -308,7 +343,7 @@ def test_errors(server):
 def main():
 	"""Runs every check; returns 0 if all pass."""
 	server = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "bin" / ("doir.exe" if sys.platform == "win32" else "doir")
-	tests = [test_encodings_and_diagnostics, test_incremental_edits, test_features, test_errors]
+	tests = [test_encodings_and_diagnostics, test_incremental_edits, test_features, test_comptime, test_errors]
 	for test in tests:
 		try:
 			test(server)

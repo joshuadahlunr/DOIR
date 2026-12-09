@@ -37,6 +37,7 @@ static import doir.lsp.features.formatting;
 static import doir.lsp.features.highlights;
 static import doir.lsp.features.hover;
 static import doir.lsp.features.inlay;
+static import doir.lsp.features.references;
 static import doir.lsp.features.selection;
 static import doir.lsp.features.semantic;
 static import doir.lsp.features.signature;
@@ -239,6 +240,8 @@ private void initialize(ref doir.lsp.session.Session session, bc.json.Value para
 	bc.json.append(bc.json.setArray(bc.json.setObject(capabilities, "completionProvider"), "triggerCharacters"), ".");
 	bc.json.set(capabilities, "inlayHintProvider", true);
 	bc.json.set(capabilities, "documentHighlightProvider", true);
+	bc.json.set(capabilities, "referencesProvider", true);
+	bc.json.set(bc.json.setObject(capabilities, "renameProvider"), "prepareProvider", true);
 	bc.json.set(capabilities, "typeDefinitionProvider", true);
 	bc.json.set(capabilities, "workspaceSymbolProvider", true);
 	bc.json.set(capabilities, "codeActionProvider", true);
@@ -381,6 +384,15 @@ private bool dispatchFeature(ref doir.lsp.session.Session session, const(char)[]
 		case "textDocument/documentHighlight":
 			doir.lsp.features.highlights.documentHighlight(session, parameters, id);
 			return true;
+		case "textDocument/references":
+			doir.lsp.features.references.references(session, parameters, id);
+			return true;
+		case "textDocument/prepareRename":
+			doir.lsp.features.references.prepareRename(session, parameters, id);
+			return true;
+		case "textDocument/rename":
+			doir.lsp.features.references.rename(session, parameters, id);
+			return true;
 		case "workspace/symbol":
 			doir.lsp.features.workspace.workspaceSymbol(session, parameters, id);
 			return true;
@@ -459,6 +471,7 @@ private bool handle(ref doir.lsp.session.Session session, const(char)[] message)
 /// Params:
 ///   input = Input `input`.
 ///   output = Input `output`.
+///   prelude = Where `standard.doir` and `reference/` are, so hover can build a document; null builds nothing.
 ///
 /// Returns: Result of the operation.
 ///
@@ -472,7 +485,7 @@ private bool handle(ref doir.lsp.session.Session session, const(char)[] message)
 /// assert(fp.io.close(output.reading));
 /// assert(fp.io.close(output.writing));
 /// ---
-int run(fp.io.Descriptor input, fp.io.Descriptor output) {
+int run(fp.io.Descriptor input, fp.io.Descriptor output, const(char)[] prelude = null) {
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
 	auto engine = doir.query.create(store);
@@ -485,6 +498,7 @@ int run(fp.io.Descriptor input, fp.io.Descriptor output) {
 	scope(exit) doir.core.strings.free(strings);
 	engine.strings = &strings;
 	auto session = doir.lsp.session.Session(&engine, &strings, output);
+	session.prelude = prelude;
 	scope(exit) {
 		foreach (ref opened; fp.dynarray.slice(session.opened)) fp.string.free(opened.uri);
 		fp.dynarray.free(session.opened);

@@ -1,10 +1,15 @@
 /// Hover for the language server (`roadmap.md` Phase 3): the declaration the name at the cursor resolves to, up to the brace opening its block, then its documentation as `doir_doc` reads it, the comment lines directly above it and its trailing comment.
+/// When the server knows where `standard.doir` is, hover also says what a build of the document gives the declaration: its type, deduced or not, a type's modifiers at the hovered line, and its comptime value (`doir.lsp.semantics`, `roadmap.md` Phase 7e).
 module doir.lsp.features.hover;
 
 static import bc.json;
+static import doir.build;
+static import doir.components.source;
 static import doir.core.components.ast;
+static import doir.core.strings;
 static import doir.core.syntax.lexer;
 static import doir.lsp.positions;
+static import doir.lsp.semantics;
 static import doir.lsp.session;
 static import doir.lsp.store;
 static import doir.source;
@@ -92,6 +97,17 @@ private bool appendHeader(ref doir.lsp.session.Session session, const fp.rope.Ro
 	return fp.string.append(out_, header, cut ? " { … }" : "");
 }
 
+// Appends what a build of `file` says of the declaration starting at `start`, read at byte `at`; nothing without a prelude; false on refusal.
+private bool appendSemantics(ref doir.lsp.session.Session session, ecrs.registry.EntityId file, const fp.rope.Rope text, size_t start, size_t at, ref fp.string.String out_) {
+	if (session.prelude is null) return true;
+	auto whole = fp.rope.text(text, 0, fp.rope.size(text));
+	if (whole.isNull) return false;
+	scope(exit) fp.string.free(whole.get);
+	const source = ecrs.context.findComponent!(doir.components.source.SourceFile)(*session.engine.store, file);
+	const path = source is null ? "document.doir" : doir.core.strings.text(*session.strings, source.path);
+	return doir.lsp.semantics.describe(doir.build.Prelude(session.prelude), path, fp.string.slice(whole.get), start, at, out_);
+}
+
 /// Answers a `textDocument/hover` request with the header and documentation of what the identifier at its position resolves to, as Markdown, or null.
 ///
 /// Examples:
@@ -115,7 +131,7 @@ package(doir) void hover(ref doir.lsp.session.Session session, bc.json.Value par
 	fp.string.String documentation;
 	scope(exit) fp.string.free(documentation);
 	if (!fp.string.append(markdown, "```doir\n") || !appendHeader(session, text, found, markdown) || !fp.string.append(markdown, "\n```") || !appendDocumentation(text, found, documentation)
-		|| !fp.string.append(markdown, fp.string.size(documentation) ? "\n\n" : "", fp.string.slice(documentation)))
+		|| !fp.string.append(markdown, fp.string.size(documentation) ? "\n\n" : "", fp.string.slice(documentation)) || !appendSemantics(session, opened.file, text, found.start, named.start, markdown))
 		return doir.lsp.session.respondError(session, id, -32_603, "out of memory describing the declaration");
 	bc.json.Document doc;
 	auto result = bc.json.setObject(doir.lsp.session.response(doc, id), "result");

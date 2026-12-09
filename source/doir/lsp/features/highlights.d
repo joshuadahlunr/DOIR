@@ -12,39 +12,49 @@ static import doir.lsp.store;
 static import doir.source;
 static import ecrs.context;
 static import ecrs.registry;
+static import fp.dynarray;
 static import fp.pointer;
 static import fp.rope;
 static import fp.string;
 
 @nogc nothrow:
 
-/// Answers a `textDocument/documentHighlight` request: every place in the block declaring the name at the cursor, or the file for a namespace's member or a root declaration, where a name or a segment of a dotted one resolves to the same declaration, its own name marked as the write.
+/// One place in a document where a name, or a segment of a dotted one, resolves to the declaration a request is about: bytes `start` to `end`.
+package(doir) struct Occurrence {
+	size_t start; ///
+	size_t end; ///
+	bool declares; /// Whether it is the declaration's own name.
+}
+
+/// Every place in the block declaring the name at byte `at` of `file`, or the file for a namespace's member or a root declaration, where a name or a segment of a dotted one resolves to the same declaration, including a name passed to a `std.meta` query such as `std.meta.entity_of`, in order.
+/// False on refusal; `occurrences` is left empty when nothing is named at `at`.
 ///
 /// Examples:
 /// ---
+/// static import fp.dynarray;
 /// doir.lsp.session.Fixture fixture;
 /// assert(doir.lsp.session.open(fixture, "x : T = 1\ny : T = x\n"));
 /// scope(exit) doir.lsp.session.free(fixture);
-/// assert(doir.lsp.session.parse(fixture, `{"textDocument":{"uri":"file:///t.doir"},"position":{"line":1,"character":8}}`));
-/// documentHighlight(fixture.session, doir.lsp.session.parameters(fixture), doir.lsp.session.id(fixture));
-/// assert(doir.lsp.session.responds(fixture, `"kind":3},{"range":{"start":{"line":1,"character":8}`));
+/// fp.dynarray.DynamicArray!Occurrence found;
+/// scope(exit) fp.dynarray.free(found);
+/// assert(occurrencesAt(fixture.session, fixture.session.opened[0].file, 18, found));
+/// assert(fp.dynarray.size(found) == 2);
+/// assert(found[0].declares);
+/// assert(found[1].start == 18);
 /// ---
-package(doir) void documentHighlight(ref doir.lsp.session.Session session, bc.json.Value parameters, bc.json.Value id) {
-	auto opened = doir.lsp.session.documentOf(session, parameters, id);
-	if (opened is null) return;
-	const text = doir.source.textOf(*session.engine, opened.file);
-	immutable at = doir.lsp.session.offsetAt(session, parameters["position"], text);
+package(doir) bool occurrencesAt(ref doir.lsp.session.Session session, ecrs.registry.EntityId file, size_t at, ref fp.dynarray.DynamicArray!Occurrence occurrences) {
+	const text = doir.source.textOf(*session.engine, file);
 	auto matched = doir.lsp.store.identifierAt(text, at, &session.refused);
 	scope(exit) fp.string.free(matched.name);
 	// Of a dotted name, the cursor's segment is the one meant, as `math` in `math.pi`.
 	auto spelled = fp.string.slice(matched.name);
 	immutable dot = fp.string.find(spelled, '.', at - matched.start);
 	immutable segmentEnd = dot == fp.pointer.notFound ? spelled.length : dot;
-	immutable target = spelled.length ? doir.lsp.store.resolve(session, opened.file, at, spelled[0 .. segmentEnd]) : doir.lsp.store.Found(ecrs.registry.invalidEntity);
-	if (target.entity == ecrs.registry.invalidEntity) return doir.lsp.session.respondNull(session, id);
+	immutable target = spelled.length ? doir.lsp.store.resolve(session, file, at, spelled[0 .. segmentEnd]) : doir.lsp.store.Found(ecrs.registry.invalidEntity);
+	if (target.entity == ecrs.registry.invalidEntity) return !session.refused;
 	auto store = session.engine.store;
 	auto targetName = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, target.entity);
-	if (targetName is null) return doir.lsp.session.respondNull(session, id);
+	if (targetName is null) return true;
 	const wanted = doir.core.strings.text(*session.strings, targetName.value);
 	// The declaration's own name follows `export`, if it has one.
 	immutable afterExport = !fp.rope.equalAt(text, target.start, wanted) && fp.rope.equalAt(text, target.start, "export ");
@@ -59,12 +69,10 @@ package(doir) void documentHighlight(ref doir.lsp.session.Session session, bc.js
 		to = from + ecrs.context.getComponent!(doir.core.components.source.SourceSpan)(*session.engine.store, parent.parent).length;
 	}
 	const copied = fp.rope.text(text, from, to);
-	if (copied.isNull) return doir.lsp.session.respondError(session, id, -32_603, "out of memory reading the document");
+	if (copied.isNull) return false;
 	auto bytes = copied.get;
 	scope(exit) fp.string.free(bytes);
 	auto source = fp.string.slice(bytes);
-	bc.json.Document doc;
-	auto highlights = bc.json.setArray(doir.lsp.session.response(doc, id), "result");
 	auto cursor = doir.core.syntax.lexer.Cursor(source);
 	while (cursor.at < source.length) {
 		immutable lexed = doir.core.syntax.lexer.next(cursor);
@@ -73,14 +81,41 @@ package(doir) void documentHighlight(ref doir.lsp.session.Session session, bc.js
 		for (size_t start = 0; start < token.length;) {
 			immutable nextDot = fp.string.find(token, '.', start);
 			immutable end = nextDot == fp.pointer.notFound ? token.length : nextDot;
-			if (token[start .. end] == wanted && doir.lsp.store.resolve(session, opened.file, from + lexed.start, token[0 .. end]).entity == target.entity) {
+			if (token[start .. end] == wanted && doir.lsp.store.resolve(session, file, from + lexed.start, token[0 .. end]).entity == target.entity) {
 				immutable where = from + lexed.start + start;
-				auto highlight = bc.json.appendObject(highlights);
-				doir.lsp.session.range(session, bc.json.setObject(highlight, "range"), text, where, where + wanted.length);
-				bc.json.set(highlight, "kind", where == declared ? 3 : 2); // Write, Read
+				if (!fp.dynarray.pushBack(occurrences, Occurrence(where, where + wanted.length, where == declared))) return false;
 			}
 			start = end + 1;
 		}
+	}
+	return !session.refused;
+}
+
+/// Answers a `textDocument/documentHighlight` request: every place `occurrencesAt` finds, its own name marked as the write.
+///
+/// Examples:
+/// ---
+/// doir.lsp.session.Fixture fixture;
+/// assert(doir.lsp.session.open(fixture, "x : T = 1\ny : T = x\n"));
+/// scope(exit) doir.lsp.session.free(fixture);
+/// assert(doir.lsp.session.parse(fixture, `{"textDocument":{"uri":"file:///t.doir"},"position":{"line":1,"character":8}}`));
+/// documentHighlight(fixture.session, doir.lsp.session.parameters(fixture), doir.lsp.session.id(fixture));
+/// assert(doir.lsp.session.responds(fixture, `"kind":3},{"range":{"start":{"line":1,"character":8}`));
+/// ---
+package(doir) void documentHighlight(ref doir.lsp.session.Session session, bc.json.Value parameters, bc.json.Value id) {
+	auto opened = doir.lsp.session.documentOf(session, parameters, id);
+	if (opened is null) return;
+	const text = doir.source.textOf(*session.engine, opened.file);
+	fp.dynarray.DynamicArray!Occurrence occurrences;
+	scope(exit) fp.dynarray.free(occurrences);
+	if (!occurrencesAt(session, opened.file, doir.lsp.session.offsetAt(session, parameters["position"], text), occurrences)) return doir.lsp.session.respondError(session, id, -32_603, "out of memory reading the document");
+	if (fp.dynarray.size(occurrences) == 0) return doir.lsp.session.respondNull(session, id);
+	bc.json.Document doc;
+	auto highlights = bc.json.setArray(doir.lsp.session.response(doc, id), "result");
+	foreach (ref occurrence; fp.dynarray.slice(occurrences)) {
+		auto highlight = bc.json.appendObject(highlights);
+		doir.lsp.session.range(session, bc.json.setObject(highlight, "range"), text, occurrence.start, occurrence.end);
+		bc.json.set(highlight, "kind", occurrence.declares ? 3 : 2); // Write, Read
 	}
 	doir.lsp.session.send(session, doc);
 }
