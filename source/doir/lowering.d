@@ -21,6 +21,7 @@ static import doir.core.components.semantics;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
+static import doir.core.host_names;
 static import doir.core.limits;
 static import doir.core.positions;
 static import doir.core.profile;
@@ -43,6 +44,28 @@ enum ulong noRegister = ulong.max;
 
 /// How deep lowering inlines bodies and blocks inside one another before it stops, pending calls that survive inlining (`roadmap.md` Phase 7c).
 enum size_t maxDepth = 64;
+
+/// Maximum number of arguments a lowered call or comptime `HostServices` call may pass.
+enum size_t maxHostArguments = 16;
+
+/// One argument to a `HostServices` hook call emitted for Mizu comptime execution (`H-Hook`).
+struct HostArgument {
+	mixin ecrs.relation.Relates!"type";
+	doir.core.components.semantics.Comptime value; /// Static comptime value when `register == noRegister`.
+	ulong register = noRegister; /// Register holding a dynamic operand, or `noRegister` for a static one.
+	ulong mask = ulong.max; /// Low-bit mask for a dynamic numeric operand.
+	doir.core.components.semantics.ComptimeKind kind; /// Kind of a dynamic operand (`integer`, `float_`, or `entity`).
+}
+
+/// One `HostServices` hook call emitted into comptime Mizu code (`H-Hook`).
+struct HostCallSite {
+	mixin ecrs.relation.Relates!("call", "prototype", "resultType");
+	doir.core.host.Hook hook; /// The `HostServices` function pointer in `doir.core.host.table`.
+	HostArgument[maxHostArguments] arguments; /// Written arguments in parameter order.
+	size_t argumentCount; /// Number of valid entries in `arguments`.
+	bool hasResult; /// True if the hook returns a value written into `out_`.
+	bool entityResult; /// True if the returned value is an `EntityId` rather than raw bits.
+}
 
 /// Which class a register range is.
 enum ClassKind : ubyte {
@@ -118,6 +141,9 @@ struct Lowering {
 	ulong registers; /// How many registers were given out.
 	size_t lines; /// How many of the program's lines were lowered.
 	bool comptime; /// Whether this compiles a comptime evaluation for the comptime host, where a constant meeting runtime code is loaded into a register (`C-Interpret`).
+	ulong hostCallOpcode = noRegister; /// Mizu extension instruction ID for `HostServices` calls in comptime mode (`H-Hook`), or `noRegister`.
+	fp.dynarray.DynamicArray!HostCallSite hostCalls; /// Dynamic `HostServices` calls emitted for the comptime host (`H-Hook`); owned.
+	size_t dynamicDepth; /// Nesting depth inside runtime branches or emitted function bodies.
 	Lowering* outer; /// The lowering the builtins worked on before this comptime one, which they return to after it, borrowed; null for none.
 }
 
@@ -148,6 +174,7 @@ void free(ref Lowering lowering) {
 	fp.dynarray.free(lowering.labels);
 	fp.dynarray.free(lowering.functions);
 	fp.dynarray.free(lowering.calls);
+	fp.dynarray.free(lowering.hostCalls);
 }
 
 /// The register holding `value`'s latest runtime binding, or `noRegister`.
@@ -525,9 +552,14 @@ private Lowered lowerLine(ref Lowering lowering, ref doir.core.evaluation.Evalua
 	if (comptimeCondition) return splice(lowering, evaluation, line, given[0].value.bits ? given[1] : given[2], depth, false, yield);
 	// A loop runs its blocks at run time; one that folds needs a comptime host (B-Loop, roadmap.md Phase 7d).
 	immutable loop = path == "while" || path == "for";
-	if (!runtime && !loop && (doir.core.folding.calleeFlags(evaluation, line) & doir.core.components.ast.Flags.NeverComptime) == 0) return foldLine(lowering, evaluation, line, given[0 .. arguments.length], false);
+	immutable deferHostHook = lowering.comptime && lowering.hostCallOpcode != noRegister && lowering.dynamicDepth > 0 && isEffectfulHook(path);
+	if (!runtime && !loop && !deferHostHook && (doir.core.folding.calleeFlags(evaluation, line) & doir.core.components.ast.Flags.NeverComptime) == 0) return foldLine(lowering, evaluation, line, given[0 .. arguments.length], false);
 	immutable definition = definitionOf(evaluation, callee, lowering.host);
 	if (definition == ecrs.registry.invalidEntity) {
+		if (lowering.comptime && lowering.hostCallOpcode != noRegister) {
+			immutable hook = doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision);
+			if (hook !is null) return emitHostCall(lowering, evaluation, line, callee, hook, given[0 .. arguments.length], depth);
+		}
 		doir.core.evaluation.pending(evaluation, line, "the host target gives this callee no body to lower it with yet (roadmap.md Phase 7c)");
 		return Lowered.pending;
 	}
@@ -536,7 +568,98 @@ private Lowered lowerLine(ref Lowering lowering, ref doir.core.evaluation.Evalua
 }
 
 // The most arguments a lowered call may pass.
-private enum size_t maxArguments = 16;
+private enum size_t maxArguments = maxHostArguments;
+
+// Whether `path` is a side-effecting `HostServices` hook that must run dynamically inside runtime control flow (`H-Hook`).
+private bool isEffectfulHook(const(char)[] path) {
+	return path == "diagnostics.assert"
+		|| path == "meta.types.always_comptime" || path == "meta.types.never_comptime"
+		|| path == "meta.types.union" || path == "meta.types.packed"
+		|| path == "meta.functions.always_inline" || path == "meta.functions.never_inline"
+		|| path == "meta.functions.always_inline_recursively" || path == "pointers.read_only";
+}
+
+// How a Mizu register carries a value across `HostServices`.
+private struct ScalarLayout {
+	doir.core.components.semantics.ComptimeKind kind;
+	ulong mask;
+}
+
+// Describes how a Mizu register carries a value of `type` across `HostServices`; null if it cannot fit in one register.
+private std.typecons.Nullable!ScalarLayout registerValueKind(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type) {
+	if (type == ecrs.registry.invalidEntity) return typeof(return).init;
+	char[128] builtinBuffer;
+	char[256] buffer;
+	if (type == doir.core.resolution.builtinNamed(evaluation, "type")
+		|| doir.core.profile.builtinPath(evaluation, type, builtinBuffer) == "entity"
+		|| doir.core.folding.stdPath(evaluation, type, buffer) == "meta.entity")
+		return typeof(return)(ScalarLayout(doir.core.components.semantics.ComptimeKind.entity, ulong.max));
+	if (doir.core.types.shapeOf(*evaluation.store, type) != doir.core.types.Shape.base) return typeof(return).init;
+	const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*evaluation.store, type);
+	if (definition is null || definition.size == 0 || definition.size > 64) return typeof(return).init;
+	immutable flags = doir.core.types.flagsAt(evaluation, type, doir.core.positions.end);
+	immutable kind = (flags & doir.core.components.ast.Flags.Float) != 0 ? doir.core.components.semantics.ComptimeKind.float_ : doir.core.components.semantics.ComptimeKind.integer;
+	immutable mask = definition.size >= 64 ? ulong.max : (ulong(1) << definition.size) - 1;
+	return typeof(return)(ScalarLayout(kind, mask));
+}
+
+// Emits a Mizu `hostCall` opcode for `HostServices` hook `hook` at `line` (`H-Hook`).
+private Lowered emitHostCall(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, ecrs.registry.EntityId prototype, doir.core.host.Hook hook, const(Binding)[] given, size_t depth) {
+	static immutable string[2] emitterPath = ["mizu", "emit_immediate"];
+	immutable emitImmediate = findPath(evaluation, lowering.host, emitterPath[]);
+	if (emitImmediate == ecrs.registry.invalidEntity) {
+		doir.core.evaluation.pending(evaluation, line, "the host target has no `mizu.emit_immediate` to emit a comptime host hook");
+		return Lowered.pending;
+	}
+	immutable resultType = typeResolved(lowering, evaluation, line);
+	HostCallSite site;
+	site.call = line;
+	site.prototype = prototype;
+	site.resultType = resultType;
+	site.hook = hook;
+	site.argumentCount = given.length;
+	foreach (i, ref bound; given) {
+		if (bound.register == noRegister) {
+			site.arguments[i] = HostArgument([bound.value.entity], bound.value, noRegister, ulong.max, bound.value.kind);
+			continue;
+		}
+		immutable argType = bound.type != ecrs.registry.invalidEntity ? typeResolvedEntity(lowering, bound.type) : typeResolved(lowering, evaluation, bound.entity);
+		immutable layout = registerValueKind(evaluation, argType);
+		if (layout.isNull) {
+			doir.core.evaluation.pending(evaluation, line, "a runtime operand to this HostServices hook is not a scalar or entity the comptime host can marshal");
+			return Lowered.pending;
+		}
+		site.arguments[i] = HostArgument([argType], doir.core.components.semantics.Comptime.init, bound.register, layout.get.mask, layout.get.kind);
+	}
+	ulong destination = 0;
+	immutable voidType = doir.core.resolution.builtinNamed(evaluation, "void");
+	if (resultType != ecrs.registry.invalidEntity && resultType != voidType) {
+		immutable resultLayout = registerValueKind(evaluation, resultType);
+		if (resultLayout.isNull) {
+			doir.core.evaluation.pending(evaluation, line, "this HostServices hook returns a type the comptime host cannot carry in a register");
+			return Lowered.pending;
+		}
+		destination = nextRegister(lowering, evaluation);
+		if (destination == noRegister) return failed(evaluation, line, "REG-Phys: the comptime evaluation has more runtime values than Mizu has registers", "compute fewer values in one comptime call");
+		++lowering.registers;
+		site.hasResult = true;
+		site.entityResult = resultLayout.get.kind == doir.core.components.semantics.ComptimeKind.entity;
+	}
+	immutable siteIndex = fp.dynarray.size(lowering.hostCalls);
+	if (siteIndex > uint.max || !fp.dynarray.pushBack(lowering.hostCalls, site)) return refusedLowering(evaluation);
+	immutable word = doir.core.resolution.builtinNamed(evaluation, "pointer_sized");
+	immutable Binding[3] operands = [
+		Binding([ecrs.registry.invalidEntity, word], doir.core.components.semantics.Comptime([word], lowering.hostCallOpcode, doir.core.components.semantics.ComptimeKind.integer), noRegister),
+		Binding([ecrs.registry.invalidEntity, word], doir.core.components.semantics.Comptime([word], destination, doir.core.components.semantics.ComptimeKind.integer), noRegister),
+		Binding([ecrs.registry.invalidEntity, word], doir.core.components.semantics.Comptime([word], siteIndex, doir.core.components.semantics.ComptimeKind.integer), noRegister),
+	];
+	immutable emitted = inlineBody(lowering, evaluation, line, emitImmediate, operands[], depth);
+	if (emitted != Lowered.done) return emitted;
+	immutable Binding boundLine = site.hasResult
+		? Binding([line, resultType], doir.core.components.semantics.Comptime.init, destination)
+		: Binding([line, resultType], doir.core.components.semantics.Comptime.init, noRegister);
+	return fp.dynarray.pushBack(lowering.bindings, boundLine) ? Lowered.done : refusedLowering(evaluation);
+}
 
 // Folds a comptime line with its arguments' values, a builtin receiving a runtime argument's binding (C-Valid), and binds the line to the value.
 private Lowered foldLine(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, const(Binding)[] given, bool builtin) {
@@ -572,6 +695,8 @@ private Lowered splice(ref Lowering lowering, ref doir.core.evaluation.Evaluatio
 	auto block = chosen.register != noRegister ? null : ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, chosen.value.entity);
 	if (block is null) return failed(evaluation, line, "B-Inline: this splices something that is not a block", "pass a block declared with `: block = { ... }`");
 	Yield inner;
+	if (branch) ++lowering.dynamicDepth;
+	scope(exit) if (branch) --lowering.dynamicDepth;
 	immutable lowered = lowerEntries(lowering, evaluation, fp.dynarray.slice(block.related), depth + 1, false, inner);
 	if (lowered != Lowered.done || !inner.yielded) return lowered;
 	if (!inner.returned) return rebind(lowering, line, inner.value) ? Lowered.done : refusedLowering(evaluation);
@@ -828,6 +953,8 @@ private Lowered emitFunctions(ref Lowering lowering, ref doir.core.evaluation.Ev
 		lowered = bindSpecializationParameters(lowering, evaluation, i);
 		if (lowered != Lowered.done) return lowered;
 		Yield yield;
+		++lowering.dynamicDepth;
+		scope(exit) --lowering.dynamicDepth;
 		lowered = lowerEntries(lowering, evaluation, fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, routine).related), 1, false, yield);
 		if (lowered == Lowered.done && !yield.emitted) lowered = inlineBody(lowering, evaluation, routine, epilogue, frame[], 0);
 		if (lowered != Lowered.done) return lowered;

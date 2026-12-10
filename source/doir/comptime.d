@@ -13,6 +13,7 @@ module doir.comptime;
 
 static import bc.thread;
 static import diagnose;
+static import doir.comptime_hooks;
 static import doir.core.components.ast;
 static import doir.core.components.semantics;
 static import doir.core.diagnostics;
@@ -20,6 +21,8 @@ static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
 static import doir.core.positions;
+static import doir.core.profile;
+static import doir.core.resolution;
 static import doir.core.strings;
 static import doir.core.types;
 static import doir.emission;
@@ -48,6 +51,12 @@ struct Host {
 
 /// How deep evaluations may be compiled inside one another, a comptime call in a body being compiled for another, before the inner one stays pending.
 enum size_t maxNesting = 8;
+
+/// Mizu instruction lookup table for in-process comptime runs, extending Mizu builtins with `doir.comptime_hooks.hostCall` (`H-Hook`).
+alias ComptimeLookup = mizu.lookup.Lookup!(doir.comptime_hooks);
+
+/// Instruction ID of `doir.comptime_hooks.hostCall` inside `ComptimeLookup`.
+enum ulong hostCallId = ComptimeLookup.lookupId(&doir.comptime_hooks.hostCall);
 
 /// How to give a run that does finish more time.
 enum timeoutHint = "if it does finish, give it longer with `--comptime-timeout <seconds>`; unless given, the limit is guessed from the size of the program";
@@ -107,8 +116,8 @@ double guessTimeout(size_t programBytes) {
 /// assert(evaluate(host, evaluation, emission, scratch, call, call, call, call, null, result) == doir.core.host.HookResult.pending, "a call with no number type hands nothing back");
 /// ---
 doir.core.host.HookResult evaluate(ref Host host, ref doir.core.evaluation.Evaluation evaluation, ref doir.emission.Emission emission, ref doir.lowering.Lowering scratch, ecrs.registry.EntityId backend, ecrs.registry.EntityId standard, ecrs.registry.EntityId call, ecrs.registry.EntityId routine, const(doir.core.components.semantics.Comptime)[] values, ref doir.core.components.semantics.Comptime result) {
-	immutable type = numberType(evaluation, call);
-	if (type == ecrs.registry.invalidEntity) return pending(evaluation, call, "the comptime host hands back only a number of at most 64 bits, and this call's type is not one");
+	immutable returnKind = returnKindOf(evaluation, call);
+	if (returnKind.type == ecrs.registry.invalidEntity) return pending(evaluation, call, "the comptime host hands back only a number of at most 64 bits or an entity/type, and this call's type is not one");
 	if (host.nesting >= maxNesting) return pending(evaluation, call, "comptime calls are compiled inside one another deeper than the comptime host goes");
 	immutable code = sectionNamed(evaluation, emission, backend, "code"), stack = sectionNamed(evaluation, emission, backend, "stack");
 	if (code == fp.pointer.notFound || stack == fp.pointer.notFound) return pending(evaluation, call, "the host target has no Mizu `object.code` and `object.stack` sections to compile a comptime call into");
@@ -118,6 +127,7 @@ doir.core.host.HookResult evaluate(ref Host host, ref doir.core.evaluation.Evalu
 	immutable codeStart = mark.ends[code].bytes;
 	immutable reported = fp.dynarray.size(evaluation.diagnostics);
 	doir.lowering.Binding value;
+	scratch.hostCallOpcode = hostCallId;
 	++host.nesting;
 	immutable compiled = doir.lowering.compileCall(scratch, evaluation, call, routine, values, backend, standard, value);
 	--host.nesting;
@@ -132,7 +142,7 @@ doir.core.host.HookResult evaluate(ref Host host, ref doir.core.evaluation.Evalu
 	doir.emission.rewind(emission, mark);
 	if (blob.isNull) return refused(evaluation);
 	scope(exit) fp.dynarray.free(blob.get);
-	auto loaded = mizu.portable_format.fromPortable(fp.dynarray.slice(blob.get));
+	auto loaded = mizu.portable_format.fromPortable!ComptimeLookup(fp.dynarray.slice(blob.get));
 	if (loaded.isNull) return pending(evaluation, call, "Mizu could not load the code the comptime host compiled for this call");
 	scope(exit) fp.dynarray.free(loaded.get.program);
 	auto environment = &loaded.get.environment;
@@ -141,12 +151,23 @@ doir.core.host.HookResult evaluate(ref Host host, ref doir.core.evaluation.Evalu
 	environment.errorHandler = &keepTrap;
 	immutable seconds = host.timeout > 0 ? host.timeout : guessTimeout(host.programBytes);
 	environment.deadline = bc.thread.monotonicNanoseconds() + cast(ulong) (seconds * 1e9);
+	auto context = doir.comptime_hooks.RunContext(&evaluation, call, fp.dynarray.slice(scratch.hostCalls));
+	doir.comptime_hooks.RunContext* previousContext;
+	previousContext = doir.comptime_hooks.pushContext(&context);
+	scope(exit) doir.comptime_hooks.popContext(previousContext);
 	cast(void) mizu.opcode.startFromEnvironment(program, *environment);
 	++host.runs;
+	if (context.hookFailed) return doir.core.host.HookResult.failed;
+	if (context.hookPending) return pending(evaluation, call, "a HostServices hook called during comptime execution is not implemented yet");
 	if (environment.trap.code != mizu.opcode.TrapCode.none) return reportTrap(evaluation, call, environment.trap.code, seconds);
-	result = value.register == doir.lowering.noRegister ? value.value : doir.core.components.semantics.Comptime([type], environment.memory[cast(size_t) value.register], kindOf(evaluation, type));
-	result.entity = type;
-	result.bits &= maskOf(evaluation, type);
+	if (returnKind.isEntity) {
+		immutable entity = value.register == doir.lowering.noRegister ? value.value.entity : cast(ecrs.registry.EntityId) environment.memory[cast(size_t) value.register];
+		result = doir.core.components.semantics.Comptime([entity], 0, doir.core.components.semantics.ComptimeKind.entity);
+		return doir.core.host.HookResult.done;
+	}
+	result = value.register == doir.lowering.noRegister ? value.value : doir.core.components.semantics.Comptime([returnKind.type], environment.memory[cast(size_t) value.register], kindOf(evaluation, returnKind.type));
+	result.entity = returnKind.type;
+	result.bits &= maskOf(evaluation, returnKind.type);
 	return doir.core.host.HookResult.done;
 }
 
@@ -155,15 +176,26 @@ doir.core.host.HookResult evaluate(ref Host host, ref doir.core.evaluation.Evalu
 
 private void keepTrap(ref mizu.opcode.RegistersAndStack, mizu.opcode.Trap) @nogc nothrow {}
 
-// The type `call` declares, through aliases, if it is a base type of 1 to 64 bits; invalid otherwise.
-private ecrs.registry.EntityId numberType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call) {
+// What a comptime call on Mizu may hand back: a 1..64-bit base type, or `type` / `std.meta.entity`.
+private struct ReturnKind {
+	ecrs.registry.EntityId type = ecrs.registry.invalidEntity;
+	bool isEntity;
+}
+
+private ReturnKind returnKindOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call) {
 	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, call);
-	if (declared is null) return ecrs.registry.invalidEntity;
+	if (declared is null) return ReturnKind.init;
 	immutable type = doir.core.types.through(*evaluation.store, declared.type);
-	if (doir.core.types.shapeOf(*evaluation.store, type) != doir.core.types.Shape.base) return ecrs.registry.invalidEntity;
+	char[128] builtinBuffer;
+	char[256] buffer;
+	if (type == doir.core.resolution.builtinNamed(evaluation, "type")
+		|| doir.core.profile.builtinPath(evaluation, type, builtinBuffer) == "entity"
+		|| doir.core.folding.stdPath(evaluation, type, buffer) == "meta.entity")
+		return ReturnKind(type, true);
+	if (doir.core.types.shapeOf(*evaluation.store, type) != doir.core.types.Shape.base) return ReturnKind.init;
 	const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*evaluation.store, type);
-	if (definition is null || definition.size == 0 || definition.size > 64) return ecrs.registry.invalidEntity;
-	return type;
+	if (definition is null || definition.size == 0 || definition.size > 64) return ReturnKind.init;
+	return ReturnKind(type, false);
 }
 
 private doir.core.components.semantics.ComptimeKind kindOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type) {
@@ -200,7 +232,7 @@ private ecrs.registry.EntityId childNamed(ref doir.core.evaluation.Evaluation ev
 // Mizu's portable binary of `code` from `start` on and all of `stack`: header, opcodes, a zero opcode, then the stack's first bytes.
 private std.typecons.Nullable!(fp.dynarray.DynamicArray!ubyte) binaryOf(ref const doir.emission.Section code, size_t start, ref const doir.emission.Section stack) {
 	mizu.serialize.BinaryHeader header;
-	header.tableHash = mizu.lookup.defaultLookup.tableHash;
+	header.tableHash = ComptimeLookup.tableHash;
 	const opcodes = doir.emission.contents(code)[start .. $];
 	const data = doir.emission.contents(stack);
 	fp.dynarray.DynamicArray!ubyte blob;

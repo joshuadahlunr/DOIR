@@ -1415,3 +1415,72 @@ version(unittest) {
 		assert(fp.string.contains(fp.string.slice(build.semantics.evaluation.diagnostics[0].hint), "--comptime-timeout"), "and the hint names the flag");
 	}
 }
+
+@system unittest { // Mizu comptime runs dispatch dynamic HostServices hooks: diagnostics.assert, untaken runtime branches, numeric hooks, and meta.types (H-Hook)
+	enum checkedLoop(string limit) = "u64_pointer : type = std.types.pointer(std.numbers.u64)\nrun : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
+		~ "\tcell : u64_pointer = std.stack.allocate(std.numbers.u64)\n\t_ : std.numbers.u64 = std.pointers.store(cell, n)\n"
+		~ "\tmore : block = {\n\t\tcurrent : std.numbers.u64 = std.pointers.load(cell)\n\t\tlimit : std.numbers.u64 = " ~ limit ~ "\n\t\tgoing : std.u1 = std.integer.is_less(current, limit)\n\t\t_ : _ = std.block_result(going)\n\t}\n"
+		~ "\tstep : block = {\n\t\tcurrent : std.numbers.u64 = std.pointers.load(cell)\n\t\tone : std.numbers.u64 = 1\n\t\tnext : std.numbers.u64 = std.integer.add(current, one)\n"
+		~ "\t\tcap : std.numbers.u64 = 10\n\t\tok : std.u1 = std.integer.is_less_equal(next, cap)\n\t\tmsg : std.c_string = \"loop exceeded bound\"\n\t\t_ : void = std.diagnostics.assert(ok, msg)\n"
+		~ "\t\t_ : std.numbers.u64 = std.pointers.store(cell, next)\n\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
+		~ "\t_ : void = std.while(more, step)\n\tcount : std.numbers.u64 = std.pointers.load(cell)\n"
+		~ "\tfloor : std.numbers.u64 = 3\n\tbest : std.numbers.u64 = std.integer.max(count, floor)\n"
+		~ "\tarr : type = std.types.array(std.u8, best)\n\tbits : std.numbers.u64 = std.types.size_bits(arr)\n"
+		~ "\t_ : _ = std.return(bits)\n}\n"
+		~ "zero : std.numbers.u64 = 0\nr : std.numbers.u64 = run(zero)\n";
+	{
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "p.doir", checkedLoop!"5"), "the passing hook loop opens");
+		assert(evaluate(build) == Outcome.built, "dynamic assert, integer.max, types.array, and size_bits all run through HostServices on Mizu");
+		const value = doir.core.folding.valueOf(build.semantics.evaluation, entry(build, 3));
+		assert(!value.isNull, "the call folds to a comptime value");
+		assert(value.get.bits == 40, "5 bytes is 40 bits");
+		assert(build.comptime.runs == 1, "in one Mizu run");
+	}
+	{
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "p.doir", checkedLoop!"15"), "the failing hook loop opens");
+		assert(evaluate(build) == Outcome.failed, "failing dynamic assert stops the Mizu run");
+		assert(fp.dynarray.size(build.semantics.evaluation.diagnostics) >= 1, "diagnostic was preserved");
+		assert(fp.string.contains(fp.string.slice(build.semantics.evaluation.diagnostics[0].message), "DG-Assert: loop exceeded bound"), "reports exact DG-Assert message");
+	}
+	{
+		// An assertion inside an untaken runtime branch must not fire eagerly during lowering.
+		enum branchAssert(string start) = "u64_pointer : type = std.types.pointer(std.numbers.u64)\ncheck_branch : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
+			~ "\tcell : u64_pointer = std.stack.allocate(std.numbers.u64)\n\t_ : std.numbers.u64 = std.pointers.store(cell, n)\n"
+			~ "\tv : std.numbers.u64 = std.pointers.load(cell)\n\tzero : std.numbers.u64 = 0\n\tnonzero : std.u1 = std.integer.is_not_equal(v, zero)\n"
+			~ "\tbad : block = {\n\t\tno : std.u1 = 0\n\t\tmsg : std.c_string = \"branch taken\"\n\t\t_ : void = std.diagnostics.assert(no, msg)\n\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
+			~ "\tgood : block = {\n\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
+			~ "\t_ : void = std.if(nonzero, bad, good)\n\t_ : _ = std.return(v)\n}\n"
+			~ "input : std.numbers.u64 = " ~ start ~ "\nr : std.numbers.u64 = check_branch(input)\n";
+		Build okBuild;
+		scope(exit) free(okBuild);
+		assert(open(okBuild, Prelude.init, "p.doir", branchAssert!"0"), "untaken branch build opens");
+		assert(evaluate(okBuild) == Outcome.built, "untaken branch assert does not fail");
+		Build badBuild;
+		scope(exit) free(badBuild);
+		assert(open(badBuild, Prelude.init, "p.doir", branchAssert!"1"), "taken branch build opens");
+		assert(evaluate(badBuild) == Outcome.failed, "taken branch assert fails");
+		assert(fp.string.contains(fp.string.slice(badBuild.semantics.evaluation.diagnostics[0].message), "DG-Assert: branch taken"), "taken branch reports DG-Assert");
+	}
+}
+
+@system unittest { // A Mizu comptime function can return a constructed `type` handle directly to the caller (H-Hook)
+	enum source = "u64_pointer : type = std.types.pointer(std.numbers.u64)\nmake_array : (n: std.numbers.u64) -> type = {\n"
+		~ "\tcell : u64_pointer = std.stack.allocate(std.numbers.u64)\n\t_ : std.numbers.u64 = std.pointers.store(cell, n)\n"
+		~ "\tmore : block = {\n\t\tcurrent : std.numbers.u64 = std.pointers.load(cell)\n\t\tlimit : std.numbers.u64 = 6\n\t\tgoing : std.u1 = std.integer.is_less(current, limit)\n\t\t_ : _ = std.block_result(going)\n\t}\n"
+		~ "\tstep : block = {\n\t\tcurrent : std.numbers.u64 = std.pointers.load(cell)\n\t\tone : std.numbers.u64 = 1\n\t\tnext : std.numbers.u64 = std.integer.add(current, one)\n\t\t_ : std.numbers.u64 = std.pointers.store(cell, next)\n\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
+		~ "\t_ : void = std.while(more, step)\n\tcount : std.numbers.u64 = std.pointers.load(cell)\n"
+		~ "\tarr : type = std.types.array(std.u8, count)\n\t_ : _ = std.return(arr)\n}\n"
+		~ "zero : std.numbers.u64 = 0\nT : type = make_array(zero)\nbits : std.numbers.u64 = std.types.size_bits(T)\n";
+	Build build;
+	scope(exit) free(build);
+	assert(open(build, Prelude.init, "p.doir", source), "type-returning comptime build opens");
+	assert(evaluate(build) == Outcome.built, "comptime run returns constructed type");
+	const value = doir.core.folding.valueOf(build.semantics.evaluation, entry(build, 4));
+	assert(!value.isNull, "size_bits folds on the returned type");
+	assert(value.get.bits == 48, "6 bytes is 48 bits");
+	assert(build.comptime.runs == 1, "one Mizu run constructed the type");
+}
