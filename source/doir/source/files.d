@@ -263,11 +263,12 @@ private bool describeFound(ref ecrs.context.Context store, ecrs.registry.EntityI
 		if (from.isNull || to.isNull) return false;
 		auto made = diagnose.Diagnostic.Fix(
 			diagnose.Location(diagnose.LineColumnRange(null, from.get, to.get)),
-			fp.string.joined(fileEntity.from == fileEntity.to ? "Insert `" : "Replace with `", fileEntity.text, "`").get(fp.string.String.init),
+			(fileEntity.title !is null ? fp.string.clone(fileEntity.title) : fp.string.joined(fileEntity.from == fileEntity.to ? "Insert `" : "Replace with `", fileEntity.text, "`")).get(fp.string.String.init),
 			fp.string.joined(fileEntity.spaceBefore ? " " : "", fileEntity.text, fileEntity.spaceAfter ? " " : "").get(fp.string.String.init),
 			fixes.length == 1,
 		);
-		if (made.title.isNull || made.replacement.isNull) {
+		// A removal's replacement is empty, which `joined` returns as null, so only a non-empty one can have been refused.
+		if (made.title.isNull || (made.replacement.isNull && fileEntity.text.length != 0)) {
 			fp.string.free(made.title);
 			fp.string.free(made.replacement);
 			return false;

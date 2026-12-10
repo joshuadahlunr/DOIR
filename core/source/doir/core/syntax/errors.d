@@ -139,6 +139,46 @@ private size_t splitArrowHead(ref const Syntax syntax, const(char)[] source, Syn
 	return next.start;
 }
 
+// Where removing the `;` that `error` finds where a declaration should start begins, with the spaces before it unless they indent it; else `notFound`.
+private size_t strayTerminator(ref const Syntax syntax, const(char)[] source, SyntaxError error) {
+	if (error.kind != SyntaxError.Kind.syntax || error.where != Reading.declaration) return fp.pointer.notFound;
+	immutable token = syntax.tokens[error.token];
+	if (token.kind != doir.core.syntax.lexer.TokenKind.semicolon) return fp.pointer.notFound;
+	size_t from = token.start;
+	while (from > 0 && (source[from - 1] == ' ' || source[from - 1] == '\t')) --from;
+	immutable lineStart = from == 0 || source[from - 1] == '\n' || source[from - 1] == '\r';
+	return lineStart ? token.start : from;
+}
+
+// Whether `error` is at a name followed by `:` where a declaration should have ended, the next declaration written on its line.
+private bool startsNextDeclaration(ref const Syntax syntax, SyntaxError error) {
+	if (error.kind != SyntaxError.Kind.syntax || (error.where != Reading.afterValue && error.where != Reading.afterType)) return false;
+	size_t i = error.token;
+	if (syntax.tokens[i].kind == doir.core.syntax.lexer.TokenKind.keyword) ++i; // `export`, the only keyword before a name
+	while (doir.core.syntax.lexer.isTrivia(syntax.tokens[i].kind)) ++i;
+	if (syntax.tokens[i].kind != doir.core.syntax.lexer.TokenKind.identifier) return false;
+	do ++i;
+	while (doir.core.syntax.lexer.isTrivia(syntax.tokens[i].kind));
+	return syntax.tokens[i].kind == doir.core.syntax.lexer.TokenKind.colon;
+}
+
+// A line break and the most tabs the formatter indents a line with, one per bracket open around it; a fix inserts a prefix.
+private immutable string indentedLineBreak = () {
+	string text = "\n";
+	foreach (_; 0 .. doir.core.limits.maxNesting) text ~= '\t';
+	return text;
+}();
+
+// The line break that puts the declaration at `error` on its own line, with a tab per bracket open before it, as the formatter indents.
+private string lineBreakBefore(ref const Syntax syntax, SyntaxError error) {
+	size_t open = 0;
+	foreach (token; syntax.tokens[0 .. error.token]) {
+		if (token.kind == doir.core.syntax.lexer.TokenKind.leftBrace || token.kind == doir.core.syntax.lexer.TokenKind.leftParen) ++open;
+		else if ((token.kind == doir.core.syntax.lexer.TokenKind.rightBrace || token.kind == doir.core.syntax.lexer.TokenKind.rightParen) && open > 0) --open;
+	}
+	return indentedLineBreak[0 .. 1 + (open < doir.core.limits.maxNesting ? open : doir.core.limits.maxNesting)];
+}
+
 /// Writes the message of `error` in `syntax`, parsed from `source`, to `out_`, a new fp string, or null if allocation fails.
 ///
 /// Params:
@@ -203,6 +243,7 @@ private ContextHint contextHint(ref const Syntax syntax, SyntaxError error) {
 	while (before > 0 && doir.core.syntax.lexer.isTrivia(syntax.tokens[before - 1].kind)) --before;
 	immutable sameLine = before > 0 && syntax.tokens[before - 1].kind != doir.core.syntax.lexer.TokenKind.newline;
 	immutable ended = unexpected == doir.core.syntax.lexer.TokenKind.newline || unexpected == doir.core.syntax.lexer.TokenKind.end || unexpected == doir.core.syntax.lexer.TokenKind.semicolon;
+	if (startsNextDeclaration(syntax, error)) return ContextHint("end the declaration before this one with `;` or a line break");
 	switch (error.where) {
 		case Reading.afterType:
 			immutable missingEquals = startsValue(unexpected) && (error.expected & (1u << doir.core.syntax.lexer.TokenKind.equals)) != 0;
@@ -387,6 +428,7 @@ fp.string.String hint(ref const Syntax syntax, const(char)[] source, SyntaxError
 			if (token.kind == doir.core.syntax.lexer.TokenKind.unterminated) return fp.string.clone(closing[token.attempted] ? closing[token.attempted] : "finish or remove this token").get(fp.string.String.init);
 			if (splitArrowHead(syntax, source, error) != fp.pointer.notFound) return fp.string.clone("remove the space between `-` and `>`").get(fp.string.String.init);
 			if (token.kind == doir.core.syntax.lexer.TokenKind.invalid) return fp.string.clone("remove this character; no token starts with it").get(fp.string.String.init);
+			if (strayTerminator(syntax, source, error) != fp.pointer.notFound) return fp.string.clone("remove this extra `;`").get(fp.string.String.init);
 			if (auto specific = contextHint(syntax, error).text) return fp.string.clone(specific).get(fp.string.String.init);
 			immutable open = opening(syntax, error);
 			if (open != fp.pointer.notFound) return fp.string.joined("insert `", source[open] == '{' ? "}" : ")", "` here to close the `", source[open .. open + 1], "` left open").get(fp.string.String.init);
@@ -402,7 +444,7 @@ fp.string.String hint(ref const Syntax syntax, const(char)[] source, SyntaxError
 
 // Builds an insertion fix for `text` at `at` with DOIR spacing (tight for `,`/`)`, spaced otherwise).
 private doir.core.components.source.SyntaxFix insertion(const(char)[] source, size_t reported, size_t at, string text) {
-	if (text == "," || text == ")")
+	if (text == "," || text == ")" || text == ";")
 		while (at > 0 && (source[at - 1] == ' ' || source[at - 1] == '\t')) --at;
 	immutable before = at > 0 ? source[at - 1] : '\n', after = at < source.length ? source[at] : '\n';
 	immutable bracket = text == "(" || text == ")" || text == "}";
@@ -411,7 +453,7 @@ private doir.core.components.source.SyntaxFix insertion(const(char)[] source, si
 	return doir.core.components.source.SyntaxFix(offset, offset, text, !fp.string.ascii.isWhitespace(before) && !bracket && !separator, !fp.string.ascii.isWhitespace(after) && !bracket);
 }
 
-/// The edits that `hint` states exactly for `error` in `syntax`, parsed from `source`: each token in backquotes it offers to insert, and a split arrow written together.
+/// The edits that `hint` states exactly for `error` in `syntax`, parsed from `source`: each token in backquotes it offers to insert, a split arrow written together, a stray `;` removed, and `;` or a line break between two declarations on one line.
 /// A hint that needs the author to choose, such as "insert a type here", offers none.
 ///
 /// Params:
@@ -446,6 +488,20 @@ doir.core.components.source.SyntaxFixes fixes(ref const Syntax syntax, const(cha
 	if (token.kind == doir.core.syntax.lexer.TokenKind.unterminated || token.kind == doir.core.syntax.lexer.TokenKind.invalid) {
 		immutable head = splitArrowHead(syntax, source, error);
 		if (head != fp.pointer.notFound) out_.items[out_.length++] = doir.core.components.source.SyntaxFix(cast(int) (token.start - error.at), cast(int) (head + 1 - error.at), "->");
+		return out_;
+	}
+	immutable stray = strayTerminator(syntax, source, error);
+	if (stray != fp.pointer.notFound) {
+		out_.items[out_.length++] = doir.core.components.source.SyntaxFix(cast(int) (stray - error.at), cast(int) (token.start + 1 - error.at), "", title: "Remove `;`");
+		return out_;
+	}
+	if (startsNextDeclaration(syntax, error)) {
+		size_t end = token.start;
+		while (end > 0 && (source[end - 1] == ' ' || source[end - 1] == '\t')) --end;
+		// Both replace the spaces between the two declarations.
+		immutable from = cast(int) (end - error.at), to = cast(int) (token.start - error.at);
+		out_.items[out_.length++] = doir.core.components.source.SyntaxFix(from, to, ";", spaceAfter: true);
+		out_.items[out_.length++] = doir.core.components.source.SyntaxFix(from, to, lineBreakBefore(syntax, error), title: "Insert a line break");
 		return out_;
 	}
 	if (auto inserted = contextHint(syntax, error).inserted) {
@@ -509,6 +565,8 @@ fp.string.String explain(ref const Syntax syntax, const(char)[] source, SyntaxEr
 	immutable token = syntax.tokens[error.token];
 	if (token.kind == doir.core.syntax.lexer.TokenKind.unterminated) return fp.string.clone("Everything from where it starts to the end of the file was read as part of it, so errors reported after it may go away once it is closed.").get(fp.string.String.init);
 	if (splitArrowHead(syntax, source, error) != fp.pointer.notFound) return fp.string.clone("An arrow is the two characters `->` written together, as in `(a: std.u8) -> std.u8`. With a space between them, DOIR reads `-` and `>` as two characters, and neither means anything alone.").get(fp.string.String.init);
+	if (startsNextDeclaration(syntax, error)) return fp.string.clone("A declaration ends at the end of its line or at `;`, so the next one cannot start on the same line until something ends this one, as in `a : std.u8 = 1; b : std.u8 = 2`.").get(fp.string.String.init);
+	if (strayTerminator(syntax, source, error) != fp.pointer.notFound) return fp.string.clone("A declaration ends at the first `;` or line break after it, so a second `;` has no declaration to end. One is enough, as in `count : std.u8 = 5;`, and none is needed at the end of a line.").get(fp.string.String.init);
 	if (token.kind == doir.core.syntax.lexer.TokenKind.invalid) return fp.string.clone("DOIR code is made of names, constants, comments and the punctuation `:`, `=`, `,`, `(`, `)`, `{`, `}`, `->` and `;`. A stray character is often left over from another language or from pasted text.").get(fp.string.String.init);
 	final switch (error.where) {
 		case Reading.declaration, Reading.colon, Reading.type, Reading.afterType, Reading.value, Reading.afterValue:

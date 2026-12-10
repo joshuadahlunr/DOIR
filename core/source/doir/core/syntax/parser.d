@@ -1482,6 +1482,60 @@ version(unittest) {
 
 	assert(fixed("allocate_t : type = (T: type) - > T\n", "allocate_t : type = (T: type) -> T\n"), "fixed(\"allocate_t : type = (T: type) - > T\\n\", \"allocate_...");
 
+	// Two declarations on one line are parted by `;` or by a line break indented as the formatter would.
+	static bool parted(string source, string withSemicolon, string withLineBreak) {
+		Syntax syntax;
+		scope(exit) free(syntax);
+		cast(void) skim(source, syntax);
+		const offered = fixes(syntax, source, syntax.errors[0]);
+		if (offered.length != 2) return false;
+		foreach (i, expected; [withSemicolon, withLineBreak]) {
+			const fixItem = offered.items[i];
+			immutable from = syntax.errors[0].at + fixItem.from, to = syntax.errors[0].at + fixItem.to;
+			auto applied = fp.string.joined(source[0 .. from], fixItem.spaceBefore ? " " : "", fixItem.text, fixItem.spaceAfter ? " " : "", source[to .. $]).get(fp.string.String.init);
+			scope(exit) fp.string.free(applied);
+			if (fp.string.slice(applied) != expected) return false;
+		}
+		return offered.items[1].title == "Insert a line break";
+	}
+	assert(parted("true_constant : std.u1 = 1false_constant : std.u1 = 0\n", "true_constant : std.u1 = 1; false_constant : std.u1 = 0\n", "true_constant : std.u1 = 1\nfalse_constant : std.u1 = 0\n"), "a value run into the next name");
+	assert(parted("a : T = x  b : T = 0\n", "a : T = x; b : T = 0\n", "a : T = x\nb : T = 0\n"), "a named value and spaces before the next declaration");
+	assert(parted("a : T b : T = 0\n", "a : T; b : T = 0\n", "a : T\nb : T = 0\n"), "a declaration without a value");
+	assert(parted("a : T = 1 export b : T = 0\n", "a : T = 1; export b : T = 0\n", "a : T = 1\nexport b : T = 0\n"), "an exported declaration");
+	assert(parted("n : namespace = {\n\ta : T = 1 b : T = 0\n}\n", "n : namespace = {\n\ta : T = 1; b : T = 0\n}\n", "n : namespace = {\n\ta : T = 1\n\tb : T = 0\n}\n"), "a line break in a block is indented");
+	{
+		Syntax missing;
+		scope(exit) free(missing);
+		immutable valued = "a : T 5\n";
+		cast(void) skim(valued, missing);
+		auto said = hint(missing, valued, missing.errors[0]);
+		scope(exit) fp.string.free(said);
+		assert(fp.string.slice(said) == "insert `=` here", "a value with no `:` after it still misses its `=`");
+	}
+
+	// A stray `;` is removed with the spaces before it on its line, unless they indent it.
+	assert(fixed("x : std.numbers.u64 = 5;;\n", "x : std.numbers.u64 = 5;\n"), "a doubled `;` loses its second");
+	assert(fixed("x : T = 5; \t;\ny : T = 6\n", "x : T = 5;\ny : T = 6\n"), "a spaced second `;` goes with its spaces");
+	assert(fixed("x : T = 5\n\t;\n", "x : T = 5\n\t\n"), "an indented stray `;` keeps its indent");
+	assert(fixed(";x : T = 5\n", "x : T = 5\n"), "a `;` opening the file goes");
+	assert(fixed("b : block = { x : T = 5;; }\n", "b : block = { x : T = 5; }\n"), "a doubled `;` in a block loses its second");
+	{
+		Syntax doubled;
+		scope(exit) free(doubled);
+		immutable tripled = "x : T = 5;;;\n";
+		assert(skim(tripled, doubled), "skim(tripled, doubled)");
+		assert(fp.dynarray.size(doubled.errors) == 2, "each extra `;` is its own error");
+		foreach (i; 0 .. 2) {
+			auto said = hint(doubled, tripled, doubled.errors[i]);
+			scope(exit) fp.string.free(said);
+			assert(fp.string.slice(said) == "remove this extra `;`", "a stray `;` is hinted away");
+			const offered = fixes(doubled, tripled, doubled.errors[i]);
+			assert(offered.length == 1, "a stray `;` offers one fix");
+			assert(offered.items[0].title == "Remove `;`", "the fix says it removes the `;`");
+			assert(offered.items[0].text.length == 0, "the fix writes nothing in its place");
+		}
+	}
+
 	assert(fixes(lexed, lexical, lexed.errors[0]).length == 0, "fixes(lexed, lexical, lexed.errors[0]).length == 0");
 	assert(fixes(fourthSyntax, foreign, fourthSyntax.errors[1]).length == 0, "fixes(g, foreign, g.errors[1]).length == 0");
 	assert(fixes(fifthSyntax, fp.string.slice(deep), fifthSyntax.errors[0]).length == 0, "fixes(h, fp.string.slice(deep), h.errors[0]).length == 0");

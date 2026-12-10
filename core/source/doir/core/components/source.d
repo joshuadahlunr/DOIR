@@ -49,6 +49,7 @@ struct SyntaxFix {
 	string text; /// What is written there, without the spaces; a view of the parser's tables, so it needs no freeing.
 	bool spaceBefore; /// Whether a space goes before `text`, as in `x : T = {`.
 	bool spaceAfter; /// Whether a space goes after `text`.
+	string title; /// What an editor's menu calls the edit, as "Remove `;`", when `text` cannot say it; null to name `text`; a view of the parser's tables.
 }
 
 /// The most fixes one syntax error offers: one per token its hint lists.

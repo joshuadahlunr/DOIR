@@ -638,9 +638,10 @@ int run(fp.io.Descriptor input, fp.io.Descriptor output, const(char)[] prelude =
 }
 
 @system unittest { // a syntax error's fixes go out in its diagnostic's `data`, for `codeAction` to read back; a diagnostic without fixes has no `data`
-	static immutable string[2][2] published = [
+	static immutable string[2][3] published = [
 		["f : (a: T\n", `"data":{"fixes":[{"title":"Insert ` ~ "`)`" ~ `","isPreferred":true,"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":0}},"newText":")"}]}`],
 		["x : T = \n", `"message":"syntax error, the file ends where the value after ` ~ "`=`" ~ ` should be`],
+		["f : T = 5;;\n", `"data":{"fixes":[{"title":"Remove ` ~ "`;`" ~ `","isPreferred":true,"range":{"start":{"line":0,"character":10},"end":{"line":0,"character":11}},"newText":""}]}`], // a removal's empty replacement is not a refusal
 	];
 	foreach (pair; published) {
 		doir.lsp.session.Fixture fileEntity;
