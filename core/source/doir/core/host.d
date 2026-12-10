@@ -409,7 +409,7 @@ static immutable Entry[] entries = [
 	Entry("meta.types.size_bits", &askHook!(Query.size)), Entry("meta.types.align_bits", &askHook!(Query.alignment)), Entry("meta.types.stride_bits", &askHook!(Query.stride)),
 	Entry("meta.types.is_same_type", &isSameType), Entry("meta.types.is_pointer", &askHook!(Query.isPointer)), Entry("meta.types.is_array", &askHook!(Query.isArray)), Entry("meta.types.has_fields", &askHook!(Query.hasFields)),
 	Entry("meta.types.is_union", &askHook!(Query.isUnion)), Entry("meta.types.is_packed", &askHook!(Query.isPacked)), Entry("meta.types.pointed_to_type", &askHook!(Query.pointee)), Entry("meta.types.element", &askHook!(Query.pointee)),
-	Entry("meta.types.array_length", &askHook!(Query.length)), Entry("meta.types.field_count", &askHook!(Query.fieldCount)), Entry("meta.types.field_offset_bits", &fieldOffset),
+	Entry("meta.types.array_size", &askHook!(Query.length)), Entry("meta.types.field_count", &askHook!(Query.fieldCount)), Entry("meta.types.field_offset_bits", &fieldOffset),
 	Entry("meta.numbers.is_integer", &askHook!(Query.isInteger)), Entry("meta.numbers.is_float", &askHook!(Query.isFloat)), Entry("meta.numbers.is_signed", &askHook!(Query.isSigned)), Entry("meta.numbers.is_unsigned", &askHook!(Query.isUnsigned)),
 	Entry("meta.functions.always_inline", &modifyHook!(doir.core.components.ast.Flags.Inline)),
 	Entry("meta.functions.never_inline", &modifyHook!(doir.core.components.ast.Flags.NeverInline)),

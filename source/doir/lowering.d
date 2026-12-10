@@ -538,37 +538,68 @@ private Lowered lowerLine(ref Lowering lowering, ref doir.core.evaluation.Evalua
 	const path = doir.core.folding.stdPath(evaluation, callee, buffer);
 	char[128] builtinBuffer;
 	if (doir.core.profile.builtinPath(evaluation, callee, builtinBuffer).length != 0) return foldLine(lowering, evaluation, line, given[0 .. arguments.length], true);
-	if (path == "return" || path == "block_result") {
-		yield.yielded = true;
-		yield.returned = path == "return";
-		if (arguments.length == 1) yield.value = given[0];
-		// The emitted function's own return jumps back where it is (WF-Term).
-		if (!yield.returned || lowering.emitting == ecrs.registry.invalidEntity || enclosingFunction(evaluation, line) != lowering.emitting) return Lowered.done;
-		yield.emitted = true;
-		return emitReturn(lowering, evaluation, line, yield.value, arguments.length == 1, depth);
-	}
+	if (path == "return" || path == "block_result") return lowerTerminator(lowering, evaluation, line, path == "return", given[0 .. arguments.length], depth, yield);
 	if (path == "run_block" && arguments.length == 1) return splice(lowering, evaluation, line, given[0], depth, machine, yield);
-	immutable comptimeCondition = path == "if" && arguments.length == 3 && given[0].register == noRegister && given[0].value.kind == doir.core.components.semantics.ComptimeKind.integer;
-	if (comptimeCondition) return splice(lowering, evaluation, line, given[0].value.bits ? given[1] : given[2], depth, false, yield);
-	// A loop runs its blocks at run time; one that folds needs a comptime host (B-Loop, roadmap.md Phase 7d).
-	immutable loop = path == "while" || path == "for";
-	immutable deferHostHook = lowering.comptime && lowering.hostCallOpcode != noRegister && lowering.dynamicDepth > 0 && isEffectfulHook(path);
-	if (!runtime && !loop && !deferHostHook && (doir.core.folding.calleeFlags(evaluation, line) & doir.core.components.ast.Flags.NeverComptime) == 0) return foldLine(lowering, evaluation, line, given[0 .. arguments.length], false);
-	immutable definition = definitionOf(evaluation, callee, lowering.host);
-	if (definition == ecrs.registry.invalidEntity) {
-		if (lowering.comptime && lowering.hostCallOpcode != noRegister) {
-			immutable hook = doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision);
-			if (hook !is null) return emitHostCall(lowering, evaluation, line, callee, hook, given[0 .. arguments.length], depth);
-		}
-		doir.core.evaluation.pending(evaluation, line, "the host target gives this callee no body to lower it with yet (roadmap.md Phase 7c)");
-		return Lowered.pending;
+	if (path == "comptime_to_runtime" && arguments.length == 1) {
+		immutable checked = checkToRuntime(lowering, evaluation, line, given[0]);
+		if (checked != Lowered.done) return checked;
+		if (lowering.comptime && given[0].register != noRegister) return rebind(lowering, line, given[0]) ? Lowered.done : refusedLowering(evaluation);
 	}
+	if (isComptimeIf(path, given[0 .. arguments.length])) return splice(lowering, evaluation, line, given[0].value.bits ? given[1] : given[2], depth, false, yield);
+	if (shouldFoldLine(lowering, evaluation, line, path, runtime)) return foldLine(lowering, evaluation, line, given[0 .. arguments.length], false);
+	immutable definition = definitionOf(evaluation, callee, lowering.host);
+	if (definition == ecrs.registry.invalidEntity) return lowerPrototype(lowering, evaluation, line, callee, path, given[0 .. arguments.length], depth);
 	if (survives(lowering, evaluation, definition, given[0 .. arguments.length])) return emitCall(lowering, evaluation, line, definition, given[0 .. arguments.length], depth);
 	return inlineBody(lowering, evaluation, line, definition, given[0 .. arguments.length], depth);
 }
 
+// Handles `std.return` and `std.block_result` at `line`, emitting a return when ending the active emitted function (`WF-Term`).
+private Lowered lowerTerminator(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, bool returned, const(Binding)[] given, size_t depth, ref Yield yield) {
+	yield.yielded = true;
+	yield.returned = returned;
+	if (given.length == 1) yield.value = given[0];
+	if (!yield.returned || lowering.emitting == ecrs.registry.invalidEntity || enclosingFunction(evaluation, line) != lowering.emitting) return Lowered.done;
+	yield.emitted = true;
+	return emitReturn(lowering, evaluation, line, yield.value, given.length == 1, depth);
+}
+
+// Whether `line` is a `std.if` whose condition is already a comptime integer (`C-Splice`).
+private bool isComptimeIf(const(char)[] path, const(Binding)[] given) {
+	return path == "if" && given.length == 3 && given[0].register == noRegister && given[0].value.kind == doir.core.components.semantics.ComptimeKind.integer;
+}
+
+// Whether `line` should fold at comptime rather than lower to machine code (`C-Call`, `B-Loop`, `H-Hook`).
+private bool shouldFoldLine(ref const Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, const(char)[] path, bool runtime) {
+	if (runtime || path == "while" || path == "for") return false;
+	if (lowering.comptime && lowering.hostCallOpcode != noRegister && lowering.dynamicDepth > 0 && isEffectfulHook(path)) return false;
+	return (doir.core.folding.calleeFlags(evaluation, line) & doir.core.components.ast.Flags.NeverComptime) == 0;
+}
+
+// Lowers a bodyless prototype at `line`: dispatches a `HostServices` hook on Mizu in comptime mode (`H-Hook`), else leaves the line pending.
+private Lowered lowerPrototype(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(Binding)[] given, size_t depth) {
+	if (lowering.comptime && lowering.hostCallOpcode != noRegister) {
+		immutable hook = doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision);
+		if (hook !is null) return emitHostCall(lowering, evaluation, line, callee, hook, given, depth);
+	}
+	doir.core.evaluation.pending(evaluation, line, "the host target gives this callee no body to lower it with yet (roadmap.md Phase 7c)");
+	return Lowered.pending;
+}
+
 // The most arguments a lowered call may pass.
 private enum size_t maxArguments = maxHostArguments;
+
+// Rejects `std.comptime_to_runtime` on an already-runtime value (`C-ToRuntime`), a function (`C-FnType`), or an always-comptime type (`C-Type`).
+private Lowered checkToRuntime(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, ref const Binding operand) {
+	if (!lowering.comptime && operand.register != noRegister)
+		return failed(evaluation, line, "C-ToRuntime: this value is already runtime, so `std.comptime_to_runtime` cannot convert it", "pass a comptime value to `std.comptime_to_runtime`, or use this runtime binding directly");
+	immutable type = typeResolved(lowering, evaluation, line);
+	if (type == ecrs.registry.invalidEntity) return Lowered.done;
+	if (doir.core.types.shapeOf(*evaluation.store, type) == doir.core.types.Shape.function_)
+		return failed(evaluation, line, "C-FnType: a function is a comptime binding with no runtime form", "convert its address with `std.functions.address` instead");
+	if ((doir.core.types.flagsAt(evaluation, type, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0)
+		return failed(evaluation, line, "C-Type: a value of an always-comptime type has no runtime form", "keep this value at comptime instead of calling `std.comptime_to_runtime`");
+	return Lowered.done;
+}
 
 // Whether `path` is a side-effecting `HostServices` hook that must run dynamically inside runtime control flow (`H-Hook`).
 private bool isEffectfulHook(const(char)[] path) {
@@ -916,7 +947,7 @@ private Lowered emitCall(ref Lowering lowering, ref doir.core.evaluation.Evaluat
 private Lowered emitReturn(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, ref const Binding value, bool hasValue, size_t depth) {
 	immutable routine = lowering.emitting;
 	immutable nothing = !hasValue || (value.register == noRegister && value.value.kind == doir.core.components.semantics.ComptimeKind.none);
-	if (!nothing && value.register == noRegister && !lowering.comptime) return failed(evaluation, line, "WF-ToRuntime: an emitted function returns a runtime value, and this is a constant", "convert it with `std.comptime_to_runtime` first");
+	if (!nothing && value.register == noRegister && !lowering.comptime) return failed(evaluation, line, "C-Term: an emitted function returns a runtime value, and this is a constant (WF-ToRuntime)", "convert it with `std.comptime_to_runtime` first");
 	immutable hook = hookNamed(lowering, evaluation, nothing ? "epilogue" : "emit_return");
 	if (hook == ecrs.registry.invalidEntity) return failed(evaluation, line, "T-Sig: the host target has no `compiler_impl.emit_return` or `epilogue`, so a function that survives inlining cannot return", "give the machine its calling-convention hooks");
 	if (nothing) {

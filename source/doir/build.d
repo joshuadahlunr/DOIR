@@ -1484,3 +1484,36 @@ version(unittest) {
 	assert(value.get.bits == 48, "6 bytes is 48 bits");
 	assert(build.comptime.runs == 1, "one Mizu run constructed the type");
 }
+
+@system unittest { // std.types.array_size folds; comptime_to_runtime rejects functions (C-FnType) and runtime values (C-ToRuntime); emitted constant return is C-Term
+	{
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "p.doir", "count : std.pointer_sized = 6\narr : type = std.types.array(std.u8, count)\nlen : std.pointer_sized = std.types.array_size(arr)\n"), "array_size build opens");
+		assert(evaluate(build) == Outcome.built, "std.types.array_size folds cleanly");
+		const value = doir.core.folding.valueOf(build.semantics.evaluation, entry(build, 2));
+		assert(!value.isNull, "array_size produced a comptime value");
+		assert(value.get.bits == 6, "array_size returns element count");
+	}
+	{
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "p.doir", "g : (v: std.u8) -> std.u8 = {\n\t_ : _ = std.return(v)\n}\nunary_t : type = (v: std.u8) -> std.u8\nf : (v: std.u8) -> std.u8 = {\n\th : unary_t = std.comptime_to_runtime(g)\n\t_ : _ = std.return(v)\n}\nseed : std.u8 = 7\nx : std.u8 = std.comptime_to_runtime(seed)\nr : std.u8 = f(x)\n_ : _ = std.halt()\n"), "C-FnType build opens");
+		assert(evaluate(build) == Outcome.failed, "comptime_to_runtime on a function fails");
+		assert(fp.string.startsWith(fp.string.slice(build.semantics.evaluation.diagnostics[0].message), "C-FnType:"), "reports C-FnType rather than O-Bits");
+	}
+	{
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "p.doir", "f : (v: std.u8) -> std.u8 = {\n\tagain : std.u8 = std.comptime_to_runtime(v)\n\t_ : _ = std.return(again)\n}\nseed : std.u8 = 7\nx : std.u8 = std.comptime_to_runtime(seed)\nr : std.u8 = f(x)\n_ : _ = std.halt()\n"), "C-ToRuntime build opens");
+		assert(evaluate(build) == Outcome.failed, "comptime_to_runtime on a runtime value fails");
+		assert(fp.string.startsWith(fp.string.slice(build.semantics.evaluation.diagnostics[0].message), "C-ToRuntime:"), "reports C-ToRuntime rather than O-Bits");
+	}
+	{
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "p.doir", "f : (v: std.u8) -> std.u8 = {\n\tone : std.u8 = 1\n\t_ : _ = std.return(one)\n}\nseed : std.u8 = 7\nx : std.u8 = std.comptime_to_runtime(seed)\nr : std.u8 = f(x)\n_ : _ = std.halt()\n"), "C-Term build opens");
+		assert(evaluate(build) == Outcome.failed, "emitted return of constant fails");
+		assert(fp.string.startsWith(fp.string.slice(build.semantics.evaluation.diagnostics[0].message), "C-Term:"), "reports C-Term");
+	}
+}

@@ -51,7 +51,7 @@ host_services : namespace = {
 			is_packed : (e: compiler.entity) -> std.u1
 			pointed_to_type : (e: compiler.entity) -> compiler.entity
 			element : (e: compiler.entity) -> compiler.entity
-			array_length : (e: compiler.entity) -> std.pointer_sized
+			array_size : (e: compiler.entity) -> std.pointer_sized
 			field_count : (e: compiler.entity) -> std.pointer_sized
 			field : (e: compiler.entity, index: std.pointer_sized) -> compiler.entity
 			field_type : (e: compiler.entity, index: std.pointer_sized) -> compiler.entity

@@ -51,7 +51,7 @@ static immutable string[] hookNames = [
 	"meta.types.is_packed",
 	"meta.types.pointed_to_type",
 	"meta.types.element",
-	"meta.types.array_length",
+	"meta.types.array_size",
 	"meta.types.field_count",
 	"meta.types.field",
 	"meta.types.field_type",

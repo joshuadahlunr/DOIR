@@ -752,6 +752,7 @@ private bool resolveCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	auto store = evaluation.store;
 	auto callee = resolveName(evaluation, entity, entity, ecrs.context.getComponent!(doir.core.components.ast.LookupCall)(*store, entity).name, log);
 	bool resolved = callee.outcome != Outcome.failed;
+	bool allFound = callee.outcome == Outcome.found;
 	auto inputs = doir.core.components.ast.FunctionInputs();
 	bool owned = true;
 	scope(exit) if (owned) inputs.finalize();
@@ -759,12 +760,20 @@ private bool resolveCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 		foreach (name; fp.dynarray.slice(written.names)) {
 			auto argument = resolveName(evaluation, entity, entity, name, log);
 			resolved = argument.outcome != Outcome.failed && resolved;
-			if (argument.outcome == Outcome.found && !fp.dynarray.pushBack(inputs.related, argument.entity)) {
+			if (argument.outcome != Outcome.found) {
+				allFound = false;
+				continue;
+			}
+			if (!fp.dynarray.pushBack(inputs.related, argument.entity)) {
 				evaluation.refused = true;
 				return false;
 			}
 		}
-	if (!resolved || callee.outcome != Outcome.found || ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(*store, entity)) return resolved;
+	if (!resolved || !allFound || ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(*store, entity)) {
+		if (resolved && !allFound && !ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(*store, entity))
+			doir.core.evaluation.pending(evaluation, entity, "a call names something an import may declare");
+		return resolved;
+	}
 	if (ecrs.context.setComponent!(doir.core.components.ast.Call)(*store, entity, doir.core.components.ast.Call([callee.entity])) && ecrs.context.setComponent!(doir.core.components.ast.FunctionInputs)(*store, entity, inputs)
 		&& doir.core.evaluation.wrote!(doir.core.components.ast.Call)(evaluation, entity) && doir.core.evaluation.wroteWhen!(doir.core.components.ast.FunctionInputs, doir.core.components.ast.LookupCall)(evaluation, entity)) {
 		owned = false;
@@ -1116,4 +1125,15 @@ version(unittest) {
 	assert(fp.string.slice(diagnostics.hint) == selfHint, "fp.string.slice(d.hint) == selfHint");
 	assert(diagnostics.subject == at(fixture, fixture.root, 2), "d.subject == at(f, f.root, 2)");
 
+}
+
+@system unittest { // a call whose argument is pending on an unimplemented import writes no partial Call/FunctionInputs
+	Fixture fixture;
+	setUp(fixture, "std : namespace = {\n\timport : (path: T) -> T\n\tuse : (a: T, b: T) -> T\n}\nT : type = {}\n_ : T = std.import(T)\nr : T = std.use(T, from_import)\n");
+	scope(exit) tearDown(fixture);
+	immutable call = at(fixture, fixture.root, 3);
+	assert(resolveDeclaration(fixture.evaluation, call, null), "pending import argument does not fail resolution");
+	assert(!ecrs.context.hasComponent!(doir.core.components.ast.Call)(fixture.store, call), "no partial Call written when an argument is pending");
+	assert(!ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(fixture.store, call), "no truncated FunctionInputs written when an argument is pending");
+	assert(fixture.evaluation.pendingAt == call, "call is recorded as pending on the import");
 }

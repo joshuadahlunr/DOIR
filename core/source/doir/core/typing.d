@@ -336,6 +336,34 @@ private Typed bindResult(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	return Typed.failed;
 }
 
+// Whether `entity` is declared directly inside `std` as `name`, such as `std.comptime_to_runtime`.
+private bool isStdMember(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, const(char)[] name) {
+	auto store = evaluation.store;
+	auto spelled = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, entity);
+	auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, entity);
+	if (spelled is null || parent is null || doir.core.strings.text(*evaluation.strings, spelled.value) != name) return false;
+	auto top = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, parent.parent);
+	if (top is null || doir.core.strings.text(*evaluation.strings, top.value) != "std") return false;
+	auto root = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, parent.parent);
+	return root !is null && doir.core.evaluation.levelOf(evaluation, root.parent) != fp.pointer.notFound;
+}
+
+// Rejects `std.comptime_to_runtime` on a function (`C-FnType`) or an always-comptime type (`C-Type`).
+private Typed checkToRuntime(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId callee, const(ecrs.registry.EntityId)[] arguments) {
+	if (arguments.length != 1 || !isStdMember(evaluation, callee, "comptime_to_runtime")) return Typed.typed;
+	immutable valueType = typeOf(evaluation, arguments[0]);
+	if (valueType == ecrs.registry.invalidEntity) return Typed.typed;
+	if (doir.core.types.shapeOf(*evaluation.store, valueType) == doir.core.types.Shape.function_) {
+		cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "C-FnType: a function is a comptime binding with no runtime form", "convert its address with `std.functions.address` instead"); // a refusal sets `refused`
+		return Typed.failed;
+	}
+	if ((doir.core.types.flagsAt(evaluation, valueType, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0) {
+		cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "C-Type: a value of an always-comptime type has no runtime form", "keep this value at comptime instead of calling `std.comptime_to_runtime`"); // a refusal sets `refused`
+		return Typed.failed;
+	}
+	return Typed.typed;
+}
+
 // Whether `e` is the function std's namespace `space` declares as `name`, such as `types.pointer`.
 private bool isStd(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, const(char)[] space, const(char)[] name) {
 	auto store = evaluation.store;
@@ -469,7 +497,7 @@ private Typed typeFunctionCall(ref doir.core.evaluation.Evaluation evaluation, e
 			reportUnsolved(evaluation, call, callee, parameter);
 			return Typed.failed;
 		}
-	return Typed.typed;
+	return checkToRuntime(evaluation, call, callee, arguments[0 .. count]);
 }
 
 // Types the construction of aggregate `type` from the call's arguments, one per field in order, or one for a union's first (TF-Construct).
