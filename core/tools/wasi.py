@@ -96,10 +96,10 @@ def build(threads):
 	os.makedirs(out, exist_ok=True)
 	if threads:
 		check_thread_locals()
-	# Debug, like `dub test`, so the simulated-failure tests run too.
-	# `bc.platform` turns threads on exactly when the target has atomics.
-	features = ['-mattr=+atomics,+bulk-memory'] if threads else []
-	compile = [compiler, '-mtriple=wasm32-unknown-wasi', *features, '-betterC', '-checkaction=C', '-unittest', '-d-debug',
+	# Debug and optimized, like dub.json's `unittest` build type; Mizu dispatch needs tail calls on wasm.
+	# `bc.platform` turns threads on exactly when the target has atomics, and `mizu.config` follows it.
+	features = '+tail-call,+atomics,+bulk-memory' if threads else '+tail-call'
+	compile = [compiler, '-mtriple=wasm32-unknown-wasi', '-mattr=' + features, '-betterC', '-checkaction=C', '-unittest', '-d-debug', '-O',
 		*('-I' + path for path in import_paths), '-od=' + out, *sources]
 	# The long-double archive replaces libc's printf, so it must come first; D's `real` is a 128-bit long double here.
 	link_arguments = [os.path.join(libs, 'crt1-command.o'), '-L' + libs, '-lc-printscan-long-double', '-lc', builtins, '-z', f'stack-size={stack_size}']

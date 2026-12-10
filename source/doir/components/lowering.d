@@ -13,6 +13,7 @@
 module doir.components.lowering;
 
 static import doir.components.query;
+public import doir.core.components.lowering : findPerTarget, isPerTarget, perTargetComponent, PhysicalReg, VirtualReg;
 static import doir.core.logs;
 static import doir.core.positions;
 static import doir.engine.logs;
@@ -37,78 +38,8 @@ struct Lowered {
 	mixin doir.core.logs.Log!(ecrs.relation.Relation!1);
 }
 
-/// A binding's internal virtual register for one target (`REG-Virt`).
-struct VirtualReg {
-	uint id; /// The `VRegId`.
-}
-
-/// A binding's assigned hardware register or spill slot for one target (`REG-Phys`).
-struct PhysicalReg {
-	/// Which of the two the binding was given.
-	enum Kind : ubyte { register, spill }
-
-	uint value; /// The `PRegId`, or the spill slot's offset.
-	Kind kind = Kind.register; /// A register or a spill slot.
-}
-
 
 // --- per-target components ---------------------------------------------------
-
-private enum isPerTarget(C) = is(C == VirtualReg) || is(C == PhysicalReg);
-
-/// The libECRS component id of per-target component `C` (`VirtualReg_τ` or `PhysicalReg_τ`) for target index `target`, registered on first use.
-/// Returns `fp.pointer.notFound` if the registration was refused; no entity can then have the component.
-///
-/// Params:
-///   C = Input `C`.
-///   target = Input `target`.
-///
-/// Returns: Result of the operation.
-///
-/// Examples:
-/// ---
-/// assert(perTargetComponent!VirtualReg(0) == perTargetComponent!VirtualReg(0));
-/// assert(perTargetComponent!VirtualReg(0) != perTargetComponent!VirtualReg(1));
-/// assert(perTargetComponent!PhysicalReg(0) != perTargetComponent!VirtualReg(0));
-/// ---
-size_t perTargetComponent(C)(size_t target) @trusted if (isPerTarget!C) {
-	// The name is built on the stack, so a lookup of a registered id never allocates and cannot fail.
-	enum prefix = ecrs.registry.componentName!C ~ "@target";
-	char[20] digits = void; // a 64-bit target has at most 20
-	size_t first = digits.length;
-	do digits[--first] = cast(char)('0' + target % 10);
-	while ((target /= 10) != 0);
-	char[prefix.length + digits.length + 1] name = void;
-	immutable length = prefix.length + digits.length - first;
-	foreach (i, component; prefix) name[i] = component; // slice copies need druntime under -betterC
-	foreach (i, component; digits[first .. $]) name[prefix.length + i] = component;
-	name[length] = '\0';
-	immutable existing = ecrs.registry.idOf(name.ptr);
-	if (existing != fp.pointer.notFound) return existing;
-	return ecrs.registry.registerType(name[0 .. length], ecrs.registry.freshId(), C.sizeof, ecrs.registry.hooksFor!C());
-}
-
-/// `entity`'s per-target component `C` (a `VirtualReg` or `PhysicalReg`) for target index `target`, or null if it has none.
-///
-/// Params:
-///   C = Input `C`.
-///   store = Input `store`.
-///   entity = Input `entity`.
-///   target = Input `target`.
-///
-/// Returns: Result of the operation.
-///
-/// Examples:
-/// ---
-/// static import ecrs.context;
-/// auto store = ecrs.context.create();
-/// scope(exit) ecrs.context.free(store);
-/// assert(findPerTarget!VirtualReg(store, ecrs.context.addEntity(store), 0) is null);
-/// ---
-const(C)* findPerTarget(C)(ref const ecrs.context.Context store, ecrs.registry.EntityId entity, size_t target) @trusted if (isPerTarget!C) {
-	immutable id = perTargetComponent!C(target);
-	return id == fp.pointer.notFound ? null : cast(const(C)*) ecrs.context.findComponent(store, entity, id, C.sizeof);
-}
 
 /// Gives `entity` per-target component `C` for target index `target` on behalf of the running query, the target's lowering, which owns it: a virtual register, or a physical register or spill slot.
 /// `entity` must not already have one for that target.

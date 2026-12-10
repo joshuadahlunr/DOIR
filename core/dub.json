@@ -25,6 +25,26 @@
 		"libdiagnose": {
 			"repository": "git+https://github.com/doir-lang/libdiagnose.git",
 			"version": "180106186ea8caf3ab1f4150fc93f7ceff221537"
+		},
+		"mizu": {
+			"path": "../mizu"
+		}
+	},
+	"buildTypes": {
+		"debug": {
+			"buildOptions": [
+				"debugMode",
+				"debugInfo",
+				"optimize"
+			]
+		},
+		"unittest": {
+			"buildOptions": [
+				"unittests",
+				"debugMode",
+				"debugInfo",
+				"optimize"
+			]
 		}
 	},
 	"dflags-ldc": [

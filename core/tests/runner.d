@@ -20,6 +20,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"doir.core.locations",
 	"doir.core.evaluation",
 	"doir.core.components.semantics",
+	"doir.core.components.lowering",
 	"doir.core.resolution",
 	"doir.core.paste",
 	"doir.core.machine",

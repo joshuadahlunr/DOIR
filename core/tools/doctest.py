@@ -220,7 +220,7 @@ def main(argv):
 
 	includes += dub_describe('import-paths')
 	libs = ['-L-l' + lib for lib in dub_describe('libs')]
-	command = [compiler, '-betterC', '-checkaction=C', '-unittest', '-i'] + libs + ['-I' + inc for inc in includes] + [
+	command = [compiler, '-betterC', '-checkaction=C', '-unittest', '-O', '-i'] + libs + ['-I' + inc for inc in includes] + [
 		'-I' + os.path.join(root, 'source'), '-of=' + exe] + compiled + sorted(
 		glob.glob(os.path.join(out, '*.d')))
 	if subprocess.run(command, cwd=root).returncode != 0:
