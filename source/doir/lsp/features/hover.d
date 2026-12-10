@@ -97,15 +97,17 @@ private bool appendHeader(ref doir.lsp.session.Session session, const fp.rope.Ro
 	return fp.string.append(out_, header, cut ? " { … }" : "");
 }
 
-// Appends what a build of `file` says of the declaration starting at `start`, read at byte `at`; nothing without a prelude; false on refusal.
-private bool appendSemantics(ref doir.lsp.session.Session session, ecrs.registry.EntityId file, const fp.rope.Rope text, size_t start, size_t at, ref fp.string.String out_) {
+// Appends what the shared semantic workspace (or a standalone build) says of `found` in `file` at byte `at`; nothing without a prelude; false on refusal.
+private bool appendSemantics(ref doir.lsp.session.Session session, ecrs.registry.EntityId file, const fp.rope.Rope text, doir.lsp.store.Found found, size_t at, ref fp.string.String out_) {
 	if (session.prelude is null) return true;
+	if (session.workspace !is null)
+		return doir.lsp.semantics.describeIn(*session.workspace, *session.engine, *session.strings, doir.build.Prelude(session.prelude), file, found.entity, found.start, at, out_);
 	auto whole = fp.rope.text(text, 0, fp.rope.size(text));
 	if (whole.isNull) return false;
 	scope(exit) fp.string.free(whole.get);
 	const source = ecrs.context.findComponent!(doir.components.source.SourceFile)(*session.engine.store, file);
 	const path = source is null ? "document.doir" : doir.core.strings.text(*session.strings, source.path);
-	return doir.lsp.semantics.describe(doir.build.Prelude(session.prelude), path, fp.string.slice(whole.get), start, at, out_);
+	return doir.lsp.semantics.describe(doir.build.Prelude(session.prelude), path, fp.string.slice(whole.get), found.start, at, out_);
 }
 
 /// Answers a `textDocument/hover` request with the header and documentation of what the identifier at its position resolves to, as Markdown, or null.
@@ -131,7 +133,7 @@ package(doir) void hover(ref doir.lsp.session.Session session, bc.json.Value par
 	fp.string.String documentation;
 	scope(exit) fp.string.free(documentation);
 	if (!fp.string.append(markdown, "```doir\n") || !appendHeader(session, text, found, markdown) || !fp.string.append(markdown, "\n```") || !appendDocumentation(text, found, documentation)
-		|| !fp.string.append(markdown, fp.string.size(documentation) ? "\n\n" : "", fp.string.slice(documentation)) || !appendSemantics(session, opened.file, text, found.start, named.start, markdown))
+		|| !fp.string.append(markdown, fp.string.size(documentation) ? "\n\n" : "", fp.string.slice(documentation)) || !appendSemantics(session, opened.file, text, found, named.start, markdown))
 		return doir.lsp.session.respondError(session, id, -32_603, "out of memory describing the declaration");
 	bc.json.Document doc;
 	auto result = bc.json.setObject(doir.lsp.session.response(doc, id), "result");

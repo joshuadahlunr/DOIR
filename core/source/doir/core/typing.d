@@ -322,7 +322,7 @@ private Typed bindResult(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 		return Typed.failed;
 	}
 	if (destination == ecrs.registry.invalidEntity) {
-		if (ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, call, doir.core.components.ast.TypeOf([result])) && doir.core.evaluation.wrote!(doir.core.components.ast.TypeOf)(evaluation, call)) return Typed.typed;
+		if (ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, call, doir.core.components.ast.TypeOf([result])) && doir.core.evaluation.wroteWhen!(doir.core.components.ast.TypeOf, doir.core.components.ast.LookupTypeOf)(evaluation, call)) return Typed.typed;
 		evaluation.refused = true;
 		return Typed.failed;
 	}
@@ -501,7 +501,7 @@ private Typed typeConstruction(ref doir.core.evaluation.Evaluation evaluation, e
 	}
 	auto written = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, call);
 	if (written !is null && doir.core.strings.text(*evaluation.strings, written.name) == "_") {
-		if (ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, call, doir.core.components.ast.TypeOf([type])) && doir.core.evaluation.wrote!(doir.core.components.ast.TypeOf)(evaluation, call)) return Typed.typed;
+		if (ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, call, doir.core.components.ast.TypeOf([type])) && doir.core.evaluation.wroteWhen!(doir.core.components.ast.TypeOf, doir.core.components.ast.LookupTypeOf)(evaluation, call)) return Typed.typed;
 		evaluation.refused = true;
 		return Typed.failed;
 	}

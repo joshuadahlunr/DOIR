@@ -324,6 +324,13 @@ def test_comptime(server):
 	client.send({"jsonrpc": "2.0", "id": 98, "method": "textDocument/rename", "params": {"textDocument": {"uri": uri}, "position": {"line": 4, "character": 0}, "newName": "a.b"}})
 	refused = client.wait(lambda m: m.get("id") == 98)
 	check(refused.get("error", {}).get("code") == -32602, f"renaming to a dotted name answered {refused}", "a new name must be one identifier")
+	# Editing a constant and removing a modifier updates hover incrementally on the shared store.
+	change(client, uri, 2, (4, 13), (4, 14), "9")
+	check(client.diagnostics(uri, 2) == [], "editing x produced diagnostics", "doir.checks must coexist with evaluated components in the shared store")
+	check("value: `9`" in hover(4, 0), f"hovering x after edit showed {hover(4, 0)!r}", "hover must reflect the edited value incrementally")
+	change(client, uri, 3, (2, 0), (3, 0), "")
+	check(client.diagnostics(uri, 3) == [], "deleting the modifier produced diagnostics", "clean edit")
+	check("modifiers here: none" in hover(2, 16), f"hovering unary_t after deleting never_comptime showed {hover(2, 16)!r}", "deleting a modifier line must strip its effect from the shared store")
 	check(client.close() == 0, "the server did not exit cleanly", "exit after shutdown should return 0")
 
 

@@ -100,7 +100,7 @@ private bool checkFile(const(char)* path, bool program, CheckDepth depth, doir.b
 		return false;
 	}
 	immutable count = fp.dynarray.size(manager.diagnostics);
-	if (count == 0 && depth == CheckDepth.build) return checkBuild(path, fp.string.slice(text), program ? doir.build.Role.program : roleOf(fp.string.slice(path), fp.string.slice(text)), prelude);
+	if (count == 0 && depth == CheckDepth.build) return checkBuild(engine, strings, file, path, program ? doir.build.Role.program : roleOf(fp.string.slice(path), fp.string.slice(text)), prelude);
 	bool printed = !fp.io.print(path, count ? ": FAIL\n" : ": ok\n").isNull;
 	foreach (ref diagnostic; fp.dynarray.slice(manager.diagnostics)) {
 		auto hint = fp.dynarray.size(diagnostic.annotations) ? fp.string.slice(diagnostic.annotations[0].message) : fp.string.slice(diagnostic.note);
@@ -129,12 +129,11 @@ private doir.build.Role roleOf(const(char)[] path, const(char)[] text) {
 	return fp.string.contains(text, ", compiler.levels.builtin,") ? doir.build.Role.backends : doir.build.Role.library;
 }
 
-// Builds the file at `path` as `doir` would, writing nothing, and prints `path: ok`, `path: FAIL` and its diagnostics, or `path: pending` and why.
-// False if it fails.
-private bool checkBuild(const(char)* path, const(char)[] text, doir.build.Role role, doir.build.Prelude prelude) {
+// Builds committed `file` in `engine` without writing artifacts, printing `ok`, `FAIL`, or `pending`; false on failure.
+private bool checkBuild(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ecrs.registry.EntityId file, const(char)* path, doir.build.Role role, doir.build.Prelude prelude) {
 	doir.build.Build build;
 	scope(exit) doir.build.free(build);
-	if (!doir.build.open(build, prelude, fp.string.slice(path), text, role)) {
+	if (!doir.build.openCommitted(build, engine, strings, prelude, file, role)) {
 		cast(void) fp.io.print(path, ": FAIL\n  out of memory building the file\n"); // failing either way
 		return false;
 	}
@@ -268,26 +267,49 @@ private bool readInputs(ref Inputs inputs, int argc, char** argv, int first) {
 	return true;
 }
 
-// Reads and commits the file at `path`, keeping its text; an unreadable one is reported.
-// False only on refusal.
-private bool commitFile(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ref diagnose.Manager manager, const(char)* path, ref fp.dynarray.DynamicArray!(fp.string.String) texts, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) files) {
-	auto read = fp.io.readFile(fp.string.slice(path));
-	if (read.isNull) return reportUnreadable(manager, path);
-	auto text = read.get;
-	read.nullify();
-	if (!fp.dynarray.pushBack(texts, text)) {
-		fp.string.free(text);
-		return false;
+// Reads `paths`, commits them in one `commitFiles` batch, and reports syntax errors; false only on refusal.
+private bool commitInputFiles(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ref diagnose.Manager manager, const(char*)[] paths, ref fp.dynarray.DynamicArray!(fp.string.String) texts, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) files) {
+	fp.dynarray.DynamicArray!(doir.source.FileCommit) commits;
+	scope(exit) fp.dynarray.free(commits);
+	foreach (path; paths) {
+		auto read = fp.io.readFile(fp.string.slice(path));
+		if (read.isNull) {
+			if (!reportUnreadable(manager, path)) return false;
+			continue;
+		}
+		auto text = read.get;
+		read.nullify();
+		if (!fp.dynarray.pushBack(texts, text)) {
+			fp.string.free(text);
+			return false;
+		}
+		immutable file = doir.source.addFile(engine, strings, fp.string.slice(path));
+		if (file == ecrs.registry.invalidEntity || !diagnose.addSource(manager, fp.string.slice(path), fp.string.slice(text))
+			|| !fp.dynarray.pushBack(files, file) || !fp.dynarray.pushBack(commits, doir.source.FileCommit(file, fp.string.slice(text))))
+			return false;
 	}
-	immutable file = doir.source.addFile(engine, strings, fp.string.slice(path));
-	return file != ecrs.registry.invalidEntity && diagnose.addSource(manager, fp.string.slice(path), fp.string.slice(text))
-		&& fp.dynarray.pushBack(files, file)
-		&& doir.source.commit(engine, strings, file, fp.string.slice(text)) != fp.pointer.allocationRefused;
+	if (doir.source.commitFiles(engine, strings, fp.dynarray.slice(commits)) == fp.pointer.allocationRefused) return false;
+	foreach (file; fp.dynarray.slice(files))
+		if (!doir.source.reportSyntaxErrors(engine, file, manager)) return false;
+	return true;
+}
+
+// Builds a single committed file directly in `engine`'s store; writes if `writing`, prints diagnostics, and returns exit status.
+private int buildSingle(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ecrs.registry.EntityId file, ref const Inputs inputs, bool writing, doir.build.Prelude prelude, ref diagnose.Manager manager) {
+	doir.build.Build build;
+	scope(exit) doir.build.free(build);
+	if (!doir.build.openCommitted(build, engine, strings, prelude, file, doir.build.Role.program, fp.dynarray.slice(inputs.defines))) return outOfMemory();
+	build.comptime.timeout = inputs.comptimeTimeout;
+	immutable outcome = doir.build.evaluate(build);
+	if (outcome == doir.build.Outcome.refused || !doir.build.report(build, manager)) return outOfMemory();
+	doir.build.Build*[1] one = [&build];
+	if (outcome == doir.build.Outcome.built && writing && !writeAll(one[], manager)) return outOfMemory();
+	return printAll(manager);
 }
 
 // bounded: the files named on the command line
 // Builds each file from `at` on, a stack frame each, since the heap cannot align a build; writes and prints in the last (O-Artifact).
-private int buildAll(size_t at, bool built, doir.build.Build*[] builds, const(char*)[] paths, const(fp.string.String)[] texts, ref const Inputs inputs, bool writing, doir.build.Prelude prelude, ref diagnose.Manager manager) {
+private int buildAll(size_t at, bool built, doir.build.Build*[] builds, const(char*)[] paths, const(fp.string.String)[] texts, ref const Inputs inputs, bool writing, doir.build.Prelude prelude, bc.threadpool.ThreadPool* workers, ref diagnose.Manager manager) {
 	assert(builds.length == paths.length, "one build per file");
 	assert(texts.length == paths.length, "every file was read");
 
@@ -295,11 +317,11 @@ private int buildAll(size_t at, bool built, doir.build.Build*[] builds, const(ch
 		doir.build.Build build;
 		scope(exit) doir.build.free(build);
 		builds[at] = &build;
-		if (!doir.build.open(build, prelude, fp.string.slice(paths[at]), fp.string.slice(texts[at]), doir.build.Role.program, fp.dynarray.slice(inputs.defines))) return outOfMemory();
+		if (!doir.build.open(build, prelude, fp.string.slice(paths[at]), fp.string.slice(texts[at]), doir.build.Role.program, fp.dynarray.slice(inputs.defines), workers)) return outOfMemory();
 		build.comptime.timeout = inputs.comptimeTimeout;
 		immutable outcome = doir.build.evaluate(build);
 		if (outcome == doir.build.Outcome.refused || !doir.build.report(build, manager)) return outOfMemory();
-		return buildAll(at + 1, built && outcome == doir.build.Outcome.built, builds, paths, texts, inputs, writing, prelude, manager);
+		return buildAll(at + 1, built && outcome == doir.build.Outcome.built, builds, paths, texts, inputs, writing, prelude, workers, manager);
 	}
 	if (built && writing && !writeAll(builds, manager)) return outOfMemory();
 	return printAll(manager);
@@ -418,15 +440,15 @@ private int compile(int argc, char** argv, int first, bool printing, bool writin
 
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) files;
 	scope(exit) fp.dynarray.free(files);
-	foreach (path; fp.dynarray.slice(inputs.paths)) {
-		if (commitFile(engine, strings, manager, path, texts, files)) continue;
-		cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory reading ", path, '\n'); // failing either way
+	if (!commitInputFiles(engine, strings, manager, fp.dynarray.slice(inputs.paths), texts, files)) {
+		cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory reading inputs\n"); // failing either way
 		return 1;
 	}
 	if (!checkAndPrint(engine, strings, fp.dynarray.slice(files), printing)) return 1;
 	if (printing || diagnose.hasErrors(manager) || fp.dynarray.size(inputs.paths) == 0) return printAll(manager);
+	if (fp.dynarray.size(files) == 1) return buildSingle(engine, strings, files[0], inputs, writing, prelude, manager);
 	auto builds = fp.pointer.allocate!(doir.build.Build*)(fp.dynarray.size(inputs.paths));
 	scope(exit) fp.pointer.free(builds);
 	if (builds is null) return outOfMemory();
-	return buildAll(0, true, fp.pointer.slice(builds), fp.dynarray.slice(inputs.paths), fp.dynarray.slice(texts), inputs, writing, prelude, manager);
+	return buildAll(0, true, fp.pointer.slice(builds), fp.dynarray.slice(inputs.paths), fp.dynarray.slice(texts), inputs, writing, prelude, engine.workers, manager);
 }

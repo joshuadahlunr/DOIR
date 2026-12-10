@@ -252,6 +252,7 @@ struct QueryEngine {
 	bc.threadpool.ThreadPool* workers = null;
 	doir.core.strings.Strings* strings = null; /// The interned names its queries read, as checks read declarations' names; the engine borrows it.
 	void* semantics = null; /// The `doir.semantics.Semantics` its semantic queries share, borrowed; null until one is attached.
+	void function(ref QueryEngine, ecrs.registry.EntityId) @nogc nothrow onEntityRemoved = null; /// Called after an input commit removes an entity, so attached semantics can evict its query and strip its outputs; null for none.
 	/// Set while the reverse dependency edges (`ReadBy`) are not kept: when a refused allocation lost one, or from the start for an engine that defers them, as one that never sees an edit should.
 	/// Meanwhile queries record none, and no query is reused without checking its dependencies, since a change may not reach it.
 	/// `buildDependents` builds them all and clears it.

@@ -565,6 +565,34 @@ void stripWhole(ref ecrs.context.Context store, ecrs.registry.EntityId entity, s
 	if (ecrs.context.hasComponent(store, entity, component)) cast(void) ecrs.context.removeComponent(store, entity, component); // outside a transaction removal cannot fail
 }
 
+/// Removes component `component` from `entity` only while it still carries `Guard`, so a re-run after an edit that replaced a lookup with a parser-owned component keeps the new component.
+///
+/// Params:
+///   Guard = The parser lookup component that marks this component as query-written.
+///   store = The store.
+///   entity = The entity written.
+///   component = Its libECRS component id.
+///   owner = The writer, unused.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// immutable entity = ecrs.context.addEntity(store);
+/// *ecrs.context.addComponent!int(store, entity) = 1;
+/// stripWhenHas!long(store, entity, ecrs.registry.componentId!int(), ecrs.registry.invalidEntity);
+/// assert(ecrs.context.hasComponent!int(store, entity));
+/// *ecrs.context.addComponent!long(store, entity) = 2;
+/// stripWhenHas!long(store, entity, ecrs.registry.componentId!int(), ecrs.registry.invalidEntity);
+/// assert(!ecrs.context.hasComponent!int(store, entity));
+/// ---
+void stripWhenHas(Guard)(ref ecrs.context.Context store, ecrs.registry.EntityId entity, size_t component, ecrs.registry.EntityId owner) {
+	cast(void) owner;
+	if (ecrs.context.hasComponent!Guard(store, entity) && ecrs.context.hasComponent(store, entity, component))
+		cast(void) ecrs.context.removeComponent(store, entity, component); // outside a transaction removal cannot fail
+}
+
 /// Hashes a whole component `C` on `entity`, the `HashFunction` of a component one writer owns; 0 if it has none.
 ///
 /// Params:
@@ -617,6 +645,35 @@ size_t hashWhole(C)(ref const ecrs.context.Context store, ecrs.registry.EntityId
 /// ---
 bool wrote(C)(ref Evaluation evaluation, ecrs.registry.EntityId entity) {
 	return wroteWith(evaluation, entity, ecrs.registry.componentId!C(), &stripWhole, &hashWhole!C);
+}
+
+// wrapper: records a component the parser can also write, guarded by the lookup component it resolved
+/// Records that the evaluation wrote component `C` on `entity`, stripped on re-run only while `entity` still holds `Guard` (`stripWhenHas`).
+/// Returns false on a refused allocation, which sets `refused`.
+///
+/// Params:
+///   C = The component type.
+///   Guard = The parser lookup component guarding removal.
+///   evaluation = The evaluation state.
+///   entity = The entity written.
+///
+/// Returns: True on success, or false on allocation refusal.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import fp.dynarray;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// WriteLog log;
+/// scope(exit) free(log);
+/// evaluation.writes = &log;
+/// assert(wroteWhen!(int, long)(evaluation, ecrs.context.addEntity(store)));
+/// assert(fp.dynarray.size(log.items) == 1);
+/// ---
+bool wroteWhen(C, Guard)(ref Evaluation evaluation, ecrs.registry.EntityId entity) {
+	return wroteWith(evaluation, entity, ecrs.registry.componentId!C(), &stripWhenHas!Guard, &hashWhole!C);
 }
 
 /// Records that the evaluation wrote to component `component` on `entity`, stripped and hashed by `strip` and `hash`, as a log's entries are; a no-op without `writes`.

@@ -6,6 +6,7 @@ static import bc.jsonrpc;
 static import doir.core.strings;
 static import doir.format;
 static import doir.lsp.positions;
+static import doir.lsp.semantics;
 static import doir.query;
 static import doir.source;
 static import ecrs.context;
@@ -41,6 +42,7 @@ package(doir) struct Session {
 	bool shutdown; /// True after `shutdown` has been handled.
 	doir.format.Options format; /// From the client's `doir.format` settings.
 	const(char)[] prelude; /// Where `standard.doir` and `reference/` are, for the builds hover makes (`doir.lsp.semantics`), borrowed; null for none.
+	doir.lsp.semantics.Workspace* workspace; /// Shared incremental semantic workspace over `engine`, borrowed; null for standalone builds.
 	/// A lookup for the current message met a refused allocation, so its result may be incomplete; `send` answers an internal error instead.
 	/// Cleared before each message with the engine's `refused`.
 	bool refused;
@@ -276,6 +278,7 @@ version (unittest) {
 		ecrs.context.Context store; ///
 		doir.query.QueryEngine engine; ///
 		doir.core.strings.Strings strings; ///
+		doir.lsp.semantics.Workspace workspace; /// Shared semantic workspace for tests with a prelude.
 		Session session; ///
 		bc.json.Document request; /// The params `parse` read last.
 		bc.json.Document requestId; /// The id `id` gives: `1`.
@@ -303,6 +306,7 @@ version (unittest) {
 		if (pipe.isNull) return false;
 		fixture.pipe = pipe.get;
 		fixture.session = Session(&fixture.engine, &fixture.strings, fixture.pipe.writing);
+		fixture.session.workspace = &fixture.workspace;
 		fixture.session.initialized = true;
 		fixture.reader = bc.jsonrpc.Reader(fixture.pipe.reading);
 		fixture.requestId = bc.json.parse("1").document;
@@ -410,6 +414,7 @@ version (unittest) {
 			if (descriptor.raw >= 0) cast(void) fp.io.close(descriptor); // a test's pipe; nothing to recover
 		fixture.pipe = fp.io.Pipe.init;
 		if (fixture.live) {
+			doir.lsp.semantics.free(fixture.workspace);
 			doir.query.free(fixture.engine);
 			doir.core.strings.free(fixture.strings);
 			ecrs.context.free(fixture.store);

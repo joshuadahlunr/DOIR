@@ -29,6 +29,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"doir.simulation",
 	"doir.lsp.positions",
 	"doir.lsp.tokens",
+	"doir.lsp.semantics",
 	"doir.lsp.session",
 	"doir.lsp.store",
 	"doir.lsp.server",

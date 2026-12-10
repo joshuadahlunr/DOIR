@@ -127,7 +127,7 @@ package(doir) long symbolKind(ref doir.lsp.session.Session session, ecrs.registr
 	immutable block = ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, entity);
 	if (block && ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(*store, entity)) return 23; // Struct
 	if (auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, entity))
-		if (ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(*store, type.type)) return 12; // Function
+		if (isFunctionType(*store, type.type)) return 12; // Function
 	if (block) return 19; // Object
 	if (ecrs.context.hasComponent!(doir.core.components.ast.ConstantVal)(*store, entity)) return 14; // Constant
 	return 13; // Variable
@@ -247,6 +247,13 @@ package(doir) Named declarationAt(ref doir.lsp.session.Session session, ecrs.reg
 
 // --- functions ---------------------------------------------------------------
 
+// Whether `entity` is a function type rather than a resolved call.
+private bool isFunctionType(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	return ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(store, entity)
+		&& !ecrs.context.hasComponent!(doir.core.components.ast.Call)(store, entity)
+		&& !ecrs.context.hasComponent!(doir.core.components.ast.LookupCall)(store, entity);
+}
+
 /// The function type declaration `found` of `file` is declared with: written in place as its type, its value, or the one its type names (`WF-Par`); `ecrs.registry.invalidEntity` if none.
 ///
 /// Examples:
@@ -261,8 +268,8 @@ package(doir) ecrs.registry.EntityId functionTypeOf(ref doir.lsp.session.Session
 	auto store = session.engine.store;
 	foreach (step; 0 .. 2) {
 		if (auto targetType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, found.entity))
-			if (ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(*store, targetType.type)) return targetType.type;
-		if (ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(*store, found.entity)) return found.entity;
+			if (isFunctionType(*store, targetType.type)) return targetType.type;
+		if (isFunctionType(*store, found.entity)) return found.entity;
 		auto named = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, found.entity);
 		if (step == 1 || named is null) break;
 		found = resolve(session, file, found.start, doir.core.strings.text(*session.strings, named.name));

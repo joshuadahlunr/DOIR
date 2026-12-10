@@ -76,6 +76,7 @@ private struct Commit {
 	fp.dynarray.DynamicArray!(doir.core.syntax.parser.Description) described; // descriptions of `describedSyntax`'s records, made on workers, which `rebuild` applies
 	const(doir.core.syntax.parser.Syntax)* describedSyntax;
 	fp.dynarray.DynamicArray!Deferred deferred; // rebuilds `commitRecord` leaves to workers, while it is collecting them
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) removed; // entities removed in the transaction, notified once it commits
 	bool deferring;
 }
 
@@ -109,6 +110,7 @@ private enum uint rootOwner = uint.max;
 private bool remove(ref Commit commitState, ecrs.registry.EntityId entity) {
 	assert(entity != ecrs.registry.invalidEntity, "removing no entity");
 	assert(ecrs.context.inTransaction(*commitState.store), "removing an entity outside the commit's transaction");
+	if (commitState.engine.onEntityRemoved !is null && !fp.dynarray.pushBack(commitState.removed, entity)) return false;
 	doir.query.markReadersStale(*commitState.engine, entity);
 	return ecrs.context.removeEntity(*commitState.store, entity);
 }
@@ -1141,13 +1143,12 @@ private bool replaceText(ref Commit commitState, ecrs.registry.EntityId file, fp
 	return ecrs.context.setComponent!(doir.components.source.SourceText)(*commitState.store, file, doir.components.source.SourceText(commitState.path, made));
 }
 
-// Everything a whole-file commit writes to the store, inside its transaction.
-// False on refusal.
-private bool applyFile(ref Commit commitState, ecrs.registry.EntityId file, fp.rope.Rope made) {
+// Replaces `file`'s text, ensures its root exists, and sets its root span; returns root or `invalidEntity` on refusal.
+private ecrs.registry.EntityId prepareFile(ref Commit commitState, ecrs.registry.EntityId file, fp.rope.Rope made) {
 	auto store = commitState.store;
-	if (!replaceText(commitState, file, made)) return false;
+	if (!replaceText(commitState, file, made)) return ecrs.registry.invalidEntity;
 	immutable same = commitState.hadText && fp.rope.equal(commitState.oldText, commitState.fileText);
-	if (!same && !doir.query.markChanged(*commitState.engine, file)) return false;
+	if (!same && !doir.query.markChanged(*commitState.engine, file)) return ecrs.registry.invalidEntity;
 
 	ecrs.registry.EntityId root = rootOf(*commitState.engine, file);
 	if (root == ecrs.registry.invalidEntity) {
@@ -1158,18 +1159,34 @@ private bool applyFile(ref Commit commitState, ecrs.registry.EntityId file, fp.r
 			|| !ecrs.context.setComponent!(doir.components.source.InFile)(*store, root, doir.components.source.InFile([file]))
 			|| !ecrs.context.setComponent!(doir.components.source.FileRoot)(*store, file, doir.components.source.FileRoot([root]))
 			|| !doir.query.markChanged(*commitState.engine, root))
-			return false;
+			return ecrs.registry.invalidEntity;
 	}
-	if (!ecrs.context.setComponent!(doir.core.components.source.SourceSpan)(*store, root, doir.core.components.source.SourceSpan(0, cast(uint) commitState.fileText.length))) return false;
-
+	if (!ecrs.context.setComponent!(doir.core.components.source.SourceSpan)(*store, root, doir.core.components.source.SourceSpan(0, cast(uint) commitState.fileText.length))) return ecrs.registry.invalidEntity;
 	assert(ecrs.context.getComponent!(doir.components.source.InFile)(*store, root).file == file, "a root of another file");
-	auto oldEntries = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, root).related);
+	return root;
+}
+
+// Everything a whole-file commit writes to the store, inside its transaction.
+// False on refusal.
+private bool applyFile(ref Commit commitState, ecrs.registry.EntityId file, fp.rope.Rope made) {
+	immutable root = prepareFile(commitState, file, made);
+	if (root == ecrs.registry.invalidEntity) return false;
+	auto oldEntries = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*commitState.store, root).related);
 	Survey contents;
 	scope(exit) free(contents);
 	immutable surveyed = survey(commitState, 0, commitState.fileText.length, 0, true, 0, contents);
 	if (surveyed.isNull) return false;
 	assert(surveyed.get, "a file's end always ends its last piece");
 	return commitRegion(commitState, root, oldEntries, contents, 0, fp.algorithms.hashBytes(cast(const(ubyte)[]) commitState.path), doir.core.positions.root, 0, 0, false);
+}
+
+// Writes one already-skimmed whole file into the store inside an open transaction; false on refusal.
+private bool applyPreskimmed(ref Commit commitState, ecrs.registry.EntityId file, fp.rope.Rope made) {
+	immutable root = prepareFile(commitState, file, made);
+	if (root == ecrs.registry.invalidEntity || !assignErrors(commitState)) return false;
+	auto oldEntries = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*commitState.store, root).related);
+	return storeErrors(commitState, rootOwner, root, 0)
+		&& commitBlock(commitState, root, oldEntries, 0, fp.dynarray.size(commitState.syntax.records), fp.algorithms.hashBytes(cast(const(ubyte)[]) commitState.path), doir.core.positions.root, 0, 0, false);
 }
 
 // Everything a commit of the chain's last declaration writes, as `applyFile`: text `c.text` from `c.base`, later spans moved by `delta`.
@@ -1229,15 +1246,23 @@ private bool applyBlock(ref Commit commitState, ecrs.registry.EntityId file, fp.
 }
 
 
-private size_t transact(alias apply, Args...)(ref Commit commitState, ecrs.registry.EntityId file, Args arguments) {
-	scope(exit) {
-		fp.dynarray.free(commitState.owned);
-		foreach (ref declaration; fp.dynarray.slice(commitState.deferred)) {
-			fp.dynarray.free(declaration.fresh);
-			fp.dynarray.free(declaration.leftover);
-		}
-		fp.dynarray.free(commitState.deferred);
+private void freeCommitState(ref Commit commitState) {
+	fp.dynarray.free(commitState.owned);
+	foreach (ref declaration; fp.dynarray.slice(commitState.deferred)) {
+		fp.dynarray.free(declaration.fresh);
+		fp.dynarray.free(declaration.leftover);
 	}
+	fp.dynarray.free(commitState.deferred);
+	fp.dynarray.free(commitState.removed);
+}
+
+private void notifyRemoved(ref Commit commitState) {
+	if (commitState.engine.onEntityRemoved is null) return;
+	foreach (entity; fp.dynarray.slice(commitState.removed)) commitState.engine.onEntityRemoved(*commitState.engine, entity);
+}
+
+private size_t transact(alias apply, Args...)(ref Commit commitState, ecrs.registry.EntityId file, Args arguments) {
+	scope(exit) freeCommitState(commitState);
 	assert(commitState.engine !is null, "a commit missing its engine, store or strings");
 	assert(commitState.store is commitState.engine.store, "a commit missing its engine, store or strings");
 	assert(commitState.strings !is null, "a commit missing its engine, store or strings");
@@ -1248,8 +1273,116 @@ private size_t transact(alias apply, Args...)(ref Commit commitState, ecrs.regis
 		return fp.pointer.allocationRefused;
 	}
 	ecrs.context.commitTransaction(*commitState.store);
+	notifyRemoved(commitState);
 	assert(validateInvariants(*commitState.engine, file), "commit wrote a broken tree (WF-Par)");
 	return syntaxErrorCount(*commitState.engine, file);
+}
+
+/// One file and its new contents for `commitFiles`.
+struct FileCommit {
+	ecrs.registry.EntityId file; /// Target file entity.
+	const(char)[] text; /// Source text to commit.
+}
+
+private struct FileSkim {
+	ecrs.registry.EntityId file;
+	const(char)[] text;
+	doir.core.syntax.parser.Syntax syntax;
+	bool preskimmed;
+	bool ok;
+}
+
+private bool skimFile(ref doir.query.QueryEngine, ref FileSkim job) @trusted {
+	if (job.text.length > chunkBytes) return job.ok = true;
+	job.ok = doir.core.syntax.parser.skim(job.text, job.syntax, 0);
+	job.preskimmed = job.ok;
+	return job.ok;
+}
+
+// Applies one batch job inside an open store transaction, reusing `commitState.removed` across the batch; false on refusal.
+private bool applyBatchJob(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ref FileSkim job, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) removed) {
+	auto made = fp.rope.create(job.text);
+	if (made.isNull) return false;
+	Commit commitState;
+	commitState.engine = &engine;
+	commitState.store = engine.store;
+	commitState.strings = &strings;
+	commitState.fileText = job.text;
+	commitState.removed = removed;
+	removed = typeof(removed).init;
+	scope(exit) {
+		removed = commitState.removed;
+		commitState.removed = typeof(commitState.removed).init;
+		freeCommitState(commitState);
+	}
+	if (!job.preskimmed) return applyFile(commitState, job.file, made.get);
+	commitState.syntax = &job.syntax;
+	commitState.text = job.text;
+	return applyPreskimmed(commitState, job.file, made.get);
+}
+
+/// Commits every file in `files` in one revision and one store transaction: skims the files in parallel on `engine.workers` (files larger than `chunkBytes` skim chunked), then matches and writes each file serially (`roadmap.md` Phase 7b).
+/// Returns the total syntax errors across `files`, or `fp.pointer.allocationRefused` on allocation refusal, rolling the entire batch back.
+///
+/// Params:
+///   engine = The query engine, with no query running and no transaction open.
+///   strings = The interned string table.
+///   files = Distinct source files and their new texts.
+///
+/// Returns: Total syntax error count across `files`, or `fp.pointer.allocationRefused` on refusal.
+/// Examples:
+/// ---
+/// import doir.source;
+/// static import doir.core.strings;
+/// static import doir.query;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// immutable first = addFile(engine, strings, "a.doir"), second = addFile(engine, strings, "b.doir");
+/// immutable FileCommit[2] batch = [FileCommit(first, "a : T = 1\n"), FileCommit(second, "b : = 2\n")];
+/// assert(commitFiles(engine, strings, batch[]) == 1);
+/// ---
+size_t commitFiles(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const(FileCommit)[] files) @trusted {
+	if (files.length == 0) return 0;
+	foreach (i, ref item; files) {
+		assert(ecrs.context.hasComponent!(doir.components.source.SourceFile)(*engine.store, item.file), "committing into an entity that is not a file");
+		foreach (ref earlier; files[0 .. i]) assert(earlier.file != item.file, "committing the same file twice in one batch");
+		if (item.text.length >= uint.max) return fp.pointer.allocationRefused;
+	}
+	fp.dynarray.DynamicArray!FileSkim jobs;
+	scope(exit) {
+		foreach (ref job; fp.dynarray.slice(jobs)) doir.core.syntax.parser.free(job.syntax);
+		fp.dynarray.free(jobs);
+	}
+	foreach (ref item; files)
+		if (!fp.dynarray.pushBack(jobs, FileSkim(item.file, item.text))) return fp.pointer.allocationRefused;
+	cast(void) ecrs.schedules.parallel!skimFile(engine, engine.workers, fp.dynarray.slice(jobs));
+	foreach (ref job; fp.dynarray.slice(jobs))
+		if (!job.ok) return fp.pointer.allocationRefused;
+
+	doir.query.beginRevision(engine);
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) removed;
+	scope(exit) fp.dynarray.free(removed);
+	ecrs.context.beginTransaction(*engine.store);
+	foreach (ref job; fp.dynarray.slice(jobs)) {
+		if (applyBatchJob(engine, strings, job, removed)) continue;
+		ecrs.context.rollbackTransaction(*engine.store);
+		foreach (ref item; files) assert(validateInvariants(engine, item.file), "rolled-back batch commit left a broken tree");
+		return fp.pointer.allocationRefused;
+	}
+	ecrs.context.commitTransaction(*engine.store);
+	if (engine.onEntityRemoved !is null)
+		foreach (entity; fp.dynarray.slice(removed)) engine.onEntityRemoved(engine, entity);
+	size_t errors = 0;
+	foreach (ref item; files) {
+		assert(validateInvariants(engine, item.file), "batch commit wrote a broken tree (WF-Par)");
+		errors += syntaxErrorCount(engine, item.file);
+	}
+	return errors;
 }
 
 /// Commits `text` as the new contents of `file`, one input commit in a revision of its own: lexes and parses it, matches its declarations against the previous commit's, builds the new and changed ones into the store, assigns order keys, writes the spans of what moved, and marks what changed.

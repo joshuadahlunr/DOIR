@@ -98,14 +98,18 @@ private const(char)[] nameText(ref doir.query.QueryEngine engine, doir.core.stri
 }
 
 private bool functionType(ref doir.query.QueryEngine engine, ecrs.registry.EntityId entity) {
-	return entity != ecrs.registry.invalidEntity && ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(*engine.store, entity);
+	return entity != ecrs.registry.invalidEntity
+		&& ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(*engine.store, entity)
+		&& !ecrs.context.hasComponent!(doir.core.components.ast.Call)(*engine.store, entity)
+		&& !ecrs.context.hasComponent!(doir.core.components.ast.LookupCall)(*engine.store, entity);
 }
 
 // The function type `e` declares: written in place as its type, or its value.
 private ecrs.registry.EntityId ownFunctionType(ref doir.query.QueryEngine engine, ecrs.registry.EntityId entity) {
 	assert(entity != ecrs.registry.invalidEntity, "the function type of no declaration");
-	if (auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*engine.store, entity))
-		if (functionType(engine, type.type)) return type.type;
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.LookupTypeOf)(*engine.store, entity))
+		if (auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*engine.store, entity))
+			if (functionType(engine, type.type)) return type.type;
 	return functionType(engine, entity) ? entity : ecrs.registry.invalidEntity;
 }
 

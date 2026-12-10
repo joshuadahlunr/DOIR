@@ -14,9 +14,11 @@
 /// ---
 module doir.build;
 
+static import bc.threadpool;
 static import diagnose;
 static import doir.components.lowering;
 static import doir.components.query;
+static import doir.components.source;
 static import doir.comptime;
 static import doir.core.components.ast;
 static import doir.core.components.semantics;
@@ -26,7 +28,6 @@ static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
 static import doir.core.locations;
-static import doir.core.parse;
 static import doir.core.paste;
 static import doir.core.profile;
 static import doir.core.strings;
@@ -35,6 +36,7 @@ static import doir.emission;
 static import doir.lowering;
 static import doir.query;
 static import doir.semantics;
+static import doir.source;
 static import doir.tower;
 static import ecrs.context;
 static import ecrs.registry;
@@ -43,6 +45,7 @@ static import ecrs.storage;
 static import fp.dynarray;
 static import fp.io;
 static import fp.pointer;
+static import fp.rope;
 static import fp.string;
 static import std.typecons;
 
@@ -91,17 +94,22 @@ enum Outcome : ubyte {
 
 /// One build's store, query engine and evaluation; it holds pointers into itself, so it must not move between `open` and `free`.
 struct Build {
-	ecrs.context.Context store; /// Holds every file's entities; owned.
-	doir.core.strings.Strings strings; /// Their interned names; owned.
-	doir.query.QueryEngine engine; /// The queries over the store, and the order keys of its positions; owned.
+	ecrs.context.Context store; /// Holds every file's entities when `owned` is true; owned.
+	doir.core.strings.Strings strings; /// Their interned names when `owned` is true; owned.
+	doir.query.QueryEngine engine; /// The queries over the store, and the order keys of its positions, when `owned` is true; owned.
+	doir.query.QueryEngine* activeEngine; /// The engine queries run on, either `&engine` or a borrowed engine.
+	doir.core.strings.Strings* activeStrings; /// The string table queries read, either `&strings` or borrowed.
 	doir.semantics.Semantics semantics; /// The core's evaluation under the full profile, which the engine's `Evaluate` queries run; owned.
 	doir.emission.Emission emission; /// What their comptime emitted; owned.
 	doir.tower.Tower tower; /// Their tower; owned.
 	doir.lowering.Lowering lowering; /// The program's runtime lines lowered for the host target; owned.
 	doir.lowering.Lowering* active; /// The lowering the builtins work on, a comptime run's while one compiles, or null for `lowering`.
 	doir.comptime.Host comptime; /// Runs the comptime calls the core cannot fold on Mizu (`roadmap.md` Phase 7d); set its `timeout` after `open`.
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) committedFiles; /// `SourceFile` entities committed through `doir.source` for this build; owned.
 	ecrs.registry.EntityId subject = ecrs.registry.invalidEntity; /// The root of the file the build is for.
+	ecrs.registry.EntityId topSlot = ecrs.registry.invalidEntity; /// Reserved level-0 slot for `openSharedBase`.
 	bool unreadable; /// Whether a file every build has could not be read, which is reported.
+	bool owned; /// True when `open` created `store`, `strings` and `engine`.
 }
 
 /// What `writeArtifacts` did.
@@ -113,7 +121,7 @@ struct Written {
 
 // --- lifecycle ---------------------------------------------------------------
 
-/// Parses `text` as the file at `path`, in the role `role`, and the files every build has beside it, in a store of `build`'s own, pastes what they paste (`I-Paste`), and reads their tower (`L-Scan`).
+/// Commits `text` as the file at `path`, in the role `role`, and the files every build has beside it through `doir.source` in a store of `build`'s own, pastes what they paste (`I-Paste`), and reads their tower (`L-Scan`).
 /// The backends file is `reference/backends.doir`, unless the file is one itself or its first line names another as `backends: <path>`, relative to it.
 /// Returns false if an allocation was refused, leaving `build` for `free`; a syntax error, a bad paste, an unreadable file or a malformed tower is kept for `evaluate` to report.
 ///
@@ -124,6 +132,7 @@ struct Written {
 ///   text = The file's text, copied.
 ///   role = What the file is in the build.
 ///   defines = Declarations given on the command line (`-D`), each one line, pasted at the end of the builtin block, so every level sees them and they name only what it declares.
+///   workers = Optional borrowed thread pool for parallel file skimming, or null.
 ///
 /// Returns: True on success, or false on allocation refusal.
 /// Examples:
@@ -134,52 +143,164 @@ struct Written {
 /// assert(open(build, Prelude.init, "a.doir", "x : compiler.pointer_sized = 1\n"));
 /// assert(build.subject != ecrs.registry.invalidEntity);
 /// ---
-bool open(ref Build build, const Prelude prelude, const(char)[] path, const(char)[] text, Role role = Role.program, const(char[])[] defines = null) {
+bool open(ref Build build, const Prelude prelude, const(char)[] path, const(char)[] text, Role role = Role.program, const(char[])[] defines = null, bc.threadpool.ThreadPool* workers = null) {
 	assert(build.semantics.engine is null, "opening a build twice");
 
 	build.store = ecrs.context.create();
 	doir.query.initialize(build.engine, build.store);
 	build.engine.strings = &build.strings;
-	if (!doir.semantics.attach(build.semantics, build.engine, null)) return false;
-	build.semantics.evaluation.builtinHook = &foldBuiltin;
-	build.semantics.evaluation.builtinContext = &build;
-	build.semantics.evaluation.comptimeHook = &runComptime;
+	build.engine.workers = workers;
+	build.owned = true;
+	build.activeEngine = &build.engine;
+	build.activeStrings = &build.strings;
+	return setupBuild(build, prelude, path, text, ecrs.registry.invalidEntity, role, defines, false);
+}
 
-	immutable builtin = addFile(build, builtinFile, builtinText);
-	build.subject = addFile(build, path, text);
-	build.comptime.programBytes = text.length;
-	if (builtin == ecrs.registry.invalidEntity || build.subject == ecrs.registry.invalidEntity) return false;
-	if (role == Role.program) build.semantics.evaluation.program = build.subject; // only a program's root runs (L-Entry)
-	ecrs.registry.EntityId[3] files = [build.subject, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity];
-	size_t count = 1;
-	if (role != Role.backends) {
-		auto backends = backendsPath(prelude, path, text);
-		if (backends.isNull) return false;
-		scope(exit) fp.string.free(backends);
-		immutable root = readFile(build, fp.string.slice(backends));
-		if (root == refusedRoot) return false;
-		if (root != ecrs.registry.invalidEntity) files[count++] = root;
-	}
-	auto standard = fp.string.joined(prelude.directory, "std/standard.doir");
-	if (standard.isNull) return false;
-	scope(exit) fp.string.free(standard.get);
-	immutable standardRoot = readFile(build, fp.string.slice(standard.get));
-	if (standardRoot == refusedRoot) return false;
-	if (standardRoot != ecrs.registry.invalidEntity) files[count++] = standardRoot;
-	if (defines.length && !addDefines(build, builtin, defines)) return false;
-	if (build.unreadable || hasSyntaxErrors(build)) return true;
+/// Attaches `build` onto an existing `engine` and `strings` whose store already holds `subjectFile` committed through `doir.source`, committing the remaining build files into that same store without re-parsing `subjectFile` (`roadmap.md` Phase 7b).
+/// Returns false if an allocation was refused, leaving `build` for `free`.
+///
+/// Params:
+///   build = The build, empty; it must not move afterwards.
+///   engine = Borrowed query engine holding `subjectFile`.
+///   strings = Borrowed interned string table.
+///   prelude = Where `standard.doir` and `reference/` are.
+///   subjectFile = Already-committed `SourceFile` entity for the file being built.
+///   role = What the file is in the build.
+///   defines = Declarations given on the command line (`-D`).
+///
+/// Returns: True on success, or false on allocation refusal.
+/// Examples:
+/// ---
+/// static import doir.core.strings;
+/// static import doir.query;
+/// static import doir.source;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// engine.strings = &strings;
+/// immutable file = doir.source.addFile(engine, strings, "a.doir");
+/// assert(doir.source.commit(engine, strings, file, "x : std.u8 = 1\n") == 0);
+/// Build build;
+/// scope(exit) free(build);
+/// assert(openCommitted(build, engine, strings, Prelude.init, file));
+/// assert(evaluate(build) == Outcome.built);
+/// ---
+bool openCommitted(ref Build build, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const Prelude prelude, ecrs.registry.EntityId subjectFile, Role role = Role.program, const(char[])[] defines = null) {
+	assert(build.semantics.engine is null, "opening a build twice");
+	assert(subjectFile != ecrs.registry.invalidEntity, "opening a build for no file");
 
-	if (!doir.tower.readTower(build.tower, build.semantics.evaluation, builtin, files[0 .. count])) return false;
-	if (!build.tower.failed && fp.dynarray.size(build.tower.targets) == 0) {
-		auto defaultPath = fp.string.joined(prelude.directory, "reference/default_backend.doir");
-		if (defaultPath.isNull) return false;
-		scope(exit) fp.string.free(defaultPath.get);
-		immutable root = addFile(build, fp.string.slice(defaultPath.get), defaultBackendText);
-		if (root == ecrs.registry.invalidEntity || !doir.tower.addDefaultBackend(build.tower, root)) return false;
+	build.owned = false;
+	build.activeEngine = &engine;
+	build.activeStrings = &strings;
+	const source = ecrs.context.getComponent!(doir.components.source.SourceFile)(*engine.store, subjectFile);
+	const path = doir.core.strings.text(strings, source.path);
+	const rope = doir.source.textOf(engine, subjectFile);
+	auto flat = fp.rope.text(rope, 0, fp.rope.size(rope));
+	if (flat.isNull && fp.rope.size(rope) != 0) return false;
+	scope(exit) if (!flat.isNull) fp.string.free(flat.get);
+	return setupBuild(build, prelude, path, flat.isNull ? null : fp.string.slice(flat.get), subjectFile, role, defines, false);
+}
+
+/// Loads the shared base levels (`compiler.doir`, `reference/backends.doir`, `std/standard.doir`) once into `engine` and `strings`, reserving level 0 for open documents evaluated incrementally with `evaluateDocument` (`roadmap.md` Phase 7b, 7e).
+/// Returns false on allocation refusal, leaving `build` for `free`.
+///
+/// Params:
+///   build = The build, empty; it must not move afterwards.
+///   engine = Borrowed query engine.
+///   strings = Borrowed interned string table.
+///   prelude = Where `standard.doir` and `reference/` are.
+///
+/// Returns: True on success, or false on allocation refusal.
+/// Examples:
+/// ---
+/// static import doir.core.strings;
+/// static import doir.query;
+/// static import doir.source;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// engine.strings = &strings;
+/// Build base;
+/// scope(exit) free(base);
+/// assert(openSharedBase(base, engine, strings, Prelude.init));
+/// immutable file = doir.source.addFile(engine, strings, "a.doir");
+/// assert(doir.source.commit(engine, strings, file, "x : std.u8 = 5\n") == 0);
+/// assert(evaluateDocument(base, doir.source.rootOf(engine, file)));
+/// ---
+bool openSharedBase(ref Build build, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const Prelude prelude) {
+	assert(build.semantics.engine is null, "opening a build twice");
+
+	build.owned = false;
+	build.activeEngine = &engine;
+	build.activeStrings = &strings;
+	if (!setupBuild(build, prelude, null, null, ecrs.registry.invalidEntity, Role.library, null, true)) return false;
+	if (build.unreadable || build.tower.failed || hasSyntaxErrors(build)) return true;
+	auto evaluation = &build.semantics.evaluation;
+	diagnose.Manager* savedDiagnostics;
+	savedDiagnostics = engine.diagnostics;
+	engine.diagnostics = null;
+	scope(exit) engine.diagnostics = savedDiagnostics;
+	auto levels = fp.dynarray.slice(evaluation.levels);
+	foreach_reverse (i, root; levels) {
+		if (i == 0 || doir.core.evaluation.fileOf(*evaluation, root) is null) continue;
+		cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, false))(*evaluation, root);
 	}
-	build.tower.standard = standardRoot == ecrs.registry.invalidEntity ? fp.pointer.notFound : doir.tower.levelOfRoot(build.tower, standardRoot);
-	if (!build.tower.failed && !doir.tower.finishTower(build.tower, build.semantics.evaluation)) return false;
-	return build.tower.failed || (doir.tower.bindSites(build.tower, build.store) && addLevels(build));
+	return !evaluation.refused && !engine.refused;
+}
+
+/// Evaluates an open document rooted at `root` on top of a build opened with `openSharedBase`, reusing memoized `Evaluate` queries across edits (`roadmap.md` Phase 7b, 7e).
+/// Returns false on allocation refusal.
+///
+/// Params:
+///   build = A build opened with `openSharedBase`.
+///   root = The open document's root block in `build.activeEngine`.
+///
+/// Returns: True on success, or false on allocation refusal.
+/// Examples:
+/// ---
+/// static import doir.core.strings;
+/// static import doir.query;
+/// static import doir.source;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// engine.strings = &strings;
+/// Build base;
+/// scope(exit) free(base);
+/// assert(openSharedBase(base, engine, strings, Prelude.init));
+/// immutable file = doir.source.addFile(engine, strings, "a.doir");
+/// assert(doir.source.commit(engine, strings, file, "x : std.u8 = 5\n") == 0);
+/// assert(evaluateDocument(base, doir.source.rootOf(engine, file)));
+/// ---
+bool evaluateDocument(ref Build build, ecrs.registry.EntityId root) {
+	assert(build.activeEngine !is null, "evaluating a document on an unopened build");
+	assert(build.topSlot != ecrs.registry.invalidEntity, "evaluating a document on a build without a shared base");
+	assert(root != ecrs.registry.invalidEntity, "evaluating no document");
+
+	auto evaluation = &build.semantics.evaluation;
+	if (build.unreadable || build.tower.failed) return true;
+	auto engine = build.activeEngine;
+	diagnose.Manager* savedDiagnostics;
+	savedDiagnostics = engine.diagnostics;
+	engine.diagnostics = null;
+	scope(exit) engine.diagnostics = savedDiagnostics;
+	evaluation.levels[0] = root;
+	evaluation.program = root;
+	evaluation.pendingAt = ecrs.registry.invalidEntity;
+	cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, false))(*evaluation, root);
+	return !evaluation.refused && !engine.refused;
 }
 
 /// Frees what `build` owns.
@@ -197,9 +318,15 @@ void free(ref Build build) {
 	doir.lowering.free(build.lowering);
 	doir.emission.free(build.emission);
 	doir.semantics.free(build.semantics);
-	if (build.engine.store !is null) doir.query.free(build.engine);
-	doir.core.strings.free(build.strings);
-	ecrs.context.free(build.store);
+	fp.dynarray.free(build.committedFiles);
+	if (build.owned) {
+		if (build.engine.store !is null) doir.query.free(build.engine);
+		doir.core.strings.free(build.strings);
+		ecrs.context.free(build.store);
+	}
+	build.activeEngine = null;
+	build.activeStrings = null;
+	build.owned = false;
 }
 
 // --- building ----------------------------------------------------------------
@@ -221,6 +348,11 @@ void free(ref Build build) {
 Outcome evaluate(ref Build build) {
 	assert(build.subject != ecrs.registry.invalidEntity, "evaluating a build that is not open");
 
+	auto engine = build.activeEngine;
+	diagnose.Manager* savedDiagnostics;
+	savedDiagnostics = engine.diagnostics;
+	engine.diagnostics = null;
+	scope(exit) engine.diagnostics = savedDiagnostics;
 	auto evaluation = &build.semantics.evaluation;
 	if (evaluation.refused) return Outcome.refused;
 	if (build.unreadable || build.tower.failed || hasSyntaxErrors(build)) return Outcome.failed;
@@ -236,10 +368,10 @@ Outcome evaluate(ref Build build) {
 	cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, true))(*evaluation, build.subject); // `refused` says if it failed
 	immutable lowers = evaluation.program != ecrs.registry.invalidEntity && fp.dynarray.size(build.tower.levels) > build.tower.host;
 	if (lowers && !evaluation.refused && evaluation.pendingAt == ecrs.registry.invalidEntity && !reportedError(build))
-		if (doir.query.query!LowerProgram(build.engine, LowerProgram.Key([build.subject, build.tower.levels[build.tower.host].root])) is null) evaluation.refused = true;
+		if (doir.query.query!LowerProgram(*engine, LowerProgram.Key([build.subject, build.tower.levels[build.tower.host].root])) is null) evaluation.refused = true;
 	if (!gatherDiagnostics(build)) evaluation.refused = true;
 	cast(void) doir.emission.finishContributions(*evaluation, build.emission); // what it finds is reported
-	if (evaluation.refused || build.engine.refused) return Outcome.refused;
+	if (evaluation.refused || engine.refused) return Outcome.refused;
 	foreach (ref diagnostic; fp.dynarray.slice(evaluation.diagnostics))
 		if (diagnostic.kind == diagnose.Kind.error) return Outcome.failed;
 	return evaluation.pendingAt == ecrs.registry.invalidEntity ? Outcome.built : Outcome.pending;
@@ -300,7 +432,7 @@ struct LowerProgram {
 /// assert(typeOf(build, declaration) != ecrs.registry.invalidEntity);
 /// ---
 ecrs.registry.EntityId typeOf(ref Build build, ecrs.registry.EntityId declaration) {
-	return doir.semantics.typeOf(build.engine, declaration);
+	return doir.semantics.typeOf(*build.activeEngine, declaration);
 }
 
 /// `emit_object` of the default target, which lowers nothing in this phase: the files the build's comptime asked for, each a section and a path (`O-Artifact`).
@@ -456,31 +588,165 @@ bool report(ref const Build build, ref diagnose.Manager manager) {
 /// assert(locate(build, build.subject).get.lineColumn.start.line == 1);
 /// ---
 std.typecons.Nullable!(diagnose.Location) locate(ref const Build build, ecrs.registry.EntityId entity) {
-	if (entity == ecrs.registry.invalidEntity) return typeof(return).init;
-	auto found = doir.core.locations.rootRange(build.store, entity);
+	if (entity == ecrs.registry.invalidEntity || build.activeEngine is null) return typeof(return).init;
+	auto store = build.activeEngine.store;
+	auto found = doir.core.locations.rootRange(*store, entity);
 	if (found.isNull) return typeof(return).init;
 	auto file = doir.core.evaluation.fileOf(build.semantics.evaluation, found.get.root);
 	if (file is null) return typeof(return).init;
-	return doir.core.locations.locationOf(build.store, entity, fp.string.slice(file.path), fp.string.slice(file.text));
+	return doir.core.locations.locationOf(*store, entity, fp.string.slice(file.path), fp.string.slice(file.text));
 }
 
 
 // --- helpers -----------------------------------------------------------------
 
-// What `readFile` returns when an allocation was refused, apart from an unreadable file's `invalidEntity`.
-private enum ecrs.registry.EntityId refusedRoot = ecrs.registry.invalidEntity - 1;
+// One file queued for a build's batch commit through `doir.source.commitFiles`.
+private struct PendingFile {
+	fp.string.String ownedPath;
+	fp.string.String ownedText;
+	const(char)[] path;
+	const(char)[] text;
+	bool ownPath;
+	bool ownText;
+}
 
-// Parses `text` as `path` and pastes its files; its root, or invalid on refusal.
-private ecrs.registry.EntityId addFile(ref Build build, const(char)[] path, const(char)[] text) {
-	auto owned = fp.string.clone(text);
-	if (owned.isNull && text.length != 0) return ecrs.registry.invalidEntity;
-	auto parsed = doir.core.parse.parse(build.store, build.strings, build.engine.positions, text);
-	if (parsed.isNull || !doir.core.evaluation.addFile(build.semantics.evaluation, parsed.get.root, path, owned.isNull ? fp.string.String.init : owned.get)) {
-		if (!owned.isNull) fp.string.free(owned.get);
-		return ecrs.registry.invalidEntity;
+private void freePending(PendingFile[] pending) {
+	foreach (ref item; pending) {
+		if (item.ownPath) fp.string.free(item.ownedPath);
+		if (item.ownText) fp.string.free(item.ownedText);
 	}
-	if (!doir.core.paste.pasteFiles(build.semantics.evaluation, parsed.get.root)) return ecrs.registry.invalidEntity;
-	return parsed.get.root;
+}
+
+// Reads `path` (which it takes over) and appends it to `pending`; returns its slot, `notFound` if unreadable (reported), or null on refusal.
+private std.typecons.Nullable!size_t queueReadFile(ref Build build, ref PendingFile[4] pending, ref size_t count, ref fp.string.String path) {
+	auto read = build.semantics.evaluation.readFile(fp.string.slice(path));
+	if (read.isNull) {
+		build.unreadable = true;
+		auto message = fp.string.joined("cannot read `", fp.string.slice(path), "`, which every build reads beside the file it is for");
+		fp.string.free(path);
+		if (message.isNull) return typeof(return).init;
+		scope(exit) fp.string.free(message.get);
+		return doir.core.evaluation.report(build.semantics.evaluation, ecrs.registry.invalidEntity, diagnose.Kind.error, fp.string.slice(message.get), "run doir from its checkout, or check that standard.doir and reference/ are beside the directory holding bin/doir")
+			? typeof(return)(fp.pointer.notFound) : typeof(return).init;
+	}
+	immutable slot = count++;
+	pending[slot].ownedPath = path;
+	pending[slot].ownedText = read.get;
+	read.nullify();
+	pending[slot].path = fp.string.slice(pending[slot].ownedPath);
+	pending[slot].text = fp.string.slice(pending[slot].ownedText);
+	pending[slot].ownPath = true;
+	pending[slot].ownText = true;
+	path = fp.string.String.init;
+	return typeof(return)(slot);
+}
+
+// Commits `pending` through `doir.source.commitFiles`, registers each file with `evaluation`, and pastes its `paste_file` calls; false on refusal.
+private bool commitPending(ref Build build, PendingFile[] pending, ecrs.registry.EntityId[] roots) {
+	auto engine = build.activeEngine;
+	auto strings = build.activeStrings;
+	doir.source.FileCommit[4] commits;
+	foreach (i, ref item; pending) {
+		immutable file = doir.source.addFile(*engine, *strings, item.path);
+		if (file == ecrs.registry.invalidEntity || !fp.dynarray.pushBack(build.committedFiles, file)) return false;
+		commits[i] = doir.source.FileCommit(file, item.text);
+	}
+	if (doir.source.commitFiles(*engine, *strings, commits[0 .. pending.length]) == fp.pointer.allocationRefused) return false;
+	foreach (i, ref item; pending) {
+		roots[i] = doir.source.rootOf(*engine, commits[i].file);
+		fp.string.String owned;
+		if (item.ownText) {
+			owned = item.ownedText;
+			item.ownedText = fp.string.String.init;
+			item.ownText = false;
+		} else {
+			auto cloned = fp.string.clone(item.text);
+			if (cloned.isNull && item.text.length != 0) return false;
+			owned = cloned.isNull ? fp.string.String.init : cloned.get;
+			cloned.nullify();
+		}
+		if (!doir.core.evaluation.addFile(build.semantics.evaluation, roots[i], item.path, owned)) {
+			fp.string.free(owned);
+			return false;
+		}
+	}
+	foreach (root; roots[0 .. pending.length])
+		if (!doir.core.paste.pasteFiles(build.semantics.evaluation, root)) return false;
+	return true;
+}
+
+// Shared setup for `open`, `openCommitted`, and `openSharedBase`; false on refusal.
+private bool setupBuild(ref Build build, const Prelude prelude, const(char)[] path, const(char)[] text, ecrs.registry.EntityId subjectFile, Role role, const(char[])[] defines, bool sharedBase) {
+	auto engine = build.activeEngine;
+	if (!doir.semantics.attach(build.semantics, *engine, null)) return false;
+	build.semantics.evaluation.builtinHook = &foldBuiltin;
+	build.semantics.evaluation.builtinContext = &build;
+	build.semantics.evaluation.comptimeHook = &runComptime;
+	build.comptime.programBytes = text.length;
+
+	PendingFile[4] pending;
+	size_t pendingCount = 0;
+	scope(exit) freePending(pending[0 .. pendingCount]);
+	pending[pendingCount++] = PendingFile(fp.string.String.init, fp.string.String.init, builtinFile, builtinText);
+	size_t subjectSlot = fp.pointer.notFound, backendsSlot = fp.pointer.notFound, standardSlot = fp.pointer.notFound;
+	if (!sharedBase && subjectFile == ecrs.registry.invalidEntity) {
+		subjectSlot = pendingCount++;
+		pending[subjectSlot] = PendingFile(fp.string.String.init, fp.string.String.init, path, text);
+	}
+	if (sharedBase || role != Role.backends) {
+		auto backends = sharedBase ? fp.string.joined(prelude.directory, "reference/backends.doir").get(fp.string.String.init) : backendsPath(prelude, path, text);
+		if (backends.isNull) return false;
+		immutable queued = queueReadFile(build, pending, pendingCount, backends);
+		if (queued.isNull) return false;
+		backendsSlot = queued.get;
+	}
+	auto standard = fp.string.joined(prelude.directory, "std/standard.doir").get(fp.string.String.init);
+	if (standard.isNull) return false;
+	immutable queuedStandard = queueReadFile(build, pending, pendingCount, standard);
+	if (queuedStandard.isNull) return false;
+	standardSlot = queuedStandard.get;
+
+	ecrs.registry.EntityId[4] roots;
+	if (!commitPending(build, pending[0 .. pendingCount], roots[0 .. pendingCount])) return false;
+	immutable builtin = roots[0];
+	if (subjectSlot != fp.pointer.notFound) build.subject = roots[subjectSlot];
+	else if (subjectFile != ecrs.registry.invalidEntity) {
+		build.subject = doir.source.rootOf(*engine, subjectFile);
+		auto ownedSubject = fp.string.clone(text);
+		if ((ownedSubject.isNull && text.length != 0) || !fp.dynarray.pushBack(build.committedFiles, subjectFile)
+			|| !doir.core.evaluation.addFile(build.semantics.evaluation, build.subject, path, ownedSubject.isNull ? fp.string.String.init : ownedSubject.get)) {
+			if (!ownedSubject.isNull) fp.string.free(ownedSubject.get);
+			return false;
+		}
+		if (!doir.core.paste.pasteFiles(build.semantics.evaluation, build.subject)) return false;
+	}
+	if (!sharedBase && role == Role.program) build.semantics.evaluation.program = build.subject; // only a program's root runs (L-Entry)
+	if (defines.length && !addDefines(build, builtin, defines)) return false;
+	if (build.unreadable || hasSyntaxErrors(build)) return true;
+
+	ecrs.registry.EntityId[3] files;
+	size_t fileCount = 0;
+	if (!sharedBase) files[fileCount++] = build.subject;
+	if (backendsSlot != fp.pointer.notFound) files[fileCount++] = roots[backendsSlot];
+	immutable standardRoot = standardSlot == fp.pointer.notFound ? ecrs.registry.invalidEntity : roots[standardSlot];
+	if (standardRoot != ecrs.registry.invalidEntity) files[fileCount++] = standardRoot;
+	return finishSetupTower(build, prelude, builtin, files[0 .. fileCount], standardRoot, sharedBase);
+}
+
+// Scans and finishes the tower, adding the default backend if needed, binds its sites, and adds evaluation levels; false on refusal.
+private bool finishSetupTower(ref Build build, const Prelude prelude, ecrs.registry.EntityId builtin, const(ecrs.registry.EntityId)[] files, ecrs.registry.EntityId standardRoot, bool sharedBase) {
+	if (!doir.tower.readTower(build.tower, build.semantics.evaluation, builtin, files)) return false;
+	if (!build.tower.failed && fp.dynarray.size(build.tower.targets) == 0) {
+		auto defaultPath = fp.string.joined(prelude.directory, "reference/default_backend.doir");
+		if (defaultPath.isNull) return false;
+		scope(exit) fp.string.free(defaultPath.get);
+		PendingFile[1] fallback = [PendingFile(fp.string.String.init, fp.string.String.init, fp.string.slice(defaultPath.get), defaultBackendText)];
+		ecrs.registry.EntityId[1] root;
+		if (!commitPending(build, fallback[], root[]) || !doir.tower.addDefaultBackend(build.tower, root[0])) return false;
+	}
+	build.tower.standard = standardRoot == ecrs.registry.invalidEntity ? fp.pointer.notFound : doir.tower.levelOfRoot(build.tower, standardRoot);
+	if (!build.tower.failed && !doir.tower.finishTower(build.tower, build.semantics.evaluation)) return false;
+	return build.tower.failed || (doir.tower.bindSites(build.tower, *build.activeEngine.store) && addLevels(build, sharedBase));
 }
 
 /// The path a build's `-D` declarations are reported at.
@@ -493,21 +759,6 @@ private bool addDefines(ref Build build, ecrs.registry.EntityId builtin, const(c
 	foreach (line; defines)
 		if (!fp.string.concatenate(text, line) || !fp.string.concatenate(text, "\n")) return false;
 	return doir.core.paste.appendText(build.semantics.evaluation, builtin, definesFile, fp.string.slice(text)) != ecrs.registry.invalidEntity;
-}
-
-// Reads and adds the file at `path`: its root; invalid if it cannot be read, which is reported; notFound on refusal.
-private ecrs.registry.EntityId readFile(ref Build build, const(char)[] path) {
-	auto read = build.semantics.evaluation.readFile(path);
-	if (read.isNull) {
-		build.unreadable = true;
-		auto message = fp.string.joined("cannot read `", path, "`, which every build reads beside the file it is for");
-		if (message.isNull) return refusedRoot;
-		scope(exit) fp.string.free(message.get);
-		return doir.core.evaluation.report(build.semantics.evaluation, ecrs.registry.invalidEntity, diagnose.Kind.error, fp.string.slice(message.get), "run doir from its checkout, or check that standard.doir and reference/ are beside the directory holding bin/doir") ? ecrs.registry.invalidEntity : refusedRoot;
-	}
-	scope(exit) fp.string.free(read.get);
-	immutable root = addFile(build, path, fp.string.slice(read.get));
-	return root == ecrs.registry.invalidEntity ? refusedRoot : root;
 }
 
 // The backends file for the file at `path`: the one its first line names after `backends:`, or `reference/backends.doir`; owned, null on refusal.
@@ -531,7 +782,7 @@ private fp.string.String backendsPath(const Prelude prelude, const(char)[] path,
 
 // Demands `declaration`'s evaluation; one the build is for that is left pending makes the build pending, at the call that is (C-Order).
 private bool demand(ref Build build, ecrs.registry.EntityId declaration, bool counts) {
-	const evaluated = doir.query.query!(doir.semantics.Evaluate)(build.engine, doir.semantics.Evaluate.Key([declaration]));
+	const evaluated = doir.query.query!(doir.semantics.Evaluate)(*build.activeEngine, doir.semantics.Evaluate.Key([declaration]));
 	if (evaluated is null) return false;
 	auto evaluation = &build.semantics.evaluation;
 	if (counts && evaluated.outcome == doir.semantics.Outcome.pending && evaluation.pendingAt == ecrs.registry.invalidEntity) {
@@ -559,7 +810,7 @@ private const(char)[] passesOf(ref Build build, ref const doir.tower.Edge edge) 
 	if (edge.passes == ecrs.registry.invalidEntity) return null;
 	const value = doir.core.folding.valueOf(build.semantics.evaluation, edge.passes);
 	if (value.isNull || value.get.kind != doir.core.components.semantics.ComptimeKind.bytes) return null;
-	return doir.core.strings.text(build.strings, doir.core.strings.StringId(cast(uint) value.get.bits));
+	return doir.core.strings.text(*build.activeStrings, doir.core.strings.StringId(cast(uint) value.get.bits));
 }
 
 // Retires every declaration in the program, through its blocks and bodies, for `target` (L-Erase); false on refusal.
@@ -580,16 +831,17 @@ private bool retireAll(ref doir.query.QueryEngine engine, ecrs.registry.EntityId
 
 // The L-Erase read barrier: no query but the program's own read a declaration lowering retired; false if one did, reported.
 private bool readBarrier(ref Build build, ecrs.registry.EntityId program) {
+	auto store = build.activeEngine.store;
 	immutable id = ecrs.registry.componentId!(doir.components.query.Reads)();
-	auto storage = id == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) build.store, id);
+	auto storage = id == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, id);
 	if (storage is null) return true;
 	immutable evaluates = ecrs.registry.componentId!(doir.components.query.QueryKey!(doir.semantics.Evaluate))();
 	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
 		if (owner == ecrs.registry.invalidEntity) continue;
 		// Only a declaration's evaluation belongs to a level; the program's own may read it.
-		const key = ecrs.context.findComponent!(doir.components.query.QueryKey!(doir.semantics.Evaluate))(build.store, owner);
+		const key = ecrs.context.findComponent!(doir.components.query.QueryKey!(doir.semantics.Evaluate))(*store, owner);
 		if (evaluates == fp.pointer.notFound || key is null || within(build, key.key.related[0], program)) continue;
-		foreach (read; fp.dynarray.slice(ecrs.context.getComponent!(doir.components.query.Reads)(build.store, owner).related)) {
+		foreach (read; fp.dynarray.slice(ecrs.context.getComponent!(doir.components.query.Reads)(*store, owner).related)) {
 			if (!within(build, read, program) || read == program) continue;
 			cast(void) doir.core.evaluation.report(build.semantics.evaluation, key.key.related[0], diagnose.Kind.error, "L-Erase: this declaration, beneath the program, reads one of the program's, which lowering retired", "name only what this level and those beneath it declare (L-Mono)"); // a refusal sets `refused`
 			return false;
@@ -600,13 +852,24 @@ private bool readBarrier(ref Build build, ecrs.registry.EntityId program) {
 
 // Whether `entity` is `root` or declared inside it.
 private bool within(ref const Build build, ecrs.registry.EntityId entity, ecrs.registry.EntityId root) {
+	auto store = build.activeEngine.store;
 	ecrs.registry.EntityId at = entity;
 	foreach (climb; 0 .. doir.core.locations.maxClimb) {
 		if (at == root) return true;
-		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(build.store, at);
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
 		if (parent is null) return false;
 		at = parent.parent;
 	}
+	return false;
+}
+
+// Whether query entity `owner` belongs to this build's semantic evaluation or lowering.
+private bool ownsQuery(ref const Build build, ecrs.registry.EntityId owner) {
+	auto store = build.activeEngine.store;
+	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!(doir.semantics.Evaluate))(*store, owner))
+		return doir.core.evaluation.levelOf(build.semantics.evaluation, fileRootOf(build, key.key.related[0])) != fp.pointer.notFound;
+	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!LowerProgram)(*store, owner))
+		return key.key.related[0] == build.subject;
 	return false;
 }
 
@@ -614,12 +877,13 @@ private bool within(ref const Build build, ecrs.registry.EntityId entity, ecrs.r
 private bool reportedError(ref Build build) {
 	foreach (ref diagnostic; fp.dynarray.slice(build.semantics.evaluation.diagnostics))
 		if (diagnostic.kind == diagnose.Kind.error) return true;
+	auto store = build.activeEngine.store;
 	immutable id = ecrs.registry.componentId!(doir.components.query.QueryDiagnostics)();
-	auto storage = id == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) build.store, id);
+	auto storage = id == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, id);
 	if (storage is null) return false;
 	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
-		if (owner == ecrs.registry.invalidEntity) continue;
-		foreach (ref diagnostic; fp.dynarray.slice(ecrs.context.getComponent!(doir.components.query.QueryDiagnostics)(build.store, owner).items))
+		if (owner == ecrs.registry.invalidEntity || !ownsQuery(build, owner)) continue;
+		foreach (ref diagnostic; fp.dynarray.slice(ecrs.context.getComponent!(doir.components.query.QueryDiagnostics)(*store, owner).items))
 			if (diagnostic.kind == diagnose.Kind.error) return true;
 	}
 	return false;
@@ -627,12 +891,13 @@ private bool reportedError(ref Build build) {
 
 // Copies what every query reported into the build's diagnostics, in the order the queries were first demanded; false on refusal.
 private bool gatherDiagnostics(ref Build build) {
+	auto store = build.activeEngine.store;
 	immutable id = ecrs.registry.componentId!(doir.components.query.QueryDiagnostics)();
-	auto storage = id == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) build.store, id);
+	auto storage = id == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, id);
 	if (storage is null) return true;
 	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
-		if (owner == ecrs.registry.invalidEntity) continue;
-		foreach (ref diagnostic; fp.dynarray.slice(ecrs.context.getComponent!(doir.components.query.QueryDiagnostics)(build.store, owner).items)) {
+		if (owner == ecrs.registry.invalidEntity || !ownsQuery(build, owner)) continue;
+		foreach (ref diagnostic; fp.dynarray.slice(ecrs.context.getComponent!(doir.components.query.QueryDiagnostics)(*store, owner).items)) {
 			doir.core.diagnostics.Related[8] related;
 			size_t count = 0;
 			foreach (ref annotation; fp.dynarray.slice(diagnostic.annotations))
@@ -647,15 +912,18 @@ private bool gatherDiagnostics(ref Build build) {
 	return true;
 }
 
-private bool hasSyntaxErrors(ref const Build build) {
+private bool hasSyntaxErrors(ref Build build) {
+	auto engine = build.activeEngine;
+	foreach (file; fp.dynarray.slice(build.committedFiles))
+		if (doir.source.syntaxErrorCount(*engine, file) > 0) return true;
 	foreach (ref file; fp.dynarray.slice(build.semantics.evaluation.files))
-		if (ecrs.context.hasComponent!(doir.core.components.source.SyntaxErrors)(build.store, file.root)) return true;
+		if (ecrs.context.hasComponent!(doir.core.components.source.SyntaxErrors)(*engine.store, file.root)) return true;
 	return false;
 }
 
 // Adds the tower's levels, highest-ranked first, each seeing those beneath it (R-Unqual, L-Tower).
 // A file's root sees what its namespace levels see.
-private bool addLevels(ref Build build) {
+private bool addLevels(ref Build build, bool withTopSlot) {
 	auto levels = fp.dynarray.slice(build.tower.levels);
 	size_t[doir.core.evaluation.maxTowerLevels] order;
 	foreach (i; 0 .. levels.length) order[i] = i;
@@ -665,10 +933,19 @@ private bool addLevels(ref Build build) {
 			order[j] = order[j - 1];
 			order[j - 1] = swap;
 		}
+	immutable shift = withTopSlot ? 1 : 0;
+	if (withTopSlot) {
+		build.topSlot = ecrs.context.addEntity(*build.activeEngine.store);
+		if (build.topSlot == ecrs.registry.invalidEntity || !doir.core.evaluation.addLevel(build.semantics.evaluation, build.topSlot)) return false;
+	}
 	size_t[doir.core.evaluation.maxTowerLevels] position;
 	foreach (at, index; order[0 .. levels.length]) {
-		position[index] = at;
+		position[index] = at + shift;
 		if (!doir.core.evaluation.addLevel(build.semantics.evaluation, levels[index].root)) return false;
+	}
+	if (withTopSlot) {
+		immutable ulong allBase = levels.length ? (((1UL << (levels.length + 1)) - 1) & ~1UL) : 0;
+		if (!doir.core.evaluation.setBelow(build.semantics.evaluation, 0, allBase)) return false;
 	}
 	foreach (at, index; order[0 .. levels.length]) {
 		ulong below = levels[index].below;
@@ -677,16 +954,17 @@ private bool addLevels(ref Build build) {
 				if (level.kind == doir.tower.LevelKind.namespace && fileRootOf(build, level.root) == levels[index].root) below |= level.below;
 		ulong mask = 0;
 		foreach (j; 0 .. levels.length)
-			if ((below & (1UL << j)) && position[j] > at) mask |= 1UL << position[j];
-		if (!doir.core.evaluation.setBelow(build.semantics.evaluation, at, mask)) return false;
+			if ((below & (1UL << j)) && position[j] > at + shift) mask |= 1UL << position[j];
+		if (!doir.core.evaluation.setBelow(build.semantics.evaluation, at + shift, mask)) return false;
 	}
 	return true;
 }
 
 private ecrs.registry.EntityId fileRootOf(ref const Build build, ecrs.registry.EntityId entity) {
+	auto store = build.activeEngine.store;
 	ecrs.registry.EntityId at = entity;
 	foreach (climb; 0 .. doir.core.locations.maxClimb) {
-		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(build.store, at);
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
 		if (parent is null) break;
 		at = parent.parent;
 	}
@@ -787,7 +1065,7 @@ private bool removeArtifact(const(char)[] directory, ref const doir.emission.Art
 
 // Reports the syntax errors of `file`, the -D text, whose parse no commit reports; false on refusal.
 private bool reportSyntaxErrors(ref const Build build, ref const doir.core.evaluation.File file, ref diagnose.Manager manager) {
-	const errors = ecrs.context.findComponent!(doir.core.components.source.SyntaxErrors)(build.store, file.root);
+	const errors = ecrs.context.findComponent!(doir.core.components.source.SyntaxErrors)(*build.activeEngine.store, file.root);
 	if (errors is null) return true;
 	const text = fp.string.slice(file.text);
 	foreach (ref error; fp.dynarray.slice(errors.errors)) {

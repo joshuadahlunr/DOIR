@@ -709,7 +709,7 @@ Found resolveType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.
 	if (text == "_") return Found([ecrs.registry.invalidEntity], Outcome.pending);
 	Found type = text == doir.core.components.ast.deducedTypeName ? found(builtinNamed(evaluation, "deduced_type")) : resolveName(evaluation, entity, subject, written.name, log);
 	if (type.outcome == Outcome.found && type.entity == ecrs.registry.invalidEntity) return Found([ecrs.registry.invalidEntity], Outcome.missing);
-	if (type.outcome == Outcome.found && (!ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, entity, doir.core.components.ast.TypeOf([type.entity])) || !doir.core.evaluation.wrote!(doir.core.components.ast.TypeOf)(evaluation, entity))) {
+	if (type.outcome == Outcome.found && (!ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, entity, doir.core.components.ast.TypeOf([type.entity])) || !doir.core.evaluation.wroteWhen!(doir.core.components.ast.TypeOf, doir.core.components.ast.LookupTypeOf)(evaluation, entity))) {
 		evaluation.refused = true;
 		return Found([ecrs.registry.invalidEntity], Outcome.failed);
 	}
@@ -742,7 +742,7 @@ private bool resolveFunctionType(ref doir.core.evaluation.Evaluation evaluation,
 	immutable own = parameterNamed(*store, fixture, name);
 	auto type = own != ecrs.registry.invalidEntity ? found(own) : resolveName(evaluation, fixture, fixture, name, log);
 	if (type.outcome != Outcome.found) return resolved && type.outcome != Outcome.failed;
-	if (ecrs.context.setComponent!(doir.core.components.ast.FunctionReturn)(*store, fixture, doir.core.components.ast.FunctionReturn([type.entity])) && doir.core.evaluation.wrote!(doir.core.components.ast.FunctionReturn)(evaluation, fixture)) return resolved;
+	if (ecrs.context.setComponent!(doir.core.components.ast.FunctionReturn)(*store, fixture, doir.core.components.ast.FunctionReturn([type.entity])) && doir.core.evaluation.wroteWhen!(doir.core.components.ast.FunctionReturn, doir.core.components.ast.LookupFunctionReturn)(evaluation, fixture)) return resolved;
 	evaluation.refused = true;
 	return false;
 }
@@ -766,7 +766,7 @@ private bool resolveCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 		}
 	if (!resolved || callee.outcome != Outcome.found || ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(*store, entity)) return resolved;
 	if (ecrs.context.setComponent!(doir.core.components.ast.Call)(*store, entity, doir.core.components.ast.Call([callee.entity])) && ecrs.context.setComponent!(doir.core.components.ast.FunctionInputs)(*store, entity, inputs)
-		&& doir.core.evaluation.wrote!(doir.core.components.ast.Call)(evaluation, entity) && doir.core.evaluation.wrote!(doir.core.components.ast.FunctionInputs)(evaluation, entity)) {
+		&& doir.core.evaluation.wrote!(doir.core.components.ast.Call)(evaluation, entity) && doir.core.evaluation.wroteWhen!(doir.core.components.ast.FunctionInputs, doir.core.components.ast.LookupCall)(evaluation, entity)) {
 		owned = false;
 		return true;
 	}
@@ -804,7 +804,7 @@ bool resolveDeclaration(ref doir.core.evaluation.Evaluation evaluation, ecrs.reg
 		const part = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, type.type);
 		if (part !is null && part.parent == declaration && isFunctionType(*store, type.type)) resolved = resolveFunctionType(evaluation, type.type, log) && resolved;
 	}
-	if (ecrs.context.hasComponent!(doir.core.components.ast.LookupCall)(*store, declaration)) resolved = resolveCall(evaluation, declaration, log) && resolved;
+	if (ecrs.context.hasComponent!(doir.core.components.ast.LookupCall)(*store, declaration) && !ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, declaration)) resolved = resolveCall(evaluation, declaration, log) && resolved;
 	if (auto value = ecrs.context.findComponent!(doir.core.components.ast.LookupValue)(*store, declaration))
 		resolved = resolveName(evaluation, declaration, declaration, value.name, log).outcome != Outcome.failed && resolved;
 	return resolved && !evaluation.refused;

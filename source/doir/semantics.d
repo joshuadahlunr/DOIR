@@ -33,6 +33,7 @@ module doir.semantics;
 static import diagnose;
 static import doir.components.query;
 static import doir.core.components.ast;
+static import doir.core.components.effects;
 static import doir.core.components.semantics;
 static import doir.core.diagnostics;
 static import doir.core.evaluation;
@@ -52,6 +53,7 @@ static import std.algorithm.mutation;
 static import std.typecons;
 
 version(unittest) {
+	static import doir.core.positions;
 	static import doir.core.strings;
 	static import doir.source;
 	static import fp.algorithms;
@@ -122,6 +124,7 @@ bool attach(ref Semantics semantics, ref doir.query.QueryEngine engine, const(ec
 	foreach (root; levels)
 		if (!doir.core.evaluation.addLevel(semantics.evaluation, root)) return false;
 	engine.semantics = &semantics;
+	engine.onEntityRemoved = &evictDeclaration;
 	return true;
 }
 
@@ -136,7 +139,10 @@ bool attach(ref Semantics semantics, ref doir.query.QueryEngine engine, const(ec
 /// assert(semantics.engine is null);
 /// ---
 void free(ref Semantics semantics) {
-	if (semantics.engine !is null && semantics.engine.semantics is &semantics) semantics.engine.semantics = null;
+	if (semantics.engine !is null) {
+		if (semantics.engine.semantics is &semantics) semantics.engine.semantics = null;
+		if (semantics.engine.onEntityRemoved is &evictDeclaration) semantics.engine.onEntityRemoved = null;
+	}
 	semantics.engine = null;
 	doir.core.evaluation.free(semantics.evaluation);
 }
@@ -332,7 +338,7 @@ std.typecons.Nullable!(doir.core.components.semantics.Comptime) comptimeValue(re
 
 // --- helpers -----------------------------------------------------------------
 
-version(unittest) private __gshared size_t runs; // How many evaluations ran, for the tests of what an edit re-runs.
+version(unittest) package(doir) __gshared size_t runs; // How many evaluations ran, for the tests of what an edit re-runs.
 
 // Runs the core on `declaration` as the running query: a state of its own, its reads, writes and diagnostics the query's.
 private Evaluated evaluateOwned(ref Semantics semantics, ecrs.registry.EntityId declaration) {
@@ -410,6 +416,26 @@ private bool demandValue(void* context, ecrs.registry.EntityId declaration) {
 private ecrs.registry.EntityId createOwned(void* context, ecrs.registry.EntityId origin) {
 	auto semantics = cast(Semantics*) context;
 	return doir.query.createEntity(*semantics.engine, origin);
+}
+
+// Evicts a removed declaration's evaluation, stripping any shared-log effects it wrote on live entities and marking them changed.
+private void evictDeclaration(ref doir.query.QueryEngine engine, ecrs.registry.EntityId entity) {
+	immutable queryEntity = doir.query.find!Evaluate(engine, Evaluate.Key([entity]));
+	if (queryEntity == ecrs.registry.invalidEntity) return;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) targets;
+	scope(exit) fp.dynarray.free(targets);
+	if (auto outputs = ecrs.context.findComponent!(doir.components.query.Outputs)(*engine.store, queryEntity)) {
+		foreach (ref item; fp.dynarray.slice(outputs.items)) {
+			if (item.entity == entity) continue;
+			if (!ecrs.context.hasComponent!(doir.core.components.effects.FlagsLog)(*engine.store, item.entity)
+				&& !ecrs.context.hasComponent!(doir.core.components.effects.OverloadsLog)(*engine.store, item.entity)
+				&& !ecrs.context.hasComponent!(doir.core.components.effects.OnLog)(*engine.store, item.entity))
+				continue;
+			cast(void) fp.dynarray.pushBack(targets, item.entity); // best effort on refusal; outputs still strip below
+		}
+	}
+	doir.query.evict!Evaluate(engine, Evaluate.Key([entity]));
+	foreach (target; fp.dynarray.slice(targets)) cast(void) doir.query.markChanged(engine, target); // best effort
 }
 
 
@@ -585,4 +611,29 @@ version(unittest) {
 	assert(freezeLevel(fixture.semantics, 0), "and the program");
 	fp.string.free(describe(fixture));
 	assert(isFrozen(fixture.semantics, 0), "answers read after the freeze leave it frozen");
+}
+
+@system unittest { // editing a declaration from a named type to an inline function type keeps its parser-owned TypeOf, and deleting a modifier strips its FlagsLog entry
+	Fixture fixture;
+	setUp(fixture, libraryText, "f : machine.u8 = 1\n");
+	scope(exit) tearDown(fixture);
+	auto before = describe(fixture);
+	scope(exit) fp.string.free(before);
+	assert(fp.string.contains(fp.string.slice(before), "f answered : u8"), "f starts with named type u8");
+
+	commit(fixture, libraryText, "f : (a: machine.u8) -> machine.u8 = {\n\t_ : _ = a\n}\n");
+	auto after = describe(fixture);
+	scope(exit) fp.string.free(after);
+	immutable declaration = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, doir.source.rootOf(fixture.engine, fixture.files[0])).related[0];
+	const fnType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(fixture.store, declaration);
+	assert(fnType !is null, "re-running f preserves its parser-written TypeOf");
+	assert(ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(fixture.store, fnType.type), "re-running f preserves its inline function type");
+
+	// Deleting a declaration whose evaluation wrote a FlagsLog entry strips that entry from the still-live type.
+	commit(fixture, libraryText, "s : type = {\n\ta : machine.u8\n}\n_ : type = compiler.never_comptime(s)\n");
+	fp.string.free(describe(fixture));
+	immutable structDecl = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, doir.source.rootOf(fixture.engine, fixture.files[0])).related[0];
+	assert((doir.core.types.flagsAt(fixture.semantics.evaluation, structDecl, doir.core.positions.end) & doir.core.components.ast.Flags.NeverComptime) != 0, "modifier applied NeverComptime");
+	commit(fixture, libraryText, "s : type = {\n\ta : machine.u8\n}\n");
+	assert((doir.core.types.flagsAt(fixture.semantics.evaluation, structDecl, doir.core.positions.end) & doir.core.components.ast.Flags.NeverComptime) == 0, "deleting the modifier stripped NeverComptime from s");
 }

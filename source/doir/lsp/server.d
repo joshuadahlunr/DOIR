@@ -45,6 +45,7 @@ static import doir.lsp.features.symbols;
 static import doir.lsp.features.typedefinition;
 static import doir.lsp.features.workspace;
 static import doir.lsp.positions;
+static import doir.lsp.semantics;
 static import doir.lsp.session;
 static import doir.lsp.tokens;
 static import doir.query;
@@ -497,8 +498,11 @@ int run(fp.io.Descriptor input, fp.io.Descriptor output, const(char)[] prelude =
 	doir.core.strings.Strings strings;
 	scope(exit) doir.core.strings.free(strings);
 	engine.strings = &strings;
+	doir.lsp.semantics.Workspace workspace;
+	scope(exit) doir.lsp.semantics.free(workspace);
 	auto session = doir.lsp.session.Session(&engine, &strings, output);
 	session.prelude = prelude;
+	session.workspace = &workspace;
 	scope(exit) {
 		foreach (ref opened; fp.dynarray.slice(session.opened)) fp.string.free(opened.uri);
 		fp.dynarray.free(session.opened);

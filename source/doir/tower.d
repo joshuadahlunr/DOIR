@@ -271,7 +271,7 @@ const(size_t)[] beneath(ref const Tower tower, size_t index, ref size_t[64] buff
 }
 
 
-/// Writes each tower call's callee and arguments as the scan resolved them, as `Call` and `FunctionInputs`, in place of their lookups (`L-Scan`): the scan reads them across every file, so a backends file may name `std.level` though `std` is above it.
+/// Writes each tower call's callee and arguments as the scan resolved them, as `Call` and `FunctionInputs`, leaving their lookups intact (`L-Scan`): the scan reads them across every file, so a backends file may name `std.level` though `std` is above it.
 /// Returns false if an allocation was refused.
 ///
 /// Params:
@@ -300,8 +300,6 @@ bool bindSites(ref const Tower tower, ref ecrs.context.Context store) {
 		if (!ecrs.context.setComponent!(doir.core.components.ast.Call)(store, site.call, doir.core.components.ast.Call([site.callee]))) return false;
 		if (!ecrs.context.setComponent!(doir.core.components.ast.FunctionInputs)(store, site.call, inputs)) return false;
 		owned = false;
-		cast(void) ecrs.context.removeComponent!(doir.core.components.ast.LookupCall)(store, site.call);
-		cast(void) ecrs.context.removeComponent!(doir.core.components.ast.LookupFunctionInputs)(store, site.call);
 	}
 	return true;
 }

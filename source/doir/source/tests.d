@@ -18,7 +18,7 @@ static import doir.core.syntax.lexer;
 static import doir.core.syntax.parser;
 static import doir.engine.locations;
 static import doir.query;
-import doir.source.commits : blockCommits, chunkBytes, commit, commitEdit, committing, deferBuilds, largeCommits, largeFallbacks, maxEdits, mergedPieces;
+import doir.source.commits : blockCommits, chunkBytes, commit, commitEdit, commitFiles, committing, deferBuilds, FileCommit, largeCommits, largeFallbacks, maxEdits, mergedPieces;
 import doir.source.files : addFile, BlockTree, foundBefore, LocatedError, reportSyntaxErrors, rootOf, syntaxErrorCount, textOf, validateInvariants;
 static import ecrs.context;
 static import ecrs.registry;
@@ -1111,5 +1111,88 @@ version(unittest) {
 		auto after = afterOpt.get;
 		scope(exit) fp.dynarray.free(after);
 		assert(fp.dynarray.slice(after) == fp.dynarray.slice(before), "fp.dynarray.slice(after) == fp.dynarray.slice(before)");
+	}
+}
+
+@system unittest { // commitFiles skims multiple files in parallel, agrees with serial commit, keeps ids on edit, and rolls back whole-batch refusals
+	static import ecrs.serialization;
+	auto pool = bc.threadpool.create(2);
+	assert(pool !is null, "pool !is null");
+	scope(exit) bc.threadpool.free(pool);
+
+	immutable oldChunk = chunkBytes;
+	chunkBytes = 40;
+	scope(exit) chunkBytes = oldChunk;
+	static immutable string[3] first = [
+		"a : T = 1\nns : namespace = {\n\tb : T = 2\n}\n",
+		"c : = 3\nd : T = 4\n",
+		"big : namespace = {\n\tp : T = 10\n\tq : T = 20\n\tr : T = 30\n}\n", // larger than 40-byte chunkBytes
+	];
+	static immutable string[3] second = [
+		"a : T = 9\nns : namespace = {\n\tb : T = 2\n}\n",
+		"c : T = 3\nd : T = 4\n",
+		"big : namespace = {\n\tp : T = 10\n\tq : T = 25\n\tr : T = 30\n}\n",
+	];
+	static immutable string[3] names = ["first.doir", "second.doir", "third.doir"];
+
+	auto batchStore = ecrs.context.create(), serialStore = ecrs.context.create();
+	scope(exit) { ecrs.context.free(batchStore); ecrs.context.free(serialStore); }
+	auto batchEngine = doir.query.create(batchStore), serialEngine = doir.query.create(serialStore);
+	scope(exit) { doir.query.free(batchEngine); doir.query.free(serialEngine); }
+	batchEngine.workers = pool;
+	doir.core.strings.Strings batchStrings, serialStrings;
+	scope(exit) { doir.core.strings.free(batchStrings); doir.core.strings.free(serialStrings); }
+
+	ecrs.registry.EntityId[3] batchFiles, serialFiles;
+	FileCommit[3] initial, edited;
+	foreach (i; 0 .. 3) {
+		batchFiles[i] = addFile(batchEngine, batchStrings, names[i]);
+		serialFiles[i] = addFile(serialEngine, serialStrings, names[i]);
+		initial[i] = FileCommit(batchFiles[i], first[i]);
+		edited[i] = FileCommit(batchFiles[i], second[i]);
+	}
+	assert(commitFiles(batchEngine, batchStrings, initial[]) == 1, "one syntax error in the batch");
+	foreach (i; 0 .. 3) assert(commit(serialEngine, serialStrings, serialFiles[i], first[i]) != fp.pointer.allocationRefused, "serial commit succeeds");
+	foreach (i; 0 .. 3) assert(sameDeclarations(batchStore, rootOf(batchEngine, batchFiles[i]), serialStore, rootOf(serialEngine, serialFiles[i])), "batch commit matches serial");
+	immutable keptB = named(batchEngine, batchStrings, rootOf(batchEngine, batchFiles[0]), "ns.b");
+	immutable keptD = named(batchEngine, batchStrings, rootOf(batchEngine, batchFiles[1]), "d");
+
+	assert(commitFiles(batchEngine, batchStrings, edited[]) == 0, "edited batch fixes the error");
+	foreach (i; 0 .. 3) assert(commit(serialEngine, serialStrings, serialFiles[i], second[i]) == 0, "serial edit succeeds");
+	foreach (i; 0 .. 3) assert(sameDeclarations(batchStore, rootOf(batchEngine, batchFiles[i]), serialStore, rootOf(serialEngine, serialFiles[i])), "edited batch matches serial");
+	assert(named(batchEngine, batchStrings, rootOf(batchEngine, batchFiles[0]), "ns.b") == keptB, "unchanged nested entity keeps its id");
+	assert(named(batchEngine, batchStrings, rootOf(batchEngine, batchFiles[1]), "d") == keptD, "unchanged sibling entity keeps its id");
+
+	// A refused allocation anywhere in the batch leaves every file at its previous commit.
+	chunkBytes = oldChunk;
+	auto one = bc.threadpool.create(1);
+	assert(one !is null, "one !is null");
+	scope(exit) bc.threadpool.free(one);
+	for (size_t budget = 0;; ++budget) {
+		auto store = ecrs.context.create();
+		scope(exit) ecrs.context.free(store);
+		auto engine = doir.query.create(store);
+		scope(exit) doir.query.free(engine);
+		engine.workers = one;
+		doir.core.strings.Strings strings;
+		scope(exit) doir.core.strings.free(strings);
+		immutable fileA = addFile(engine, strings, "a.doir"), fileB = addFile(engine, strings, "b.doir");
+		FileCommit[2] baseBatch = [FileCommit(fileA, "x : T = 1\n"), FileCommit(fileB, "y : T = 2\n")];
+		FileCommit[2] nextBatch = [FileCommit(fileA, "x : T = 3\nz : T = 4\n"), FileCommit(fileB, "y : T = 5\n")];
+		assert(commitFiles(engine, strings, baseBatch[]) == 0, "base batch commits");
+		auto before = ecrs.serialization.serialize(store).get;
+		scope(exit) fp.dynarray.free(before);
+		auto allocator = fp.testing.limitAllocations(budget);
+		immutable count = commitFiles(engine, strings, nextBatch[]);
+		fp.testing.restoreAllocator(allocator);
+		if (count != fp.pointer.allocationRefused) {
+			assert(count == 0, "committed batch succeeds cleanly");
+			assert(textIs(engine, fileA, nextBatch[0].text), "first file updated");
+			assert(textIs(engine, fileB, nextBatch[1].text), "second file updated");
+			break;
+		}
+		auto after = ecrs.serialization.serialize(store).get;
+		scope(exit) fp.dynarray.free(after);
+		assert(fp.dynarray.slice(after) == fp.dynarray.slice(before), "refused batch leaves store unchanged");
 	}
 }

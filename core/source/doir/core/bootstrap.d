@@ -131,7 +131,7 @@ private Folded foldBaseType(ref doir.core.evaluation.Evaluation evaluation, ecrs
 			break;
 	}
 	if (!ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(*store, declaration, doir.core.components.ast.TypeDefinition(cast(size_t) size.integerValue, cast(size_t) alignment.integerValue, unique))
-		|| !doir.core.evaluation.wrote!(doir.core.components.ast.TypeDefinition)(evaluation, declaration)) {
+		|| !doir.core.evaluation.wroteWhen!(doir.core.components.ast.TypeDefinition, doir.core.components.ast.LookupCall)(evaluation, declaration)) {
 		evaluation.refused = true;
 		return Folded.failed;
 	}
