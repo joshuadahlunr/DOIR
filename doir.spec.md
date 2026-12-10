@@ -193,20 +193,30 @@ A function's parameters are in scope in its body (`R-Param`).
 
 A function whose type carries neither `std.types.always_comptime` nor `std.types.never_comptime` runs in both stages, decided per call.
 A call whose arguments are all comptime is folded (`C-Call`).
-A call with any runtime argument is emitted against a specialization keyed on its comptime arguments: those parameters are bound to their values in that copy, the parts of the body that depend only on them are folded, and the rest is emitted (`C-Specialize`).
-`std.types.always_comptime` makes every call fold; `std.types.never_comptime` makes every call emit, still specialized on its comptime arguments.
-Which arguments are keys is decided by the parameter types: a parameter whose type is marked `std.types.always_comptime` always receives a comptime argument and is always a key, and one whose type is marked `std.types.share_body_across_values` never is, so its comptime argument must be converted to runtime by the caller (`C-SharedBody`).
-A runtime argument is never part of the key.
+A call with any runtime argument is emitted against a specialization keyed on its comptime parameters (`C-Specialize`).
+A parameter is comptime when its type is: an always-comptime type (`type`, `block`, `deduced type`, `pack`, or any type marked `std.types.always_comptime`, `C-Type`) or a function type (`C-FnType`).
+Every other parameter is a runtime value in an emitted body, whatever its argument was, so it is never part of the key, and a comptime argument to it must be converted to runtime by the caller (`C-RuntimeParam`, `WF-ToRuntime`).
+`std.types.always_comptime` on a function type makes every call fold; `std.types.never_comptime` makes every call emit, still specialized on its comptime parameters.
 
 ```rust
-message : type = std.types.distinct_copy(std.c_string)
-_ : type = std.types.share_body_across_values(message)
-log_t : type = (level: std.u8, text: message) -> void
+log_t : type = (level: std.u8, text: std.c_string) -> void
 log : log_t = { ... }
 
-msg   : message = "connecting"
-msg_r : message = std.comptime_to_runtime(msg)
+msg   : std.c_string = "connecting"
+msg_r : std.c_string = std.comptime_to_runtime(msg)
 _ : void = log(%level, msg_r)   // one body of log for every message
+```
+
+A function that needs a value at compile time asks for it in its parameter's type:
+
+```rust
+lane_count : type = std.types.distinct_copy(std.u8)
+_ : type = std.types.always_comptime(lane_count)
+splat_t : type = (T: type, lanes: lane_count, v: T) -> T
+splat : splat_t = { ... }
+
+four : lane_count = 4
+_ : std.u32 = splat(std.u32, four, %v)   // a body of splat per (T, lanes)
 ```
 
 Functions that are not inlined or evaluated away at comptime are emitted through the `compiler_impl` hooks every backend provides (`T-Sig`).
@@ -329,7 +339,7 @@ Under `H-Boot` this list is the bootstrap: every name below is there because the
 | `compiler.shift_right`                                                                        | `(value: pointer_sized, arg: pointer_sized) -> pointer_sized`   | Comptime shift used by instruction encoders.                                                               |
 | `compiler.truncate_to_byte`                                                                   | `(value: pointer_sized) -> byte`                                | The one narrowing conversion, used by instruction encoders.                                                |
 | `compiler.pointer`                                                                            | `(T: type) -> type`                                             | Pointer constructor (`M-Ctor`); `std.types.pointer` above level 0.                                         |
-| `compiler.always_inline`, `share_body_across_values`, `never_comptime`                                | `(T: type) -> type`                                             | Flag modifiers; `std.functions.always_inline`, `std.types.share_body_across_values`, `never_comptime` above level 0. |
+| `compiler.always_inline`, `never_comptime`                                                    | `(T: type) -> type`                                             | Flag modifiers; `std.functions.always_inline`, `std.types.never_comptime` above level 0.                   |
 | `compiler.assembler.register_for`                                                             | `(T: type, value: T) -> register`                               | The physical register holding a runtime value; receives the binding, not its value (`C-Valid`).            |
 | `compiler.assembler.return_register`                                                          | `(_: type) -> register`                                         | The register a function returns through.                                                                   |
 | `compiler.assembler.placed_label`, `label_number`                                             | `() -> pointer_sized`, `(label: entity) -> pointer_sized`       | The number of the label the line being lowered places, and of a named label, each placement its own, for a machine that marks labels in its code (`B-Label`). |
@@ -411,10 +421,9 @@ The flag set $F$:
 | `Valueless`         | Parser (declaration without `=`)                               | Declared without a value (struct fields, bodiless functions).             |
 | `Namespace`         | `: namespace`                                                  | The entity is a namespace.                                                |
 | `Export`            | `export`                                                       | Visible to importing files (`I-Export`).                                  |
-| `Comptime`          | `C-Constant`, `C-Call`, `C-Type`, `C-FnType`, `C-Specialize`; comptime results (`FP-Address`, `MEM-Static`) | Known during the current level's comptime.                                |
+| `Comptime`          | `C-Constant`, `C-Call`, `C-Type`, `C-FnType`; comptime results (`FP-Address`, `MEM-Static`) | Known during the current level's comptime.                                |
 | `AlwaysComptime`    | `std.types.always_comptime`; builtins `type`, `block`, `deduced type`, `pack`, `compiler.entity`, `compiler.level` | On a type: every value of it is `Comptime` (`C-Type`). On a function type, additionally: every call through it folds (`C-Call`). |
 | `NeverComptime`     | `std.types.never_comptime`                                     | Calls through this function type are never folded (`C-Call`); they are still specialized (`C-Specialize`). |
-| `SharedBody`   | `std.types.share_body_across_values`                                   | An argument passed to a parameter of this type is never a specialization key; a comptime one is converted to runtime (`C-SharedBody`). |
 | `Union`             | `std.types.union`                                              | Fields overlap at offset 0 (`S-Field`).                                   |
 | `Packed`            | `std.types.packed`                                             | Fields are packed to the bit, with no padding (`S-Field`).                |
 | `Signed`            | `compiler.signed_base_type`                                    | Arithmetic, comparison and extension on the type are two's-complement signed (`S-Numeric`). |
@@ -487,12 +496,12 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   \frac{c : \text{Call} \quad c \text{ is emitted (neither folded nor inlined)} \quad a \in \text{FunctionInputs}(c) \quad a \text{ is not a specialization key of } c \text{ (C-Specialize)} \quad \text{Comptime} \in \text{Flags}(a) \quad \text{AlwaysComptime} \notin \text{Flags}(\text{TypeOf}(a)) \quad \alpha(\text{Call}(c)) \neq \mathrm{std.comptime\_to\_runtime}}{\text{ill-formed}}
   $$
   > **In Plain English:** A comptime binding exists only in the compiler.
-  > An emitted call to a function with a body binds its comptime arguments into a specialization (`C-Specialize`), so they never become operands.
-  > The arguments left are those that are not keys: every argument of a prototype without a body (a machine primitive or a linked symbol) or of an indirect call (`FP-Call`), and an argument whose parameter type is marked `std.types.share_body_across_values` (`C-SharedBody`).
+  > An emitted call to a function with a body binds the arguments of its comptime parameters into a specialization (`C-Specialize`), so they never become operands.
+  > The arguments left are those that are not keys: every argument of a prototype without a body (a machine primitive or a linked symbol) or of an indirect call (`FP-Call`), and every argument of a runtime parameter (`C-RuntimeParam`).
   > They are runtime operands, so a comptime binding of an ordinary value type cannot be passed as one without first being converted to runtime by `std.comptime_to_runtime` (`C-ToRuntime`).
   > Literals are the commonest case: a number, string or character is comptime by `C-Constant`, so every constant a primitive such as `std.add` needs has to be named and converted to runtime first.
   > Values of always-comptime types (types, blocks, packs, entities) are exempt: a primitive such as `std.copy(T, v)` consumes its type in the compiler when the instruction is selected, not as an operand.
-  > A body cannot consume one without a copy of its own, so passing one through a function pointer is ill-formed (`FP-Call`), and no type is both always-comptime and `SharedBody` (`M-Flag`).
+  > A body cannot consume one without a copy of its own, so passing one through a function pointer is ill-formed (`FP-Call`).
   > A folded or inlined call is not emitted, so it is not subject to the rule; the transition primitive is exempt, since converting to runtime is exactly what it does.
   > An emitted terminator is a call like any other (`C-Term`).
 - **[WF-Term] Explicit Terminators:**  
@@ -769,7 +778,6 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   | ------------------------------- | ------------------- |
   | `std.types.always_comptime`     | `AlwaysComptime`    |
   | `std.types.never_comptime`      | `NeverComptime`     |
-  | `std.types.share_body_across_values`    | `SharedBody`   |
   | `std.types.union`               | `Union`             |
   | `std.types.packed`              | `Packed`            |
   | `std.pointers.read_only`        | `ReadOnly`         |
@@ -777,7 +785,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   | `std.functions.never_inline`    | `NeverInline`       |
   | `std.functions.always_inline_recursively`  | `Flatten`           |
 
-  A type carrying both `AlwaysComptime` and `NeverComptime`, both `AlwaysComptime` and `SharedBody`, or both `Inline` and `NeverInline`, is ill-formed.
+  A type carrying both `AlwaysComptime` and `NeverComptime`, or both `Inline` and `NeverInline`, is ill-formed.
   Not flag modifiers: the constructors `std.types.pointer`, `std.types.array`, `std.types.function_pointer` (`M-Ctor`) and `std.types.distinct_copy` (`M-Distinct`), `std.types.set_attribute_id` (`AT-Id`), `std.functions.set_symbol_name` (`M-SymbolName`) and `std.functions.load_from_library` (`FP-Load`).
 - **[M-SymbolName] Renaming Is an In-Place Mutation:**  
   $$
@@ -899,7 +907,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   > **In Plain English:** A function type is the type of function declarations and nothing else.
   > A field, a literal, or a call result cannot have a function type; a function held as a value is a `std.types.function_pointer` (`FP-Type`).
   > A call that hands back a function (`bind_arguments`, `set_symbol_name`, `from_entity`) binds its destination as an alias of that function (`A-Bind`), so it is still a function declaration.
-  > A parameter is bound the same way: a function passed to a deduced parameter (`std.functions.address(f)`, `set_symbol_name(f, n)`) is comptime (`C-FnType`), so the call folds, is inlined, or keys a specialization (`C-Specialize`), and in each case the parameter is another name for `f`.
+  > A parameter is bound the same way: a function passed to a deduced parameter (`std.functions.address(f)`, `set_symbol_name(f, n)`) is comptime (`C-FnType`) and its parameter is a comptime parameter, so the call folds, is inlined, or keys a specialization (`C-Specialize`), and in each case the parameter is another name for `f`.
   > A function passed where it would have to be a runtime operand — to a bodyless machine primitive, or through a function pointer — is ill-formed.
 - **[TF-Memo] Former Results Are Memoized:**  
   $$
@@ -1049,6 +1057,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   > **In Plain English:** A function whose last parameter has type `pack` is variadic.
   > The arguments after the fixed ones form the pack, in order, and may have any types; each is still a named binding (`WF-Arg`).
   > The pack itself is always comptime — its size and its element types are known at every call site — while each element keeps its own stage, so a pack may carry runtime values.
+  > In an emitted body an element is a parameter like any other (`C-RuntimeParam`): one of an always-comptime type or a function type is comptime, and any other is runtime.
 - **[F-Access] Reading a Pack:**  
   $$
   \mathrm{std.packs.count}(r) = m \qquad \mathrm{std.packs.type\_of}(r, i) = \text{TypeOf}(b_i) \qquad \mathrm{std.packs.get}(r, i) \rightsquigarrow b_i, \quad i < m \text{ comptime}
@@ -1058,9 +1067,9 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   > A walk over a pack is therefore an inline recursion over a comptime index that unrolls (`C-Inline`, `C-Splice`), dispatching on `std.packs.type_of` per element; a pack's size is bounded by `IL-Pack`.
 - **[F-Specialize] Variadic Functions Specialize per Pack Shape:**  
   $$
-  f \text{ is generated once per distinct } \langle m, \text{TypeOf}(b_1), \dots, \text{TypeOf}(b_m) \rangle \text{ and comptime levels' values (C-Specialize)}
+  f \text{ is generated once per distinct } \langle m, \text{TypeOf}(b_1), \dots, \text{TypeOf}(b_m) \rangle \text{ and the values of its comptime elements (C-Specialize)}
   $$
-  > **In Plain English:** A pack's size and types are part of the call's type, so each shape gets its own body, as each type does under specialization; the elements are otherwise ordinary arguments, so comptime ones key the specialization and runtime ones are passed.
+  > **In Plain English:** A pack's size and types are part of the call's type, so each shape gets its own body, as each type does under specialization; the elements are otherwise ordinary arguments, so those of comptime types key the specialization and the rest are passed as runtime operands, a comptime one converted to runtime first (`WF-ToRuntime`).
   > An indirect call cannot take a pack (`FP-Call`): a function pointer has one fixed shape.
 - **[F-Forward] Forwarding a Pack:**  
   $$
@@ -1074,7 +1083,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   $$
   > **In Plain English:** Only a run of trailing parameters (before a pack, if any) may have defaults, and a call omits a suffix of them.
   > A deduced parameter is never written at a call site, so the grammar gives it no default.
-  > An omitted argument is exactly the literal or named constant, written out: comptime (`C-Constant`), typed by `V-Literal` (or the named constant's type), and treated like any constant: it keys the specialization of an emitted call (`C-Specialize`), and an unkeyed one must be converted to runtime, so a default on a primitive's parameter or a `SharedBody` parameter is only usable by calls that fold (`WF-ToRuntime`).
+  > An omitted argument is exactly the literal or named constant, written out: comptime (`C-Constant`), typed by `V-Literal` (or the named constant's type), and treated like any constant: on a comptime parameter it keys the specialization of an emitted call (`C-Specialize`), and on a runtime parameter it would have to be converted to runtime, so a default on a runtime parameter is only usable by calls that fold or are inlined (`C-RuntimeParam`, `WF-ToRuntime`).
   > A function with both defaults and a pack cannot omit a default and still pass pack levels.
 
 ---
@@ -1115,7 +1124,8 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   $$
   > **In Plain English:** `bind_arguments` binds the leading parameters of a function to comptime arguments — usually types, deduced ones included, since there is no call site to deduce them from, but values of any type may be bound — and gives back the specialization as an ordinary function entity: callable by name, and addressable by `std.functions.address`, which is how a type-erased container stores "end the lifetime of a `T`" as a hook.
   > The bound parameters disappear from its type.
-  > Results are memoized like a former (`TF-Memo`), so specializing twice with the same arguments names one function, and the function `C-Specialize` would generate for a call with those arguments is that same entity.
+  > Results are memoized like a former (`TF-Memo`), so specializing twice with the same arguments names one function, and when every bound parameter is a comptime parameter, the function `C-Specialize` would generate for a call with those arguments is that same entity.
+  > Binding a runtime parameter (`C-RuntimeParam`) is the one way to build an ordinary value into a body: it is an explicit request, so the bound value is comptime in `f'`, which `C-Specialize` never makes on its own.
   > The destination becomes an alias of it (`A-Bind`).
   > The arguments are a pack (`F-Pack`); `std.meta.functions.bind_arguments` is the entity form.
 - **[FP-Library] Loading a Dynamic Library:**  
@@ -1173,7 +1183,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   > A function type marked `std.types.never_comptime` is never folded, even with all-constant arguments; its comptime arguments must be converted to runtime (`std.comptime_to_runtime`).
   > An indirect call through a function pointer never folds, because `c` carries no `FunctionReturn` value (`FP-Call`).
   > An inlined call is not folded as a whole; its body is spliced and each call in it is judged on its own (`C-Inline`).
-  > A call with a runtime argument that is not folded is emitted, specialized on its comptime arguments (`C-Specialize`).
+  > A call with a runtime argument that is not folded is emitted, specialized on its comptime parameters (`C-Specialize`).
 - **[C-Valid] Comptime Boundary:**  
   $$
   \frac{\text{Comptime} \in \text{Flags}(e) \quad \alpha(\text{Call}(e)) : \text{Block} \quad a \in \text{FunctionInputs}(e) \quad \text{Comptime} \notin \text{Flags}(a)}{\text{ill-formed}}
@@ -1201,16 +1211,16 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   > **In Plain English:** Only functions have function types (`TF-FnType`), and the compiler always knows which code a function declaration names, so every function is comptime.
   > A function's comptime-ness says nothing about its calls: whether a call folds is `C-Call`'s question, answered by the arguments and by the function type's flags.
   > A function held at runtime is a function pointer, which is an ordinary runtime value (`FP-Type`).
-- **[C-SharedBody] Parameters That Are Not Keys:**  
+- **[C-RuntimeParam] Parameters of Value Types Are Runtime:**  
   $$
-  \frac{e \text{ a call to } f \quad a_i \in \text{FunctionInputs}(e) \quad p_i \text{ the parameter of } f \text{ it binds} \quad \text{SharedBody} \in \text{Flags}(\alpha(\text{TypeOf}(p_i)))}{a_i \text{ is not a specialization key of } e \text{ (C-Specialize)}}
+  \frac{p \text{ a parameter of } f \quad t = \alpha(\text{TypeOf}(p)) \quad \text{AlwaysComptime} \notin \text{Flags}(t) \quad t \text{ is not a function type}}{p \text{ is a runtime parameter: in every emitted body of } f\text{, } \text{Comptime} \notin \text{Flags}(p)}
   $$
-  > **In Plain English:** `std.types.share_body_across_values` marks a value type whose arguments should share one body rather than get a copy per constant: messages, sizes, anything a helper only passes along.
-  > It is decided per parameter, so a generic `log(T: type, value: T, text: message)` still specializes on `T` and shares its body across every `text`.
-  > A comptime argument to such a parameter of an emitted call is a runtime operand and must be converted to runtime (`WF-ToRuntime`); one of a call that folds is passed as is.
-  > A function with one body for every call — for a stable symbol or a small binary — marks every parameter's type.
-  > The type of `p_i` is read after deduction, so a deduced parameter `v: T` is unkeyed when the argument's type carries the flag.
-  > On a function type the flag has no effect, since a function argument has no runtime form and is always a key (`TF-FnType`).
+  > **In Plain English:** Whether a parameter is comptime is a property of its type, not of what a caller passes.
+  > A parameter of an always-comptime type (`type`, `block`, `deduced type`, `pack`, or any type marked `std.types.always_comptime`) or of a function type is comptime: every argument to it is comptime (`C-Type`, `C-FnType`), and each emitted body is specialized on its value (`C-Specialize`).
+  > Every other parameter is runtime: an emitted body of `f` is one body for every value it receives, so nothing in the body can fold on it, and a `std.if` on it keeps both branches.
+  > A comptime argument to a runtime parameter of an emitted call is therefore a runtime operand and must be converted to runtime first (`WF-ToRuntime`); a call that folds runs in the interpreter and passes it as is (`C-Interpret`), and an inlined call splices the body with the parameter as another name for the argument, stage unchanged (`C-Inline`).
+  > A function that needs a value at compile time — a lane count, a flag that picks an algorithm — says so in the parameter's type: a `distinct_copy` of the value type marked `std.types.always_comptime`, whose every value is comptime and which no caller can pass at runtime.
+  > The type of `p` is read after deduction, so a deduced parameter `v: T` is comptime exactly when the argument's type is always-comptime or a function type.
 - **[D-Deduce] Bidirectional Deduction:**  
   $$
   \frac{f : (T_r : \text{deduced type}, T : \text{deduced type}, v : T) \to T_r \quad \text{TypeOf}(x) = \tau \quad \text{expected}(c) = \rho}{\langle c : \rho = f(x) \rangle \rightsquigarrow f(\rho, \tau, x)}
@@ -1260,14 +1270,13 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   > That is why `std.types.size_bits(T)` can be used in emitted code without converting to runtime: the splice hands back the comptime result as is.
 - **[C-Specialize] Specialization by Comptime Parameters:**  
   $$
-  \frac{e \text{ an emitted call to } f \quad f \text{ has a body} \quad K = \langle (i, v_i) \mid a_i \in \text{FunctionInputs}(e),\ \text{Comptime} \in \text{Flags}(a_i),\ a_i \text{ not unkeyed by C-SharedBody},\ v_i = \text{value of } a_i \rangle}{e \text{ calls } f_K \text{, one specialization per distinct } K \text{, in which each such } p_i \text{ is bound to } v_i \text{ and is comptime}}
+  \frac{e \text{ an emitted call to } f \quad f \text{ has a body} \quad K = \langle (i, v_i) \mid a_i \in \text{FunctionInputs}(e),\ p_i \text{ the parameter it binds is not a runtime parameter (C-RuntimeParam)},\ v_i = \text{value of } a_i \rangle}{e \text{ calls } f_K \text{, one specialization per distinct } K \text{, in which each such } p_i \text{ is bound to } v_i \text{ and is comptime, and every other parameter is runtime}}
   $$
-  > **In Plain English:** A call that cannot fold because some argument is runtime gets its own copy of the callee for the arguments that are comptime: types, deduced types, blocks, packs (`F-Specialize`), and comptime values of any type, literals included.
-  > In that copy those parameters are comptime bindings, so every call in the body whose inputs are all comptime folds (`C-Call`), a `std.if` on one of them keeps one branch (`C-Splice`), and only what depends on the runtime arguments is emitted.
+  > **In Plain English:** A call that cannot fold because some argument is runtime gets its own copy of the callee for its comptime parameters: types, deduced types, blocks, packs (`F-Specialize`), functions, and values of types marked `std.types.always_comptime`.
+  > In that copy those parameters are comptime bindings, so every call in the body whose inputs are all comptime folds (`C-Call`), a `std.if` on one of them keeps one branch (`C-Splice`), and only what depends on the runtime parameters is emitted.
   > Values are compared by their bytes, types and other entities by identity.
-  > So `scale(x, 3)` with runtime `x` emits a body with `3` built in, and a walk over a type's fields by a comptime index unrolls with no special index type.
+  > Every other parameter is runtime (`C-RuntimeParam`), so `scale(x, 3)` with runtime `x` emits one body of `scale` shared by every factor, and the `3` must be converted to runtime first (`WF-ToRuntime`); a `scale` that wants its factor built in takes it as an always-comptime type.
   > The key is part of the call, not of the function: the same `f` may fold at one call and be specialized at another (`C-Stage` tells the body which).
-  > A parameter that should share one body across constants gets a `std.types.share_body_across_values` type (`C-SharedBody`); a caller can also convert an argument to runtime itself, since runtime arguments are not keyed.
   > Specializations are memoized like formers (`TF-Memo`) and belong to the level that creates them (`L-Tower`).
   > Nothing is specialized for a bodyless prototype or an indirect call (`FP-Call`); their comptime operands are converted to runtime instead (`WF-ToRuntime`).
 - **[C-ToRuntime] Bridging a Comptime Value to Runtime:**  
@@ -1284,7 +1293,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   $$
   \mathrm{std.is\_comptime\_evaluation}() = \begin{cases} 1 & \text{the enclosing evaluation is folding this code} \\ 0 & \text{the enclosing evaluation is emitting it} \end{cases}
   $$
-  > **In Plain English:** A function that is sometimes folded and sometimes emitted (one called with all-comptime arguments in one place and a runtime one in another, `C-Specialize`) can ask which it is and branch on the answer.
+  > **In Plain English:** A function that is sometimes folded and sometimes emitted (one called with all-comptime arguments in one place and a runtime one in another, `C-Call`, `C-Specialize`) can ask which it is and branch on the answer.
   > The answer is itself always known at compile time, so it can drive an `std.if`, and `C-Splice` keeps only the branch that applies.
   > There is no implicit bridging between the two worlds: the program states the transition with `std.comptime_to_runtime` where it needs one.
 - **[C-Interpret] Interpretation Executes Every Call:**  
@@ -1367,7 +1376,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   The output builtins are floor too: sections, emission, fixups, `compiler.emit_artifact`, `compiler.assembler.bit_order`, `compiler.levels.bundle` and the `compiler.sections`, `compiler.symbols`, `compiler.relocations` and `compiler.artifacts` accessors, because the machine encoders and the format writers that use them are written below `std` (`O-Format`).
   `compiler.entity` lives at level 0 because the `compiler_impl` hooks need it below `std`, and `compiler.argument_count` and `compiler.argument` let `compiler_impl.pass_arguments` and bridge calls (`T-Bridge`) inspect call arguments without violating `L-Mono`; `compiler.paste_file` is how a build without `std` brings in files, by pasting them; `std.import`, which compiles a file separately, is not its twin but a different operation above level 0.
   One debt is visible: `compiler.entity` pins the entity type to the host word the bootstrap invented.
-  And every name in Part I §7 is still called, by this repository or by the Mizu level Phase 7 ports (`mizu.doir`, `tree/D`); the legacy names nothing called (`always_comptime`, `indicate_yield`, `debug_print`, `current_entity`, `assembler.yield_register`) are retired, and a port that meets one replaces it with its `std` counterpart.
+  And every name in Part I §7 is still called, by this repository or by the Mizu level Phase 7 ports (`mizu.doir`, `tree/D`); the legacy names nothing called (`always_comptime`, `indicate_yield`, `debug_print`, `current_entity`, `assembler.yield_register`) are retired, as is `share_body_across_values`, which `C-RuntimeParam` made the default, and a port that meets one replaces it with its `std` counterpart.
 - **[H-Host] Comptime Host Selection:**  
   $$
   \frac{\text{cmp}(E) \text{ for target } \tau}{\text{executes in the compiler's process on its comptime host } h\text{, never on a target of the build}}
@@ -2218,7 +2227,6 @@ The entries below describe the legacy compiler (`tree/D`) and the references ext
 | Rule | Divergence | Reason |
 | ---- | ---------- | ------ |
 | [AT-Set] | `std.attributes.mark` stores a fresh opaque marker and offers no way to store a chosen entity. | Hook attributes must name a function, so attributes were redesigned as types (`AT-Type`, `AT-Set`). |
-| [C-Specialize] | Specialization is keyed on argument types only, so comptime value arguments share one body and are not bound in it. | The waterfall had no partial evaluation of a call with mixed arguments; a comptime walk over a type's fields cannot be unrolled without it. |
 
 ### Core profile
 

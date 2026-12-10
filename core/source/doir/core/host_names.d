@@ -11,7 +11,7 @@ module doir.core.host_names;
 @nogc nothrow:
 
 /// The revision of `reference/host.doir` these names are.
-enum uint hostRevision = 4;
+enum uint hostRevision = 5;
 
 /// Every entry's name, in `reference/host.doir`'s order.
 static immutable string[] hookNames = [
@@ -34,7 +34,6 @@ static immutable string[] hookNames = [
 	"meta.types.array",
 	"meta.types.always_comptime",
 	"meta.types.never_comptime",
-	"meta.types.share_body_across_values",
 	"meta.types.pointer",
 	"meta.types.function_pointer",
 	"meta.types.union",

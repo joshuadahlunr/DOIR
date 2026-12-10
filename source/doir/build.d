@@ -1084,6 +1084,29 @@ version(unittest) {
 		assert(fp.string.contains(build.semantics.evaluation.pendingReason, "calls itself"), "and says so");
 		assert(artifactsOf(build).length == 0, "nothing is written");
 	}
+	{
+		static import mizu.opcode;
+		static import mizu.portable_format;
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "p.doir", "lane_count : type = std.types.distinct_copy(std.u8)\n_ : type = std.types.always_comptime(lane_count)\n"
+			~ "scale : (T: type, lanes: lane_count, v: T) -> T = {\n\tbits : T = std.numbers.widen(lanes)\n\tfactor : T = std.comptime_to_runtime(bits)\n\tproduct : T = std.integer.multiply(v, factor)\n\t_ : _ = std.return(product)\n}\n"
+			~ "four : lane_count = 4\nthree : lane_count = 3\nfive_c : std.numbers.u64 = 5\nten_c : std.numbers.u64 = 10\nseven_c : std.numbers.u64 = 7\n"
+			~ "five : std.numbers.u64 = std.comptime_to_runtime(five_c)\nten : std.numbers.u64 = std.comptime_to_runtime(ten_c)\nseven : std.numbers.u64 = std.comptime_to_runtime(seven_c)\n"
+			~ "twenty : std.numbers.u64 = scale(std.numbers.u64, four, five)\nthirty : std.numbers.u64 = scale(std.numbers.u64, three, ten)\ntwenty_one : std.numbers.u64 = scale(std.numbers.u64, three, seven)\n_ : _ = std.halt()\n"), "the build opens");
+		assert(evaluate(build) == Outcome.built, "specialized calls build (C-Specialize, C-RuntimeParam)");
+		assert(fp.dynarray.size(build.lowering.functions) == 2, "two specializations: four and three lanes");
+		assert(fp.dynarray.size(build.lowering.calls) == 3, "across three calls");
+		auto loaded = mizu.portable_format.fromPortable(doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]));
+		assert(!loaded.isNull, "Mizu loads the binary");
+		scope(exit) fp.dynarray.free(loaded.get.program);
+		auto program = fp.dynarray.slice(loaded.get.program);
+		mizu.opcode.setupEnvironment(loaded.get.environment, program);
+		cast(void) mizu.opcode.startFromEnvironment(program, loaded.get.environment);
+		assert(loaded.get.environment.memory[cast(size_t) doir.lowering.registerOf(build.lowering, entry(build, 11))] == 20, "four lanes times five is 20");
+		assert(loaded.get.environment.memory[cast(size_t) doir.lowering.registerOf(build.lowering, entry(build, 12))] == 30, "three lanes times ten is 30");
+		assert(loaded.get.environment.memory[cast(size_t) doir.lowering.registerOf(build.lowering, entry(build, 13))] == 21, "three lanes reused times seven is 21");
+	}
 }
 
 @system unittest { // a looping comptime call runs on Mizu, its code cut back out, and an endless one stops at its time limit (C-Interpret, IL-Steps)

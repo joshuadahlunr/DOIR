@@ -4,6 +4,9 @@
 // expect: u64 = 14
 // expect: u64 = 7
 // expect: u64 = 100
+// expect: u64 = 20
+// expect: u64 = 30
+// expect: u64 = 21
 add_one_t : type = (a: std.numbers.u64) -> std.numbers.u64
 add_one : add_one_t = {
 	one : std.numbers.u64 = 1
@@ -35,6 +38,16 @@ clamp : clamp_t = {
 	_ : _ = std.return(v)
 }
 
+// Specialized on its comptime parameters (C-Specialize, C-RuntimeParam): `T` and `lanes` are comptime, while `v` is runtime.
+lane_count : type = std.types.distinct_copy(std.u8)
+_ : type = std.types.always_comptime(lane_count)
+scale_lanes : (T: type, lanes: lane_count, v: T) -> T = {
+	factor_bits : T = std.numbers.widen(lanes)
+	factor : T = std.comptime_to_runtime(factor_bits)
+	product : T = std.integer.multiply(v, factor)
+	_ : _ = std.return(product)
+}
+
 five_constant : std.numbers.u64 = 5
 five : std.numbers.u64 = std.comptime_to_runtime(five_constant)
 six : std.numbers.u64 = add_one(five)
@@ -57,4 +70,12 @@ thousand_constant : std.numbers.u64 = 1000
 thousand : std.numbers.u64 = std.comptime_to_runtime(thousand_constant)
 kept : std.numbers.u64 = clamp(hundred, thousand)
 _ : _ = mizu.debug_print(kept)
+four_lanes : lane_count = 4
+three_lanes : lane_count = 3
+twenty : std.numbers.u64 = scale_lanes(std.numbers.u64, four_lanes, five)
+_ : _ = mizu.debug_print(twenty)
+thirty : std.numbers.u64 = scale_lanes(std.numbers.u64, three_lanes, ten)
+_ : _ = mizu.debug_print(thirty)
+twenty_one : std.numbers.u64 = scale_lanes(std.numbers.u64, three_lanes, seven)
+_ : _ = mizu.debug_print(twenty_one)
 _ : _ = std.halt()

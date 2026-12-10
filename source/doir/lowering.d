@@ -31,6 +31,7 @@ static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
 static import fp.dynarray;
+static import fp.pointer;
 static import fp.string;
 static import std.typecons;
 
@@ -58,14 +59,30 @@ struct Class {
 	ClassKind kind; /// Which class.
 }
 
-/// A function that survives inlining, emitted once after the program's lines (`L-Lower`).
-struct Function {
-	mixin ecrs.relation.Relates!"routine";
+/// One comptime parameter bound in an emitted function specialization (`C-Specialize`, `C-RuntimeParam`).
+struct KeyEntry {
+	mixin ecrs.relation.Relates!"parameter";
+	doir.core.components.semantics.Comptime value; /// The comptime value the parameter is bound to.
 }
 
-/// A call of an emitted function, from another or from the program, which a recursion check reads.
+/// One runtime parameter of an emitted function specialization, with its substituted type (`C-RuntimeParam`).
+struct RuntimeParameter {
+	mixin ecrs.relation.Relates!("parameter", "type");
+}
+
+/// A function specialization that survives inlining, emitted once after the program's lines (`L-Lower`, `C-Specialize`).
+struct Function {
+	mixin ecrs.relation.Relates!"routine";
+	ulong labelNumber; /// Its entry label's unique number.
+	fp.dynarray.DynamicArray!KeyEntry key; /// Its comptime parameters and their bound values; owned.
+	fp.dynarray.DynamicArray!RuntimeParameter runtimeParameters; /// Its runtime parameters, in argument-register order; owned.
+}
+
+/// A call of an emitted function specialization, from another or from the program, which a recursion check reads.
 struct CallEdge {
 	mixin ecrs.relation.Relates!("caller", "callee", "site");
+	size_t callerIndex = fp.pointer.notFound; /// Caller specialization index in `Lowering.functions`, or `notFound` from the program root.
+	size_t calleeIndex = fp.pointer.notFound; /// Callee specialization index in `Lowering.functions`.
 }
 
 /// What an entity is bound to while lowering: a comptime value, or a runtime value in a register.
@@ -93,7 +110,11 @@ struct Lowering {
 	fp.dynarray.DynamicArray!Function functions; /// The functions to emit, in the order first called; owned.
 	fp.dynarray.DynamicArray!CallEdge calls; /// Every call of an emitted function; owned.
 	ecrs.registry.EntityId emitting = ecrs.registry.invalidEntity; /// The function whose body is being emitted, whose `std.return` is `emit_return`.
+	size_t emittingIndex = fp.pointer.notFound; /// Index in `functions` of the specialization being emitted, or `notFound`.
+	ecrs.registry.EntityId activeCall = ecrs.registry.invalidEntity; /// The call line `compiler_impl.call` is marshaling runtime operands for.
+	const(ecrs.registry.EntityId)[] activeOperands; /// The runtime-parameter arguments of `activeCall` (`C-RuntimeParam`), borrowed while `call` runs.
 	size_t emittedFunctions; /// How many queued functions `lower_functions` emitted.
+	ulong nextLabel; /// The last label number handed out, so every placement and specialization gets a distinct one from 1.
 	ulong registers; /// How many registers were given out.
 	size_t lines; /// How many of the program's lines were lowered.
 	bool comptime; /// Whether this compiles a comptime evaluation for the comptime host, where a constant meeting runtime code is loaded into a register (`C-Interpret`).
@@ -118,6 +139,10 @@ enum Lowered : ubyte {
 /// assert(lowering.classes.isNull);
 /// ---
 void free(ref Lowering lowering) {
+	foreach (ref item; fp.dynarray.slice(lowering.functions)) {
+		fp.dynarray.free(item.key);
+		fp.dynarray.free(item.runtimeParameters);
+	}
 	fp.dynarray.free(lowering.classes);
 	fp.dynarray.free(lowering.bindings);
 	fp.dynarray.free(lowering.labels);
@@ -206,13 +231,17 @@ doir.core.host.HookResult fold(ref Lowering lowering, ref doir.core.evaluation.E
 		return failWith(evaluation, call, "B-Label: this names no label lowering placed", "pass a declaration bound to `std.place_label()`, in the body running for a call");
 	}
 	if (path == "argument_count" || path == "argument") {
-		// A call's arguments, which the calling convention passes (L-Mono, T-Sig).
+		// A call's runtime operands, which the calling convention passes (L-Mono, T-Sig, C-RuntimeParam).
 		immutable named = given.length != 0 && given[0].kind == doir.core.components.semantics.ComptimeKind.entity;
-		auto inputs = named ? ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*evaluation.store, given[0].entity) : null;
-		const arguments = inputs is null ? null : fp.dynarray.slice(inputs.related);
+		const(ecrs.registry.EntityId)[] arguments = null;
+		if (named && given[0].entity == lowering.activeCall) arguments = lowering.activeOperands;
+		else if (named) {
+			auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*evaluation.store, given[0].entity);
+			if (inputs !is null) arguments = fp.dynarray.slice(inputs.related);
+		}
 		if (path == "argument_count") {
 			// A count the machine compares and adds to, so it carries the type its line declares (C-Interpret).
-			result = doir.core.components.semantics.Comptime([typeWritten(evaluation, call)], arguments.length, doir.core.components.semantics.ComptimeKind.integer);
+			result = doir.core.components.semantics.Comptime([typeResolved(lowering, evaluation, call)], arguments.length, doir.core.components.semantics.ComptimeKind.integer);
 			return doir.core.host.HookResult.done;
 		}
 		if (given.length == 2 && given[1].bits < arguments.length) {
@@ -330,7 +359,7 @@ Lowered compileCall(ref Lowering lowering, ref doir.core.evaluation.Evaluation e
 		given[i] = Binding([argument, values[i].entity], values[i], noRegister);
 		if (!fp.dynarray.pushBack(lowering.bindings, given[i])) return refusedLowering(evaluation);
 	}
-	immutable called = survives(lowering, evaluation, routine) ? emitCall(lowering, evaluation, call, routine, given[0 .. values.length], 1) : inlineBody(lowering, evaluation, call, routine, given[0 .. values.length], 1);
+	immutable called = survives(lowering, evaluation, routine, given[0 .. values.length]) ? emitCall(lowering, evaluation, call, routine, given[0 .. values.length], 1) : inlineBody(lowering, evaluation, call, routine, given[0 .. values.length], 1);
 	if (called != Lowered.done) return called;
 	const result = bindingOf(lowering, call);
 	if (result is null) {
@@ -442,8 +471,8 @@ private Lowered lowerEntries(ref Lowering lowering, ref doir.core.evaluation.Eva
 			continue;
 		}
 		if (!ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, entry)) {
-			const constant = doir.core.folding.valueOf(evaluation, entry);
-			if (!constant.isNull && !fp.dynarray.pushBack(lowering.bindings, Binding([entry, ecrs.registry.invalidEntity], constant.get, noRegister))) return refusedLowering(evaluation);
+			const found = lookUp(lowering, evaluation, entry);
+			if (!found.isNull && !rebind(lowering, entry, found.get)) return refusedLowering(evaluation);
 			continue;
 		}
 		immutable lowered = lowerLine(lowering, evaluation, entry, depth, machine, yield);
@@ -502,7 +531,7 @@ private Lowered lowerLine(ref Lowering lowering, ref doir.core.evaluation.Evalua
 		doir.core.evaluation.pending(evaluation, line, "the host target gives this callee no body to lower it with yet (roadmap.md Phase 7c)");
 		return Lowered.pending;
 	}
-	if (survives(lowering, evaluation, definition)) return emitCall(lowering, evaluation, line, definition, given[0 .. arguments.length], depth);
+	if (survives(lowering, evaluation, definition, given[0 .. arguments.length])) return emitCall(lowering, evaluation, line, definition, given[0 .. arguments.length], depth);
 	return inlineBody(lowering, evaluation, line, definition, given[0 .. arguments.length], depth);
 }
 
@@ -517,8 +546,19 @@ private Lowered foldLine(ref Lowering lowering, ref doir.core.evaluation.Evaluat
 		values[i] = bound.register == noRegister ? bound.value : doir.core.components.semantics.Comptime([bound.entity], 0, doir.core.components.semantics.ComptimeKind.entity);
 	}
 	doir.core.components.semantics.Comptime result;
+	immutable savedTypeHook = evaluation.typeHook;
+	void* savedTypeContext;
+	savedTypeContext = evaluation.typeContext;
+	evaluation.typeHook = &boundType;
+	evaluation.typeContext = &lowering;
+	scope(exit) {
+		evaluation.typeHook = savedTypeHook;
+		evaluation.typeContext = savedTypeContext;
+	}
 	final switch (doir.core.folding.foldCallWith(evaluation, line, line, values[0 .. given.length], result)) {
-		case doir.core.folding.Folding.folded: return fp.dynarray.pushBack(lowering.bindings, Binding([line, ecrs.registry.invalidEntity], result, noRegister)) ? Lowered.done : refusedLowering(evaluation);
+		case doir.core.folding.Folding.folded:
+			if (result.kind != doir.core.components.semantics.ComptimeKind.entity && result.entity != ecrs.registry.invalidEntity) result.entity = typeResolvedEntity(lowering, result.entity);
+			return fp.dynarray.pushBack(lowering.bindings, Binding([line, ecrs.registry.invalidEntity], result, noRegister)) ? Lowered.done : refusedLowering(evaluation);
 		case doir.core.folding.Folding.notACall, doir.core.folding.Folding.failed: return Lowered.failed;
 		case doir.core.folding.Folding.pending:
 			if (evaluation.pendingAt == ecrs.registry.invalidEntity) doir.core.evaluation.pending(evaluation, line, "this comptime call does not fold without a comptime host (roadmap.md Phase 7d)");
@@ -563,40 +603,188 @@ private Lowered inlineBody(ref Lowering lowering, ref doir.core.evaluation.Evalu
 	return rebind(lowering, line, inner.value) ? Lowered.done : refusedLowering(evaluation);
 }
 
-// Whether `definition` is called rather than inlined: declared outside std and the backend, not always-inline, nothing deduced (C-Inline, C-Specialize).
-private bool survives(ref const Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId definition) {
+// Whether a call of `definition` with `given` is emitted rather than inlined (`C-Inline`, `B-Inline`, `C-Specialize`).
+private bool survives(ref const Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId definition, const(Binding)[] given) {
 	auto store = evaluation.store;
 	if (within(*store, definition, lowering.host) || within(*store, definition, lowering.standard)) return false;
 	immutable type = typeWritten(evaluation, definition);
 	if (doir.core.types.shapeOf(*store, type) != doir.core.types.Shape.function_) return false;
-	if (doir.core.types.flagsAt(evaluation, type, doir.core.positions.end) & doir.core.components.ast.Flags.Inline) return false;
+	immutable flags = doir.core.types.flagsAt(evaluation, type, doir.core.positions.end);
+	if ((flags & (doir.core.components.ast.Flags.Inline | doir.core.components.ast.Flags.AlwaysComptime)) != 0) return false;
+	immutable blockType = doir.core.resolution.builtinNamed(evaluation, "block");
+	immutable packType = doir.core.resolution.builtinNamed(evaluation, "pack");
 	auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, type);
-	immutable deduced = doir.core.resolution.builtinNamed(evaluation, "deduced_type");
 	if (inputs !is null)
-		foreach (parameter; fp.dynarray.slice(inputs.related))
-			if (typeWritten(evaluation, parameter) == deduced) return false;
+		foreach (parameter; fp.dynarray.slice(inputs.related)) {
+			immutable parameterType = typeWritten(evaluation, parameter);
+			if (parameterType == blockType || parameterType == packType) return false;
+		}
+	foreach (ref bound; given) {
+		if (bound.register != noRegister || bound.value.kind != doir.core.components.semantics.ComptimeKind.entity) continue;
+		if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, bound.value.entity) && typeWritten(evaluation, bound.value.entity) == blockType) return false;
+	}
 	return true;
 }
 
-// Emits a call of `function` at `line` through the host's `compiler_impl.call`, queueing the function to be emitted once (T-Sig).
+private enum size_t maxFormal = 2 * maxArguments;
+
+private struct CallPlan {
+	KeyEntry[maxFormal] key;
+	size_t keyCount;
+	RuntimeParameter[maxArguments] runtimeParameters;
+	ecrs.registry.EntityId[maxArguments] operands;
+	size_t runtimeCount;
+}
+
+// Whether a parameter of substituted type `parameterType` is comptime in an emitted body (`C-RuntimeParam`).
+private bool isComptimeParameter(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId parameterType) {
+	if (parameterType == ecrs.registry.invalidEntity) return false;
+	if (doir.core.types.shapeOf(*evaluation.store, parameterType) == doir.core.types.Shape.function_) return true;
+	return (doir.core.types.flagsAt(evaluation, parameterType, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0;
+}
+
+// Solves deduced parameters and splits `routine`'s parameters into `plan`'s specialization key (`C-Specialize`) and runtime operands (`C-RuntimeParam`, `WF-ToRuntime`).
+private Lowered buildCallPlan(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, ecrs.registry.EntityId routine, const(Binding)[] given, ref CallPlan plan) {
+	auto store = evaluation.store;
+	auto declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, routine);
+	if (declared is null) return given.length == 0 ? Lowered.done : failed(evaluation, line, "L-Lower: this call passes arguments to a callee with no function type", "declare the callee with a function type");
+	immutable functionType = doir.core.types.through(*store, declared.type);
+	auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, functionType);
+	const returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*store, functionType);
+	const formal = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	if (formal.length > maxFormal) return failed(evaluation, line, "L-Lower: this callee declares more parameters than lowering binds", "declare at most thirty-two parameters");
+	auto callInputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, line);
+	const arguments = callInputs is null ? null : fp.dynarray.slice(callInputs.related);
+	immutable deduced = doir.core.resolution.builtinNamed(evaluation, "deduced_type");
+	immutable typeBuiltin = doir.core.resolution.builtinNamed(evaluation, "type");
+	Binding[maxFormal] explicitBindings;
+	ecrs.registry.EntityId[maxFormal] explicitArguments;
+	ecrs.registry.EntityId[maxFormal] solvedTypes;
+	size_t next = 0;
+	foreach (index, parameter; formal) {
+		if (typeWritten(evaluation, parameter) == deduced) continue;
+		if (next < given.length) {
+			explicitArguments[index] = arguments[next];
+			explicitBindings[index] = given[next++];
+		} else {
+			const defaultValue = doir.core.folding.valueOf(evaluation, parameter);
+			if (defaultValue.isNull) return failed(evaluation, line, "L-Lower: this call passes too few arguments for the callee's parameters", "pass one argument per non-deduced parameter without a default");
+			explicitArguments[index] = parameter;
+			explicitBindings[index] = Binding([parameter, defaultValue.get.entity], defaultValue.get, noRegister);
+		}
+		if (typeWritten(evaluation, parameter) == typeBuiltin && explicitBindings[index].register == noRegister && explicitBindings[index].value.kind == doir.core.components.semantics.ComptimeKind.entity)
+			solvedTypes[index] = explicitBindings[index].value.entity;
+	}
+	if (next != given.length) return failed(evaluation, line, "L-Lower: this call passes more arguments than the callee has parameters", "pass one argument per non-deduced parameter");
+	solveDeducedInPlan(lowering, evaluation, line, formal, returned, deduced, explicitArguments[0 .. formal.length], explicitBindings[0 .. formal.length], solvedTypes[0 .. formal.length]);
+	return classifyFormal(lowering, evaluation, line, formal, deduced, explicitArguments[0 .. formal.length], explicitBindings[0 .. formal.length], solvedTypes[0 .. formal.length], plan);
+}
+
+// Solves each `deduced type` parameter in `formal` from the arguments it types or from `line`'s destination type (`D-Deduce`, `D-Return`).
+private void solveDeducedInPlan(ref const Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, const(ecrs.registry.EntityId)[] formal, const(doir.core.components.ast.FunctionReturn)* returned, ecrs.registry.EntityId deduced, const(ecrs.registry.EntityId)[] explicitArguments, const(Binding)[] explicitBindings, ecrs.registry.EntityId[] solvedTypes) {
+	auto store = evaluation.store;
+	foreach (index, parameter; formal) {
+		if (typeWritten(evaluation, parameter) != deduced) continue;
+		ecrs.registry.EntityId solved = ecrs.registry.invalidEntity;
+		if (returned !is null && returned.type == parameter) solved = typeResolved(lowering, evaluation, line);
+		foreach (j, typed; formal) {
+			const written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, typed);
+			if (written is null || written.type != parameter) continue;
+			if (explicitBindings[j].register != noRegister && explicitBindings[j].type != ecrs.registry.invalidEntity) solved = explicitBindings[j].type;
+			else if (explicitBindings[j].register == noRegister && explicitBindings[j].value.kind != doir.core.components.semantics.ComptimeKind.entity && explicitBindings[j].value.entity != ecrs.registry.invalidEntity) solved = explicitBindings[j].value.entity;
+			else solved = typeResolved(lowering, evaluation, explicitArguments[j]);
+			break;
+		}
+		solvedTypes[index] = solved;
+	}
+}
+
+// Splits `formal` into `plan`'s comptime specialization key and runtime operands (`C-RuntimeParam`, `WF-ToRuntime`).
+private Lowered classifyFormal(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, const(ecrs.registry.EntityId)[] formal, ecrs.registry.EntityId deduced, const(ecrs.registry.EntityId)[] explicitArguments, const(Binding)[] explicitBindings, const(ecrs.registry.EntityId)[] solvedTypes, ref CallPlan plan) {
+	auto store = evaluation.store;
+	foreach (index, parameter; formal) {
+		if (typeWritten(evaluation, parameter) == deduced) {
+			plan.key[plan.keyCount++] = KeyEntry([parameter], doir.core.components.semantics.Comptime([solvedTypes[index]], 0, doir.core.components.semantics.ComptimeKind.entity));
+			continue;
+		}
+		const written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
+		ecrs.registry.EntityId parameterType = ecrs.registry.invalidEntity;
+		if (written !is null) {
+			foreach (k, candidate; formal)
+				if (candidate == written.type && solvedTypes[k] != ecrs.registry.invalidEntity) parameterType = solvedTypes[k];
+			if (parameterType == ecrs.registry.invalidEntity) parameterType = typeResolvedEntity(lowering, doir.core.types.through(*store, written.type));
+		}
+		if (isComptimeParameter(evaluation, parameterType)) {
+			if (explicitBindings[index].register != noRegister) return failed(evaluation, line, "C-Valid: a runtime value reaches a comptime parameter", "pass a comptime value to this parameter");
+			plan.key[plan.keyCount++] = KeyEntry([parameter], explicitBindings[index].value);
+			continue;
+		}
+		if (explicitBindings[index].register == noRegister && !lowering.comptime) return failed(evaluation, line, "WF-ToRuntime: a call that is emitted passes only runtime values, and this argument is a constant", "convert it with `std.comptime_to_runtime` first");
+		if (plan.runtimeCount >= maxArguments) return failed(evaluation, line, "L-Lower: this call passes more runtime arguments than lowering binds", "pass at most sixteen runtime arguments");
+		plan.runtimeParameters[plan.runtimeCount] = RuntimeParameter([parameter, parameterType]);
+		plan.operands[plan.runtimeCount] = explicitArguments[index];
+		++plan.runtimeCount;
+	}
+	return Lowered.done;
+}
+
+private bool sameSpecialization(ref const Function existing, ecrs.registry.EntityId routine, const(KeyEntry)[] key) {
+	if (existing.routine != routine || fp.dynarray.size(existing.key) != key.length) return false;
+	foreach (i, ref entry; fp.dynarray.slice(existing.key))
+		if (entry.parameter != key[i].parameter || entry.value.kind != key[i].value.kind || entry.value.entity != key[i].value.entity || entry.value.bits != key[i].value.bits) return false;
+	return true;
+}
+
+// Finds `routine`'s specialization for `plan.key` in `lowering.functions`, or queues a new one; `notFound` on refusal.
+private size_t ensureSpecialization(ref Lowering lowering, ecrs.registry.EntityId routine, ref const CallPlan plan) {
+	foreach (i, ref existing; fp.dynarray.slice(lowering.functions))
+		if (sameSpecialization(existing, routine, plan.key[0 .. plan.keyCount])) return i;
+	Function made = Function([routine], ++lowering.nextLabel);
+	foreach (ref entry; plan.key[0 .. plan.keyCount])
+		if (!fp.dynarray.pushBack(made.key, entry)) {
+			fp.dynarray.free(made.key);
+			return fp.pointer.notFound;
+		}
+	foreach (ref parameter; plan.runtimeParameters[0 .. plan.runtimeCount])
+		if (!fp.dynarray.pushBack(made.runtimeParameters, parameter)) {
+			fp.dynarray.free(made.key);
+			fp.dynarray.free(made.runtimeParameters);
+			return fp.pointer.notFound;
+		}
+	if (fp.dynarray.pushBack(lowering.functions, made)) return fp.dynarray.size(lowering.functions) - 1;
+	fp.dynarray.free(made.key);
+	fp.dynarray.free(made.runtimeParameters);
+	return fp.pointer.notFound;
+}
+
+// Emits a call of `routine` at `line` through the host's `compiler_impl.call`, queueing its specialization once (`T-Sig`, `C-Specialize`).
 private Lowered emitCall(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, ecrs.registry.EntityId routine, const(Binding)[] given, size_t depth) {
-	foreach (ref argument; given)
-		if (argument.register == noRegister && !lowering.comptime) return failed(evaluation, line, "WF-ToRuntime: a call that is emitted passes only runtime values, and this argument is a constant", "convert it with `std.comptime_to_runtime` first");
-	if (given.length > argumentRegisters(lowering, evaluation)) return failed(evaluation, line, "T-Sig: this call passes more arguments than the target has argument registers, and nothing is passed in memory until roadmap.md Phase 9", "pass fewer arguments");
-	bool queued = false;
-	foreach (ref emitted; fp.dynarray.slice(lowering.functions)) queued |= emitted.routine == routine;
-	if (!queued && !fp.dynarray.pushBack(lowering.functions, Function([routine]))) return refusedLowering(evaluation);
-	if (!queued && !fp.dynarray.pushBack(lowering.labels, Label([routine], fp.dynarray.size(lowering.labels) + 1))) return refusedLowering(evaluation);
-	if (!fp.dynarray.pushBack(lowering.calls, CallEdge([lowering.emitting, routine, line]))) return refusedLowering(evaluation);
+	CallPlan plan;
+	immutable planned = buildCallPlan(lowering, evaluation, line, routine, given, plan);
+	if (planned != Lowered.done) return planned;
+	if (plan.runtimeCount > argumentRegisters(lowering, evaluation)) return failed(evaluation, line, "T-Sig: this call passes more arguments than the target has argument registers, and nothing is passed in memory until roadmap.md Phase 9", "pass fewer arguments");
+	immutable index = ensureSpecialization(lowering, routine, plan);
+	if (index == fp.pointer.notFound) return refusedLowering(evaluation);
+	immutable labelNumber = lowering.functions[index].labelNumber;
+	if (!fp.dynarray.pushBack(lowering.labels, Label([routine], labelNumber))) return refusedLowering(evaluation);
+	if (!fp.dynarray.pushBack(lowering.calls, CallEdge([lowering.emitting, routine, line], lowering.emittingIndex, index))) return refusedLowering(evaluation);
 	immutable hook = hookNamed(lowering, evaluation, "call");
 	if (hook == ecrs.registry.invalidEntity) return failed(evaluation, line, "T-Sig: the host target has no `compiler_impl.call`, so a call that survives inlining cannot be emitted", "give the machine its calling-convention hooks, or mark the function always_inline");
+	immutable savedCall = lowering.activeCall;
+	const savedOperands = lowering.activeOperands;
+	lowering.activeCall = line;
+	lowering.activeOperands = plan.operands[0 .. plan.runtimeCount];
+	scope(exit) {
+		lowering.activeCall = savedCall;
+		lowering.activeOperands = savedOperands;
+	}
 	immutable Binding[2] handles = [Binding([routine, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime([routine], 0, doir.core.components.semantics.ComptimeKind.entity), noRegister), Binding([line, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime([line], 0, doir.core.components.semantics.ComptimeKind.entity), noRegister)];
 	immutable called = inlineBody(lowering, evaluation, line, hook, handles[], depth);
 	if (called != Lowered.done) return called;
 	const result = bindingOf(lowering, line);
 	if (result is null || result.register == noRegister) return Lowered.done;
 	// The call's register holds the function's value, of the type the line declares.
-	return fp.dynarray.pushBack(lowering.bindings, Binding([line, typeWritten(evaluation, line)], doir.core.components.semantics.Comptime.init, result.register)) ? Lowered.done : refusedLowering(evaluation);
+	return fp.dynarray.pushBack(lowering.bindings, Binding([line, typeResolved(lowering, evaluation, line)], doir.core.components.semantics.Comptime.init, result.register)) ? Lowered.done : refusedLowering(evaluation);
 }
 
 // Emits the emitted function's `return` at `line`: `compiler_impl.emit_return` for a value, the epilogue alone for none (WF-Term).
@@ -614,7 +802,7 @@ private Lowered emitReturn(ref Lowering lowering, ref doir.core.evaluation.Evalu
 	return inlineBody(lowering, evaluation, line, hook, returned[], depth);
 }
 
-// Emits each queued function once, as bodies queue more: entry label, prologue, parameters, body, and a teardown if it runs off its end.
+// Emits each queued function specialization once, as bodies queue more: entry label, prologue, parameters, body, and a teardown if it runs off its end.
 private Lowered emitFunctions(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation) {
 	auto store = evaluation.store;
 	static immutable string[2] placing = ["std", "place_label"];
@@ -622,14 +810,22 @@ private Lowered emitFunctions(ref Lowering lowering, ref doir.core.evaluation.Ev
 	immutable prologue = hookNamed(lowering, evaluation, "prologue"), epilogue = hookNamed(lowering, evaluation, "epilogue");
 	for (size_t i = 0; i < fp.dynarray.size(lowering.functions); ++i) {
 		immutable routine = lowering.functions[i].routine;
+		immutable labelNumber = lowering.functions[i].labelNumber;
 		if (place == ecrs.registry.invalidEntity || prologue == ecrs.registry.invalidEntity || epilogue == ecrs.registry.invalidEntity) return failed(evaluation, routine, "T-Sig: the host target has no `std.place_label`, `compiler_impl.prologue` or `epilogue`, so this function cannot be emitted", "give the machine its calling-convention hooks, or mark the function always_inline");
+		immutable bindingsMark = fp.dynarray.size(lowering.bindings);
 		lowering.emitting = routine;
-		scope(exit) lowering.emitting = ecrs.registry.invalidEntity;
+		lowering.emittingIndex = i;
+		scope(exit) {
+			lowering.emitting = ecrs.registry.invalidEntity;
+			lowering.emittingIndex = fp.pointer.notFound;
+			cast(void) fp.dynarray.resize(lowering.bindings, bindingsMark); // shrinking allocates nothing
+		}
+		if (!fp.dynarray.pushBack(lowering.labels, Label([routine], labelNumber))) return refusedLowering(evaluation);
 		immutable Binding[1] frame = [Binding([routine, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime([routine], 0, doir.core.components.semantics.ComptimeKind.entity), noRegister)];
 		Lowered lowered = inlineBody(lowering, evaluation, routine, place, null, 0);
 		if (lowered == Lowered.done) lowered = inlineBody(lowering, evaluation, routine, prologue, frame[], 0);
 		if (lowered != Lowered.done) return lowered;
-		lowered = copyParameters(lowering, evaluation, routine);
+		lowered = bindSpecializationParameters(lowering, evaluation, i);
 		if (lowered != Lowered.done) return lowered;
 		Yield yield;
 		lowered = lowerEntries(lowering, evaluation, fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, routine).related), 1, false, yield);
@@ -640,42 +836,46 @@ private Lowered emitFunctions(ref Lowering lowering, ref doir.core.evaluation.Ev
 	return recursion(lowering, evaluation);
 }
 
-// Copies each parameter of `routine` out of its argument register with the host's `std.copy`, so a call in the body cannot overwrite it.
-private Lowered copyParameters(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId routine) {
+// Binds specialization `index`'s comptime parameters to their values (`C-Specialize`) and copies its runtime parameters out of their argument registers (`C-RuntimeParam`).
+private Lowered bindSpecializationParameters(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, size_t index) {
+	immutable routine = lowering.functions[index].routine;
+	foreach (ref entry; fp.dynarray.slice(lowering.functions[index].key))
+		if (!fp.dynarray.pushBack(lowering.bindings, Binding([entry.parameter, entry.value.entity], entry.value, noRegister))) return refusedLowering(evaluation);
+	immutable runtimeCount = fp.dynarray.size(lowering.functions[index].runtimeParameters);
+	if (runtimeCount == 0) return Lowered.done;
 	static immutable string[2] copying = ["std", "copy"];
 	immutable copy = findPath(evaluation, lowering.host, copying[]);
 	if (copy == ecrs.registry.invalidEntity) return failed(evaluation, routine, "T-Sig: the host target has no `std.copy`, so an emitted function cannot keep its parameters", "give the machine a body for `std.copy`");
-	auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*evaluation.store, typeWritten(evaluation, routine));
-	if (inputs is null) return Lowered.done;
+	RuntimeParameter[maxArguments] parameters;
+	foreach (slot, ref parameter; fp.dynarray.slice(lowering.functions[index].runtimeParameters)) parameters[slot] = parameter;
 	immutable first = firstArgumentRegister(lowering, evaluation);
-	foreach (slot, parameter; fp.dynarray.slice(inputs.related)) {
-		immutable type = typeWritten(evaluation, parameter);
-		immutable Binding[2] moved = [Binding([type, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime([type], 0, doir.core.components.semantics.ComptimeKind.entity), noRegister), Binding([parameter, type], doir.core.components.semantics.Comptime.init, first + slot)];
-		immutable copied = inlineBody(lowering, evaluation, parameter, copy, moved[], 1);
+	foreach (slot, parameter; parameters[0 .. runtimeCount]) {
+		immutable Binding[2] moved = [Binding([parameter.type, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime([parameter.type], 0, doir.core.components.semantics.ComptimeKind.entity), noRegister), Binding([parameter.parameter, parameter.type], doir.core.components.semantics.Comptime.init, first + slot)];
+		immutable copied = inlineBody(lowering, evaluation, parameter.parameter, copy, moved[], 1);
 		if (copied != Lowered.done) return copied;
 	}
 	return Lowered.done;
 }
 
-// Pending at a call that reaches its own function again: its registers would be overwritten, and saving them is roadmap.md Phase 9's.
+// Pending at a call that reaches its own specialization again: its registers would be overwritten, and saving them is roadmap.md Phase 9's.
 private Lowered recursion(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation) {
 	auto calls = fp.dynarray.slice(lowering.calls);
 	foreach (ref start; calls) {
-		if (start.caller == ecrs.registry.invalidEntity) continue;
-		// Follows calls out of `start.callee`, at most one step per edge, looking for `start.caller`.
-		ecrs.registry.EntityId[64] reached;
+		if (start.callerIndex == fp.pointer.notFound) continue;
+		// Follows calls out of `start.calleeIndex`, at most one step per edge, looking for `start.callerIndex`.
+		size_t[64] reached;
 		size_t count = 1;
-		reached[0] = start.callee;
+		reached[0] = start.calleeIndex;
 		for (size_t at = 0; at < count; ++at)
 			foreach (ref next; calls) {
-				if (next.caller != reached[at]) continue;
-				if (next.callee == start.caller) {
+				if (next.callerIndex != reached[at]) continue;
+				if (next.calleeIndex == start.callerIndex) {
 					doir.core.evaluation.pending(evaluation, start.site, "a function that calls itself needs its registers saved across the call, which roadmap.md Phase 9's allocator does");
 					return Lowered.pending;
 				}
 				bool seen = false;
-				foreach (earlier; reached[0 .. count]) seen |= earlier == next.callee;
-				if (!seen && count < reached.length) reached[count++] = next.callee;
+				foreach (earlier; reached[0 .. count]) seen |= earlier == next.calleeIndex;
+				if (!seen && count < reached.length) reached[count++] = next.calleeIndex;
 			}
 	}
 	return Lowered.done;
@@ -729,7 +929,7 @@ private Bound bindParameters(ref Lowering lowering, ref doir.core.evaluation.Eva
 		if (typeWritten(evaluation, parameter) != deduced) continue;
 		// The return type it is, from the line's declared type (D-Return), unless an argument's type says first.
 		ecrs.registry.EntityId type = ecrs.registry.invalidEntity;
-		if (returned !is null && returned.type == parameter) type = typeWritten(evaluation, line);
+		if (returned !is null && returned.type == parameter) type = typeResolved(lowering, evaluation, line);
 		foreach (typed; formal) {
 			const written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, typed);
 			if (written is null || written.type != parameter) continue;
@@ -794,9 +994,13 @@ private std.typecons.Nullable!Binding lookUp(ref const Lowering lowering, ref do
 	immutable target = doir.core.types.through(*evaluation.store, argument);
 	if (const found = bindingOf(lowering, target)) return typeof(return)(*found);
 	const constant = doir.core.folding.valueOf(evaluation, argument);
-	if (!constant.isNull) return typeof(return)(Binding([argument, ecrs.registry.invalidEntity], constant.get, noRegister));
+	if (!constant.isNull) {
+		doir.core.components.semantics.Comptime resolved = constant.get;
+		if (resolved.kind != doir.core.components.semantics.ComptimeKind.entity && resolved.entity != ecrs.registry.invalidEntity) resolved.entity = typeResolvedEntity(lowering, resolved.entity);
+		return typeof(return)(Binding([argument, ecrs.registry.invalidEntity], resolved, noRegister));
+	}
 	// A `void` value is nothing, such as `std.nothing`, which a block hands back when it yields no value.
-	if (typeWritten(evaluation, target) == doir.core.resolution.builtinNamed(evaluation, "void")) return typeof(return)(Binding([argument, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime.init, noRegister));
+	if (typeResolved(lowering, evaluation, target) == doir.core.resolution.builtinNamed(evaluation, "void")) return typeof(return)(Binding([argument, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime.init, noRegister));
 	// A block is named as itself, wherever it is declared (B-Inline).
 	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, target)) return typeof(return).init;
 	return typeof(return)(Binding([argument, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.entity), noRegister));
@@ -811,9 +1015,28 @@ private bool rebind(ref Lowering lowering, ecrs.registry.EntityId line, Binding 
 // The type a parameter's or line's bound value has: a runtime value's recorded type, a constant's own, or the declared one.
 private ecrs.registry.EntityId typeOfBinding(ref const Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
 	const found = bindingOf(lowering, entity);
-	if (found !is null && found.register != noRegister && found.type != ecrs.registry.invalidEntity) return found.type;
-	if (found !is null && found.register == noRegister && found.value.kind != doir.core.components.semantics.ComptimeKind.entity) return found.value.entity;
-	return typeWritten(evaluation, entity);
+	if (found !is null && found.register != noRegister && found.type != ecrs.registry.invalidEntity) return typeResolvedEntity(lowering, found.type);
+	if (found !is null && found.register == noRegister && found.value.kind != doir.core.components.semantics.ComptimeKind.entity) return typeResolvedEntity(lowering, found.value.entity);
+	return typeResolved(lowering, evaluation, entity);
+}
+
+// wrapper: Evaluation.typeHook callback resolving a formal type parameter through `lowering.bindings` (`C-Specialize`)
+private ecrs.registry.EntityId boundType(void* context, ecrs.registry.EntityId type) {
+	return typeResolvedEntity(*cast(const(Lowering)*) context, type);
+}
+
+// Resolves `type` through `lowering.bindings` when it names a comptime parameter or local bound to a type (`C-Specialize`).
+private ecrs.registry.EntityId typeResolvedEntity(ref const Lowering lowering, ecrs.registry.EntityId type) {
+	const found = bindingOf(lowering, type);
+	if (found !is null && found.register == noRegister && found.value.kind == doir.core.components.semantics.ComptimeKind.entity && found.value.entity != ecrs.registry.invalidEntity) return found.value.entity;
+	return type;
+}
+
+// Resolves `entity`'s declared type through aliases and `lowering.bindings` (`C-Specialize`).
+private ecrs.registry.EntityId typeResolved(ref const Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
+	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, entity);
+	if (declared is null) return ecrs.registry.invalidEntity;
+	return typeResolvedEntity(lowering, doir.core.types.through(*evaluation.store, declared.type));
 }
 
 private ecrs.registry.EntityId typeWritten(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
@@ -829,7 +1052,7 @@ private bool numberLabels(ref Lowering lowering, ref doir.core.evaluation.Evalua
 		if (call is null) continue;
 		char[256] buffer;
 		if (doir.core.folding.stdPath(evaluation, doir.core.types.through(*store, call.callee), buffer) != "place_label") continue;
-		immutable next = fp.dynarray.size(lowering.labels) + 1;
+		immutable next = ++lowering.nextLabel;
 		if (!fp.dynarray.pushBack(lowering.labels, Label([entry], next))) return false;
 		if (!fp.dynarray.pushBack(lowering.bindings, Binding([entry, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime([entry], 0, doir.core.components.semantics.ComptimeKind.entity), noRegister))) return false;
 	}

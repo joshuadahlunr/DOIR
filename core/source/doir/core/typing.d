@@ -42,6 +42,7 @@ enum Typed : ubyte {
 	notACall, /// The declaration calls nothing, or `typeLiteral` was given no literal.
 	typed, /// It agrees with its type.
 	failed, /// It does not, reported, or an allocation was refused (`Evaluation.refused`).
+	perSpecialization, /// An operand or destination is typed by an enclosing function's type parameter (`TF-Local`, `C-Specialize`).
 	pending, /// It needs what the core does not decide yet, such as a pack (`F-Pack`).
 }
 
@@ -145,6 +146,7 @@ Typed typeLiteral(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.
 	}
 	immutable type = typeOf(evaluation, declaration);
 	if (type == ecrs.registry.invalidEntity) return Typed.pending;
+	if (generic(evaluation, type)) return Typed.perSpecialization;
 	// The layout first: reading it evaluates the type, folding a base type, before its shape is read.
 	auto layout = doir.core.types.layoutOf(evaluation, type);
 	if (layout.isNull) return Typed.pending;
@@ -276,7 +278,8 @@ private Typed bindArguments(ref doir.core.evaluation.Evaluation evaluation, ecrs
 		immutable actual = argument == parameter ? ecrs.registry.invalidEntity : typeOf(evaluation, argument);
 		if (argument == parameter) continue;
 		// A value typed by a parameter of the enclosing function is typed per specialization (C-Specialize).
-		if (actual == ecrs.registry.invalidEntity || generic(evaluation, actual)) return Typed.pending;
+		if (actual == ecrs.registry.invalidEntity) return Typed.pending;
+		if (generic(evaluation, actual)) return Typed.perSpecialization;
 		immutable expected = substitute(evaluation, parameters, bindings, written.type);
 		if (expected == ecrs.registry.invalidEntity) {
 			foreach (queryEntity; parameters)
@@ -297,7 +300,7 @@ private Typed bindResult(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	auto written = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, call);
 	immutable placeholder = written !is null && doir.core.strings.text(*evaluation.strings, written.name) == "_";
 	immutable destination = placeholder ? ecrs.registry.invalidEntity : typeOf(evaluation, call);
-	if (destination != ecrs.registry.invalidEntity && generic(evaluation, destination)) return Typed.pending;
+	if (destination != ecrs.registry.invalidEntity && generic(evaluation, destination)) return Typed.perSpecialization;
 	auto returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*store, functionType);
 	auto lookupReturned = ecrs.context.findComponent!(doir.core.components.ast.LookupFunctionReturn)(*store, functionType);
 	immutable implicit = returned is null && lookupReturned !is null && doir.core.strings.text(*evaluation.strings, lookupReturned.name) == "_";

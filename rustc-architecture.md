@@ -219,7 +219,7 @@ An import whose path depends on the lookup it would answer, or a pair of files t
 - **Several targets per build** (`T-Value`), unlike rustc's one target per session.
   Layout and comptime queries of a level that reads a machine signature carry the target in their key (`T-Split`), and per-target components (`VirtualReg_τ`, `PhysicalReg_τ`) and per-target entries of the `Lowered` relation sit side by side in the one store.
 - **Monomorphization.**
-  `SharedBody` and `D-Deduce` call-site solving map onto the mono-item collector.
+  `C-RuntimeParam` and `D-Deduce` call-site solving map onto the mono-item collector.
   Collection follows descent, starting from exported functions.
 - **Codegen units.**
   Register allocation (`REG-*`) works per function, so one function per incremental unit is the right size.

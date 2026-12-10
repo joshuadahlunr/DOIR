@@ -182,7 +182,7 @@ struct Flags {
 	/// Flag bit constants (Part II §1).
 	enum : uint {
 		None = 0, /// No flags set.
-		// Bits 0–12 keep the legacy values, which the legacy `mizu.doir` (`tools/mizu_gen.d`) wrote as constants.
+		// Bits 0–11 keep the legacy values, which the legacy `mizu.doir` (`tools/mizu_gen.d`) wrote as constants.
 		Valueless = 1 << 0, /// Declaration has no value (`x : T`).
 		Namespace = 1 << 1, /// Namespace block.
 		Export = 1 << 2, /// Exported symbol.
@@ -195,7 +195,6 @@ struct Flags {
 		Inline = 1 << 9, /// Request inlining.
 		Flatten = 1 << 10, /// Flatten aggregate fields.
 		Tail = 1 << 11, /// Tail call.
-		SharedBody = 1 << 12, /// Function body shared across specializations.
 		Packed = 1 << 13, /// Aggregate has no padding between fields.
 		Signed = 1 << 14, /// Signed integer base type.
 		Float = 1 << 15, /// Floating-point base type.

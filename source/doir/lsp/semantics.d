@@ -31,10 +31,10 @@ static import fp.string;
 @nogc nothrow:
 
 /// The modifiers `std.types` sets on a type that hover names, each flag with the `std.types` function that sets it.
-static immutable uint[8] modifierFlags = [doir.core.components.ast.Flags.AlwaysComptime, doir.core.components.ast.Flags.NeverComptime, doir.core.components.ast.Flags.Inline, doir.core.components.ast.Flags.NeverInline, doir.core.components.ast.Flags.Pure, doir.core.components.ast.Flags.Tail, doir.core.components.ast.Flags.SharedBody, doir.core.components.ast.Flags.Packed];
+static immutable uint[7] modifierFlags = [doir.core.components.ast.Flags.AlwaysComptime, doir.core.components.ast.Flags.NeverComptime, doir.core.components.ast.Flags.Inline, doir.core.components.ast.Flags.NeverInline, doir.core.components.ast.Flags.Pure, doir.core.components.ast.Flags.Tail, doir.core.components.ast.Flags.Packed];
 
 /// The names of `modifierFlags`, in the same order.
-static immutable string[8] modifierNamesOf = ["always_comptime", "never_comptime", "always_inline", "never_inline", "pure", "tail", "share_body_across_values", "packed"];
+static immutable string[7] modifierNamesOf = ["always_comptime", "never_comptime", "always_inline", "never_inline", "pure", "tail", "packed"];
 
 /// Appends the modifiers of `flags` that hover names to `out_`, joined by `, `, or `none`.
 ///

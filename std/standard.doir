@@ -58,13 +58,6 @@ std : namespace = {
 			_ : _ = std.return(out)
 		}
 
-		export share_body_across_values : modifier_t = {
-			entity : meta.entity = meta.entity_of(in)
-			out_entity : meta.entity = meta.types.share_body_across_values(entity)
-			out : type = meta.from_entity(out_entity)
-			_ : _ = std.return(out)
-		}
-
 		export pointer : type_builder_t = {
 			entity : meta.entity = meta.entity_of(in)
 			out_entity : meta.entity = meta.types.pointer(entity)
@@ -378,7 +371,6 @@ std : namespace = {
 
 			export always_comptime : modifier_t
 			export never_comptime : modifier_t
-			export share_body_across_values : modifier_t
 			export pointer : type_builder_t
 			export function_pointer : type_builder_t
 			export union : modifier_t
@@ -846,7 +838,7 @@ std : namespace = {
 
 	// Bridges a compile-time value into a runtime one.
 	// A comptime binding cannot be an operand of an emitted primitive, which has no body to specialize (WF-ToRuntime), so a value a runtime instruction needs has to cross the boundary explicitly, and the binding it lands in is no longer comptime.
-	// Converting to runtime also opts an argument out of C-Specialize.
+	// A runtime parameter takes only runtime arguments in an emitted call (C-RuntimeParam), so this is also how a constant reaches one.
 	// The type is marked never_comptime so the call itself is never folded away (C-ToRuntime).
 	comptime_to_runtime_t : type = (T: deduced type, v: T) -> T
 	_ : type = types.never_comptime(comptime_to_runtime_t)

@@ -75,6 +75,9 @@ private bool evaluateDeclaration(ref doir.core.evaluation.Evaluation evaluation,
 	final switch (doir.core.typing.typeLiteral(evaluation, declaration)) {
 		case doir.core.typing.Typed.typed: return true;
 		case doir.core.typing.Typed.failed: return false;
+		case doir.core.typing.Typed.perSpecialization:
+			if (!doir.core.folding.isPerCall(evaluation, declaration)) doir.core.evaluation.pending(evaluation, declaration, "this literal's type is a parameter of its function, typed per specialization");
+			return true;
 		case doir.core.typing.Typed.pending:
 			doir.core.evaluation.pending(evaluation, declaration, "the type of this literal is not resolved yet");
 			return true;
@@ -99,6 +102,9 @@ private bool evaluateDeclaration(ref doir.core.evaluation.Evaluation evaluation,
 					return true;
 			}
 		case doir.core.typing.Typed.failed: return false;
+		case doir.core.typing.Typed.perSpecialization:
+			if (!doir.core.folding.isPerCall(evaluation, declaration)) doir.core.evaluation.pending(evaluation, declaration, "this call is typed per specialization of its enclosing function");
+			return true;
 		case doir.core.typing.Typed.pending:
 			doir.core.evaluation.pending(evaluation, declaration, "the core cannot type this call yet");
 			return true;

@@ -229,8 +229,9 @@ emulated : namespace = {
 	_ : _ = std.functions.set_symbol_name(shift_right, shift_right_symbol)
 
 	// Restoring division of an unsigned `dividend` by `divisor`, one bit per step from the top.
-	// `want_remainder` is comptime, so each specialization keeps one answer (rule C-Specialize).
+	// `want_remainder` is a runtime parameter (rule C-RuntimeParam), so the function is always inlined: the splice keeps its caller's comptime flag, and `std.if` keeps one answer (rules C-Inline, C-Splice).
 	long_division_t : type = (U: deduced type, dividend: U, divisor: U, want_remainder: std.u1) -> U
+	_ : type = std.functions.always_inline(long_division_t)
 	long_division : long_division_t = {
 		Cell : type = std.types.pointer(U)
 		zero : U = 0
@@ -311,7 +312,9 @@ emulated : namespace = {
 
 	// Division truncating toward zero, or its remainder, which takes the dividend's sign (rule N-Wrap): long division on the magnitudes, then the sign.
 	// The magnitude of the most negative value is itself, which read as the unsigned twin is the right magnitude, so it needs no special case.
+	// Always inlined, like `long_division`, so `divide` and `remainder` each keep one answer.
 	integer_division_t : type = (T: deduced type, a: T, b: T, want_remainder: std.u1) -> T
+	_ : type = std.functions.always_inline(integer_division_t)
 	integer_division : integer_division_t = {
 		is_signed : std.u1 = std.numbers.is_signed(T)
 		unsigned : block = {

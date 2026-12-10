@@ -1,11 +1,9 @@
-// C-SharedBody: `text` is never a specialization key, so its comptime argument is a runtime operand and must be converted to runtime.
-message_t : type = std.types.distinct_copy(std.c_string)
-_ : type = std.types.share_body_across_values(message_t)
-log : (v: std.u8, text: message_t) -> std.u8 = {
+// WF-ToRuntime: `text` is a runtime parameter (C-RuntimeParam), so the comptime `hello` passed to it by an emitted call must be converted to runtime first.
+log : (v: std.u8, text: std.c_string) -> std.u8 = {
 	_ : _ = std.return(v)
 }
 f : (v: std.u8) -> std.u8 = {
-	hello : message_t = "hello"
+	hello : std.c_string = "hello"
 	r : std.u8 = log(v, hello)
 	_ : _ = std.return(r)
 }

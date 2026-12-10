@@ -367,7 +367,8 @@ private HookResult conversion(void* host, ecrs.registry.EntityId site, ecrs.regi
 	if (given.length != 1 || (given[0].kind != doir.core.components.semantics.ComptimeKind.integer && given[0].kind != doir.core.components.semantics.ComptimeKind.float_) || given[0].entity == ecrs.registry.invalidEntity) return HookResult.pending;
 	auto destination = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, call);
 	if (destination is null) return HookResult.pending;
-	immutable to = doir.core.types.demandThrough(*evaluation, destination.type);
+	ecrs.registry.EntityId to = doir.core.types.demandThrough(*evaluation, destination.type);
+	if (evaluation.typeHook !is null) to = evaluation.typeHook(evaluation.typeContext, to);
 	immutable from = numberOf(*evaluation, given[0].entity), into = numberOf(*evaluation, to);
 	if (from.width == 0 || into.width == 0) return HookResult.pending;
 	if (kind != Conversion.floatConvert && (from.float_ || into.float_)) return HookResult.pending;
@@ -402,7 +403,6 @@ static immutable Entry[] entries = [
 	Entry("meta.types.function_pointer", &constructHook!(false, doir.core.components.ast.ReservedUnique.functionPointer)),
 	Entry("meta.types.always_comptime", &modifyHook!(doir.core.components.ast.Flags.AlwaysComptime)),
 	Entry("meta.types.never_comptime", &modifyHook!(doir.core.components.ast.Flags.NeverComptime)),
-	Entry("meta.types.share_body_across_values", &modifyHook!(doir.core.components.ast.Flags.SharedBody)),
 	Entry("meta.types.union", &modifyHook!(doir.core.components.ast.Flags.Union)),
 	Entry("meta.types.packed", &modifyHook!(doir.core.components.ast.Flags.Packed)),
 	Entry("meta.types.distinct_copy", &distinctCopy),

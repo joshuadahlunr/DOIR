@@ -353,7 +353,7 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
 - **Deliverables:**
   - `mizu.doir` and `standard.mizu.doir` ported from `tree/D` (not yet in this repository): the mizu backend this phase runs, imported into a backend namespace, made a target and lowered onto `compiler.levels.builtin` as `reference/backends.doir` does, and what `test.doir` and `test_call.doir` include.
     `reference/machine.doir` states what the port has to satisfy.
-  - The `compiler` names a backend needs before level 1 can run (`H-Boot`): `compiler.signed_base_type`, `float_base_type`, `comptime_base_type`, the modifiers `never_comptime`, `always_inline` and `share_body_across_values`, the encoder helpers `shift_right` and `truncate_to_byte`, `indicate_return`, `return`, `block_result`, the `compiler.level` type and `levels.make`, `this_file`, `lower_to`, `check`, `set_host` and `builtin`, and `compiler.paste_file`, which the backends file pastes `machine.doir` in with (`I-Paste`).
+  - The `compiler` names a backend needs before level 1 can run (`H-Boot`): `compiler.signed_base_type`, `float_base_type`, `comptime_base_type`, the modifiers `never_comptime` and `always_inline`, the encoder helpers `shift_right` and `truncate_to_byte`, `indicate_return`, `return`, `block_result`, the `compiler.level` type and `levels.make`, `this_file`, `lower_to`, `check`, `set_host` and `builtin`, and `compiler.paste_file`, which the backends file pastes `machine.doir` in with (`I-Paste`).
     These are what the Mizu port and its backends file call; each system in the port's `run_schedule` calls becomes a `compiler.levels.check` on the target whose entities it analyses (`L-Sema`), and its `override_fallback_schedule` becomes the passes of the Mizu edges, onto `builtin` and from `std`, which both run the legacy schedule as it stands.
   - The tower scan (`L-Scan`, `L-Tower`): before ascent, read every `make`, `this_file` and `lower_to` call, resolve their arguments by name across the build's files, add the implicit edges (`L-Lower`), reject cycles, and rank the levels.
     This phase needs only the conventional tower, one target under `std` and the program; Phase 12 exercises the rest.
@@ -578,7 +578,7 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
 ### Phase 16: Measurement (Chapter 4)
 - **Goal:** Turn the design claims into numbers.
 - **Deliverables:**
-  - The control is the legacy waterfall compiler (`tree/D`), not a new implementation: it compiles the same language through a fixed pass schedule (the one `reference/machine.doir` transcribes), so it differs from this compiler in architecture and in the legacy divergences spec Part III records (`C-Specialize`, `AT-Set`, `C-Valid`).
+  - The control is the legacy waterfall compiler (`tree/D`), not a new implementation: it compiles the same language through a fixed pass schedule (the one `reference/machine.doir` transcribes), so it differs from this compiler in architecture and in the legacy divergences spec Part III records (`AT-Set`, `C-Valid`).
     Deliverable: the corpus programs both compilers accept and whose result no recorded divergence changes, with their outputs checked equal, and the list of programs left out and why.
   - A second control, the core (Phases 4, 5, 8, 10 and 11): a waterfall like the legacy one, on this code base and the same semantics, so architecture is the only difference between it and this compiler.
   - Wall-clock compile time and peak memory against both controls.

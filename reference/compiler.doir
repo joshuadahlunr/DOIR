@@ -221,7 +221,6 @@ compiler : namespace = {
 
 	modifier_t : type = (T: type) -> type	// Comptime
 	always_inline : modifier_t
-	share_body_across_values : modifier_t
 	// Whether a call may be folded is a property of its callee, so the flag has to be reachable on a type from the level that declares it.
 	never_comptime : modifier_t
 
@@ -236,7 +235,7 @@ compiler : namespace = {
 		return_register : return_register_t
 
 		// Returns the register it pinned.
-		// The legacy SharedBody on these function types has no effect under C-SharedBody, which reads the flag on parameter types; every call folds anyway.
+		// The legacy SharedBody on these function types is retired: parameters of value types are runtime by default (C-RuntimeParam), and every call folds anyway.
 		pin_register_t : type = (T: type, value: T, register: register) -> register	// SharedBody
 		pin_register : pin_register_t
 

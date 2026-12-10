@@ -293,7 +293,11 @@ private void typeByDestination(ref doir.core.evaluation.Evaluation evaluation, e
 	immutable number = value.kind == doir.core.components.semantics.ComptimeKind.integer || value.kind == doir.core.components.semantics.ComptimeKind.float_;
 	if (!number || value.entity != ecrs.registry.invalidEntity) return;
 	auto declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, declaration);
-	if (declared !is null) value.entity = through(*evaluation.store, declared.type);
+	if (declared !is null) {
+		ecrs.registry.EntityId target = through(*evaluation.store, declared.type);
+		if (evaluation.typeHook !is null) target = evaluation.typeHook(evaluation.typeContext, target);
+		value.entity = target;
+	}
 }
 
 // Binds `callee`'s explicit parameters to `values`, in order, in `frame`; false if they do not match.

@@ -1,5 +1,5 @@
 /// The bootstrap (`H-Boot`): the level-0 builtins the core folds itself, as a declaration that calls one is evaluated, in lexical order (`C-Order`).
-/// The floor's modifiers, `compiler.always_inline`, `share_body_across_values` and `never_comptime`, apply their flags (`M-Flag`).
+/// The floor's modifiers, `compiler.always_inline` and `never_comptime`, apply their flags (`M-Flag`).
 /// `compiler.base_type`, `comptime_base_type`, `signed_base_type` and `float_base_type` make the declaration a base type of the layout their constant arguments give (`S-Numeric`, `M-Distinct`), and `compiler.pointer` hands back the pointer type to its argument, one per pointee (`M-Ctor`, `TF-Memo`), which the declaration becomes an alias of (`A-Bind`).
 /// The builtin block's `type`, `block`, `deduced_type` and `pack` get their reserved discriminators when they are evaluated.
 ///
@@ -43,14 +43,13 @@ enum Builtin : ubyte {
 	floatBaseType, /// `compiler.float_base_type`: `Float`, and the float discriminator (`S-Numeric`).
 	pointer, /// `compiler.pointer(T)`, the pointer to `T` (`M-Ctor`).
 	alwaysInline, /// `compiler.always_inline(t)`, the floor's `Inline` modifier (`M-Flag`).
-	shareBodyAcrossValues, /// `compiler.share_body_across_values(t)`, the floor's `SharedBody` modifier (`M-Flag`, `C-SharedBody`).
 	neverComptime, /// `compiler.never_comptime(t)`, the floor's `NeverComptime` modifier (`M-Flag`).
 }
 
-private static immutable string[Builtin.max + 1] builtinNames = ["", "base_type", "comptime_base_type", "signed_base_type", "float_base_type", "pointer", "always_inline", "share_body_across_values", "never_comptime"];
+private static immutable string[Builtin.max + 1] builtinNames = ["", "base_type", "comptime_base_type", "signed_base_type", "float_base_type", "pointer", "always_inline", "never_comptime"];
 
 // The flag each floor modifier applies, 0 for a builtin that is no modifier.
-private static immutable uint[Builtin.max + 1] modifierFlag = [0, 0, 0, 0, 0, 0, doir.core.components.ast.Flags.Inline, doir.core.components.ast.Flags.SharedBody, doir.core.components.ast.Flags.NeverComptime];
+private static immutable uint[Builtin.max + 1] modifierFlag = [0, 0, 0, 0, 0, 0, doir.core.components.ast.Flags.Inline, doir.core.components.ast.Flags.NeverComptime];
 
 /// How `fold` went.
 enum Folded : ubyte {
@@ -116,7 +115,7 @@ private Folded foldBaseType(ref doir.core.evaluation.Evaluation evaluation, ecrs
 	size_t unique = doir.core.components.ast.ReservedUnique.structural;
 	uint flags = 0;
 	final switch (builtin) {
-		case Builtin.none, Builtin.pointer, Builtin.alwaysInline, Builtin.shareBodyAcrossValues, Builtin.neverComptime: assert(false, "folding a base type from no base type builtin");
+		case Builtin.none, Builtin.pointer, Builtin.alwaysInline, Builtin.neverComptime: assert(false, "folding a base type from no base type builtin");
 		case Builtin.baseType: break;
 		case Builtin.comptimeBaseType:
 			unique = doir.core.types.freshUnique(evaluation);

@@ -139,6 +139,9 @@ alias DemandHook = bool function(void* context, ecrs.registry.EntityId declarati
 /// Creates an entity the core makes while evaluating, such as a constructed type, for a caller that owns what it creates; `invalidEntity` on refusal.
 alias CreateHook = ecrs.registry.EntityId function(void* context, ecrs.registry.EntityId origin) @nogc nothrow;
 
+/// Resolves a formal type parameter to its bound type while lowering folds a specialized body (`C-Specialize`); returns `type` unchanged if unbound.
+alias TypeHook = ecrs.registry.EntityId function(void* context, ecrs.registry.EntityId type) @nogc nothrow;
+
 /// A file the evaluation reads: the root block it was parsed under, its path and its text.
 struct File {
 	mixin ecrs.relation.Relates!"root";
@@ -187,6 +190,8 @@ struct Evaluation {
 	DemandHook demandHook = null; /// Evaluates another declaration on demand in place of the core, or null.
 	CreateHook createHook = null; /// Creates the entities the core makes, or null to add them to the store.
 	void* hookContext = null; /// What `demandHook` and `createHook` work on, borrowed.
+	TypeHook typeHook = null; /// Resolves a formal type parameter during specialized folding, or null.
+	void* typeContext = null; /// What `typeHook` works on, borrowed.
 	ecrs.registry.EntityId logOwner = ecrs.registry.invalidEntity; /// The owner of the effect-log entries written, in place of the declaration that writes them, or `invalidEntity`.
 }
 

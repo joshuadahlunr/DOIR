@@ -1,6 +1,6 @@
 /// Flag modifiers (`M-Flag`): `c : type = μ(a)` adds μ's flag to what `a` stands for (`M-Alias`), as an entry of its positioned log owned by `c`, and makes `c` an alias of it (`A-Bind`).
 /// A read at a position sees the flags applied before it (`M-Lexical`, `C-Order`), whatever order demand evaluated them in; applying one twice is applying it once, and order does not matter (`M-Idempotent`, `M-Commute`).
-/// A type both `AlwaysComptime` and `NeverComptime`, `AlwaysComptime` and `SharedBody`, or `Inline` and `NeverInline` is ill-formed (`M-Flag`), and a type of a lower level is frozen before this one runs (`M-Freeze`).
+/// A type both `AlwaysComptime` and `NeverComptime`, or `Inline` and `NeverInline`, is ill-formed (`M-Flag`), and a type of a lower level is frozen before this one runs (`M-Freeze`).
 /// `freeze` folds every log of a level once into the `FrozenFlags` that cross-level readers read by entity alone (`L-Freeze`).
 ///
 /// Examples:
@@ -42,20 +42,19 @@ version(unittest) static import fp.testing;
 @nogc nothrow:
 
 /// The pairs of flags no entity may carry both of (`M-Flag`).
-static immutable uint[2][3] contradictions = [
+static immutable uint[2][2] contradictions = [
 	[doir.core.components.ast.Flags.AlwaysComptime, doir.core.components.ast.Flags.NeverComptime],
-	[doir.core.components.ast.Flags.AlwaysComptime, doir.core.components.ast.Flags.SharedBody],
 	[doir.core.components.ast.Flags.Inline, doir.core.components.ast.Flags.NeverInline],
 ];
 
 /// How to fix contradictory flags (`M-Flag`).
-enum contradictionHint = "remove one of the two modifiers; no type is both AlwaysComptime and NeverComptime, AlwaysComptime and SharedBody, or Inline and NeverInline";
+enum contradictionHint = "remove one of the two modifiers; no type is both AlwaysComptime and NeverComptime, or Inline and NeverInline";
 
 /// How to fix a modifier of a lower level's type (`M-Freeze`).
 enum frozenHint = "make a variant of the type with std.types.distinct_copy, and modify that; a lower level's types are frozen before this level runs";
 
 /// The flags of the flag modifiers, as `apply` takes them (`M-Flag`).
-enum uint modifierFlags = doir.core.components.ast.Flags.AlwaysComptime | doir.core.components.ast.Flags.NeverComptime | doir.core.components.ast.Flags.SharedBody
+enum uint modifierFlags = doir.core.components.ast.Flags.AlwaysComptime | doir.core.components.ast.Flags.NeverComptime
 	| doir.core.components.ast.Flags.Union | doir.core.components.ast.Flags.Packed | doir.core.components.ast.Flags.ReadOnly
 	| doir.core.components.ast.Flags.Inline | doir.core.components.ast.Flags.NeverInline | doir.core.components.ast.Flags.Flatten;
 
@@ -375,7 +374,6 @@ version(unittest) {
 	assert(contradiction.annotations[0].target == targetType, "contradiction.annotations[0].target == t");
 	assert(contradiction.annotations[1].target == first, "contradiction.annotations[1].target == first");
 
-	assert(!apply(fixture.evaluation, third, targetType, doir.core.components.ast.Flags.SharedBody), "AlwaysComptime and SharedBody contradict too");
 	assert(apply(fixture.evaluation, third, targetType, doir.core.components.ast.Flags.Inline), "apply(f.evaluation, third, t, doir.core.components.ast.Flags....");
 	assert(!apply(fixture.evaluation, fourth, targetType, doir.core.components.ast.Flags.NeverInline), "!apply(f.evaluation, fourth, t, doir.core.components.ast.Flag...");
 
@@ -396,7 +394,7 @@ version(unittest) {
 @system unittest { // the floor's modifiers fold through the bootstrap, and the declaration aliases what it modified (A-Bind)
 	static import doir.core.semantics;
 	Fixture fixture;
-	setUp(fixture, "t : type = {}\n_ : type = compiler.never_comptime(t)\n_ : type = compiler.always_inline(t)\n", "type : type = {}\ncompiler : namespace = {\n\tnever_comptime : type\n\talways_inline : type\n\tshare_body_across_values : type\n}\n");
+	setUp(fixture, "t : type = {}\n_ : type = compiler.never_comptime(t)\n_ : type = compiler.always_inline(t)\n", "type : type = {}\ncompiler : namespace = {\n\tnever_comptime : type\n\talways_inline : type\n}\n");
 	scope(exit) tearDown(fixture);
 	immutable targetType = entry(fixture, fixture.root, 0);
 	assert(doir.core.semantics.evaluate(fixture.evaluation, entry(fixture, fixture.root, 1), null), "doir.core.semantics.evaluate(f.evaluation, entry(f, f.root, 1...");

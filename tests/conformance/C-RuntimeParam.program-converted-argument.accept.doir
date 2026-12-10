@@ -1,0 +1,11 @@
+// C-RuntimeParam: `factor` is a runtime parameter, so an emitted call passes it a value converted to runtime, and one body of `scale` serves every factor.
+scale : (v: std.u8, factor: std.u8) -> std.u8 = {
+	out : std.u8 = std.multiply(v, factor)
+	_ : _ = std.return(out)
+}
+seed : std.u8 = 7
+x : std.u8 = std.comptime_to_runtime(seed)
+three : std.u8 = 3
+three_runtime : std.u8 = std.comptime_to_runtime(three)
+r : std.u8 = scale(x, three_runtime)
+_ : _ = std.halt()
