@@ -1,0 +1,259 @@
+// The Intel HEX (I32HEX) executable format (`roadmap.md` Phase 9, rules O-Format, O-Section).
+// It emits uppercase ASCII I32HEX records with 32-bit extended linear address records (`04`), up to 16 bytes per data record (`00`), and an end-of-file record (`01`), skipping zero-filled sections.
+// It has no dynamic linker, so `dynamic_imports` is 0 and pairing it with an operating system that imports dynamic symbols is rejected (`O-Format`).
+// It writes the hex image to `output_path`, which the backends file defines beside the paste (`O-Artifact`).
+
+export object : namespace = {
+	code_name : compiler.byte_pointer = ".text"
+	code_flags : compiler.pointer_sized = 1
+	code_alignment : compiler.pointer_sized = 16
+	code : compiler.section = compiler.sections.make(code_name, code_flags, code_alignment)
+
+	ro_name : compiler.byte_pointer = ".rodata"
+	ro_flags : compiler.pointer_sized = 0
+	ro_alignment : compiler.pointer_sized = 16
+	read_only : compiler.section = compiler.sections.make(ro_name, ro_flags, ro_alignment)
+
+	data_name : compiler.byte_pointer = ".data"
+	data_flags : compiler.pointer_sized = 2
+	data_alignment : compiler.pointer_sized = 16
+	data : compiler.section = compiler.sections.make(data_name, data_flags, data_alignment)
+
+	zero_name : compiler.byte_pointer = ".bss"
+	zero_flags : compiler.pointer_sized = 6
+	zero_alignment : compiler.pointer_sized = 16
+	zero : compiler.section = compiler.sections.make(zero_name, zero_flags, zero_alignment)
+
+	dynamic_imports : compiler.pointer_sized = 0
+}
+
+// Record-formatting helpers for `compiler_impl.write_object`.
+hex_writer : namespace = {
+	// Emits a single uppercase ASCII hex digit for the low 4 bits of `nibble`.
+	emit_nibble : (file: compiler.section, nibble: compiler.pointer_sized) -> void = {
+		mask : compiler.pointer_sized = 15
+		ten : compiler.pointer_sized = 10
+		zero_ch : compiler.pointer_sized = 48
+		alpha_base : compiler.pointer_sized = 55
+		nothing : void = void()
+		n : compiler.pointer_sized = std.bitwise_and(nibble, mask)
+		is_digit : machine.u1 = std.integer.is_less(n, ten)
+		digit_blk : block = {
+			ch : compiler.pointer_sized = std.integer.add(zero_ch, n)
+			_ : _ = std.block_result(ch)
+		}
+		alpha_blk : block = {
+			ch : compiler.pointer_sized = std.integer.add(alpha_base, n)
+			_ : _ = std.block_result(ch)
+		}
+		ascii : compiler.pointer_sized = std.if(is_digit, digit_blk, alpha_blk)
+		out_byte : compiler.byte = std.numbers.truncate(ascii)
+		_ : compiler.byte = compiler.emit(file, out_byte)
+		_ : _ = std.return(nothing)
+	}
+
+	// Emits two uppercase ASCII hex digits for the low 8 bits of `value`.
+	emit_hex_byte : (file: compiler.section, value: compiler.pointer_sized) -> void = {
+		four : compiler.pointer_sized = 4
+		nothing : void = void()
+		hi : compiler.pointer_sized = std.shift_right(value, four)
+		_ : void = emit_nibble(file, hi)
+		_ : void = emit_nibble(file, value)
+		_ : _ = std.return(nothing)
+	}
+
+	// Emits an I32HEX extended linear address record (`:02000004HHHHCC\n`).
+	emit_extended_linear : (file: compiler.section, upper16: compiler.pointer_sized) -> void = {
+		colon : compiler.byte = 0x3A
+		lf : compiler.byte = 0x0A
+		zero : compiler.pointer_sized = 0
+		two : compiler.pointer_sized = 2
+		four : compiler.pointer_sized = 4
+		eight : compiler.pointer_sized = 8
+		mask8 : compiler.pointer_sized = 0xFF
+		nothing : void = void()
+		shifted : compiler.pointer_sized = std.shift_right(upper16, eight)
+		hi : compiler.pointer_sized = std.bitwise_and(shifted, mask8)
+		lo : compiler.pointer_sized = std.bitwise_and(upper16, mask8)
+		s1 : compiler.pointer_sized = std.integer.add(two, four)
+		s2 : compiler.pointer_sized = std.integer.add(s1, hi)
+		sum : compiler.pointer_sized = std.integer.add(s2, lo)
+		neg : compiler.pointer_sized = std.integer.subtract(zero, sum)
+		csum : compiler.pointer_sized = std.bitwise_and(neg, mask8)
+		_ : compiler.byte = compiler.emit(file, colon)
+		_ : void = emit_hex_byte(file, two)
+		_ : void = emit_hex_byte(file, zero)
+		_ : void = emit_hex_byte(file, zero)
+		_ : void = emit_hex_byte(file, four)
+		_ : void = emit_hex_byte(file, hi)
+		_ : void = emit_hex_byte(file, lo)
+		_ : void = emit_hex_byte(file, csum)
+		_ : compiler.byte = compiler.emit(file, lf)
+		_ : _ = std.return(nothing)
+	}
+
+	// Emits one I32HEX data record (`:LLAAAA00DD..DDCC\n`) of `len` bytes from `sec` at `offset`.
+	emit_data_record : (file: compiler.section, sec: compiler.section, offset: compiler.pointer_sized, addr16: compiler.pointer_sized, len: compiler.pointer_sized) -> void = {
+		colon : compiler.byte = 0x3A
+		lf : compiler.byte = 0x0A
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		eight : compiler.pointer_sized = 8
+		mask8 : compiler.pointer_sized = 0xFF
+		nothing : void = void()
+		word_ptr : type = compiler.pointer(compiler.pointer_sized)
+		shifted : compiler.pointer_sized = std.shift_right(addr16, eight)
+		ahi : compiler.pointer_sized = std.bitwise_and(shifted, mask8)
+		alo : compiler.pointer_sized = std.bitwise_and(addr16, mask8)
+		init1 : compiler.pointer_sized = std.integer.add(len, ahi)
+		init_sum : compiler.pointer_sized = std.integer.add(init1, alo)
+		sum_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		idx_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(sum_cell, init_sum)
+		_ : compiler.pointer_sized = std.pointers.store(idx_cell, zero)
+		_ : compiler.byte = compiler.emit(file, colon)
+		_ : void = emit_hex_byte(file, len)
+		_ : void = emit_hex_byte(file, ahi)
+		_ : void = emit_hex_byte(file, alo)
+		_ : void = emit_hex_byte(file, zero)
+		more : block = {
+			k : compiler.pointer_sized = std.pointers.load(idx_cell)
+			go : machine.u1 = std.integer.is_less(k, len)
+			_ : _ = std.block_result(go)
+		}
+		step : block = {
+			k : compiler.pointer_sized = std.pointers.load(idx_cell)
+			pos : compiler.pointer_sized = std.integer.add(offset, k)
+			raw : compiler.byte = compiler.sections.byte_at(sec, pos)
+			val : compiler.pointer_sized = std.numbers.widen(raw)
+			_ : void = emit_hex_byte(file, val)
+			cur_sum : compiler.pointer_sized = std.pointers.load(sum_cell)
+			new_sum : compiler.pointer_sized = std.integer.add(cur_sum, val)
+			_ : compiler.pointer_sized = std.pointers.store(sum_cell, new_sum)
+			nk : compiler.pointer_sized = std.integer.add(k, one)
+			_ : compiler.pointer_sized = std.pointers.store(idx_cell, nk)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.while(more, step)
+		final_sum : compiler.pointer_sized = std.pointers.load(sum_cell)
+		neg : compiler.pointer_sized = std.integer.subtract(zero, final_sum)
+		csum : compiler.pointer_sized = std.bitwise_and(neg, mask8)
+		_ : void = emit_hex_byte(file, csum)
+		_ : compiler.byte = compiler.emit(file, lf)
+		_ : _ = std.return(nothing)
+	}
+}
+
+export compiler_impl : namespace = {
+	// Writes every non-empty, non-zero-filled placed section as I32HEX records to `output_path` (`O-Format`, `O-Artifact`).
+	write_object : () -> compiler.pointer_sized = {
+		file_name : compiler.byte_pointer = "ihex"
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		four : compiler.pointer_sized = 4
+		sixteen : compiler.pointer_sized = 16
+		mask16 : compiler.pointer_sized = 0xFFFF
+		page64k : compiler.pointer_sized = 0x10000
+		nothing : void = void()
+		word_ptr : type = compiler.pointer(compiler.pointer_sized)
+		file : compiler.section = compiler.sections.make(file_name, zero, one)
+		sec_count : compiler.pointer_sized = compiler.sections.count()
+		sec_idx_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		has_upper_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		cur_upper_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(sec_idx_cell, zero)
+		_ : compiler.pointer_sized = std.pointers.store(has_upper_cell, zero)
+		_ : compiler.pointer_sized = std.pointers.store(cur_upper_cell, zero)
+
+		more_sec : block = {
+			si : compiler.pointer_sized = std.pointers.load(sec_idx_cell)
+			go : machine.u1 = std.integer.is_less(si, sec_count)
+			_ : _ = std.block_result(go)
+		}
+		step_sec : block = {
+			si : compiler.pointer_sized = std.pointers.load(sec_idx_cell)
+			sec : compiler.section = compiler.sections.at(si)
+			flags : compiler.pointer_sized = compiler.sections.flags(sec)
+			zf_bit : compiler.pointer_sized = std.bitwise_and(flags, four)
+			not_zf : machine.u1 = std.integer.is_equal(zf_bit, zero)
+			sec_size : compiler.pointer_sized = compiler.sections.size(sec)
+			non_empty : machine.u1 = std.integer.is_greater(sec_size, zero)
+			emit_this : machine.u1 = std.logical_and(not_zf, non_empty)
+			write_sec : block = {
+				base_addr : compiler.pointer_sized = compiler.sections.address(sec)
+				off_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(off_cell, zero)
+				more_off : block = {
+					off : compiler.pointer_sized = std.pointers.load(off_cell)
+					go : machine.u1 = std.integer.is_less(off, sec_size)
+					_ : _ = std.block_result(go)
+				}
+				step_off : block = {
+					off : compiler.pointer_sized = std.pointers.load(off_cell)
+					addr : compiler.pointer_sized = std.integer.add(base_addr, off)
+					shifted16 : compiler.pointer_sized = std.shift_right(addr, sixteen)
+					upper16 : compiler.pointer_sized = std.bitwise_and(shifted16, mask16)
+					low16 : compiler.pointer_sized = std.bitwise_and(addr, mask16)
+					has_up : compiler.pointer_sized = std.pointers.load(has_upper_cell)
+					cur_up : compiler.pointer_sized = std.pointers.load(cur_upper_cell)
+					no_up_yet : machine.u1 = std.integer.is_equal(has_up, zero)
+					up_nonzero : machine.u1 = std.integer.is_not_equal(upper16, zero)
+					need_first : machine.u1 = std.logical_and(no_up_yet, up_nonzero)
+					has_up_flag : machine.u1 = std.integer.is_not_equal(has_up, zero)
+					up_changed : machine.u1 = std.integer.is_not_equal(upper16, cur_up)
+					need_change : machine.u1 = std.logical_and(has_up_flag, up_changed)
+					emit_ela : machine.u1 = std.logical_or(need_first, need_change)
+					do_ela : block = {
+						_ : void = hex_writer.emit_extended_linear(file, upper16)
+						_ : compiler.pointer_sized = std.pointers.store(has_upper_cell, one)
+						_ : compiler.pointer_sized = std.pointers.store(cur_upper_cell, upper16)
+						_ : _ = std.block_result(nothing)
+					}
+					skip_ela : block = {
+						_ : _ = std.block_result(nothing)
+					}
+					_ : void = std.if(emit_ela, do_ela, skip_ela)
+					rem : compiler.pointer_sized = std.integer.subtract(sec_size, off)
+					to_bound : compiler.pointer_sized = std.integer.subtract(page64k, low16)
+					rem_smaller : machine.u1 = std.integer.is_less(rem, to_bound)
+					pick_rem : block = {
+						_ : _ = std.block_result(rem)
+					}
+					pick_bound : block = {
+						_ : _ = std.block_result(to_bound)
+					}
+					avail : compiler.pointer_sized = std.if(rem_smaller, pick_rem, pick_bound)
+					fits16 : machine.u1 = std.integer.is_less(avail, sixteen)
+					pick_avail : block = {
+						_ : _ = std.block_result(avail)
+					}
+					pick_16 : block = {
+						_ : _ = std.block_result(sixteen)
+					}
+					chunk : compiler.pointer_sized = std.if(fits16, pick_avail, pick_16)
+					_ : void = hex_writer.emit_data_record(file, sec, off, low16, chunk)
+					next_off : compiler.pointer_sized = std.integer.add(off, chunk)
+					_ : compiler.pointer_sized = std.pointers.store(off_cell, next_off)
+					_ : _ = std.block_result(nothing)
+				}
+				_ : void = std.while(more_off, step_off)
+				_ : _ = std.block_result(nothing)
+			}
+			skip_sec : block = {
+				_ : _ = std.block_result(nothing)
+			}
+			_ : void = std.if(emit_this, write_sec, skip_sec)
+			next_si : compiler.pointer_sized = std.integer.add(si, one)
+			_ : compiler.pointer_sized = std.pointers.store(sec_idx_cell, next_si)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.while(more_sec, step_sec)
+
+		eof_record : compiler.byte_pointer = ":00000001FF"
+		lf : compiler.byte = 0x0A
+		_ : compiler.byte = compiler.emit_bytes(file, eof_record)
+		_ : compiler.byte = compiler.emit(file, lf)
+		_ : compiler.section = compiler.emit_artifact(file, output_path)
+		_ : _ = std.return(one)
+	}
+}

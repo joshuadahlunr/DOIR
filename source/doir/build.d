@@ -2132,3 +2132,32 @@ version(unittest) {
 		}
 	}
 }
+
+@system unittest { // Slice 8: format.hex.doir writes valid I32HEX records with 04 extended linear addressing, skips .bss, and ends with EOF
+	enum hexBackends = "x64_hex : namespace = {\n"
+		~ "\tmachine_path : compiler.byte_pointer = \"../machines/x86_64.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(machine_path)\n"
+		~ "\tos_path : compiler.byte_pointer = \"../os/os.freestanding.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
+		~ "\toutput_path : compiler.byte_pointer = \"image.hex\"\n"
+		~ "\tformat_path : compiler.byte_pointer = \"../formats/format.hex.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(format_path)\n"
+		~ "\tbase_addr : compiler.pointer_sized = 0x10000\n\t_ : compiler.section = compiler.sections.set_address(object.code, base_addr)\n"
+		~ "}\n"
+		~ "export targets : namespace = {\n"
+		~ "\texport hex : compiler.level = compiler.levels.make(x64_hex)\n"
+		~ "\t_ : compiler.level = compiler.levels.lower_to(hex, compiler.levels.builtin, x64_hex.machine.schedule)\n"
+		~ "\t_ : compiler.level = compiler.levels.lower_to(std.level, hex, x64_hex.machine.schedule)\n}\n";
+	assert(fp.io.writeFile("bin/slice8_hex_backends.doir", hexBackends), "writes hex backends");
+	scope(exit) cast(void) fp.io.removeFile("bin/slice8_hex_backends.doir");
+	Build build;
+	scope(exit) free(build);
+	assert(open(build, Prelude.init, "slice8_hex.doir", "// backends: bin/slice8_hex_backends.doir\n"
+		~ "msg : std.c_string = \"Hi\"\nro : std.c_string = std.static.allocate_read_only(msg)\n"
+		~ "bss_t : type = std.types.pointer(std.numbers.u64)\nbss : bss_t = std.static.allocate(std.numbers.u64)\n"
+		~ "ptr : std.c_string = std.comptime_to_runtime(ro)\nch : std.numbers.u8 = std.pointers.load(ptr)\n"
+		~ "wide : std.numbers.u64 = std.numbers.widen(ch)\n_ : std.numbers.u64 = std.return(wide)\n"), "opens hex test program");
+	assert(evaluate(build) == Outcome.built, "builds hex image cleanly");
+	assert(artifactsOf(build).length == 1, "emits one hex artifact");
+	const text = cast(const(char)[]) doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]);
+	assert(fp.string.startsWith(text, ":020000040001F9\n"), "starts with extended linear address 0x0001");
+	assert(fp.string.endsWith(text, ":00000001FF\n"), "ends with I32HEX EOF record");
+	assert(fp.string.contains(text, "486900"), "contains \"Hi\\0\" .rodata payload");
+}
