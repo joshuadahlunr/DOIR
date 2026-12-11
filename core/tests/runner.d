@@ -35,6 +35,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"doir.core.profile",
 	"doir.core.semantics",
 	"doir.core.lowering",
+	"doir.core.regalloc",
 );
 
 private int runEveryTest() {
