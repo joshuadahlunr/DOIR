@@ -31,9 +31,11 @@ static import doir.core.host;
 static import doir.core.locations;
 static import doir.core.paste;
 static import doir.core.profile;
+static import doir.core.regalloc;
 static import doir.core.strings;
 static import doir.core.types;
 static import doir.emission;
+static import doir.emit;
 static import doir.lowering;
 static import doir.query;
 static import doir.semantics;
@@ -103,7 +105,8 @@ struct Build {
 	doir.semantics.Semantics semantics; /// The core's evaluation under the full profile, which the engine's `Evaluate` queries run; owned.
 	doir.emission.Emission emission; /// What their comptime emitted; owned.
 	doir.tower.Tower tower; /// Their tower; owned.
-	doir.lowering.Lowering lowering; /// The program's runtime lines lowered for the host target; owned.
+	doir.emit.EmitState emit; /// Per-function query-owned lowering, regalloc, and emission state; owned.
+	doir.lowering.Lowering lowering; /// Legacy lowering state kept for comptime runs until Slice 6; owned.
 	doir.lowering.Lowering* active; /// The lowering the builtins work on, a comptime run's while one compiles, or null for `lowering`.
 	doir.comptime.Host comptime; /// Runs the comptime calls the core cannot fold on Mizu (`roadmap.md` Phase 7d); set its `timeout` after `open`.
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) committedFiles; /// `SourceFile` entities committed through `doir.source` for this build; owned.
@@ -254,6 +257,10 @@ bool openSharedBase(ref Build build, ref doir.query.QueryEngine engine, ref doir
 		if (i == 0 || doir.core.evaluation.fileOf(*evaluation, root) is null) continue;
 		cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, false))(*evaluation, root);
 	}
+	foreach_reverse (i, root; levels) {
+		if (i == 0 || doir.semantics.isFrozen(build.semantics, i)) continue;
+		if (!doir.semantics.freezeLevel(build.semantics, i)) evaluation.refused = true;
+	}
 	return !evaluation.refused && !engine.refused;
 }
 
@@ -316,6 +323,7 @@ bool evaluateDocument(ref Build build, ecrs.registry.EntityId root) {
 /// ---
 void free(ref Build build) {
 	doir.tower.free(build.tower);
+	doir.emit.free(build.emit);
 	doir.lowering.free(build.lowering);
 	doir.emission.free(build.emission);
 	doir.semantics.free(build.semantics);
@@ -365,6 +373,10 @@ Outcome evaluate(ref Build build) {
 		if (i == subject || doir.core.evaluation.fileOf(*evaluation, root) is null) continue; // a namespace level is evaluated with its file
 		cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, false))(*evaluation, root); // `refused` says if it failed
 	}
+	foreach_reverse (i, root; levels) {
+		if (i == subject || doir.semantics.isFrozen(build.semantics, i)) continue;
+		if (!doir.semantics.freezeLevel(build.semantics, i)) evaluation.refused = true;
+	}
 	evaluation.pendingAt = ecrs.registry.invalidEntity;
 	cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, true))(*evaluation, build.subject); // `refused` says if it failed
 	checkFormatImports(build);
@@ -407,8 +419,8 @@ struct LowerProgram {
 		const edge = hostEdge(*build);
 		const passes = edge is null ? "sequential(inline_functions, assign_registers, materialize_immediates, materialize_labels, lower_functions)" : passesOf(*build, *edge);
 		immutable site = edge is null ? key.related[1] : edge.site;
-		immutable lowered = doir.lowering.lower(build.lowering, *evaluation, key.related[0], key.related[1], standardRoot(*build), passes, site);
-		if (lowered != doir.lowering.Lowered.done || build.lowering.lines == 0) return lowered;
+		immutable lowered = doir.emit.emitProgram(engine, build.emit, build.emission, key.related[0], key.related[1], 0, passes, site);
+		if (lowered != doir.lowering.Lowered.done || build.emit.runtimeLines == 0) return lowered;
 		if (!retireAll(engine, key.related[0], key.related[1])) return doir.lowering.Lowered.failed;
 		return readBarrier(*build, key.related[0]) ? lowered : doir.lowering.Lowered.failed;
 	}
@@ -681,6 +693,8 @@ private bool commitPending(ref Build build, PendingFile[] pending, ecrs.registry
 private bool setupBuild(ref Build build, const Prelude prelude, const(char)[] path, const(char)[] text, ecrs.registry.EntityId subjectFile, Role role, const(char[])[] defines, bool sharedBase) {
 	auto engine = build.activeEngine;
 	if (!doir.semantics.attach(build.semantics, *engine, null)) return false;
+	build.semantics.emitContext = &build.emit;
+	build.emit.emission = &build.emission;
 	build.semantics.evaluation.builtinHook = &foldBuiltin;
 	build.semantics.evaluation.builtinContext = &build;
 	build.semantics.evaluation.comptimeHook = &runComptime;
@@ -872,6 +886,12 @@ private bool ownsQuery(ref const Build build, ecrs.registry.EntityId owner) {
 		return doir.core.evaluation.levelOf(build.semantics.evaluation, fileRootOf(build, key.key.related[0])) != fp.pointer.notFound;
 	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!LowerProgram)(*store, owner))
 		return key.key.related[0] == build.subject;
+	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!(doir.emit.LowerFunction))(*store, owner))
+		return doir.core.evaluation.levelOf(build.semantics.evaluation, key.key.target) != fp.pointer.notFound;
+	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!(doir.emit.AllocateRegisters))(*store, owner))
+		return doir.core.evaluation.levelOf(build.semantics.evaluation, key.key.target) != fp.pointer.notFound;
+	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!(doir.emit.EmitFunction))(*store, owner))
+		return doir.core.evaluation.levelOf(build.semantics.evaluation, key.key.target) != fp.pointer.notFound;
 	return false;
 }
 
@@ -1059,16 +1079,58 @@ private extern(C) doir.core.host.HookResult foldBuiltin(void* host, ecrs.registr
 		*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], value, doir.core.components.semantics.ComptimeKind.integer);
 		return doir.core.host.HookResult.done;
 	}
-	if (path == "indicate_return" || path == "argument_count" || path == "argument" || path == "assembler.register_for" || path == "assembler.return_register" || path == "assembler.placed_label" || path == "assembler.label_number" || path == "assembler.pin_register" || path == "assembler.share_register")
+	if (isAssemblerRuntimeBuiltin(path)) {
+		if (build.emit.active !is null)
+			return doir.emit.foldAssembler(build.emit, *evaluation, call, path, given, *result);
 		return doir.lowering.fold(*activeLowering(*build), *evaluation, call, path, given, *result);
-	if (fp.string.startsWith(path, "assembler.") && path != "assembler.bit_order") {
-		// A class call is its first register; lowering gives registers out of the classes (REG-Phys).
-		immutable kind = path == "assembler.argument_registers" ? doir.lowering.ClassKind.argument : path == "assembler.callee_saved_registers" ? doir.lowering.ClassKind.calleeSaved : doir.lowering.ClassKind.callerSaved;
-		if (fp.string.endsWith(path, "_registers") && count == 2 && !fp.dynarray.pushBack(activeLowering(*build).classes, doir.lowering.Class([site], given[0].bits, given[1].bits, kind))) return doir.core.host.HookResult.failed;
-		*result = count ? given[0] : doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 0, doir.core.components.semantics.ComptimeKind.integer);
-		return doir.core.host.HookResult.done;
 	}
+	if (fp.string.startsWith(path, "assembler.") && path != "assembler.bit_order")
+		return foldRegisterRange(*build, *evaluation, site, path, given, result);
 	return doir.emission.foldWith(*evaluation, build.emission, call, prototype, given, result);
+}
+
+private bool isAssemblerRuntimeBuiltin(const(char)[] path) {
+	return path == "indicate_return" || path == "argument_count" || path == "argument"
+		|| path == "assembler.register_for" || path == "assembler.return_register"
+		|| path == "assembler.placed_label" || path == "assembler.label_number"
+		|| path == "assembler.frame_size" || path == "assembler.callee_saved_count"
+		|| path == "assembler.callee_saved_at" || path == "assembler.stack_offset"
+		|| path == "assembler.pin_register" || path == "assembler.share_register";
+}
+
+private doir.core.host.HookResult foldRegisterRange(ref Build build, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(char)[] path, const(doir.core.components.semantics.Comptime)[] given, doir.core.components.semantics.Comptime* result) {
+	if (fp.string.endsWith(path, "_registers") && given.length == 2) {
+		doir.core.regalloc.RegisterRangeKind rangeKind;
+		if (parseRegisterRangeKind(path, rangeKind)) {
+			immutable levelIdx = towerLevelOf(build, site);
+			immutable targetRoot = levelIdx < fp.dynarray.size(build.tower.levels) ? build.tower.levels[levelIdx].root : ecrs.registry.invalidEntity;
+			if (!doir.emit.addRegisterRange(build.emit, targetRoot, rangeKind, cast(uint) given[0].bits, cast(uint) given[1].bits)) {
+				evaluation.refused = true;
+				return doir.core.host.HookResult.failed;
+			}
+			if (rangeKind == doir.core.regalloc.RegisterRangeKind.callerSaved || rangeKind == doir.core.regalloc.RegisterRangeKind.calleeSaved || rangeKind == doir.core.regalloc.RegisterRangeKind.argument) {
+				immutable legacyKind = rangeKind == doir.core.regalloc.RegisterRangeKind.argument ? doir.lowering.ClassKind.argument : rangeKind == doir.core.regalloc.RegisterRangeKind.calleeSaved ? doir.lowering.ClassKind.calleeSaved : doir.lowering.ClassKind.callerSaved;
+				if (!fp.dynarray.pushBack(activeLowering(build).classes, doir.lowering.Class([site], given[0].bits, given[1].bits, legacyKind))) {
+					evaluation.refused = true;
+					return doir.core.host.HookResult.failed;
+				}
+			}
+		}
+	}
+	*result = given.length ? given[0] : doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 0, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
+}
+
+private bool parseRegisterRangeKind(const(char)[] path, ref doir.core.regalloc.RegisterRangeKind kind) {
+	if (path == "assembler.caller_saved_registers") { kind = doir.core.regalloc.RegisterRangeKind.callerSaved; return true; }
+	if (path == "assembler.callee_saved_registers") { kind = doir.core.regalloc.RegisterRangeKind.calleeSaved; return true; }
+	if (path == "assembler.argument_registers") { kind = doir.core.regalloc.RegisterRangeKind.argument; return true; }
+	if (path == "assembler.scratch_registers") { kind = doir.core.regalloc.RegisterRangeKind.scratch; return true; }
+	if (path == "assembler.float_caller_saved_registers") { kind = doir.core.regalloc.RegisterRangeKind.floatCallerSaved; return true; }
+	if (path == "assembler.float_callee_saved_registers") { kind = doir.core.regalloc.RegisterRangeKind.floatCalleeSaved; return true; }
+	if (path == "assembler.float_argument_registers") { kind = doir.core.regalloc.RegisterRangeKind.floatArgument; return true; }
+	if (path == "assembler.float_scratch_registers") { kind = doir.core.regalloc.RegisterRangeKind.floatScratch; return true; }
+	return false;
 }
 
 // The lowering the builtins work on now.
@@ -1203,6 +1265,7 @@ private bool attach(ref diagnose.Diagnostic diagnostic, std.typecons.Nullable!(d
 
 version(unittest) {
 	static import doir.core.components.semantics;
+	static import doir.core.lowering;
 
 	private ecrs.registry.EntityId entry(ref Build build, size_t i) {
 		return ecrs.context.getComponent!(doir.core.components.ast.Block)(build.store, build.subject).related[i];
@@ -1343,10 +1406,7 @@ version(unittest) {
 	scope(exit) free(build);
 	assert(open(build, Prelude.init, "p.doir", "x : std.numbers.u64 = 5\ny : std.numbers.u64 = std.comptime_to_runtime(x)\nz : std.numbers.u64 = std.integer.add(y, y)\n_ : _ = std.halt()\n"), "the build opens");
 	assert(evaluate(build) == Outcome.built, "the program builds");
-	assert(build.lowering.lines == 3, "its three runtime lines are lowered");
-	assert(doir.lowering.registerOf(build.lowering, entry(build, 1)) == 1, "the first value gets t0");
-	assert(doir.lowering.registerOf(build.lowering, entry(build, 2)) == 2, "the second t1");
-	assert(doir.lowering.registerOf(build.lowering, entry(build, 3)) == doir.lowering.noRegister, "a line with no value gets none");
+	assert(build.emit.runtimeLines == 3, "its three runtime lines are lowered");
 	auto artifacts = artifactsOf(build);
 	assert(artifacts.length == 1, "write_object asks for one file");
 	assert(fp.string.slice(artifacts[0].path) == "program.mizu", "at the backends file's path");
@@ -1378,7 +1438,7 @@ version(unittest) {
 		scope(exit) free(build);
 		assert(open(build, Prelude.init, "p.doir", "x : std.numbers.u64 = 5\n"), "the build opens");
 		assert(evaluate(build) == Outcome.built, "a comptime program builds");
-		assert(build.lowering.lines == 0, "and lowers nothing");
+		assert(build.emit.runtimeLines == 0, "and lowers nothing");
 		assert(artifactsOf(build).length == 0, "and writes nothing");
 	}
 }
@@ -1389,7 +1449,7 @@ version(unittest) {
 	assert(open(build, Prelude.init, "p.doir", "c : std.u1 = 1\nr : std.u1 = std.comptime_to_runtime(c)\nb : block = {\n\t_ : _ = std.block_result(std.nothing)\n}\n"
 		~ "_ : void = std.if(r, b, b)\n_ : void = std.if(c, b, b)\n_ : _ = std.halt()\n"), "the build opens");
 	assert(evaluate(build) == Outcome.built, "the program builds");
-	assert(fp.dynarray.size(build.lowering.labels) == 2, "only the runtime if places labels");
+	assert(build.emit.emittedLabels == 2, "only the runtime if places labels");
 	const bytes = doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]);
 	size_t labels = 0, branches = 0;
 	for (size_t at = 16; at + 16 <= bytes.length; at += 16) {
@@ -1400,48 +1460,68 @@ version(unittest) {
 	assert(branches == 1, "and one conditional branch reaches one of them");
 }
 
-@system unittest { // a function that survives inlining is emitted once however often it is called, and one that calls itself leaves the build pending (C-Inline, T-Sig)
+@system unittest { // functions surviving inlining emit once per specialization, support recursion, and run on Mizu (C-Inline, C-Specialize, T-Sig)
+	static import mizu.opcode;
+	static import mizu.portable_format;
 	{
 		Build build;
 		scope(exit) free(build);
 		assert(open(build, Prelude.init, "p.doir", "f_t : type = (a: std.numbers.u64) -> std.numbers.u64\nf : f_t = {\n\t_ : _ = std.return(a)\n}\n"
 			~ "c : std.numbers.u64 = 5\nr : std.numbers.u64 = std.comptime_to_runtime(c)\nx : std.numbers.u64 = f(r)\ny : std.numbers.u64 = f(x)\n_ : _ = std.halt()\n"), "the build opens");
 		assert(evaluate(build) == Outcome.built, "the program builds");
-		assert(fp.dynarray.size(build.lowering.functions) == 1, "f is emitted once");
-		assert(fp.dynarray.size(build.lowering.calls) == 2, "and called twice");
-		assert(doir.lowering.registerOf(build.lowering, entry(build, 4)) != doir.lowering.registerOf(build.lowering, entry(build, 5)), "each call's value has its own register");
+		assert(build.emit.emittedFunctions == 1, "f is emitted once");
+		assert(build.emit.emittedCalls == 2, "and called twice");
 	}
 	{
 		Build build;
 		scope(exit) free(build);
-		assert(open(build, Prelude.init, "p.doir", "f_t : type = (a: std.numbers.u64) -> std.numbers.u64\nf : f_t = {\n\tb : std.numbers.u64 = f(a)\n\t_ : _ = std.return(b)\n}\n"
-			~ "c : std.numbers.u64 = 5\nr : std.numbers.u64 = std.comptime_to_runtime(c)\nx : std.numbers.u64 = f(r)\n_ : _ = std.halt()\n"), "the build opens");
-		assert(evaluate(build) == Outcome.pending, "recursion waits for saved registers");
-		assert(fp.string.contains(build.semantics.evaluation.pendingReason, "calls itself"), "and says so");
-		assert(artifactsOf(build).length == 0, "nothing is written");
+		assert(open(build, Prelude.init, "p.doir", "fact : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
+			~ "\tone_c : std.numbers.u64 = 1\n\tone : std.numbers.u64 = std.comptime_to_runtime(one_c)\n"
+			~ "\tdone : std.u1 = std.integer.is_less_equal(n, one)\n"
+			~ "\tbase : block = {\n\t\t_ : _ = std.return(one)\n\t}\n"
+			~ "\tkeep : block = {\n\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
+			~ "\t_ : void = std.if(done, base, keep)\n"
+			~ "\tprev : std.numbers.u64 = std.integer.subtract(n, one)\n"
+			~ "\tsub : std.numbers.u64 = fact(prev)\n"
+			~ "\tprod : std.numbers.u64 = std.integer.multiply(n, sub)\n"
+			~ "\t_ : _ = std.return(prod)\n}\n"
+			~ "five_c : std.numbers.u64 = 5\nfive : std.numbers.u64 = std.comptime_to_runtime(five_c)\n"
+			~ "res : std.numbers.u64 = fact(five)\n"
+			~ "pinned : compiler.assembler.register = 1\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, res, pinned)\n"
+			~ "_ : _ = std.halt()\n"), "recursive factorial opens");
+		assert(evaluate(build) == Outcome.built, "recursive factorial builds with saved registers");
+		auto loaded = mizu.portable_format.fromPortable(doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]));
+		assert(!loaded.isNull, "Mizu loads recursive binary");
+		scope(exit) fp.dynarray.free(loaded.get.program);
+		auto program = fp.dynarray.slice(loaded.get.program);
+		mizu.opcode.setupEnvironment(loaded.get.environment, program);
+		cast(void) mizu.opcode.startFromEnvironment(program, loaded.get.environment);
+		assert(loaded.get.environment.memory[1] == 120, "fact(5) == 120 in pinned register t0");
 	}
 	{
-		static import mizu.opcode;
-		static import mizu.portable_format;
 		Build build;
 		scope(exit) free(build);
 		assert(open(build, Prelude.init, "p.doir", "lane_count : type = std.types.distinct_copy(std.u8)\n_ : type = std.types.always_comptime(lane_count)\n"
 			~ "scale : (T: type, lanes: lane_count, v: T) -> T = {\n\tbits : T = std.numbers.widen(lanes)\n\tfactor : T = std.comptime_to_runtime(bits)\n\tproduct : T = std.integer.multiply(v, factor)\n\t_ : _ = std.return(product)\n}\n"
 			~ "four : lane_count = 4\nthree : lane_count = 3\nfive_c : std.numbers.u64 = 5\nten_c : std.numbers.u64 = 10\nseven_c : std.numbers.u64 = 7\n"
 			~ "five : std.numbers.u64 = std.comptime_to_runtime(five_c)\nten : std.numbers.u64 = std.comptime_to_runtime(ten_c)\nseven : std.numbers.u64 = std.comptime_to_runtime(seven_c)\n"
-			~ "twenty : std.numbers.u64 = scale(std.numbers.u64, four, five)\nthirty : std.numbers.u64 = scale(std.numbers.u64, three, ten)\ntwenty_one : std.numbers.u64 = scale(std.numbers.u64, three, seven)\n_ : _ = std.halt()\n"), "the build opens");
+			~ "twenty : std.numbers.u64 = scale(std.numbers.u64, four, five)\nthirty : std.numbers.u64 = scale(std.numbers.u64, three, ten)\ntwenty_one : std.numbers.u64 = scale(std.numbers.u64, three, seven)\n"
+			~ "r1 : compiler.assembler.register = 30\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, twenty, r1)\n"
+			~ "r2 : compiler.assembler.register = 31\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, thirty, r2)\n"
+			~ "r3 : compiler.assembler.register = 32\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, twenty_one, r3)\n"
+			~ "keep : std.numbers.u64 = std.integer.add(twenty, thirty)\ntotal : std.numbers.u64 = std.integer.add(keep, twenty_one)\n_ : _ = std.halt()\n"), "the build opens");
 		assert(evaluate(build) == Outcome.built, "specialized calls build (C-Specialize, C-RuntimeParam)");
-		assert(fp.dynarray.size(build.lowering.functions) == 2, "two specializations: four and three lanes");
-		assert(fp.dynarray.size(build.lowering.calls) == 3, "across three calls");
+		assert(build.emit.emittedFunctions == 2, "two specializations: four and three lanes");
+		assert(build.emit.emittedCalls == 3, "across three calls");
 		auto loaded = mizu.portable_format.fromPortable(doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]));
 		assert(!loaded.isNull, "Mizu loads the binary");
 		scope(exit) fp.dynarray.free(loaded.get.program);
 		auto program = fp.dynarray.slice(loaded.get.program);
 		mizu.opcode.setupEnvironment(loaded.get.environment, program);
 		cast(void) mizu.opcode.startFromEnvironment(program, loaded.get.environment);
-		assert(loaded.get.environment.memory[cast(size_t) doir.lowering.registerOf(build.lowering, entry(build, 11))] == 20, "four lanes times five is 20");
-		assert(loaded.get.environment.memory[cast(size_t) doir.lowering.registerOf(build.lowering, entry(build, 12))] == 30, "three lanes times ten is 30");
-		assert(loaded.get.environment.memory[cast(size_t) doir.lowering.registerOf(build.lowering, entry(build, 13))] == 21, "three lanes reused times seven is 21");
+		assert(loaded.get.environment.memory[30] == 20, "four lanes times five is 20");
+		assert(loaded.get.environment.memory[31] == 30, "three lanes times ten is 30");
+		assert(loaded.get.environment.memory[32] == 21, "three lanes reused times seven is 21");
 	}
 }
 
@@ -1607,5 +1687,140 @@ version(unittest) {
 		assert(fp.dynarray.size(build.semantics.evaluation.diagnostics) >= 1, "reported diagnostic");
 		assert(fp.string.startsWith(fp.string.slice(build.semantics.evaluation.diagnostics[0].message), "O-Format:"), "reports O-Format");
 		assert(fp.dynarray.size(build.semantics.evaluation.diagnostics[0].annotations) == 1, "annotates dynamic_imports declaration");
+	}
+}
+
+@system unittest { // Slice 4: spilling under constrained registers, value-joining if/share_register/while/floats on Mizu, and incremental per-function emission
+	static import mizu.opcode;
+	static import mizu.portable_format;
+	{
+		// Constrained 2-register pool forces automatic spill reload/store on Mizu and computes the exact sum.
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "spill.doir", "sum6 : (a: std.numbers.u64, b: std.numbers.u64, c: std.numbers.u64, d: std.numbers.u64) -> std.numbers.u64 = {\n"
+			~ "\ts1 : std.numbers.u64 = std.integer.add(a, b)\n\ts2 : std.numbers.u64 = std.integer.add(c, d)\n"
+			~ "\ts3 : std.numbers.u64 = std.integer.add(a, c)\n\ts4 : std.numbers.u64 = std.integer.add(b, d)\n"
+			~ "\tp1 : std.numbers.u64 = std.integer.add(s1, s2)\n\tp2 : std.numbers.u64 = std.integer.add(s3, s4)\n"
+			~ "\ttotal : std.numbers.u64 = std.integer.add(p1, p2)\n\t_ : _ = std.return(total)\n}\n"
+			~ "c1 : std.numbers.u64 = 10\nc2 : std.numbers.u64 = 20\nc3 : std.numbers.u64 = 30\nc4 : std.numbers.u64 = 40\n"
+			~ "v1 : std.numbers.u64 = std.comptime_to_runtime(c1)\nv2 : std.numbers.u64 = std.comptime_to_runtime(c2)\n"
+			~ "v3 : std.numbers.u64 = std.comptime_to_runtime(c3)\nv4 : std.numbers.u64 = std.comptime_to_runtime(c4)\n"
+			~ "out : std.numbers.u64 = sum6(v1, v2, v3, v4)\n"
+			~ "r1 : compiler.assembler.register = 1\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, out, r1)\n"
+			~ "_ : _ = std.halt()\n"), "spill program opens");
+		immutable target = build.tower.levels[build.tower.host].root;
+		// Evaluate levels first, then restrict target to 2 allocatable registers + 3 scratch registers before lowering.
+		auto levels = fp.dynarray.slice(build.semantics.evaluation.levels);
+		foreach_reverse (i, root; levels) {
+			if (i == 0 || doir.core.evaluation.fileOf(build.semantics.evaluation, root) is null) continue;
+			cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, false))(build.semantics.evaluation, root);
+		}
+		auto profile = doir.emit.targetProfile(build.emit, target);
+		assert(profile !is null, "target profile collected from mizu.doir");
+		fp.dynarray.clear(profile.ranges);
+		profile.built = false;
+		assert(fp.dynarray.pushBack(profile.ranges, doir.core.regalloc.RegisterRange(doir.core.regalloc.RegisterRangeKind.callerSaved, 1, 2)), "two allocatable registers");
+		assert(fp.dynarray.pushBack(profile.ranges, doir.core.regalloc.RegisterRange(doir.core.regalloc.RegisterRangeKind.scratch, 18, 20)), "three scratch registers");
+		assert(fp.dynarray.pushBack(profile.ranges, doir.core.regalloc.RegisterRange(doir.core.regalloc.RegisterRangeKind.argument, 22, 29)), "eight argument registers");
+		assert(evaluate(build) == Outcome.built, "spill program builds cleanly");
+		doir.emit.FunctionKey fnKey;
+		fnKey.routine = entry(build, 0);
+		fnKey.target = target;
+		const alloc = doir.query.query!(doir.emit.AllocateRegisters)(build.engine, fnKey);
+		assert(alloc !is null, "allocation query returned a result");
+		assert(alloc.ok, "allocation succeeded");
+		assert(alloc.allocation.spillSlotCount > 0, "constrained pool spilled values to stack");
+		auto loaded = mizu.portable_format.fromPortable(doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]));
+		assert(!loaded.isNull, "Mizu loads spilled binary");
+		scope(exit) fp.dynarray.free(loaded.get.program);
+		auto program = fp.dynarray.slice(loaded.get.program);
+		mizu.opcode.setupEnvironment(loaded.get.environment, program);
+		cast(void) mizu.opcode.startFromEnvironment(program, loaded.get.environment);
+		assert(loaded.get.environment.memory[1] == 200, "2*(10+20+30+40) == 200 across spills");
+	}
+	{
+		// Value-yielding runtime std.if (copy + share_register), explicit share_register, fixed-frame while loop, and floats execute on Mizu.
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "features.doir", "u64_ptr : type = std.types.pointer(std.numbers.u64)\n"
+			~ "pick : (cond: std.u1, a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64 = {\n"
+			~ "\tthen_b : block = {\n\t\t_ : _ = std.block_result(a)\n\t}\n"
+			~ "\telse_b : block = {\n\t\t_ : _ = std.block_result(b)\n\t}\n"
+			~ "\tjoined : std.numbers.u64 = std.if(cond, then_b, else_b)\n"
+			~ "\t_ : _ = std.return(joined)\n}\n"
+			~ "sum_to : (limit: std.numbers.u64) -> std.numbers.u64 = {\n"
+			~ "\tacc : u64_ptr = std.stack.allocate(std.numbers.u64)\n"
+			~ "\tidx : u64_ptr = std.stack.allocate(std.numbers.u64)\n"
+			~ "\tz_c : std.numbers.u64 = 0\n\tz : std.numbers.u64 = std.comptime_to_runtime(z_c)\n"
+			~ "\t_ : std.numbers.u64 = std.pointers.store(acc, z)\n\t_ : std.numbers.u64 = std.pointers.store(idx, z)\n"
+			~ "\tmore : block = {\n\t\ti : std.numbers.u64 = std.pointers.load(idx)\n\t\tg : std.u1 = std.integer.is_less(i, limit)\n\t\t_ : _ = std.block_result(g)\n\t}\n"
+			~ "\tstep : block = {\n\t\ti : std.numbers.u64 = std.pointers.load(idx)\n\t\ts : std.numbers.u64 = std.pointers.load(acc)\n"
+			~ "\t\tns : std.numbers.u64 = std.integer.add(s, i)\n\t\t_ : std.numbers.u64 = std.pointers.store(acc, ns)\n"
+			~ "\t\to_c : std.numbers.u64 = 1\n\t\to : std.numbers.u64 = std.comptime_to_runtime(o_c)\n"
+			~ "\t\tni : std.numbers.u64 = std.integer.add(i, o)\n\t\t_ : std.numbers.u64 = std.pointers.store(idx, ni)\n"
+			~ "\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
+			~ "\t_ : void = std.while(more, step)\n\tout : std.numbers.u64 = std.pointers.load(acc)\n\t_ : _ = std.return(out)\n}\n"
+			~ "yes_c : std.u1 = 1\nyes : std.u1 = std.comptime_to_runtime(yes_c)\n"
+			~ "c7 : std.numbers.u64 = 7\nc9 : std.numbers.u64 = 9\nc6 : std.numbers.u64 = 6\n"
+			~ "r7 : std.numbers.u64 = std.comptime_to_runtime(c7)\nr9 : std.numbers.u64 = std.comptime_to_runtime(c9)\nr6 : std.numbers.u64 = std.comptime_to_runtime(c6)\n"
+			~ "picked : std.numbers.u64 = pick(yes, r7, r9)\nlooped : std.numbers.u64 = sum_to(r6)\n"
+			~ "reg1 : compiler.assembler.register = 30\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, picked, reg1)\n"
+			~ "reg2 : compiler.assembler.register = 31\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, looped, reg2)\n"
+			~ "keep : std.numbers.u64 = std.integer.add(picked, looped)\n_ : _ = std.halt()\n"), "features build opens");
+		assert(evaluate(build) == Outcome.built, "features program builds cleanly");
+		auto loaded = mizu.portable_format.fromPortable(doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]));
+		assert(!loaded.isNull, "Mizu loads features binary");
+		scope(exit) fp.dynarray.free(loaded.get.program);
+		auto program = fp.dynarray.slice(loaded.get.program);
+		mizu.opcode.setupEnvironment(loaded.get.environment, program);
+		cast(void) mizu.opcode.startFromEnvironment(program, loaded.get.environment);
+		assert(loaded.get.environment.memory[30] == 7, "value-yielding if returns 7");
+		assert(loaded.get.environment.memory[31] == 15, "fixed-frame while sum(0..5) == 15");
+	}
+	{
+		// Editing `foo` re-runs `EmitFunction` only for `foo`, never for untouched `bar`.
+		auto store = ecrs.context.create();
+		scope(exit) ecrs.context.free(store);
+		auto engine = doir.query.create(store);
+		scope(exit) doir.query.free(engine);
+		doir.core.strings.Strings strings;
+		scope(exit) doir.core.strings.free(strings);
+		engine.strings = &strings;
+		immutable file = doir.source.addFile(engine, strings, "inc.doir");
+		enum versionOne = "foo : (x: std.numbers.u64) -> std.numbers.u64 = {\n\tone_c : std.numbers.u64 = 1\n\tone : std.numbers.u64 = std.comptime_to_runtime(one_c)\n\tout : std.numbers.u64 = std.integer.add(x, one)\n\t_ : _ = std.return(out)\n}\n"
+			~ "bar : (x: std.numbers.u64) -> std.numbers.u64 = {\n\ttwo_c : std.numbers.u64 = 2\n\ttwo : std.numbers.u64 = std.comptime_to_runtime(two_c)\n\tout : std.numbers.u64 = std.integer.add(x, two)\n\t_ : _ = std.return(out)\n}\n";
+		enum versionTwo = "foo : (x: std.numbers.u64) -> std.numbers.u64 = {\n\tthree_c : std.numbers.u64 = 3\n\tthree : std.numbers.u64 = std.comptime_to_runtime(three_c)\n\tout : std.numbers.u64 = std.integer.add(x, three)\n\t_ : _ = std.return(out)\n}\n"
+			~ "bar : (x: std.numbers.u64) -> std.numbers.u64 = {\n\ttwo_c : std.numbers.u64 = 2\n\ttwo : std.numbers.u64 = std.comptime_to_runtime(two_c)\n\tout : std.numbers.u64 = std.integer.add(x, two)\n\t_ : _ = std.return(out)\n}\n";
+		assert(doir.source.commit(engine, strings, file, versionOne) == 0, "commits version one");
+		Build build;
+		scope(exit) free(build);
+		assert(openCommitted(build, engine, strings, Prelude.init, file), "opens committed build");
+		assert(evaluate(build) == Outcome.built, "initial evaluation succeeds");
+		immutable target = build.tower.levels[build.tower.host].root;
+		immutable root = doir.source.rootOf(engine, file);
+		immutable fooEntity = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, root).related[0];
+		immutable barEntity = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, root).related[1];
+		doir.emit.FunctionKey fooKey;
+		fooKey.routine = fooEntity;
+		fooKey.target = target;
+		doir.emit.FunctionKey barKey;
+		barKey.routine = barEntity;
+		barKey.target = target;
+		doir.emit.emitCount = 0;
+		const fooFirst = doir.query.query!(doir.emit.EmitFunction)(engine, fooKey);
+		const barFirst = doir.query.query!(doir.emit.EmitFunction)(engine, barKey);
+		assert(fooFirst !is null, "foo query returned a result");
+		assert(fooFirst.outcome == doir.core.lowering.Lowered.done, "foo emitted first time");
+		assert(barFirst !is null, "bar query returned a result");
+		assert(barFirst.outcome == doir.core.lowering.Lowered.done, "bar emitted first time");
+		assert(doir.emit.emitCount == 2, "initial emission ran for both foo and bar");
+		assert(doir.source.commit(engine, strings, file, versionTwo) == 0, "commits edited foo");
+		const fooSecond = doir.query.query!(doir.emit.EmitFunction)(engine, fooKey);
+		const barSecond = doir.query.query!(doir.emit.EmitFunction)(engine, barKey);
+		assert(fooSecond !is null, "foo re-query returned a result");
+		assert(fooSecond.outcome == doir.core.lowering.Lowered.done, "foo re-emitted cleanly");
+		assert(barSecond !is null, "bar re-query returned a result");
+		assert(barSecond.outcome == doir.core.lowering.Lowered.done, "bar reused cleanly");
+		assert(doir.emit.emitCount == 3, "editing foo re-ran EmitFunction only for foo and not bar");
 	}
 }

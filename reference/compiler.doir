@@ -278,7 +278,7 @@ compiler : namespace = {
 		callee_saved_count : frame_size_t
 		callee_saved_at_t : type = (function: entity, i: pointer_sized) -> register	// Comptime
 		callee_saved_at : callee_saved_at_t
-		stack_offset_t : type = (slot: entity) -> pointer_sized	// Comptime
+		stack_offset_t : type = () -> pointer_sized	// Comptime
 		stack_offset : stack_offset_t
 
 		begin_register_allocation_t : type = () -> register

@@ -227,6 +227,7 @@ doir.core.host.HookResult fold(ref Lowering lowering, ref doir.core.evaluation.E
 		result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 0, doir.core.components.semantics.ComptimeKind.none);
 		return doir.core.host.HookResult.done;
 	}
+	if (foldLegacyFrame(lowering, evaluation, call, path, result)) return doir.core.host.HookResult.done;
 	if (path == "assembler.return_register") {
 		if (lowering.current == ecrs.registry.invalidEntity) return failWith(evaluation, call, "REG-Phys: `return_register` names the register of the call being lowered, and no call is", "use it only in a body lowering runs for a call");
 		if (lowering.currentRegister == noRegister) {
@@ -279,6 +280,19 @@ doir.core.host.HookResult fold(ref Lowering lowering, ref doir.core.evaluation.E
 	}
 	doir.core.evaluation.pending(evaluation, call, "pinning and sharing registers need the register allocator (roadmap.md Phase 9)");
 	return doir.core.host.HookResult.pending;
+}
+
+// Temporary frame query fallback for legacy `doir.comptime` until Slice 6 moves comptime onto `doir.core.backends.mizu`.
+private bool foldLegacyFrame(ref Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, const(char)[] path, ref doir.core.components.semantics.Comptime result) {
+	if (path == "assembler.frame_size" || path == "assembler.stack_offset") {
+		result = doir.core.components.semantics.Comptime([typeResolved(lowering, evaluation, call)], 0xFFFF_FFFFUL, doir.core.components.semantics.ComptimeKind.integer);
+		return true;
+	}
+	if (path == "assembler.callee_saved_count" || path == "assembler.callee_saved_at") {
+		result = doir.core.components.semantics.Comptime([typeResolved(lowering, evaluation, call)], 0, doir.core.components.semantics.ComptimeKind.integer);
+		return true;
+	}
+	return false;
 }
 
 /// The passes lowering provides (`L-Lower`), which an edge onto builtin names in its pass list, `sequential(...)` or one name.

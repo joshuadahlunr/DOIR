@@ -39,6 +39,9 @@ export machine : namespace = {
 	// Mizu has 256 (`mizu.opcode.Registers`): `x0`, twenty temporaries, the return address, then the argument registers; these are the class bounds.
 	x0 : compiler.assembler.register = 0
 	t0 : compiler.assembler.register = 1
+	t15 : compiler.assembler.register = 16
+	t16 : compiler.assembler.register = 17
+	t17 : compiler.assembler.register = 18
 	t19 : compiler.assembler.register = 20
 	ra : compiler.assembler.register = 21
 	a0 : compiler.assembler.register = 22
@@ -47,8 +50,9 @@ export machine : namespace = {
 	a233 : compiler.assembler.register = 255
 
 	// Register classes, as ranges; a repeated call adds a range.
-	// `x0` and `ra` are in no class, so the allocatable set is discontiguous.
-	_ : compiler.assembler.register = compiler.assembler.caller_saved_registers(t0, t19)
+	// `x0`, `t16`, and `ra` are reserved; `t17` through `t19` are spill scratch registers.
+	_ : compiler.assembler.register = compiler.assembler.caller_saved_registers(t0, t15)
+	_ : compiler.assembler.register = compiler.assembler.scratch_registers(t17, t19)
 	_ : compiler.assembler.register = compiler.assembler.argument_registers(a0, a7)
 	_ : compiler.assembler.register = compiler.assembler.callee_saved_registers(a8, a233)
 
@@ -187,15 +191,97 @@ export compiler_impl : namespace = {
 	// `function` is a declaration handle, not a value: a call site cannot name a label buried in the callee's body (`R-Unqual` walks outward only), so lowering hands over the function itself.
 	frame_t : type = (function: compiler.entity)
 	_ : type = compiler.never_comptime(frame_t)
-	// Frame setup below `function`'s entry label: saves the return address in the function's own register, since registers are not reused until roadmap.md Phase 9 and so nothing else writes it.
-	prologue : frame_t = {
-		saved : compiler.assembler.register = compiler.assembler.return_register(compiler.entity)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, saved, machine.ra, machine.x0)
+	callee_saved_loop_t : type = (function: compiler.entity, i: compiler.pointer_sized, count: compiler.pointer_sized, offset: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(callee_saved_loop_t)
+	save_callee_saved : callee_saved_loop_t = {
+		more : machine.u1 = std.integer.is_less(i, count)
+		save_one : block = {
+			reg : compiler.assembler.register = compiler.assembler.callee_saved_at(function, i)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, offset)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, reg, machine.t16)
+			one : compiler.pointer_sized = 1
+			eight : compiler.pointer_sized = 8
+			next_i : compiler.pointer_sized = std.integer.add(i, one)
+			next_offset : compiler.pointer_sized = std.integer.add(offset, eight)
+			_ : void = save_callee_saved(function, next_i, count, next_offset)
+		}
+		done : block = {}
+		_ : void = std.if(more, save_one, done)
 	}
-	// Teardown: jumps back through the saved return address.
+	restore_callee_saved : callee_saved_loop_t = {
+		more : machine.u1 = std.integer.is_less(i, count)
+		restore_one : block = {
+			reg : compiler.assembler.register = compiler.assembler.callee_saved_at(function, i)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, offset)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, reg, machine.t16, machine.x0)
+			one : compiler.pointer_sized = 1
+			eight : compiler.pointer_sized = 8
+			next_i : compiler.pointer_sized = std.integer.add(i, one)
+			next_offset : compiler.pointer_sized = std.integer.add(offset, eight)
+			_ : void = restore_callee_saved(function, next_i, count, next_offset)
+		}
+		done : block = {}
+		_ : void = std.if(more, restore_one, done)
+	}
+
+	// Frame setup below `function`'s entry label: pushes the local frame, return address, and used callee-saved registers onto Mizu's stack.
+	prologue : frame_t = {
+		frame : compiler.pointer_sized = compiler.assembler.frame_size(function)
+		legacy_sentinel : compiler.pointer_sized = 0xFFFFFFFF
+		is_legacy : machine.u1 = std.integer.is_equal(frame, legacy_sentinel)
+		legacy : block = {
+			saved : compiler.assembler.register = compiler.assembler.return_register(compiler.entity)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, saved, machine.ra, machine.x0)
+		}
+		modern : block = {
+			count : compiler.pointer_sized = compiler.assembler.callee_saved_count(function)
+			eight : compiler.pointer_sized = 8
+			saved_bytes : compiler.pointer_sized = std.integer.multiply(count, eight)
+			ra_end : compiler.pointer_sized = std.integer.add(frame, eight)
+			total : compiler.pointer_sized = std.integer.add(ra_end, saved_bytes)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.stack_push_immediate, machine.x0, total)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, frame)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, machine.ra, machine.t16)
+			zero : compiler.pointer_sized = 0
+			_ : void = save_callee_saved(function, zero, count, ra_end)
+		}
+		_ : void = std.if(is_legacy, legacy, modern)
+	}
+	// Teardown: restores callee-saved registers and the return address from Mizu's stack, pops the frame, and jumps back.
 	epilogue : frame_t = {
-		saved : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, function)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.x0, saved, machine.x0)
+		frame : compiler.pointer_sized = compiler.assembler.frame_size(function)
+		legacy_sentinel : compiler.pointer_sized = 0xFFFFFFFF
+		is_legacy : machine.u1 = std.integer.is_equal(frame, legacy_sentinel)
+		legacy : block = {
+			saved : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, function)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.x0, saved, machine.x0)
+		}
+		modern : block = {
+			count : compiler.pointer_sized = compiler.assembler.callee_saved_count(function)
+			eight : compiler.pointer_sized = 8
+			saved_bytes : compiler.pointer_sized = std.integer.multiply(count, eight)
+			ra_end : compiler.pointer_sized = std.integer.add(frame, eight)
+			total : compiler.pointer_sized = std.integer.add(ra_end, saved_bytes)
+			zero : compiler.pointer_sized = 0
+			_ : void = restore_callee_saved(function, zero, count, ra_end)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, frame)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, machine.ra, machine.t16, machine.x0)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.stack_pop_immediate, machine.x0, total)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.x0, machine.ra, machine.x0)
+		}
+		_ : void = std.if(is_legacy, legacy, modern)
+	}
+
+	// Moves a spilled 64-bit register slot between Mizu's stack frame and scratch register `reg` (`REG-Phys`).
+	spill_t : type = (T: type, reg: compiler.assembler.register, offset: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(spill_t)
+	load_spill : spill_t = {
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, offset)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, reg, machine.t16, machine.x0)
+	}
+	store_spill : spill_t = {
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, offset)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, reg, machine.t16)
 	}
 
 	// One move per argument, into the register its position names.
@@ -442,14 +528,24 @@ export std : namespace = {
 			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_pop, machine.x0, size, machine.x0)
 			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_to_stack, out, machine.x0, machine.x0)
 		}
-		// Room for one `T` at the new top, its size a constant; hands back a pointer to it.
+		// Room for one `T` at its fixed frame slot (`MEM-Stack`), or pushed on the stack in legacy comptime mode.
 		allocate : (T: type) -> _ = {
 			out : compiler.assembler.register = compiler.assembler.return_register(compiler.byte_pointer)
-			kind : compiler.entity = std.meta.entity_of(T)
-			bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
-			size : compiler.pointer_sized = mizu.bytes(bits)
-			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.stack_push_immediate, machine.x0, size)
-			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_to_stack, out, machine.x0, machine.x0)
+			offset : compiler.pointer_sized = compiler.assembler.stack_offset()
+			legacy_sentinel : compiler.pointer_sized = 0xFFFFFFFF
+			is_legacy : machine.u1 = std.integer.is_equal(offset, legacy_sentinel)
+			legacy : block = {
+				kind : compiler.entity = std.meta.entity_of(T)
+				bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
+				size : compiler.pointer_sized = mizu.bytes(bits)
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.stack_push_immediate, machine.x0, size)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_to_stack, out, machine.x0, machine.x0)
+			}
+			modern : block = {
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, offset)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_to_stack, out, machine.t16, machine.x0)
+			}
+			_ : void = std.if(is_legacy, legacy, modern)
 		}
 		top : () -> compiler.byte_pointer = {
 			out : compiler.assembler.register = compiler.assembler.return_register(compiler.byte_pointer)

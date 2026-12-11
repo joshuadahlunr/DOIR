@@ -68,6 +68,7 @@ version(unittest) {
 struct Semantics {
 	doir.core.evaluation.Evaluation evaluation; /// Over the engine's store, under the full profile; owned.
 	doir.query.QueryEngine* engine; /// The engine, borrowed.
+	void* emitContext = null; /// Borrowed `doir.emit.EmitState` for lowering and emission queries, or null.
 	doir.query.Revision revision; /// The revision the evaluation's layout memo was made in.
 	ulong frozen; /// Which levels are frozen (`L-Freeze`), a bit per level index of the evaluation.
 }

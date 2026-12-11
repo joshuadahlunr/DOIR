@@ -25,6 +25,7 @@ static import doir.core.strings;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
+static import fp.algorithms;
 static import fp.dynarray;
 static import fp.string;
 static import std.typecons;
@@ -45,6 +46,114 @@ enum BitOrder : ubyte {
 	undeclared, /// Nothing declared one; only whole bytes may be written.
 	mostSignificantFirst, /// `compiler.assembler.most_significant_first`, as x86 draws its fields.
 	leastSignificantFirst, /// `compiler.assembler.least_significant_first`, as ARM and RISC-V lay out a word.
+}
+
+/// The relocation encodings of `compiler.relocate` (`reference/compiler.doir`, `O-Reloc`).
+enum RelocationKind : ulong {
+	absolute64 = 0, /// 64-bit absolute target address plus signed addend.
+	absolute32 = 1, /// 32-bit absolute target address plus signed addend.
+	pcRelative32 = 2, /// 32-bit signed displacement from the patch site to the target plus signed addend.
+}
+
+/// One relocation recorded against a section or contribution (`O-Reloc`).
+struct Relocation {
+	mixin ecrs.relation.Relates!("site", "target");
+	size_t section; /// Index of the section in `Emission.sections` containing the patch site.
+	ulong offset; /// Byte offset inside the contribution (or section after placement) to patch.
+	RelocationKind kind; /// Encoding width and addressing mode.
+	long addend; /// Signed byte addend added to the target address.
+}
+
+/// Isolated bytes written by one function or contribution to a single section (`O-Fixup`).
+struct SectionContribution {
+	mixin ecrs.relation.Relates!"lastWrite";
+	size_t section; /// Index of the section in `Emission.sections`.
+	fp.dynarray.DynamicArray!ubyte bytes; /// Whole bytes written to `section`; owned.
+	ulong reserved; /// Reserved bytes when `section` is zero-filled.
+	ubyte partial; /// Partial byte being filled by `compiler.emit_bits`.
+	ubyte partialBits; /// Number of bits written into `partial`, from 0 to 7.
+	bool partialReported; /// Whether an `O-Fixup` diagnostic was already reported for `partial`.
+}
+
+/// Everything one query-owned emission unit wrote: isolated per-section byte buffers and relocations (`O-Fixup`, `O-Reloc`).
+struct Contribution {
+	fp.dynarray.DynamicArray!SectionContribution sections; /// Per-section buffers written by this contribution; owned.
+	fp.dynarray.DynamicArray!Relocation relocations; /// Relocations emitted against this contribution; owned.
+
+	/// Remaps every entity id held inside `sections` and `relocations` (`E-Remap`).
+	///
+	/// Params:
+	///   self = Contribution to remap in place.
+	///   remap = Entity remapping table.
+	///
+	/// Examples:
+	/// ---
+	/// static import ecrs.registry;
+	/// Contribution contribution;
+	/// immutable ecrs.registry.EntityId[2] remap = [0, 2];
+	/// Contribution.remapEntities(contribution, remap[]);
+	/// assert(contribution.sections.isNull);
+	/// ---
+	static void remapEntities(ref Contribution self, const(ecrs.registry.EntityId)[] remap) @nogc nothrow {
+		foreach (ref part; fp.dynarray.slice(self.sections)) SectionContribution.remapEntities(part, remap);
+		foreach (ref reloc; fp.dynarray.slice(self.relocations)) Relocation.remapEntities(reloc, remap);
+	}
+
+	/// Hashes section bytes and relocations for `fp.lifecycle.contentHash`.
+	///
+	/// Params:
+	///   self = Contribution to hash.
+	/// Returns: 64-bit content hash.
+	///
+	/// Examples:
+	/// ---
+	/// Contribution contribution;
+	/// assert(Contribution.contentHash(contribution) == Contribution.contentHash(contribution));
+	/// ---
+	static size_t contentHash(ref const Contribution self) @nogc nothrow {
+		ulong hash = fp.algorithms.chainStart;
+		foreach (ref part; fp.dynarray.slice(self.sections)) {
+			hash = fp.algorithms.combine(hash, part.section);
+			hash = fp.algorithms.combine(hash, part.reserved);
+			hash = fp.algorithms.combine(hash, fp.algorithms.hashBytes(fp.dynarray.slice(part.bytes)));
+		}
+		foreach (ref reloc; fp.dynarray.slice(self.relocations)) {
+			hash = fp.algorithms.combine(hash, reloc.section);
+			hash = fp.algorithms.combine(hash, reloc.offset);
+			hash = fp.algorithms.combine(hash, reloc.target);
+			hash = fp.algorithms.combine(hash, cast(ulong) reloc.kind);
+			hash = fp.algorithms.combine(hash, cast(ulong) reloc.addend);
+		}
+		return cast(size_t) hash;
+	}
+
+	/// Compares two contributions for `fp.lifecycle.equal`.
+	///
+	/// Params:
+	///   first = First contribution.
+	///   second = Second contribution.
+	/// Returns: True when both contributions are identical.
+	///
+	/// Examples:
+	/// ---
+	/// Contribution left, right;
+	/// assert(Contribution.equal(left, right));
+	/// ---
+	static bool equal(ref const Contribution first, ref const Contribution second) @nogc nothrow {
+		return contributionEqual(first, second);
+	}
+
+	/// Releases owned buffers when a memoized query value is evicted or replaced.
+	///
+	/// Examples:
+	/// ---
+	/// Contribution contribution;
+	/// contribution.finalize();
+	/// assert(contribution.sections.isNull);
+	/// ---
+	void finalize() @nogc nothrow {
+		free(this);
+	}
 }
 
 /// The most bytes one section holds; a write past it is ill-formed rather than an allocation the host cannot make.
@@ -70,11 +179,13 @@ struct Artifact {
 	size_t section; /// The index of the section in `Emission.sections`.
 }
 
-/// What a build's comptime has emitted: its sections, the files it asked for, and the bit order it declared.
+/// What a build's comptime has emitted: its sections, relocations, the files it asked for, and the bit order it declared.
 struct Emission {
 	mixin ecrs.relation.Relates!"bitOrderSite";
 	fp.dynarray.DynamicArray!Section sections; /// Indexed by the handle `make` gave back; owned.
 	fp.dynarray.DynamicArray!Artifact artifacts; /// In the order they were asked for; owned.
+	fp.dynarray.DynamicArray!Relocation relocations; /// Relocations emitted directly on sections or appended from contributions; owned.
+	Contribution* activeContribution = null; /// Active isolated contribution while `EmitFunction` runs, or null for direct section writes.
 	BitOrder bitOrder; /// The order declared at `bitOrderSite`, or `undeclared`.
 }
 
@@ -91,6 +202,7 @@ struct SectionEnd {
 struct Mark {
 	fp.dynarray.DynamicArray!SectionEnd ends; /// One per section there was, in order; owned.
 	size_t artifacts; /// How many artifacts there were.
+	size_t relocations; /// How many relocations there were.
 }
 
 /// How to fix a write that would grow a section past `maxSectionBytes`.
@@ -120,7 +232,130 @@ void free(ref Emission emission) {
 	foreach (ref artifact; fp.dynarray.slice(emission.artifacts)) fp.string.free(artifact.path);
 	fp.dynarray.free(emission.sections);
 	fp.dynarray.free(emission.artifacts);
+	fp.dynarray.free(emission.relocations);
+	emission.activeContribution = null;
 	emission.bitOrder = BitOrder.undeclared;
+}
+
+/// Frees every section buffer and relocation list owned by `contribution`, leaving it empty.
+///
+/// Params:
+///   contribution = The contribution to free.
+/// Examples:
+/// ---
+/// Contribution contribution;
+/// free(contribution);
+/// assert(contribution.sections.isNull);
+/// ---
+void free(ref Contribution contribution) {
+	foreach (ref part; fp.dynarray.slice(contribution.sections)) fp.dynarray.free(part.bytes);
+	fp.dynarray.free(contribution.sections);
+	fp.dynarray.free(contribution.relocations);
+	contribution = Contribution.init;
+}
+
+/// Compares two contributions byte-for-byte and relocation-for-relocation for query early cutoff.
+///
+/// Params:
+///   first = First contribution.
+///   second = Second contribution.
+///
+/// Returns: True if both contributions wrote identical section bytes, reserved sizes, and relocations.
+/// Examples:
+/// ---
+/// Contribution left;
+/// Contribution right;
+/// assert(contributionEqual(left, right));
+/// ---
+bool contributionEqual(ref const Contribution first, ref const Contribution second) {
+	const leftParts = fp.dynarray.slice(first.sections);
+	const rightParts = fp.dynarray.slice(second.sections);
+	if (leftParts.length != rightParts.length) return false;
+	foreach (i; 0 .. leftParts.length) {
+		if (leftParts[i].section != rightParts[i].section || leftParts[i].reserved != rightParts[i].reserved
+			|| leftParts[i].partial != rightParts[i].partial || leftParts[i].partialBits != rightParts[i].partialBits)
+			return false;
+		if (fp.dynarray.slice(leftParts[i].bytes) != fp.dynarray.slice(rightParts[i].bytes)) return false;
+	}
+	const leftRelocs = fp.dynarray.slice(first.relocations);
+	const rightRelocs = fp.dynarray.slice(second.relocations);
+	if (leftRelocs.length != rightRelocs.length) return false;
+	foreach (i; 0 .. leftRelocs.length)
+		if (leftRelocs[i].section != rightRelocs[i].section || leftRelocs[i].offset != rightRelocs[i].offset
+			|| leftRelocs[i].target != rightRelocs[i].target || leftRelocs[i].kind != rightRelocs[i].kind
+			|| leftRelocs[i].addend != rightRelocs[i].addend)
+			return false;
+	return true;
+}
+
+/// Appends every byte buffer and relocation in `contribution` onto `emission`'s sections, adjusting relocation offsets by each section's starting size.
+///
+/// Params:
+///   emission = Target emission receiving the contribution.
+///   contribution = Finished contribution to append.
+///
+/// Returns: False on allocation refusal.
+/// Examples:
+/// ---
+/// Emission emission;
+/// Contribution empty;
+/// assert(appendContribution(emission, empty));
+/// ---
+bool appendContribution(ref Emission emission, ref const Contribution contribution) {
+	foreach (ref part; fp.dynarray.slice(contribution.sections)) {
+		assert(part.section < fp.dynarray.size(emission.sections), "contribution targets a valid section");
+		assert(part.partialBits == 0, "finished contribution ends at a byte boundary");
+		auto section = &emission.sections[part.section];
+		immutable startOffset = size(*section);
+		if ((section.flags & SectionFlags.zeroFilled) != 0) section.reserved += part.reserved;
+		else if (!fp.dynarray.concatenate(section.bytes, fp.dynarray.slice(part.bytes))) return false;
+		foreach (ref reloc; fp.dynarray.slice(contribution.relocations)) {
+			if (reloc.section != part.section) continue;
+			Relocation adjusted = reloc;
+			adjusted.offset += startOffset;
+			if (!fp.dynarray.pushBack(emission.relocations, adjusted)) return false;
+		}
+	}
+	return true;
+}
+
+/// Reports any section buffer in `contribution` left inside a partial byte (`O-Fixup`).
+///
+/// Params:
+///   evaluation = Active evaluation receiving diagnostics.
+///   emission = Emission owning section metadata.
+///   contribution = Contribution whose buffers to check.
+///
+/// Returns: True if every buffer in `contribution` ends at a byte boundary.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// Emission emission;
+/// Contribution contribution;
+/// assert(finishContribution(evaluation, emission, contribution));
+/// ---
+bool finishContribution(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ref const Contribution contribution) {
+	bool whole = true;
+	foreach (ref part; fp.dynarray.slice(contribution.sections)) {
+		if (part.partialBits == 0) continue;
+		whole = false;
+		if (part.partialReported) continue;
+		const section = &emission.sections[part.section];
+		auto message = fp.string.joined("O-Fixup: section `", section.name, "` ends inside a byte, ", 8 - part.partialBits, " of its bits still missing");
+		if (message.isNull) {
+			evaluation.refused = true;
+			return false;
+		}
+		scope(exit) fp.string.free(message.get);
+		const doir.core.diagnostics.Related[1] made = [doir.core.diagnostics.Related([section.made], "the section is made here")];
+		cast(void) doir.core.evaluation.report(evaluation, part.lastWrite, diagnose.Kind.error, fp.string.slice(message.get), partialByteHint, made[]);
+	}
+	return whole;
 }
 
 
@@ -142,6 +377,7 @@ void free(ref Emission emission) {
 /// ---
 bool take(ref const Emission emission, ref Mark mark) {
 	mark.artifacts = fp.dynarray.size(emission.artifacts);
+	mark.relocations = fp.dynarray.size(emission.relocations);
 	foreach (ref section; fp.dynarray.slice(emission.sections))
 		if (!fp.dynarray.pushBack(mark.ends, SectionEnd(fp.dynarray.size(section.bytes), section.reserved, section.partial, section.partialBits, section.partialReported))) {
 			fp.dynarray.free(mark.ends);
@@ -175,6 +411,8 @@ void rewind(ref Emission emission, ref Mark mark) {
 	cast(void) fp.dynarray.resize(emission.sections, kept); // shrinking allocates nothing
 	foreach (ref artifact; fp.dynarray.slice(emission.artifacts)[mark.artifacts .. $]) fp.string.free(artifact.path);
 	cast(void) fp.dynarray.resize(emission.artifacts, mark.artifacts);
+	assert(mark.relocations <= fp.dynarray.size(emission.relocations), "a mark of this emission's relocations");
+	cast(void) fp.dynarray.resize(emission.relocations, mark.relocations);
 	foreach (i, ref end; fp.dynarray.slice(mark.ends)) {
 		auto section = &emission.sections[i];
 		assert(end.bytes <= fp.dynarray.size(section.bytes), "a section only grows");
@@ -282,6 +520,7 @@ doir.core.host.HookResult foldWith(ref doir.core.evaluation.Evaluation evaluatio
 		case Builtin.bitOrder: return declareBitOrder(state);
 		case Builtin.copy: return copy(state);
 		case Builtin.pointerAt: return pointerAt(state);
+		case Builtin.relocate: return relocate(state);
 	}
 }
 
@@ -398,12 +637,13 @@ private enum Builtin : ubyte {
 	bitOrder,
 	copy,
 	pointerAt,
+	relocate,
 }
 
-private static immutable string[Builtin.max + 1] builtinNames = ["", "sections.make", "emit", "emit_bytes", "emit_bits", "reserve", "position", "patch", "emit_artifact", "assembler.bit_order", "sections.copy", "sections.pointer_at"];
+private static immutable string[Builtin.max + 1] builtinNames = ["", "sections.make", "emit", "emit_bytes", "emit_bits", "reserve", "position", "patch", "emit_artifact", "assembler.bit_order", "sections.copy", "sections.pointer_at", "relocate"];
 
 // How many arguments each builtin takes, as `reference/compiler.doir` declares it.
-private static immutable size_t[Builtin.max + 1] arities = [0, 3, 2, 2, 3, 2, 1, 3, 2, 1, 2, 2];
+private static immutable size_t[Builtin.max + 1] arities = [0, 3, 2, 2, 3, 2, 1, 3, 2, 1, 2, 2, 5];
 
 // What a call being folded works on.
 private struct Fold {
@@ -497,21 +737,68 @@ private doir.core.host.HookResult make(ref Fold fold) {
 	return done(fold, handle);
 }
 
-// `emit`, `emit_bytes`, `emit_bits` and `reserve`: append at the section's cursor (O-Bits, O-Section).
+// Mutable view over either a section or an isolated per-function `SectionContribution`.
+private struct WriteTarget {
+	size_t sectionIndex;
+	const(Section)* meta;
+	fp.dynarray.DynamicArray!ubyte* bytes;
+	ulong* reserved;
+	ubyte* partial;
+	ubyte* partialBits;
+	bool* partialReported;
+	ecrs.registry.EntityId* lastWrite;
+}
+
+private ulong targetSize(ref const WriteTarget target) {
+	return (target.meta.flags & SectionFlags.zeroFilled) != 0 ? *target.reserved : fp.dynarray.size(*target.bytes);
+}
+
+// Resolves argument `i` to a `WriteTarget` (either the active contribution's buffer or the section itself); false if invalid or refused.
+private bool writeTargetAt(ref Fold fold, size_t i, ref WriteTarget target) {
+	const handle = integerAt(fold, i);
+	if (handle.isNull || handle.get >= fp.dynarray.size(fold.emission.sections)) {
+		cast(void) reject(fold, "O-Section: this argument is not a section `compiler.sections.make` made", "pass a section made by `compiler.sections.make`");
+		return false;
+	}
+	immutable index = cast(size_t) handle.get;
+	auto section = &fold.emission.sections[index];
+	if (fold.emission.activeContribution is null) {
+		target = WriteTarget(index, section, &section.bytes, &section.reserved, &section.partial, &section.partialBits, &section.partialReported, &section.related[1]);
+		return true;
+	}
+	auto contribution = fold.emission.activeContribution;
+	foreach (ref part; fp.dynarray.slice(contribution.sections)) {
+		if (part.section != index) continue;
+		target = WriteTarget(index, section, &part.bytes, &part.reserved, &part.partial, &part.partialBits, &part.partialReported, &part.related[0]);
+		return true;
+	}
+	SectionContribution created;
+	created.section = index;
+	created.lastWrite = fold.call;
+	if (!fp.dynarray.pushBack(contribution.sections, created)) {
+		cast(void) refuse(fold);
+		return false;
+	}
+	auto part = &contribution.sections[fp.dynarray.size(contribution.sections) - 1];
+	target = WriteTarget(index, section, &part.bytes, &part.reserved, &part.partial, &part.partialBits, &part.partialReported, &part.related[0]);
+	return true;
+}
+
+// `emit`, `emit_bytes`, `emit_bits` and `reserve`: append at the section's or active contribution's cursor (O-Bits, O-Section).
 private doir.core.host.HookResult write(ref Fold fold, Builtin builtin) {
-	auto section = sectionAt(fold, 0);
-	if (section is null) return doir.core.host.HookResult.failed;
-	immutable zeroFilled = (section.flags & SectionFlags.zeroFilled) != 0;
-	if (builtin == Builtin.reserve) return reserve(fold, *section);
+	WriteTarget target;
+	if (!writeTargetAt(fold, 0, target)) return doir.core.host.HookResult.failed;
+	immutable zeroFilled = (target.meta.flags & SectionFlags.zeroFilled) != 0;
+	if (builtin == Builtin.reserve) return reserve(fold, target);
 	if (zeroFilled) {
-		const doir.core.diagnostics.Related[1] made = [doir.core.diagnostics.Related([section.made], "the section is made zero-filled here")];
+		const doir.core.diagnostics.Related[1] made = [doir.core.diagnostics.Related([target.meta.made], "the section is made zero-filled here")];
 		return reject(fold, "O-Section: a zero-filled section holds a size and no bytes, so it cannot be written", "grow it with `compiler.reserve` instead", made[]);
 	}
 	if (builtin == Builtin.emitBytes) {
 		const text = bytesAt(fold, 1);
 		if (text is null) return reject(fold, "O-Bits: `compiler.emit_bytes` writes a string's bytes", "pass a name bound to a string literal");
 		foreach (character; text) {
-			immutable written = appendBits(fold, *section, cast(ubyte) character, 8);
+			immutable written = appendBits(fold, target, cast(ubyte) character, 8);
 			if (written != doir.core.host.HookResult.done) return written;
 		}
 		return done(fold, text.length == 0 ? 0 : cast(ubyte) text[$ - 1]);
@@ -521,53 +808,53 @@ private doir.core.host.HookResult write(ref Fold fold, Builtin builtin) {
 	const value = isRawBits ? typeof(integerAt(fold, 1))(fold.arguments[1].bits) : integerAt(fold, 1);
 	if (value.isNull) return reject(fold, "O-Bits: the value written is not a number", "pass a name bound to an integer or a float");
 	if (builtin == Builtin.emit) {
-		immutable written = appendBits(fold, *section, value.get & 0xFF, 8);
+		immutable written = appendBits(fold, target, value.get & 0xFF, 8);
 		return written == doir.core.host.HookResult.done ? done(fold, value.get & 0xFF) : written;
 	}
 	const count = integerAt(fold, 2);
 	if (count.isNull || count.get == 0 || count.get > 64) return rejectJoined(fold, "write between 1 and 64 bits; a wider value is several writes", null, "O-Bits: `compiler.emit_bits` writes from 1 to 64 bits, not ", count.isNull ? 0 : count.get);
-	immutable written = appendBits(fold, *section, value.get, cast(ubyte) count.get);
+	immutable written = appendBits(fold, target, value.get, cast(ubyte) count.get);
 	return written == doir.core.host.HookResult.done ? done(fold, value.get) : written;
 }
 
-// Appends the low `count` bits of `value` to `section` in the declared bit order (O-Bits).
-private doir.core.host.HookResult appendBits(ref Fold fold, ref Section section, ulong value, ubyte count) {
+// Appends the low `count` bits of `value` to `target` in the declared bit order (O-Bits).
+private doir.core.host.HookResult appendBits(ref Fold fold, ref WriteTarget target, ulong value, ubyte count) {
 	assert(count >= 1, "a write of no bits");
 	assert(count <= 64, "a write wider than a word");
 
-	immutable whole = section.partialBits == 0 && count == 8;
-	if (!whole && fold.emission.bitOrder == BitOrder.undeclared) return rejectJoined(fold, "declare the target's order with `compiler.assembler.bit_order`", null, "O-Bits: this writes ", count, " bits from bit ", section.partialBits, " of a byte, and no bit order says how they fill it");
-	if (fp.dynarray.size(section.bytes) + (section.partialBits + count) / 8 > maxSectionBytes) return rejectJoined(fold, sizeHint, null, "O-Section: this write grows section `", section.name, "` past the ", maxSectionBytes, " bytes one section holds");
+	immutable whole = *target.partialBits == 0 && count == 8;
+	if (!whole && fold.emission.bitOrder == BitOrder.undeclared) return rejectJoined(fold, "declare the target's order with `compiler.assembler.bit_order`", null, "O-Bits: this writes ", count, " bits from bit ", *target.partialBits, " of a byte, and no bit order says how they fill it");
+	if (fp.dynarray.size(*target.bytes) + (*target.partialBits + count) / 8 > maxSectionBytes) return rejectJoined(fold, sizeHint, null, "O-Section: this write grows section `", target.meta.name, "` past the ", maxSectionBytes, " bytes one section holds");
 	immutable mostFirst = fold.emission.bitOrder != BitOrder.leastSignificantFirst;
 	foreach (step; 0 .. count) {
 		immutable bit = cast(ubyte) ((value >> (mostFirst ? count - 1 - step : step)) & 1);
-		section.partial |= cast(ubyte) (bit << (mostFirst ? 7 - section.partialBits : section.partialBits));
-		if (++section.partialBits < 8) continue;
-		if (!fp.dynarray.pushBack(section.bytes, section.partial)) return refuse(fold);
-		section.partial = 0;
-		section.partialBits = 0;
-		section.partialReported = false;
+		*target.partial |= cast(ubyte) (bit << (mostFirst ? 7 - *target.partialBits : *target.partialBits));
+		if (++(*target.partialBits) < 8) continue;
+		if (!fp.dynarray.pushBack(*target.bytes, *target.partial)) return refuse(fold);
+		*target.partial = 0;
+		*target.partialBits = 0;
+		*target.partialReported = false;
 	}
-	section.lastWrite = fold.call;
+	*target.lastWrite = fold.call;
 
-	assert(section.partialBits < 8, "a filled byte is appended");
+	assert(*target.partialBits < 8, "a filled byte is appended");
 	return doir.core.host.HookResult.done;
 }
 
 // `compiler.reserve(s, size)`: grows a zero-filled section, or appends zeros to any other; the value is where they start.
-private doir.core.host.HookResult reserve(ref Fold fold, ref Section section) {
+private doir.core.host.HookResult reserve(ref Fold fold, ref WriteTarget target) {
 	const amount = integerAt(fold, 1);
 	if (amount.isNull) return reject(fold, "O-Section: `compiler.reserve` takes a size in bytes", "pass a name bound to an integer");
-	immutable start = size(section);
-	if (amount.get > maxSectionBytes - start) return rejectJoined(fold, sizeHint, null, "O-Section: this reserve grows section `", section.name, "` past the ", maxSectionBytes, " bytes one section holds");
-	if ((section.flags & SectionFlags.zeroFilled) != 0) {
-		section.reserved += amount.get;
-		section.lastWrite = fold.call;
+	immutable start = targetSize(target);
+	if (amount.get > maxSectionBytes - start) return rejectJoined(fold, sizeHint, null, "O-Section: this reserve grows section `", target.meta.name, "` past the ", maxSectionBytes, " bytes one section holds");
+	if ((target.meta.flags & SectionFlags.zeroFilled) != 0) {
+		*target.reserved += amount.get;
+		*target.lastWrite = fold.call;
 		return done(fold, start);
 	}
-	if (section.partialBits != 0) return rejectPartial(fold, section, "`compiler.reserve`");
+	if (*target.partialBits != 0) return rejectPartialTarget(fold, target, "`compiler.reserve`");
 	foreach (zero; 0 .. amount.get) {
-		immutable written = appendBits(fold, section, 0, 8);
+		immutable written = appendBits(fold, target, 0, 8);
 		if (written != doir.core.host.HookResult.done) return written;
 	}
 	return done(fold, start);
@@ -628,22 +915,49 @@ private doir.core.host.HookResult rejectPartial(ref Fold fold, ref Section secti
 	return rejectJoined(fold, partialByteHint, left[], "O-Fixup: ", what, " needs a byte boundary, and section `", section.name, "` is ", section.partialBits, " bits into a byte, ", 8 - section.partialBits, " still missing");
 }
 
-// `compiler.position(s)` and `compiler.patch(s, offset, b)`, within the section's one contribution (O-Fixup).
+private doir.core.host.HookResult rejectPartialTarget(ref Fold fold, ref WriteTarget target, const(char)[] what) {
+	*target.partialReported = true;
+	const doir.core.diagnostics.Related[1] left = [doir.core.diagnostics.Related([*target.lastWrite], "this write left the partial byte")];
+	return rejectJoined(fold, partialByteHint, left[], "O-Fixup: ", what, " needs a byte boundary, and section `", target.meta.name, "` is ", *target.partialBits, " bits into a byte, ", 8 - *target.partialBits, " still missing");
+}
+
+// `compiler.position(s)` and `compiler.patch(s, offset, b)`, within the section's or active contribution's buffer (O-Fixup).
 private doir.core.host.HookResult fixup(ref Fold fold, Builtin builtin) {
-	auto section = sectionAt(fold, 0);
-	if (section is null) return doir.core.host.HookResult.failed;
-	if (section.partialBits != 0) return rejectPartial(fold, *section, builtin == Builtin.position ? "`compiler.position`" : "`compiler.patch`");
-	if (builtin == Builtin.position) return done(fold, size(*section));
-	if ((section.flags & SectionFlags.zeroFilled) != 0) {
-		const doir.core.diagnostics.Related[1] made = [doir.core.diagnostics.Related([section.made], "the section is made zero-filled here")];
+	WriteTarget target;
+	if (!writeTargetAt(fold, 0, target)) return doir.core.host.HookResult.failed;
+	if (*target.partialBits != 0) return rejectPartialTarget(fold, target, builtin == Builtin.position ? "`compiler.position`" : "`compiler.patch`");
+	if (builtin == Builtin.position) return done(fold, targetSize(target));
+	if ((target.meta.flags & SectionFlags.zeroFilled) != 0) {
+		const doir.core.diagnostics.Related[1] made = [doir.core.diagnostics.Related([target.meta.made], "the section is made zero-filled here")];
 		return reject(fold, "O-Section: a zero-filled section holds a size and no bytes, so it cannot be patched", "patch a section that is not zero-filled", made[]);
 	}
 	const offset = integerAt(fold, 1), value = integerAt(fold, 2);
 	if (offset.isNull || value.isNull) return reject(fold, "O-Fixup: `compiler.patch` takes an offset and a byte", "pass names bound to integers");
-	immutable written = fp.dynarray.size(section.bytes);
-	if (offset.get >= written) return rejectJoined(fold, "patch a byte already written: emit a placeholder first, and patch its position", null, "O-Fixup: this patches offset ", offset.get, ", past the ", written, " bytes of the contribution to section `", section.name, "`");
-	section.bytes[cast(size_t) offset.get] = cast(ubyte) value.get;
+	immutable written = fp.dynarray.size(*target.bytes);
+	if (offset.get >= written) return rejectJoined(fold, "patch a byte already written: emit a placeholder first, and patch its position", null, "O-Fixup: this patches offset ", offset.get, ", past the ", written, " bytes of the contribution to section `", target.meta.name, "`");
+	(*target.bytes)[cast(size_t) offset.get] = cast(ubyte) value.get;
 	return done(fold, value.get & 0xFF);
+}
+
+// `compiler.relocate(s, offset, target, kind, addend)`: records a relocation against the active contribution or section (`O-Reloc`).
+private doir.core.host.HookResult relocate(ref Fold fold) {
+	const section = sectionAt(fold, 0);
+	if (section is null) return doir.core.host.HookResult.failed;
+	if ((section.flags & SectionFlags.zeroFilled) != 0) {
+		const doir.core.diagnostics.Related[1] made = [doir.core.diagnostics.Related([section.made], "the section is made zero-filled here")];
+		return reject(fold, "O-Section: a zero-filled section holds a size and no bytes, so it cannot carry a relocation", "relocate into a section with bytes instead", made[]);
+	}
+	const offset = integerAt(fold, 1), kind = integerAt(fold, 3), addend = integerAt(fold, 4);
+	immutable targetArg = fold.arguments[2];
+	immutable hasTarget = (targetArg.kind == doir.core.components.semantics.ComptimeKind.entity || targetArg.kind == doir.core.components.semantics.ComptimeKind.staticPointer) && targetArg.entity != ecrs.registry.invalidEntity;
+	if (offset.isNull || !hasTarget || kind.isNull || addend.isNull)
+		return reject(fold, "O-Reloc: `compiler.relocate` expects a section, byte offset, target entity, relocation kind, and addend", "pass a section, offset, entity handle, `compiler.relocations.*` kind, and signed addend");
+	if (kind.get > RelocationKind.pcRelative32)
+		return reject(fold, "O-Reloc: unknown relocation kind", "use `compiler.relocations.absolute_64`, `absolute_32`, or `pc_relative_32`");
+	immutable entry = Relocation([fold.call, targetArg.entity], cast(size_t) integerAt(fold, 0).get, offset.get, cast(RelocationKind) kind.get, cast(long) addend.get);
+	auto targetList = fold.emission.activeContribution !is null ? &fold.emission.activeContribution.relocations : &fold.emission.relocations;
+	if (!fp.dynarray.pushBack(*targetList, entry)) return refuse(fold);
+	return done(fold, offset.get);
 }
 
 // `compiler.emit_artifact(s, path)`: records the file the build writes once it succeeds (O-Artifact).

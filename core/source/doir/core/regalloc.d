@@ -29,6 +29,7 @@ static import doir.core.resolution;
 static import doir.core.types;
 static import ecrs.context;
 static import ecrs.registry;
+static import ecrs.relation;
 static import fp.algorithms;
 static import fp.dynarray;
 static import fp.pointer;
@@ -123,21 +124,54 @@ struct OwnedRegisterProfile {
 
 /// Frame slot allocated for a `std.stack.allocate` statement inside a lowered function.
 struct StackAllocation {
-	ecrs.registry.EntityId statement = ecrs.registry.invalidEntity; /// Detached `std.stack.allocate` statement entity.
+	mixin ecrs.relation.Relates!"statement";
 	uint offset = 0; /// Byte offset from the start of the function's local stack area.
 	uint sizeBytes = 0; /// Allocation size in bytes (at least 1).
 	uint alignBytes = 1; /// Required alignment in bytes (power of two).
 }
 
+/// Controls whether `allocate` writes `VirtualReg` and `PhysicalReg` directly into the store or only collects them in `AllocationResult.assignments`.
+enum ComponentWrite : ubyte {
+	writeStore, /// Write per-target `VirtualReg` and `PhysicalReg` directly to the store.
+	collectOnly, /// Populate `AllocationResult.assignments` so a query engine owns the writes via `producePerTarget`.
+}
+
+/// One entity's virtual and physical register assignment produced by `allocate`.
+struct RegAssignment {
+	mixin ecrs.relation.Relates!"entity";
+	uint virtualReg = 0; /// Canonical virtual register id.
+	doir.core.components.lowering.PhysicalReg physicalReg; /// Assigned physical register or spill slot.
+}
+
 /// Summary of register and stack-frame allocation produced for one `LoweredFunction`.
 struct AllocationResult {
 	fp.dynarray.DynamicArray!StackAllocation stackAllocations; /// Fixed frame slots for `std.stack.allocate` calls.
+	fp.dynarray.DynamicArray!RegAssignment assignments; /// Every allocated entity's virtual and physical register assignment.
 	ulong[4] usedCalleeSavedMask; /// 256-bit mask of callee-saved physical registers assigned to live intervals.
 	uint virtualRegCount = 0; /// Number of distinct canonical virtual registers allocated.
 	uint spillSlotCount = 0; /// Number of scalar stack spill slots assigned.
 	uint spillBytes = 0; /// Total byte size reserved for scalar spill slots.
 	uint stackFrameBytes = 0; /// Total aligned local frame bytes (spills plus `std.stack.allocate` slots).
 	bool usedProvenanceRoles = false; /// True when `LoweredFrom.role` loop metadata was available.
+
+	/// Remaps every entity id held inside `stackAllocations` and `assignments` (`E-Remap`).
+	///
+	/// Params:
+	///   self = Allocation result to remap in place.
+	///   remap = Entity remapping table.
+	///
+	/// Examples:
+	/// ---
+	/// static import ecrs.registry;
+	/// AllocationResult allocated;
+	/// immutable ecrs.registry.EntityId[2] remap = [0, 2];
+	/// AllocationResult.remapEntities(allocated, remap[]);
+	/// assert(allocated.virtualRegCount == 0);
+	/// ---
+	static void remapEntities(ref AllocationResult self, const(ecrs.registry.EntityId)[] remap) @nogc nothrow {
+		foreach (ref slot; fp.dynarray.slice(self.stackAllocations)) StackAllocation.remapEntities(slot, remap);
+		foreach (ref assignment; fp.dynarray.slice(self.assignments)) RegAssignment.remapEntities(assignment, remap);
+	}
 }
 
 /// Tests whether physical register `reg` is marked callee-saved in `profile`.
@@ -369,7 +403,7 @@ RegisterProfile profileOf(ref const OwnedRegisterProfile owned) {
 /// OwnedRegisterProfile owned;
 /// scope(exit) free(owned);
 /// immutable RegisterRange[3] ranges = [
-/// 	RegisterRange(RegisterRangeKind.argument, 7, 7),
+/// 	RegisterRange(RegisterRangeKind.callerSaved, 7, 7),
 /// 	RegisterRange(RegisterRangeKind.calleeSaved, 3, 3),
 /// 	RegisterRange(RegisterRangeKind.scratch, 10, 11),
 /// ];
@@ -402,9 +436,13 @@ bool buildRegisterProfile(
 	if (!appendRangeRegs(owned.generalScratchRegs, ranges, RegisterRangeKind.scratch, emptyMask, genScratch)
 		|| !appendRangeRegs(owned.floatScratchRegs, ranges, RegisterRangeKind.floatScratch, emptyMask, floatScratch)
 		|| !appendRangeRegs(owned.generalArgRegs, ranges, RegisterRangeKind.argument, genScratch, seenArgs)
-		|| !appendRangeRegs(owned.generalRegs, ranges, RegisterRangeKind.argument, genScratch, seenPool)
 		|| !appendRangeRegs(owned.generalRegs, ranges, RegisterRangeKind.callerSaved, genScratch, seenPool)
 		|| !appendRangeRegs(owned.generalRegs, ranges, RegisterRangeKind.calleeSaved, genScratch, seenPool)) {
+		free(owned);
+		return false;
+	}
+	if (fp.dynarray.size(owned.generalRegs) == 0
+		&& !appendRangeRegs(owned.generalRegs, ranges, RegisterRangeKind.argument, genScratch, seenPool)) {
 		free(owned);
 		return false;
 	}
@@ -426,9 +464,13 @@ bool buildRegisterProfile(
 	seenArgs[] = false;
 	seenPool[] = false;
 	if (!appendRangeRegs(owned.floatArgRegs, ranges, RegisterRangeKind.floatArgument, floatScratch, seenArgs)
-		|| !appendRangeRegs(owned.floatRegs, ranges, RegisterRangeKind.floatArgument, floatScratch, seenPool)
 		|| !appendRangeRegs(owned.floatRegs, ranges, RegisterRangeKind.floatCallerSaved, floatScratch, seenPool)
 		|| !appendRangeRegs(owned.floatRegs, ranges, RegisterRangeKind.floatCalleeSaved, floatScratch, seenPool)) {
+		free(owned);
+		return false;
+	}
+	if (fp.dynarray.size(owned.floatRegs) == 0
+		&& !appendRangeRegs(owned.floatRegs, ranges, RegisterRangeKind.floatArgument, floatScratch, seenPool)) {
 		free(owned);
 		return false;
 	}
@@ -639,6 +681,7 @@ std.typecons.Nullable!(doir.core.primitives.Operation) wouldOverflowOf(const(cha
 /// ---
 void free(ref AllocationResult result) {
 	fp.dynarray.free(result.stackAllocations);
+	fp.dynarray.free(result.assignments);
 	result = AllocationResult.init;
 }
 
@@ -650,6 +693,7 @@ void free(ref AllocationResult result) {
 ///   lowered = Flat standard-DOIR function produced by `doir.core.lowering`.
 ///   profile = Target register file and ABI profile.
 ///   result = Output allocation summary populated on success.
+///   writeMode = Whether to write `VirtualReg`/`PhysicalReg` directly into the store or only populate `result.assignments`.
 ///
 /// Returns: `true` on success, `false` on error or refusal.
 ///
@@ -667,7 +711,7 @@ void free(ref AllocationResult result) {
 /// const profile = x64RegisterProfile();
 /// assert(!allocate(evaluation, empty, profile, result));
 /// ---
-bool allocate(ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.lowering.LoweredFunction lowered, ref const RegisterProfile profile, ref AllocationResult result) {
+bool allocate(ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.lowering.LoweredFunction lowered, ref const RegisterProfile profile, ref AllocationResult result, ComponentWrite writeMode = ComponentWrite.writeStore) {
 	assert(evaluation.store !is null, "evaluation must have a store");
 
 	free(result);
@@ -689,10 +733,11 @@ bool allocate(ref doir.core.evaluation.Evaluation evaluation, ref const doir.cor
 	if (!validatePinConflicts(state)) return abortAllocation(result);
 	if (!runLinearScan(state)) return abortAllocation(result);
 	if (!layoutStackFrame(state)) return abortAllocation(result);
-	if (!writeComponents(state)) return abortAllocation(result);
+	if (!writeComponents(state, writeMode)) return abortAllocation(result);
 
-	validateAllocation(state);
-	validateInvariants(*evaluation.store, lowered, profile, result);
+	validateAllocation(state, writeMode);
+	if (writeMode == ComponentWrite.writeStore)
+		validateInvariants(*evaluation.store, lowered, profile, result);
 	return true;
 }
 
@@ -897,11 +942,13 @@ private bool producesRuntimeValue(ref doir.core.evaluation.Evaluation evaluation
 	return true;
 }
 
-private bool isCallClobberingStatement(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee, const(char)[] path) {
+private bool isCallClobberingStatement(ref const Allocator state, ecrs.registry.EntityId statement, ecrs.registry.EntityId callee, const(char)[] path) {
 	if (path == "float.remainder") return true;
-	if (path.length == 0) return ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, callee);
-	if (doir.core.lowering.isIntrinsicPrimitive(path)) return false;
-	return doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null;
+	if (ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*state.evaluation.store, callee)) return true;
+	if (path.length != 0 && doir.core.lowering.isIntrinsicPrimitive(path)) return false;
+	foreach (ref item; fp.dynarray.slice(state.lowered.callees))
+		if (item.callSite == statement) return true;
+	return path.length != 0 && doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null;
 }
 
 private bool discoverValues(ref Allocator state) {
@@ -945,7 +992,7 @@ private bool discoverStatements(ref Allocator state) {
 			if (!fp.dynarray.pushBack(state.labels, LabelPos(statement, pos))) return refuse(state);
 			continue;
 		}
-		if (isCallClobberingStatement(*evaluation, callee, path))
+		if (isCallClobberingStatement(state, statement, callee, path))
 			if (!fp.dynarray.pushBack(state.callPositions, pos)) return refuse(state);
 		if (path == "stack.allocate")
 			if (!recordStackAllocation(state, statement)) return false;
@@ -975,7 +1022,7 @@ private bool recordStackAllocation(ref Allocator state, ecrs.registry.EntityId s
 			}
 		}
 	}
-	if (!fp.dynarray.pushBack(state.result.stackAllocations, StackAllocation(statement, 0, sizeBytes, alignBytes)))
+	if (!fp.dynarray.pushBack(state.result.stackAllocations, StackAllocation([statement], 0, sizeBytes, alignBytes)))
 		return refuse(state);
 	return true;
 }
@@ -1380,21 +1427,25 @@ private bool layoutStackFrame(ref Allocator state) {
 	return true;
 }
 
-private bool writeComponents(ref Allocator state) {
+private bool writeComponents(ref Allocator state, ComponentWrite writeMode) {
 	auto store = state.evaluation.store;
 	immutable target = state.profile.targetIndex;
 	foreach (i, ref entry; fp.dynarray.slice(state.values)) {
 		immutable root = findRoot(state, cast(uint) i);
 		const iv = &state.intervals[state.rootToInterval[root]];
 		assert(iv.isAssigned, "every interval received a physical register or spill slot");
-		if (!doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.VirtualReg)(*store, entry.entity, target, doir.core.components.lowering.VirtualReg(iv.canonicalId))
-			|| !doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, entry.entity, target, iv.assigned))
+		if (!fp.dynarray.pushBack(state.result.assignments, RegAssignment([entry.entity], iv.canonicalId, iv.assigned)))
 			return refuse(state);
+		if (writeMode == ComponentWrite.writeStore) {
+			if (!doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.VirtualReg)(*store, entry.entity, target, doir.core.components.lowering.VirtualReg(iv.canonicalId))
+				|| !doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, entry.entity, target, iv.assigned))
+				return refuse(state);
+		}
 	}
 	return true;
 }
 
-private void validateAllocation(ref const Allocator state) {
+private void validateAllocation(ref const Allocator state, ComponentWrite writeMode) {
 	const store = state.evaluation.store;
 	immutable target = state.profile.targetIndex;
 	const intervals = fp.dynarray.slice(state.intervals);
@@ -1411,6 +1462,7 @@ private void validateAllocation(ref const Allocator state) {
 				assert(!intervalsOverlap(*left, *right), "overlapping intervals must not share a physical register");
 		}
 	}
+	if (writeMode != ComponentWrite.writeStore) return;
 	foreach (i, ref entry; fp.dynarray.slice(state.values)) {
 		uint root = cast(uint) i;
 		while (state.values[root].ufParent != root) root = state.values[root].ufParent;
@@ -1593,7 +1645,8 @@ version(unittest) {
 	const uView = profileOf(unified);
 	assert(uView.targetIndex == 2, "target index propagated");
 	assert(uView.unifiedArgSlots, "omitting float ranges shares the general bank");
-	assert(uView.generalRegs == [22, 23, 1, 2, 38, 39], "declaration order preserved");
+	assert(uView.generalRegs == [1, 2, 38, 39], "caller-saved and callee-saved allocated without clobbering ABI arg regs");
+	assert(uView.generalArgRegs == [22, 23], "argument regs preserved separately");
 	assert(uView.floatRegs == uView.generalRegs, "float pool mirrors general pool");
 	assert(uView.generalScratchRegs == [17, 18], "scratch regs captured");
 	assert(isCalleeSaved(uView, 38), "callee-saved bit set for 38");
@@ -1601,10 +1654,12 @@ version(unittest) {
 
 	OwnedRegisterProfile split;
 	scope(exit) free(split);
-	immutable RegisterRange[7] x64Like = [
+	immutable RegisterRange[9] x64Like = [
 		RegisterRange(RegisterRangeKind.argument, 7, 7),
 		RegisterRange(RegisterRangeKind.argument, 6, 6),
 		RegisterRange(RegisterRangeKind.scratch, 10, 11),
+		RegisterRange(RegisterRangeKind.callerSaved, 7, 7),
+		RegisterRange(RegisterRangeKind.callerSaved, 6, 6),
 		RegisterRange(RegisterRangeKind.callerSaved, 10, 11),
 		RegisterRange(RegisterRangeKind.calleeSaved, 3, 3),
 		RegisterRange(RegisterRangeKind.floatArgument, 16, 17),
@@ -1614,7 +1669,7 @@ version(unittest) {
 	const sView = profileOf(split);
 	assert(!sView.unifiedArgSlots, "float ranges enable split arg slots");
 	assert(sView.generalRegs == [7, 6, 3], "scratch regs excluded from allocatable pool");
-	assert(sView.floatRegs == [16, 17], "float pool built separately");
+	assert(sView.floatRegs == [16, 17], "float pool falls back to floatArgument when no floatCallerSaved declared");
 	assert(sView.floatScratchRegs == [30, 31], "float scratch regs captured");
 
 	immutable RegisterRange[1] bad = [RegisterRange(RegisterRangeKind.callerSaved, 5, 3)];
@@ -1757,4 +1812,7 @@ version(unittest) {
 		scope(exit) free(trialResult);
 		assert(allocate(fixture.evaluation, loweredSeeded, prof, trialResult), "seeded tight allocation succeeds");
 	}
+	static assert(ecrs.registry.hasRemapEntities!StackAllocation, "StackAllocation implements remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!RegAssignment, "RegAssignment implements remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!AllocationResult, "AllocationResult implements remapEntities");
 }

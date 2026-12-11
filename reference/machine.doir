@@ -115,6 +115,12 @@ export compiler_impl : namespace = {
 	_ : type = compiler.never_comptime(spill_t)
 	load_spill : spill_t
 	store_spill : spill_t
+	// Loads an incoming stack-passed argument `index` (zero-based beyond register arguments) into `reg` (`T-Sig`).
+	load_stack_argument : spill_t
+	// Loads the runtime address of static target entity `target` into `out` via relocation (`MEM-Static`).
+	load_static_address_t : type = (target: compiler.entity, out: compiler.assembler.register)
+	_ : type = compiler.never_comptime(load_static_address_t)
+	load_static_address : load_static_address_t
 
 	// Size in bytes of one indirect import stub emitted by `emit_import_stub` (`O-Format`).
 	import_stub_size : compiler.pointer_sized

@@ -15,6 +15,7 @@ static import diagnose;
 static import doir.core.components.ast;
 static import doir.core.components.lowering;
 static import doir.core.components.semantics;
+static import doir.core.components.types;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
@@ -57,8 +58,27 @@ enum size_t maxFormal = 32;
 
 /// One comptime specialization argument bound to a callee's formal parameter (`C-Specialize`).
 struct KeyEntry {
-	mixin ecrs.relation.Relates!"parameter";
+	mixin ecrs.relation.Relates!"parameter" ParamRel;
 	doir.core.components.semantics.Comptime value; /// Comptime value bound to `parameter`.
+
+	/// Remaps entity ids in `parameter` and `value` (`E-Remap`).
+	///
+	/// Params:
+	///   self = Key entry to remap in place.
+	///   remap = Entity remapping table.
+	///
+	/// Examples:
+	/// ---
+	/// static import ecrs.registry;
+	/// KeyEntry entry = KeyEntry([1]);
+	/// immutable ecrs.registry.EntityId[2] remap = [0, 3];
+	/// KeyEntry.remapEntities(entry, remap[]);
+	/// assert(entry.parameter == 3);
+	/// ---
+	static void remapEntities(ref KeyEntry self, const(ecrs.registry.EntityId)[] remap) @nogc nothrow {
+		ParamRel.remapEntities(self, remap);
+		doir.core.components.semantics.Comptime.remapEntities(self.value, remap);
+	}
 }
 
 /// Direct runtime call target discovered while lowering a function body (`L-Embed`, `C-Specialize`).
@@ -69,14 +89,45 @@ struct CalleeReference {
 }
 
 /// Detached flat standard-DOIR representation of one lowered function or program root in the libECRS store.
-/// None of `created` is added to any source-visible scope or `NameIndex`; release all detached entities with `free`.
+/// None of `created` is added to any source-visible scope or `NameIndex`; release all detached entities with `free` (or `freeArrays` when a query owns them).
 struct LoweredFunction {
-	mixin ecrs.relation.Relates!("source", "root", "returnType");
+	mixin ecrs.relation.Relates!("source", "root", "returnType") HeaderRel;
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) parameters; /// Detached runtime parameter entities in declaration order.
 	fp.dynarray.DynamicArray!CalleeReference callees; /// Direct non-inlined callees reached from this body.
 	fp.dynarray.DynamicArray!KeyEntry calleeKeys; /// Flat storage of specialization keys referenced by `callees`.
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) created; /// Every detached entity owned by this lowered function.
 	bool provenanceRecorded; /// True if `LoweredFrom` components were attached to `created`.
+
+	/// Remaps every entity id held inside `self` (`E-Remap`).
+	///
+	/// Params:
+	///   self = Lowered function to remap in place.
+	///   remap = Entity remapping table.
+	///
+	/// Examples:
+	/// ---
+	/// static import ecrs.registry;
+	/// LoweredFunction lowered;
+	/// lowered.source = 1;
+	/// immutable ecrs.registry.EntityId[2] remap = [0, 4];
+	/// LoweredFunction.remapEntities(lowered, remap[]);
+	/// assert(lowered.source == 4);
+	/// ---
+	static void remapEntities(ref LoweredFunction self, const(ecrs.registry.EntityId)[] remap) @nogc nothrow {
+		HeaderRel.remapEntities(self, remap);
+		foreach (ref id; fp.dynarray.slice(self.parameters)) {
+			auto slot = ecrs.relation.Relation!1([id]);
+			ecrs.relation.Relation!1.remapEntities(slot, remap);
+			id = slot.related[0];
+		}
+		foreach (ref callee; fp.dynarray.slice(self.callees)) CalleeReference.remapEntities(callee, remap);
+		foreach (ref entry; fp.dynarray.slice(self.calleeKeys)) KeyEntry.remapEntities(entry, remap);
+		foreach (ref id; fp.dynarray.slice(self.created)) {
+			auto slot = ecrs.relation.Relation!1([id]);
+			ecrs.relation.Relation!1.remapEntities(slot, remap);
+			id = slot.related[0];
+		}
+	}
 }
 
 
@@ -125,6 +176,8 @@ bool isIntrinsicPrimitive(const(char)[] path) {
 ///   routine = Structured source function entity (must carry `ast.Block` and a function `TypeOf`).
 ///   specializationKey = Comptime parameter bindings for `C-Specialize` (empty for ordinary non-specialized functions).
 ///   lowered = Output `LoweredFunction` populated on `Lowered.done`.
+///   targetHost = Optional host target backend root for resolving target machine emitters and OS bodies, or `invalidEntity` for core-profile lowering.
+///   reads = Optional read log recording source entities inspected during lowering, or null.
 ///
 /// Returns: `Lowered.done`, `Lowered.pending`, or `Lowered.failed`.
 ///
@@ -139,11 +192,13 @@ bool isIntrinsicPrimitive(const(char)[] path) {
 /// LoweredFunction lowered;
 /// assert(lowerFunction(evaluation, ecrs.context.addEntity(store), null, lowered) == Lowered.failed);
 /// ---
-Lowered lowerFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId routine, const(KeyEntry)[] specializationKey, ref LoweredFunction lowered) {
+Lowered lowerFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId routine, const(KeyEntry)[] specializationKey, ref LoweredFunction lowered, ecrs.registry.EntityId targetHost = ecrs.registry.invalidEntity, doir.core.evaluation.ReadLog* reads = null) {
 	assert(evaluation.store !is null, "evaluation must have a store");
 
-	free(*evaluation.store, lowered);
+	if (evaluation.createHook is null) free(*evaluation.store, lowered);
+	else freeArrays(lowered);
 	auto store = evaluation.store;
+	if (!doir.core.evaluation.read(evaluation, reads, routine)) return Lowered.failed;
 	doir.core.types.demand(evaluation, routine);
 	immutable functionType = functionTypeOf(evaluation, routine);
 	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, routine) || functionType == ecrs.registry.invalidEntity)
@@ -152,6 +207,8 @@ Lowered lowerFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.regis
 	State state;
 	state.evaluation = &evaluation;
 	state.lowered = &lowered;
+	state.targetHost = targetHost;
+	state.reads = reads;
 	state.recordProvenance = !evaluation.disableLoweringProvenance;
 	state.handles = collectHandles(evaluation);
 	scope(exit) fp.dynarray.free(state.bindings);
@@ -160,10 +217,8 @@ Lowered lowerFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.regis
 	lowered.provenanceRecorded = state.recordProvenance;
 	lowered.root = createDetached(state, routine, doir.core.components.lowering.RegionRole.statement);
 	if (lowered.root == ecrs.registry.invalidEntity) return abortLowering(evaluation, lowered);
-	if (!ecrs.context.setComponent!(doir.core.components.ast.Block)(*store, lowered.root, doir.core.components.ast.Block())) {
-		evaluation.refused = true;
+	if (!setDetached!(doir.core.components.ast.Block)(state, lowered.root, doir.core.components.ast.Block()))
 		return abortLowering(evaluation, lowered);
-	}
 	immutable bound = bindFunctionParameters(state, routine, functionType, specializationKey);
 	if (bound != Lowered.done) return abortLowering(evaluation, lowered, bound);
 	const returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*store, functionType);
@@ -183,6 +238,8 @@ Lowered lowerFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.regis
 ///   evaluation = Core evaluation holding the store, strings, positions, and levels.
 ///   program = Root block entity whose `Runtime`-marked statements form the entry script (`L-Entry`).
 ///   lowered = Output `LoweredFunction` populated on `Lowered.done`.
+///   targetHost = Optional host target backend root for resolving target machine emitters and OS bodies, or `invalidEntity` for core-profile lowering.
+///   reads = Optional read log recording source entities inspected during lowering, or null.
 ///
 /// Returns: `Lowered.done`, `Lowered.pending`, or `Lowered.failed`.
 ///
@@ -197,17 +254,21 @@ Lowered lowerFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.regis
 /// LoweredFunction lowered;
 /// assert(lowerProgram(evaluation, ecrs.context.addEntity(store), lowered) == Lowered.failed);
 /// ---
-Lowered lowerProgram(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId program, ref LoweredFunction lowered) {
+Lowered lowerProgram(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId program, ref LoweredFunction lowered, ecrs.registry.EntityId targetHost = ecrs.registry.invalidEntity, doir.core.evaluation.ReadLog* reads = null) {
 	assert(evaluation.store !is null, "evaluation must have a store");
 
-	free(*evaluation.store, lowered);
+	if (evaluation.createHook is null) free(*evaluation.store, lowered);
+	else freeArrays(lowered);
 	auto store = evaluation.store;
+	if (!doir.core.evaluation.read(evaluation, reads, program)) return Lowered.failed;
 	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, program))
 		return failLowering(evaluation, program, "L-Lower: program root has no block to lower", "pass a parsed program root block");
 
 	State state;
 	state.evaluation = &evaluation;
 	state.lowered = &lowered;
+	state.targetHost = targetHost;
+	state.reads = reads;
 	state.recordProvenance = !evaluation.disableLoweringProvenance;
 	state.handles = collectHandles(evaluation);
 	scope(exit) fp.dynarray.free(state.bindings);
@@ -217,15 +278,14 @@ Lowered lowerProgram(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 	lowered.provenanceRecorded = state.recordProvenance;
 	lowered.root = createDetached(state, program, doir.core.components.lowering.RegionRole.statement);
 	if (lowered.root == ecrs.registry.invalidEntity) return abortLowering(evaluation, lowered);
-	if (!ecrs.context.setComponent!(doir.core.components.ast.Block)(*store, lowered.root, doir.core.components.ast.Block())) {
-		evaluation.refused = true;
+	if (!setDetached!(doir.core.components.ast.Block)(state, lowered.root, doir.core.components.ast.Block()))
 		return abortLowering(evaluation, lowered);
-	}
 	if (!precreateLabels(state, program)) return abortLowering(evaluation, lowered);
 	immutable entryCount = fp.dynarray.size(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, program).related);
 	foreach (i; 0 .. entryCount) {
 		immutable entry = ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, program).related[i];
 		if (!ecrs.context.hasComponent!(doir.core.components.semantics.Runtime)(*store, entry)) continue;
+		if (!doir.core.evaluation.read(evaluation, reads, entry)) return abortLowering(evaluation, lowered);
 		Yield yield;
 		immutable loweredLine = lowerLine(state, entry, 0, RegionMode.functionBody, yield);
 		if (loweredLine != Lowered.done) return abortLowering(evaluation, lowered, loweredLine);
@@ -254,6 +314,22 @@ Lowered lowerProgram(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 void free(ref ecrs.context.Context store, ref LoweredFunction lowered) {
 	foreach_reverse (entity; fp.dynarray.slice(lowered.created))
 		if (entity != ecrs.registry.invalidEntity) cast(void) ecrs.context.removeEntity(store, entity);
+	freeArrays(lowered);
+}
+
+/// Frees the owned arrays inside `lowered` without removing detached entities from the store, for query-owned lowering values whose entities live in `CreatedEntities`.
+///
+/// Params:
+///   lowered = Lowered function whose heap arrays to release.
+///
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// LoweredFunction lowered;
+/// freeArrays(lowered);
+/// assert(lowered.root == ecrs.registry.invalidEntity);
+/// ---
+void freeArrays(ref LoweredFunction lowered) {
 	fp.dynarray.free(lowered.parameters);
 	fp.dynarray.free(lowered.callees);
 	fp.dynarray.free(lowered.calleeKeys);
@@ -351,6 +427,8 @@ private struct Yield {
 private struct State {
 	doir.core.evaluation.Evaluation* evaluation;
 	LoweredFunction* lowered;
+	ecrs.registry.EntityId targetHost = ecrs.registry.invalidEntity;
+	doir.core.evaluation.ReadLog* reads = null;
 	StandardHandles handles;
 	fp.dynarray.DynamicArray!Binding bindings;
 	size_t dynamicDepth;
@@ -370,7 +448,8 @@ private Lowered refuseLowering(ref doir.core.evaluation.Evaluation evaluation) {
 }
 
 private Lowered abortLowering(ref doir.core.evaluation.Evaluation evaluation, ref LoweredFunction lowered, Lowered outcome = Lowered.failed) {
-	free(*evaluation.store, lowered);
+	if (evaluation.createHook is null) free(*evaluation.store, lowered);
+	else freeArrays(lowered);
 	return outcome;
 }
 
@@ -439,36 +518,37 @@ private ecrs.registry.EntityId functionTypeOf(ref doir.core.evaluation.Evaluatio
 
 // --- helpers: detached entity creation ---------------------------------------
 
+private bool setDetached(C)(ref State state, ecrs.registry.EntityId entity, C value) {
+	if (!ecrs.context.setComponent!C(*state.evaluation.store, entity, value)) {
+		state.evaluation.refused = true;
+		return false;
+	}
+	return doir.core.evaluation.wrote!C(*state.evaluation, entity);
+}
+
 private ecrs.registry.EntityId createDetached(ref State state, ecrs.registry.EntityId source, doir.core.components.lowering.RegionRole role) {
 	auto store = state.evaluation.store;
-	immutable entity = ecrs.context.addEntity(*store);
+	immutable entity = doir.core.evaluation.createEntity(*state.evaluation, source);
 	if (entity == ecrs.registry.invalidEntity || !fp.dynarray.pushBack(state.lowered.created, entity)) {
-		if (entity != ecrs.registry.invalidEntity) ecrs.context.removeEntity(*store, entity);
+		if (entity != ecrs.registry.invalidEntity && state.evaluation.createHook is null) ecrs.context.removeEntity(*store, entity);
 		state.evaluation.refused = true;
 		return ecrs.registry.invalidEntity;
 	}
-	if (state.recordProvenance && !ecrs.context.setComponent!(doir.core.components.lowering.LoweredFrom)(*store, entity, doir.core.components.lowering.LoweredFrom([source], role))) {
-		state.evaluation.refused = true;
+	if (state.recordProvenance && !setDetached!(doir.core.components.lowering.LoweredFrom)(state, entity, doir.core.components.lowering.LoweredFrom([source], role)))
 		return ecrs.registry.invalidEntity;
-	}
 	return entity;
 }
 
 private ecrs.registry.EntityId createComptimeHolder(ref State state, ecrs.registry.EntityId source, ecrs.registry.EntityId type, doir.core.components.semantics.Comptime value) {
-	auto store = state.evaluation.store;
 	immutable holder = createDetached(state, source, doir.core.components.lowering.RegionRole.statement);
 	if (holder == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
-	if (!ecrs.context.setComponent!(doir.core.components.ast.Parent)(*store, holder, doir.core.components.ast.Parent([state.lowered.root]))
-		|| !ecrs.context.setComponent!(doir.core.components.semantics.Comptime)(*store, holder, value)) {
-		state.evaluation.refused = true;
+	if (!setDetached!(doir.core.components.ast.Parent)(state, holder, doir.core.components.ast.Parent([state.lowered.root]))
+		|| !setDetached!(doir.core.components.semantics.Comptime)(state, holder, value))
 		return ecrs.registry.invalidEntity;
-	}
 	immutable isNumber = value.kind == doir.core.components.semantics.ComptimeKind.integer || value.kind == doir.core.components.semantics.ComptimeKind.float_;
 	immutable resolvedType = type != ecrs.registry.invalidEntity ? type : (isNumber ? value.entity : ecrs.registry.invalidEntity);
-	if (resolvedType != ecrs.registry.invalidEntity && !ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, holder, doir.core.components.ast.TypeOf([resolvedType]))) {
-		state.evaluation.refused = true;
+	if (resolvedType != ecrs.registry.invalidEntity && !setDetached!(doir.core.components.ast.TypeOf)(state, holder, doir.core.components.ast.TypeOf([resolvedType])))
 		return ecrs.registry.invalidEntity;
-	}
 	return holder;
 }
 
@@ -481,7 +561,6 @@ private ecrs.registry.EntityId emitCallStatement(ref State state, ecrs.registry.
 }
 
 private bool populateCall(ref State state, ecrs.registry.EntityId statement, ecrs.registry.EntityId callee, ecrs.registry.EntityId resultType, const(ecrs.registry.EntityId)[] arguments) {
-	auto store = state.evaluation.store;
 	doir.core.components.ast.FunctionInputs inputs;
 	bool owned = true;
 	scope(exit) if (owned) inputs.finalize();
@@ -491,13 +570,17 @@ private bool populateCall(ref State state, ecrs.registry.EntityId statement, ecr
 			return false;
 		}
 	immutable effectiveType = resultType != ecrs.registry.invalidEntity ? resultType : state.handles.voidType;
-	bool ok = ecrs.context.setComponent!(doir.core.components.ast.Parent)(*store, statement, doir.core.components.ast.Parent([state.lowered.root]))
-		&& ecrs.context.setComponent!(doir.core.components.ast.Call)(*store, statement, doir.core.components.ast.Call([callee]))
-		&& ecrs.context.setComponent!(doir.core.components.ast.FunctionInputs)(*store, statement, inputs);
-	if (ok) owned = false;
+	bool ok = setDetached!(doir.core.components.ast.Parent)(state, statement, doir.core.components.ast.Parent([state.lowered.root]))
+		&& setDetached!(doir.core.components.ast.Call)(state, statement, doir.core.components.ast.Call([callee]));
+	if (ok) {
+		ok = ecrs.context.setComponent!(doir.core.components.ast.FunctionInputs)(*state.evaluation.store, statement, inputs);
+		if (ok) {
+			owned = false;
+			ok = doir.core.evaluation.wrote!(doir.core.components.ast.FunctionInputs)(*state.evaluation, statement);
+		} else state.evaluation.refused = true;
+	}
 	if (ok && effectiveType != ecrs.registry.invalidEntity)
-		ok = ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, statement, doir.core.components.ast.TypeOf([effectiveType]));
-	if (!ok) state.evaluation.refused = true;
+		ok = setDetached!(doir.core.components.ast.TypeOf)(state, statement, doir.core.components.ast.TypeOf([effectiveType]));
 	return ok;
 }
 
@@ -636,8 +719,8 @@ private Lowered bindFunctionParameters(ref State state, ecrs.registry.EntityId r
 			return failLowering(*state.evaluation, routine, "C-Specialize: lowering a function with a comptime parameter needs a specialization value", "pass a KeyEntry binding each deduced or comptime parameter");
 		immutable detached = createDetached(state, parameter, doir.core.components.lowering.RegionRole.statement);
 		if (detached == ecrs.registry.invalidEntity) return Lowered.failed;
-		if (!ecrs.context.setComponent!(doir.core.components.ast.Parent)(*store, detached, doir.core.components.ast.Parent([state.lowered.root]))
-			|| !ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, detached, doir.core.components.ast.TypeOf([paramType]))
+		if (!setDetached!(doir.core.components.ast.Parent)(state, detached, doir.core.components.ast.Parent([state.lowered.root]))
+			|| !setDetached!(doir.core.components.ast.TypeOf)(state, detached, doir.core.components.ast.TypeOf([paramType]))
 			|| !fp.dynarray.pushBack(state.lowered.parameters, detached)
 			|| !pushBinding(state, Binding(parameter, detached, paramType, doir.core.components.semantics.Comptime.init, BindingKind.runtime)))
 			return refuseLowering(*state.evaluation);
@@ -679,10 +762,12 @@ private Lowered lowerBlockEntity(ref State state, ecrs.registry.EntityId blockEn
 		return Lowered.pending;
 	}
 	auto store = state.evaluation.store;
+	if (!doir.core.evaluation.read(*state.evaluation, state.reads, blockEntity)) return Lowered.failed;
 	if (!precreateLabels(state, blockEntity)) return Lowered.failed;
 	immutable entryCount = fp.dynarray.size(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, blockEntity).related);
 	foreach (i; 0 .. entryCount) {
 		immutable entry = ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, blockEntity).related[i];
+		if (!doir.core.evaluation.read(*state.evaluation, state.reads, entry)) return Lowered.failed;
 		doir.core.types.demand(*state.evaluation, entry);
 		if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, entry)) {
 			if (!pushBinding(state, Binding(entry, ecrs.registry.invalidEntity, resolvedLineType(state, entry), doir.core.components.semantics.Comptime([entry], 0, doir.core.components.semantics.ComptimeKind.entity), BindingKind.comptime)))
@@ -819,6 +904,107 @@ private bool isEffectfulHook(const(char)[] path) {
 		|| path == "meta.functions.always_inline_recursively" || path == "pointers.read_only";
 }
 
+private bool withinRoot(ref const ecrs.context.Context store, ecrs.registry.EntityId entity, ecrs.registry.EntityId root) {
+	ecrs.registry.EntityId cursor = entity;
+	foreach (climb; 0 .. 128) {
+		if (cursor == root) return true;
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(store, cursor);
+		if (parent is null) return false;
+		cursor = parent.parent;
+	}
+	return false;
+}
+
+// bounded: `segments.length`
+private ecrs.registry.EntityId findTargetPath(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block, const(char[])[] segments) {
+	if (block == ecrs.registry.invalidEntity || segments.length == 0 || evaluation.strings is null) return ecrs.registry.invalidEntity;
+	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, block);
+	if (entries is null) return ecrs.registry.invalidEntity;
+	foreach (entry; fp.dynarray.slice(entries.related)) {
+		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, entry);
+		if (named is null || doir.core.strings.text(*evaluation.strings, named.value) != segments[0] || !ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, entry)) continue;
+		immutable found = segments.length == 1 ? entry : findTargetPath(evaluation, entry, segments[1 .. $]);
+		if (found != ecrs.registry.invalidEntity) return found;
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+private ecrs.registry.EntityId findTargetStd(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId targetHost, const(char)[] path) {
+	const(char)[][16] segments;
+	size_t count = 1;
+	segments[0] = "std";
+	size_t start = 0;
+	foreach (i; 0 .. path.length + 1) {
+		if (i < path.length && path[i] != '.') continue;
+		if (count == segments.length) return ecrs.registry.invalidEntity;
+		segments[count++] = path[start .. i];
+		start = i + 1;
+	}
+	return findTargetPath(evaluation, targetHost, segments[0 .. count]);
+}
+
+private bool isEmitterBuiltin(const(char)[] builtin) {
+	return builtin == "emit" || builtin == "emit_bytes" || builtin == "emit_bits" || builtin == "reserve"
+		|| builtin == "position" || builtin == "patch" || builtin == "relocate" || builtin == "indicate_return"
+		|| builtin == "assembler.register_for" || builtin == "assembler.return_register"
+		|| builtin == "assembler.placed_label" || builtin == "assembler.label_number"
+		|| builtin == "assembler.frame_size" || builtin == "assembler.callee_saved_count"
+		|| builtin == "assembler.callee_saved_at" || builtin == "assembler.stack_offset";
+}
+
+// bounded: `depth <= 4`
+private bool isMachineEmitterBody(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block, ecrs.registry.EntityId targetHost, size_t depth = 0) {
+	if (depth > 4 || !withinRoot(*evaluation.store, block, targetHost)) return false;
+	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, block);
+	if (entries is null) return false;
+	foreach (entry; fp.dynarray.slice(entries.related)) {
+		if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, entry)) {
+			if (isMachineEmitterBody(evaluation, entry, targetHost, depth + 1)) return true;
+			continue;
+		}
+		const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*evaluation.store, entry);
+		if (call is null) continue;
+		immutable called = doir.core.types.through(*evaluation.store, call.callee);
+		char[128] builtinBuf;
+		if (isEmitterBuiltin(doir.core.profile.builtinPath(evaluation, called, builtinBuf))) return true;
+		char[256] stdBuf;
+		if (doir.core.folding.stdPath(evaluation, called, stdBuf).length == 0 && ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, called))
+			if (isMachineEmitterBody(evaluation, called, targetHost, depth + 1)) return true;
+	}
+	return false;
+}
+
+// bounded: `maxDepth`, through `inlineUserCall`
+private Lowered lowerTargetCall(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(Binding)[] given, size_t depth, RegionMode mode) {
+	auto evaluation = state.evaluation;
+	auto store = evaluation.store;
+	if (path.length != 0) {
+		immutable targetDef = findTargetStd(*evaluation, state.targetHost, path);
+		if (targetDef != ecrs.registry.invalidEntity) {
+			if (isMachineEmitterBody(*evaluation, targetDef, state.targetHost))
+				return emitFlatPrimitive(state, line, callee, path, given);
+			if (shouldInlineCallee(state, targetDef, given))
+				return inlineUserCall(state, line, targetDef, given, depth, mode);
+			return emitDirectUserCall(state, line, targetDef, given);
+		}
+		if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, callee)) {
+			doir.core.evaluation.pending(*evaluation, line, "the host target gives this callee no body to lower it with yet");
+			return Lowered.pending;
+		}
+		return inlineUserCall(state, line, callee, given, depth, mode);
+	}
+	if (ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*store, callee))
+		return emitDirectUserCall(state, line, callee, given);
+	if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, callee) && isMachineEmitterBody(*evaluation, callee, state.targetHost))
+		return emitFlatPrimitive(state, line, callee, path, given);
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, callee)) {
+		doir.core.evaluation.pending(*evaluation, line, "core lowering cannot lower a call to an external prototype without a body");
+		return Lowered.pending;
+	}
+	if (shouldInlineCallee(state, callee, given)) return inlineUserCall(state, line, callee, given, depth, mode);
+	return emitDirectUserCall(state, line, callee, given);
+}
+
 // bounded: `maxDepth`, through `inlineUserCall`
 private Lowered lowerCallOrFold(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(Binding)[] given, bool hasRuntime, size_t depth, RegionMode mode) {
 	auto evaluation = state.evaluation;
@@ -835,6 +1021,8 @@ private Lowered lowerCallOrFold(ref State state, ecrs.registry.EntityId line, ec
 		immutable folded = foldCallLine(state, line, given, false);
 		if (folded != Lowered.pending) return folded;
 	}
+	if (state.targetHost != ecrs.registry.invalidEntity)
+		return lowerTargetCall(state, line, callee, path, given, depth, mode);
 	if (isIntrinsicPrimitive(path)) return emitFlatPrimitive(state, line, callee, path, given);
 	if (path.length != 0 && doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null)
 		return emitFlatCall(state, line, callee, given);
@@ -1512,4 +1700,7 @@ version(unittest) {
 	assert(pins == 2, "both pin_register directives lowered");
 	assert(shares == 1, "explicit share_register directive lowered");
 	assert(returnedArg == lowered.parameters[0], "share_register result aliases first operand entity");
+	static assert(ecrs.registry.hasRemapEntities!KeyEntry, "KeyEntry implements remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!CalleeReference, "CalleeReference implements remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!LoweredFunction, "LoweredFunction implements remapEntities");
 }
