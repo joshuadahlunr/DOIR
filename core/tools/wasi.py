@@ -45,10 +45,10 @@ def fetch(name):
 	return destination
 
 
-def describe(*arguments):
+def describe(*arguments, package=None):
 	"""Runs `dub describe` with `arguments` and returns its non-empty output lines; exits with dub's output if it fails."""
-	result = subprocess.run(['dub', 'describe', *arguments, '-c', 'unittest', '--compiler=' + compiler],
-		cwd=root, capture_output=True, text=True)
+	command = ['dub', 'describe'] + ([package] if package else []) + [*arguments, '-c', 'unittest', '--compiler=' + compiler]
+	result = subprocess.run(command, cwd=root, capture_output=True, text=True)
 	if result.returncode != 0:
 		sys.exit(result.stdout + result.stderr)
 	return [line.strip() for line in result.stdout.splitlines() if line.strip()]
@@ -74,7 +74,7 @@ def install():
 			check=True, shell=os.name == 'nt')
 
 
-def build(threads):
+def build(threads, package=None):
 	"""Builds the wasm test binary into bin/wasi and copies the page scripts beside it, with threads when `threads` is true."""
 	target = 'wasm32-wasip1-threads' if threads else 'wasm32-wasip1'
 	sysroot = os.environ.get('WASI_SYSROOT') or fetch(f'wasi-sysroot-{sdk_version}.0')
@@ -82,8 +82,8 @@ def build(threads):
 		fetch(f'libclang_rt-{sdk_version}.0'), 'wasm32-unknown-' + target.removeprefix('wasm32-'), 'libclang_rt.builtins.a')
 	libs = os.path.join(sysroot, 'lib', target)
 
-	import_paths = describe('--import-paths')
-	sources = describe('--data=source-files', '--data-list')
+	import_paths = describe('--import-paths', package=package)
+	sources = describe('--data=source-files', '--data-list', package=package)
 	# dub lists a sourceLibrary dependency's modules (libECRS) but not a library's, which must be compiled in too, or they would not link.
 	listed = {os.path.abspath(source) for source in sources}
 	for path in import_paths:
@@ -153,9 +153,18 @@ def main():
 	mode.add_argument('--serve', nargs='?', const=8000, type=int, metavar='PORT', help='serve the test page for a browser')
 	mode.add_argument('--node', action='store_true', help='run the tests under Node')
 	parser.add_argument('--single-threaded', action='store_true', help='build for plain wasip1, without threads')
+	parser.add_argument('--package', default=None, help='optional dub subpackage to test (for example :mizu or :x64)')
 	parsed = parser.parse_args()
 
-	build(not parsed.single_threaded)
+	if parsed.node and parsed.package is None:
+		for pkg in (None, ':x64', ':mizu'):
+			build(not parsed.single_threaded, package=pkg)
+			status = run_node()
+			if status != 0:
+				sys.exit(status)
+		return
+
+	build(not parsed.single_threaded, package=parsed.package)
 	if parsed.serve:
 		serve(parsed.serve)
 	elif parsed.node:

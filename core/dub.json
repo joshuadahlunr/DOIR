@@ -25,9 +25,6 @@
 		"libdiagnose": {
 			"repository": "git+https://github.com/doir-lang/libdiagnose.git",
 			"version": "180106186ea8caf3ab1f4150fc93f7ceff221537"
-		},
-		"mizu": {
-			"path": "../mizu"
 		}
 	},
 	"buildTypes": {
@@ -106,5 +103,142 @@
 	],
 	"subConfigurations": {
 		"bc-threads": "library"
-	}
+	},
+	"subPackages": [
+		{
+			"name": "x64",
+			"description": "Native x86-64 JIT backend plugin (W^X GOT lazy stubs) for DOIRcore",
+			"license": "MIT",
+			"targetType": "sourceLibrary",
+			"sourcePaths": [
+				"backends/x64/source"
+			],
+			"importPaths": [
+				"backends/x64/source"
+			],
+			"dependencies": {
+				"doir-core": "*"
+			},
+			"dflags-ldc": [
+				"-betterC",
+				"-checkaction=C"
+			],
+			"buildTypes": {
+				"debug": {
+					"buildOptions": [
+						"debugMode",
+						"debugInfo",
+						"optimize"
+					]
+				},
+				"unittest": {
+					"buildOptions": [
+						"unittests",
+						"debugMode",
+						"debugInfo",
+						"optimize"
+					]
+				}
+			},
+			"configurations": [
+				{
+					"name": "library",
+					"targetType": "sourceLibrary"
+				},
+				{
+					"name": "dynamic",
+					"targetType": "dynamicLibrary",
+					"dflags-ldc": [
+						"-relocation-model=pic"
+					],
+					"targetPath": "bin",
+					"targetName": "doir-jit-x64"
+				},
+				{
+					"name": "unittest",
+					"targetType": "executable",
+					"mainSourceFile": "backends/x64/tests/runner.d",
+					"sourcePaths": [
+						"backends/x64/source",
+						"backends/x64/tests"
+					],
+					"importPaths": [
+						"backends/x64/source",
+						"backends/x64/tests"
+					],
+					"targetPath": "bin",
+					"targetName": "doir-core-x64-tests"
+				}
+			]
+		},
+		{
+			"name": "mizu",
+			"description": "Portable in-process Mizu bytecode JIT backend plugin for DOIRcore (native and wasm32-wasi)",
+			"license": "MIT",
+			"targetType": "sourceLibrary",
+			"sourcePaths": [
+				"backends/mizu/source"
+			],
+			"importPaths": [
+				"backends/mizu/source"
+			],
+			"dependencies": {
+				"doir-core": "*",
+				"mizu": {
+					"path": "../mizu"
+				}
+			},
+			"dflags-ldc": [
+				"-betterC",
+				"-checkaction=C"
+			],
+			"buildTypes": {
+				"debug": {
+					"buildOptions": [
+						"debugMode",
+						"debugInfo",
+						"optimize"
+					]
+				},
+				"unittest": {
+					"buildOptions": [
+						"unittests",
+						"debugMode",
+						"debugInfo",
+						"optimize"
+					]
+				}
+			},
+			"configurations": [
+				{
+					"name": "library",
+					"targetType": "sourceLibrary"
+				},
+				{
+					"name": "dynamic",
+					"targetType": "dynamicLibrary",
+					"dflags-ldc": [
+						"-relocation-model=pic"
+					],
+					"targetPath": "bin",
+					"targetName": "doir-jit-mizu"
+				},
+				{
+					"name": "unittest",
+					"targetType": "executable",
+					"mainSourceFile": "backends/mizu/tests/runner.d",
+					"sourcePaths": [
+						"backends/mizu/source",
+						"backends/mizu/tests"
+					],
+					"importPaths": [
+						"backends/mizu/source",
+						"backends/mizu/tests"
+					],
+					"targetPath": "bin",
+					"targetName": "doir-core-mizu-tests"
+				}
+			]
+		}
+	]
 }

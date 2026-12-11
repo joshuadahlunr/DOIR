@@ -115,10 +115,10 @@ def check(path, lines, problems, examples):
 		depth += code.count('{') + code.count('[') + code.count('(') - code.count('}') - code.count(']') - code.count(')')
 
 
-def dub_describe(data):
-	"""Returns the lines `dub describe` prints for `data` (such as import-paths or libs) over the root package's dependencies."""
-	result = subprocess.run(['dub', 'describe', '-c', 'unittest', '--compiler=' + compiler, '--data=' + data, '--data-list'], cwd=root,
-		capture_output=True, text=True)
+def dub_describe(data, package=None):
+	"""Returns the lines `dub describe` prints for `data` (such as import-paths or libs) over `package` (or the root package)."""
+	command = ['dub', 'describe'] + ([package] if package else []) + ['-c', 'unittest', '--compiler=' + compiler, '--data=' + data, '--data-list']
+	result = subprocess.run(command, cwd=root, capture_output=True, text=True)
 	if result.returncode != 0:
 		sys.exit(f'doctest: dub describe failed; fix the dub error below, then run again:\n{result.stderr}')
 	return [line for line in result.stdout.split('\n') if line]
@@ -160,20 +160,8 @@ def add_readme_examples(generated, reachable):
 			open(os.path.join(out, name + '.d'), 'w', encoding='utf-8').write('\n'.join(body) + '\n')
 
 
-def main(argv):
-	"""Checks the sources named in `argv`, or `source/**/*.d`; returns 0 if every example passes and nothing is undocumented, 1 otherwise."""
-	includes, sources = [], []
-	i = 1
-	while i < len(argv):
-		if argv[i].startswith('-I'):
-			includes.append(argv[i][2:] or argv[i + 1])
-			i += 1 if argv[i][2:] else 2
-		else:
-			sources.append(argv[i])
-			i += 1
-	if not sources:
-		sources = sorted(glob.glob(os.path.join(root, 'source', '**', '*.d'), recursive=True))
-
+def run_suite(sources, includes, package=None, include_readme=True):
+	"""Checks and executes all doctests for one source list and dub package; returns 0 on success."""
 	os.makedirs(out, exist_ok=True)
 	for old in glob.glob(os.path.join(out, '*.d')):
 		os.remove(old)
@@ -189,15 +177,15 @@ def main(argv):
 		relative = os.path.relpath(path, root).replace(os.sep, '/')
 		examples = []
 		check(relative, text.split('\n'), problems, examples)
-		package = module.split('.')[0]
+		pkg = module.split('.')[0]
 		for inside in (False, True):
 			chosen = [(line, code) for line, code, is_package in examples if is_package == inside]
 			if not chosen:
 				continue
-			name = (package + '.' if inside else '') + 'doctest_' + module.replace('.', '_')
+			name = (pkg + '.' if inside else '') + 'doctest_' + module.replace('.', '_')
 			generated.append(name)
 			body = [f'module {name};', f'import {module};']
-			body += [f'static import {module_name};' for module_name in modules_in(compiled) if module_name not in (module, package)]
+			body += [f'static import {module_name};' for module_name in modules_in(compiled) if module_name not in (module, pkg)]
 			for k, (line, code) in enumerate(chosen):
 				# A distinct line per unittest keeps their generated names apart.
 				body.append(f'#line {100000 + 1000 * k} "doctest"')
@@ -207,20 +195,22 @@ def main(argv):
 				body.append('}')
 			open(os.path.join(out, name.replace('.', '_') + '.d'), 'w', encoding='utf-8').write('\n'.join(body) + '\n')
 
-	add_readme_examples(generated, modules_in(compiled))
+	if include_readme:
+		add_readme_examples(generated, modules_in(compiled))
 	runner = ['module doctest_runner;', 'import core.stdc.stdio : printf;']
 	runner += [f'static import {name};' for name in generated]
 	runner += ['extern(C) int main() {', '\tint total = 0;']
 	runner += [f'\tforeach (test; __traits(getUnitTests, {name})) {{ test(); ++total; }}' for name in generated]
-	runner += ['\tprintf("doctest: all %d examples passed.\\n", total);', '\treturn 0;', '}']
+	label = f'doctest ({package})' if package else 'doctest'
+	runner += [f'\tprintf("{label}: all %d examples passed.\\n", total);', '\treturn 0;', '}']
 	open(os.path.join(out, 'doctest_runner.d'), 'w', encoding='utf-8').write('\n'.join(runner) + '\n')
 
 	for problem in problems:
 		print(problem)
 
-	includes += dub_describe('import-paths')
-	libs = ['-L-l' + lib for lib in dub_describe('libs')]
-	command = [compiler, '-betterC', '-checkaction=C', '-unittest', '-O', '-i'] + libs + ['-I' + inc for inc in includes] + [
+	suite_includes = list(includes) + dub_describe('import-paths', package)
+	libs = ['-L-l' + lib for lib in dub_describe('libs', package)]
+	command = [compiler, '-betterC', '-checkaction=C', '-unittest', '-O', '-i'] + libs + ['-I' + inc for inc in suite_includes] + [
 		'-I' + os.path.join(root, 'source'), '-of=' + exe] + compiled + sorted(
 		glob.glob(os.path.join(out, '*.d')))
 	if subprocess.run(command, cwd=root).returncode != 0:
@@ -228,8 +218,38 @@ def main(argv):
 	if subprocess.run([exe], cwd=root).returncode != 0:
 		return 1
 	if problems:
-		print(f'doctest: {len(problems)} documentation problems')
+		print(f'{label}: {len(problems)} documentation problems')
 		return 1
+	return 0
+
+
+def main(argv):
+	"""Checks the sources named in `argv`, or `source/**/*.d` plus backend subpackages; returns 0 on success."""
+	includes, sources = [], []
+	package = None
+	i = 1
+	while i < len(argv):
+		if argv[i] == '--package' and i + 1 < len(argv):
+			package = argv[i + 1]
+			i += 2
+		elif argv[i].startswith('-I'):
+			includes.append(argv[i][2:] or argv[i + 1])
+			i += 1 if argv[i][2:] else 2
+		else:
+			sources.append(argv[i])
+			i += 1
+	if sources or package:
+		if not sources:
+			sub = package.lstrip(':')
+			sources = sorted(glob.glob(os.path.join(root, 'backends', sub, 'source', '**', '*.d'), recursive=True))
+		return run_suite(sources, includes, package=package, include_readme=(package is None))
+	core_sources = sorted(glob.glob(os.path.join(root, 'source', '**', '*.d'), recursive=True))
+	if run_suite(core_sources, includes, package=None, include_readme=True) != 0:
+		return 1
+	for sub in ('x64', 'mizu'):
+		sub_sources = sorted(glob.glob(os.path.join(root, 'backends', sub, 'source', '**', '*.d'), recursive=True))
+		if sub_sources and run_suite(sub_sources, includes, package=':' + sub, include_readme=False) != 0:
+			return 1
 	return 0
 
 

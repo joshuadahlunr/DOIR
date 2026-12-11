@@ -7,7 +7,7 @@
 /// static import mizu.lookup;
 /// assert(CoreLookup.entryCount > mizu.lookup.defaultLookup.entryCount);
 /// ---
-module doir.core.mizu;
+module doir.core.backends.mizu;
 
 static import diagnose;
 static import doir.core.components.ast;
@@ -17,6 +17,7 @@ static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
 static import doir.core.host_names;
+static import doir.core.jit;
 static import doir.core.lowering;
 static import doir.core.primitives;
 static import doir.core.regalloc;
@@ -40,7 +41,7 @@ version(unittest) static import fp.testing;
 // --- public types and custom Mizu lookup -------------------------------------
 
 /// Extended Mizu instruction lookup table adding DOIRcore's runtime instructions on top of `mizu.lookup.defaultLookup`.
-alias CoreLookup = mizu.lookup.Lookup!(doir.core.mizu);
+alias CoreLookup = mizu.lookup.Lookup!(doir.core.backends.mizu);
 
 /// Callback invoked by `doirIndirectCall` when a lazy callee slot has not been compiled yet (`L-Embed`).
 alias LazyCompileCallback = bool function(void* context, size_t slot) @nogc nothrow;
@@ -427,6 +428,155 @@ bool executeSlot(ref MizuRuntime runtime, size_t slot, const(ulong)[] arguments,
 	result = environment.memory[mizu.opcode.Registers.a(0)];
 	return true;
 }
+
+
+// --- JitBackendPlugin entry points -------------------------------------------
+
+/// Returns the `JitBackendPlugin` descriptor for the portable in-process Mizu backend (suitable for static `doir.core.jit.registerBackend` natively and on `wasm32-wasi`).
+///
+/// Returns: Pointer to the immutable `mizu` `JitBackendPlugin` vtable.
+///
+/// Examples:
+/// ---
+/// static import doir.core.jit;
+/// const plugin = mizuBackendPlugin();
+/// assert(doir.core.jit.isValidPlugin(plugin));
+/// assert(doir.core.jit.pluginName(plugin) == "mizu");
+/// ---
+const(doir.core.jit.JitBackendPlugin)* mizuBackendPlugin() {
+	return &mizuPluginVtable;
+}
+
+/// C-ABI dynamic plugin entry point exported by `libdoir-jit-mizu` for `doir.core.jit.loadBackendPlugin`.
+///
+/// Returns: Pointer to the immutable `mizu` `JitBackendPlugin` vtable.
+///
+/// Examples:
+/// ---
+/// assert(doir_jit_backend_v1() is mizuBackendPlugin());
+/// ---
+export extern(C) const(doir.core.jit.JitBackendPlugin)* doir_jit_backend_v1() {
+	return &mizuPluginVtable;
+}
+
+private struct MizuPluginState {
+	MizuRuntime runtime;
+	fp.dynarray.DynamicArray!MizuFunction functions;
+	doir.core.jit.JitHostApi host;
+}
+
+// wrapper: C-ABI callback required by `JitBackendPlugin.supported`
+private extern(C) bool mizuPluginSupported() { return true; }
+
+private extern(C) bool mizuPluginRegisterProfile(size_t targetIndex, doir.core.regalloc.RegisterProfile* output) {
+	if (output is null) return false;
+	*output = doir.core.regalloc.mizuRegisterProfile(targetIndex);
+	return true;
+}
+
+private bool mizuLazyForward(void* rawState, size_t slot) @trusted {
+	auto state = cast(MizuPluginState*) rawState;
+	if (state is null || state.host.compileLazy is null) return false;
+	return state.host.compileLazy(state.host.hostContext, slot);
+}
+
+private extern(C) void* mizuPluginCreateRuntime(doir.core.jit.JitHostApi* hostApi) @trusted {
+	if (hostApi is null) return null;
+	auto state = cast(MizuPluginState*) fp.pointer.allocator(null, MizuPluginState.sizeof);
+	if (state is null) return null;
+	*state = MizuPluginState.init;
+	state.host = *hostApi;
+	state.runtime.compileCallback = &mizuLazyForward;
+	state.runtime.compileContext = state;
+	return state;
+}
+
+private extern(C) void mizuPluginDestroyRuntime(void* raw) @trusted {
+	if (raw is null) return;
+	auto state = cast(MizuPluginState*) raw;
+	foreach (ref compiled; fp.dynarray.slice(state.functions))
+		free(compiled);
+	fp.dynarray.free(state.functions);
+	free(state.runtime);
+	cast(void) fp.pointer.allocator(state, 0);
+}
+
+private extern(C) size_t mizuPluginAllocateSlot(void* raw) @trusted {
+	auto state = cast(MizuPluginState*) raw;
+	if (state is null) return fp.pointer.notFound;
+	immutable slot = fp.dynarray.size(state.runtime.slots);
+	if (!fp.dynarray.pushBack(state.runtime.slots, cast(mizu.opcode.Opcode*) null)) return fp.pointer.notFound;
+	if (!fp.dynarray.pushBack(state.functions, MizuFunction.init)) return fp.pointer.notFound;
+	return slot;
+}
+
+private size_t mizuResolveHostSlot(void* rawHost, ecrs.registry.EntityId callSite) @trusted {
+	auto host = cast(doir.core.jit.JitHostApi*) rawHost;
+	if (host is null || host.resolveSlot is null) return fp.pointer.notFound;
+	return host.resolveSlot(host.hostContext, callSite);
+}
+
+private extern(C) bool mizuPluginCompileSlot(
+	void* raw,
+	size_t slot,
+	doir.core.evaluation.Evaluation* evaluation,
+	const(doir.core.lowering.LoweredFunction)* lowered,
+	const(doir.core.regalloc.AllocationResult)* allocation,
+	const(doir.core.regalloc.RegisterProfile)* profile,
+	doir.core.jit.JitCompiledSlot* output,
+) @trusted {
+	auto state = cast(MizuPluginState*) raw;
+	if (state is null || evaluation is null || lowered is null || allocation is null || profile is null || output is null)
+		return false;
+	if (slot >= fp.dynarray.size(state.functions)) return false;
+	if (!compileFunction(*evaluation, *lowered, *allocation, *profile, state.runtime, &mizuResolveHostSlot, &state.host, state.functions[slot]))
+		return false;
+	state.runtime.slots[slot] = entryOf(state.functions[slot]);
+	output.entry = null;
+	output.codeSize = cast(uint) fp.dynarray.size(state.functions[slot].code);
+	output.isNativeEntry = false;
+	return true;
+}
+
+private extern(C) bool mizuPluginCallSlot(
+	void* raw,
+	size_t slot,
+	const(ulong)* arguments,
+	const(doir.core.regalloc.RegisterClass)*,
+	size_t argumentCount,
+	doir.core.regalloc.RegisterClass,
+	ulong* result,
+) @trusted {
+	auto state = cast(MizuPluginState*) raw;
+	if (state is null || result is null) return false;
+	const argSlice = argumentCount == 0 ? null : arguments[0 .. argumentCount];
+	return executeSlot(state.runtime, slot, argSlice, *result);
+}
+
+private extern(C) const(char)* mizuPluginLastFailure(const(void)* raw, size_t* length) @trusted {
+	const state = cast(const(MizuPluginState)*) raw;
+	if (state is null || state.runtime.failureMessage.length == 0) {
+		if (length !is null) *length = 0;
+		return null;
+	}
+	if (length !is null) *length = state.runtime.failureMessage.length;
+	return state.runtime.failureMessage.ptr;
+}
+
+private static immutable doir.core.jit.JitBackendPlugin mizuPluginVtable = doir.core.jit.JitBackendPlugin(
+	doir.core.jit.jitBackendAbiVersion,
+	"mizu",
+	&mizuPluginSupported,
+	&mizuPluginRegisterProfile,
+	&mizuPluginCreateRuntime,
+	&mizuPluginDestroyRuntime,
+	&mizuPluginAllocateSlot,
+	null,
+	&mizuPluginCompileSlot,
+	&mizuPluginCallSlot,
+	null,
+	&mizuPluginLastFailure,
+);
 
 
 // --- primitive execution helpers ---------------------------------------------
@@ -1299,4 +1449,26 @@ version(unittest) {
 	assert(!executeSlot(runtime, 1, badArgs[], sqrtBits), "check_sqrt(9.0, false) traps cleanly on assertion");
 	assert(runtime.failed, "runtime records failure");
 	assert(runtime.failureMessage == "expected positive", "runtime preserves assertion message");
+}
+
+@system unittest { // mizuBackendPlugin drives doir.core.jit with lazy callee compilation on both native and WASI
+	Fixture fixture;
+	openFixture(fixture, "double_it : (x: std.u64) -> std.u64 = {\n\ts : std.u64 = std.integer.add(x, x)\n\t_ : _ = std.return(s)\n}\n"
+		~ "quad : (x: std.u64) -> std.u64 = {\n\ta : std.u64 = double_it(x)\n\tb : std.u64 = double_it(a)\n\t_ : _ = std.return(b)\n}\n");
+	scope(exit) closeFixture(fixture);
+
+	auto jit = doir.core.jit.create(fixture.evaluation);
+	scope(exit) doir.core.jit.free(jit);
+	assert(doir.core.jit.registerBackend(jit, mizuBackendPlugin()), "registers mizu plugin");
+	assert(doir.core.jit.compileNamed(jit, "quad"), "compiles quad with lazy callee slot");
+	immutable doubleEntity = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program).related[0];
+	assert(ecrs.context.findComponent!(doir.core.components.lowering.JitCompiled)(fixture.store, doubleEntity).lazyStub, "double_it starts lazy");
+
+	ulong answer;
+	answer = 0;
+	ulong[1] callArgs = [11];
+	assert(doir.core.jit.call(jit, "quad", callArgs[], answer), "calling quad triggers lazy compile of double_it in Mizu");
+	assert(answer == 44, "quad(11) == 44");
+	assert(!ecrs.context.findComponent!(doir.core.components.lowering.JitCompiled)(fixture.store, doubleEntity).lazyStub, "double_it upgraded to compiled");
+	doir.core.jit.validateInvariants(jit);
 }

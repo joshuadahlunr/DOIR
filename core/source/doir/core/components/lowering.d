@@ -65,21 +65,14 @@ struct LoweredFrom {
 	RegionRole role = RegionRole.statement; /// Structural role of this entity within its source region.
 }
 
-/// Backend selected or used by the embeddable JIT (`T-Intrinsic`, `H-Det`).
-enum JitBackend : ubyte {
-	automatic, /// Native x86-64 when the host supports it, else Mizu.
-	native, /// Direct x86-64 machine code in `fp.executable` W^X pages.
-	mizu, /// Portable in-process Mizu bytecode fallback.
-}
-
 /// Compiled JIT artifact attached directly to a compiled function entity in the entity store (`L-Embed`).
 /// Owned by the live `doir.core.jit.Jit` instance and removed on `free`.
 struct JitCompiled {
 	mixin ecrs.relation.Relates!"lowered";
-	void* entry = null; /// Callable native `extern(C)` entry point (or lazy stub), or null for Mizu-only execution.
-	size_t slot = 0; /// Function slot index in the `Jit` table (GOT slot for native, entry index for Mizu).
-	uint codeSize = 0; /// Emitted native byte count, or Mizu opcode count.
-	JitBackend backend = JitBackend.automatic; /// Backend that compiled this function (`native` or `mizu`).
+	void* entry = null; /// Callable native `extern(C)` entry point (or lazy stub), or null for non-native plugins.
+	const(char)[] backendName = null; /// Name of the `JitBackendPlugin` that compiled this function (e.g. `"x64"`, `"mizu"`).
+	size_t slot = 0; /// Function slot index in the backend plugin runtime (GOT slot for native, entry index for VM).
+	uint codeSize = 0; /// Emitted native byte count, opcode count, or zero if interpreted.
 	bool lazyStub = false; /// True while `entry` still points to the lazy compilation stub before its first call.
 }
 
