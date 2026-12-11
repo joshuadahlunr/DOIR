@@ -8,10 +8,12 @@
 /// ---
 module doir.core.backends.x64;
 
+static import bc.thread;
 static import diagnose;
 static import doir.core.components.ast;
 static import doir.core.components.lowering;
 static import doir.core.components.semantics;
+static import doir.core.components.types;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
@@ -21,12 +23,16 @@ static import doir.core.lowering;
 static import doir.core.primitives;
 static import doir.core.profile;
 static import doir.core.regalloc;
+static import doir.core.std.memory;
+static import doir.core.std.numbers;
+static import doir.core.std.os;
 static import doir.core.strings;
 static import doir.core.types;
 static import ecrs.context;
 static import ecrs.registry;
 static import fp.algorithms;
 static import fp.dynarray;
+static import fp.lifecycle;
 static import fp.pointer;
 static import fp.string;
 
@@ -61,17 +67,86 @@ private struct GotChunk {
 	GotChunk* next = null;
 }
 
-/// Shared native runtime holding the mutable RW GOT table, lazy-stub code pages, generic C-ABI invoker, and assertion failure state.
+/// Invoker-saved native trap unwind frame restored by `unwindStubCode` without `setjmp` or OS signals.
+private struct TrapUnwindFrame {
+	ulong rbx = 0; // offset 0
+	ulong rbp = 0; // offset 8
+	ulong rsp = 0; // offset 16
+	ulong r12 = 0; // offset 24
+	ulong r13 = 0; // offset 32
+	ulong r14 = 0; // offset 40
+	ulong r15 = 0; // offset 48
+	ulong rip = 0; // offset 56
+	ulong rdi = 0; // offset 64
+	ulong rsi = 0; // offset 72
+	ulong[20] xmm = 0; // offset 80..239 (Win64 xmm6..xmm15)
+	bool active = false; // offset 240
+}
+
+private struct InvokerArgs {
+	void* target = null; // offset 0
+	const(ulong)* gprSlots = null; // offset 8
+	const(ulong)* xmmSlots = null; // offset 16
+	const(ulong)* stackSlots = null; // offset 24
+	size_t stackCount = 0; // offset 32
+	ulong returnsFloat = 0; // offset 40
+	TrapUnwindFrame* unwind = null; // offset 48
+}
+
+version(X86_64) {
+	static assert(TrapUnwindFrame.rbx.offsetof == 0, "TrapUnwindFrame.rbx offset");
+	static assert(TrapUnwindFrame.rbp.offsetof == 8, "TrapUnwindFrame.rbp offset");
+	static assert(TrapUnwindFrame.rsp.offsetof == 16, "TrapUnwindFrame.rsp offset");
+	static assert(TrapUnwindFrame.r12.offsetof == 24, "TrapUnwindFrame.r12 offset");
+	static assert(TrapUnwindFrame.r13.offsetof == 32, "TrapUnwindFrame.r13 offset");
+	static assert(TrapUnwindFrame.r14.offsetof == 40, "TrapUnwindFrame.r14 offset");
+	static assert(TrapUnwindFrame.r15.offsetof == 48, "TrapUnwindFrame.r15 offset");
+	static assert(TrapUnwindFrame.rip.offsetof == 56, "TrapUnwindFrame.rip offset");
+	static assert(TrapUnwindFrame.rdi.offsetof == 64, "TrapUnwindFrame.rdi offset");
+	static assert(TrapUnwindFrame.rsi.offsetof == 72, "TrapUnwindFrame.rsi offset");
+	static assert(TrapUnwindFrame.xmm.offsetof == 80, "TrapUnwindFrame.xmm offset");
+	static assert(TrapUnwindFrame.active.offsetof == 240, "TrapUnwindFrame.active offset");
+	static assert(InvokerArgs.target.offsetof == 0, "InvokerArgs.target offset");
+	static assert(InvokerArgs.gprSlots.offsetof == 8, "InvokerArgs.gprSlots offset");
+	static assert(InvokerArgs.xmmSlots.offsetof == 16, "InvokerArgs.xmmSlots offset");
+	static assert(InvokerArgs.stackSlots.offsetof == 24, "InvokerArgs.stackSlots offset");
+	static assert(InvokerArgs.stackCount.offsetof == 32, "InvokerArgs.stackCount offset");
+	static assert(InvokerArgs.returnsFloat.offsetof == 40, "InvokerArgs.returnsFloat offset");
+	static assert(InvokerArgs.unwind.offsetof == 48, "InvokerArgs.unwind offset");
+}
+
+private struct StaticBacking {
+	ecrs.registry.EntityId entity = ecrs.registry.invalidEntity;
+	ubyte* data = null;
+	size_t sizeBytes = 0;
+}
+
+private enum uint deadlinePollInterval = 1024;
+
+/// Shared native runtime holding the mutable RW GOT table, lazy-stub code pages, generic C-ABI invoker, trap unwind frame, and comptime settings.
 struct NativeRuntime {
 	GotChunk* gotHead = null; /// Linked chunks of permanently stable RW GOT function-pointer entries.
 	size_t slotCount = 0; /// Total number of allocated GOT slots.
 	fp.dynarray.DynamicArray!(fp.dynarray.DynamicArray!ubyte) stubPages; /// Sealed RX pages holding W^X lazy stubs.
-	fp.dynarray.DynamicArray!ubyte invokerCode; /// Sealed RX generic C-ABI invoker supporting up to 16 mixed int/float arguments.
+	fp.dynarray.DynamicArray!ubyte invokerCode; /// Sealed RX generic C-ABI invoker supporting up to 16 mixed int/float arguments and trap unwinding.
+	fp.dynarray.DynamicArray!ubyte unwindStubCode; /// Sealed RX trap unwind stub restoring callee-saved registers back into `invokerCode`.
+	fp.dynarray.DynamicArray!ubyte pollStubCode; /// Sealed RX cooperative deadline poll stub preserving all caller-saved registers.
+	fp.dynarray.DynamicArray!StaticBacking staticBackings; /// Runtime-mode backing buffers for `std.static` slots.
+	TrapUnwindFrame unwindFrame; /// Active trap unwind frame installed by `callEntry`.
 	const(char)[] failureMessage; /// Assertion or trap message from the most recent execution.
 	NativeHostCallback hostCallback = null; /// Optional callback for custom runtime host hooks.
 	void* hostContext = null; /// Opaque context forwarded to `hostCallback`.
+	doir.core.jit.StatementHookCallback statementCallback = null; /// Optional callback for comptime `HostServices` and `compiler.*` statements.
+	void* statementContext = null; /// Opaque context forwarded to `statementCallback`.
+	doir.core.std.memory.ComptimeMemory* comptimeMemory = null; /// Optional checked comptime memory active when `comptimeMode` is true.
+	doir.core.std.os.OsTable* osTable = null; /// Optional `std.os` dispatch table pushed around `callEntry`.
+	ulong deadlineNs = 0; /// Monotonic nanosecond comptime deadline (`0` disables polling traps).
+	uint pollCounter = deadlinePollInterval; /// Countdown decremented at labels and function entries in comptime mode.
 	doir.core.regalloc.X64Abi abi = hostAbi(); /// Active x86-64 calling convention.
-	bool failed = false; /// True if the most recent native execution failed a runtime assertion.
+	doir.core.jit.TrapCode lastTrap = doir.core.jit.TrapCode.none; /// Structured trap reason from the most recent `callEntry`.
+	bool failed = false; /// True if the most recent native execution trapped or failed an assertion.
+	bool comptimeMode = false; /// True to emit checked comptime memory, `N-Undefined` traps, and deadline polls.
+	bool hookPending = false; /// True if `statementCallback` stopped execution with a pending result.
 }
 
 /// Returns the host platform's native x86-64 calling convention (`H-Target`).
@@ -127,6 +202,11 @@ void free(ref NativeRuntime runtime) @trusted {
 		fp.dynarray.free(page);
 	fp.dynarray.free(runtime.stubPages);
 	fp.dynarray.free(runtime.invokerCode);
+	fp.dynarray.free(runtime.unwindStubCode);
+	fp.dynarray.free(runtime.pollStubCode);
+	foreach (ref backing; fp.dynarray.slice(runtime.staticBackings))
+		if (backing.data !is null) doir.core.std.memory.runtimeFree(backing.data);
+	fp.dynarray.free(runtime.staticBackings);
 	runtime = NativeRuntime.init;
 }
 
@@ -298,6 +378,10 @@ bool compileFunction(
 		if (lowered.root == ecrs.registry.invalidEntity) return false;
 		const rootBlock = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, lowered.root);
 		if (rootBlock is null) return false;
+		if (runtime.comptimeMode && !ensureRuntimeStubs(runtime)) {
+			evaluation.refused = true;
+			return false;
+		}
 
 		Emitter emitter;
 		emitter.evaluation = &evaluation;
@@ -353,12 +437,19 @@ bool callEntry(
 ) @trusted {
 	result = 0;
 	runtime.failed = false;
+	runtime.hookPending = false;
+	runtime.lastTrap = doir.core.jit.TrapCode.none;
 	runtime.failureMessage = null;
+	runtime.pollCounter = deadlinePollInterval;
 	static if (!supported) {
 		return false;
 	} else {
-		if (entry is null || arguments.length > 16 || arguments.length != argumentClasses.length) return false;
-		if (!ensureInvoker(runtime)) return false;
+		if (entry is null || arguments.length > 16 || arguments.length != argumentClasses.length) {
+			runtime.failed = true;
+			runtime.lastTrap = doir.core.jit.TrapCode.invalidCall;
+			return false;
+		}
+		if (!ensureRuntimeStubs(runtime)) return false;
 		ulong[8] gprSlots = 0;
 		ulong[8] xmmSlots = 0;
 		ulong[16] stackSlots = 0;
@@ -381,10 +472,22 @@ bool callEntry(
 				}
 			}
 		}
-		alias InvokerFn = extern(C) ulong function(void*, const(ulong)*, const(ulong)*, const(ulong)*, size_t, uint) @nogc nothrow;
+		immutable savedFrame = runtime.unwindFrame;
+		immutable savedDepth = runtime.comptimeMemory !is null ? runtime.comptimeMemory.currentFrame : 0;
+		auto previousOs = doir.core.std.os.pushOsTable(runtime.osTable);
+		scope(exit) {
+			doir.core.std.os.popOsTable(previousOs);
+			if (runtime.comptimeMemory !is null) {
+				while (runtime.comptimeMemory.currentFrame > savedDepth)
+					doir.core.std.memory.exitFrame(*runtime.comptimeMemory);
+			}
+			runtime.unwindFrame = savedFrame;
+		}
+		InvokerArgs invokeArgs = InvokerArgs(entry, gprSlots.ptr, xmmSlots.ptr, stackSlots.ptr, stackCount, returnClass == doir.core.regalloc.RegisterClass.floating ? 1UL : 0UL, &runtime.unwindFrame);
+		alias InvokerFn = extern(C) ulong function(InvokerArgs*) @nogc nothrow;
 		auto invoker = cast(InvokerFn) fp.dynarray.slice(runtime.invokerCode).ptr;
-		result = invoker(entry, gprSlots.ptr, xmmSlots.ptr, stackSlots.ptr, stackCount, returnClass == doir.core.regalloc.RegisterClass.floating ? 1u : 0u);
-		return !runtime.failed;
+		result = invoker(&invokeArgs);
+		return !runtime.failed && !runtime.hookPending && runtime.lastTrap == doir.core.jit.TrapCode.none;
 	}
 }
 
@@ -413,9 +516,9 @@ version(DoirJitDynamicPlugin) {
 	///
 	/// Examples:
 	/// ---
-	/// version(DoirJitDynamicPlugin) assert(doir_jit_backend_v1() is x64BackendPlugin());
+	/// version(DoirJitDynamicPlugin) assert(doir_jit_backend_v2() is x64BackendPlugin());
 	/// ---
-	export extern(C) const(doir.core.jit.JitBackendPlugin)* doir_jit_backend_v1() {
+	export extern(C) const(doir.core.jit.JitBackendPlugin)* doir_jit_backend_v2() {
 		return &x64PluginVtable;
 	}
 }
@@ -538,6 +641,22 @@ private extern(C) const(char)* x64PluginLastFailure(const(void)* raw, size_t* le
 	return state.runtime.failureMessage.ptr;
 }
 
+private extern(C) void x64PluginConfigureComptime(void* raw, doir.core.jit.JitComptimeConfig* config) @trusted {
+	auto state = cast(X64PluginState*) raw;
+	if (state is null || config is null) return;
+	state.runtime.deadlineNs = config.deadlineNs;
+	state.runtime.comptimeMemory = config.comptimeMemory;
+	state.runtime.osTable = config.osTable;
+	state.runtime.statementCallback = config.statementCallback;
+	state.runtime.statementContext = config.statementContext;
+	state.runtime.comptimeMode = config.comptimeMode;
+}
+
+private extern(C) doir.core.jit.TrapCode x64PluginLastTrapCode(const(void)* raw) @trusted {
+	const state = cast(const(X64PluginState)*) raw;
+	return state is null ? doir.core.jit.TrapCode.none : state.runtime.lastTrap;
+}
+
 private static immutable doir.core.jit.JitBackendPlugin x64PluginVtable = doir.core.jit.JitBackendPlugin(
 	doir.core.jit.jitBackendAbiVersion,
 	"x64",
@@ -551,25 +670,62 @@ private static immutable doir.core.jit.JitBackendPlugin x64PluginVtable = doir.c
 	&x64PluginCallSlot,
 	&x64PluginAddressOfSlot,
 	&x64PluginLastFailure,
+	&x64PluginConfigureComptime,
+	&x64PluginLastTrapCode,
 );
 
 
-// --- runtime C helpers for float.remainder and HostServices ------------------
+// --- runtime C helpers for floats, comptime memory, traps, and HostServices --
 
 // wrapper: C-ABI helper called by emitted x86-64 code for exact `f32` remainder
 private extern(C) ulong helperFloatRemF32(ulong leftBits, ulong rightBits) @trusted {
-	return doir.core.primitives.evaluate(doir.core.primitives.Operation.remainder, doir.core.primitives.Number(32, false, true), leftBits, rightBits).bits;
+	return doir.core.std.numbers.doirCoreFloatRem32(cast(uint) leftBits, cast(uint) rightBits);
 }
 
 // wrapper: C-ABI helper called by emitted x86-64 code for exact `f64` remainder
 private extern(C) ulong helperFloatRemF64(ulong leftBits, ulong rightBits) @trusted {
-	return doir.core.primitives.evaluate(doir.core.primitives.Operation.remainder, doir.core.primitives.Number(64, false, true), leftBits, rightBits).bits;
+	return doir.core.std.numbers.doirCoreFloatRem64(leftBits, rightBits);
+}
+
+private doir.core.jit.TrapCode trapForMemoryFault(doir.core.std.memory.MemoryFault fault) {
+	return fault == doir.core.std.memory.MemoryFault.outOfMemory ? doir.core.jit.TrapCode.outOfMemory : doir.core.jit.TrapCode.memoryFault;
+}
+
+private void triggerTrapUnwind(NativeRuntime* runtime, doir.core.jit.TrapCode code, const(char)[] message) @trusted {
+	if (runtime is null) return;
+	runtime.lastTrap = code;
+	runtime.hookPending = code == doir.core.jit.TrapCode.hookPending;
+	runtime.failed = !runtime.hookPending;
+	runtime.failureMessage = message;
+	if (runtime.unwindFrame.active && fp.dynarray.size(runtime.unwindStubCode) != 0) {
+		alias UnwindFn = extern(C) void function(TrapUnwindFrame*) @nogc nothrow;
+		(cast(UnwindFn) fp.dynarray.slice(runtime.unwindStubCode).ptr)(&runtime.unwindFrame);
+	}
+}
+
+private void trapFromMemory(NativeRuntime* runtime, const(char)[] fallback) @trusted {
+	if (runtime is null) return;
+	const memory = runtime.comptimeMemory;
+	immutable fault = memory !is null ? memory.lastFault : doir.core.std.memory.MemoryFault.outOfBounds;
+	const detail = (memory !is null && memory.faultDetail.length != 0) ? memory.faultDetail : fallback;
+	triggerTrapUnwind(runtime, trapForMemoryFault(fault), detail);
+}
+
+private extern(C) void helperCheckDeadline(NativeRuntime* runtime) @trusted {
+	if (runtime is null) return;
+	runtime.pollCounter = deadlinePollInterval;
+	if (runtime.deadlineNs != 0 && bc.thread.monotonicNanoseconds() >= runtime.deadlineNs)
+		triggerTrapUnwind(runtime, doir.core.jit.TrapCode.timeout, "IL-Steps: comptime evaluation exceeded its time limit");
+}
+
+private extern(C) void helperTrapUndefined(NativeRuntime* runtime, const(char)* messagePtr, size_t messageLen) @trusted {
+	const text = (messagePtr !is null && messageLen > 0) ? messagePtr[0 .. messageLen] : "UB: undefined integer operation at comptime";
+	triggerTrapUnwind(runtime, doir.core.jit.TrapCode.undefinedOperation, text);
 }
 
 private extern(C) void helperRecordAssertFail(NativeRuntime* runtime, const(char)* messagePtr, size_t messageLen) @trusted {
-	if (runtime is null) return;
-	runtime.failed = true;
-	runtime.failureMessage = (messagePtr !is null && messageLen > 0) ? messagePtr[0 .. messageLen] : "runtime assertion failed";
+	const text = (messagePtr !is null && messageLen > 0) ? messagePtr[0 .. messageLen] : "runtime assertion failed";
+	triggerTrapUnwind(runtime, doir.core.jit.TrapCode.assertion, text);
 }
 
 private extern(C) ulong helperRunHostHook(NativeRuntime* runtime, const(char)* pathPtr, size_t pathLen, ulong firstArg, ulong secondArg) @trusted {
@@ -578,11 +734,168 @@ private extern(C) ulong helperRunHostHook(NativeRuntime* runtime, const(char)* p
 	hookFailed = false;
 	const path = (pathPtr !is null && pathLen > 0) ? pathPtr[0 .. pathLen] : null;
 	immutable answer = runtime.hostCallback(runtime.hostContext, path, firstArg, secondArg, hookFailed);
-	if (hookFailed) {
-		runtime.failed = true;
-		runtime.failureMessage = "runtime host hook failed";
-	}
+	if (hookFailed) triggerTrapUnwind(runtime, doir.core.jit.TrapCode.hookFailed, "runtime host hook failed");
 	return answer;
+}
+
+private extern(C) ulong helperRunStatementHook(NativeRuntime* runtime, ecrs.registry.EntityId statement, const(ulong)* argBits, size_t argCount) @trusted {
+	if (runtime is null || runtime.statementCallback is null) {
+		triggerTrapUnwind(runtime, doir.core.jit.TrapCode.hookPending, "comptime statement hook unavailable");
+		return 0;
+	}
+	ulong resultBits = 0;
+	bool isPending = false;
+	if (!runtime.statementCallback(runtime.statementContext, statement, argBits, argCount, &resultBits, &isPending)) {
+		triggerTrapUnwind(runtime, isPending ? doir.core.jit.TrapCode.hookPending : doir.core.jit.TrapCode.hookFailed,
+			isPending ? "comptime host hook is pending" : "comptime host hook failed");
+		return 0;
+	}
+	return resultBits;
+}
+
+private extern(C) void helperComptimeExit(NativeRuntime* runtime, ulong status) @trusted {
+	if (runtime !is null && runtime.osTable !is null && runtime.osTable.processExit !is null)
+		runtime.osTable.processExit(runtime.osTable.context, cast(ubyte) status);
+	triggerTrapUnwind(runtime, doir.core.jit.TrapCode.exitCalled, "std.os.process.exit called during comptime evaluation");
+}
+
+private extern(C) ulong helperComptimeHeapAlloc(NativeRuntime* runtime, size_t byteCount, size_t alignment) @trusted {
+	if (runtime is null || runtime.comptimeMemory is null) return 0;
+	doir.core.std.memory.resetFault(*runtime.comptimeMemory);
+	ubyte* block = doir.core.std.memory.heapAllocate(*runtime.comptimeMemory, byteCount, alignment);
+	if (block is null) trapFromMemory(runtime, "IL-Memory: comptime heap allocation failed");
+	return cast(ulong) cast(size_t) block;
+}
+
+private extern(C) ulong helperComptimeHeapRealloc(NativeRuntime* runtime, ulong rawPointer, size_t newSize, size_t alignment) @trusted {
+	if (runtime is null || runtime.comptimeMemory is null) return 0;
+	doir.core.std.memory.resetFault(*runtime.comptimeMemory);
+	ubyte* block = doir.core.std.memory.heapReallocate(*runtime.comptimeMemory, cast(ubyte*) cast(size_t) rawPointer, newSize, alignment);
+	if (block is null) trapFromMemory(runtime, "MEM-Heap: comptime heap reallocation failed");
+	return cast(ulong) cast(size_t) block;
+}
+
+private extern(C) void helperComptimeHeapFree(NativeRuntime* runtime, ulong rawPointer) @trusted {
+	if (runtime is null || runtime.comptimeMemory is null) return;
+	doir.core.std.memory.resetFault(*runtime.comptimeMemory);
+	if (!doir.core.std.memory.heapFree(*runtime.comptimeMemory, cast(ubyte*) cast(size_t) rawPointer))
+		trapFromMemory(runtime, "MEM-Heap: comptime heap free failed");
+}
+
+private extern(C) ulong helperComptimeStackAlloc(NativeRuntime* runtime, size_t byteCount, size_t alignment) @trusted {
+	if (runtime is null || runtime.comptimeMemory is null) return 0;
+	doir.core.std.memory.resetFault(*runtime.comptimeMemory);
+	ubyte* slot = doir.core.std.memory.stackAllocate(*runtime.comptimeMemory, byteCount, alignment);
+	if (slot is null) trapFromMemory(runtime, "IL-Memory: comptime stack allocation failed");
+	return cast(ulong) cast(size_t) slot;
+}
+
+private extern(C) ulong helperComptimeStackPush(NativeRuntime* runtime, size_t byteCount, size_t alignment) @trusted {
+	if (runtime is null || runtime.comptimeMemory is null) return 0;
+	doir.core.std.memory.resetFault(*runtime.comptimeMemory);
+	ubyte* slot = doir.core.std.memory.stackPush(*runtime.comptimeMemory, byteCount, alignment);
+	if (slot is null) trapFromMemory(runtime, "IL-Memory: comptime stack push failed");
+	return cast(ulong) cast(size_t) slot;
+}
+
+private extern(C) ulong helperComptimeStackPop(NativeRuntime* runtime, size_t amount) @trusted {
+	if (runtime is null || runtime.comptimeMemory is null) return 0;
+	doir.core.std.memory.resetFault(*runtime.comptimeMemory);
+	ubyte* top = doir.core.std.memory.stackPop(*runtime.comptimeMemory, amount);
+	if (runtime.comptimeMemory.lastFault != doir.core.std.memory.MemoryFault.none)
+		trapFromMemory(runtime, "MEM-Stack: comptime stack pop failed");
+	return cast(ulong) cast(size_t) top;
+}
+
+private extern(C) ulong helperComptimeStackTop(NativeRuntime* runtime) @trusted {
+	if (runtime is null || runtime.comptimeMemory is null) return 0;
+	return cast(ulong) cast(size_t) doir.core.std.memory.stackTop(*runtime.comptimeMemory);
+}
+
+private extern(C) ulong helperComptimeStackLoad(NativeRuntime* runtime, size_t offset, size_t byteWidth) @trusted {
+	if (runtime is null || runtime.comptimeMemory is null) return 0;
+	doir.core.std.memory.resetFault(*runtime.comptimeMemory);
+	const top = doir.core.std.memory.stackTop(*runtime.comptimeMemory);
+	const target = top is null ? null : top + offset;
+	ulong loaded;
+	loaded = 0;
+	if (!doir.core.std.memory.checkedLoadScalar(*runtime.comptimeMemory, target, byteWidth, loaded))
+		trapFromMemory(runtime, "MEM-Stack: comptime stack load failed");
+	return loaded;
+}
+
+private extern(C) ulong helperComptimeStackStore(NativeRuntime* runtime, ulong valueBits, size_t offset, size_t byteWidth) @trusted {
+	if (runtime is null || runtime.comptimeMemory is null) return 0;
+	doir.core.std.memory.resetFault(*runtime.comptimeMemory);
+	ubyte* target = doir.core.std.memory.stackTop(*runtime.comptimeMemory);
+	if (target !is null) target += offset;
+	if (!doir.core.std.memory.checkedStoreScalar(*runtime.comptimeMemory, target, byteWidth, valueBits))
+		trapFromMemory(runtime, "MEM-Stack: comptime stack store failed");
+	return valueBits;
+}
+
+private extern(C) ulong helperComptimePtrLoad(NativeRuntime* runtime, ulong rawPointer, size_t byteWidth) @trusted {
+	if (runtime is null || runtime.comptimeMemory is null) return 0;
+	doir.core.std.memory.resetFault(*runtime.comptimeMemory);
+	ulong loaded;
+	loaded = 0;
+	if (!doir.core.std.memory.checkedLoadScalar(*runtime.comptimeMemory, cast(const(ubyte)*) cast(size_t) rawPointer, byteWidth, loaded))
+		trapFromMemory(runtime, "MEM-Access: comptime pointer load failed");
+	return loaded;
+}
+
+private extern(C) ulong helperComptimePtrStore(NativeRuntime* runtime, ulong rawPointer, ulong valueBits, size_t byteWidth) @trusted {
+	if (runtime is null || runtime.comptimeMemory is null) return 0;
+	doir.core.std.memory.resetFault(*runtime.comptimeMemory);
+	if (!doir.core.std.memory.checkedStoreScalar(*runtime.comptimeMemory, cast(ubyte*) cast(size_t) rawPointer, byteWidth, valueBits))
+		trapFromMemory(runtime, "MEM-Access: comptime pointer store failed");
+	return valueBits;
+}
+
+private extern(C) ulong helperComptimePtrDiff(NativeRuntime* runtime, ulong leftPointer, ulong rightPointer) @trusted {
+	if (runtime is null || runtime.comptimeMemory is null) return 0;
+	doir.core.std.memory.resetFault(*runtime.comptimeMemory);
+	ptrdiff_t diff;
+	diff = 0;
+	if (!doir.core.std.memory.checkedDifference(*runtime.comptimeMemory, cast(const(ubyte)*) cast(size_t) leftPointer, cast(const(ubyte)*) cast(size_t) rightPointer, diff))
+		trapFromMemory(runtime, "MEM-Access: comptime pointer difference across distinct regions");
+	return cast(ulong) diff;
+}
+
+private extern(C) ulong helperComptimeLoadField(NativeRuntime* runtime, ulong rawPointer, ulong bitOffset, ulong bitWidth) @trusted {
+	if (runtime is null || runtime.comptimeMemory is null) return 0;
+	immutable byteStart = cast(size_t) (bitOffset / 8);
+	immutable bitShift = cast(size_t) (bitOffset % 8);
+	immutable spanBytes = cast(size_t) ((bitShift + bitWidth + 7) / 8);
+	doir.core.std.memory.resetFault(*runtime.comptimeMemory);
+	ulong raw;
+	raw = 0;
+	if (!doir.core.std.memory.checkedLoadScalar(*runtime.comptimeMemory, cast(const(ubyte)*) cast(size_t) rawPointer + byteStart, spanBytes, raw))
+		trapFromMemory(runtime, "MEM-Access: comptime field load failed");
+	immutable mask = bitWidth >= 64 ? ulong.max : (1UL << bitWidth) - 1;
+	return (raw >> bitShift) & mask;
+}
+
+private extern(C) ulong helperComptimeStoreField(NativeRuntime* runtime, ulong rawPointer, ulong packedSpec, ulong valueBits) @trusted {
+	if (runtime is null || runtime.comptimeMemory is null) return 0;
+	immutable bitOffset = packedSpec >> 8;
+	immutable bitWidth = packedSpec & 0xFF;
+	immutable byteStart = cast(size_t) (bitOffset / 8);
+	immutable bitShift = cast(size_t) (bitOffset % 8);
+	immutable spanBytes = cast(size_t) ((bitShift + bitWidth + 7) / 8);
+	ubyte* target = cast(ubyte*) cast(size_t) rawPointer + byteStart;
+	doir.core.std.memory.resetFault(*runtime.comptimeMemory);
+	ulong current;
+	current = 0;
+	if (bitShift != 0 || bitWidth % 8 != 0) {
+		if (!doir.core.std.memory.checkedLoadScalar(*runtime.comptimeMemory, target, spanBytes, current))
+			trapFromMemory(runtime, "MEM-Access: comptime bit-field read failed");
+	}
+	immutable mask = bitWidth >= 64 ? ulong.max : (1UL << bitWidth) - 1;
+	immutable updated = (current & ~(mask << bitShift)) | ((valueBits & mask) << bitShift);
+	if (!doir.core.std.memory.checkedStoreScalar(*runtime.comptimeMemory, target, spanBytes, updated))
+		trapFromMemory(runtime, "MEM-Access: comptime field store failed");
+	return valueBits & mask;
 }
 
 
@@ -602,6 +915,8 @@ private enum ubyte regR10 = 10;
 private enum ubyte regR11 = 11;
 private enum ubyte regR12 = 12;
 private enum ubyte regR13 = 13;
+private enum ubyte regR14 = 14;
+private enum ubyte regR15 = 15;
 
 private enum ubyte xmmBase = 16;
 private enum ubyte xmmScratchA = 14;
@@ -903,13 +1218,80 @@ private bool encodeLazyStubBytes(ref fp.dynarray.DynamicArray!ubyte bytes, doir.
 	return emitAluRR(bytes, 0x85, regRax, regRax) && emitJccRel8(bytes, condE, 2) && emitJmpReg(bytes, regRax) && putByte(bytes, 0xC3);
 }
 
-private bool ensureInvoker(ref NativeRuntime runtime) {
-	if (fp.dynarray.size(runtime.invokerCode) != 0) return true;
-	fp.dynarray.DynamicArray!ubyte scratch;
-	scope(exit) fp.dynarray.free(scratch);
-	immutable encoded = runtime.abi == doir.core.regalloc.X64Abi.win64 ? encodeWin64Invoker(scratch) : encodeSysVInvoker(scratch);
-	if (!encoded) return false;
-	return sealExecutableBuffer(scratch, runtime.invokerCode);
+private bool emitStoreByteImm(ref fp.dynarray.DynamicArray!ubyte bytes, ubyte baseReg, int disp, ubyte value) {
+	return emitRexIfNeeded(bytes, false, 0, baseReg) && putByte(bytes, 0xC6) && emitMemDisp(bytes, 0, baseReg, disp) && putByte(bytes, value);
+}
+
+private bool ensureRuntimeStubs(ref NativeRuntime runtime) {
+	if (fp.dynarray.size(runtime.invokerCode) == 0) {
+		fp.dynarray.DynamicArray!ubyte scratch;
+		scope(exit) fp.dynarray.free(scratch);
+		immutable encoded = runtime.abi == doir.core.regalloc.X64Abi.win64 ? encodeWin64Invoker(scratch) : encodeSysVInvoker(scratch);
+		if (!encoded || !sealExecutableBuffer(scratch, runtime.invokerCode)) return false;
+	}
+	if (fp.dynarray.size(runtime.unwindStubCode) == 0) {
+		fp.dynarray.DynamicArray!ubyte scratch;
+		scope(exit) fp.dynarray.free(scratch);
+		if (!encodeUnwindStub(scratch, runtime.abi) || !sealExecutableBuffer(scratch, runtime.unwindStubCode)) return false;
+	}
+	if (fp.dynarray.size(runtime.pollStubCode) == 0) {
+		fp.dynarray.DynamicArray!ubyte scratch;
+		scope(exit) fp.dynarray.free(scratch);
+		if (!encodePollStub(scratch, runtime.abi) || !sealExecutableBuffer(scratch, runtime.pollStubCode)) return false;
+	}
+	return true;
+}
+
+private bool encodeUnwindStub(ref fp.dynarray.DynamicArray!ubyte bytes, doir.core.regalloc.X64Abi abi) {
+	immutable frameReg = abi == doir.core.regalloc.X64Abi.win64 ? regRcx : regRdi;
+	if (abi == doir.core.regalloc.X64Abi.win64) {
+		foreach (ubyte i; 0 .. 10)
+			if (!emitXmmLoad128(bytes, cast(ubyte) (6 + i), frameReg, cast(int) (TrapUnwindFrame.xmm.offsetof + i * 16))) return false;
+		if (!emitLoad64(bytes, regRdi, frameReg, cast(int) TrapUnwindFrame.rdi.offsetof)
+			|| !emitLoad64(bytes, regRsi, frameReg, cast(int) TrapUnwindFrame.rsi.offsetof))
+			return false;
+	}
+	return emitLoad64(bytes, regRbx, frameReg, cast(int) TrapUnwindFrame.rbx.offsetof)
+		&& emitLoad64(bytes, regRbp, frameReg, cast(int) TrapUnwindFrame.rbp.offsetof)
+		&& emitLoad64(bytes, regRsp, frameReg, cast(int) TrapUnwindFrame.rsp.offsetof)
+		&& emitLoad64(bytes, regR12, frameReg, cast(int) TrapUnwindFrame.r12.offsetof)
+		&& emitLoad64(bytes, regR13, frameReg, cast(int) TrapUnwindFrame.r13.offsetof)
+		&& emitLoad64(bytes, regR14, frameReg, cast(int) TrapUnwindFrame.r14.offsetof)
+		&& emitLoad64(bytes, regR15, frameReg, cast(int) TrapUnwindFrame.r15.offsetof)
+		&& emitLoad64(bytes, regRax, frameReg, cast(int) TrapUnwindFrame.rip.offsetof)
+		&& emitJmpReg(bytes, regRax);
+}
+
+private bool encodePollStub(ref fp.dynarray.DynamicArray!ubyte bytes, doir.core.regalloc.X64Abi abi) {
+	immutable checkAddr = cast(ulong) cast(size_t) &helperCheckDeadline;
+	if (abi == doir.core.regalloc.X64Abi.win64) {
+		static immutable ubyte[7] saved = [regRax, regRcx, regRdx, regR8, regR9, regR10, regR11];
+		foreach (reg; saved)
+			if (!emitPushReg(bytes, reg)) return false;
+		if (!emitAluImm32(bytes, 5, regRsp, 128)) return false;
+		foreach (ubyte i; 0 .. 6)
+			if (!emitXmmStore128(bytes, regRsp, 32 + i * 16, i)) return false;
+		if (!emitMovRR(bytes, regRcx, regR11) || !emitMovImm64(bytes, regRax, checkAddr) || !emitCallReg(bytes, regRax)) return false;
+		foreach (ubyte i; 0 .. 6)
+			if (!emitXmmLoad128(bytes, i, regRsp, 32 + i * 16)) return false;
+		if (!emitAluImm32(bytes, 0, regRsp, 128)) return false;
+		foreach_reverse (reg; saved)
+			if (!emitPopReg(bytes, reg)) return false;
+		return putByte(bytes, 0xC3);
+	}
+	static immutable ubyte[9] saved = [regRax, regRcx, regRdx, regRsi, regRdi, regR8, regR9, regR10, regR11];
+	foreach (reg; saved)
+		if (!emitPushReg(bytes, reg)) return false;
+	if (!emitAluImm32(bytes, 5, regRsp, 224)) return false;
+	foreach (ubyte i; 0 .. 14)
+		if (!emitXmmStore128(bytes, regRsp, i * 16, i)) return false;
+	if (!emitMovRR(bytes, regRdi, regR11) || !emitMovImm64(bytes, regRax, checkAddr) || !emitCallReg(bytes, regRax)) return false;
+	foreach (ubyte i; 0 .. 14)
+		if (!emitXmmLoad128(bytes, i, regRsp, i * 16)) return false;
+	if (!emitAluImm32(bytes, 0, regRsp, 224)) return false;
+	foreach_reverse (reg; saved)
+		if (!emitPopReg(bytes, reg)) return false;
+	return putByte(bytes, 0xC3);
 }
 
 private bool encodeInvokerStackLoop(ref fp.dynarray.DynamicArray!ubyte bytes, ubyte countReg, ubyte basePtrReg, ubyte tempReg) {
@@ -931,47 +1313,108 @@ private bool encodeInvokerStackLoop(ref fp.dynarray.DynamicArray!ubyte bytes, ub
 	return true;
 }
 
-private bool encodeInvokerEpilogue(ref fp.dynarray.DynamicArray!ubyte bytes) {
-	if (!emitCallReg(bytes, regR12)) return false;
-	if (!emitAluRR(bytes, 0x85, regR13, regR13)) return false;
+private bool encodeSaveUnwindFrame(ref fp.dynarray.DynamicArray!ubyte bytes, bool isWin, ref size_t leaDispOffset) {
+	if (!emitStore64(bytes, regR14, cast(int) TrapUnwindFrame.rbx.offsetof, regRbx)
+		|| !emitStore64(bytes, regR14, cast(int) TrapUnwindFrame.rbp.offsetof, regRbp)
+		|| !emitStore64(bytes, regR14, cast(int) TrapUnwindFrame.rsp.offsetof, regRsp)
+		|| !emitStore64(bytes, regR14, cast(int) TrapUnwindFrame.r12.offsetof, regR12)
+		|| !emitStore64(bytes, regR14, cast(int) TrapUnwindFrame.r13.offsetof, regR13)
+		|| !emitStore64(bytes, regR14, cast(int) TrapUnwindFrame.r14.offsetof, regR14)
+		|| !emitStore64(bytes, regR14, cast(int) TrapUnwindFrame.r15.offsetof, regR15))
+		return false;
+	if (isWin) {
+		if (!emitStore64(bytes, regR14, cast(int) TrapUnwindFrame.rdi.offsetof, regRdi)
+			|| !emitStore64(bytes, regR14, cast(int) TrapUnwindFrame.rsi.offsetof, regRsi))
+			return false;
+		foreach (ubyte i; 0 .. 10)
+			if (!emitXmmStore128(bytes, regR14, cast(int) (TrapUnwindFrame.xmm.offsetof + i * 16), cast(ubyte) (6 + i))) return false;
+	}
+	// lea rax, [rip + trapLanding]
+	if (!putByte(bytes, 0x48) || !putByte(bytes, 0x8D) || !putByte(bytes, 0x05)) return false;
+	leaDispOffset = fp.dynarray.size(bytes);
+	return putU32(bytes, 0)
+		&& emitStore64(bytes, regR14, cast(int) TrapUnwindFrame.rip.offsetof, regRax)
+		&& emitStoreByteImm(bytes, regR14, cast(int) TrapUnwindFrame.active.offsetof, 1);
+}
+
+private bool encodeInvokerCallAndTrap(ref fp.dynarray.DynamicArray!ubyte bytes, size_t leaDispOffset) {
+	if (!emitCallReg(bytes, regR12) || !emitAluRR(bytes, 0x85, regR13, regR13)) return false;
 	immutable skipFloatRet = fp.dynarray.size(bytes);
-	if (!emitJccRel32(bytes, condE, 0)) return false;
-	if (!emitMovXmmToGpr(bytes, regRax, 0, true)) return false;
+	if (!emitJccRel32(bytes, condE, 0) || !emitMovXmmToGpr(bytes, regRax, 0, true)) return false;
 	patchU32(bytes, skipFloatRet + 2, cast(uint) (fp.dynarray.size(bytes) - (skipFloatRet + 6)));
-	return emitLeaMem(bytes, regRsp, regRbp, -16) && emitPopReg(bytes, regR13) && emitPopReg(bytes, regR12) && emitPopReg(bytes, regRbp) && putByte(bytes, 0xC3);
+	immutable normalExitJump = fp.dynarray.size(bytes);
+	if (!emitJmpRel32(bytes, 0)) return false;
+	immutable trapLanding = fp.dynarray.size(bytes);
+	patchU32(bytes, leaDispOffset, cast(uint) cast(int) (cast(ptrdiff_t) trapLanding - cast(ptrdiff_t) (leaDispOffset + 4)));
+	if (!emitMovImm64(bytes, regRax, 0)) return false;
+	patchU32(bytes, normalExitJump + 1, cast(uint) (fp.dynarray.size(bytes) - (normalExitJump + 5)));
+	return emitStoreByteImm(bytes, regR14, cast(int) TrapUnwindFrame.active.offsetof, 0);
+}
+
+private bool encodeInvokerLoadHeader(ref fp.dynarray.DynamicArray!ubyte bytes, ubyte argReg) {
+	return emitLoad64(bytes, regR12, argReg, cast(int) InvokerArgs.target.offsetof)
+		&& emitLoad64(bytes, regR13, argReg, cast(int) InvokerArgs.returnsFloat.offsetof)
+		&& emitLoad64(bytes, regR14, argReg, cast(int) InvokerArgs.unwind.offsetof)
+		&& emitMovRR(bytes, regR15, argReg);
 }
 
 private bool encodeSysVInvoker(ref fp.dynarray.DynamicArray!ubyte bytes) {
-	// Signature: ulong invoke(rdi=target, rsi=gpr*, rdx=xmm*, rcx=stk*, r8=stkCount, r9=returnsFloat)
-	if (!emitPushReg(bytes, regRbp) || !emitMovRR(bytes, regRbp, regRsp)
-		|| !emitPushReg(bytes, regR12) || !emitPushReg(bytes, regR13))
+	// Signature: ulong invoke(rdi = InvokerArgs*)
+	static immutable ubyte[6] saved = [regRbp, regRbx, regR12, regR13, regR14, regR15];
+	if (!emitPushReg(bytes, regRbp) || !emitMovRR(bytes, regRbp, regRsp)) return false;
+	foreach (reg; saved[1 .. $])
+		if (!emitPushReg(bytes, reg)) return false;
+	if (!emitAluImm32(bytes, 5, regRsp, 8) || !encodeInvokerLoadHeader(bytes, regRdi)) return false;
+	size_t leaDispOffset = 0;
+	if (!encodeSaveUnwindFrame(bytes, false, leaDispOffset)) return false;
+	if (!emitLoad64(bytes, regR8, regR15, cast(int) InvokerArgs.stackCount.offsetof)
+		|| !emitLoad64(bytes, regRcx, regR15, cast(int) InvokerArgs.stackSlots.offsetof)
+		|| !encodeInvokerStackLoop(bytes, regR8, regRcx, regR10))
 		return false;
-	if (!emitMovRR(bytes, regR12, regRdi) || !emitMovRR(bytes, regR13, regR9)) return false;
-	if (!encodeInvokerStackLoop(bytes, regR8, regRcx, regR10)) return false;
+	if (!emitLoad64(bytes, regRdx, regR15, cast(int) InvokerArgs.xmmSlots.offsetof)) return false;
 	foreach (ubyte index; 0 .. 8)
 		if (!emitXmmLoad64(bytes, index, regRdx, index * 8)) return false;
-	if (!emitLoad64(bytes, regRdi, regRsi, 0) || !emitLoad64(bytes, regRdx, regRsi, 16)
+	if (!emitLoad64(bytes, regRsi, regR15, cast(int) InvokerArgs.gprSlots.offsetof)
+		|| !emitLoad64(bytes, regRdi, regRsi, 0) || !emitLoad64(bytes, regRdx, regRsi, 16)
 		|| !emitLoad64(bytes, regRcx, regRsi, 24) || !emitLoad64(bytes, regR8, regRsi, 32)
 		|| !emitLoad64(bytes, regR9, regRsi, 40) || !emitLoad64(bytes, regRsi, regRsi, 8))
 		return false;
-	return encodeInvokerEpilogue(bytes);
+	if (!encodeInvokerCallAndTrap(bytes, leaDispOffset) || !emitLeaMem(bytes, regRsp, regRbp, -40)) return false;
+	foreach_reverse (reg; saved)
+		if (!emitPopReg(bytes, reg)) return false;
+	return putByte(bytes, 0xC3);
 }
 
 private bool encodeWin64Invoker(ref fp.dynarray.DynamicArray!ubyte bytes) {
-	// Signature: ulong invoke(rcx=target, rdx=gpr*, r8=xmm*, r9=stk*, [rbp+48]=stkCount, [rbp+56]=returnsFloat)
-	if (!emitPushReg(bytes, regRbp) || !emitMovRR(bytes, regRbp, regRsp)
-		|| !emitPushReg(bytes, regR12) || !emitPushReg(bytes, regR13))
+	// Signature: ulong invoke(rcx = InvokerArgs*)
+	static immutable ubyte[8] saved = [regRbp, regRbx, regRdi, regRsi, regR12, regR13, regR14, regR15];
+	if (!emitPushReg(bytes, regRbp) || !emitMovRR(bytes, regRbp, regRsp)) return false;
+	foreach (reg; saved[1 .. $])
+		if (!emitPushReg(bytes, reg)) return false;
+	if (!emitAluImm32(bytes, 5, regRsp, 168)) return false;
+	foreach (ubyte i; 0 .. 10)
+		if (!emitXmmStore128(bytes, regRbp, -72 - i * 16, cast(ubyte) (6 + i))) return false;
+	if (!encodeInvokerLoadHeader(bytes, regRcx)) return false;
+	size_t leaDispOffset = 0;
+	if (!encodeSaveUnwindFrame(bytes, true, leaDispOffset)) return false;
+	if (!emitLoad64(bytes, regR10, regR15, cast(int) InvokerArgs.stackCount.offsetof)
+		|| !emitLoad64(bytes, regR9, regR15, cast(int) InvokerArgs.stackSlots.offsetof)
+		|| !encodeInvokerStackLoop(bytes, regR10, regR9, regR11) || !emitAluImm32(bytes, 5, regRsp, 32))
 		return false;
-	if (!emitMovRR(bytes, regR12, regRcx) || !emitLoad64(bytes, regR13, regRbp, 56) || !emitLoad64(bytes, regR10, regRbp, 48))
-		return false;
-	if (!encodeInvokerStackLoop(bytes, regR10, regR9, regR11)) return false;
-	if (!emitAluImm32(bytes, 5, regRsp, 32)) return false;
+	if (!emitLoad64(bytes, regR8, regR15, cast(int) InvokerArgs.xmmSlots.offsetof)) return false;
 	foreach (ubyte index; 0 .. 4)
 		if (!emitXmmLoad64(bytes, index, regR8, index * 8)) return false;
-	if (!emitLoad64(bytes, regRcx, regRdx, 0) || !emitLoad64(bytes, regR8, regRdx, 16)
+	if (!emitLoad64(bytes, regRdx, regR15, cast(int) InvokerArgs.gprSlots.offsetof)
+		|| !emitLoad64(bytes, regRcx, regRdx, 0) || !emitLoad64(bytes, regR8, regRdx, 16)
 		|| !emitLoad64(bytes, regR9, regRdx, 24) || !emitLoad64(bytes, regRdx, regRdx, 8))
 		return false;
-	return encodeInvokerEpilogue(bytes);
+	if (!encodeInvokerCallAndTrap(bytes, leaDispOffset)) return false;
+	foreach (ubyte i; 0 .. 10)
+		if (!emitXmmLoad128(bytes, cast(ubyte) (6 + i), regRbp, -72 - i * 16)) return false;
+	if (!emitLeaMem(bytes, regRsp, regRbp, -56)) return false;
+	foreach_reverse (reg; saved)
+		if (!emitPopReg(bytes, reg)) return false;
+	return putByte(bytes, 0xC3);
 }
 
 
@@ -1069,6 +1512,39 @@ private bool commitDestination(ref Emitter emitter, Destination target) {
 	return emitStore64(emitter.bytes, regRbp, localDisp(emitter, target.spillOffset), target.register);
 }
 
+private ulong resolveStaticAddress(ref Emitter emitter, ecrs.registry.EntityId slotEntity, ulong byteOffset) @trusted {
+	const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*emitter.evaluation.store, slotEntity);
+	if (slot is null) return 0;
+	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
+		immutable access = slot.role == doir.core.components.types.StaticRole.readOnly
+			? doir.core.std.memory.AccessMode.readOnly : doir.core.std.memory.AccessMode.readWrite;
+		ubyte* base = doir.core.std.memory.registerStatic(*emitter.runtime.comptimeMemory, slotEntity, fp.dynarray.slice(slot.bytes), cast(size_t) slot.sizeBytes, cast(size_t) slot.alignBytes, access);
+		return base is null ? 0 : cast(ulong) cast(size_t) (base + cast(size_t) byteOffset);
+	}
+	foreach (ref existing; fp.dynarray.slice(emitter.runtime.staticBackings))
+		if (existing.entity == slotEntity)
+			return cast(ulong) cast(size_t) (existing.data + cast(size_t) byteOffset);
+	immutable sizeBytes = slot.sizeBytes == 0 ? 1 : cast(size_t) slot.sizeBytes;
+	immutable alignBytes = slot.alignBytes == 0 ? 1 : cast(size_t) slot.alignBytes;
+	ubyte* storage = doir.core.std.memory.runtimeAllocate(sizeBytes, alignBytes);
+	if (storage is null) return 0;
+	const initial = fp.dynarray.slice(slot.bytes);
+	immutable copyBytes = initial.length < sizeBytes ? initial.length : sizeBytes;
+	if (copyBytes > 0) fp.lifecycle.copy(storage[0 .. copyBytes], initial[0 .. copyBytes]);
+	if (!fp.dynarray.pushBack(emitter.runtime.staticBackings, StaticBacking(slotEntity, storage, sizeBytes))) {
+		doir.core.std.memory.runtimeFree(storage);
+		return 0;
+	}
+	return cast(ulong) cast(size_t) (storage + cast(size_t) byteOffset);
+}
+
+private ulong comptimeBitsOf(ref Emitter emitter, ref const doir.core.components.semantics.Comptime constant) {
+	if (constant.kind == doir.core.components.semantics.ComptimeKind.entity) return cast(ulong) constant.entity;
+	if (constant.kind == doir.core.components.semantics.ComptimeKind.staticPointer)
+		return resolveStaticAddress(emitter, constant.entity, constant.bits);
+	return constant.bits;
+}
+
 private bool loadGprOperand(ref Emitter emitter, ecrs.registry.EntityId operand, ubyte targetGpr) {
 	auto store = emitter.evaluation.store;
 	if (const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, operand, emitter.profile.targetIndex)) {
@@ -1079,7 +1555,7 @@ private bool loadGprOperand(ref Emitter emitter, ecrs.registry.EntityId operand,
 		return emitMovRR(emitter.bytes, targetGpr, cast(ubyte) phys.value);
 	}
 	if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, operand))
-		return emitMovImm64(emitter.bytes, targetGpr, constant.bits);
+		return emitMovImm64(emitter.bytes, targetGpr, comptimeBitsOf(emitter, *constant));
 	return emitMovImm64(emitter.bytes, targetGpr, 0);
 }
 
@@ -1139,6 +1615,21 @@ private bool emitParallelMoves(ref fp.dynarray.DynamicArray!ubyte bytes, ubyte[]
 	return true;
 }
 
+private bool emitDeadlinePoll(ref Emitter emitter) {
+	if (!emitter.runtime.comptimeMode) return true;
+	immutable pollStub = cast(ulong) cast(size_t) fp.dynarray.slice(emitter.runtime.pollStubCode).ptr;
+	if (!emitMovImm64(emitter.bytes, regR11, cast(ulong) cast(size_t) &emitter.runtime.pollCounter)) return false;
+	// dec dword ptr [r11]
+	if (!putByte(emitter.bytes, 0x41) || !putByte(emitter.bytes, 0xFF) || !putByte(emitter.bytes, 0x0B)) return false;
+	immutable skipJump = fp.dynarray.size(emitter.bytes);
+	if (!emitJccRel32(emitter.bytes, condNE, 0)) return false;
+	if (!emitMovImm64(emitter.bytes, regR11, cast(ulong) cast(size_t) emitter.runtime)
+		|| !emitMovImm64(emitter.bytes, regR10, pollStub) || !emitCallReg(emitter.bytes, regR10))
+		return false;
+	patchU32(emitter.bytes, skipJump + 2, cast(uint) (fp.dynarray.size(emitter.bytes) - (skipJump + 6)));
+	return true;
+}
+
 private bool emitPrologue(ref Emitter emitter) {
 	if (!emitPushReg(emitter.bytes, regRbp) || !emitMovRR(emitter.bytes, regRbp, regRsp)) return false;
 	foreach (i; 0 .. emitter.savedGprCount)
@@ -1148,6 +1639,12 @@ private bool emitPrologue(ref Emitter emitter) {
 		immutable disp = -cast(int) (emitter.savedGprCount * 8 + (i + 1) * 16);
 		if (!emitXmmStore128(emitter.bytes, regRbp, disp, emitter.savedXmms[i])) return false;
 	}
+	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
+		if (!emitMovImm64(emitter.bytes, regR10, cast(ulong) cast(size_t) &emitter.runtime.comptimeMemory.currentFrame)) return false;
+		// inc qword ptr [r10]
+		if (!putByte(emitter.bytes, 0x49) || !putByte(emitter.bytes, 0xFF) || !putByte(emitter.bytes, 0x02)) return false;
+	}
+	if (!emitDeadlinePoll(emitter)) return false;
 	return emitParameterEntryMoves(emitter);
 }
 
@@ -1206,6 +1703,19 @@ private bool emitParameterEntryMoves(ref Emitter emitter) {
 
 private bool emitEpilogue(ref Emitter emitter) {
 	emitter.epilogueOffset = fp.dynarray.size(emitter.bytes);
+	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
+		immutable isWin = emitter.runtime.abi == doir.core.regalloc.X64Abi.win64;
+		immutable padBytes = isWin ? 56 : 24;
+		immutable xmmOff = isWin ? 32 : 0;
+		if (!emitPushReg(emitter.bytes, regRax) || !emitAluImm32(emitter.bytes, 5, regRsp, padBytes)
+			|| !emitXmmStore64(emitter.bytes, regRsp, xmmOff, 0)
+			|| !emitMovImm64(emitter.bytes, isWin ? regRcx : regRdi, cast(ulong) cast(size_t) emitter.runtime.comptimeMemory)
+			|| !emitMovImm64(emitter.bytes, regRax, cast(ulong) cast(size_t) &doir.core.std.memory.doirCoreComptimeExitFrame)
+			|| !emitCallReg(emitter.bytes, regRax)
+			|| !emitXmmLoad64(emitter.bytes, 0, regRsp, xmmOff)
+			|| !emitAluImm32(emitter.bytes, 0, regRsp, padBytes) || !emitPopReg(emitter.bytes, regRax))
+			return false;
+	}
 	foreach (i; 0 .. emitter.savedXmmCount) {
 		immutable disp = -cast(int) (emitter.savedGprCount * 8 + (i + 1) * 16);
 		if (!emitXmmLoad128(emitter.bytes, emitter.savedXmms[i], regRbp, disp)) return false;
@@ -1227,7 +1737,10 @@ private bool emitStatement(ref Emitter emitter, ecrs.registry.EntityId statement
 	const path = doir.core.folding.stdPath(*emitter.evaluation, callee, buffer);
 	const builtin = doir.core.profile.builtinPath(*emitter.evaluation, callee, builtinBuf);
 	if (builtin == "assembler.share_register" || builtin == "assembler.pin_register") return true;
-	if (path == "place_label") return fp.dynarray.pushBack(emitter.labels, LabelTarget(statement, fp.dynarray.size(emitter.bytes)));
+	if (builtin.length != 0 && emitter.runtime.statementCallback !is null)
+		return emitStatementHookCall(emitter, statement);
+	if (path == "place_label")
+		return fp.dynarray.pushBack(emitter.labels, LabelTarget(statement, fp.dynarray.size(emitter.bytes))) && emitDeadlinePoll(emitter);
 	if (path == "jump_to" || path == "jump_to_if") return emitJump(emitter, statement, path == "jump_to_if");
 	if (path == "return") return emitReturn(emitter, statement);
 	if (path == "halt") return emitMovImm64(emitter.bytes, regRax, 0) && emitJumpToEpilogue(emitter);
@@ -1241,8 +1754,11 @@ private bool emitStatement(ref Emitter emitter, ecrs.registry.EntityId statement
 		return emitFloatQueryOp(emitter, statement, path);
 	if (fp.string.startsWith(path, "would_overflow.")) return emitOverflowOp(emitter, statement, path);
 	if (!doir.core.regalloc.operationOf(path).isNull) return emitNumericOp(emitter, statement, path);
-	if (path.length != 0 && doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null)
+	if (fp.string.startsWith(path, "os.")) return emitOsCall(emitter, statement, path);
+	if (path.length != 0 && doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null) {
+		if (emitter.runtime.statementCallback !is null) return emitStatementHookCall(emitter, statement);
 		return emitHostHookCall(emitter, statement, path);
+	}
 	return emitDirectCall(emitter, statement);
 }
 
@@ -1290,7 +1806,7 @@ private bool emitComptimeToRuntime(ref Emitter emitter, ecrs.registry.EntityId s
 	ulong bits = 0;
 	if (inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
 		const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*emitter.evaluation.store, inputs.related[0]);
-		if (constant !is null) bits = constant.bits;
+		if (constant !is null) bits = comptimeBitsOf(emitter, *constant);
 	}
 	if (target.isFloat) {
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, statement);
@@ -1318,8 +1834,98 @@ private bool emitCopyOrReinterpret(ref Emitter emitter, ecrs.registry.EntityId s
 
 // --- stack and pointer operations --------------------------------------------
 
+private ubyte abiArgReg(bool isWin, size_t index) {
+	static immutable ubyte[4] sysvRegs = [regRdi, regRsi, regRdx, regRcx];
+	static immutable ubyte[4] winRegs = [regRcx, regRdx, regR8, regR9];
+	return isWin ? winRegs[index] : sysvRegs[index];
+}
+
+private bool emitCommitRax(ref Emitter emitter, Destination target, ulong width) {
+	if (!target.valid) return true;
+	if (target.isFloat)
+		return emitMovGprToXmm(emitter.bytes, target.register, regRax, width == 64) && commitDestination(emitter, target);
+	if (width == 1 && !emitAluImm32(emitter.bytes, 4, regRax, 1)) return false;
+	return emitMovRR(emitter.bytes, target.register, regRax) && commitDestination(emitter, target);
+}
+
+private bool emitComptimeStackOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path, Destination target) {
+	immutable isWin = emitter.runtime.abi == doir.core.regalloc.X64Abi.win64;
+	immutable rt = cast(ulong) cast(size_t) emitter.runtime;
+	if (path == "stack.allocate") {
+		uint sizeBytes = 8, alignBytes = 8;
+		bool found = false;
+		foreach (ref slot; fp.dynarray.slice(emitter.allocation.stackAllocations))
+			if (slot.statement == statement) {
+				sizeBytes = slot.sizeBytes;
+				alignBytes = slot.alignBytes;
+				found = true;
+				break;
+			}
+		if (!found) return failCompile(emitter, statement, "x64: missing stack slot for stack.allocate", "run register allocation before native emission");
+		return emitMovImm64(emitter.bytes, abiArgReg(isWin, 0), rt)
+			&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 1), sizeBytes)
+			&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 2), alignBytes)
+			&& emitMovImm64(emitter.bytes, regRax, cast(ulong) cast(size_t) &helperComptimeStackAlloc)
+			&& emitCallReg(emitter.bytes, regRax) && emitCommitRax(emitter, target, 64);
+	}
+	if (path == "stack.top")
+		return emitMovImm64(emitter.bytes, abiArgReg(isWin, 0), rt)
+			&& emitMovImm64(emitter.bytes, regRax, cast(ulong) cast(size_t) &helperComptimeStackTop)
+			&& emitCallReg(emitter.bytes, regRax) && emitCommitRax(emitter, target, 64);
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*emitter.evaluation.store, statement);
+	if (path == "stack.load" && inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
+		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, statement);
+		immutable number = declared is null ? doir.core.primitives.Number(64, false, false) : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type);
+		immutable byteWidth = (number.width + 7) / 8;
+		return loadGprOperand(emitter, inputs.related[0], regR10)
+			&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 0), rt)
+			&& emitMovRR(emitter.bytes, abiArgReg(isWin, 1), regR10)
+			&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 2), byteWidth)
+			&& emitMovImm64(emitter.bytes, regRax, cast(ulong) cast(size_t) &helperComptimeStackLoad)
+			&& emitCallReg(emitter.bytes, regRax) && emitCommitRax(emitter, target, number.width);
+	}
+	if (path == "stack.store" && inputs !is null && fp.dynarray.size(inputs.related) >= 2) {
+		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, inputs.related[0]);
+		immutable number = declared is null ? doir.core.primitives.Number(64, false, false) : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type);
+		immutable byteWidth = (number.width + 7) / 8;
+		return loadGprOperand(emitter, inputs.related[0], regR10) && loadGprOperand(emitter, inputs.related[1], regR11)
+			&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 0), rt)
+			&& emitMovRR(emitter.bytes, abiArgReg(isWin, 1), regR10)
+			&& emitMovRR(emitter.bytes, abiArgReg(isWin, 2), regR11)
+			&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 3), byteWidth)
+			&& emitMovImm64(emitter.bytes, regRax, cast(ulong) cast(size_t) &helperComptimeStackStore)
+			&& emitCallReg(emitter.bytes, regRax) && emitCommitRax(emitter, target, number.width);
+	}
+	return emitComptimeStackPushPop(emitter, statement, path, inputs, target);
+}
+
+private bool emitComptimeStackPushPop(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path, const(doir.core.components.ast.FunctionInputs)* inputs, Destination target) {
+	immutable isWin = emitter.runtime.abi == doir.core.regalloc.X64Abi.win64;
+	immutable rt = cast(ulong) cast(size_t) emitter.runtime;
+	if (path == "stack.push" && inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
+		if (!loadGprOperand(emitter, inputs.related[0], regR10)) return false;
+		if (fp.dynarray.size(inputs.related) >= 2) {
+			if (!loadGprOperand(emitter, inputs.related[1], regR11)) return false;
+		} else if (!emitMovImm64(emitter.bytes, regR11, 8)) return false;
+		return emitMovImm64(emitter.bytes, abiArgReg(isWin, 0), rt)
+			&& emitMovRR(emitter.bytes, abiArgReg(isWin, 1), regR10)
+			&& emitMovRR(emitter.bytes, abiArgReg(isWin, 2), regR11)
+			&& emitMovImm64(emitter.bytes, regRax, cast(ulong) cast(size_t) &helperComptimeStackPush)
+			&& emitCallReg(emitter.bytes, regRax) && emitCommitRax(emitter, target, 64);
+	}
+	if (path == "stack.pop" && inputs !is null && fp.dynarray.size(inputs.related) >= 1)
+		return loadGprOperand(emitter, inputs.related[0], regR10)
+			&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 0), rt)
+			&& emitMovRR(emitter.bytes, abiArgReg(isWin, 1), regR10)
+			&& emitMovImm64(emitter.bytes, regRax, cast(ulong) cast(size_t) &helperComptimeStackPop)
+			&& emitCallReg(emitter.bytes, regRax) && emitCommitRax(emitter, target, 64);
+	return failCompile(emitter, statement, "x64: unsupported stack operation", "use stack.allocate, top, load, store, push, or pop");
+}
+
 private bool emitStackOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path) {
 	immutable target = destinationOf(emitter, statement);
+	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null)
+		return emitComptimeStackOp(emitter, statement, path, target);
 	if (path == "stack.allocate") {
 		immutable offset = doir.core.regalloc.stackOffsetOf(*emitter.allocation, statement);
 		if (offset == uint.max) return failCompile(emitter, statement, "x64: missing stack slot for stack.allocate", "run register allocation before native emission");
@@ -1389,10 +1995,30 @@ private bool emitPointerOp(ref Emitter emitter, ecrs.registry.EntityId statement
 		if (!loadGprOperand(emitter, inputs.related[0], regR10)) return false;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
 		immutable number = declared is null ? doir.core.primitives.Number(64, false, false) : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type);
+		if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
+			immutable isWin = emitter.runtime.abi == doir.core.regalloc.X64Abi.win64;
+			return emitMovImm64(emitter.bytes, abiArgReg(isWin, 0), cast(ulong) cast(size_t) emitter.runtime)
+				&& emitMovRR(emitter.bytes, abiArgReg(isWin, 1), regR10)
+				&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 2), (number.width + 7) / 8)
+				&& emitMovImm64(emitter.bytes, regRax, cast(ulong) cast(size_t) &helperComptimePtrLoad)
+				&& emitCallReg(emitter.bytes, regRax) && emitCommitRax(emitter, target, number.width);
+		}
 		return emitMemoryLoad(emitter, regR10, 0, number, target);
 	}
 	if (path == "pointers.store" && inputs !is null && fp.dynarray.size(inputs.related) >= 2) {
 		if (!loadGprOperand(emitter, inputs.related[0], regR10)) return false;
+		if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
+			const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, inputs.related[1]);
+			immutable number = declared is null ? doir.core.primitives.Number(64, false, false) : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type);
+			immutable isWin = emitter.runtime.abi == doir.core.regalloc.X64Abi.win64;
+			return loadGprOperand(emitter, inputs.related[1], regR11)
+				&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 0), cast(ulong) cast(size_t) emitter.runtime)
+				&& emitMovRR(emitter.bytes, abiArgReg(isWin, 1), regR10)
+				&& emitMovRR(emitter.bytes, abiArgReg(isWin, 2), regR11)
+				&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 3), (number.width + 7) / 8)
+				&& emitMovImm64(emitter.bytes, regRax, cast(ulong) cast(size_t) &helperComptimePtrStore)
+				&& emitCallReg(emitter.bytes, regRax) && emitCommitRax(emitter, target, number.width);
+		}
 		return emitMemoryStore(emitter, regR10, 0, inputs.related[1], target);
 	}
 	return emitPointerArithmeticOrField(emitter, statement, path, target);
@@ -1406,9 +2032,19 @@ private bool emitPointerArithmeticOrField(ref Emitter emitter, ecrs.registry.Ent
 	if (path == "pointers.offset")
 		return loadGprOperand(emitter, inputs.related[0], regR10) && loadGprOperand(emitter, inputs.related[1], regR11)
 			&& emitAluRR(emitter.bytes, 0x01, regR10, regR11) && emitMovRR(emitter.bytes, target.register, regR10) && commitDestination(emitter, target);
-	if (path == "pointers.difference")
+	if (path == "pointers.difference") {
+		if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
+			immutable isWin = emitter.runtime.abi == doir.core.regalloc.X64Abi.win64;
+			return loadGprOperand(emitter, inputs.related[0], regR10) && loadGprOperand(emitter, inputs.related[1], regR11)
+				&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 0), cast(ulong) cast(size_t) emitter.runtime)
+				&& emitMovRR(emitter.bytes, abiArgReg(isWin, 1), regR10)
+				&& emitMovRR(emitter.bytes, abiArgReg(isWin, 2), regR11)
+				&& emitMovImm64(emitter.bytes, regRax, cast(ulong) cast(size_t) &helperComptimePtrDiff)
+				&& emitCallReg(emitter.bytes, regRax) && emitCommitRax(emitter, target, 64);
+		}
 		return loadGprOperand(emitter, inputs.related[0], regR10) && loadGprOperand(emitter, inputs.related[1], regR11)
 			&& emitAluRR(emitter.bytes, 0x29, regR10, regR11) && emitMovRR(emitter.bytes, target.register, regR10) && commitDestination(emitter, target);
+	}
 	if (path == "pointers.element_pointer") {
 		if (!loadGprOperand(emitter, inputs.related[0], regR10) || !loadGprOperand(emitter, inputs.related[1], regR11)) return false;
 		const ptrType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, inputs.related[0]);
@@ -1437,11 +2073,31 @@ private bool emitFieldOp(ref Emitter emitter, ecrs.registry.EntityId statement, 
 	immutable byteAlignedScalar = bitShift == 0 && (layout.number.width == 8 || layout.number.width == 16 || layout.number.width == 32 || layout.number.width == 64);
 	if (path == "pointers.load_field") {
 		if (!loadGprOperand(emitter, inputs.related[0], regR10)) return false;
+		if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
+			immutable isWin = emitter.runtime.abi == doir.core.regalloc.X64Abi.win64;
+			return emitMovImm64(emitter.bytes, abiArgReg(isWin, 0), cast(ulong) cast(size_t) emitter.runtime)
+				&& emitMovRR(emitter.bytes, abiArgReg(isWin, 1), regR10)
+				&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 2), layout.bitOffset)
+				&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 3), layout.number.width)
+				&& emitMovImm64(emitter.bytes, regRax, cast(ulong) cast(size_t) &helperComptimeLoadField)
+				&& emitCallReg(emitter.bytes, regRax) && emitCommitRax(emitter, target, layout.number.width);
+		}
 		if (byteAlignedScalar) return emitMemoryLoad(emitter, regR10, byteOffset, layout.number, target);
 		return emitBitFieldLoad(emitter, regR10, byteOffset, bitShift, layout.number.width, target);
 	}
 	if (path == "pointers.store_field" && fp.dynarray.size(inputs.related) >= 3) {
 		if (!loadGprOperand(emitter, inputs.related[0], regR10)) return false;
+		if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
+			immutable isWin = emitter.runtime.abi == doir.core.regalloc.X64Abi.win64;
+			immutable packedSpec = (layout.bitOffset << 8) | (layout.number.width & 0xFF);
+			return loadGprOperand(emitter, inputs.related[2], regR11)
+				&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 0), cast(ulong) cast(size_t) emitter.runtime)
+				&& emitMovRR(emitter.bytes, abiArgReg(isWin, 1), regR10)
+				&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 2), packedSpec)
+				&& emitMovRR(emitter.bytes, abiArgReg(isWin, 3), regR11)
+				&& emitMovImm64(emitter.bytes, regRax, cast(ulong) cast(size_t) &helperComptimeStoreField)
+				&& emitCallReg(emitter.bytes, regRax) && emitCommitRax(emitter, target, layout.number.width);
+		}
 		if (byteAlignedScalar) return emitMemoryStore(emitter, regR10, byteOffset, inputs.related[2], target);
 		return emitBitFieldStore(emitter, regR10, byteOffset, bitShift, layout.number.width, inputs.related[2], target);
 	}
@@ -1522,7 +2178,23 @@ private bool emitIntegerOp(ref Emitter emitter, const(doir.core.components.ast.F
 	}
 }
 
+private bool emitComptimeUndefinedTrap(ref Emitter emitter, string message) {
+	immutable isWin = emitter.runtime.abi == doir.core.regalloc.X64Abi.win64;
+	return emitMovImm64(emitter.bytes, abiArgReg(isWin, 0), cast(ulong) cast(size_t) emitter.runtime)
+		&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 1), cast(ulong) cast(size_t) message.ptr)
+		&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 2), message.length)
+		&& emitMovImm64(emitter.bytes, regRax, cast(ulong) cast(size_t) &helperTrapUndefined)
+		&& emitCallReg(emitter.bytes, regRax);
+}
+
 private bool emitIntegerDivRem(ref Emitter emitter, doir.core.primitives.Number number, bool isRemainder, Destination target) {
+	if (emitter.runtime.comptimeMode) {
+		if (!emitZeroExtendWidth(emitter.bytes, regR10, number.width) || !emitAluRR(emitter.bytes, 0x85, regR10, regR10)) return false;
+		immutable nonZeroJump = fp.dynarray.size(emitter.bytes);
+		if (!emitJccRel32(emitter.bytes, condNE, 0)) return false;
+		if (!emitComptimeUndefinedTrap(emitter, "UB: comptime division or remainder by zero")) return false;
+		patchU32(emitter.bytes, nonZeroJump + 2, cast(uint) (fp.dynarray.size(emitter.bytes) - (nonZeroJump + 6)));
+	}
 	if (!emitPushReg(emitter.bytes, regRdx)) return false;
 	if (!number.signed) {
 		if (!emitZeroExtendWidth(emitter.bytes, regRax, number.width) || !emitZeroExtendWidth(emitter.bytes, regR10, number.width)) return false;
@@ -1549,6 +2221,15 @@ private bool emitIntegerDivRem(ref Emitter emitter, doir.core.primitives.Number 
 }
 
 private bool emitIntegerShift(ref Emitter emitter, doir.core.primitives.Number number, bool isLeft, Destination target) {
+	if (emitter.runtime.comptimeMode) {
+		if (!emitZeroExtendWidth(emitter.bytes, regR10, number.width)
+			|| !emitAluImm32(emitter.bytes, 7, regR10, cast(int) number.width))
+			return false;
+		immutable validJump = fp.dynarray.size(emitter.bytes);
+		if (!emitJccRel32(emitter.bytes, condB, 0)) return false;
+		if (!emitComptimeUndefinedTrap(emitter, "UB: comptime shift count is at least the integer bit width")) return false;
+		patchU32(emitter.bytes, validJump + 2, cast(uint) (fp.dynarray.size(emitter.bytes) - (validJump + 6)));
+	}
 	if (!emitPushReg(emitter.bytes, regRcx) || !emitMovRR(emitter.bytes, regRcx, regR10)) return false;
 	if (!isLeft && number.signed) {
 		if (!emitSignExtendWidth(emitter.bytes, regRax, number.width) || !emitShiftCl(emitter.bytes, 7, regRax)) return false;
@@ -1718,7 +2399,19 @@ private bool emitConversionOp(ref Emitter emitter, ecrs.registry.EntityId statem
 	const toType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
 	immutable fromNum = fromType is null ? doir.core.primitives.Number(64, false, false) : doir.core.regalloc.numberOf(*emitter.evaluation, fromType.type);
 	immutable toNum = toType is null ? doir.core.primitives.Number(64, false, false) : doir.core.regalloc.numberOf(*emitter.evaluation, toType.type);
-	if (path == "would_overflow.truncate") return emitOverflowTruncate(emitter, inputs.related[0], fromNum, toNum, target);
+	if (path == "would_overflow.truncate") {
+		immutable hasTypeArg = fp.dynarray.size(inputs.related) >= 2;
+		immutable valueEntity = hasTypeArg ? inputs.related[1] : inputs.related[0];
+		const valueType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, valueEntity);
+		immutable srcNum = valueType is null ? doir.core.primitives.Number(64, false, false) : doir.core.regalloc.numberOf(*emitter.evaluation, valueType.type);
+		doir.core.primitives.Number dstNum = toNum;
+		if (hasTypeArg) {
+			const typeConst = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, inputs.related[0]);
+			immutable dstEntity = (typeConst !is null && typeConst.kind == doir.core.components.semantics.ComptimeKind.entity) ? typeConst.entity : inputs.related[0];
+			dstNum = doir.core.regalloc.numberOf(*emitter.evaluation, dstEntity);
+		}
+		return emitOverflowTruncate(emitter, valueEntity, srcNum, dstNum, target);
+	}
 	if (!fromNum.float_ && !toNum.float_) {
 		if (!loadGprOperand(emitter, inputs.related[0], regRax)) return false;
 		if (fromNum.signed) {
@@ -1790,11 +2483,26 @@ private bool emitFloatToInt(ref Emitter emitter, ecrs.registry.EntityId operand,
 }
 
 private bool emitOverflowTruncate(ref Emitter emitter, ecrs.registry.EntityId operand, doir.core.primitives.Number fromNum, doir.core.primitives.Number toNum, Destination target) {
-	if (!loadGprOperand(emitter, operand, regRax) || !emitZeroExtendWidth(emitter.bytes, regRax, fromNum.width)) return false;
-	if (!emitMovRR(emitter.bytes, regR10, regRax) || !emitZeroExtendWidth(emitter.bytes, regR10, toNum.width)) return false;
-	if (toNum.signed && !emitSignExtendWidth(emitter.bytes, regR10, toNum.width)) return false;
-	if (!emitZeroExtendWidth(emitter.bytes, regR10, fromNum.width)) return false;
-	return emitAluRR(emitter.bytes, 0x39, regRax, regR10) && emitSetCC(emitter.bytes, condNE, target.register) && commitDestination(emitter, target);
+	if (!loadGprOperand(emitter, operand, regRax)) return false;
+	if (!fromNum.signed && toNum.signed) {
+		immutable ulong maxTarget = toNum.width == 1 ? 0UL : (1UL << (toNum.width - 1)) - 1;
+		return emitZeroExtendWidth(emitter.bytes, regRax, fromNum.width)
+			&& emitMovImm64(emitter.bytes, regR10, maxTarget) && emitAluRR(emitter.bytes, 0x39, regRax, regR10)
+			&& emitSetCC(emitter.bytes, condA, target.register) && commitDestination(emitter, target);
+	}
+	if (fromNum.signed) {
+		if (!emitSignExtendWidth(emitter.bytes, regRax, fromNum.width)) return false;
+	} else if (!emitZeroExtendWidth(emitter.bytes, regRax, fromNum.width)) return false;
+	if (!emitMovRR(emitter.bytes, regR10, regRax)) return false;
+	if (toNum.signed) {
+		if (!emitSignExtendWidth(emitter.bytes, regR10, toNum.width)) return false;
+	} else if (!emitZeroExtendWidth(emitter.bytes, regR10, toNum.width)) return false;
+	if (!emitAluRR(emitter.bytes, 0x39, regRax, regR10) || !emitSetCC(emitter.bytes, condNE, regR11)) return false;
+	if (fromNum.signed && !toNum.signed) {
+		if (!emitAluRR(emitter.bytes, 0x85, regRax, regRax) || !emitSetCC(emitter.bytes, condS, regR10)
+			|| !emitAluRR(emitter.bytes, 0x09, regR11, regR10)) return false;
+	}
+	return emitMovRR(emitter.bytes, target.register, regR11) && commitDestination(emitter, target);
 }
 
 private bool emitOverflowOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path) {
@@ -1890,6 +2598,93 @@ private bool emitOverflowShiftLeft(ref Emitter emitter, doir.core.primitives.Num
 
 
 // --- direct GOT calls, HostServices hooks, and branch patching ---------------
+
+private bool emitStatementHookCall(ref Emitter emitter, ecrs.registry.EntityId statement) {
+	auto store = emitter.evaluation.store;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
+	const operands = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	if (operands.length > doir.core.lowering.maxArguments)
+		return failCompile(emitter, statement, "x64: host or compiler call exceeds maximum hook arguments", "pass at most sixteen arguments");
+	immutable isWin = emitter.runtime.abi == doir.core.regalloc.X64Abi.win64;
+	immutable bufOffset = isWin ? 32 : 0;
+	immutable allocBytes = isWin ? 160 : 128;
+	if (!emitAluImm32(emitter.bytes, 5, regRsp, allocBytes)) return false;
+	foreach (i, operand; operands) {
+		if (!loadGprOperand(emitter, operand, regRax) || !emitStore64(emitter.bytes, regRsp, bufOffset + cast(int) (i * 8), regRax))
+			return false;
+	}
+	if (!emitMovImm64(emitter.bytes, abiArgReg(isWin, 0), cast(ulong) cast(size_t) emitter.runtime)
+		|| !emitMovImm64(emitter.bytes, abiArgReg(isWin, 1), cast(ulong) statement)
+		|| !emitLeaMem(emitter.bytes, abiArgReg(isWin, 2), regRsp, bufOffset)
+		|| !emitMovImm64(emitter.bytes, abiArgReg(isWin, 3), operands.length)
+		|| !emitMovImm64(emitter.bytes, regRax, cast(ulong) cast(size_t) &helperRunStatementHook)
+		|| !emitCallReg(emitter.bytes, regRax)
+		|| !emitAluImm32(emitter.bytes, 0, regRsp, allocBytes))
+		return false;
+	immutable target = destinationOf(emitter, statement);
+	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
+	immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
+	return emitCommitRax(emitter, target, width);
+}
+
+private bool emitComptimeOsSpecial(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path) {
+	auto store = emitter.evaluation.store;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
+	immutable target = destinationOf(emitter, statement);
+	immutable isWin = emitter.runtime.abi == doir.core.regalloc.X64Abi.win64;
+	immutable rt = cast(ulong) cast(size_t) emitter.runtime;
+	if (path == "os.process.exit" && inputs !is null && fp.dynarray.size(inputs.related) >= 1)
+		return loadGprOperand(emitter, inputs.related[0], regR10)
+			&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 0), rt)
+			&& emitMovRR(emitter.bytes, abiArgReg(isWin, 1), regR10)
+			&& emitMovImm64(emitter.bytes, regRax, cast(ulong) cast(size_t) &helperComptimeExit)
+			&& emitCallReg(emitter.bytes, regRax);
+	if (path == "os.heap.allocate" && inputs !is null && fp.dynarray.size(inputs.related) >= 2)
+		return loadGprOperand(emitter, inputs.related[0], regR10) && loadGprOperand(emitter, inputs.related[1], regR11)
+			&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 0), rt)
+			&& emitMovRR(emitter.bytes, abiArgReg(isWin, 1), regR10)
+			&& emitMovRR(emitter.bytes, abiArgReg(isWin, 2), regR11)
+			&& emitMovImm64(emitter.bytes, regRax, cast(ulong) cast(size_t) &helperComptimeHeapAlloc)
+			&& emitCallReg(emitter.bytes, regRax) && emitCommitRax(emitter, target, 64);
+	if (path == "os.heap.reallocate" && inputs !is null && fp.dynarray.size(inputs.related) >= 3)
+		return loadGprOperand(emitter, inputs.related[0], regR10) && loadGprOperand(emitter, inputs.related[1], regR11)
+			&& loadGprOperand(emitter, inputs.related[2], regRax)
+			&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 0), rt)
+			&& emitMovRR(emitter.bytes, abiArgReg(isWin, 1), regR10)
+			&& emitMovRR(emitter.bytes, abiArgReg(isWin, 2), regR11)
+			&& emitMovRR(emitter.bytes, abiArgReg(isWin, 3), regRax)
+			&& emitMovImm64(emitter.bytes, regRax, cast(ulong) cast(size_t) &helperComptimeHeapRealloc)
+			&& emitCallReg(emitter.bytes, regRax) && emitCommitRax(emitter, target, 64);
+	if (path == "os.heap.free" && inputs !is null && fp.dynarray.size(inputs.related) >= 1)
+		return loadGprOperand(emitter, inputs.related[0], regR10)
+			&& emitMovImm64(emitter.bytes, abiArgReg(isWin, 0), rt)
+			&& emitMovRR(emitter.bytes, abiArgReg(isWin, 1), regR10)
+			&& emitMovImm64(emitter.bytes, regRax, cast(ulong) cast(size_t) &helperComptimeHeapFree)
+			&& emitCallReg(emitter.bytes, regRax);
+	return false;
+}
+
+private bool emitOsCall(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path) {
+	if (emitter.runtime.comptimeMode && (path == "os.process.exit" || path == "os.heap.allocate" || path == "os.heap.reallocate" || path == "os.heap.free"))
+		return emitComptimeOsSpecial(emitter, statement, path);
+	char[128] fullBuf;
+	if (path.length + 4 > fullBuf.length)
+		return failCompile(emitter, statement, "x64: std.os symbol name is too long", "use a standard std.os primitive");
+	fp.lifecycle.copy(fullBuf[0 .. 4], "std.");
+	fp.lifecycle.copy(fullBuf[4 .. 4 + path.length], path);
+	void* symbolAddr = doir.core.std.os.resolveOsSymbol(fullBuf[0 .. 4 + path.length]);
+	if (symbolAddr is null)
+		return failCompile(emitter, statement, "x64: unknown std.os primitive", "check that the std.os symbol exists in doir.core.std.os");
+	immutable argResult = emitCallArguments(emitter, statement);
+	if (!argResult.ok) return false;
+	if (!emitMovImm64(emitter.bytes, regRax, cast(ulong) cast(size_t) symbolAddr) || !emitCallReg(emitter.bytes, regRax))
+		return false;
+	if (argResult.pushedStackBytes > 0 && !emitAluImm32(emitter.bytes, 0, regRsp, cast(int) argResult.pushedStackBytes)) return false;
+	immutable target = destinationOf(emitter, statement);
+	if (!target.valid) return true;
+	if (target.isFloat) return emitXmmMove(emitter.bytes, target.register, 0) && commitDestination(emitter, target);
+	return emitMovRR(emitter.bytes, target.register, regRax) && commitDestination(emitter, target);
+}
 
 private bool emitAssertHook(ref Emitter emitter, const(doir.core.components.ast.FunctionInputs)* inputs) {
 	if (inputs is null || fp.dynarray.size(inputs.related) < 1) return true;
@@ -2082,9 +2877,21 @@ version(unittest) {
 		~ "\tcomptime_to_runtime_t : type = (T: deduced type, v: T) -> T\n\t_ : type = compiler.never_comptime(comptime_to_runtime_t)\n\tcomptime_to_runtime : comptime_to_runtime_t\n"
 		~ "\tinteger : namespace = {\n"
 		~ "\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t\tsubtract : (T: deduced type, a: T, b: T) -> T\n\t\tmultiply : (T: deduced type, a: T, b: T) -> T\n"
+		~ "\t\tdivide : (T: deduced type, a: T, b: T) -> T\n"
 		~ "\t\tis_less : (T: deduced type, a: T, b: T) -> u1\n\t\tis_less_equal : (T: deduced type, a: T, b: T) -> u1\n"
 		~ "\t}\n"
+		~ "\tshift_left : (T: deduced type, a: T, b: T) -> T\n"
 		~ "\tfloat : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t\tremainder : (T: deduced type, a: T, b: T) -> T\n\t}\n"
+		~ "\tstack : namespace = {\n\t\tallocate : (T: type) -> _\n\t}\n"
+		~ "\tpointers : namespace = {\n\t\tload : (T: deduced type, p: T) -> _\n\t\tstore : (T: deduced type, Tv: deduced type, p: T, v: Tv) -> Tv\n\t}\n"
+		~ "\tos : namespace = {\n"
+		~ "\t\tmemory : namespace = {\n\t\t\tpage_size : () -> pointer_sized\n\t\t}\n"
+		~ "\t\tprocess : namespace = {\n\t\t\texit : (code: u8) -> void\n\t\t}\n"
+		~ "\t\theap : namespace = {\n"
+		~ "\t\t\tallocate : (size: pointer_sized, alignment: pointer_sized) -> c_string\n"
+		~ "\t\t\tfree : (p: c_string) -> void\n"
+		~ "\t\t}\n"
+		~ "\t}\n"
 		~ "\tdiagnostics : namespace = {\n\t\tassert : (c: u1, msg: c_string) -> void\n\t}\n}\n";
 
 	private struct Fixture {
@@ -2230,5 +3037,72 @@ version(unittest) {
 		assert(quadFn(9) == 36, "direct native call triggers lazy stub for double_it and returns 36");
 		assert(!ecrs.context.findComponent!(doir.core.components.lowering.JitCompiled)(fixture.store, doubleEntity).lazyStub, "double_it upgraded to compiled");
 		doir.core.jit.validateInvariants(jit);
+	}
+}
+
+@system unittest { // x64 comptime mode enforces deadline timeout, checked memory faults, N-Undefined, and std.os dispatch with clean unwind
+	static if (supported) {
+		Fixture fixture;
+		openFixture(fixture, "u64_ptr : type = compiler.pointer(std.u64)\n"
+			~ "page : () -> std.pointer_sized = {\n\tp : std.pointer_sized = std.os.memory.page_size()\n\t_ : _ = std.return(p)\n}\n"
+			~ "spin : () -> std.u64 = {\n\tc : block = {\n\t\tt : std.u1 = 1\n\t\t_ : _ = std.block_result(t)\n\t}\n"
+			~ "\tb : block = {\n\t\t_ : _ = std.block_result(std.nothing)\n\t}\n\t_ : void = std.while(c, b)\n\tz : std.u64 = 0\n\t_ : _ = std.return(z)\n}\n"
+			~ "div_zero : (a: std.u64, b: std.u64) -> std.u64 = {\n\tq : std.u64 = std.integer.divide(a, b)\n\t_ : _ = std.return(q)\n}\n"
+			~ "bad_shift : (a: std.u64, b: std.u64) -> std.u64 = {\n\tr : std.u64 = std.shift_left(a, b)\n\t_ : _ = std.return(r)\n}\n"
+			~ "uaf : (sz: std.pointer_sized, al: std.pointer_sized) -> std.u8 = {\n"
+			~ "\tp : std.c_string = std.os.heap.allocate(sz, al)\n\t_ : void = std.os.heap.free(p)\n"
+			~ "\tv : std.u8 = std.pointers.load(p)\n\t_ : _ = std.return(v)\n}\n"
+			~ "leak_slot : () -> u64_ptr = {\n\ts : u64_ptr = std.stack.allocate(std.u64)\n\t_ : _ = std.return(s)\n}\n"
+			~ "dangling : () -> std.u64 = {\n\tp : u64_ptr = leak_slot()\n\tv : std.u64 = std.pointers.load(p)\n\t_ : _ = std.return(v)\n}\n"
+			~ "trap_exit : (code: std.u8) -> std.u64 = {\n\t_ : void = std.os.process.exit(code)\n\tz : std.u64 = 99\n\t_ : _ = std.return(z)\n}\n");
+		scope(exit) closeFixture(fixture);
+
+		doir.core.std.memory.ComptimeMemory memory;
+		scope(exit) doir.core.std.memory.free(memory);
+		auto osCtx = doir.core.std.os.ComptimeOsContext(&memory);
+		auto osTable = doir.core.std.os.comptimeOsTable(&osCtx);
+
+		auto jit = doir.core.jit.create(fixture.evaluation);
+		scope(exit) doir.core.jit.free(jit);
+		assert(doir.core.jit.registerBackend(jit, x64BackendPlugin()), "registers x64");
+
+		doir.core.jit.JitComptimeConfig config;
+		config.comptimeMode = true;
+		config.comptimeMemory = &memory;
+		config.osTable = &osTable;
+		config.deadlineNs = bc.thread.monotonicNanoseconds() + 50_000_000UL;
+		doir.core.jit.setComptimeConfig(jit, config);
+
+		ulong answer;
+		answer = 0;
+		assert(doir.core.jit.call(jit, "page", null, answer), "std.os.memory.page_size succeeds");
+		assert(answer > 0, "page_size is positive");
+
+		assert(!doir.core.jit.call(jit, "spin", null, answer), "infinite loop hits deadline timeout");
+		assert(doir.core.jit.lastTrapCode(jit) == doir.core.jit.TrapCode.timeout, "reports TrapCode.timeout");
+
+		config.deadlineNs = bc.thread.monotonicNanoseconds() + 5_000_000_000UL;
+		doir.core.jit.setComptimeConfig(jit, config);
+
+		ulong[2] divArgs = [10, 0];
+		assert(!doir.core.jit.call(jit, "div_zero", divArgs[], answer), "div by zero traps in comptime mode");
+		assert(doir.core.jit.lastTrapCode(jit) == doir.core.jit.TrapCode.undefinedOperation, "reports undefinedOperation for div0");
+
+		ulong[2] shiftArgs = [1, 64];
+		assert(!doir.core.jit.call(jit, "bad_shift", shiftArgs[], answer), "shift >= 64 traps in comptime mode");
+		assert(doir.core.jit.lastTrapCode(jit) == doir.core.jit.TrapCode.undefinedOperation, "reports undefinedOperation for shift");
+
+		ulong[2] heapArgs = [16, 8];
+		assert(!doir.core.jit.call(jit, "uaf", heapArgs[], answer), "use-after-free traps cleanly");
+		assert(doir.core.jit.lastTrapCode(jit) == doir.core.jit.TrapCode.memoryFault, "reports memoryFault on use-after-free");
+
+		assert(!doir.core.jit.call(jit, "dangling", null, answer), "dangling stack pointer traps across return");
+		assert(doir.core.jit.lastTrapCode(jit) == doir.core.jit.TrapCode.memoryFault, "reports memoryFault on dangling stack");
+
+		ulong[1] exitArgs = [7];
+		assert(!doir.core.jit.call(jit, "trap_exit", exitArgs[], answer), "std.os.process.exit traps without killing host");
+		assert(doir.core.jit.lastTrapCode(jit) == doir.core.jit.TrapCode.exitCalled, "reports TrapCode.exitCalled");
+		assert(osCtx.exitCalled, "ComptimeOsContext recorded exit");
+		assert(osCtx.exitStatus == 7, "ComptimeOsContext captured status 7");
 	}
 }

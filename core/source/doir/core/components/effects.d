@@ -42,6 +42,11 @@ struct OnLog {
 	mixin doir.core.logs.Log!(ecrs.relation.Relation!1);
 }
 
+/// The attributes attached to a declaration via `std.attributes.mark` or `std.attributes.set`, each `(attributeType, valueEntity)` at a lexical position (`AT-Type`, `AT-Set`, `C-Order`).
+struct AttributesLog {
+	mixin doir.core.logs.Log!(ecrs.relation.Relation!2);
+}
+
 
 // --- frozen ------------------------------------------------------------------
 
@@ -59,6 +64,7 @@ struct Overloads {
 	static assert(ecrs.registry.hasRemapEntities!FlagsLog, "FlagsLog must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!OverloadsLog, "OverloadsLog must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!OnLog, "OnLog must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!AttributesLog, "AttributesLog must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!On, "On must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!Overloads, "Overloads must have remapEntities");
 }

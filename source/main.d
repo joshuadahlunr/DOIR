@@ -27,6 +27,7 @@ static import diagnose;
 static import doir.bench;
 static import doir.build;
 static import doir.checks;
+static import doir.comptime;
 static import doir.core.strings;
 static import doir.core.syntax.parser;
 static import doir.emission;
@@ -75,7 +76,7 @@ private enum CheckDepth : ubyte {
 
 // Checks one file, as library or program, in its own store, printing its report as `tests/doir_check.py` does.
 // False if it fails or cannot be read.
-private bool checkFile(const(char)* path, bool program, CheckDepth depth, doir.build.Prelude prelude) {
+private bool checkFile(const(char)* path, bool program, CheckDepth depth, doir.build.Prelude prelude, doir.comptime.ComptimeHost comptimeHost) {
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
 	diagnose.Manager manager;
@@ -100,7 +101,7 @@ private bool checkFile(const(char)* path, bool program, CheckDepth depth, doir.b
 		return false;
 	}
 	immutable count = fp.dynarray.size(manager.diagnostics);
-	if (count == 0 && depth == CheckDepth.build) return checkBuild(engine, strings, file, path, program ? doir.build.Role.program : roleOf(fp.string.slice(path), fp.string.slice(text)), prelude);
+	if (count == 0 && depth == CheckDepth.build) return checkBuild(engine, strings, file, path, program ? doir.build.Role.program : roleOf(fp.string.slice(path), fp.string.slice(text)), prelude, comptimeHost);
 	bool printed = !fp.io.print(path, count ? ": FAIL\n" : ": ok\n").isNull;
 	foreach (ref diagnostic; fp.dynarray.slice(manager.diagnostics)) {
 		auto hint = fp.dynarray.size(diagnostic.annotations) ? fp.string.slice(diagnostic.annotations[0].message) : fp.string.slice(diagnostic.note);
@@ -130,13 +131,14 @@ private doir.build.Role roleOf(const(char)[] path, const(char)[] text) {
 }
 
 // Builds committed `file` in `engine` without writing artifacts, printing `ok`, `FAIL`, or `pending`; false on failure.
-private bool checkBuild(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ecrs.registry.EntityId file, const(char)* path, doir.build.Role role, doir.build.Prelude prelude) {
+private bool checkBuild(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ecrs.registry.EntityId file, const(char)* path, doir.build.Role role, doir.build.Prelude prelude, doir.comptime.ComptimeHost comptimeHost) {
 	doir.build.Build build;
 	scope(exit) doir.build.free(build);
 	if (!doir.build.openCommitted(build, engine, strings, prelude, file, role)) {
 		cast(void) fp.io.print(path, ": FAIL\n  out of memory building the file\n"); // failing either way
 		return false;
 	}
+	build.comptime.host = comptimeHost;
 	final switch (doir.build.evaluate(build)) {
 		case doir.build.Outcome.built: return !fp.io.print(path, ": ok\n").isNull;
 		case doir.build.Outcome.pending:
@@ -159,8 +161,16 @@ private bool checkBuild(ref doir.query.QueryEngine engine, ref doir.core.strings
 // `--corpus`: checks each file, a program after `-p` (L-Entry), building it too after `--build`; `--tags` lists the rules builds decide.
 private int checkFiles(int argc, char** argv, doir.build.Prelude prelude) {
 	CheckDepth depth = CheckDepth.tree;
-	for (int i = 2; i < argc; ++i)
-		if (fp.string.slice(argv[i]) == "--build") depth = CheckDepth.build;
+	doir.comptime.ComptimeHost comptimeHost = doir.comptime.ComptimeHost.auto_;
+	for (int i = 2; i < argc; ++i) {
+		const argument = fp.string.slice(argv[i]);
+		if (argument == "--build") depth = CheckDepth.build;
+		else if (fp.string.startsWith(argument, "--comptime-host=")) {
+			if (!doir.comptime.parseComptimeHost(argument[16 .. $], comptimeHost)) return 1;
+		} else if (argument == "--comptime-host" && i + 1 < argc) {
+			if (!doir.comptime.parseComptimeHost(fp.string.slice(argv[++i]), comptimeHost)) return 1;
+		}
+	}
 	for (int i = 2; i < argc; ++i) {
 		if (fp.string.slice(argv[i]) != "--tags") continue;
 		if (depth == CheckDepth.build)
@@ -170,9 +180,9 @@ private int checkFiles(int argc, char** argv, doir.build.Prelude prelude) {
 	bool program = false, passed = true;
 	for (int i = 2; i < argc; ++i) {
 		const argument = fp.string.slice(argv[i]);
-		if (argument == "-g") ++i;
+		if (argument == "-g" || argument == "--comptime-host") ++i;
 		else if (argument == "-p") program = true;
-		else if (argument != "--build") passed &= checkFile(argv[i], program, depth, prelude);
+		else if (argument != "--build" && !fp.string.startsWith(argument, "--comptime-host=")) passed &= checkFile(argv[i], program, depth, prelude, comptimeHost);
 	}
 	return passed ? 0 : 1;
 }
@@ -228,16 +238,27 @@ private struct Inputs {
 	fp.dynarray.DynamicArray!(const(char)*) paths;
 	fp.dynarray.DynamicArray!(const(char)[]) defines;
 	double comptimeTimeout = 0;
+	doir.comptime.ComptimeHost comptimeHost = doir.comptime.ComptimeHost.auto_;
 }
 
-// Reads the arguments from `first` on into `inputs`, with `-D` and `--comptime-timeout`.
-// False, printed, on refusal, an empty `-D`, a bad timeout, or another option.
+// Reads arguments from `first` on into `inputs`, with `-D`, `--comptime-timeout`, and `--comptime-host`.
+// False, printed, on refusal or an invalid option.
 private bool readInputs(ref Inputs inputs, int argc, char** argv, int first) {
 	for (int i = first; i < argc; ++i) {
 		const argument = fp.string.slice(argv[i]);
 		if (!fp.string.startsWith(argument, "-")) {
 			if (fp.dynarray.pushBack(inputs.paths, cast(const(char)*) argv[i])) continue;
 			cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory reading the arguments\n"); // failing either way
+			return false;
+		}
+		if (fp.string.startsWith(argument, "--comptime-host=")) {
+			if (doir.comptime.parseComptimeHost(argument[16 .. $], inputs.comptimeHost)) continue;
+			cast(void) fp.io.print(fp.io.Console.error, "doir: --comptime-host expects jit, mizu, or auto\n"); // failing either way
+			return false;
+		}
+		if (argument == "--comptime-host") {
+			if (++i < argc && doir.comptime.parseComptimeHost(fp.string.slice(argv[i]), inputs.comptimeHost)) continue;
+			cast(void) fp.io.print(fp.io.Console.error, "doir: --comptime-host expects jit, mizu, or auto\n"); // failing either way
 			return false;
 		}
 		if (argument == "--comptime-timeout") {
@@ -300,6 +321,7 @@ private int buildSingle(ref doir.query.QueryEngine engine, ref doir.core.strings
 	scope(exit) doir.build.free(build);
 	if (!doir.build.openCommitted(build, engine, strings, prelude, file, doir.build.Role.program, fp.dynarray.slice(inputs.defines))) return outOfMemory();
 	build.comptime.timeout = inputs.comptimeTimeout;
+	build.comptime.host = inputs.comptimeHost;
 	immutable outcome = doir.build.evaluate(build);
 	if (outcome == doir.build.Outcome.refused || !doir.build.report(build, manager)) return outOfMemory();
 	doir.build.Build*[1] one = [&build];
@@ -319,6 +341,7 @@ private int buildAll(size_t at, bool built, doir.build.Build*[] builds, const(ch
 		builds[at] = &build;
 		if (!doir.build.open(build, prelude, fp.string.slice(paths[at]), fp.string.slice(texts[at]), doir.build.Role.program, fp.dynarray.slice(inputs.defines), workers)) return outOfMemory();
 		build.comptime.timeout = inputs.comptimeTimeout;
+		build.comptime.host = inputs.comptimeHost;
 		immutable outcome = doir.build.evaluate(build);
 		if (outcome == doir.build.Outcome.refused || !doir.build.report(build, manager)) return outOfMemory();
 		return buildAll(at + 1, built && outcome == doir.build.Outcome.built, builds, paths, texts, inputs, writing, prelude, workers, manager);

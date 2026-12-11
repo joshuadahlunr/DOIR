@@ -27,6 +27,7 @@ static import doir.core.limits;
 static import doir.core.positions;
 static import doir.core.profile;
 static import doir.core.resolution;
+static import doir.core.std.memory;
 static import doir.core.strings;
 static import doir.core.types;
 static import ecrs.context;
@@ -262,19 +263,28 @@ private Folding foldCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	immutable callee = through(*store, call.callee);
 	auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, declaration);
 	char[256] pathBuffer;
-	if (pathBelowStd(evaluation, callee, pathBuffer) == "meta.entity_of" && inputs !is null && fp.dynarray.size(inputs.related) == 1) {
+	const stdName = pathBelowStd(evaluation, callee, pathBuffer);
+	if (stdName == "meta.entity_of" && inputs !is null && fp.dynarray.size(inputs.related) == 1) {
 		result = doir.core.components.semantics.Comptime([sourceEntityIn(*store, frame, inputs.related[0])], 0, doir.core.components.semantics.ComptimeKind.entity);
 		return Folding.folded;
 	}
+	immutable entityFirstArg = stdName == "attributes.has" || stdName == "attributes.mark" || stdName == "attributes.set" || stdName == "attributes.get" || stdName == "meta.types.field_pointer";
 	fp.dynarray.DynamicArray!(doir.core.components.semantics.Comptime) values;
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) sources;
 	scope(exit) fp.dynarray.free(values);
 	scope(exit) fp.dynarray.free(sources);
 	if (inputs !is null)
-		foreach (argEntity; fp.dynarray.slice(inputs.related)) {
-			auto value = valueIn(evaluation, frame, argEntity);
-			if (value.isNull) return Folding.pending;
-			if (!fp.dynarray.pushBack(values, value.get) || !fp.dynarray.pushBack(sources, sourceEntityIn(*store, frame, argEntity))) {
+		foreach (i, argEntity; fp.dynarray.slice(inputs.related)) {
+			immutable sourceEntity = sourceEntityIn(*store, frame, argEntity);
+			doir.core.components.semantics.Comptime chosen;
+			if (entityFirstArg && i == 0) {
+				chosen = doir.core.components.semantics.Comptime([sourceEntity], 0, doir.core.components.semantics.ComptimeKind.entity);
+			} else {
+				const value = valueIn(evaluation, frame, argEntity);
+				if (value.isNull) return Folding.pending;
+				chosen = value.get;
+			}
+			if (!fp.dynarray.pushBack(values, chosen) || !fp.dynarray.pushBack(sources, sourceEntity)) {
 				evaluation.refused = true;
 				return Folding.failed;
 			}
@@ -293,6 +303,17 @@ private Folding dispatch(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 		result = doir.core.components.semantics.Comptime([callee], 0, doir.core.components.semantics.ComptimeKind.none);
 		return Folding.folded;
 	}
+	if (doir.core.types.shapeOf(*evaluation.store, callee) == doir.core.types.Shape.aggregate) {
+		fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
+		scope(exit) fp.dynarray.free(fields);
+		if (!doir.core.types.fieldsOf(evaluation, callee, fields)) return Folding.failed;
+		immutable isUnion = (doir.core.types.flagsAt(evaluation, callee, doir.core.positions.end) & doir.core.components.ast.Flags.Union) != 0;
+		immutable expected = isUnion ? (fp.dynarray.size(fields) > 0 ? 1 : 0) : fp.dynarray.size(fields);
+		if (values.length == expected) {
+			result = doir.core.components.semantics.Comptime([declaration], 0, doir.core.components.semantics.ComptimeKind.entity);
+			return Folding.folded;
+		}
+	}
 	immutable lookup = hookOf(evaluation, callee);
 	if (lookup.hook !is null) {
 		final switch (lookup.hook(&evaluation, site, declaration, callee, values.ptr, values.length, &result)) {
@@ -303,9 +324,11 @@ private Folding dispatch(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	}
 	if (lookup.listed) return Folding.pending;
 	if (isHookedBuiltin(evaluation, callee)) return foldBuiltin(evaluation, site, declaration, callee, values, result);
-	immutable inlined = inline(evaluation, site, callee, values, sources, depth + 1, result);
+	immutable inlined = inline(evaluation, site, declaration, callee, values, sources, depth + 1, result);
 	// A body the core cannot fold runs whole on the comptime host, once per evaluation, not per nested call (C-Interpret).
 	if (inlined != Folding.pending || depth != 0 || evaluation.comptimeHook is null) return inlined;
+	if (evaluation.loweringRuntime && (calleeFlags(evaluation, declaration) & doir.core.components.ast.Flags.Inline) != 0)
+		return inlined;
 	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, callee)) return inlined;
 	final switch (evaluation.comptimeHook(&evaluation, site, declaration, callee, values.ptr, values.length, &result)) {
 		case doir.core.host.HookResult.done: return Folding.folded;
@@ -326,19 +349,55 @@ private void typeByDestination(ref doir.core.evaluation.Evaluation evaluation, e
 	}
 }
 
+// Captures remaining pack arguments into a `PackValue` entity bound to `parameter` (`F-Pack`, `IL-Pack`).
+private bool bindPackParameter(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId parameter, const(doir.core.components.semantics.Comptime)[] values, const(ecrs.registry.EntityId)[] sources, size_t start, ref Frame frame) {
+	immutable remaining = values.length - start;
+	if (remaining > doir.core.limits.maxPack) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "IL-Pack: pack has more elements than IL-Pack allows", "pass at most 256 elements to a variadic pack parameter");
+		return false;
+	}
+	immutable packEntity = doir.core.evaluation.createEntity(evaluation, site);
+	if (packEntity == ecrs.registry.invalidEntity) {
+		evaluation.refused = true;
+		return false;
+	}
+	doir.core.components.semantics.PackValue packValue;
+	foreach (i; start .. values.length) {
+		immutable source = i < sources.length ? sources[i] : ecrs.registry.invalidEntity;
+		if (!fp.dynarray.pushBack(packValue.items, doir.core.components.semantics.PackItem([source], values[i]))) {
+			fp.dynarray.free(packValue.items);
+			evaluation.refused = true;
+			return false;
+		}
+	}
+	if (!ecrs.context.setComponent!(doir.core.components.semantics.PackValue)(*evaluation.store, packEntity, packValue)
+		|| !fp.dynarray.pushBack(frame.bound, Bound(parameter, doir.core.components.semantics.Comptime([packEntity], 0, doir.core.components.semantics.ComptimeKind.entity), packEntity))) {
+		evaluation.refused = true;
+		return false;
+	}
+	return true;
+}
+
 // Binds `callee`'s explicit parameters to `values`, in order, in `frame`; false if they do not match.
-private bool bindParameters(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)[] values, const(ecrs.registry.EntityId)[] sources, ref Frame frame) {
+private bool bindParameters(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)[] values, const(ecrs.registry.EntityId)[] sources, ref Frame frame) {
 	auto store = evaluation.store;
 	auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, callee);
 	if (type is null) return false;
 	immutable functionType = through(*store, type.type);
 	if (doir.core.types.shapeOf(*store, functionType) != doir.core.types.Shape.function_) return false;
 	immutable deduced = doir.core.resolution.builtinNamed(evaluation, "deduced_type");
+	immutable packType = doir.core.resolution.builtinNamed(evaluation, "pack");
 	auto parameters = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(*store, functionType).related);
 	size_t next = 0;
 	foreach (parameter; parameters) {
 		auto written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
-		if (written !is null && through(*store, written.type) == deduced) continue;
+		immutable paramType = written is null ? ecrs.registry.invalidEntity : through(*store, written.type);
+		if (paramType == deduced) continue;
+		if (paramType == packType && packType != ecrs.registry.invalidEntity) {
+			if (!bindPackParameter(evaluation, site, parameter, values, sources, next, frame)) return false;
+			next = values.length;
+			continue;
+		}
 		if (next >= values.length) return false;
 		immutable source = next < sources.length ? sources[next] : ecrs.registry.invalidEntity;
 		if (!fp.dynarray.pushBack(frame.bound, Bound(parameter, values[next++], source))) {
@@ -346,14 +405,21 @@ private bool bindParameters(ref doir.core.evaluation.Evaluation evaluation, ecrs
 			return false;
 		}
 	}
-	// A deduced parameter is the type of the number a parameter it types is bound to (D-Deduce).
+	// A deduced parameter is the type of the argument bound to the parameter it types (D-Deduce).
 	foreach (parameter; parameters) {
 		auto written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
 		if (written is null || through(*store, written.type) != deduced) continue;
 		foreach (ref blockEntity; fp.dynarray.slice(frame.bound)) {
 			const typed = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, blockEntity.entity);
-			if (typed is null || typed.type != parameter || (blockEntity.value.kind != doir.core.components.semantics.ComptimeKind.integer && blockEntity.value.kind != doir.core.components.semantics.ComptimeKind.float_) || blockEntity.value.entity == ecrs.registry.invalidEntity) continue;
-			if (!fp.dynarray.pushBack(frame.bound, Bound(parameter, doir.core.components.semantics.Comptime([blockEntity.value.entity], 0, doir.core.components.semantics.ComptimeKind.entity)))) {
+			if (typed is null || typed.type != parameter) continue;
+			ecrs.registry.EntityId deducedType = ecrs.registry.invalidEntity;
+			if ((blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.integer || blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.float_ || blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.pointer) && blockEntity.value.entity != ecrs.registry.invalidEntity)
+				deducedType = blockEntity.value.entity;
+			else if (blockEntity.source != ecrs.registry.invalidEntity)
+				if (const sourceType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, blockEntity.source))
+					deducedType = through(*store, sourceType.type);
+			if (deducedType == ecrs.registry.invalidEntity) continue;
+			if (!fp.dynarray.pushBack(frame.bound, Bound(parameter, doir.core.components.semantics.Comptime([deducedType], 0, doir.core.components.semantics.ComptimeKind.entity)))) {
 				evaluation.refused = true;
 				return false;
 			}
@@ -415,7 +481,7 @@ private Folding runDeclarations(ref doir.core.evaluation.Evaluation evaluation, 
 
 // Inlines `callee`'s straight-line body with its parameters bound to `values`, folding each declaration in order until `std.return` (C-Inline).
 // bounded: `IL-Chain`, the depth it asserts
-private Folding inline(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)[] values, const(ecrs.registry.EntityId)[] sources, size_t depth, ref doir.core.components.semantics.Comptime result) {
+private Folding inline(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId callEntity, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)[] values, const(ecrs.registry.EntityId)[] sources, size_t depth, ref doir.core.components.semantics.Comptime result) {
 	auto store = evaluation.store;
 	auto body_ = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, callee);
 	if (body_ is null) return Folding.pending;
@@ -425,7 +491,18 @@ private Folding inline(ref doir.core.evaluation.Evaluation evaluation, ecrs.regi
 	}
 	Frame frame;
 	scope(exit) fp.dynarray.free(frame.bound);
-	if (!bindParameters(evaluation, callee, values, sources, frame)) return evaluation.refused ? Folding.failed : Folding.pending;
+	immutable priorDiagnostics = fp.dynarray.size(evaluation.diagnostics);
+	if (!bindParameters(evaluation, site, callee, values, sources, frame)) return (evaluation.refused || fp.dynarray.size(evaluation.diagnostics) > priorDiagnostics) ? Folding.failed : Folding.pending;
+	if (!fp.dynarray.pushBack(evaluation.inlinedCalls, callEntity)) {
+		evaluation.refused = true;
+		return Folding.failed;
+	}
+	auto memory = evaluation.activeComptimeMemory !is null ? evaluation.activeComptimeMemory : &evaluation.comptimeMemory;
+	doir.core.std.memory.enterFrame(*memory);
+	scope(exit) {
+		doir.core.std.memory.exitFrame(*memory);
+		cast(void) fp.dynarray.removeLast(evaluation.inlinedCalls, 1);
+	}
 	return runDeclarations(evaluation, site, fp.dynarray.slice(body_.related), "return", frame, depth, result);
 }
 

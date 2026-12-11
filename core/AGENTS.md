@@ -2,7 +2,7 @@
 
 DOIRcore (`doir-core`, modules `doir.core.*`) is the embeddable DOIR compiler: the builders, a one-shot parser, the semantics run once in lexical order, a native JIT for the machine it runs on, and `std` built in as native code.
 It is the core profile of `../doir.spec.md` (`P-Core`, `T-Intrinsic`, `L-Embed`); DOIR, the directory above, is the full profile built on it (`P-Full`).
-`../roadmap.md` Phases 4, 5, 8, 10 and 11 are its build plan, and `../doir.spec.md` is normative for it as for DOIR.
+`../roadmap.md` Phases 4, 5, 8, 10, 11 and 12 are its build plan, and `../doir.spec.md` is normative for it as for DOIR.
 Read `STYLE.md` before writing or reviewing code.
 
 ## Commands
@@ -14,6 +14,8 @@ Read `STYLE.md` before writing or reviewing code.
 | Layering, naming, style | `python3 tools/lint.py` |
 | Generated host names | `python3 tools/gen_host.py --check` |
 | Machine primitives | `python3 tests/primitives.py` |
+| Core `std` & live `std.os` suite | `dub build --config=std-suite --compiler=ldc2 && bin/doir-core-std-suite` |
+| Native vs emulated float parity | `python3 tests/float_parity.py` |
 | Core conformance | `dub build --config=check --compiler=ldc2 && uv run ../tests/conformance.py --checker bin/doir-core --profile core` |
 | Coverage | `python3 tools/coverage.py` |
 | wasm32-wasi (single-threaded) | `python3 tools/wasi.py --node --single-threaded` |

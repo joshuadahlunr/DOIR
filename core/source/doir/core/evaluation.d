@@ -26,6 +26,7 @@ static import doir.core.host;
 static import doir.core.limits;
 static import doir.core.positions;
 static import doir.core.profile;
+static import doir.core.std.memory;
 static import doir.core.strings;
 static import ecrs.context;
 static import ecrs.registry;
@@ -159,6 +160,12 @@ struct CachedLayout {
 	bool valid; /// Whether this slot holds a computed layout.
 }
 
+/// Named attribute identifier entry created by `std.attributes.id_of_name` (`AT-Id`).
+struct NamedAttributeId {
+	doir.core.strings.StringId name; /// Interned attribute name.
+	ulong id; /// Assigned unique positive attribute id.
+}
+
 /// The evaluation of a store's declarations.
 /// `strings` names declarations in messages, and `positions` orders a cycle's report from its lexically first member; either may be null, which describes entities by id and orders them by id.
 struct Evaluation {
@@ -186,6 +193,7 @@ struct Evaluation {
 	doir.core.host.Hook builtinHook = null; /// Folds a bodyless `compiler` builtin the core does not, such as the full profile's output builtins (`H-Boot`); null folds none.
 	void* builtinContext = null; /// What `builtinHook` works on, borrowed from whoever set it.
 	doir.core.host.Hook comptimeHook = null; /// Runs a call of a function whose body the core cannot fold, on a comptime host (`C-Interpret`, `roadmap.md` Phase 7d); null leaves it pending.
+	void* comptimeContext = null; /// Borrowed context forwarded to `comptimeHook`, or null.
 	WriteLog* writes = null; /// Where the components written go, or null when the core owns what it writes.
 	DemandHook demandHook = null; /// Evaluates another declaration on demand in place of the core, or null.
 	CreateHook createHook = null; /// Creates the entities the core makes, or null to add them to the store.
@@ -194,6 +202,12 @@ struct Evaluation {
 	void* typeContext = null; /// What `typeHook` works on, borrowed.
 	ecrs.registry.EntityId logOwner = ecrs.registry.invalidEntity; /// The owner of the effect-log entries written, in place of the declaration that writes them, or `invalidEntity`.
 	bool disableLoweringProvenance = false; /// When true (`compiler.disable_lowering_provenance()`), lowering skips `LoweredFrom` components and releases detached lowered IR after encoding.
+	fp.dynarray.DynamicArray!NamedAttributeId namedAttributeIds; /// Unique ids assigned by `std.attributes.id_of_name`; owned.
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) inlinedCalls; /// Stack of call entities currently being inlined (`meta.call_being_inlined`); owned.
+	ulong nextAttributeId = 2; /// Next free auto-assigned attribute id (1 is reserved for `std.meta.source_location.location`).
+	doir.core.std.memory.ComptimeMemory comptimeMemory; /// Checked comptime memory shared across folding and comptime host execution; owned.
+	doir.core.std.memory.ComptimeMemory* activeComptimeMemory = null; /// Borrowed override when a comptime runner supplies a scoped `ComptimeMemory`, or null to use `comptimeMemory`.
+	bool loweringRuntime = false; /// True while lowering runtime code, so `std.is_comptime_evaluation` returns false (`C-Stage`).
 }
 
 /// Frees what `evaluation` owns, its diagnostics included.
@@ -217,6 +231,9 @@ void free(ref Evaluation evaluation) {
 	fp.dynarray.free(evaluation.states);
 	fp.dynarray.free(evaluation.layouts);
 	fp.dynarray.free(evaluation.diagnostics);
+	fp.dynarray.free(evaluation.namedAttributeIds);
+	fp.dynarray.free(evaluation.inlinedCalls);
+	doir.core.std.memory.free(evaluation.comptimeMemory);
 }
 
 /// Returns the cached `StringId` of `"self"` in `evaluation.strings`, or `doir.core.strings.unnamed` if not interned.

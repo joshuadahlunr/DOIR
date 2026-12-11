@@ -16,11 +16,11 @@
 		},
 		"bc-threads": {
 			"repository": "git+https://github.com/doir-lang/bc-threads.git",
-			"version": "6968d7453928cb66a5447ee31ab6e2628228af7a"
+			"version": "315d348f5dab4775b6c73b2a1043bfca304842cc"
 		},
 		"libfp": {
 			"repository": "git+https://github.com/doir-lang/libfp.git",
-			"version": "43a62dc75c3be71cb3ba162bf55d12da8b2aa5e7"
+			"version": "b95ee8f2b8a441df3a42c5e525565dcc4c9bbdf8"
 		},
 		"libdiagnose": {
 			"repository": "git+https://github.com/doir-lang/libdiagnose.git",
@@ -76,11 +76,20 @@
 			"name": "check",
 			"targetType": "executable",
 			"mainSourceFile": "tests/check.d",
+			"dependencies": {
+				"mizu": {
+					"path": "../mizu"
+				}
+			},
 			"sourcePaths": [
-				"source"
+				"source",
+				"backends/x64/source",
+				"backends/mizu/source"
 			],
 			"importPaths": [
 				"source",
+				"backends/x64/source",
+				"backends/mizu/source",
 				"tests"
 			],
 			"targetPath": "bin",
@@ -99,6 +108,29 @@
 			],
 			"targetPath": "bin",
 			"targetName": "doir-core-primitives"
+		},
+		{
+			"name": "std-suite",
+			"targetType": "executable",
+			"mainSourceFile": "tests/std_suite.d",
+			"dependencies": {
+				"mizu": {
+					"path": "../mizu"
+				}
+			},
+			"sourcePaths": [
+				"source",
+				"backends/x64/source",
+				"backends/mizu/source"
+			],
+			"importPaths": [
+				"source",
+				"backends/x64/source",
+				"backends/mizu/source",
+				"tests"
+			],
+			"targetPath": "bin",
+			"targetName": "doir-core-std-suite"
 		}
 	],
 	"subConfigurations": {

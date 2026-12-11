@@ -55,6 +55,7 @@ enum ComptimeKind : ubyte {
 	bytes, /// A string literal, its interned bytes' `doir.core.strings.StringId` in `bits`.
 	float_, /// A float, its `double`'s bits in `bits`.
 	staticPointer, /// A static pointer targeting a `StaticSlot` or `SectionPointer` `entity`, with byte offset in `bits`.
+	pointer, /// A live comptime memory pointer whose host address is in `bits` and pointer type is in `entity` (`MEM-Comptime`).
 }
 
 /// A comptime value: what a folded declaration is (`C-Call`), and what a host hook takes and gives (`H-Services`).
@@ -65,10 +66,23 @@ struct Comptime {
 	ComptimeKind kind; /// Which it is.
 }
 
+/// One captured argument inside a `PackValue`, pairing its source binding entity with its folded comptime value (`F-Pack`, `F-Access`).
+struct PackItem {
+	mixin ecrs.relation.Relates!"source";
+	Comptime value; /// Folded comptime value of this pack element.
+}
+
+/// Captured elements of a variadic `pack` parameter bound during comptime folding (`F-Pack`, `F-Access`).
+struct PackValue {
+	mixin ecrs.relation.RelatesEach!PackItem;
+}
+
 @system unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
 	static assert(ecrs.registry.hasRemapEntities!NameIndex, "NameIndex must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!PastedFrom, "PastedFrom must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!Pasted, "Pasted must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!MadeFor, "MadeFor must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!Comptime, "Comptime must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!PackItem, "PackItem must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!PackValue, "PackValue must have remapEntities");
 }

@@ -13,6 +13,7 @@ static import diagnose;
 static import doir.core.components.ast;
 static import doir.core.components.lowering;
 static import doir.core.components.semantics;
+static import doir.core.components.types;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
@@ -22,12 +23,16 @@ static import doir.core.lowering;
 static import doir.core.primitives;
 static import doir.core.profile;
 static import doir.core.regalloc;
+static import doir.core.std.memory;
+static import doir.core.std.numbers;
+static import doir.core.std.os;
 static import doir.core.strings;
 static import doir.core.types;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
 static import fp.dynarray;
+static import fp.lifecycle;
 static import fp.pointer;
 static import fp.string;
 static import mizu.instructions.core;
@@ -52,9 +57,9 @@ alias LazyCompileCallback = bool function(void* context, size_t slot) @nogc noth
 alias HostHookCallback = ulong function(void* context, const(char)[] path, ulong firstArg, ulong secondArg, ref bool failed) @nogc nothrow;
 
 /// Callback invoked by `doirHostHook` for general multi-argument `compiler.*` and `HostServices` statements during comptime Mizu execution (`C-Interpret`, `H-Hook`).
-alias StatementHookCallback = bool function(void* context, ecrs.registry.EntityId statement, const(ulong)* argBits, size_t argCount, ref ulong resultBits, ref bool isPending) @nogc nothrow;
+alias StatementHookCallback = doir.core.jit.StatementHookCallback;
 
-/// Maximum arguments captured inline in one `HookSpec` for `StatementHookCallback`.
+/// Maximum arguments captured inline in one `HookSpec` for `StatementHookCallback` or `std.os` dispatch.
 enum size_t maxHookArguments = 8;
 
 /// Operand source category stored in `HookSpec.argKinds`.
@@ -86,11 +91,36 @@ struct PrimitiveSpec {
 	PrimitiveKind kind = PrimitiveKind.evaluate; /// Kind of primitive action.
 }
 
+/// Category of one checked comptime memory instruction stored in `MizuRuntime.memSpecs`.
+enum MemOpKind : ubyte {
+	enterFrame, /// Enters a comptime stack frame (`MEM-Stack`).
+	exitFrame, /// Exits and retires the current comptime stack frame (`MEM-Stack`).
+	stackAlloc, /// Allocates a fixed-size stack slot in `ComptimeMemory`.
+	stackPush, /// Pushes a dynamic stack slot in `ComptimeMemory`.
+	stackPop, /// Pops bytes from the comptime dynamic stack.
+	stackTop, /// Returns the current comptime stack top pointer.
+	stackLoad, /// Checked scalar load relative to comptime stack top.
+	stackStore, /// Checked scalar store relative to comptime stack top.
+	ptrLoad, /// Checked scalar load from a pointer in `ComptimeMemory`.
+	ptrStore, /// Checked scalar store to a pointer in `ComptimeMemory`.
+	ptrDiff, /// Checked same-region pointer difference.
+	ptrLoadField, /// Checked aggregate bit-field load.
+	ptrStoreField, /// Checked aggregate bit-field store.
+}
+
+/// Side-table descriptor executed by `doirComptimeMem`.
+struct MemSpec {
+	ulong firstParam = 0; /// Allocation byte size, bit width (`1` for `u1`), or bit offset for field ops.
+	ulong secondParam = 0; /// Alignment bytes, scalar byte width, or field bit width.
+	MemOpKind kind = MemOpKind.enterFrame; /// Kind of checked comptime memory operation.
+}
+
 /// Category of one runtime host hook stored in `MizuRuntime.hooks`.
 enum HookKind : ubyte {
 	assertHook, /// Runtime `std.diagnostics.assert(cond, message)` check.
 	customHook, /// Delegated to `MizuRuntime.hostCallback`.
 	statementHook, /// Delegated to `MizuRuntime.statementCallback` with up to `maxHookArguments` live operands.
+	osCall, /// Dispatched portably through `doir.core.std.os.callOsSymbol`.
 }
 
 /// Immutable side-table descriptor executed by `doirHostHook`.
@@ -98,11 +128,19 @@ struct HookSpec {
 	mixin ecrs.relation.Relates!"statement";
 	const(char)[] path; /// Hook path below `std` or `compiler`.
 	const(char)[] message; /// Comptime message string (e.g. for `diagnostics.assert`).
+	char[96] osName = 0; /// Owned `std.os.*` symbol name for `HookKind.osCall`.
+	ubyte osNameLen = 0; /// Active length of `osName`.
 	HookKind kind = HookKind.customHook; /// Hook dispatch category.
-	ubyte argCount = 0; /// Active argument slots in `argKinds`/`argLocs`/`argConsts` for `statementHook`.
+	ubyte argCount = 0; /// Active argument slots in `argKinds`/`argLocs`/`argConsts` for `statementHook` or `osCall`.
 	HookArgKind[maxHookArguments] argKinds; /// Source location kind for each argument.
 	uint[maxHookArguments] argLocs; /// Register index or stack spill offset for each argument.
 	ulong[maxHookArguments] argConsts; /// Constant bit pattern for `HookArgKind.constant` arguments.
+}
+
+private struct StaticBacking {
+	ecrs.registry.EntityId entity = ecrs.registry.invalidEntity;
+	ubyte* data = null;
+	size_t sizeBytes = 0;
 }
 
 /// Compiled Mizu bytecode buffer for one lowered function.
@@ -115,18 +153,24 @@ struct MizuFunction {
 struct MizuRuntime {
 	fp.dynarray.DynamicArray!(mizu.opcode.Opcode*) slots; /// Mutable slot table mapping function slot indices to entry `Opcode*` (null if lazy).
 	fp.dynarray.DynamicArray!PrimitiveSpec primitives; /// Primitive operation descriptors referenced by `doirPrimitive`.
-	fp.dynarray.DynamicArray!HookSpec hooks; /// Host hook descriptors referenced by `doirHostHook`.
+	fp.dynarray.DynamicArray!HookSpec hooks; /// Host hook and `std.os` descriptors referenced by `doirHostHook`.
+	fp.dynarray.DynamicArray!MemSpec memSpecs; /// Checked comptime memory descriptors referenced by `doirComptimeMem`.
+	fp.dynarray.DynamicArray!StaticBacking staticBackings; /// Runtime-mode backing buffers for `std.static` slots.
 	LazyCompileCallback compileCallback = null; /// Invoked on first call to a null slot.
 	void* compileContext = null; /// Opaque pointer forwarded to `compileCallback`.
 	HostHookCallback hostCallback = null; /// Invoked for non-assert runtime host hooks.
 	void* hostContext = null; /// Opaque pointer forwarded to `hostCallback`.
 	StatementHookCallback statementCallback = null; /// Invoked for `statementHook` descriptors during comptime runs.
 	void* statementContext = null; /// Opaque pointer forwarded to `statementCallback`.
+	doir.core.std.memory.ComptimeMemory* comptimeMemory = null; /// Checked comptime memory active when `comptimeMode` is true.
+	doir.core.std.os.OsTable* osTable = null; /// Active `std.os` dispatch table, or null for the live host OS.
 	const(char)[] failureMessage; /// Trap or assertion failure message from the most recent execution.
 	ulong deadline = 0; /// Optional Mizu deadline counter (`0` disables deadline checks).
 	mizu.opcode.TrapCode lastTrapCode = mizu.opcode.TrapCode.none; /// VM trap code from the most recent execution.
+	doir.core.jit.TrapCode trapCode = doir.core.jit.TrapCode.none; /// Structured JIT trap reason from the most recent execution.
 	bool failed = false; /// True if the most recent execution trapped or failed an assertion.
 	bool hookPending = false; /// True if `statementCallback` stopped execution with a pending result.
+	bool comptimeMode = false; /// True to enable checked comptime memory and trapped `std.os.process.exit`.
 }
 
 /// Frees the instruction buffer owned by `compiled` and resets it to empty.
@@ -156,10 +200,14 @@ void free(ref MizuFunction compiled) {
 /// free(runtime);
 /// assert(!runtime.failed);
 /// ---
-void free(ref MizuRuntime runtime) {
+void free(ref MizuRuntime runtime) @trusted {
 	fp.dynarray.free(runtime.slots);
 	fp.dynarray.free(runtime.primitives);
 	fp.dynarray.free(runtime.hooks);
+	fp.dynarray.free(runtime.memSpecs);
+	foreach (ref backing; fp.dynarray.slice(runtime.staticBackings))
+		if (backing.data !is null) doir.core.std.memory.runtimeFree(backing.data);
+	fp.dynarray.free(runtime.staticBackings);
 	runtime = MizuRuntime.init;
 }
 
@@ -187,8 +235,58 @@ private enum mizu.opcode.Register scratchB = mizu.opcode.Registers.t(17);
 private enum mizu.opcode.Register scratchC = mizu.opcode.Registers.t(18);
 private enum mizu.opcode.Register runtimeReg = mizu.opcode.Registers.t(19);
 
-private pragma(LDC_intrinsic, "llvm.sqrt.f32") float llvmSqrtF32(float value) @nogc nothrow;
-private pragma(LDC_intrinsic, "llvm.sqrt.f64") double llvmSqrtF64(double value) @nogc nothrow;
+private doir.core.jit.TrapCode trapForMemoryFault(doir.core.std.memory.MemoryFault fault) {
+	return fault == doir.core.std.memory.MemoryFault.outOfMemory ? doir.core.jit.TrapCode.outOfMemory : doir.core.jit.TrapCode.memoryFault;
+}
+
+private doir.core.jit.TrapCode mapMizuTrap(mizu.opcode.TrapCode code) {
+	switch (code) {
+		case mizu.opcode.TrapCode.none: return doir.core.jit.TrapCode.none;
+		case mizu.opcode.TrapCode.timedOut: return doir.core.jit.TrapCode.timeout;
+		case mizu.opcode.TrapCode.stackOverflow: return doir.core.jit.TrapCode.outOfMemory;
+		case mizu.opcode.TrapCode.divisionByZero: return doir.core.jit.TrapCode.undefinedOperation;
+		case mizu.opcode.TrapCode.signedOverflow: return doir.core.jit.TrapCode.signedOverflow;
+		default: return doir.core.jit.TrapCode.invalidCall;
+	}
+}
+
+/// Executes a checked `ComptimeMemory` operation indexed by `immediate` on operands in `t16`/`t17`, writing any result to `out_`.
+///
+/// Params:
+///   programCounter = Current opcode pointer.
+///   registers = Mizu register file.
+///   environment = Mizu execution environment.
+///   stackPointer = Current Mizu stack pointer.
+///
+/// Returns: Whatever the halted or trapped VM returns.
+///
+/// Examples:
+/// ---
+/// assert(&doirComptimeMem !is null);
+/// ---
+extern(C) void* doirComptimeMem(mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment, ubyte* stackPointer) @trusted {
+	assert(mizu.opcode.registersValid!("out_")(*programCounter), "register index out of range");
+
+	auto runtime = cast(MizuRuntime*) cast(size_t) registers[runtimeReg];
+	immutable index = mizu.opcode.immediate(*programCounter);
+	if (runtime is null || runtime.comptimeMemory is null || index >= fp.dynarray.size(runtime.memSpecs)) {
+		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, "Mizu comptime memory descriptor out of range");
+		return mizu.opcode.trapHalt(programCounter, registers, environment, stackPointer);
+	}
+	immutable spec = runtime.memSpecs[index];
+	ulong resultBits;
+	resultBits = 0;
+	if (!runComptimeMemSpec(*runtime.comptimeMemory, spec, registers[scratchA], registers[scratchB], resultBits)) {
+		runtime.failed = true;
+		runtime.trapCode = trapForMemoryFault(runtime.comptimeMemory.lastFault);
+		runtime.failureMessage = runtime.comptimeMemory.faultDetail.length != 0 ? runtime.comptimeMemory.faultDetail : "MEM-Access: comptime memory violation";
+		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, runtime.failureMessage);
+		return mizu.opcode.trapHalt(programCounter, registers, environment, stackPointer);
+	}
+	if (programCounter.out_ != mizu.opcode.Registers.zero)
+		registers[programCounter.out_] = resultBits;
+	mixin(mizu.opcode.nextInstruction);
+}
 
 /// Computes the host pointer address of `stackPointer + immediate` and writes it to `out_`.
 ///
@@ -278,6 +376,7 @@ extern(C) void* doirPrimitive(mizu.opcode.Opcode* programCounter, ulong* registe
 	immutable answer = runPrimitiveSpec(spec, registers[scratchA], registers[scratchB]);
 	if (answer.status != doir.core.primitives.Status.defined) {
 		runtime.failed = true;
+		runtime.trapCode = doir.core.jit.TrapCode.undefinedOperation;
 		runtime.failureMessage = answer.status == doir.core.primitives.Status.undefined ? "undefined primitive operation at runtime" : "unsupported primitive operation at runtime";
 		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.divisionByZero, runtime.failureMessage);
 		return mizu.opcode.trapHalt(programCounter, registers, environment, stackPointer);
@@ -311,7 +410,7 @@ extern(C) void* doirHostHook(mizu.opcode.Opcode* programCounter, ulong* register
 		return mizu.opcode.trapHalt(programCounter, registers, environment, stackPointer);
 	}
 	const hook = runtime.hooks[index];
-	if (hook.kind == HookKind.statementHook) {
+	if (hook.kind == HookKind.statementHook || hook.kind == HookKind.osCall) {
 		ulong[maxHookArguments] argBits;
 		foreach (i; 0 .. hook.argCount) {
 			final switch (hook.argKinds[i]) {
@@ -328,12 +427,20 @@ extern(C) void* doirHostHook(mizu.opcode.Opcode* programCounter, ulong* register
 		}
 		ulong resultBits;
 		resultBits = 0;
-		bool isPending;
-		isPending = false;
+		if (hook.kind == HookKind.osCall) {
+			if (!dispatchOsHook(*runtime, hook, argBits[0 .. hook.argCount], resultBits)) {
+				mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, runtime.failureMessage);
+				return mizu.opcode.trapHalt(programCounter, registers, environment, stackPointer);
+			}
+			if (programCounter.out_ != mizu.opcode.Registers.zero) registers[programCounter.out_] = resultBits;
+			mixin(mizu.opcode.nextInstruction);
+		}
+		bool isPending = false;
 		if (runtime.statementCallback is null
-			|| !runtime.statementCallback(runtime.statementContext, hook.statement, argBits.ptr, hook.argCount, resultBits, isPending)) {
+			|| !runtime.statementCallback(runtime.statementContext, hook.statement, argBits.ptr, hook.argCount, &resultBits, &isPending)) {
 			runtime.hookPending = isPending;
 			runtime.failed = !isPending;
+			runtime.trapCode = isPending ? doir.core.jit.TrapCode.hookPending : doir.core.jit.TrapCode.hookFailed;
 			return null;
 		}
 		if (programCounter.out_ != mizu.opcode.Registers.zero) registers[programCounter.out_] = resultBits;
@@ -342,6 +449,7 @@ extern(C) void* doirHostHook(mizu.opcode.Opcode* programCounter, ulong* register
 	if (hook.kind == HookKind.assertHook) {
 		if ((registers[scratchA] & 1) == 0) {
 			runtime.failed = true;
+			runtime.trapCode = doir.core.jit.TrapCode.assertion;
 			runtime.failureMessage = hook.message.length != 0 ? hook.message : "runtime assertion failed";
 			mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, runtime.failureMessage);
 			return mizu.opcode.trapHalt(programCounter, registers, environment, stackPointer);
@@ -355,6 +463,7 @@ extern(C) void* doirHostHook(mizu.opcode.Opcode* programCounter, ulong* register
 		resultBits = runtime.hostCallback(runtime.hostContext, hook.path, registers[scratchA], registers[scratchB], hookFailed);
 	if (hookFailed) {
 		runtime.failed = true;
+		runtime.trapCode = doir.core.jit.TrapCode.hookFailed;
 		runtime.failureMessage = "runtime host hook failed";
 		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, runtime.failureMessage);
 		return mizu.opcode.trapHalt(programCounter, registers, environment, stackPointer);
@@ -457,11 +566,22 @@ bool executeSlot(ref MizuRuntime runtime, size_t slot, const(ulong)[] arguments,
 	runtime.failed = false;
 	runtime.hookPending = false;
 	runtime.lastTrapCode = mizu.opcode.TrapCode.none;
+	runtime.trapCode = doir.core.jit.TrapCode.none;
 	runtime.failureMessage = null;
 	if (arguments.length > 16 || slot >= fp.dynarray.size(runtime.slots)) {
 		runtime.failed = true;
+		runtime.trapCode = doir.core.jit.TrapCode.invalidCall;
 		runtime.failureMessage = "Mizu call arguments or slot out of range";
 		return false;
+	}
+	immutable savedDepth = runtime.comptimeMemory !is null ? runtime.comptimeMemory.currentFrame : 0;
+	auto previousOs = doir.core.std.os.pushOsTable(runtime.osTable);
+	scope(exit) {
+		doir.core.std.os.popOsTable(previousOs);
+		if (runtime.comptimeMemory !is null) {
+			while (runtime.comptimeMemory.currentFrame > savedDepth)
+				doir.core.std.memory.exitFrame(*runtime.comptimeMemory);
+		}
 	}
 	mizu.opcode.Opcode[2] trampoline = [
 		mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirIndirectCall), cast(uint) slot),
@@ -478,6 +598,8 @@ bool executeSlot(ref MizuRuntime runtime, size_t slot, const(ulong)[] arguments,
 	runtime.lastTrapCode = environment.trap.code;
 	if (runtime.hookPending || runtime.failed || environment.trap.code != mizu.opcode.TrapCode.none) {
 		if (!runtime.hookPending) runtime.failed = true;
+		if (runtime.trapCode == doir.core.jit.TrapCode.none)
+			runtime.trapCode = mapMizuTrap(environment.trap.code);
 		if (runtime.failureMessage.length == 0) runtime.failureMessage = environment.trap.message;
 		return false;
 	}
@@ -510,9 +632,9 @@ version(DoirJitDynamicPlugin) {
 	///
 	/// Examples:
 	/// ---
-	/// version(DoirJitDynamicPlugin) assert(doir_jit_backend_v1() is mizuBackendPlugin());
+	/// version(DoirJitDynamicPlugin) assert(doir_jit_backend_v2() is mizuBackendPlugin());
 	/// ---
-	export extern(C) const(doir.core.jit.JitBackendPlugin)* doir_jit_backend_v1() {
+	export extern(C) const(doir.core.jit.JitBackendPlugin)* doir_jit_backend_v2() {
 		return &mizuPluginVtable;
 	}
 }
@@ -625,6 +747,22 @@ private extern(C) const(char)* mizuPluginLastFailure(const(void)* raw, size_t* l
 	return state.runtime.failureMessage.ptr;
 }
 
+private extern(C) void mizuPluginConfigureComptime(void* raw, doir.core.jit.JitComptimeConfig* config) @trusted {
+	auto state = cast(MizuPluginState*) raw;
+	if (state is null || config is null) return;
+	state.runtime.deadline = config.deadlineNs;
+	state.runtime.comptimeMemory = config.comptimeMemory;
+	state.runtime.osTable = config.osTable;
+	state.runtime.statementCallback = config.statementCallback;
+	state.runtime.statementContext = config.statementContext;
+	state.runtime.comptimeMode = config.comptimeMode;
+}
+
+private extern(C) doir.core.jit.TrapCode mizuPluginLastTrapCode(const(void)* raw) @trusted {
+	const state = cast(const(MizuPluginState)*) raw;
+	return state is null ? doir.core.jit.TrapCode.none : state.runtime.trapCode;
+}
+
 private static immutable doir.core.jit.JitBackendPlugin mizuPluginVtable = doir.core.jit.JitBackendPlugin(
 	doir.core.jit.jitBackendAbiVersion,
 	"mizu",
@@ -638,6 +776,8 @@ private static immutable doir.core.jit.JitBackendPlugin mizuPluginVtable = doir.
 	&mizuPluginCallSlot,
 	null,
 	&mizuPluginLastFailure,
+	&mizuPluginConfigureComptime,
+	&mizuPluginLastTrapCode,
 );
 
 
@@ -645,6 +785,120 @@ private static immutable doir.core.jit.JitBackendPlugin mizuPluginVtable = doir.
 
 private void catchTrapHandler(ref mizu.opcode.RegistersAndStack, mizu.opcode.Trap) {
 	// Keeps traps non-fatal so `executeSlot` can return `false` cleanly.
+}
+
+private bool dispatchOsHook(ref MizuRuntime runtime, ref const HookSpec hook, const(ulong)[] argBits, ref ulong resultBits) @trusted {
+	const name = hook.osName[0 .. hook.osNameLen];
+	if (runtime.comptimeMode && runtime.comptimeMemory !is null && fp.string.startsWith(name, "std.os.heap."))
+		doir.core.std.memory.resetFault(*runtime.comptimeMemory);
+	if (!doir.core.std.os.callOsSymbol(runtime.osTable, name, argBits, resultBits)) {
+		runtime.failed = true;
+		runtime.trapCode = doir.core.jit.TrapCode.invalidCall;
+		runtime.failureMessage = "Mizu: unknown std.os primitive";
+		return false;
+	}
+	if (runtime.comptimeMode && name == "std.os.process.exit") {
+		runtime.failed = true;
+		runtime.trapCode = doir.core.jit.TrapCode.exitCalled;
+		runtime.failureMessage = "std.os.process.exit called during comptime evaluation";
+		return false;
+	}
+	if (runtime.comptimeMode && runtime.comptimeMemory !is null && fp.string.startsWith(name, "std.os.heap.")
+		&& runtime.comptimeMemory.lastFault != doir.core.std.memory.MemoryFault.none) {
+		runtime.failed = true;
+		runtime.trapCode = trapForMemoryFault(runtime.comptimeMemory.lastFault);
+		runtime.failureMessage = runtime.comptimeMemory.faultDetail.length != 0 ? runtime.comptimeMemory.faultDetail : "MEM-Heap: comptime heap fault";
+		return false;
+	}
+	return true;
+}
+
+private bool runComptimeMemSpec(ref doir.core.std.memory.ComptimeMemory memory, ref const MemSpec spec, ulong firstVal, ulong secondVal, ref ulong resultBits) @trusted {
+	doir.core.std.memory.resetFault(memory);
+	final switch (spec.kind) {
+		case MemOpKind.enterFrame:
+			doir.core.std.memory.enterFrame(memory);
+			return true;
+		case MemOpKind.exitFrame:
+			doir.core.std.memory.exitFrame(memory);
+			return true;
+		case MemOpKind.stackAlloc:
+			ubyte* slot = doir.core.std.memory.stackAllocate(memory, cast(size_t) spec.firstParam, cast(size_t) spec.secondParam);
+			if (slot is null) return false;
+			resultBits = cast(ulong) cast(size_t) slot;
+			return true;
+		case MemOpKind.stackPush:
+			ubyte* slot = doir.core.std.memory.stackPush(memory, cast(size_t) firstVal, cast(size_t) secondVal);
+			if (slot is null) return false;
+			resultBits = cast(ulong) cast(size_t) slot;
+			return true;
+		case MemOpKind.stackPop:
+			ubyte* top = doir.core.std.memory.stackPop(memory, cast(size_t) firstVal);
+			if (memory.lastFault != doir.core.std.memory.MemoryFault.none) return false;
+			resultBits = cast(ulong) cast(size_t) top;
+			return true;
+		case MemOpKind.stackTop:
+			resultBits = cast(ulong) cast(size_t) doir.core.std.memory.stackTop(memory);
+			return true;
+		case MemOpKind.stackLoad:
+			const top = doir.core.std.memory.stackTop(memory);
+			const target = top is null ? null : top + cast(size_t) firstVal;
+			if (!doir.core.std.memory.checkedLoadScalar(memory, target, cast(size_t) spec.secondParam, resultBits)) return false;
+			if (spec.firstParam == 1) resultBits &= 1;
+			return true;
+		case MemOpKind.stackStore:
+			ubyte* target = doir.core.std.memory.stackTop(memory);
+			if (target !is null) target += cast(size_t) secondVal;
+			if (!doir.core.std.memory.checkedStoreScalar(memory, target, cast(size_t) spec.secondParam, firstVal)) return false;
+			resultBits = firstVal;
+			return true;
+		case MemOpKind.ptrLoad:
+			if (!doir.core.std.memory.checkedLoadScalar(memory, cast(const(ubyte)*) cast(size_t) firstVal, cast(size_t) spec.secondParam, resultBits)) return false;
+			if (spec.firstParam == 1) resultBits &= 1;
+			return true;
+		case MemOpKind.ptrStore:
+			if (!doir.core.std.memory.checkedStoreScalar(memory, cast(ubyte*) cast(size_t) firstVal, cast(size_t) spec.secondParam, secondVal)) return false;
+			resultBits = secondVal;
+			return true;
+		case MemOpKind.ptrDiff:
+			ptrdiff_t diff;
+			diff = 0;
+			if (!doir.core.std.memory.checkedDifference(memory, cast(const(ubyte)*) cast(size_t) firstVal, cast(const(ubyte)*) cast(size_t) secondVal, diff)) return false;
+			resultBits = cast(ulong) diff;
+			return true;
+		case MemOpKind.ptrLoadField:
+			return runComptimeFieldLoad(memory, cast(const(ubyte)*) cast(size_t) firstVal, spec.firstParam, spec.secondParam, resultBits);
+		case MemOpKind.ptrStoreField:
+			return runComptimeFieldStore(memory, cast(ubyte*) cast(size_t) firstVal, spec.firstParam, spec.secondParam, secondVal, resultBits);
+	}
+}
+
+private bool runComptimeFieldLoad(ref doir.core.std.memory.ComptimeMemory memory, const(ubyte)* base, ulong bitOffset, ulong bitWidth, ref ulong resultBits) @trusted {
+	immutable byteStart = cast(size_t) (bitOffset / 8);
+	immutable bitShift = cast(size_t) (bitOffset % 8);
+	immutable spanBytes = cast(size_t) ((bitShift + bitWidth + 7) / 8);
+	ulong raw;
+	raw = 0;
+	if (!doir.core.std.memory.checkedLoadScalar(memory, base + byteStart, spanBytes, raw)) return false;
+	immutable mask = bitWidth >= 64 ? ulong.max : (1UL << bitWidth) - 1;
+	resultBits = (raw >> bitShift) & mask;
+	return true;
+}
+
+private bool runComptimeFieldStore(ref doir.core.std.memory.ComptimeMemory memory, ubyte* base, ulong bitOffset, ulong bitWidth, ulong valueBits, ref ulong resultBits) @trusted {
+	immutable byteStart = cast(size_t) (bitOffset / 8);
+	immutable bitShift = cast(size_t) (bitOffset % 8);
+	immutable spanBytes = cast(size_t) ((bitShift + bitWidth + 7) / 8);
+	ubyte* target = base + byteStart;
+	ulong current;
+	current = 0;
+	if (bitShift != 0 || bitWidth % 8 != 0)
+		if (!doir.core.std.memory.checkedLoadScalar(memory, target, spanBytes, current)) return false;
+	immutable mask = bitWidth >= 64 ? ulong.max : (1UL << bitWidth) - 1;
+	immutable updated = (current & ~(mask << bitShift)) | ((valueBits & mask) << bitShift);
+	if (!doir.core.std.memory.checkedStoreScalar(memory, target, spanBytes, updated)) return false;
+	resultBits = valueBits & mask;
+	return true;
 }
 
 private doir.core.primitives.Answer runPrimitiveSpec(ref const PrimitiveSpec spec, ulong leftBits, ulong rightBits) @trusted {
@@ -656,59 +910,19 @@ private doir.core.primitives.Answer runPrimitiveSpec(ref const PrimitiveSpec spe
 		case PrimitiveKind.wouldOverflow:
 			return doir.core.primitives.wouldOverflow(spec.operation, spec.leftNumber, leftBits, rightBits);
 		case PrimitiveKind.wouldOverflowTruncate:
-			immutable narrowed = doir.core.primitives.convert(spec.leftNumber, spec.rightNumber, leftBits);
-			if (narrowed.status != doir.core.primitives.Status.defined) return narrowed;
-			immutable widened = doir.core.primitives.convert(spec.rightNumber, spec.leftNumber, narrowed.bits);
-			if (widened.status != doir.core.primitives.Status.defined) return widened;
-			immutable masked = leftBits & doir.core.primitives.maskOf(spec.leftNumber.width);
-			return doir.core.primitives.Answer(widened.bits != masked ? 1 : 0);
+			return doir.core.std.numbers.wouldOverflowTruncate(spec.leftNumber, spec.rightNumber, leftBits);
 		case PrimitiveKind.squareRoot:
-			return runSquareRoot(spec.leftNumber, leftBits);
+			return doir.core.std.numbers.squareRoot(spec.leftNumber, leftBits);
 		case PrimitiveKind.isInfinite:
-			return runIsInfinite(spec.leftNumber, leftBits);
+			return doir.core.std.numbers.isInfinite(spec.leftNumber, leftBits);
 		case PrimitiveKind.isNotANumber:
-			return runIsNaN(spec.leftNumber, leftBits);
+			return doir.core.std.numbers.isNotANumber(spec.leftNumber, leftBits);
 		case PrimitiveKind.loadFieldBits:
 			return doir.core.primitives.Answer(readFieldBits(cast(const(ubyte)*) cast(size_t) leftBits, spec.bitOffset, spec.leftNumber.width));
 		case PrimitiveKind.storeFieldBits:
 			writeFieldBits(cast(ubyte*) cast(size_t) leftBits, spec.bitOffset, spec.leftNumber.width, rightBits);
 			return doir.core.primitives.Answer(rightBits & doir.core.primitives.maskOf(spec.leftNumber.width));
 	}
-}
-
-private doir.core.primitives.Answer runSquareRoot(doir.core.primitives.Number number, ulong bits) @trusted {
-	if (!number.float_) return doir.core.primitives.Answer(0, doir.core.primitives.Status.unsupported);
-	if (number.width == 32) {
-		uint raw = cast(uint) bits;
-		float result = llvmSqrtF32(*cast(float*) &raw);
-		return doir.core.primitives.Answer(*cast(uint*) &result);
-	}
-	if (number.width == 64) {
-		double result = llvmSqrtF64(*cast(double*) &bits);
-		return doir.core.primitives.Answer(*cast(ulong*) &result);
-	}
-	return doir.core.primitives.Answer(0, doir.core.primitives.Status.unsupported);
-}
-
-private doir.core.primitives.Answer runIsInfinite(doir.core.primitives.Number number, ulong bits) {
-	if (!number.float_) return doir.core.primitives.Answer(0, doir.core.primitives.Status.unsupported);
-	if (number.width == 32) return doir.core.primitives.Answer((cast(uint) bits & 0x7FFF_FFFFu) == 0x7F80_0000u ? 1 : 0);
-	if (number.width == 64) return doir.core.primitives.Answer((bits & 0x7FFF_FFFF_FFFF_FFFFUL) == 0x7FF0_0000_0000_0000UL ? 1 : 0);
-	return doir.core.primitives.Answer(0, doir.core.primitives.Status.unsupported);
-}
-
-private doir.core.primitives.Answer runIsNaN(doir.core.primitives.Number number, ulong bits) @trusted {
-	if (!number.float_) return doir.core.primitives.Answer(0, doir.core.primitives.Status.unsupported);
-	if (number.width == 32) {
-		uint raw = cast(uint) bits;
-		float value = *cast(float*) &raw;
-		return doir.core.primitives.Answer(value != value ? 1 : 0);
-	}
-	if (number.width == 64) {
-		double value = *cast(double*) &bits;
-		return doir.core.primitives.Answer(value != value ? 1 : 0);
-	}
-	return doir.core.primitives.Answer(0, doir.core.primitives.Status.unsupported);
 }
 
 private ulong readFieldBits(const(ubyte)* base, ulong bitOffset, ulong bitWidth) @trusted {
@@ -820,6 +1034,39 @@ private bool emitSpillStore(ref Emitter emitter, mizu.opcode.Register valueReg, 
 	return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackStoreU64, mizu.opcode.Registers.zero, valueReg, scratchC));
 }
 
+private ulong resolveStaticAddress(ref Emitter emitter, ecrs.registry.EntityId slotEntity, ulong byteOffset) @trusted {
+	const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*emitter.evaluation.store, slotEntity);
+	if (slot is null) return 0;
+	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
+		immutable access = slot.role == doir.core.components.types.StaticRole.readOnly
+			? doir.core.std.memory.AccessMode.readOnly : doir.core.std.memory.AccessMode.readWrite;
+		ubyte* base = doir.core.std.memory.registerStatic(*emitter.runtime.comptimeMemory, slotEntity, fp.dynarray.slice(slot.bytes), cast(size_t) slot.sizeBytes, cast(size_t) slot.alignBytes, access);
+		return base is null ? 0 : cast(ulong) cast(size_t) (base + cast(size_t) byteOffset);
+	}
+	foreach (ref existing; fp.dynarray.slice(emitter.runtime.staticBackings))
+		if (existing.entity == slotEntity)
+			return cast(ulong) cast(size_t) (existing.data + cast(size_t) byteOffset);
+	immutable sizeBytes = slot.sizeBytes == 0 ? 1 : cast(size_t) slot.sizeBytes;
+	immutable alignBytes = slot.alignBytes == 0 ? 1 : cast(size_t) slot.alignBytes;
+	ubyte* storage = doir.core.std.memory.runtimeAllocate(sizeBytes, alignBytes);
+	if (storage is null) return 0;
+	const initial = fp.dynarray.slice(slot.bytes);
+	immutable copyBytes = initial.length < sizeBytes ? initial.length : sizeBytes;
+	if (copyBytes > 0) fp.lifecycle.copy(storage[0 .. copyBytes], initial[0 .. copyBytes]);
+	if (!fp.dynarray.pushBack(emitter.runtime.staticBackings, StaticBacking(slotEntity, storage, sizeBytes))) {
+		doir.core.std.memory.runtimeFree(storage);
+		return 0;
+	}
+	return cast(ulong) cast(size_t) (storage + cast(size_t) byteOffset);
+}
+
+private ulong comptimeBitsOf(ref Emitter emitter, ref const doir.core.components.semantics.Comptime constant) {
+	if (constant.kind == doir.core.components.semantics.ComptimeKind.entity) return cast(ulong) constant.entity;
+	if (constant.kind == doir.core.components.semantics.ComptimeKind.staticPointer)
+		return resolveStaticAddress(emitter, constant.entity, constant.bits);
+	return constant.bits;
+}
+
 private bool loadOperand(ref Emitter emitter, ecrs.registry.EntityId operand, mizu.opcode.Register targetReg) {
 	auto store = emitter.evaluation.store;
 	if (const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, operand, emitter.profile.targetIndex)) {
@@ -827,10 +1074,8 @@ private bool loadOperand(ref Emitter emitter, ecrs.registry.EntityId operand, mi
 			return emitMove(emitter, targetReg, cast(mizu.opcode.Register) phys.value);
 		return emitSpillLoad(emitter, targetReg, phys.value);
 	}
-	if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, operand)) {
-		immutable bits = constant.kind == doir.core.components.semantics.ComptimeKind.entity ? cast(ulong) constant.entity : constant.bits;
-		return emitLoadConst(emitter, targetReg, bits);
-	}
+	if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, operand))
+		return emitLoadConst(emitter, targetReg, comptimeBitsOf(emitter, *constant));
 	return emitLoadConst(emitter, targetReg, 0);
 }
 
@@ -898,6 +1143,13 @@ private bool emitParallelRegMoves(ref Emitter emitter, mizu.opcode.Register[] so
 	return true;
 }
 
+private bool emitComptimeMemCall(ref Emitter emitter, MemSpec spec, Destination target) {
+	immutable specIndex = cast(uint) fp.dynarray.size(emitter.runtime.memSpecs);
+	if (!fp.dynarray.pushBack(emitter.runtime.memSpecs, spec)) return refuse(emitter);
+	return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirComptimeMem, target.register), specIndex))
+		&& commitDestination(emitter, target);
+}
+
 private bool emitPrologue(ref Emitter emitter) {
 	if (emitter.totalFrameBytes > 0)
 		if (!emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&mizu.instructions.core.stackPushImmediate), emitter.totalFrameBytes)))
@@ -908,6 +1160,13 @@ private bool emitPrologue(ref Emitter emitter) {
 	foreach (i; 0 .. emitter.savedCount) {
 		if (!emitSpillStore(emitter, emitter.savedRegs[i], cursor)) return false;
 		cursor += 8;
+	}
+	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
+		if (!emitComptimeMemCall(emitter, MemSpec(0, 0, MemOpKind.enterFrame), Destination.init)) return false;
+	}
+	// Poll Mizu's deadline at function entry so pure recursive functions respect `IL-Steps`.
+	if (emitter.runtime.comptimeMode) {
+		if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.label))) return false;
 	}
 	// Move incoming parameters from `a0..a(K-1)` into their allocated physical homes.
 	auto store = emitter.evaluation.store;
@@ -931,6 +1190,9 @@ private bool emitPrologue(ref Emitter emitter) {
 
 private bool emitEpilogue(ref Emitter emitter) {
 	emitter.epilogueIndex = fp.dynarray.size(emitter.output.code);
+	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
+		if (!emitComptimeMemCall(emitter, MemSpec(0, 0, MemOpKind.exitFrame), Destination.init)) return false;
+	}
 	uint cursor = emitter.allocation.stackFrameBytes;
 	if (!emitSpillLoad(emitter, mizu.opcode.Registers.ra, cursor)) return false;
 	cursor += 8;
@@ -971,6 +1233,7 @@ private bool emitStatement(ref Emitter emitter, ecrs.registry.EntityId statement
 		return emitFloatQueryOp(emitter, statement, path);
 	if (fp.string.startsWith(path, "would_overflow.")) return emitOverflowOp(emitter, statement, path);
 	if (!doir.core.regalloc.operationOf(path).isNull) return emitNumericOp(emitter, statement, path);
+	if (fp.string.startsWith(path, "os.")) return emitOsCall(emitter, statement, path);
 	if (path.length != 0 && doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null) {
 		if (emitter.runtime.statementCallback !is null)
 			return emitStatementHookCall(emitter, statement, path);
@@ -1024,8 +1287,7 @@ private bool emitComptimeToRuntime(ref Emitter emitter, ecrs.registry.EntityId s
 	ulong bits = 0;
 	if (inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
 		const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*emitter.evaluation.store, inputs.related[0]);
-		if (constant !is null)
-			bits = constant.kind == doir.core.components.semantics.ComptimeKind.entity ? cast(ulong) constant.entity : constant.bits;
+		if (constant !is null) bits = comptimeBitsOf(emitter, *constant);
 	}
 	return emitLoadConst(emitter, target.register, bits) && commitDestination(emitter, target);
 }
@@ -1042,8 +1304,53 @@ private bool emitCopyOrReinterpret(ref Emitter emitter, ecrs.registry.EntityId s
 
 // --- stack and pointer emission ----------------------------------------------
 
+private bool emitComptimeStackOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path, Destination target) {
+	if (path == "stack.allocate") {
+		uint sizeBytes = 8, alignBytes = 8;
+		bool found = false;
+		foreach (ref slot; fp.dynarray.slice(emitter.allocation.stackAllocations))
+			if (slot.statement == statement) {
+				sizeBytes = slot.sizeBytes;
+				alignBytes = slot.alignBytes;
+				found = true;
+				break;
+			}
+		if (!found) return failCompile(emitter, statement, "Mizu: missing stack slot for stack.allocate", "run register allocation before Mizu emission");
+		return emitComptimeMemCall(emitter, MemSpec(sizeBytes, alignBytes, MemOpKind.stackAlloc), target);
+	}
+	if (path == "stack.top")
+		return emitComptimeMemCall(emitter, MemSpec(0, 0, MemOpKind.stackTop), target);
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*emitter.evaluation.store, statement);
+	if (path == "stack.load" && inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
+		if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
+		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, statement);
+		immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
+		return emitComptimeMemCall(emitter, MemSpec(width == 1 ? 1 : 0, (width + 7) / 8, MemOpKind.stackLoad), target);
+	}
+	if (path == "stack.store" && inputs !is null && fp.dynarray.size(inputs.related) >= 2) {
+		if (!loadOperand(emitter, inputs.related[0], scratchA) || !loadOperand(emitter, inputs.related[1], scratchB)) return false;
+		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, inputs.related[0]);
+		immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
+		return emitComptimeMemCall(emitter, MemSpec(0, (width + 7) / 8, MemOpKind.stackStore), target);
+	}
+	if (path == "stack.push" && inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
+		if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
+		if (fp.dynarray.size(inputs.related) >= 2) {
+			if (!loadOperand(emitter, inputs.related[1], scratchB)) return false;
+		} else if (!emitLoadConst(emitter, scratchB, 8)) return false;
+		return emitComptimeMemCall(emitter, MemSpec(0, 0, MemOpKind.stackPush), target);
+	}
+	if (path == "stack.pop" && inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
+		if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
+		return emitComptimeMemCall(emitter, MemSpec(0, 0, MemOpKind.stackPop), target);
+	}
+	return failCompile(emitter, statement, "Mizu: unsupported stack operation", "use stack.allocate, top, load, store, push, or pop");
+}
+
 private bool emitStackOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path) {
 	immutable target = destinationOf(emitter, statement);
+	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null)
+		return emitComptimeStackOp(emitter, statement, path, target);
 	if (path == "stack.allocate") {
 		immutable offset = doir.core.regalloc.stackOffsetOf(*emitter.allocation, statement);
 		if (offset == uint.max) return failCompile(emitter, statement, "Mizu: missing stack slot for stack.allocate", "run register allocation before Mizu emission");
@@ -1095,8 +1402,8 @@ private bool emitPointerOp(ref Emitter emitter, ecrs.registry.EntityId statement
 		return emitLoadConst(emitter, target.register, 0) && commitDestination(emitter, target);
 	if (inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
 		const ptrConst = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, inputs.related[0]);
-		if (ptrConst !is null && (ptrConst.kind == doir.core.components.semantics.ComptimeKind.bytes || ptrConst.kind == doir.core.components.semantics.ComptimeKind.staticPointer))
-			return failCompile(emitter, statement, "MEM-String: comptime byte string or static slot handle cannot be dereferenced as a raw pointer", "pass a runtime pointer or inspect comptime bytes through compiler builtins");
+		if (ptrConst !is null && ptrConst.kind == doir.core.components.semantics.ComptimeKind.bytes)
+			return failCompile(emitter, statement, "MEM-String: comptime byte string handle cannot be dereferenced as a raw pointer", "allocate in static storage before taking a pointer");
 	}
 	if (path == "pointers.is_null" && inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
 		if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
@@ -1107,6 +1414,8 @@ private bool emitPointerOp(ref Emitter emitter, ecrs.registry.EntityId statement
 		if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
 		immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
+		if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null)
+			return emitComptimeMemCall(emitter, MemSpec(width == 1 ? 1 : 0, (width + 7) / 8, MemOpKind.ptrLoad), target);
 		if (!emit(emitter, mizu.opcode.Opcode(pointerLoadInstruction(width), target.register, scratchA))) return false;
 		if (width == 1) {
 			if (!emitLoadConst(emitter, scratchB, 1) || !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.bitwiseAnd, target.register, target.register, scratchB)))
@@ -1118,6 +1427,8 @@ private bool emitPointerOp(ref Emitter emitter, ecrs.registry.EntityId statement
 		if (!loadOperand(emitter, inputs.related[0], scratchA) || !loadOperand(emitter, inputs.related[1], scratchB)) return false;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, inputs.related[1]);
 		immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
+		if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null)
+			return emitComptimeMemCall(emitter, MemSpec(0, (width + 7) / 8, MemOpKind.ptrStore), target);
 		return emit(emitter, mizu.opcode.Opcode(pointerStoreInstruction(width), target.register, scratchB, scratchA))
 			&& commitDestination(emitter, target);
 	}
@@ -1136,6 +1447,8 @@ private bool emitPointerArithmeticOrField(ref Emitter emitter, ecrs.registry.Ent
 	}
 	if (path == "pointers.difference") {
 		if (!loadOperand(emitter, inputs.related[0], scratchA) || !loadOperand(emitter, inputs.related[1], scratchB)) return false;
+		if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null)
+			return emitComptimeMemCall(emitter, MemSpec(0, 0, MemOpKind.ptrDiff), target);
 		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.subtract, target.register, scratchA, scratchB))
 			&& commitDestination(emitter, target);
 	}
@@ -1169,6 +1482,8 @@ private bool emitFieldOp(ref Emitter emitter, ecrs.registry.EntityId statement, 
 	}
 	if (path == "pointers.load_field") {
 		if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
+		if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null)
+			return emitComptimeMemCall(emitter, MemSpec(layout.bitOffset, layout.number.width, MemOpKind.ptrLoadField), target);
 		PrimitiveSpec spec;
 		spec.kind = PrimitiveKind.loadFieldBits;
 		spec.bitOffset = layout.bitOffset;
@@ -1177,6 +1492,8 @@ private bool emitFieldOp(ref Emitter emitter, ecrs.registry.EntityId statement, 
 	}
 	if (path == "pointers.store_field" && fp.dynarray.size(inputs.related) >= 3) {
 		if (!loadOperand(emitter, inputs.related[0], scratchA) || !loadOperand(emitter, inputs.related[2], scratchB)) return false;
+		if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null)
+			return emitComptimeMemCall(emitter, MemSpec(layout.bitOffset, layout.number.width, MemOpKind.ptrStoreField), target);
 		PrimitiveSpec spec;
 		spec.kind = PrimitiveKind.storeFieldBits;
 		spec.bitOffset = layout.bitOffset;
@@ -1223,11 +1540,29 @@ private bool emitConversionOp(ref Emitter emitter, ecrs.registry.EntityId statem
 	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
 	if (inputs is null || fp.dynarray.size(inputs.related) < 1) return false;
 	immutable target = destinationOf(emitter, statement);
+	if (path == "would_overflow.truncate") {
+		immutable hasTypeArg = fp.dynarray.size(inputs.related) >= 2;
+		immutable valueEntity = hasTypeArg ? inputs.related[1] : inputs.related[0];
+		const valueType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, valueEntity);
+		const dstFallback = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
+		if (!loadOperand(emitter, valueEntity, scratchA)) return false;
+		PrimitiveSpec spec;
+		spec.kind = PrimitiveKind.wouldOverflowTruncate;
+		spec.leftNumber = valueType is null ? doir.core.primitives.Number(64, false, false) : doir.core.regalloc.numberOf(*emitter.evaluation, valueType.type);
+		if (hasTypeArg) {
+			const typeConst = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, inputs.related[0]);
+			immutable dstEntity = (typeConst !is null && typeConst.kind == doir.core.components.semantics.ComptimeKind.entity) ? typeConst.entity : inputs.related[0];
+			spec.rightNumber = doir.core.regalloc.numberOf(*emitter.evaluation, dstEntity);
+		} else {
+			spec.rightNumber = dstFallback is null ? doir.core.primitives.Number(64, false, false) : doir.core.regalloc.numberOf(*emitter.evaluation, dstFallback.type);
+		}
+		return emitPrimitiveCall(emitter, spec, target);
+	}
 	const fromType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, inputs.related[0]);
 	const toType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
 	if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
 	PrimitiveSpec spec;
-	spec.kind = path == "would_overflow.truncate" ? PrimitiveKind.wouldOverflowTruncate : PrimitiveKind.convert;
+	spec.kind = PrimitiveKind.convert;
 	spec.leftNumber = fromType is null ? doir.core.primitives.Number(64, false, false) : doir.core.regalloc.numberOf(*emitter.evaluation, fromType.type);
 	spec.rightNumber = toType is null ? doir.core.primitives.Number(64, false, false) : doir.core.regalloc.numberOf(*emitter.evaluation, toType.type);
 	return emitPrimitiveCall(emitter, spec, target);
@@ -1265,16 +1600,12 @@ private bool emitOverflowOp(ref Emitter emitter, ecrs.registry.EntityId statemen
 	return emitPrimitiveCall(emitter, spec, target);
 }
 
-private bool emitStatementHookCall(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path) {
+private bool fillHookArguments(ref Emitter emitter, ecrs.registry.EntityId statement, ref HookSpec spec) {
 	auto store = emitter.evaluation.store;
 	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
 	const operands = inputs is null ? null : fp.dynarray.slice(inputs.related);
 	if (operands.length > maxHookArguments)
-		return failCompile(emitter, statement, "Mizu: host or compiler call exceeds maximum hook arguments", "pass at most eight arguments");
-	HookSpec spec;
-	spec.statement = statement;
-	spec.path = path;
-	spec.kind = HookKind.statementHook;
+		return failCompile(emitter, statement, "Mizu: host, OS, or compiler call exceeds maximum hook arguments", "pass at most eight arguments");
 	spec.argCount = cast(ubyte) operands.length;
 	foreach (i, operand; operands) {
 		if (const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, operand, emitter.profile.targetIndex)) {
@@ -1282,12 +1613,38 @@ private bool emitStatementHookCall(ref Emitter emitter, ecrs.registry.EntityId s
 			spec.argLocs[i] = phys.value;
 		} else if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, operand)) {
 			spec.argKinds[i] = HookArgKind.constant;
-			spec.argConsts[i] = constant.kind == doir.core.components.semantics.ComptimeKind.entity ? cast(ulong) constant.entity : constant.bits;
+			spec.argConsts[i] = comptimeBitsOf(emitter, *constant);
 		} else {
 			spec.argKinds[i] = HookArgKind.constant;
 			spec.argConsts[i] = 0;
 		}
 	}
+	return true;
+}
+
+private bool emitOsCall(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path) {
+	if (path.length + 4 > HookSpec.osName.length)
+		return failCompile(emitter, statement, "Mizu: std.os symbol name is too long", "use a standard std.os primitive");
+	HookSpec spec;
+	spec.statement = statement;
+	spec.kind = HookKind.osCall;
+	fp.lifecycle.copy(spec.osName[0 .. 4], "std.");
+	fp.lifecycle.copy(spec.osName[4 .. 4 + path.length], path);
+	spec.osNameLen = cast(ubyte) (4 + path.length);
+	if (!fillHookArguments(emitter, statement, spec)) return false;
+	immutable hookIndex = cast(uint) fp.dynarray.size(emitter.runtime.hooks);
+	if (!fp.dynarray.pushBack(emitter.runtime.hooks, spec)) return refuse(emitter);
+	immutable target = destinationOf(emitter, statement);
+	return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirHostHook, target.register), hookIndex))
+		&& commitDestination(emitter, target);
+}
+
+private bool emitStatementHookCall(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path) {
+	HookSpec spec;
+	spec.statement = statement;
+	spec.path = path;
+	spec.kind = HookKind.statementHook;
+	if (!fillHookArguments(emitter, statement, spec)) return false;
 	immutable hookIndex = cast(uint) fp.dynarray.size(emitter.runtime.hooks);
 	if (!fp.dynarray.pushBack(emitter.runtime.hooks, spec)) return refuse(emitter);
 	immutable target = destinationOf(emitter, statement);
@@ -1454,11 +1811,20 @@ version(unittest) {
 		~ "\tcomptime_to_runtime_t : type = (T: deduced type, v: T) -> T\n\t_ : type = compiler.never_comptime(comptime_to_runtime_t)\n\tcomptime_to_runtime : comptime_to_runtime_t\n"
 		~ "\tinteger : namespace = {\n"
 		~ "\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t\tsubtract : (T: deduced type, a: T, b: T) -> T\n\t\tmultiply : (T: deduced type, a: T, b: T) -> T\n"
+		~ "\t\tdivide : (T: deduced type, a: T, b: T) -> T\n"
 		~ "\t\tis_less : (T: deduced type, a: T, b: T) -> u1\n\t\tis_less_equal : (T: deduced type, a: T, b: T) -> u1\n"
 		~ "\t}\n"
 		~ "\tfloat : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t}\n"
 		~ "\tstack : namespace = {\n\t\tallocate : (T: type) -> _\n\t}\n"
 		~ "\tpointers : namespace = {\n\t\tload : (T: deduced type, p: T) -> _\n\t\tstore : (T: deduced type, Tv: deduced type, p: T, v: Tv) -> Tv\n\t}\n"
+		~ "\tos : namespace = {\n"
+		~ "\t\tmemory : namespace = {\n\t\t\tpage_size : () -> pointer_sized\n\t\t}\n"
+		~ "\t\tprocess : namespace = {\n\t\t\texit : (code: u8) -> void\n\t\t}\n"
+		~ "\t\theap : namespace = {\n"
+		~ "\t\t\tallocate : (size: pointer_sized, alignment: pointer_sized) -> c_string\n"
+		~ "\t\t\tfree : (p: c_string) -> void\n"
+		~ "\t\t}\n"
+		~ "\t}\n"
 		~ "\tdiagnostics : namespace = {\n\t\tassert : (c: u1, msg: c_string) -> void\n\t}\n}\n";
 
 	private struct Fixture {
@@ -1582,4 +1948,50 @@ version(unittest) {
 	assert(answer == 44, "quad(11) == 44");
 	assert(!ecrs.context.findComponent!(doir.core.components.lowering.JitCompiled)(fixture.store, doubleEntity).lazyStub, "double_it upgraded to compiled");
 	doir.core.jit.validateInvariants(jit);
+}
+
+@system unittest { // mizu comptime mode enforces checked memory faults, std.os dispatch, and trapped process.exit identically to x64
+	Fixture fixture;
+	openFixture(fixture, "u64_ptr : type = compiler.pointer(std.u64)\n"
+		~ "page : () -> std.pointer_sized = {\n\tp : std.pointer_sized = std.os.memory.page_size()\n\t_ : _ = std.return(p)\n}\n"
+		~ "uaf : (sz: std.pointer_sized, al: std.pointer_sized) -> std.u8 = {\n"
+		~ "\tp : std.c_string = std.os.heap.allocate(sz, al)\n\t_ : void = std.os.heap.free(p)\n"
+		~ "\tv : std.u8 = std.pointers.load(p)\n\t_ : _ = std.return(v)\n}\n"
+		~ "leak_slot : () -> u64_ptr = {\n\ts : u64_ptr = std.stack.allocate(std.u64)\n\t_ : _ = std.return(s)\n}\n"
+		~ "dangling : () -> std.u64 = {\n\tp : u64_ptr = leak_slot()\n\tv : std.u64 = std.pointers.load(p)\n\t_ : _ = std.return(v)\n}\n"
+		~ "trap_exit : (code: std.u8) -> std.u64 = {\n\t_ : void = std.os.process.exit(code)\n\tz : std.u64 = 99\n\t_ : _ = std.return(z)\n}\n");
+	scope(exit) closeFixture(fixture);
+
+	doir.core.std.memory.ComptimeMemory memory;
+	scope(exit) doir.core.std.memory.free(memory);
+	auto osCtx = doir.core.std.os.ComptimeOsContext(&memory);
+	auto osTable = doir.core.std.os.comptimeOsTable(&osCtx);
+
+	auto jit = doir.core.jit.create(fixture.evaluation);
+	scope(exit) doir.core.jit.free(jit);
+	assert(doir.core.jit.registerBackend(jit, mizuBackendPlugin()), "registers mizu");
+
+	doir.core.jit.JitComptimeConfig config;
+	config.comptimeMode = true;
+	config.comptimeMemory = &memory;
+	config.osTable = &osTable;
+	doir.core.jit.setComptimeConfig(jit, config);
+
+	ulong answer;
+	answer = 0;
+	assert(doir.core.jit.call(jit, "page", null, answer), "std.os.memory.page_size succeeds on mizu");
+	assert(answer > 0, "page_size is positive");
+
+	ulong[2] heapArgs = [16, 8];
+	assert(!doir.core.jit.call(jit, "uaf", heapArgs[], answer), "use-after-free traps cleanly on mizu");
+	assert(doir.core.jit.lastTrapCode(jit) == doir.core.jit.TrapCode.memoryFault, "reports memoryFault on use-after-free");
+
+	assert(!doir.core.jit.call(jit, "dangling", null, answer), "dangling stack pointer traps across return on mizu");
+	assert(doir.core.jit.lastTrapCode(jit) == doir.core.jit.TrapCode.memoryFault, "reports memoryFault on dangling stack");
+
+	ulong[1] exitArgs = [9];
+	assert(!doir.core.jit.call(jit, "trap_exit", exitArgs[], answer), "std.os.process.exit traps cleanly on mizu");
+	assert(doir.core.jit.lastTrapCode(jit) == doir.core.jit.TrapCode.exitCalled, "reports TrapCode.exitCalled");
+	assert(osCtx.exitCalled, "ComptimeOsContext recorded exit");
+	assert(osCtx.exitStatus == 9, "ComptimeOsContext captured status 9");
 }

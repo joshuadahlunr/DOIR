@@ -1,0 +1,1224 @@
+/// Native runtime aligned heap (`runtimeAllocate`, `runtimeReallocate`, `runtimeFree`) and checked comptime memory manager (`ComptimeMemory`) enforcing `MEM-Heap`, `MEM-Stack`, `MEM-Static`, `MEM-String`, `MEM-Access`, `MEM-Comptime`, and `IL-Memory` identically across folding, `x64`, and `mizu`.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ubyte* block = heapAllocate(memory, 16, 8);
+/// assert(block !is null);
+/// assert(checkedStoreScalar(memory, block, 8, 0x1122_3344_5566_7788UL));
+/// ulong loaded = 0;
+/// assert(checkedLoadScalar(memory, block, 8, loaded));
+/// assert(loaded == 0x1122_3344_5566_7788UL);
+/// assert(heapFree(memory, block));
+/// ---
+module doir.core.std.memory;
+
+static import doir.core.limits;
+static import ecrs.registry;
+static import fp.dynarray;
+static import fp.lifecycle;
+static import fp.pointer;
+
+version(unittest) static import fp.algorithms;
+version(unittest) static import fp.testing;
+
+@nogc nothrow:
+
+
+// --- public types ------------------------------------------------------------
+
+/// Kind of allocation tracked by `ComptimeMemory`.
+enum RegionKind : ubyte {
+	heap, /// Allocation from `std.os.heap` during comptime (`MEM-Heap`).
+	stack, /// Allocation from `std.stack.allocate` or `std.stack.push` (`MEM-Stack`).
+	staticWritable, /// Zero-initialized writable static storage (`MEM-Static`).
+	staticReadOnly, /// Initialized read-only static storage (`MEM-Static`).
+	stringLiteral, /// Read-only string literal bytes (`MEM-String`).
+}
+
+/// Access mode for static storage registration and range checks.
+enum AccessMode : ubyte {
+	readOnly, /// Readable only; writes fault with `MemoryFault.writeToReadOnly`.
+	readWrite, /// Both readable and writable.
+}
+
+/// Specific memory violation recorded by `ComptimeMemory`.
+enum MemoryFault : ubyte {
+	none, /// No fault recorded.
+	outOfMemory, /// Exceeded `IL-Memory` budget or host allocator refused.
+	nullDereference, /// Attempted load or store through a null pointer (`MEM-Access`).
+	outOfBounds, /// Access fell outside any live allocation's byte bounds (`MEM-Access`).
+	writeToReadOnly, /// Attempted store into read-only static or string memory (`MEM-String`).
+	useAfterFree, /// Attempted access or double free of a freed heap allocation (`MEM-Heap`).
+	danglingStack, /// Attempted access to a stack slot whose frame already exited (`MEM-Comptime`).
+	invalidFree, /// Attempted `heapFree` or `heapReallocate` on a non-heap or interior pointer (`MEM-Heap`).
+	invalidAlignment, /// Alignment was zero or not a power of two (`MEM-Heap`).
+	stackUnderflow, /// `stackPop` exceeded the live bytes pushed in the current frame (`MEM-Stack`).
+	unmatchedPointerDifference, /// `pointers.difference` received pointers to different allocations (`MEM-Access`).
+}
+
+/// One allocation or registered byte range tracked by `ComptimeMemory`.
+struct Region {
+	ubyte* base = null; /// Base address in host memory.
+	size_t size = 0; /// Logical size in bytes (may be 0 for zero-sized allocations).
+	size_t alignment = 1; /// Alignment in bytes.
+	ulong frameDepth = 0; /// Owning comptime call frame for `RegionKind.stack`.
+	ecrs.registry.EntityId staticEntity = ecrs.registry.invalidEntity; /// Associated `StaticSlot` entity for static regions.
+	RegionKind kind = RegionKind.heap; /// Allocation category.
+	bool live = false; /// False after free or stack-frame exit.
+	bool owned = false; /// True if `ComptimeMemory` frees `base` via `runtimeFree`.
+}
+
+/// One dynamic stack allocation entry inside a comptime call frame.
+struct StackEntry {
+	size_t regionIndex = 0; /// Index into `ComptimeMemory.regions`.
+	ulong frameDepth = 0; /// Call frame that pushed this entry.
+	size_t size = 0; /// Byte size pushed or allocated.
+}
+
+/// Checked memory tracker for one comptime evaluation (`MEM-Comptime`, `IL-Memory`).
+struct ComptimeMemory {
+	fp.dynarray.DynamicArray!Region regions; /// All live and retired regions for bounds and UAF detection.
+	fp.dynarray.DynamicArray!StackEntry stackEntries; /// Active stack entries in LIFO order.
+	ulong liveBytes = 0; /// Total currently live comptime heap + stack bytes.
+	ulong memoryLimit = doir.core.limits.maxComptimeMemory; /// `IL-Memory` cap (default 64 MiB).
+	ulong currentFrame = 0; /// Active comptime frame nesting depth.
+	MemoryFault lastFault = MemoryFault.none; /// Most recent fault code.
+	string faultDetail = null; /// Human-readable diagnostic detail for `lastFault`.
+}
+
+
+// --- unchecked runtime aligned heap ------------------------------------------
+
+/// Allocates `byteCount` bytes aligned to `alignment` (a power of two) through `fp.pointer.allocator`, zero-initialized; returns null on invalid alignment, overflow, or refusal.
+///
+/// Params:
+///   byteCount = Number of bytes requested (`0` yields a unique non-null aligned pointer).
+///   alignment = Required power-of-two byte alignment.
+///
+/// Returns: Aligned byte pointer released with `runtimeFree`, or null on failure.
+///
+/// Examples:
+/// ---
+/// ubyte* block = runtimeAllocate(32, 64);
+/// assert(block !is null);
+/// assert((cast(size_t) block & 63) == 0);
+/// runtimeFree(block);
+/// ---
+ubyte* runtimeAllocate(size_t byteCount, size_t alignment) @trusted {
+	if (!isValidAlignment(alignment)) return null;
+	immutable effectiveAlign = alignment < AlignedHeader.alignof ? AlignedHeader.alignof : alignment;
+	immutable effectiveBytes = byteCount == 0 ? 1 : byteCount;
+	if (effectiveBytes > size_t.max - AlignedHeader.sizeof - effectiveAlign) return null;
+	immutable total = effectiveBytes + AlignedHeader.sizeof + effectiveAlign;
+	void* raw = fp.pointer.allocator(null, total);
+	if (raw is null) return null;
+	immutable baseAddress = cast(size_t) raw + AlignedHeader.sizeof;
+	immutable alignedAddress = (baseAddress + effectiveAlign - 1) & ~(effectiveAlign - 1);
+	auto header = cast(AlignedHeader*) (alignedAddress - AlignedHeader.sizeof);
+	*header = AlignedHeader(raw, byteCount, alignment);
+	auto result = cast(ubyte*) alignedAddress;
+	fp.lifecycle.fill(result[0 .. effectiveBytes], cast(ubyte) 0);
+	return result;
+}
+
+/// Resizes an aligned block from `runtimeAllocate` to `newSize` bytes with `alignment`, preserving `min(oldSize, newSize)` bytes; leaves `pointer` valid if allocation is refused.
+///
+/// Params:
+///   pointer = Existing pointer from `runtimeAllocate`, or null (behaves like `runtimeAllocate`).
+///   newSize = New requested byte size.
+///   alignment = Power-of-two byte alignment for the resized block.
+///
+/// Returns: Resized aligned pointer, or null on refusal (with `pointer` still valid).
+///
+/// Examples:
+/// ---
+/// ubyte* block = runtimeAllocate(4, 8);
+/// block[0] = 99;
+/// ubyte* grown = runtimeReallocate(block, 64, 32);
+/// assert(grown !is null);
+/// assert(grown[0] == 99);
+/// runtimeFree(grown);
+/// ---
+ubyte* runtimeReallocate(ubyte* pointer, size_t newSize, size_t alignment) @trusted {
+	if (pointer is null) return runtimeAllocate(newSize, alignment);
+	if (!isValidAlignment(alignment)) return null;
+	auto oldHeader = cast(AlignedHeader*) (cast(size_t) pointer - AlignedHeader.sizeof);
+	ubyte* fresh = runtimeAllocate(newSize, alignment);
+	if (fresh is null) return null;
+	immutable preserved = oldHeader.size < newSize ? oldHeader.size : newSize;
+	if (preserved > 0) fp.lifecycle.copy(fresh[0 .. preserved], pointer[0 .. preserved]);
+	runtimeFree(pointer);
+	return fresh;
+}
+
+/// Releases an aligned block returned by `runtimeAllocate` or `runtimeReallocate`; null is a no-op.
+///
+/// Params:
+///   pointer = Block pointer to free, or null.
+///
+/// Examples:
+/// ---
+/// runtimeFree(null);
+/// ---
+void runtimeFree(ubyte* pointer) @trusted {
+	if (pointer is null) return;
+	auto header = cast(AlignedHeader*) (cast(size_t) pointer - AlignedHeader.sizeof);
+	cast(void) fp.pointer.allocator(header.raw, 0);
+}
+
+
+// --- ComptimeMemory lifecycle ------------------------------------------------
+
+/// Releases all owned regions and internal arrays held by `memory` and resets it to `.init`.
+///
+/// Params:
+///   memory = Comptime memory tracker to release.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// assert(heapAllocate(memory, 8, 8) !is null);
+/// free(memory);
+/// assert(memory.liveBytes == 0);
+/// ---
+void free(ref ComptimeMemory memory) @trusted {
+	foreach (ref region; fp.dynarray.slice(memory.regions)) {
+		if (region.owned && region.base !is null) {
+			runtimeFree(region.base);
+			region.base = null;
+			region.owned = false;
+			region.live = false;
+		}
+	}
+	fp.dynarray.free(memory.regions);
+	fp.dynarray.free(memory.stackEntries);
+	memory = ComptimeMemory.init;
+}
+
+/// Clears any recorded fault on `memory`.
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// ulong loaded = 0;
+/// assert(!checkedLoadScalar(memory, null, 4, loaded));
+/// assert(memory.lastFault == MemoryFault.nullDereference);
+/// resetFault(memory);
+/// assert(memory.lastFault == MemoryFault.none);
+/// ---
+void resetFault(ref ComptimeMemory memory) {
+	memory.lastFault = MemoryFault.none;
+	memory.faultDetail = null;
+}
+
+/// Checks structural invariants of `memory`: `liveBytes` equals the sum of live heap and stack region sizes and stays within `memoryLimit`.
+///
+/// Params:
+///   memory = Comptime memory tracker to validate.
+///
+/// Returns: True when all invariants hold.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// assert(validateInvariants(memory));
+/// ---
+bool validateInvariants(ref const ComptimeMemory memory) {
+	ulong accounted = 0;
+	foreach (ref region; fp.dynarray.slice(memory.regions)) {
+		if (region.live && (region.kind == RegionKind.heap || region.kind == RegionKind.stack))
+			accounted += region.size;
+	}
+	return accounted == memory.liveBytes && memory.liveBytes <= memory.memoryLimit;
+}
+
+
+// --- comptime call frames and stack ------------------------------------------
+
+/// Starts a new comptime call frame so subsequent stack allocations belong to it (`MEM-Comptime`).
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// enterFrame(memory);
+/// assert(memory.currentFrame == 1);
+/// exitFrame(memory);
+/// assert(memory.currentFrame == 0);
+/// ---
+void enterFrame(ref ComptimeMemory memory) {
+	++memory.currentFrame;
+}
+
+/// Ends the current comptime call frame, invalidating every stack slot created inside it so dangling references fault with `MemoryFault.danglingStack`.
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// enterFrame(memory);
+/// ubyte* slot = stackAllocate(memory, 8, 8);
+/// exitFrame(memory);
+/// ulong value = 0;
+/// assert(!checkedLoadScalar(memory, slot, 8, value));
+/// assert(memory.lastFault == MemoryFault.danglingStack);
+/// ---
+void exitFrame(ref ComptimeMemory memory) @trusted {
+	if (memory.currentFrame == 0) return;
+	immutable exiting = memory.currentFrame;
+	while (fp.dynarray.size(memory.stackEntries) > 0) {
+		immutable topIndex = fp.dynarray.size(memory.stackEntries) - 1;
+		if (memory.stackEntries[topIndex].frameDepth < exiting) break;
+		retireStackEntry(memory, memory.stackEntries[topIndex]);
+		cast(void) fp.dynarray.removeLast(memory.stackEntries, 1);
+	}
+	--memory.currentFrame;
+}
+
+// wrapper: distinct API matching std.stack.allocate semantics over the comptime stack
+/// Allocates a stack slot of `byteCount` bytes aligned to `alignment` in the current comptime frame (`std.stack.allocate`).
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   byteCount = Slot size in bytes.
+///   alignment = Power-of-two byte alignment.
+///
+/// Returns: Pointer to the zero-initialized stack slot, or null after recording a fault.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ubyte* slot = stackAllocate(memory, 16, 8);
+/// assert(slot !is null);
+/// assert(stackTop(memory) is slot);
+/// ---
+ubyte* stackAllocate(ref ComptimeMemory memory, size_t byteCount, size_t alignment) @trusted {
+	return pushStackRegion(memory, byteCount, alignment);
+}
+
+// wrapper: distinct API matching std.stack.push semantics over the comptime stack
+/// Pushes `byteCount` bytes aligned to `alignment` onto the comptime dynamic stack (`std.stack.push`).
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   byteCount = Bytes to push.
+///   alignment = Power-of-two byte alignment.
+///
+/// Returns: Pointer to the pushed stack region, or null after recording a fault.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ubyte* pushed = stackPush(memory, 12, 4);
+/// assert(pushed !is null);
+/// assert(stackPop(memory, 12) is null);
+/// ---
+ubyte* stackPush(ref ComptimeMemory memory, size_t byteCount, size_t alignment) @trusted {
+	return pushStackRegion(memory, byteCount, alignment);
+}
+
+/// Pops `amount` bytes from the comptime dynamic stack (`std.stack.pop`), returning the new top pointer or null when empty; faults with `MemoryFault.stackUnderflow` if `amount` exceeds pushed bytes in the current frame.
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   amount = Number of bytes to pop.
+///
+/// Returns: Pointer to the new stack top (or null when empty or on underflow; inspect `lastFault`).
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// assert(stackPush(memory, 8, 8) !is null);
+/// cast(void) stackPop(memory, 8);
+/// assert(memory.lastFault == MemoryFault.none);
+/// ---
+ubyte* stackPop(ref ComptimeMemory memory, size_t amount) @trusted {
+	size_t remaining = amount;
+	while (remaining > 0) {
+		immutable count = fp.dynarray.size(memory.stackEntries);
+		if (count == 0 || memory.stackEntries[count - 1].frameDepth != memory.currentFrame) {
+			recordFault(memory, MemoryFault.stackUnderflow, "MEM-Stack: stack.pop exceeded bytes pushed in the current frame");
+			return null;
+		}
+		immutable entry = memory.stackEntries[count - 1];
+		if (entry.size > remaining) {
+			recordFault(memory, MemoryFault.stackUnderflow, "MEM-Stack: stack.pop size does not match pushed block size");
+			return null;
+		}
+		remaining -= entry.size;
+		retireStackEntry(memory, entry);
+		cast(void) fp.dynarray.removeLast(memory.stackEntries, 1);
+	}
+	return stackTop(memory);
+}
+
+/// Returns the pointer at the top of the current comptime stack (`std.stack.top`), or null if no stack slots are live.
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///
+/// Returns: Current stack top pointer, or null if empty.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// assert(stackTop(memory) is null);
+/// ---
+ubyte* stackTop(ref ComptimeMemory memory) {
+	immutable count = fp.dynarray.size(memory.stackEntries);
+	if (count == 0) return null;
+	immutable index = memory.stackEntries[count - 1].regionIndex;
+	return memory.regions[index].base;
+}
+
+
+// --- comptime heap and static / string registration --------------------------
+
+/// Allocates `byteCount` bytes aligned to `alignment` on the budgeted comptime heap (`std.os.heap.allocate`, `IL-Memory`).
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   byteCount = Requested byte count.
+///   alignment = Power-of-two byte alignment.
+///
+/// Returns: Pointer to zero-initialized heap memory, or null after recording `outOfMemory` or `invalidAlignment`.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ubyte* block = heapAllocate(memory, 32, 16);
+/// assert(block !is null);
+/// assert(memory.liveBytes == 32);
+/// assert(heapFree(memory, block));
+/// ---
+ubyte* heapAllocate(ref ComptimeMemory memory, size_t byteCount, size_t alignment) @trusted {
+	if (!isValidAlignment(alignment)) {
+		recordFault(memory, MemoryFault.invalidAlignment, "MEM-Heap: alignment must be a non-zero power of two");
+		return null;
+	}
+	if (!withinBudget(memory, byteCount)) {
+		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: comptime memory limit exceeded");
+		return null;
+	}
+	ubyte* raw = runtimeAllocate(byteCount, alignment);
+	if (raw is null) {
+		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused comptime heap allocation");
+		return null;
+	}
+	Region region = Region(raw, byteCount, alignment, 0, ecrs.registry.invalidEntity, RegionKind.heap, true, true);
+	if (!fp.dynarray.pushBack(memory.regions, region)) {
+		runtimeFree(raw);
+		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused comptime region record");
+		return null;
+	}
+	memory.liveBytes += byteCount;
+	assert(validateInvariants(memory), "heapAllocate preserves ComptimeMemory invariants");
+	return raw;
+}
+
+/// Resizes a live comptime heap allocation to `newSize` bytes with `alignment` (`std.os.heap.reallocate`), leaving `pointer` valid on refusal (`MEM-Heap`).
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   pointer = Live comptime heap base pointer, or null.
+///   newSize = Requested byte count.
+///   alignment = Power-of-two byte alignment.
+///
+/// Returns: Resized pointer, or null after recording a fault (leaving `pointer` valid on budget/host refusal).
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ubyte* block = heapAllocate(memory, 8, 8);
+/// assert(checkedStoreScalar(memory, block, 4, 42));
+/// ubyte* resized = heapReallocate(memory, block, 32, 8);
+/// assert(resized !is null);
+/// ulong loaded = 0;
+/// assert(checkedLoadScalar(memory, resized, 4, loaded));
+/// assert(loaded == 42);
+/// assert(heapFree(memory, resized));
+/// ---
+ubyte* heapReallocate(ref ComptimeMemory memory, ubyte* pointer, size_t newSize, size_t alignment) @trusted {
+	if (pointer is null) return heapAllocate(memory, newSize, alignment);
+	if (!isValidAlignment(alignment)) {
+		recordFault(memory, MemoryFault.invalidAlignment, "MEM-Heap: alignment must be a non-zero power of two");
+		return null;
+	}
+	immutable existingIndex = findHeapBase(memory, pointer);
+	if (existingIndex == fp.pointer.notFound) return null;
+	immutable oldSize = memory.regions[existingIndex].size;
+	if (newSize > oldSize && !withinBudget(memory, newSize - oldSize)) {
+		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: comptime memory limit exceeded on reallocate");
+		return null;
+	}
+	ubyte* fresh = runtimeAllocate(newSize, alignment);
+	if (fresh is null) {
+		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused comptime reallocate");
+		return null;
+	}
+	immutable preserved = oldSize < newSize ? oldSize : newSize;
+	if (preserved > 0) fp.lifecycle.copy(fresh[0 .. preserved], pointer[0 .. preserved]);
+	Region replacement = Region(fresh, newSize, alignment, 0, ecrs.registry.invalidEntity, RegionKind.heap, true, true);
+	if (!fp.dynarray.pushBack(memory.regions, replacement)) {
+		runtimeFree(fresh);
+		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused comptime region record");
+		return null;
+	}
+	retireHeapRegion(memory, existingIndex);
+	memory.liveBytes += newSize;
+	assert(validateInvariants(memory), "heapReallocate preserves ComptimeMemory invariants");
+	return fresh;
+}
+
+/// Frees a live comptime heap pointer (`std.os.heap.free`); null is a no-op, while non-heap, interior, or already-freed pointers fault (`MEM-Heap`).
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   pointer = Pointer returned by `heapAllocate` or `heapReallocate`, or null.
+///
+/// Returns: True if freed cleanly (or null), false after recording a fault.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ubyte* block = heapAllocate(memory, 8, 8);
+/// assert(heapFree(memory, block));
+/// assert(!heapFree(memory, block));
+/// assert(memory.lastFault == MemoryFault.useAfterFree);
+/// ---
+bool heapFree(ref ComptimeMemory memory, ubyte* pointer) @trusted {
+	if (pointer is null) return true;
+	immutable existingIndex = findHeapBase(memory, pointer);
+	if (existingIndex == fp.pointer.notFound) return false;
+	retireHeapRegion(memory, existingIndex);
+	assert(validateInvariants(memory), "heapFree preserves ComptimeMemory invariants");
+	return true;
+}
+
+/// Registers (or returns the existing buffer for) a `StaticSlot` entity in comptime memory (`MEM-Static`).
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   slotEntity = Entity id of the `StaticSlot`.
+///   initialBytes = Initial byte payload (empty for zero-initialized storage).
+///   byteCount = Total slot size in bytes.
+///   alignment = Power-of-two byte alignment.
+///   access = `AccessMode.readOnly` or `AccessMode.readWrite`.
+///
+/// Returns: Pointer to the static buffer in comptime memory, or null on allocation refusal.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// immutable ubyte[3] data = [1, 2, 3];
+/// ubyte* first = registerStatic(memory, 7, data[], 3, 1, AccessMode.readOnly);
+/// ubyte* second = registerStatic(memory, 7, data[], 3, 1, AccessMode.readOnly);
+/// assert(first !is null);
+/// assert(first is second);
+/// ---
+ubyte* registerStatic(ref ComptimeMemory memory, ecrs.registry.EntityId slotEntity, const(ubyte)[] initialBytes, size_t byteCount, size_t alignment, AccessMode access) @trusted {
+	if (slotEntity != ecrs.registry.invalidEntity) {
+		foreach (ref region; fp.dynarray.slice(memory.regions))
+			if (region.live && region.staticEntity == slotEntity) return region.base;
+	}
+	immutable effectiveAlign = isValidAlignment(alignment) ? alignment : 1;
+	immutable effectiveSize = byteCount == 0 ? 1 : byteCount;
+	ubyte* storage = runtimeAllocate(effectiveSize, effectiveAlign);
+	if (storage is null) {
+		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused static storage allocation");
+		return null;
+	}
+	immutable copyBytes = initialBytes.length < effectiveSize ? initialBytes.length : effectiveSize;
+	if (copyBytes > 0) fp.lifecycle.copy(storage[0 .. copyBytes], initialBytes[0 .. copyBytes]);
+	immutable kind = access == AccessMode.readOnly ? RegionKind.staticReadOnly : RegionKind.staticWritable;
+	Region region = Region(storage, effectiveSize, effectiveAlign, 0, slotEntity, kind, true, true);
+	if (!fp.dynarray.pushBack(memory.regions, region)) {
+		runtimeFree(storage);
+		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused static region record");
+		return null;
+	}
+	return storage;
+}
+
+/// Registers a read-only NUL-terminated copy of `text` in comptime memory (`MEM-String`), rejecting any subsequent store with `MemoryFault.writeToReadOnly`.
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   text = String bytes (excluding the trailing NUL terminator added automatically).
+///
+/// Returns: Pointer to the read-only NUL-terminated bytes, or null on refusal.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ubyte* text = registerString(memory, "abc");
+/// assert(text !is null);
+/// assert(!checkedStoreScalar(memory, text, 1, 'x'));
+/// assert(memory.lastFault == MemoryFault.writeToReadOnly);
+/// ---
+ubyte* registerString(ref ComptimeMemory memory, const(char)[] text) @trusted {
+	immutable byteCount = text.length + 1;
+	ubyte* storage = runtimeAllocate(byteCount, 1);
+	if (storage is null) {
+		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused string literal storage");
+		return null;
+	}
+	if (text.length > 0) fp.lifecycle.copy(storage[0 .. text.length], cast(const(ubyte)[]) text);
+	storage[text.length] = 0;
+	Region region = Region(storage, byteCount, 1, 0, ecrs.registry.invalidEntity, RegionKind.stringLiteral, true, true);
+	if (!fp.dynarray.pushBack(memory.regions, region)) {
+		runtimeFree(storage);
+		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused string region record");
+		return null;
+	}
+	return storage;
+}
+
+
+// --- checked loads, stores, and pointer arithmetic ---------------------------
+
+/// Reads `byteCount` bytes from `pointer` into `destination`, checking null, liveness, and bounds (`MEM-Access`).
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   pointer = Source pointer in comptime memory.
+///   destination = Host buffer receiving the bytes.
+///   byteCount = Number of bytes to read.
+///
+/// Returns: True on valid read, false after recording `lastFault`.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ubyte* block = heapAllocate(memory, 4, 4);
+/// ubyte[4] bytes = [1, 2, 3, 4];
+/// assert(checkedStore(memory, block, bytes.ptr, 4));
+/// ubyte[4] readBack;
+/// assert(checkedLoad(memory, block, readBack.ptr, 4));
+/// assert(readBack == bytes);
+/// ---
+bool checkedLoad(ref ComptimeMemory memory, const(ubyte)* pointer, ubyte* destination, size_t byteCount) @trusted {
+	if (byteCount == 0) return true;
+	if (destination is null) return false;
+	if (!validateRange(memory, pointer, byteCount, AccessMode.readOnly)) return false;
+	fp.lifecycle.copy(destination[0 .. byteCount], pointer[0 .. byteCount]);
+	return true;
+}
+
+/// Writes `byteCount` bytes from `source` to `pointer`, checking null, liveness, bounds, and writability (`MEM-Access`, `MEM-String`).
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   pointer = Destination pointer in comptime memory.
+///   source = Host buffer supplying the bytes.
+///   byteCount = Number of bytes to write.
+///
+/// Returns: True on valid write, false after recording `lastFault`.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ubyte[4] zero;
+/// assert(!checkedStore(memory, null, zero.ptr, 4));
+/// assert(memory.lastFault == MemoryFault.nullDereference);
+/// ---
+bool checkedStore(ref ComptimeMemory memory, ubyte* pointer, const(ubyte)* source, size_t byteCount) @trusted {
+	if (byteCount == 0) return true;
+	if (source is null) return false;
+	if (!validateRange(memory, pointer, byteCount, AccessMode.readWrite)) return false;
+	fp.lifecycle.copy(pointer[0 .. byteCount], source[0 .. byteCount]);
+	return true;
+}
+
+/// Reads a little-endian scalar of `1 .. 8` bytes from `pointer` into `bits`, verifying bounds and liveness.
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   pointer = Source pointer in comptime memory.
+///   byteCount = Scalar width in bytes (`1 .. 8`).
+///   bits = Receives the zero-extended little-endian bit pattern.
+///
+/// Returns: True on valid load, false after recording `lastFault`.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ubyte* block = heapAllocate(memory, 8, 8);
+/// assert(checkedStoreScalar(memory, block, 2, 0xABCD));
+/// ulong value = 0;
+/// assert(checkedLoadScalar(memory, block, 2, value));
+/// assert(value == 0xABCD);
+/// ---
+bool checkedLoadScalar(ref ComptimeMemory memory, const(ubyte)* pointer, size_t byteCount, ref ulong bits) @trusted {
+	bits = 0;
+	if (byteCount == 0 || byteCount > 8) return false;
+	ubyte[8] raw;
+	if (!checkedLoad(memory, pointer, raw.ptr, byteCount)) return false;
+	ulong assembled = 0;
+	foreach (i; 0 .. byteCount)
+		assembled |= cast(ulong) raw[i] << (i * 8);
+	bits = assembled;
+	return true;
+}
+
+/// Writes the low `byteCount` (`1 .. 8`) little-endian bytes of `bits` to `pointer`, verifying bounds, liveness, and writability.
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   pointer = Destination pointer in comptime memory.
+///   byteCount = Scalar width in bytes (`1 .. 8`).
+///   bits = Bit pattern to store.
+///
+/// Returns: True on valid store, false after recording `lastFault`.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ubyte* block = heapAllocate(memory, 8, 8);
+/// assert(checkedStoreScalar(memory, block, 4, 0x1234_5678));
+/// ---
+bool checkedStoreScalar(ref ComptimeMemory memory, ubyte* pointer, size_t byteCount, ulong bits) @trusted {
+	if (byteCount == 0 || byteCount > 8) return false;
+	ubyte[8] raw;
+	foreach (i; 0 .. byteCount)
+		raw[i] = cast(ubyte) ((bits >> (i * 8)) & 0xFF);
+	return checkedStore(memory, pointer, raw.ptr, byteCount);
+}
+
+/// Computes `left - right` in bytes, verifying both pointers address the same live region (including one-past-the-end, `MEM-Access`).
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   left = First pointer.
+///   right = Second pointer.
+///   difference = Receives signed byte offset `left - right`.
+///
+/// Returns: True when both pointers belong to the same live region (or are both null), false after recording `lastFault`.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ubyte* block = heapAllocate(memory, 16, 8);
+/// ptrdiff_t diff = 0;
+/// assert(checkedDifference(memory, block + 12, block + 4, diff));
+/// assert(diff == 8);
+/// ---
+bool checkedDifference(ref ComptimeMemory memory, const(ubyte)* left, const(ubyte)* right, ref ptrdiff_t difference) @trusted {
+	difference = 0;
+	if (left is null && right is null) return true;
+	if (left is null || right is null) {
+		recordFault(memory, MemoryFault.unmatchedPointerDifference, "MEM-Access: pointer difference mixes null and non-null pointers");
+		return false;
+	}
+	immutable leftAddr = cast(size_t) left;
+	immutable rightAddr = cast(size_t) right;
+	foreach (ref region; fp.dynarray.slice(memory.regions)) {
+		if (!region.live) continue;
+		immutable base = cast(size_t) region.base;
+		immutable end = base + region.size;
+		if (leftAddr >= base && leftAddr <= end && rightAddr >= base && rightAddr <= end) {
+			difference = cast(ptrdiff_t) (leftAddr - rightAddr);
+			return true;
+		}
+	}
+	recordFault(memory, MemoryFault.unmatchedPointerDifference, "MEM-Access: pointer difference between pointers from different allocations");
+	return false;
+}
+
+/// Returns `true` if `pointer` falls inside any live or retired region tracked by `memory` (used to distinguish live pointers from interned `StringId` byte handles).
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   pointer = Candidate host pointer address.
+///
+/// Returns: `true` if `pointer` belongs to a tracked region in `memory`.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ubyte* block = heapAllocate(memory, 16, 8);
+/// assert(ownsAddress(memory, block));
+/// assert(!ownsAddress(memory, null));
+/// ---
+bool ownsAddress(ref const ComptimeMemory memory, const(ubyte)* pointer) @trusted {
+	if (pointer is null) return false;
+	immutable address = cast(size_t) pointer;
+	foreach (ref region; fp.dynarray.slice(memory.regions)) {
+		immutable base = cast(size_t) region.base;
+		immutable span = region.size == 0 ? 1 : region.size;
+		if (address >= base && address <= base + span) return true;
+	}
+	return false;
+}
+
+
+// --- C-ABI entry points for x64 JIT and Mizu ---------------------------------
+
+/// C-ABI wrapper calling `heapAllocate` on `rawMemory`.
+///
+/// Params:
+///   rawMemory = Pointer to `ComptimeMemory`.
+///   byteCount = Requested byte count.
+///   alignment = Power-of-two byte alignment.
+///
+/// Returns: Allocated pointer, or null on refusal.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ubyte* block = doirCoreComptimeAlloc(&memory, 8, 8);
+/// assert(block !is null);
+/// assert(doirCoreComptimeFree(&memory, block));
+/// ---
+extern(C) ubyte* doirCoreComptimeAlloc(void* rawMemory, size_t byteCount, size_t alignment) @trusted {
+	if (rawMemory is null) return null;
+	return heapAllocate(*cast(ComptimeMemory*) rawMemory, byteCount, alignment);
+}
+
+/// C-ABI wrapper calling `heapReallocate` on `rawMemory`.
+///
+/// Params:
+///   rawMemory = Pointer to `ComptimeMemory`.
+///   pointer = Existing comptime heap pointer, or null.
+///   newSize = Requested byte count.
+///   alignment = Power-of-two byte alignment.
+///
+/// Returns: Resized pointer, or null on refusal.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ubyte* block = doirCoreComptimeRealloc(&memory, null, 8, 8);
+/// assert(block !is null);
+/// ---
+extern(C) ubyte* doirCoreComptimeRealloc(void* rawMemory, ubyte* pointer, size_t newSize, size_t alignment) @trusted {
+	if (rawMemory is null) return null;
+	return heapReallocate(*cast(ComptimeMemory*) rawMemory, pointer, newSize, alignment);
+}
+
+/// C-ABI wrapper calling `heapFree` on `rawMemory`.
+///
+/// Params:
+///   rawMemory = Pointer to `ComptimeMemory`.
+///   pointer = Pointer to free, or null.
+///
+/// Returns: True on success, false on heap fault.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// assert(doirCoreComptimeFree(&memory, null));
+/// ---
+extern(C) bool doirCoreComptimeFree(void* rawMemory, ubyte* pointer) @trusted {
+	if (rawMemory is null) return false;
+	return heapFree(*cast(ComptimeMemory*) rawMemory, pointer);
+}
+
+/// C-ABI wrapper calling `stackAllocate` on `rawMemory`.
+///
+/// Params:
+///   rawMemory = Pointer to `ComptimeMemory`.
+///   byteCount = Slot size in bytes.
+///   alignment = Power-of-two byte alignment.
+///
+/// Returns: Pointer to stack slot, or null on fault.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// assert(doirCoreComptimeStackAlloc(&memory, 8, 8) !is null);
+/// ---
+extern(C) ubyte* doirCoreComptimeStackAlloc(void* rawMemory, size_t byteCount, size_t alignment) @trusted {
+	if (rawMemory is null) return null;
+	return stackAllocate(*cast(ComptimeMemory*) rawMemory, byteCount, alignment);
+}
+
+/// C-ABI wrapper calling `stackPop` on `rawMemory`; sets `*failed` to 1 on underflow.
+///
+/// Params:
+///   rawMemory = Pointer to `ComptimeMemory`.
+///   amount = Bytes to pop.
+///   failed = Receives `1` on underflow, `0` otherwise.
+///
+/// Returns: New stack top pointer, or null when empty or failed.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ubyte failed = 0;
+/// assert(doirCoreComptimeStackAlloc(&memory, 8, 8) !is null);
+/// cast(void) doirCoreComptimeStackPop(&memory, 8, &failed);
+/// assert(failed == 0);
+/// ---
+extern(C) ubyte* doirCoreComptimeStackPop(void* rawMemory, size_t amount, ubyte* failed) @trusted {
+	if (failed !is null) *failed = 0;
+	if (rawMemory is null) {
+		if (failed !is null) *failed = 1;
+		return null;
+	}
+	auto memory = cast(ComptimeMemory*) rawMemory;
+	resetFault(*memory);
+	ubyte* top = stackPop(*memory, amount);
+	if (memory.lastFault != MemoryFault.none && failed !is null) *failed = 1;
+	return top;
+}
+
+/// C-ABI wrapper calling `stackTop` on `rawMemory`.
+///
+/// Params:
+///   rawMemory = Pointer to `ComptimeMemory`.
+///
+/// Returns: Current stack top pointer, or null.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// assert(doirCoreComptimeStackTop(&memory) is null);
+/// ---
+extern(C) ubyte* doirCoreComptimeStackTop(void* rawMemory) @trusted {
+	if (rawMemory is null) return null;
+	return stackTop(*cast(ComptimeMemory*) rawMemory);
+}
+
+/// C-ABI wrapper calling `checkedLoadScalar` on `rawMemory`, returning `true` on success.
+///
+/// Params:
+///   rawMemory = Pointer to `ComptimeMemory`.
+///   pointer = Source address.
+///   byteCount = Width in bytes (`1 .. 8`).
+///   output = Receives loaded bits.
+///
+/// Returns: True on success, false on memory fault.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// ulong loaded = 0;
+/// assert(!doirCoreComptimeLoadScalar(&memory, null, 8, &loaded));
+/// ---
+extern(C) bool doirCoreComptimeLoadScalar(void* rawMemory, const(ubyte)* pointer, size_t byteCount, ulong* output) @trusted {
+	if (rawMemory is null || output is null) return false;
+	return checkedLoadScalar(*cast(ComptimeMemory*) rawMemory, pointer, byteCount, *output);
+}
+
+/// C-ABI wrapper calling `checkedStoreScalar` on `rawMemory`, returning `true` on success.
+///
+/// Params:
+///   rawMemory = Pointer to `ComptimeMemory`.
+///   pointer = Destination address.
+///   byteCount = Width in bytes (`1 .. 8`).
+///   bits = Value bits to store.
+///
+/// Returns: True on success, false on memory fault.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// assert(!doirCoreComptimeStoreScalar(&memory, null, 8, 1));
+/// ---
+extern(C) bool doirCoreComptimeStoreScalar(void* rawMemory, ubyte* pointer, size_t byteCount, ulong bits) @trusted {
+	if (rawMemory is null) return false;
+	return checkedStoreScalar(*cast(ComptimeMemory*) rawMemory, pointer, byteCount, bits);
+}
+
+/// C-ABI wrapper calling `checkedDifference` on `rawMemory`.
+///
+/// Params:
+///   rawMemory = Pointer to `ComptimeMemory`.
+///   left = First pointer.
+///   right = Second pointer.
+///   output = Receives signed byte difference.
+///
+/// Returns: True on success, false on unmatched pointers.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// ptrdiff_t diff = 1;
+/// assert(doirCoreComptimeDiff(&memory, null, null, &diff));
+/// assert(diff == 0);
+/// ---
+extern(C) bool doirCoreComptimeDiff(void* rawMemory, const(ubyte)* left, const(ubyte)* right, ptrdiff_t* output) @trusted {
+	if (rawMemory is null || output is null) return false;
+	return checkedDifference(*cast(ComptimeMemory*) rawMemory, left, right, *output);
+}
+
+/// C-ABI wrapper entering a new comptime call frame on `rawMemory`.
+///
+/// Params:
+///   rawMemory = Pointer to `ComptimeMemory`.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// doirCoreComptimeEnterFrame(&memory);
+/// doirCoreComptimeExitFrame(&memory);
+/// assert(memory.currentFrame == 0);
+/// ---
+extern(C) void doirCoreComptimeEnterFrame(void* rawMemory) @trusted {
+	if (rawMemory !is null) enterFrame(*cast(ComptimeMemory*) rawMemory);
+}
+
+/// C-ABI wrapper exiting the current comptime call frame on `rawMemory`.
+///
+/// Params:
+///   rawMemory = Pointer to `ComptimeMemory`.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// doirCoreComptimeExitFrame(&memory);
+/// assert(memory.currentFrame == 0);
+/// ---
+extern(C) void doirCoreComptimeExitFrame(void* rawMemory) @trusted {
+	if (rawMemory !is null) exitFrame(*cast(ComptimeMemory*) rawMemory);
+}
+
+
+// --- helpers -----------------------------------------------------------------
+
+private struct AlignedHeader {
+	void* raw;
+	size_t size;
+	size_t alignment;
+}
+
+private bool isValidAlignment(size_t alignment) {
+	return alignment > 0 && (alignment & (alignment - 1)) == 0;
+}
+
+private bool withinBudget(ref const ComptimeMemory memory, size_t additionalBytes) {
+	if (additionalBytes > memory.memoryLimit) return false;
+	return memory.liveBytes <= memory.memoryLimit - additionalBytes;
+}
+
+private void recordFault(ref ComptimeMemory memory, MemoryFault fault, string detail) {
+	memory.lastFault = fault;
+	memory.faultDetail = detail;
+}
+
+private ubyte* pushStackRegion(ref ComptimeMemory memory, size_t byteCount, size_t alignment) @trusted {
+	if (!isValidAlignment(alignment)) {
+		recordFault(memory, MemoryFault.invalidAlignment, "MEM-Stack: stack alignment must be a non-zero power of two");
+		return null;
+	}
+	if (!withinBudget(memory, byteCount)) {
+		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: comptime memory limit exceeded on stack allocation");
+		return null;
+	}
+	ubyte* raw = runtimeAllocate(byteCount, alignment);
+	if (raw is null) {
+		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused stack allocation");
+		return null;
+	}
+	immutable regionIndex = fp.dynarray.size(memory.regions);
+	Region region = Region(raw, byteCount, alignment, memory.currentFrame, ecrs.registry.invalidEntity, RegionKind.stack, true, true);
+	if (!fp.dynarray.pushBack(memory.regions, region)) {
+		runtimeFree(raw);
+		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused stack region record");
+		return null;
+	}
+	StackEntry entry = StackEntry(regionIndex, memory.currentFrame, byteCount);
+	if (!fp.dynarray.pushBack(memory.stackEntries, entry)) {
+		cast(void) fp.dynarray.removeLast(memory.regions, 1);
+		runtimeFree(raw);
+		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused stack entry");
+		return null;
+	}
+	memory.liveBytes += byteCount;
+	assert(validateInvariants(memory), "pushStackRegion preserves ComptimeMemory invariants");
+	return raw;
+}
+
+private void retireStackEntry(ref ComptimeMemory memory, StackEntry entry) @trusted {
+	auto region = &memory.regions[entry.regionIndex];
+	if (!region.live) return;
+	region.live = false;
+	if (memory.liveBytes >= region.size) memory.liveBytes -= region.size;
+	if (region.owned && region.base !is null) {
+		runtimeFree(region.base);
+		region.owned = false;
+	}
+}
+
+private void retireHeapRegion(ref ComptimeMemory memory, size_t regionIndex) @trusted {
+	auto region = &memory.regions[regionIndex];
+	region.live = false;
+	if (memory.liveBytes >= region.size) memory.liveBytes -= region.size;
+	if (region.owned && region.base !is null) {
+		runtimeFree(region.base);
+		region.owned = false;
+	}
+}
+
+private size_t findHeapBase(ref ComptimeMemory memory, const(ubyte)* pointer) @trusted {
+	immutable address = cast(size_t) pointer;
+	foreach (i, ref region; fp.dynarray.slice(memory.regions)) {
+		if (region.live && region.kind == RegionKind.heap && cast(size_t) region.base == address)
+			return i;
+	}
+	foreach_reverse (ref region; fp.dynarray.slice(memory.regions)) {
+		if (!region.live && region.kind == RegionKind.heap && cast(size_t) region.base == address) {
+			recordFault(memory, MemoryFault.useAfterFree, "MEM-Heap: pointer was already freed");
+			return fp.pointer.notFound;
+		}
+	}
+	recordFault(memory, MemoryFault.invalidFree, "MEM-Heap: pointer is not a live comptime heap allocation base");
+	return fp.pointer.notFound;
+}
+
+private bool validateRange(ref ComptimeMemory memory, const(ubyte)* pointer, size_t byteCount, AccessMode access) @trusted {
+	if (pointer is null) {
+		recordFault(memory, MemoryFault.nullDereference, "MEM-Access: null pointer dereference");
+		return false;
+	}
+	immutable address = cast(size_t) pointer;
+	if (address > size_t.max - byteCount) {
+		recordFault(memory, MemoryFault.outOfBounds, "MEM-Access: address range overflows pointer space");
+		return false;
+	}
+	immutable end = address + byteCount;
+	foreach (ref region; fp.dynarray.slice(memory.regions)) {
+		if (!region.live) continue;
+		immutable base = cast(size_t) region.base;
+		if (address >= base && end <= base + region.size) {
+			if (access == AccessMode.readWrite && (region.kind == RegionKind.staticReadOnly || region.kind == RegionKind.stringLiteral)) {
+				recordFault(memory, MemoryFault.writeToReadOnly, region.kind == RegionKind.stringLiteral ? "MEM-String: cannot write through a string literal pointer" : "MEM-Access: cannot write through a read-only static pointer");
+				return false;
+			}
+			return true;
+		}
+	}
+	foreach_reverse (ref region; fp.dynarray.slice(memory.regions)) {
+		if (region.live) continue;
+		immutable base = cast(size_t) region.base;
+		if (address >= base && address < base + (region.size == 0 ? 1 : region.size)) {
+			if (region.kind == RegionKind.stack)
+				recordFault(memory, MemoryFault.danglingStack, "MEM-Comptime: dereferenced pointer to an exited stack frame");
+			else
+				recordFault(memory, MemoryFault.useAfterFree, "MEM-Heap: dereferenced freed heap memory");
+			return false;
+		}
+	}
+	recordFault(memory, MemoryFault.outOfBounds, "MEM-Access: pointer access outside live comptime allocation bounds");
+	return false;
+}
+
+
+// --- tests -------------------------------------------------------------------
+
+@system unittest {
+	// Runtime aligned heap supports arbitrary power-of-two alignments and preserves bytes on refusal.
+	assert(runtimeAllocate(16, 0) is null, "zero alignment is refused");
+	assert(runtimeAllocate(16, 3) is null, "non-power-of-two alignment is refused");
+	ubyte* aligned = runtimeAllocate(40, 128);
+	assert(aligned !is null, "128-byte aligned allocation succeeds");
+	assert((cast(size_t) aligned & 127) == 0, "returned pointer meets 128-byte alignment");
+	foreach (i; 0 .. 40) aligned[i] = cast(ubyte) (i + 1);
+	const previous = fp.testing.limitAllocations(0);
+	immutable refusedGrow = runtimeReallocate(aligned, 128, 128) is null;
+	fp.testing.restoreAllocator(previous);
+	assert(refusedGrow, "spent budget refuses runtimeReallocate");
+	assert(aligned[0] == 1, "refused runtimeReallocate leaves original bytes intact");
+	assert(aligned[39] == 40, "refused runtimeReallocate leaves tail byte intact");
+	ubyte* grown = runtimeReallocate(aligned, 128, 256);
+	assert(grown !is null, "runtimeReallocate succeeds once budget restored");
+	assert((cast(size_t) grown & 255) == 0, "resized pointer meets 256-byte alignment");
+	assert(grown[39] == 40, "resized block keeps old bytes");
+	assert(grown[127] == 0, "newly grown tail starts zeroed");
+	runtimeFree(grown);
+}
+
+@system unittest {
+	// ComptimeMemory catches IL-Memory, MEM-Heap, MEM-Stack, MEM-String, MEM-Static, MEM-Comptime, and MEM-Access.
+	ComptimeMemory memory;
+	memory.memoryLimit = 1024;
+	scope(exit) free(memory);
+
+	const overBudget = heapAllocate(memory, 2048, 8);
+	assert(overBudget is null, "allocation over IL-Memory cap is refused");
+	assert(memory.lastFault == MemoryFault.outOfMemory, "over-budget allocation records outOfMemory");
+
+	resetFault(memory);
+	ubyte* first = heapAllocate(memory, 16, 8);
+	ubyte* second = heapAllocate(memory, 16, 8);
+	assert(first !is null, "first comptime allocation succeeds");
+	assert(second !is null, "second comptime allocation succeeds");
+	assert(memory.liveBytes == 32, "liveBytes tracks both allocations");
+	assert(checkedStoreScalar(memory, first, 8, 0xCAFE_BABE_1234_5678UL), "in-bounds store succeeds");
+	assert(!checkedStoreScalar(memory, first + 12, 8, 0), "straddling out-of-bounds store fails");
+	assert(memory.lastFault == MemoryFault.outOfBounds, "straddling store records outOfBounds");
+
+	ptrdiff_t diff = 0;
+	assert(checkedDifference(memory, first + 16, first, diff), "one-past-the-end pointer difference succeeds");
+	assert(diff == 16, "pointer difference equals allocation size");
+	assert(!checkedDifference(memory, second, first, diff), "cross-allocation pointer difference fails");
+	assert(memory.lastFault == MemoryFault.unmatchedPointerDifference, "cross-allocation difference records unmatchedPointerDifference");
+
+	assert(!heapFree(memory, first + 4), "freeing interior pointer fails");
+	assert(memory.lastFault == MemoryFault.invalidFree, "interior free records invalidFree");
+	assert(heapFree(memory, first), "freeing base pointer succeeds");
+	ulong value;
+	value = 0;
+	assert(!checkedLoadScalar(memory, first, 8, value), "reading freed pointer fails");
+	assert(memory.lastFault == MemoryFault.useAfterFree, "reading freed pointer records useAfterFree");
+	assert(!heapFree(memory, first), "double free fails");
+	assert(memory.lastFault == MemoryFault.useAfterFree, "double free records useAfterFree");
+
+	// Read-only strings and static storage reject writes; writable static storage allows them.
+	ubyte* text = registerString(memory, "hello");
+	assert(text !is null, "registerString succeeds");
+	assert(checkedLoadScalar(memory, text, 1, value), "reading string byte succeeds");
+	assert(value == 'h', "string literal byte matches");
+	assert(!checkedStoreScalar(memory, text, 1, 'H'), "writing string literal fails");
+	assert(memory.lastFault == MemoryFault.writeToReadOnly, "writing string records writeToReadOnly");
+
+	ubyte* writableStatic = registerStatic(memory, 99, null, 8, 8, AccessMode.readWrite);
+	assert(writableStatic !is null, "registerStatic writable succeeds");
+	assert(checkedStoreScalar(memory, writableStatic, 8, 777), "writing mutable static succeeds");
+	assert(checkedLoadScalar(memory, writableStatic, 8, value), "reading mutable static succeeds");
+	assert(value == 777, "mutable static round-trips value");
+
+	// Stack frames invalidate slots upon exit and stackPop catches underflow.
+	enterFrame(memory);
+	ubyte* frameSlot = stackAllocate(memory, 8, 8);
+	assert(frameSlot !is null, "stackAllocate succeeds inside frame");
+	assert(checkedStoreScalar(memory, frameSlot, 8, 1234), "store into live stack slot succeeds");
+	assert(stackPop(memory, 16) is null, "over-popping fails");
+	assert(memory.lastFault == MemoryFault.stackUnderflow, "over-pop records stackUnderflow");
+	exitFrame(memory);
+	assert(!checkedLoadScalar(memory, frameSlot, 8, value), "reading exited stack frame slot fails");
+	assert(memory.lastFault == MemoryFault.danglingStack, "reading exited frame slot records danglingStack");
+	assert(heapFree(memory, second), "freeing second allocation succeeds");
+	assert(memory.liveBytes == 0, "all live comptime bytes returned to zero");
+	assert(validateInvariants(memory), "final memory invariants hold");
+}

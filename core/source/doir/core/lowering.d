@@ -103,6 +103,7 @@ struct LoweredFunction {
 	fp.dynarray.DynamicArray!KeyEntry calleeKeys; /// Flat storage of specialization keys referenced by `callees`.
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) created; /// Every detached entity owned by this lowered function.
 	bool provenanceRecorded; /// True if `LoweredFrom` components were attached to `created`.
+	bool isComptime; /// True if lowered in `LowerMode.comptime` for in-process comptime execution.
 
 	/// Remaps every entity id held inside `self` (`E-Remap`).
 	///
@@ -223,6 +224,7 @@ Lowered lowerFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.regis
 
 	lowered.source = routine;
 	lowered.provenanceRecorded = state.recordProvenance;
+	lowered.isComptime = mode == LowerMode.comptime;
 	lowered.root = createDetached(state, routine, doir.core.components.lowering.RegionRole.statement);
 	if (lowered.root == ecrs.registry.invalidEntity) return abortLowering(evaluation, lowered);
 	if (!setDetached!(doir.core.components.ast.Block)(state, lowered.root, doir.core.components.ast.Block()))
@@ -232,6 +234,9 @@ Lowered lowerFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.regis
 	const returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*store, functionType);
 	lowered.returnType = returned is null ? doir.core.resolution.builtinNamed(evaluation, "void") : resolveTypeEntity(state, doir.core.types.through(*store, returned.type));
 
+	immutable savedRuntimeStage = evaluation.loweringRuntime;
+	evaluation.loweringRuntime = mode == LowerMode.runtime;
+	scope(exit) evaluation.loweringRuntime = savedRuntimeStage;
 	Yield yield;
 	immutable result = lowerBlockEntity(state, routine, 0, RegionMode.functionBody, yield);
 	if (result != Lowered.done) return abortLowering(evaluation, lowered, result);
@@ -289,6 +294,9 @@ Lowered lowerProgram(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 	if (!setDetached!(doir.core.components.ast.Block)(state, lowered.root, doir.core.components.ast.Block()))
 		return abortLowering(evaluation, lowered);
 	if (!precreateLabels(state, program)) return abortLowering(evaluation, lowered);
+	immutable savedRuntimeStage = evaluation.loweringRuntime;
+	evaluation.loweringRuntime = true;
+	scope(exit) evaluation.loweringRuntime = savedRuntimeStage;
 	immutable entryCount = fp.dynarray.size(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, program).related);
 	foreach (i; 0 .. entryCount) {
 		immutable entry = ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, program).related[i];
@@ -967,10 +975,17 @@ private Lowered lowerToRuntime(ref State state, ecrs.registry.EntityId line, ecr
 
 private bool isEffectfulHook(const(char)[] path) {
 	return path == "diagnostics.assert"
+		|| path == "diagnostics.info" || path == "diagnostics.warning" || path == "diagnostics.error"
+		|| path == "attributes.mark" || path == "attributes.set" || path == "meta.types.set_attribute_id"
 		|| path == "meta.types.always_comptime" || path == "meta.types.never_comptime"
 		|| path == "meta.types.union" || path == "meta.types.packed"
 		|| path == "meta.functions.always_inline" || path == "meta.functions.never_inline"
 		|| path == "meta.functions.always_inline_recursively" || path == "pointers.read_only";
+}
+
+private bool isPerExecutionPrimitive(const(char)[] path, LowerMode mode) {
+	if (fp.string.startsWith(path, "stack.") || fp.string.startsWith(path, "os.")) return true;
+	return mode == LowerMode.runtime && fp.string.startsWith(path, "pointers.") && path != "pointers.read_only";
 }
 
 private bool withinRoot(ref const ecrs.context.Context store, ecrs.registry.EntityId entity, ecrs.registry.EntityId root) {
@@ -1088,13 +1103,14 @@ private Lowered lowerCallOrFold(ref State state, ecrs.registry.EntityId line, ec
 	}
 	immutable deferHook = state.dynamicDepth > 0 && isEffectfulHook(path);
 	immutable neverComptime = (doir.core.folding.calleeFlags(*evaluation, line) & doir.core.components.ast.Flags.NeverComptime) != 0;
-	if (!hasRuntime && !deferHook && !neverComptime) {
+	if (!hasRuntime && !deferHook && !neverComptime && !isPerExecutionPrimitive(path, state.mode)) {
 		immutable folded = foldCallLine(state, line, given, false);
 		if (folded != Lowered.pending) return folded;
 	}
 	if (state.mode == LowerMode.runtime && state.targetHost != ecrs.registry.invalidEntity)
 		return lowerTargetCall(state, line, callee, path, given, depth, mode);
 	if (isIntrinsicPrimitive(path)) return emitFlatPrimitive(state, line, callee, path, given);
+	if (fp.string.startsWith(path, "os.")) return emitFlatCall(state, line, callee, given);
 	if (path.length != 0 && doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null)
 		return emitFlatCall(state, line, callee, given);
 	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, callee)) {
@@ -1442,8 +1458,10 @@ private Lowered inlineUserCall(ref State state, ecrs.registry.EntityId line, ecr
 	state.inlineTarget = &target;
 	++state.inlineDepth;
 	state.dynamicDepth = 0;
+	if (!fp.dynarray.pushBack(state.evaluation.inlinedCalls, line)) return refuseLowering(*state.evaluation);
 	Yield inner;
 	immutable lowered = lowerBlockEntity(state, callee, depth + 1, mode, inner);
+	cast(void) fp.dynarray.removeLast(state.evaluation.inlinedCalls, 1);
 	state.inlineTarget = savedTarget;
 	--state.inlineDepth;
 	state.dynamicDepth = savedDepth;

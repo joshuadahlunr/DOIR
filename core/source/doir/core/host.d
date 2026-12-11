@@ -17,7 +17,9 @@ static import doir.core.components.source;
 static import doir.core.components.types;
 static import doir.core.diagnostics;
 static import doir.core.evaluation;
+static import doir.core.host_memory;
 static import doir.core.host_names;
+static import doir.core.host_reflection;
 static import doir.core.limits;
 static import doir.core.modifiers;
 static import doir.core.positions;
@@ -117,10 +119,26 @@ private const(doir.core.components.semantics.Comptime)[] argumentsOf(const(doir.
 
 // --- reflection --------------------------------------------------------------
 
-// meta.entity_of and meta.from_entity: a binding's entity is the binding, and an entity stands for the binding it names.
+// meta.entity_of: a binding's entity is the binding.
 private extern(C) HookResult identity(void*, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
 	auto given = argumentsOf(arguments, count);
 	if (given.length != 1 || given[0].kind != doir.core.components.semantics.ComptimeKind.entity) return HookResult.pending;
+	return answer(result, given[0]);
+}
+
+// meta.from_entity: unwraps scalar comptime value entities (such as `meta.numbers.min_value`), or returns the binding entity itself.
+private extern(C) HookResult fromEntityHook(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	auto evaluation = &evaluationOf(host);
+	auto given = argumentsOf(arguments, count);
+	if (given.length != 1 || given[0].kind != doir.core.components.semantics.ComptimeKind.entity) return HookResult.pending;
+	if (const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, given[0].entity)) {
+		if (folded.kind == doir.core.components.semantics.ComptimeKind.integer
+			|| folded.kind == doir.core.components.semantics.ComptimeKind.float_
+			|| folded.kind == doir.core.components.semantics.ComptimeKind.bytes
+			|| folded.kind == doir.core.components.semantics.ComptimeKind.pointer
+			|| folded.kind == doir.core.components.semantics.ComptimeKind.staticPointer)
+			return answer(result, *folded);
+	}
 	return answer(result, given[0]);
 }
 
@@ -861,8 +879,18 @@ private extern(C) HookResult primitiveHook(doir.core.primitives.Operation operat
 /// The core's table: the hooks over the store and its types and the machine primitives' comptime bodies (`C-Interpret`), at the revision of `reference/host.doir` it implements.
 static immutable Entry[] entries = [
 	Entry("load_library", &loadLibraryHook),
-	Entry("meta.entity_of", &identity), Entry("meta.from_entity", &identity), Entry("meta.type_of", &typeOfHook),
+	Entry("meta.entity_of", &identity), Entry("meta.from_entity", &fromEntityHook), Entry("meta.type_of", &typeOfHook),
+	Entry("meta.name_of", &doir.core.host_reflection.nameOfHook),
+	Entry("meta.member_count", &doir.core.host_reflection.memberCountHook),
+	Entry("meta.member", &doir.core.host_reflection.memberHook),
+	Entry("meta.argument_count", &doir.core.host_reflection.argumentCountHook),
+	Entry("meta.argument", &doir.core.host_reflection.argumentHook),
+	Entry("meta.call_being_inlined", &doir.core.host_reflection.callBeingInlinedHook),
+	Entry("meta.parameter_count", &doir.core.host_reflection.parameterCountHook),
+	Entry("meta.parameter", &doir.core.host_reflection.parameterHook),
+	Entry("meta.return_type", &doir.core.host_reflection.returnTypeHook),
 	Entry("meta.types.is_type", &askHook!(Query.isType)),
+	Entry("meta.types.set_attribute_id", &doir.core.host_reflection.setAttributeIdHook),
 	Entry("meta.types.array", &constructHook!(true, doir.core.components.ast.ReservedUnique.structural)),
 	Entry("meta.types.pointer", &constructHook!(false, doir.core.components.ast.ReservedUnique.structural)),
 	Entry("meta.types.function_pointer", &constructHook!(false, doir.core.components.ast.ReservedUnique.functionPointer)),
@@ -872,20 +900,74 @@ static immutable Entry[] entries = [
 	Entry("meta.types.packed", &modifyHook!(doir.core.components.ast.Flags.Packed)),
 	Entry("meta.types.distinct_copy", &distinctCopy),
 	Entry("meta.types.size_bits", &askHook!(Query.size)), Entry("meta.types.align_bits", &askHook!(Query.alignment)), Entry("meta.types.stride_bits", &askHook!(Query.stride)),
-	Entry("meta.types.is_same_type", &isSameType), Entry("meta.types.is_pointer", &askHook!(Query.isPointer)), Entry("meta.types.is_array", &askHook!(Query.isArray)), Entry("meta.types.has_fields", &askHook!(Query.hasFields)),
+	Entry("meta.types.is_same_type", &isSameType), Entry("meta.types.converts_implicitly", &doir.core.host_reflection.convertsImplicitlyHook),
+	Entry("meta.types.is_pointer", &askHook!(Query.isPointer)), Entry("meta.types.is_array", &askHook!(Query.isArray)), Entry("meta.types.has_fields", &askHook!(Query.hasFields)),
 	Entry("meta.types.is_union", &askHook!(Query.isUnion)), Entry("meta.types.is_packed", &askHook!(Query.isPacked)), Entry("meta.types.pointed_to_type", &askHook!(Query.pointee)), Entry("meta.types.element", &askHook!(Query.pointee)),
-	Entry("meta.types.array_size", &askHook!(Query.length)), Entry("meta.types.field_count", &askHook!(Query.fieldCount)), Entry("meta.types.field_offset_bits", &fieldOffset),
+	Entry("meta.types.array_size", &askHook!(Query.length)), Entry("meta.types.field_count", &askHook!(Query.fieldCount)),
+	Entry("meta.types.field", &doir.core.host_reflection.fieldHook), Entry("meta.types.field_type", &doir.core.host_reflection.fieldTypeHook),
+	Entry("meta.types.field_offset_bits", &fieldOffset), Entry("meta.types.field_pointer", &doir.core.host_reflection.fieldPointerHook),
 	Entry("meta.numbers.is_integer", &askHook!(Query.isInteger)), Entry("meta.numbers.is_float", &askHook!(Query.isFloat)), Entry("meta.numbers.is_signed", &askHook!(Query.isSigned)), Entry("meta.numbers.is_unsigned", &askHook!(Query.isUnsigned)),
+	Entry("meta.numbers.min_value", &doir.core.host_reflection.minValueHook), Entry("meta.numbers.max_value", &doir.core.host_reflection.maxValueHook),
+	Entry("meta.numbers.not_a_number", &doir.core.host_reflection.notANumberLimitHook), Entry("meta.numbers.infinity", &doir.core.host_reflection.infinityLimitHook),
+	Entry("meta.numbers.bits_excluding_sign", &doir.core.host_reflection.bitsExcludingSignHook),
 	Entry("meta.functions.always_inline", &modifyHook!(doir.core.components.ast.Flags.Inline)),
 	Entry("meta.functions.never_inline", &modifyHook!(doir.core.components.ast.Flags.NeverInline)),
 	Entry("meta.functions.always_inline_recursively", &modifyHook!(doir.core.components.ast.Flags.Flatten)),
 	Entry("meta.functions.load_from_library", &loadFromLibraryHook),
 	Entry("meta.functions.set_symbol_name", &setSymbolNameHook),
+	Entry("meta.source_location.get", &doir.core.host_reflection.sourceLocationGetHook),
+	Entry("meta.source_location.start_line", &doir.core.host_reflection.sourceStartLineHook),
+	Entry("meta.source_location.start_column", &doir.core.host_reflection.sourceStartColumnHook),
+	Entry("meta.source_location.end_line", &doir.core.host_reflection.sourceEndLineHook),
+	Entry("meta.source_location.end_column", &doir.core.host_reflection.sourceEndColumnHook),
+	Entry("numbers.integer_available", &doir.core.host_reflection.integerAvailableHook),
+	Entry("numbers.float_available", &doir.core.host_reflection.floatAvailableHook),
+	Entry("numbers.widen", &convertHook!(Conversion.widen)), Entry("numbers.truncate", &convertHook!(Conversion.truncate)), Entry("numbers.float_convert", &convertHook!(Conversion.floatConvert)),
+	Entry("would_overflow.add", &primitiveHook!(doir.core.primitives.Operation.add, Family.overflow)),
+	Entry("would_overflow.subtract", &primitiveHook!(doir.core.primitives.Operation.subtract, Family.overflow)),
+	Entry("would_overflow.multiply", &primitiveHook!(doir.core.primitives.Operation.multiply, Family.overflow)),
+	Entry("would_overflow.divide", &primitiveHook!(doir.core.primitives.Operation.divide, Family.overflow)),
+	Entry("would_overflow.remainder", &primitiveHook!(doir.core.primitives.Operation.remainder, Family.overflow)),
+	Entry("would_overflow.shift_left", &primitiveHook!(doir.core.primitives.Operation.shiftLeft, Family.overflow)),
+	Entry("would_overflow.negate", &primitiveHook!(doir.core.primitives.Operation.negate, Family.overflow)),
+	Entry("would_overflow.truncate", &doir.core.host_reflection.wouldOverflowTruncateHook),
+	Entry("packs.count", &doir.core.host_reflection.packsCountHook),
+	Entry("packs.type_of", &doir.core.host_reflection.packsTypeOfHook),
+	Entry("packs.get", &doir.core.host_reflection.packsGetHook),
+	Entry("diagnostics.assert", &assertHook),
+	Entry("diagnostics.info", &doir.core.host_reflection.diagnosticInfoHook),
+	Entry("diagnostics.warning", &doir.core.host_reflection.diagnosticWarningHook),
+	Entry("diagnostics.error", &doir.core.host_reflection.diagnosticErrorHook),
+	Entry("attributes.id_of_type", &doir.core.host_reflection.idOfTypeHook),
+	Entry("attributes.id_of_name", &doir.core.host_reflection.idOfNameHook),
+	Entry("attributes.has", &doir.core.host_reflection.attributesHasHook),
+	Entry("attributes.mark", &doir.core.host_reflection.attributesMarkHook),
+	Entry("attributes.set", &doir.core.host_reflection.attributesSetHook),
+	Entry("attributes.get", &doir.core.host_reflection.attributesGetHook),
+	Entry("is_comptime_evaluation", &doir.core.host_reflection.isComptimeEvaluationHook),
 	Entry("static.allocate", &staticAllocateHook),
 	Entry("static.allocate_read_only", &staticAllocateReadOnlyHook),
+	Entry("stack.load", &doir.core.host_memory.stackLoadHook),
+	Entry("stack.store", &doir.core.host_memory.stackStoreHook),
+	Entry("stack.push", &doir.core.host_memory.stackPushHook),
+	Entry("stack.pop", &doir.core.host_memory.stackPopHook),
+	Entry("stack.allocate", &doir.core.host_memory.stackAllocateHook),
+	Entry("stack.top", &doir.core.host_memory.stackTopHook),
+	Entry("os.heap.allocate", &doir.core.host_memory.heapAllocateHook),
+	Entry("os.heap.reallocate", &doir.core.host_memory.heapReallocateHook),
+	Entry("os.heap.free", &doir.core.host_memory.heapFreeHook),
 	Entry("pointers.read_only", &modifyHook!(doir.core.components.ast.Flags.ReadOnly)),
-	Entry("diagnostics.assert", &assertHook),
-	Entry("numbers.widen", &convertHook!(Conversion.widen)), Entry("numbers.truncate", &convertHook!(Conversion.truncate)), Entry("numbers.float_convert", &convertHook!(Conversion.floatConvert)),
+	Entry("pointers.load", &doir.core.host_memory.pointersLoadHook),
+	Entry("pointers.store", &doir.core.host_memory.pointersStoreHook),
+	Entry("pointers.offset", &doir.core.host_memory.pointersOffsetHook),
+	Entry("pointers.element_pointer", &doir.core.host_memory.pointersElementPointerHook),
+	Entry("pointers.difference", &doir.core.host_memory.pointersDifferenceHook),
+	Entry("pointers.is_null", &doir.core.host_memory.pointersIsNullHook),
+	Entry("pointers.null", &doir.core.host_memory.pointersNullHook),
+	Entry("pointers.load_field", &doir.core.host_memory.pointersLoadFieldHook),
+	Entry("pointers.store_field", &doir.core.host_memory.pointersStoreFieldHook),
+	Entry("reinterpret_bits", &doir.core.host_reflection.reinterpretBitsHook),
+	Entry("copy", &doir.core.host_reflection.copyHook),
 	Entry("integer.is_equal", &primitiveHook!(doir.core.primitives.Operation.isEqual, Family.integer)),
 	Entry("float.is_equal", &primitiveHook!(doir.core.primitives.Operation.isEqual, Family.float_)),
 	Entry("integer.is_not_equal", &primitiveHook!(doir.core.primitives.Operation.isNotEqual, Family.integer)),
@@ -918,6 +1000,7 @@ static immutable Entry[] entries = [
 	Entry("float.is_negative", &primitiveHook!(doir.core.primitives.Operation.isNegative, Family.float_)),
 	Entry("integer.is_positive", &primitiveHook!(doir.core.primitives.Operation.isPositive, Family.integer)),
 	Entry("float.is_positive", &primitiveHook!(doir.core.primitives.Operation.isPositive, Family.float_)),
+	Entry("square_root", &doir.core.host_reflection.squareRootHook),
 	Entry("bitwise_xor", &primitiveHook!(doir.core.primitives.Operation.bitwiseXor, Family.integer)),
 	Entry("bitwise_or", &primitiveHook!(doir.core.primitives.Operation.bitwiseOr, Family.integer)),
 	Entry("bitwise_and", &primitiveHook!(doir.core.primitives.Operation.bitwiseAnd, Family.integer)),
@@ -927,13 +1010,8 @@ static immutable Entry[] entries = [
 	Entry("logical_not", &primitiveHook!(doir.core.primitives.Operation.logicalNot, Family.integer)),
 	Entry("logical_and", &primitiveHook!(doir.core.primitives.Operation.logicalAnd, Family.integer)),
 	Entry("logical_or", &primitiveHook!(doir.core.primitives.Operation.logicalOr, Family.integer)),
-	Entry("would_overflow.add", &primitiveHook!(doir.core.primitives.Operation.add, Family.overflow)),
-	Entry("would_overflow.subtract", &primitiveHook!(doir.core.primitives.Operation.subtract, Family.overflow)),
-	Entry("would_overflow.multiply", &primitiveHook!(doir.core.primitives.Operation.multiply, Family.overflow)),
-	Entry("would_overflow.divide", &primitiveHook!(doir.core.primitives.Operation.divide, Family.overflow)),
-	Entry("would_overflow.remainder", &primitiveHook!(doir.core.primitives.Operation.remainder, Family.overflow)),
-	Entry("would_overflow.shift_left", &primitiveHook!(doir.core.primitives.Operation.shiftLeft, Family.overflow)),
-	Entry("would_overflow.negate", &primitiveHook!(doir.core.primitives.Operation.negate, Family.overflow)),
+	Entry("is_infinite", &doir.core.host_reflection.isInfiniteHook),
+	Entry("is_not_a_number", &doir.core.host_reflection.isNotANumberHook),
 ];
 
 /// The table `doir.core.folding` calls through.
@@ -1025,4 +1103,97 @@ static immutable HostServices table = HostServices(doir.core.host_names.hostRevi
 	fp.testing.restoreAllocator(previous);
 	assert(evaluation.refused, "evaluation.refused set");
 	evaluation.refused = false;
+}
+
+@system unittest { // Phase 10 HostServices hooks: reflection, numeric limits, attributes, packs, source locations, diagnostics, and comptime memory
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	doir.core.positions.Positions positions;
+	scope(exit) doir.core.positions.free(positions);
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
+	scope(exit) doir.core.evaluation.free(evaluation);
+
+	// Verify every Phase 10 hook is registered in `table` at `hostRevision`.
+	static immutable string[] required = [
+		"is_comptime_evaluation", "numbers.integer_available", "numbers.float_available",
+		"square_root", "is_infinite", "is_not_a_number", "would_overflow.truncate", "reinterpret_bits", "copy",
+		"meta.numbers.min_value", "meta.numbers.max_value", "meta.numbers.not_a_number", "meta.numbers.infinity", "meta.numbers.bits_excluding_sign",
+		"meta.name_of", "meta.member_count", "meta.member", "meta.argument_count", "meta.argument",
+		"meta.call_being_inlined", "meta.parameter_count", "meta.parameter", "meta.return_type",
+		"meta.types.set_attribute_id", "meta.types.converts_implicitly", "meta.types.field", "meta.types.field_type", "meta.types.field_pointer",
+		"meta.source_location.get", "meta.source_location.start_line", "meta.source_location.start_column",
+		"meta.source_location.end_line", "meta.source_location.end_column",
+		"diagnostics.info", "diagnostics.warning", "diagnostics.error",
+		"attributes.id_of_type", "attributes.id_of_name", "attributes.has", "attributes.mark", "attributes.set", "attributes.get",
+		"packs.count", "packs.type_of", "packs.get",
+		"os.heap.allocate", "os.heap.reallocate", "os.heap.free",
+		"stack.load", "stack.store", "stack.push", "stack.pop", "stack.allocate", "stack.top",
+		"pointers.load", "pointers.store", "pointers.offset", "pointers.element_pointer",
+		"pointers.difference", "pointers.is_null", "pointers.null", "pointers.load_field", "pointers.store_field",
+	];
+	foreach (name; required)
+		assert(find(table, name, doir.core.host_names.hostRevision) !is null, "Phase 10 HostServices entry registered");
+
+	immutable siteA = ecrs.context.addEntity(store);
+	immutable siteB = ecrs.context.addEntity(store);
+	immutable posA = doir.core.positions.between(positions, doir.core.positions.root, doir.core.positions.end, doir.core.positions.end);
+	immutable posB = doir.core.positions.between(positions, posA, doir.core.positions.end, doir.core.positions.end);
+	cast(void) ecrs.context.setComponent!(doir.core.components.source.LexicalPosition)(store, siteA, doir.core.components.source.LexicalPosition(posA));
+	cast(void) ecrs.context.setComponent!(doir.core.components.source.LexicalPosition)(store, siteB, doir.core.components.source.LexicalPosition(posB));
+
+	// Numeric stage and availability hooks.
+	doir.core.components.semantics.Comptime output;
+	assert(find(table, "is_comptime_evaluation", doir.core.host_names.hostRevision)(&evaluation, siteA, siteA, siteA, null, 0, &output) == HookResult.done, "is_comptime_evaluation succeeds");
+	assert(output.bits == 1, "is_comptime_evaluation returns 1 when folding");
+
+	// Attribute id pinning, uniqueness, and C-Order lexical visibility.
+	immutable markerA = ecrs.context.addEntity(store);
+	immutable markerB = ecrs.context.addEntity(store);
+	immutable target = ecrs.context.addEntity(store);
+	cast(void) ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(store, markerA, doir.core.components.ast.TypeDefinition(0, 8, 0));
+	cast(void) ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(store, markerB, doir.core.components.ast.TypeDefinition(0, 8, 0));
+	cast(void) ecrs.context.setComponent!(doir.core.components.ast.Block)(store, markerA, doir.core.components.ast.Block.init);
+	cast(void) ecrs.context.setComponent!(doir.core.components.ast.Block)(store, markerB, doir.core.components.ast.Block.init);
+	immutable doir.core.components.semantics.Comptime[2] pinOne = [
+		doir.core.components.semantics.Comptime([markerA], 0, doir.core.components.semantics.ComptimeKind.entity),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 1, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	assert(find(table, "meta.types.set_attribute_id", doir.core.host_names.hostRevision)(&evaluation, siteA, siteA, siteA, pinOne.ptr, 2, &output) == HookResult.done, "pinning attribute id 1 succeeds");
+	immutable doir.core.components.semantics.Comptime[2] pinConflict = [
+		doir.core.components.semantics.Comptime([markerB], 0, doir.core.components.semantics.ComptimeKind.entity),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 1, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	assert(find(table, "meta.types.set_attribute_id", doir.core.host_names.hostRevision)(&evaluation, siteA, siteA, siteA, pinConflict.ptr, 2, &output) == HookResult.failed, "AT-Id rejects duplicate id 1");
+	immutable doir.core.components.semantics.Comptime[2] markArgs = [
+		doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.entity),
+		doir.core.components.semantics.Comptime([markerA], 0, doir.core.components.semantics.ComptimeKind.entity),
+	];
+	assert(find(table, "attributes.mark", doir.core.host_names.hostRevision)(&evaluation, siteB, siteB, siteB, markArgs.ptr, 2, &output) == HookResult.done, "attributes.mark at siteB succeeds");
+	assert(find(table, "attributes.has", doir.core.host_names.hostRevision)(&evaluation, siteA, siteA, siteA, markArgs.ptr, 2, &output) == HookResult.done, "attributes.has at earlier siteA succeeds");
+	assert(output.bits == 0, "C-Order hides attribute added at later siteB when read at siteA");
+	assert(find(table, "attributes.has", doir.core.host_names.hostRevision)(&evaluation, siteB, siteB, siteB, markArgs.ptr, 2, &output) == HookResult.done, "attributes.has at siteB succeeds");
+	assert(output.bits == 1, "C-Order sees attribute at siteB");
+
+	// Comptime heap + checked load/store hooks through HostServices.
+	immutable u64Type = ecrs.context.addEntity(store);
+	cast(void) ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(store, u64Type, doir.core.components.ast.TypeDefinition(64, 64, 0));
+	immutable loadSite = ecrs.context.addEntity(store);
+	cast(void) ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(store, loadSite, doir.core.components.ast.TypeOf([u64Type]));
+	immutable doir.core.components.semantics.Comptime[2] allocArgs = [
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 16, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 8, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	doir.core.components.semantics.Comptime ptrVal;
+	assert(find(table, "os.heap.allocate", doir.core.host_names.hostRevision)(&evaluation, siteA, siteA, siteA, allocArgs.ptr, 2, &ptrVal) == HookResult.done, "os.heap.allocate succeeds");
+	immutable doir.core.components.semantics.Comptime[2] storeArgs = [
+		ptrVal,
+		doir.core.components.semantics.Comptime([u64Type], 0x1234_5678_9ABC_DEF0UL, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	assert(find(table, "pointers.store", doir.core.host_names.hostRevision)(&evaluation, siteA, siteA, siteA, storeArgs.ptr, 2, &output) == HookResult.done, "pointers.store succeeds");
+	assert(find(table, "pointers.load", doir.core.host_names.hostRevision)(&evaluation, siteA, loadSite, siteA, &ptrVal, 1, &output) == HookResult.done, "pointers.load succeeds");
+	assert(output.bits == 0x1234_5678_9ABC_DEF0UL, "pointers.load reads stored bits");
+	assert(find(table, "os.heap.free", doir.core.host_names.hostRevision)(&evaluation, siteA, siteA, siteA, &ptrVal, 1, &output) == HookResult.done, "os.heap.free succeeds");
+	assert(find(table, "pointers.load", doir.core.host_names.hostRevision)(&evaluation, siteA, loadSite, siteA, &ptrVal, 1, &output) == HookResult.failed, "pointers.load catches use-after-free");
 }

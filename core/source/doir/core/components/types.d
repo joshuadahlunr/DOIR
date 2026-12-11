@@ -92,6 +92,22 @@ struct SectionPointer {
 	ulong offset = 0; /// Byte offset inside the section's contribution.
 }
 
+/// Pinned or auto-assigned unique attribute identifier attached to a type entity (`AT-Id`, `std.types.set_attribute_id`, `std.attributes.id_of_type`).
+struct AttributeId {
+	ulong value = 0; /// Positive unique attribute id (`1` is reserved for `std.meta.source_location.location`).
+}
+
+/// Resolved source location payload carried by a `std.meta.source_location.location` comptime value entity (`AT-Source`).
+struct SourceLocationValue {
+	doir.core.strings.StringId file; /// Interned file path string id.
+	size_t startByte = 0; /// Start byte offset in `file`.
+	size_t endByte = 0; /// End byte offset in `file`.
+	size_t startLine = 0; /// 1-based start line.
+	size_t startColumn = 0; /// 1-based start column.
+	size_t endLine = 0; /// 1-based end line.
+	size_t endColumn = 0; /// 1-based end column.
+}
+
 @system unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
 	static assert(ecrs.registry.hasRemapEntities!Pointer, "Pointer must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!Library, "Library must have remapEntities");

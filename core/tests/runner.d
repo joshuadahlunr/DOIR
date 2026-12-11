@@ -28,6 +28,9 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"doir.core.modifiers",
 	"doir.core.bootstrap",
 	"doir.core.primitives",
+	"doir.core.std.numbers",
+	"doir.core.std.memory",
+	"doir.core.std.os",
 	"doir.core.typing",
 	"doir.core.host_names",
 	"doir.core.host",
@@ -37,6 +40,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"doir.core.lowering",
 	"doir.core.regalloc",
 	"doir.core.jit",
+	"doir.core.comptime",
 );
 
 private int runEveryTest() {

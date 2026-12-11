@@ -1,5 +1,5 @@
 /// Embedder waterfall JIT and backend plugin interface (`L-Embed`, `T-Intrinsic`, `H-Det`, `roadmap.md` Phase 8).
-/// `doir-core` intentionally ships no built-in native or VM JIT backend: every fast or fallback backend implements `JitBackendPlugin` and is either registered statically (`registerBackend`) or loaded dynamically (`loadBackendPlugin`) from a shared library exporting `doir_jit_backend_v1`.
+/// `doir-core` intentionally ships no built-in native or VM JIT backend: every fast or fallback backend implements `JitBackendPlugin` and is either registered statically (`registerBackend`) or loaded dynamically (`loadBackendPlugin`) from a shared library exporting `doir_jit_backend_v2`.
 /// Compiled functions receive a `JitCompiled` component directly in the `libECRS` store; when `compiler.disable_lowering_provenance()` is active, detached lowered entities are released immediately after encoding.
 ///
 /// Examples:
@@ -24,6 +24,8 @@ static import doir.core.evaluation;
 static import doir.core.lowering;
 static import doir.core.positions;
 static import doir.core.regalloc;
+static import doir.core.std.memory;
+static import doir.core.std.os;
 static import doir.core.strings;
 static import doir.core.types;
 static import ecrs.context;
@@ -31,6 +33,7 @@ static import ecrs.registry;
 static import fp.dynarray;
 static import fp.io.library;
 static import fp.pointer;
+static import std.algorithm.mutation;
 
 version(unittest) static import fp.testing;
 
@@ -40,10 +43,45 @@ version(unittest) static import fp.testing;
 // --- backend plugin ABI ------------------------------------------------------
 
 /// ABI version checked when registering or dynamically loading a `JitBackendPlugin`.
-enum uint jitBackendAbiVersion = 1;
+enum uint jitBackendAbiVersion = 2;
 
 /// C symbol name exported by dynamic JIT backend plugin shared libraries.
-enum string jitBackendExportSymbol = "doir_jit_backend_v1";
+enum string jitBackendExportSymbol = "doir_jit_backend_v2";
+
+/// Structured failure reason reported by a JIT backend plugin after a failed `call` (`H-Det`, `IL-Steps`, `IL-Memory`).
+enum TrapCode : ubyte {
+	none, /// No trap occurred.
+	assertion, /// `std.diagnostics.assert` condition evaluated to false.
+	undefinedOperation, /// Undefined arithmetic or shift (`N-Undefined`).
+	signedOverflow, /// Signed division overflow (`N-Overflow`).
+	memoryFault, /// Checked comptime memory violation (`MEM-Heap`, `MEM-Stack`, `MEM-Static`, `MEM-String`, `MEM-Access`).
+	outOfMemory, /// Comptime memory or stack limit exceeded (`IL-Memory`).
+	timeout, /// Comptime evaluation exceeded its wall-clock deadline (`IL-Steps`).
+	exitCalled, /// `std.os.process.exit` was called during comptime execution.
+	hookFailed, /// A `HostServices` or `compiler.*` hook failed during execution.
+	hookPending, /// A `HostServices` or `compiler.*` hook returned `pending`.
+	invalidCall, /// Slot out of range, missing entry, or lazy callee compilation failed.
+}
+
+/// C-ABI callback invoked by a backend plugin during comptime execution for `HostServices` and `compiler.*` statements (`C-Interpret`, `H-Hook`).
+alias StatementHookCallback = extern(C) bool function(
+	void* context,
+	ecrs.registry.EntityId statement,
+	const(ulong)* argBits,
+	size_t argCount,
+	ulong* resultBits,
+	bool* isPending,
+) @nogc nothrow;
+
+/// Execution configuration supplied by `Jit` to a backend plugin for comptime evaluation (`C-Interpret`, `IL-Steps`, `IL-Memory`).
+struct JitComptimeConfig {
+	ulong deadlineNs = 0; /// Monotonic nanosecond deadline (`bc.thread.monotonicNanoseconds()`); `0` disables timeout polling.
+	doir.core.std.memory.ComptimeMemory* comptimeMemory = null; /// Checked comptime memory store, or null for unchecked runtime execution.
+	doir.core.std.os.OsTable* osTable = null; /// Active `std.os` dispatch table, or null to use the live host OS table.
+	StatementHookCallback statementCallback = null; /// Optional callback for `HostServices` and `compiler.*` statements.
+	void* statementContext = null; /// Opaque pointer forwarded to `statementCallback`.
+	bool comptimeMode = false; /// True to enable checked comptime memory, `N-Undefined` traps, and cooperative deadline polling.
+}
 
 /// Host callbacks supplied by `Jit` to a backend plugin runtime when `createRuntime` is called.
 struct JitHostApi {
@@ -91,9 +129,11 @@ struct JitBackendPlugin {
 	) @nogc nothrow callSlot = null; /// Executes compiled (or lazy) `slot` with `arguments` and writes the 64-bit bit pattern to `*result`.
 	extern(C) void* function(void* runtime, size_t slot) @nogc nothrow addressOfSlot = null; /// Optional: returns the current native entry or stub address for `slot`, or null.
 	extern(C) const(char)* function(const(void)* runtime, size_t* length) @nogc nothrow lastFailure = null; /// Optional: returns the failure message from the most recent `callSlot`.
+	extern(C) void function(void* runtime, JitComptimeConfig* config) @nogc nothrow configureComptime = null; /// Optional: applies comptime execution configuration before compilation or execution.
+	extern(C) TrapCode function(const(void)* runtime) @nogc nothrow lastTrapCode = null; /// Optional: returns the structured `TrapCode` from the most recent `callSlot`.
 }
 
-/// Entry-point signature exported as `doir_jit_backend_v1` by dynamic JIT backend shared libraries.
+/// Entry-point signature exported as `doir_jit_backend_v2` by dynamic JIT backend shared libraries.
 alias PluginEntryPoint = extern(C) const(JitBackendPlugin)* function() @nogc nothrow;
 
 /// Returns `plugin`'s name as a D slice, or empty if null.
@@ -172,8 +212,12 @@ struct Jit {
 	HostBox* hostBox = null; /// Permanently stable heap box forwarding plugin callbacks back to `this`.
 	const(doir.core.lowering.LoweredFunction)* compilingLowered = null; /// Lowered function currently being encoded (for `resolveSlot`).
 	doir.core.regalloc.RegisterProfile activeProfile; /// Register profile requested by `activePlugin`, when `usesRegalloc` is true.
+	JitComptimeConfig comptimeConfig; /// Active comptime execution settings pushed to the backend plugin.
 	size_t targetIndex = 0; /// Per-target component index written by register allocation.
+	doir.core.lowering.LowerMode lowerMode = doir.core.lowering.LowerMode.runtime; /// Lowering mode passed to `doir.core.lowering.lowerFunction`.
 	bool usesRegalloc = false; /// True when `activePlugin.registerProfile` supplied a `RegisterProfile`.
+	bool attachComponents = true; /// When false, suppresses `JitCompiled` component writes (used by transient comptime runs).
+	bool lastCompilePending = false; /// True when the most recent compilation stopped because lowering returned `Lowered.pending`.
 }
 
 /// Creates a new `Jit` attached to `evaluation` with no built-in backends registered.
@@ -275,7 +319,7 @@ bool registerBackend(ref Jit jit, const(JitBackendPlugin)* plugin) {
 	return true;
 }
 
-/// Dynamically loads a shared-library JIT backend plugin from `path`, resolves `doir_jit_backend_v1`, validates its ABI, and registers it with `jit`.
+/// Dynamically loads a shared-library JIT backend plugin from `path`, resolves `doir_jit_backend_v2`, validates its ABI, and registers it with `jit`.
 ///
 /// Params:
 ///   jit = JIT instance that takes ownership of the loaded library handle until `free`.
@@ -372,6 +416,44 @@ const(char)[] lastFailure(ref const Jit jit) @trusted {
 	return (raw !is null && length > 0) ? raw[0 .. length] : null;
 }
 
+/// Applies comptime execution configuration (`deadlineNs`, checked memory, OS table, and statement hooks) to `jit` and its active plugin runtime.
+///
+/// Params:
+///   jit = JIT instance to configure.
+///   config = Comptime execution settings to apply.
+///
+/// Examples:
+/// ---
+/// Jit jit;
+/// JitComptimeConfig config;
+/// config.comptimeMode = true;
+/// setComptimeConfig(jit, config);
+/// assert(jit.comptimeConfig.comptimeMode);
+/// ---
+void setComptimeConfig(ref Jit jit, JitComptimeConfig config) {
+	jit.comptimeConfig = config;
+	jit.lowerMode = config.comptimeMode ? doir.core.lowering.LowerMode.comptime : doir.core.lowering.LowerMode.runtime;
+	if (jit.runtime !is null && jit.activePlugin !is null && jit.activePlugin.configureComptime !is null)
+		jit.activePlugin.configureComptime(jit.runtime, &jit.comptimeConfig);
+}
+
+/// Returns the structured `TrapCode` recorded by the active backend plugin during the most recent `call`, or `TrapCode.none`.
+///
+/// Params:
+///   jit = JIT instance.
+///
+/// Returns: Structured trap reason, or `TrapCode.none`.
+///
+/// Examples:
+/// ---
+/// Jit jit;
+/// assert(lastTrapCode(jit) == TrapCode.none);
+/// ---
+TrapCode lastTrapCode(ref const Jit jit) {
+	if (jit.activePlugin is null || jit.activePlugin.lastTrapCode is null || jit.runtime is null) return TrapCode.none;
+	return jit.activePlugin.lastTrapCode(jit.runtime);
+}
+
 /// Compiles `routine` (optionally specialized by `specializationKey`) immediately using the selected backend plugin, emitting lazy stubs for direct callees and attaching `JitCompiled` to `routine` in `evaluation.store`.
 ///
 /// Params:
@@ -459,6 +541,87 @@ bool compileAll(ref Jit jit) {
 		if (!compileFunction(jit, entry, null)) return false;
 	}
 	return true;
+}
+
+/// Compiles the top-level `Runtime` statements of `evaluation.program` as an executable entry slot (`L-Entry`).
+///
+/// Params:
+///   jit = JIT instance.
+///
+/// Returns: `true` on success, `false` if no program root is set or compilation fails.
+///
+/// Examples:
+/// ---
+/// Jit jit;
+/// assert(!compileProgram(jit));
+/// ---
+bool compileProgram(ref Jit jit) {
+	if (!ensureRuntime(jit) || jit.evaluation.program == ecrs.registry.invalidEntity) return false;
+	immutable slot = getOrCreateSlot(jit, jit.evaluation.program, null, true, false);
+	if (slot == fp.pointer.notFound) return false;
+	return compileSlotNow(jit, slot);
+}
+
+/// Compiles (if needed) and runs the top-level `Runtime` entry statements of `evaluation.program`, writing any return bits to `result`.
+///
+/// Params:
+///   jit = JIT instance.
+///   result = Output 64-bit return bit pattern (`0` for void programs).
+///
+/// Returns: `true` on clean return, `false` if compilation or execution failed.
+///
+/// Examples:
+/// ---
+/// Jit jit;
+/// ulong result;
+/// result = 0;
+/// assert(!callProgram(jit, result));
+/// ---
+bool callProgram(ref Jit jit, ref ulong result) {
+	result = 0;
+	if (!compileProgram(jit)) return false;
+	immutable resolved = findSlotRecord(jit, jit.evaluation.program, null);
+	if (resolved == fp.pointer.notFound) return false;
+	refreshHostBox(jit);
+	return jit.activePlugin.callSlot(jit.runtime, jit.slots[resolved].slot, null, null, 0, doir.core.regalloc.RegisterClass.general, &result);
+}
+
+/// Compiles (if needed) and invokes `routine` specialized by `specializationKey` with explicit argument register classes and return class.
+///
+/// Params:
+///   jit = JIT instance.
+///   routine = Source function entity to invoke.
+///   specializationKey = Comptime parameter bindings for `C-Specialize`.
+///   arguments = Argument 64-bit bit patterns (up to 16).
+///   argumentClasses = Register class for each argument.
+///   returnClass = Register class of the return value.
+///   result = Output 64-bit return bit pattern.
+///
+/// Returns: `true` on clean return, `false` if compilation or execution failed.
+///
+/// Examples:
+/// ---
+/// Jit jit;
+/// ulong result;
+/// result = 0;
+/// assert(!callSpecialized(jit, 1, null, null, null, doir.core.regalloc.RegisterClass.general, result));
+/// ---
+bool callSpecialized(
+	ref Jit jit,
+	ecrs.registry.EntityId routine,
+	const(doir.core.lowering.KeyEntry)[] specializationKey,
+	const(ulong)[] arguments,
+	const(doir.core.regalloc.RegisterClass)[] argumentClasses,
+	doir.core.regalloc.RegisterClass returnClass,
+	ref ulong result,
+) {
+	result = 0;
+	if (!ensureRuntime(jit) || arguments.length > doir.core.lowering.maxArguments || arguments.length != argumentClasses.length)
+		return false;
+	immutable slot = getOrCreateSlot(jit, routine, specializationKey, false, false);
+	if (slot == fp.pointer.notFound || !compileSlotNow(jit, slot)) return false;
+	refreshHostBox(jit);
+	return jit.activePlugin.callSlot(jit.runtime, jit.slots[slot].slot, arguments.ptr, argumentClasses.ptr, arguments.length, returnClass, &result);
 }
 
 /// Returns the directly `extern(C)`-callable entry point (or lazy stub) for compiled function entity `routine` on native plugins, or null otherwise.
@@ -650,6 +813,8 @@ private bool ensureRuntime(ref Jit jit) @trusted {
 	jit.activePlugin = chosen;
 	jit.hostBox = box;
 	jit.runtime = runtime;
+	if (chosen.configureComptime !is null)
+		chosen.configureComptime(runtime, &jit.comptimeConfig);
 	jit.usesRegalloc = chosen.registerProfile !is null && chosen.registerProfile(jit.targetIndex, &jit.activeProfile);
 	return true;
 }
@@ -695,7 +860,7 @@ private size_t getOrCreateSlot(ref Jit jit, ecrs.registry.EntityId routine, cons
 	record.routine = routine;
 	record.slot = backendSlot;
 	record.isProgramRoot = isProgramRoot;
-	record.attachesComponent = !isProgramRoot && key.length == 0;
+	record.attachesComponent = jit.attachComponents && !isProgramRoot && key.length == 0;
 	foreach (entry; key) {
 		if (!fp.dynarray.pushBack(record.key, entry)) {
 			fp.dynarray.free(record.key);
@@ -714,6 +879,38 @@ private size_t getOrCreateSlot(ref Jit jit, ecrs.registry.EntityId routine, cons
 		if (!attachCompiledComponent(jit, routine, ecrs.registry.invalidEntity, record.entry, backendSlot, 0, true))
 			return fp.pointer.notFound;
 	return fp.dynarray.size(jit.slots) - 1;
+}
+
+private bool lowerAndAllocateSlot(
+	ref Jit jit,
+	ecrs.registry.EntityId routine,
+	bool isProgramRoot,
+	const(doir.core.lowering.KeyEntry)[] keySlice,
+	ref doir.core.lowering.LoweredFunction lowered,
+	ref doir.core.regalloc.AllocationResult allocation,
+) {
+	auto evaluation = jit.evaluation;
+	jit.lastCompilePending = false;
+	immutable savedCreateHook = evaluation.createHook;
+	doir.core.evaluation.WriteLog* savedWrites = null;
+	if (jit.lowerMode == doir.core.lowering.LowerMode.comptime) {
+		evaluation.createHook = null;
+		std.algorithm.mutation.swap(savedWrites, evaluation.writes);
+	}
+	scope(exit) {
+		if (jit.lowerMode == doir.core.lowering.LowerMode.comptime) {
+			evaluation.createHook = savedCreateHook;
+			std.algorithm.mutation.swap(savedWrites, evaluation.writes);
+		}
+	}
+	immutable loweredOutcome = isProgramRoot
+		? doir.core.lowering.lowerProgram(*evaluation, routine, lowered)
+		: doir.core.lowering.lowerFunction(*evaluation, routine, keySlice, lowered, ecrs.registry.invalidEntity, null, jit.lowerMode);
+	if (loweredOutcome != doir.core.lowering.Lowered.done) {
+		jit.lastCompilePending = loweredOutcome == doir.core.lowering.Lowered.pending;
+		return false;
+	}
+	return !jit.usesRegalloc || doir.core.regalloc.allocate(*evaluation, lowered, jit.activeProfile, allocation);
 }
 
 private bool compileSlotNow(ref Jit jit, size_t recordIndex) {
@@ -738,15 +935,10 @@ private bool compileSlotNow(ref Jit jit, size_t recordIndex) {
 	doir.core.lowering.LoweredFunction lowered;
 	bool ownLowered = true;
 	scope(exit) if (ownLowered) doir.core.lowering.free(*jit.evaluation.store, lowered);
-	immutable loweredOutcome = isProgramRoot
-		? doir.core.lowering.lowerProgram(*jit.evaluation, routine, lowered)
-		: doir.core.lowering.lowerFunction(*jit.evaluation, routine, fp.dynarray.slice(keyCopy), lowered);
-	if (loweredOutcome != doir.core.lowering.Lowered.done) return false;
-
 	doir.core.regalloc.AllocationResult allocation;
 	bool ownAlloc = true;
 	scope(exit) if (ownAlloc) doir.core.regalloc.free(allocation);
-	if (jit.usesRegalloc && !doir.core.regalloc.allocate(*jit.evaluation, lowered, jit.activeProfile, allocation))
+	if (!lowerAndAllocateSlot(jit, routine, isProgramRoot, fp.dynarray.slice(keyCopy), lowered, allocation))
 		return false;
 
 	const savedCompiling = jit.compilingLowered;
@@ -952,6 +1144,8 @@ version(unittest) {
 		&mockCreateLazyStub,
 		&mockCompileSlot,
 		&mockCallSlot,
+		null,
+		null,
 		null,
 		null,
 	);

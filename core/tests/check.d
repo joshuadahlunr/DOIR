@@ -1,16 +1,18 @@
-/// The core's check driver (`roadmap.md` Phase 5), built by the `check` configuration as `bin/doir-core`: test tooling, not library API.
+/// The core's check driver (`roadmap.md` Phase 5 and Phase 10), built by the `check` configuration as `bin/doir-core`: test tooling, not library API.
 /// It checks each file as the core profile would, printing `path: ok`, `path: FAIL` and its diagnostics, or `path: pending` and why it cannot decide yet, as `tests/conformance.py --checker` reads.
-/// Each file is checked in a store of its own, after the prelude, `standard.doir` parsed from source until Phase 10 builds `std` in (`doir.spec.md` Part III, `P-Core`).
+/// Each file is checked in a store of its own, after the prelude read from disk (`reference/compiler.doir`, `doir.core.machine`, and `std/standard.doir` pasting `standard.emulated.doir` and `standard.os.doir`), running non-foldable comptime functions on `doir.core.comptime` (`x64` JIT by default on x86-64, or `mizu` via `--comptime-host=mizu`).
 ///
-///     doir-core [--prelude directory] [-g grammar] file.doir... [-p program.doir...]
-///     doir-core --tags        print the rule tags the core decides in full, one per line
+///     doir-core [--prelude directory] [--comptime-host=jit|mizu|auto] [--comptime-timeout seconds] [-g grammar] file.doir... [-p program.doir...]
+///     doir-core [--comptime-host=jit|mizu|auto] --tags        print the rule tags the core decides in full, one per line
 ///
-/// The prelude is `reference/compiler.doir` as the builtin block, the machine the core runs on (`doir.core.machine`) and `standard.doir`, read from the directory `--prelude` names, by default the one two above the executable's; a `-g` grammar is ignored, and the files after `-p` are programs (`L-Entry`).
 /// Only the file is evaluated in lexical order; the prelude is evaluated where the file reaches into it.
 module check;
 
 static import diagnose;
+static import doir.core.backends.mizu;
+static import doir.core.backends.x64;
 static import doir.core.components.source;
+static import doir.core.comptime;
 static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.locations;
@@ -24,6 +26,7 @@ static import ecrs.context;
 static import fp.dynarray;
 static import fp.io;
 static import fp.string;
+static import fp.string.numbers;
 
 @nogc nothrow:
 
@@ -94,6 +97,13 @@ private struct Prelude {
 	fp.string.String standardPath;
 }
 
+private struct Options {
+	const(char)[] preludeDir = null;
+	doir.core.comptime.ComptimeHost comptimeHost = doir.core.comptime.ComptimeHost.auto_;
+	double comptimeTimeout = 0;
+	bool printTags = false;
+}
+
 // Adds the levels below the program: `std`, the machine and the builtin block, in that order below it; false on refusal or an unreadable file.
 private bool addPrelude(ref doir.core.evaluation.Evaluation evaluation, ref const Prelude prelude) {
 	auto standard = fp.io.readFile(fp.string.slice(prelude.standardPath));
@@ -111,12 +121,13 @@ private bool addPrelude(ref doir.core.evaluation.Evaluation evaluation, ref cons
 }
 
 // Checks one file after the prelude, printing its report; false if it fails.
-private bool checkFile(const(char)[] path, bool, ref const Prelude prelude) {
+private bool checkFile(const(char)[] path, bool program, ref const Prelude prelude, ref const Options options) {
 	auto read = fp.io.readFile(path);
 	if (read.isNull) {
 		cast(void) fp.io.print(path, ": FAIL\n  cannot read the file; check that the path names a readable file\n"); // failing either way
 		return false;
 	}
+	immutable sourceBytes = fp.string.slice(read.get).length;
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
 	doir.core.strings.Strings strings;
@@ -125,11 +136,22 @@ private bool checkFile(const(char)[] path, bool, ref const Prelude prelude) {
 	scope(exit) doir.core.positions.free(positions);
 	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
 	scope(exit) doir.core.evaluation.free(evaluation);
+
+	doir.core.comptime.ComptimeRunner runner;
+	scope(exit) doir.core.comptime.free(runner);
+	cast(void) doir.core.comptime.registerBackend(runner, doir.core.backends.x64.x64BackendPlugin());
+	cast(void) doir.core.comptime.registerBackend(runner, doir.core.backends.mizu.mizuBackendPlugin());
+	runner.host = options.comptimeHost;
+	runner.timeout = options.comptimeTimeout;
+	runner.programBytes = sourceBytes;
+	doir.core.comptime.installComptimeHook(evaluation, runner);
+
 	immutable root = addLevel(evaluation, path, read.get);
 	if (root == ecrs.context.invalidEntity || !addPrelude(evaluation, prelude)) {
-		cast(void) fp.io.print(path, ": FAIL\n  cannot read or parse the file or the prelude; pass --prelude with the directory holding standard.doir and reference/compiler.doir\n"); // failing either way
+		cast(void) fp.io.print(path, ": FAIL\n  cannot read or parse the file or the prelude; pass --prelude with the directory holding std/standard.doir and reference/compiler.doir\n"); // failing either way
 		return false;
 	}
+	if (program) evaluation.program = root;
 	bool syntaxErrors = false;
 	foreach (ref file; fp.dynarray.slice(evaluation.files)) syntaxErrors |= ecrs.context.hasComponent!(doir.core.components.source.SyntaxErrors)(store, file.root);
 	// The levels below the program are evaluated first, the lowest first (L-Stage); what they leave pending is not the program's.
@@ -174,15 +196,55 @@ private fp.string.String preludeFile(const(char)[] argv0, const(char)[] director
 	return fp.string.String.init;
 }
 
+private bool parseOption(int argc, char** argv, ref int index, ref Options options) {
+	const argument = fp.string.slice(argv[index]);
+	if (argument == "--tags") {
+		options.printTags = true;
+		return true;
+	}
+	if (argument == "--prelude" && index + 1 < argc) {
+		options.preludeDir = fp.string.slice(argv[++index]);
+		return true;
+	}
+	if (argument == "-g" && index + 1 < argc) {
+		++index;
+		return true;
+	}
+	if (fp.string.startsWith(argument, "--comptime-host=")) {
+		if (!doir.core.comptime.parseComptimeHost(argument[16 .. $], options.comptimeHost)) {
+			cast(void) fp.io.print(fp.io.Console.error, "doir-core: unknown --comptime-host value; use jit, mizu, or auto\n"); // failing either way
+			return false;
+		}
+		return true;
+	}
+	if (argument == "--comptime-host" && index + 1 < argc) {
+		if (!doir.core.comptime.parseComptimeHost(fp.string.slice(argv[++index]), options.comptimeHost)) {
+			cast(void) fp.io.print(fp.io.Console.error, "doir-core: unknown --comptime-host value; use jit, mizu, or auto\n"); // failing either way
+			return false;
+		}
+		return true;
+	}
+	if (argument == "--comptime-timeout" && index + 1 < argc) {
+		const parsed = fp.string.numbers.parseFloat(fp.string.slice(argv[++index]));
+		if (parsed.isNull || parsed.get.value <= 0 || parsed.get.value >= 1e9) {
+			cast(void) fp.io.print(fp.io.Console.error, "doir-core: --comptime-timeout needs a positive number of seconds\n"); // failing either way
+			return false;
+		}
+		options.comptimeTimeout = parsed.get.value;
+		return true;
+	}
+	return true;
+}
+
 extern(C) int main(int argc, char** argv) {
-	if (argc == 2 && fp.string.slice(argv[1]) == "--tags") {
+	Options options;
+	for (int i = 1; i < argc; ++i)
+		if (!parseOption(argc, argv, i, options)) return 2;
+	if (options.printTags) {
 		foreach (tag; doir.core.semantics.decidedTags) cast(void) fp.io.print(tag, '\n'); // best effort
 		return 0;
 	}
-	const(char)[] directory = null;
-	for (int i = 1; i + 1 < argc; ++i)
-		if (fp.string.slice(argv[i]) == "--prelude") directory = fp.string.slice(argv[i + 1]);
-	Prelude prelude = Prelude(preludeFile(fp.string.slice(argv[0]), directory, "reference/compiler.doir"), preludeFile(fp.string.slice(argv[0]), directory, "std/standard.doir"));
+	Prelude prelude = Prelude(preludeFile(fp.string.slice(argv[0]), options.preludeDir, "reference/compiler.doir"), preludeFile(fp.string.slice(argv[0]), options.preludeDir, "std/standard.doir"));
 	scope(exit) {
 		fp.string.free(prelude.compilerPath);
 		fp.string.free(prelude.standardPath);
@@ -194,9 +256,10 @@ extern(C) int main(int argc, char** argv) {
 	bool program = false, passed = true;
 	for (int i = 1; i < argc; ++i) {
 		const argument = fp.string.slice(argv[i]);
-		if (argument == "-g" || argument == "--prelude") ++i;
+		if (argument == "-g" || argument == "--prelude" || argument == "--comptime-host" || argument == "--comptime-timeout") ++i;
+		else if (fp.string.startsWith(argument, "--comptime-host=") || argument == "--tags") continue;
 		else if (argument == "-p") program = true;
-		else passed &= checkFile(argument, program, prelude);
+		else passed &= checkFile(argument, program, prelude, options);
 	}
 	return passed ? 0 : 1;
 }

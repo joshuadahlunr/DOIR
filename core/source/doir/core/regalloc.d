@@ -945,8 +945,11 @@ private bool producesRuntimeValue(ref doir.core.evaluation.Evaluation evaluation
 	return true;
 }
 
-private bool isCallClobberingStatement(ref const Allocator state, ecrs.registry.EntityId statement, ecrs.registry.EntityId callee, const(char)[] path) {
-	if (path == "float.remainder") return true;
+private bool isCallClobberingStatement(ref const Allocator state, ecrs.registry.EntityId statement, ecrs.registry.EntityId callee, const(char)[] path, const(char)[] builtin) {
+	if (path == "float.remainder" || fp.string.startsWith(path, "os.")) return true;
+	if (builtin.length != 0 && builtin != "assembler.share_register" && builtin != "assembler.pin_register") return true;
+	if (state.lowered.isComptime && (fp.string.startsWith(path, "stack.") || path == "pointers.load" || path == "pointers.store" || path == "pointers.load_field" || path == "pointers.store_field" || path == "pointers.difference"))
+		return true;
 	if (ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*state.evaluation.store, callee)) return true;
 	if (path.length != 0 && doir.core.lowering.isIntrinsicPrimitive(path)) return false;
 	foreach (ref item; fp.dynarray.slice(state.lowered.callees))
@@ -995,7 +998,7 @@ private bool discoverStatements(ref Allocator state) {
 			if (!fp.dynarray.pushBack(state.labels, LabelPos(statement, pos))) return refuse(state);
 			continue;
 		}
-		if (isCallClobberingStatement(state, statement, callee, path))
+		if (isCallClobberingStatement(state, statement, callee, path, builtin))
 			if (!fp.dynarray.pushBack(state.callPositions, pos)) return refuse(state);
 		if (path == "stack.allocate")
 			if (!recordStackAllocation(state, statement)) return false;
