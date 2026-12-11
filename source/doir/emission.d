@@ -1365,8 +1365,19 @@ private doir.core.host.HookResult foldSectionQuery(ref Fold fold, Builtin builti
 		return done(fold, placed.sections[cast(size_t) index.get].section);
 	}
 	const handle = integerAt(fold, 0);
-	if (handle.isNull || handle.get >= fp.dynarray.size(placed.sections))
-		return reject(fold, "O-Format: this section was not present when `place_sections` ran", "pass a placed object section handle");
+	if (handle.isNull || handle.get >= fp.dynarray.size(fold.emission.sections))
+		return reject(fold, "O-Format: this section was not made by `compiler.sections.make`", "pass a valid section handle");
+	if (handle.get >= fp.dynarray.size(placed.sections)) {
+		if (builtin == Builtin.sectionsAddress)
+			return reject(fold, "O-Format: this section was not present when `place_sections` ran", "pass a placed object section handle");
+		const created = &fold.emission.sections[cast(size_t) handle.get];
+		if (builtin == Builtin.sectionsSize) return done(fold, size(*created));
+		const offset = integerAt(fold, 1);
+		if (offset.isNull || offset.get >= size(*created))
+			return reject(fold, "O-Format: `compiler.sections.byte_at` offset out of bounds", "pass an offset below `compiler.sections.size(s)`");
+		immutable createdByte = (created.flags & SectionFlags.zeroFilled) != 0 ? 0UL : created.bytes[cast(size_t) offset.get];
+		return done(fold, createdByte);
+	}
 	const placedSec = &placed.sections[cast(size_t) handle.get];
 	if (builtin == Builtin.sectionsAddress) return done(fold, placedSec.address);
 	if (builtin == Builtin.sectionsSize) return done(fold, placedSize(*placedSec));

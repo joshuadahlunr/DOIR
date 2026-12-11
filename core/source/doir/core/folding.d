@@ -289,6 +289,10 @@ private Folding dispatch(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "IL-Steps: this comptime evaluation runs more calls than IL-Steps allows", stepsHint); // a refusal sets `refused`
 		return Folding.failed;
 	}
+	if (callee == doir.core.resolution.builtinNamed(evaluation, "void") && values.length == 0) {
+		result = doir.core.components.semantics.Comptime([callee], 0, doir.core.components.semantics.ComptimeKind.none);
+		return Folding.folded;
+	}
 	immutable lookup = hookOf(evaluation, callee);
 	if (lookup.hook !is null) {
 		final switch (lookup.hook(&evaluation, site, declaration, callee, values.ptr, values.length, &result)) {

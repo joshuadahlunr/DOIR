@@ -14,6 +14,7 @@ module doir.emit;
 static import diagnose;
 static import doir.components.lowering;
 static import doir.components.query;
+static import doir.comptime;
 static import doir.core.components.ast;
 static import doir.core.components.lowering;
 static import doir.core.components.semantics;
@@ -421,6 +422,7 @@ struct EmitState {
 	doir.emission.Mark baseMark; /// Snapshot of `emission` taken before placement sync, so incremental rebuilds start clean; owned.
 	bool hasBaseMark = false; /// True once `baseMark` has been taken for this build.
 	doir.emission.Emission* emission = null; /// Borrowed build emission, set by `doir.build` before queries run.
+	doir.comptime.Host* comptime = null; /// Borrowed target-independent Mizu comptime host for `write_object`, set by `doir.build`.
 	ActiveFunction* active = null; /// Active emission frame while a machine body runs, or null.
 	size_t runtimeLines = 0; /// Top-level runtime lines lowered by the latest `emitProgram`.
 	size_t emittedFunctions = 0; /// Non-program function specializations emitted by the latest `emitProgram`.
@@ -460,6 +462,7 @@ void free(ref EmitState state) {
 	state.hasBaseMark = false;
 	state.active = null;
 	state.emission = null;
+	state.comptime = null;
 }
 
 /// Records one declared register range `[first .. last]` of `kind` for backend level root `target` (`REG-Phys`).
@@ -2053,6 +2056,17 @@ private doir.lowering.Lowered runWriteObject(ref EmitState state, ref doir.core.
 	immutable writer = findTargetHook(evaluation, target, "write_object");
 	if (writer == ecrs.registry.invalidEntity)
 		return failEmit(evaluation, program, "O-Format: the host target has no `compiler_impl.write_object`, so the program's code is never written", "paste an executable format into the host's backend namespace beside its machine");
+	if (state.comptime !is null) {
+		doir.core.components.semantics.Comptime ignored;
+		final switch (doir.comptime.evaluate(*state.comptime, evaluation, program, writer, null, ignored, doir.comptime.FailurePolicy.reportErrors)) {
+			case doir.core.host.HookResult.done:
+				return doir.lowering.Lowered.done;
+			case doir.core.host.HookResult.pending:
+				return doir.lowering.Lowered.pending;
+			case doir.core.host.HookResult.failed:
+				return doir.lowering.Lowered.failed;
+		}
+	}
 	return runZeroArgBody(state, evaluation, program, writer, target);
 }
 

@@ -695,6 +695,7 @@ private bool setupBuild(ref Build build, const Prelude prelude, const(char)[] pa
 	if (!doir.semantics.attach(build.semantics, *engine, null)) return false;
 	build.semantics.emitContext = &build.emit;
 	build.emit.emission = &build.emission;
+	build.emit.comptime = &build.comptime;
 	build.semantics.evaluation.builtinHook = &foldBuiltin;
 	build.semantics.evaluation.builtinContext = &build;
 	build.semantics.evaluation.comptimeHook = &runComptime;
@@ -1140,7 +1141,7 @@ private doir.lowering.Lowering* activeLowering(ref Build build) {
 	return build.active is null ? &build.lowering : build.active;
 }
 
-// The evaluation's `comptimeHook`: runs a call the core cannot fold on Mizu, compiled by a scratch lowering holding the host's register classes (C-Interpret).
+// The evaluation's `comptimeHook`: runs a call the core cannot fold on the target-independent Mizu comptime bridge (`C-Interpret`).
 private extern(C) doir.core.host.HookResult runComptime(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId call, ecrs.registry.EntityId prototype, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
 	auto evaluation = cast(doir.core.evaluation.Evaluation*) host;
 	assert(evaluation !is null, "running with no evaluation");
@@ -1148,22 +1149,7 @@ private extern(C) doir.core.host.HookResult runComptime(void* host, ecrs.registr
 	assert(result !is null, "running with nowhere for the value");
 
 	auto build = cast(Build*) evaluation.builtinContext;
-	if (build.tower.host >= fp.dynarray.size(build.tower.levels)) {
-		doir.core.evaluation.pending(*evaluation, call, "the build has no host target to run this comptime call on");
-		return doir.core.host.HookResult.pending;
-	}
-	doir.lowering.Lowering scratch;
-	scope(exit) doir.lowering.free(scratch);
-	scratch.comptime = true;
-	foreach (ref class_; fp.dynarray.slice(build.lowering.classes))
-		if (!fp.dynarray.pushBack(scratch.classes, class_)) {
-			evaluation.refused = true;
-			return doir.core.host.HookResult.failed;
-		}
-	scratch.outer = build.active;
-	build.active = &scratch;
-	scope(exit) build.active = scratch.outer;
-	return doir.comptime.evaluate(build.comptime, *evaluation, build.emission, scratch, build.tower.levels[build.tower.host].root, standardRoot(*build), call, prototype, arguments[0 .. count], *result);
+	return doir.comptime.evaluate(build.comptime, *evaluation, call, prototype, arguments[0 .. count], *result);
 }
 
 private bool writeArtifact(ref const Build build, const(char)[] directory, ref const doir.emission.Artifact artifact) {
@@ -1911,4 +1897,92 @@ version(unittest) {
 	assert(readU64(72) == 0, "zero unresolved relocations");
 	assert(bytes[80] == 'H', "byte_at(.rodata, 0) == 'H'");
 	assert(cast(const(char)[]) bytes[81 .. 86] == ".text", "sections.name(0) == \".text\"");
+}
+
+@system unittest { // Slice 6: target-independent Mizu comptime bridge runs comptime loops and looping write_object on a non-Mizu target
+	enum nonMizuBackends = "abstract_target : namespace = {\n"
+		~ "\texport machine : namespace = {\n"
+		~ "\t\t%1 : compiler.pointer_sized = 1\n\t\t%8 : compiler.pointer_sized = 8\n\t\t%32 : compiler.pointer_sized = 32\n\t\t%64 : compiler.pointer_sized = 64\n"
+		~ "\t\tu1 : type = compiler.base_type(%1, %1)\n\t\tu8 : type = compiler.base_type(%8, %8)\n\t\tu32 : type = compiler.base_type(%32, %32)\n\t\tu64 : type = compiler.base_type(%64, %64)\n"
+		~ "\t\tpointer_sized : alias = u64\n\t\ti64 : type = compiler.signed_base_type(%64, %64)\n\t\tpointer_difference : alias = i64\n\t\tbyte_order : compiler.pointer_sized = 0\n"
+		~ "\t\tr0 : compiler.assembler.register = 0\n\t\tr7 : compiler.assembler.register = 7\n"
+		~ "\t\t_ : compiler.assembler.register = compiler.assembler.caller_saved_registers(r0, r7)\n"
+		~ "\t\t_ : compiler.assembler.register = compiler.assembler.begin_register_allocation()\n"
+		~ "\t}\n"
+		~ "\texport std : namespace = {\n"
+		~ "\t\treturn : (T: deduced type, value: T) -> T\n\t\tblock_result : (T: deduced type, value: T) -> T\n"
+		~ "\t\tplace_label : () -> compiler.entity\n\t\tjump_to : (destination: compiler.entity) -> compiler.byte_pointer\n\t\tjump_to_if : (condition: machine.u1, destination: compiler.entity) -> compiler.byte_pointer\n"
+		~ "\t\tlogical_not : (v: machine.u1) -> machine.u1\n\t\twhile : (condition: block, body: block) -> _\n"
+		~ "\t\tstack : namespace = {\n\t\t\tallocate : (T: type) -> _\n\t\t}\n"
+		~ "\t\tpointers : namespace = {\n\t\t\tload : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr) -> Tvalue\n\t\t\tstore : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue) -> Tvalue\n\t\t}\n"
+		~ "\t\tinteger : namespace = {\n\t\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t\t\tis_less : (T: deduced type, a: T, b: T) -> machine.u1\n\t\t}\n"
+		~ "\t}\n"
+		~ "\texport object : namespace = {\n"
+		~ "\t\tcode_name : compiler.byte_pointer = \"code\"\n\t\tcode_flags : compiler.pointer_sized = 1\n\t\tcode_align : compiler.pointer_sized = 1\n"
+		~ "\t\tcode : compiler.section = compiler.sections.make(code_name, code_flags, code_align)\n"
+		~ "\t\tread_only : alias = code\n\t\tdata : alias = code\n\t\tzero : alias = code\n\t\tdynamic_imports : compiler.pointer_sized = 0\n"
+		~ "\t}\n"
+		~ "\texport tiny : namespace = {\n"
+		~ "\t\temit_marker_t : type = ()\n\t\t_ : type = compiler.never_comptime(emit_marker_t)\n"
+		~ "\t\temit_marker : emit_marker_t = {\n"
+		~ "\t\t\tmarker : compiler.byte = 0x5A\n\t\t\t_ : compiler.byte = compiler.emit(object.code, marker)\n"
+		~ "\t\t}\n"
+		~ "\t}\n"
+		~ "\texport compiler_impl : namespace = {\n"
+		~ "\t\tframe_t : type = (function: compiler.entity)\n"
+		~ "\t\tprologue : frame_t\n\t\tepilogue : frame_t\n"
+		~ "\t\tpass_arguments : (call: compiler.entity, i: machine.pointer_sized)\n"
+		~ "\t\tcall : (function: compiler.entity, call: compiler.entity)\n"
+		~ "\t\temit_return : (T: deduced type, value: T, function: compiler.entity)\n"
+		~ "\t\twrite_object : () -> compiler.pointer_sized = {\n"
+		~ "\t\t\tout_name : compiler.byte_pointer = \"looped\"\n\t\t\tzero : compiler.pointer_sized = 0\n\t\t\tone : compiler.pointer_sized = 1\n"
+		~ "\t\t\tnothing : void = void()\n"
+		~ "\t\t\tout : compiler.section = compiler.sections.make(out_name, zero, one)\n"
+		~ "\t\t\tsize_code : compiler.pointer_sized = compiler.sections.size(object.code)\n"
+		~ "\t\t\tword_ptr : type = compiler.pointer(compiler.pointer_sized)\n"
+		~ "\t\t\tidx : word_ptr = std.stack.allocate(compiler.pointer_sized)\n"
+		~ "\t\t\t_ : compiler.pointer_sized = std.pointers.store(idx, zero)\n"
+		~ "\t\t\tmore : block = {\n\t\t\t\ti : compiler.pointer_sized = std.pointers.load(idx)\n\t\t\t\tg : machine.u1 = std.integer.is_less(i, size_code)\n\t\t\t\t_ : _ = std.block_result(g)\n\t\t\t}\n"
+		~ "\t\t\tstep : block = {\n\t\t\t\ti : compiler.pointer_sized = std.pointers.load(idx)\n\t\t\t\tb : compiler.byte = compiler.sections.byte_at(object.code, i)\n"
+		~ "\t\t\t\t_ : compiler.byte = compiler.emit(out, b)\n\t\t\t\t_ : compiler.byte = compiler.emit(out, b)\n"
+		~ "\t\t\t\tni : compiler.pointer_sized = std.integer.add(i, one)\n\t\t\t\t_ : compiler.pointer_sized = std.pointers.store(idx, ni)\n"
+		~ "\t\t\t\t_ : _ = std.block_result(nothing)\n\t\t\t}\n"
+		~ "\t\t\t_ : void = std.while(more, step)\n"
+		~ "\t\t\tpath : compiler.byte_pointer = \"looped.bin\"\n\t\t\t_ : compiler.section = compiler.emit_artifact(out, path)\n"
+		~ "\t\t\t_ : _ = std.return(one)\n"
+		~ "\t\t}\n"
+		~ "\t}\n"
+		~ "}\n"
+		~ "export targets : namespace = {\n"
+		~ "\texport flat : compiler.level = compiler.levels.make(abstract_target)\n"
+		~ "\tsched : compiler.byte_pointer = \"sequential(inline_functions, assign_registers, materialize_immediates, materialize_labels, lower_functions)\"\n"
+		~ "\t_ : compiler.level = compiler.levels.lower_to(flat, compiler.levels.builtin, sched)\n"
+		~ "\t_ : compiler.level = compiler.levels.lower_to(std.level, flat, sched)\n}\n";
+
+	assert(fp.io.writeFile("bin/slice6_backends.doir", nonMizuBackends), "writes non-Mizu backends");
+	scope(exit) cast(void) fp.io.removeFile("bin/slice6_backends.doir");
+	Build build;
+	scope(exit) free(build);
+	assert(open(build, Prelude.init, "slice6_prog.doir", "// backends: bin/slice6_backends.doir\n"
+		~ "u64_ptr : type = std.types.pointer(std.numbers.u64)\n"
+		~ "sum_to : (limit: std.numbers.u64) -> std.numbers.u64 = {\n"
+		~ "\tacc : u64_ptr = std.stack.allocate(std.numbers.u64)\n\tidx : u64_ptr = std.stack.allocate(std.numbers.u64)\n"
+		~ "\tz : std.numbers.u64 = 0\n\t_ : std.numbers.u64 = std.pointers.store(acc, z)\n\t_ : std.numbers.u64 = std.pointers.store(idx, z)\n"
+		~ "\tmore : block = {\n\t\ti : std.numbers.u64 = std.pointers.load(idx)\n\t\tg : std.u1 = std.integer.is_less(i, limit)\n\t\t_ : _ = std.block_result(g)\n\t}\n"
+		~ "\tstep : block = {\n\t\ti : std.numbers.u64 = std.pointers.load(idx)\n\t\ts : std.numbers.u64 = std.pointers.load(acc)\n"
+		~ "\t\tns : std.numbers.u64 = std.integer.add(s, i)\n\t\t_ : std.numbers.u64 = std.pointers.store(acc, ns)\n"
+		~ "\t\tone : std.numbers.u64 = 1\n\t\tni : std.numbers.u64 = std.integer.add(i, one)\n\t\t_ : std.numbers.u64 = std.pointers.store(idx, ni)\n"
+		~ "\t\t_ : _ = std.block_result(std.nothing)\n\t}\n"
+		~ "\t_ : void = std.while(more, step)\n\tout : std.numbers.u64 = std.pointers.load(acc)\n\t_ : _ = std.return(out)\n}\n"
+		~ "six : std.numbers.u64 = 6\nfolded : std.numbers.u64 = sum_to(six)\n"
+		~ "_ : void = tiny.emit_marker()\n"), "non-Mizu target build opens");
+	assert(evaluate(build) == Outcome.built, "comptime loop and looping write_object both run on non-Mizu target");
+	const folded = doir.core.folding.valueOf(build.semantics.evaluation, entry(build, 3));
+	assert(!folded.isNull, "sum_to folded at comptime");
+	assert(folded.get.bits == 15, "sum(0..5) == 15 on target-independent Mizu bridge");
+	assert(artifactsOf(build).length == 1, "looping write_object emitted one artifact");
+	const bytes = doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]);
+	assert(bytes.length == 2, "looping write_object doubled the 1-byte halt marker");
+	assert(bytes[0] == 0x5A, "first copied byte");
+	assert(bytes[1] == 0x5A, "second copied byte");
 }

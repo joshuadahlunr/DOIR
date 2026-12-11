@@ -26,6 +26,7 @@ static import doir.core.strings;
 static import doir.core.types;
 static import ecrs.context;
 static import ecrs.registry;
+static import ecrs.relation;
 static import fp.dynarray;
 static import fp.pointer;
 static import fp.string;
@@ -49,6 +50,19 @@ alias LazyCompileCallback = bool function(void* context, size_t slot) @nogc noth
 
 /// Callback invoked by `doirHostHook` for runtime host hooks other than `std.diagnostics.assert` (`H-Hook`).
 alias HostHookCallback = ulong function(void* context, const(char)[] path, ulong firstArg, ulong secondArg, ref bool failed) @nogc nothrow;
+
+/// Callback invoked by `doirHostHook` for general multi-argument `compiler.*` and `HostServices` statements during comptime Mizu execution (`C-Interpret`, `H-Hook`).
+alias StatementHookCallback = bool function(void* context, ecrs.registry.EntityId statement, const(ulong)* argBits, size_t argCount, ref ulong resultBits, ref bool isPending) @nogc nothrow;
+
+/// Maximum arguments captured inline in one `HookSpec` for `StatementHookCallback`.
+enum size_t maxHookArguments = 8;
+
+/// Operand source category stored in `HookSpec.argKinds`.
+enum HookArgKind : ubyte {
+	constant, /// Compile-time 64-bit value stored in `argConsts`.
+	register, /// Mizu physical register index stored in `argLocs`.
+	spill, /// Byte offset from Mizu `stackPointer` stored in `argLocs`.
+}
 
 /// Category of one `doirPrimitive` descriptor stored in `MizuRuntime.primitives`.
 enum PrimitiveKind : ubyte {
@@ -76,13 +90,19 @@ struct PrimitiveSpec {
 enum HookKind : ubyte {
 	assertHook, /// Runtime `std.diagnostics.assert(cond, message)` check.
 	customHook, /// Delegated to `MizuRuntime.hostCallback`.
+	statementHook, /// Delegated to `MizuRuntime.statementCallback` with up to `maxHookArguments` live operands.
 }
 
 /// Immutable side-table descriptor executed by `doirHostHook`.
 struct HookSpec {
-	const(char)[] path; /// Hook path below `std`.
+	mixin ecrs.relation.Relates!"statement";
+	const(char)[] path; /// Hook path below `std` or `compiler`.
 	const(char)[] message; /// Comptime message string (e.g. for `diagnostics.assert`).
 	HookKind kind = HookKind.customHook; /// Hook dispatch category.
+	ubyte argCount = 0; /// Active argument slots in `argKinds`/`argLocs`/`argConsts` for `statementHook`.
+	HookArgKind[maxHookArguments] argKinds; /// Source location kind for each argument.
+	uint[maxHookArguments] argLocs; /// Register index or stack spill offset for each argument.
+	ulong[maxHookArguments] argConsts; /// Constant bit pattern for `HookArgKind.constant` arguments.
 }
 
 /// Compiled Mizu bytecode buffer for one lowered function.
@@ -100,9 +120,13 @@ struct MizuRuntime {
 	void* compileContext = null; /// Opaque pointer forwarded to `compileCallback`.
 	HostHookCallback hostCallback = null; /// Invoked for non-assert runtime host hooks.
 	void* hostContext = null; /// Opaque pointer forwarded to `hostCallback`.
+	StatementHookCallback statementCallback = null; /// Invoked for `statementHook` descriptors during comptime runs.
+	void* statementContext = null; /// Opaque pointer forwarded to `statementCallback`.
 	const(char)[] failureMessage; /// Trap or assertion failure message from the most recent execution.
 	ulong deadline = 0; /// Optional Mizu deadline counter (`0` disables deadline checks).
+	mizu.opcode.TrapCode lastTrapCode = mizu.opcode.TrapCode.none; /// VM trap code from the most recent execution.
 	bool failed = false; /// True if the most recent execution trapped or failed an assertion.
+	bool hookPending = false; /// True if `statementCallback` stopped execution with a pending result.
 }
 
 /// Frees the instruction buffer owned by `compiled` and resets it to empty.
@@ -287,6 +311,34 @@ extern(C) void* doirHostHook(mizu.opcode.Opcode* programCounter, ulong* register
 		return mizu.opcode.trapHalt(programCounter, registers, environment, stackPointer);
 	}
 	const hook = runtime.hooks[index];
+	if (hook.kind == HookKind.statementHook) {
+		ulong[maxHookArguments] argBits;
+		foreach (i; 0 .. hook.argCount) {
+			final switch (hook.argKinds[i]) {
+				case HookArgKind.constant:
+					argBits[i] = hook.argConsts[i];
+					break;
+				case HookArgKind.register:
+					argBits[i] = registers[hook.argLocs[i]];
+					break;
+				case HookArgKind.spill:
+					argBits[i] = *cast(const(ulong)*)(stackPointer + hook.argLocs[i]);
+					break;
+			}
+		}
+		ulong resultBits;
+		resultBits = 0;
+		bool isPending;
+		isPending = false;
+		if (runtime.statementCallback is null
+			|| !runtime.statementCallback(runtime.statementContext, hook.statement, argBits.ptr, hook.argCount, resultBits, isPending)) {
+			runtime.hookPending = isPending;
+			runtime.failed = !isPending;
+			return null;
+		}
+		if (programCounter.out_ != mizu.opcode.Registers.zero) registers[programCounter.out_] = resultBits;
+		mixin(mizu.opcode.nextInstruction);
+	}
 	if (hook.kind == HookKind.assertHook) {
 		if ((registers[scratchA] & 1) == 0) {
 			runtime.failed = true;
@@ -403,6 +455,8 @@ bool compileFunction(
 bool executeSlot(ref MizuRuntime runtime, size_t slot, const(ulong)[] arguments, ref ulong result) @trusted {
 	result = 0;
 	runtime.failed = false;
+	runtime.hookPending = false;
+	runtime.lastTrapCode = mizu.opcode.TrapCode.none;
 	runtime.failureMessage = null;
 	if (arguments.length > 16 || slot >= fp.dynarray.size(runtime.slots)) {
 		runtime.failed = true;
@@ -421,8 +475,9 @@ bool executeSlot(ref MizuRuntime runtime, size_t slot, const(ulong)[] arguments,
 	foreach (i, value; arguments)
 		environment.memory[mizu.opcode.Registers.a(i)] = value;
 	cast(void) mizu.opcode.startFromEnvironment(trampoline[], environment);
-	if (runtime.failed || environment.trap.code != mizu.opcode.TrapCode.none) {
-		runtime.failed = true;
+	runtime.lastTrapCode = environment.trap.code;
+	if (runtime.hookPending || runtime.failed || environment.trap.code != mizu.opcode.TrapCode.none) {
+		if (!runtime.hookPending) runtime.failed = true;
 		if (runtime.failureMessage.length == 0) runtime.failureMessage = environment.trap.message;
 		return false;
 	}
@@ -772,8 +827,10 @@ private bool loadOperand(ref Emitter emitter, ecrs.registry.EntityId operand, mi
 			return emitMove(emitter, targetReg, cast(mizu.opcode.Register) phys.value);
 		return emitSpillLoad(emitter, targetReg, phys.value);
 	}
-	if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, operand))
-		return emitLoadConst(emitter, targetReg, constant.bits);
+	if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, operand)) {
+		immutable bits = constant.kind == doir.core.components.semantics.ComptimeKind.entity ? cast(ulong) constant.entity : constant.bits;
+		return emitLoadConst(emitter, targetReg, bits);
+	}
 	return emitLoadConst(emitter, targetReg, 0);
 }
 
@@ -898,6 +955,8 @@ private bool emitStatement(ref Emitter emitter, ecrs.registry.EntityId statement
 	const path = doir.core.folding.stdPath(*emitter.evaluation, callee, buffer);
 	const builtin = doir.core.profile.builtinPath(*emitter.evaluation, callee, builtinBuf);
 	if (builtin == "assembler.share_register" || builtin == "assembler.pin_register") return true;
+	if (builtin.length != 0 && emitter.runtime.statementCallback !is null)
+		return emitStatementHookCall(emitter, statement, builtin);
 	if (path == "place_label") return emitPlaceLabel(emitter, statement);
 	if (path == "jump_to" || path == "jump_to_if") return emitJump(emitter, statement, path == "jump_to_if");
 	if (path == "return") return emitReturn(emitter, statement);
@@ -912,8 +971,11 @@ private bool emitStatement(ref Emitter emitter, ecrs.registry.EntityId statement
 		return emitFloatQueryOp(emitter, statement, path);
 	if (fp.string.startsWith(path, "would_overflow.")) return emitOverflowOp(emitter, statement, path);
 	if (!doir.core.regalloc.operationOf(path).isNull) return emitNumericOp(emitter, statement, path);
-	if (path.length != 0 && doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null)
+	if (path.length != 0 && doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null) {
+		if (emitter.runtime.statementCallback !is null)
+			return emitStatementHookCall(emitter, statement, path);
 		return emitHostHookCall(emitter, statement, path);
+	}
 	return emitDirectCall(emitter, statement);
 }
 
@@ -962,7 +1024,8 @@ private bool emitComptimeToRuntime(ref Emitter emitter, ecrs.registry.EntityId s
 	ulong bits = 0;
 	if (inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
 		const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*emitter.evaluation.store, inputs.related[0]);
-		if (constant !is null) bits = constant.bits;
+		if (constant !is null)
+			bits = constant.kind == doir.core.components.semantics.ComptimeKind.entity ? cast(ulong) constant.entity : constant.bits;
 	}
 	return emitLoadConst(emitter, target.register, bits) && commitDestination(emitter, target);
 }
@@ -1191,6 +1254,36 @@ private bool emitOverflowOp(ref Emitter emitter, ecrs.registry.EntityId statemen
 	spec.operation = operation.get;
 	spec.leftNumber = firstType is null ? doir.core.primitives.Number(64, false, false) : doir.core.regalloc.numberOf(*emitter.evaluation, firstType.type);
 	return emitPrimitiveCall(emitter, spec, target);
+}
+
+private bool emitStatementHookCall(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path) {
+	auto store = emitter.evaluation.store;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
+	const operands = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	if (operands.length > maxHookArguments)
+		return failCompile(emitter, statement, "Mizu: host or compiler call exceeds maximum hook arguments", "pass at most eight arguments");
+	HookSpec spec;
+	spec.statement = statement;
+	spec.path = path;
+	spec.kind = HookKind.statementHook;
+	spec.argCount = cast(ubyte) operands.length;
+	foreach (i, operand; operands) {
+		if (const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, operand, emitter.profile.targetIndex)) {
+			spec.argKinds[i] = phys.kind == doir.core.components.lowering.PhysicalReg.Kind.register ? HookArgKind.register : HookArgKind.spill;
+			spec.argLocs[i] = phys.value;
+		} else if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, operand)) {
+			spec.argKinds[i] = HookArgKind.constant;
+			spec.argConsts[i] = constant.kind == doir.core.components.semantics.ComptimeKind.entity ? cast(ulong) constant.entity : constant.bits;
+		} else {
+			spec.argKinds[i] = HookArgKind.constant;
+			spec.argConsts[i] = 0;
+		}
+	}
+	immutable hookIndex = cast(uint) fp.dynarray.size(emitter.runtime.hooks);
+	if (!fp.dynarray.pushBack(emitter.runtime.hooks, spec)) return refuse(emitter);
+	immutable target = destinationOf(emitter, statement);
+	return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirHostHook, target.register), hookIndex))
+		&& commitDestination(emitter, target);
 }
 
 private bool emitHostHookCall(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path) {

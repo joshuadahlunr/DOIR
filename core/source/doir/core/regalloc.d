@@ -936,8 +936,11 @@ private bool producesRuntimeValue(ref doir.core.evaluation.Evaluation evaluation
 	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, entity);
 	if (declared is null) return false;
 	immutable resolved = doir.core.types.demandThrough(evaluation, declared.type);
-	if (resolved == ecrs.registry.invalidEntity || resolved == doir.core.resolution.builtinNamed(evaluation, "void")) return false;
-	if ((doir.core.types.flagsAt(evaluation, resolved, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0)
+	if (resolved == ecrs.registry.invalidEntity || resolved == doir.core.resolution.builtinNamed(evaluation, "void")
+		|| resolved == doir.core.resolution.builtinNamed(evaluation, "block")
+		|| resolved == doir.core.resolution.builtinNamed(evaluation, "namespace")
+		|| resolved == doir.core.resolution.builtinNamed(evaluation, "pack")
+		|| resolved == doir.core.resolution.builtinNamed(evaluation, "deduced_type"))
 		return false;
 	return true;
 }
