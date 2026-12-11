@@ -821,7 +821,8 @@ private Lowered lowerCallOrFold(ref State state, ecrs.registry.EntityId line, ec
 	auto store = evaluation.store;
 	char[128] builtinBuffer;
 	const builtin = doir.core.profile.builtinPath(*evaluation, callee, builtinBuffer);
-	if (builtin == "assembler.share_register") return emitFlatPrimitive(state, line, callee, builtin, given);
+	if (builtin == "assembler.share_register") return lowerShareRegister(state, line, callee, given);
+	if (builtin == "assembler.pin_register") return lowerPinRegister(state, line, callee, given);
 	if (builtin.length != 0)
 		return foldCallLine(state, line, given, true);
 	immutable deferHook = state.dynamicDepth > 0 && isEffectfulHook(path);
@@ -1085,6 +1086,32 @@ private Lowered lowerSpliceForLoop(ref State state, ecrs.registry.EntityId line,
 
 // --- helpers: calls, inlining, and primitives --------------------------------
 
+private Lowered lowerShareRegister(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(Binding)[] given) {
+	if (given.length != 2 || given[0].kind != BindingKind.runtime || given[1].kind != BindingKind.runtime)
+		return failLowering(*state.evaluation, line, "REG-Share: `compiler.assembler.share_register` requires two runtime values", "pass two runtime bindings of the same type");
+	immutable resultType = resolvedLineType(state, line);
+	ecrs.registry.EntityId[2] operands = [given[0].loweredEntity, given[1].loweredEntity];
+	if (emitCallStatement(state, line, callee, resultType, operands[]) == ecrs.registry.invalidEntity)
+		return Lowered.failed;
+	return pushBinding(state, Binding(line, given[0].loweredEntity, resultType, doir.core.components.semantics.Comptime.init, BindingKind.runtime)) ? Lowered.done : Lowered.failed;
+}
+
+private Lowered lowerPinRegister(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(Binding)[] given) {
+	if (given.length != 3 || given[1].kind != BindingKind.runtime)
+		return failLowering(*state.evaluation, line, "REG-Phys: `compiler.assembler.pin_register` requires a runtime value", "convert constants with `std.comptime_to_runtime` before pinning");
+	if (given[2].kind != BindingKind.comptime || given[2].value.kind != doir.core.components.semantics.ComptimeKind.integer)
+		return failLowering(*state.evaluation, line, "REG-Phys: `compiler.assembler.pin_register` requires a comptime register number", "pass a constant `compiler.assembler.register` value");
+	immutable typeOperand = materializeOperand(state, line, given[0]);
+	immutable regOperand = materializeOperand(state, line, given[2]);
+	if (typeOperand == ecrs.registry.invalidEntity || regOperand == ecrs.registry.invalidEntity)
+		return Lowered.failed;
+	immutable resultType = resolvedLineType(state, line);
+	ecrs.registry.EntityId[3] operands = [typeOperand, given[1].loweredEntity, regOperand];
+	if (emitCallStatement(state, line, callee, resultType, operands[]) == ecrs.registry.invalidEntity)
+		return Lowered.failed;
+	return pushBinding(state, Binding(line, ecrs.registry.invalidEntity, resultType, given[2].value, BindingKind.comptime)) ? Lowered.done : Lowered.failed;
+}
+
 private Lowered emitFlatPrimitive(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(Binding)[] given) {
 	immutable allowComptime = path == "stack.allocate" || path == "stack.allocate_array" || path == "copy" || path == "pointers.load_field" || path == "pointers.store_field" || path == "types.field_pointer" || path == "pointers.null";
 	if (!allowComptime)
@@ -1301,7 +1328,7 @@ version(unittest) {
 		~ "\tentity : type = comptime_base_type(%64, %64)\n"
 		~ "\tpointer : (T: type) -> type\n\talways_inline : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n"
 		~ "\tdisable_lowering_provenance : () -> void\n"
-		~ "\tassembler : namespace = {\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t}\n}\n";
+		~ "\tassembler : namespace = {\n\t\tregister : type = comptime_base_type(%64, %64)\n\t\tpin_register : (T: type, value: T, reg: register) -> register\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t}\n}\n";
 
 	private enum testStd = "std : namespace = {\n"
 		~ "\tu1 : alias = machine.u1\n\tu64 : alias = machine.u64\n\tpointer_sized : alias = machine.pointer_sized\n"
@@ -1448,4 +1475,36 @@ version(unittest) {
 	assert(fixture.evaluation.refused, "evaluation.refused is set");
 	assert(refused.root == ecrs.registry.invalidEntity, "partial detached entities were cleaned up");
 	fixture.evaluation.refused = false;
+}
+
+@system unittest { // explicit share_register aliases its first operand and pin_register lowers as a directive returning the register
+	Fixture fixture;
+	openFixture(fixture, "pinned : (a: std.u64, b: std.u64) -> std.u64 = {\n"
+		~ "\treg : compiler.assembler.register = 3\n"
+		~ "\tgot : compiler.assembler.register = compiler.assembler.pin_register(std.u64, a, reg)\n"
+		~ "\tshared : std.u64 = compiler.assembler.share_register(a, b)\n"
+		~ "\t_ : compiler.assembler.register = compiler.assembler.pin_register(std.u64, shared, got)\n"
+		~ "\t_ : _ = std.return(shared)\n}\n");
+	scope(exit) closeFixture(fixture);
+
+	immutable pinned = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program).related[0];
+	LoweredFunction lowered;
+	scope(exit) free(fixture.store, lowered);
+	assert(lowerFunction(fixture.evaluation, pinned, null, lowered) == Lowered.done, "pinned lowers cleanly");
+	const statements = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, lowered.root).related);
+	size_t pins = 0, shares = 0;
+	ecrs.registry.EntityId returnedArg = ecrs.registry.invalidEntity;
+	foreach (statement; statements) {
+		char[256] pathBuf;
+		char[128] builtinBuf;
+		immutable callee = ecrs.context.getComponent!(doir.core.components.ast.Call)(fixture.store, statement).callee;
+		const builtin = doir.core.profile.builtinPath(fixture.evaluation, callee, builtinBuf);
+		if (builtin == "assembler.pin_register") ++pins;
+		if (builtin == "assembler.share_register") ++shares;
+		if (doir.core.folding.stdPath(fixture.evaluation, callee, pathBuf) == "return")
+			returnedArg = ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(fixture.store, statement).related[0];
+	}
+	assert(pins == 2, "both pin_register directives lowered");
+	assert(shares == 1, "explicit share_register directive lowered");
+	assert(returnedArg == lowered.parameters[0], "share_register result aliases first operand entity");
 }

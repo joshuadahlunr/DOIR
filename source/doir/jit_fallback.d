@@ -303,7 +303,8 @@ private bool compileStatementToFallback(ref CompilerState state, ecrs.registry.E
 	instruction.destSlot = slotOfEntity(state, statement);
 	if (arguments.length >= 1) instruction.firstArg = slotOfEntity(state, arguments[0]);
 	if (arguments.length >= 2) instruction.secondArg = slotOfEntity(state, arguments[1]);
-	if (doir.core.profile.builtinPath(*state.evaluation, callee, builtinBuf) == "assembler.share_register" || path == "place_label") {
+	const builtin = doir.core.profile.builtinPath(*state.evaluation, callee, builtinBuf);
+	if (builtin == "assembler.share_register" || builtin == "assembler.pin_register" || path == "place_label") {
 		instruction.kind = OpKind.nop;
 		return true;
 	}

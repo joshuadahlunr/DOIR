@@ -16,6 +16,7 @@ static import doir.core.components.ast;
 static import doir.core.components.lowering;
 static import doir.core.components.semantics;
 static import doir.core.components.types;
+static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
@@ -59,12 +60,39 @@ enum X64Abi : ubyte {
 	win64, /// Microsoft x64 calling convention (Windows).
 }
 
+/// Register bank range kind declared by a machine backend via `compiler.assembler.*_registers` (`REG-Phys`).
+enum RegisterRangeKind : ubyte {
+	callerSaved, /// General caller-saved allocatable registers.
+	calleeSaved, /// General callee-saved allocatable registers preserved across calls.
+	argument, /// General ABI incoming argument registers.
+	scratch, /// General reserved scratch registers excluded from allocation.
+	floatCallerSaved, /// Floating-point caller-saved allocatable registers.
+	floatCalleeSaved, /// Floating-point callee-saved allocatable registers preserved across calls.
+	floatArgument, /// Floating-point ABI incoming argument registers.
+	floatScratch, /// Floating-point reserved scratch registers excluded from allocation.
+}
+
+/// Whether direct function calls clobber caller-saved registers under a target's ABI.
+enum CallClobber : ubyte {
+	callerSaved, /// Calls clobber registers not marked callee-saved.
+	none, /// Calls preserve all allocatable registers.
+}
+
+/// Inclusive range `[first .. last]` of physical registers declared by a backend (`REG-Phys`).
+struct RegisterRange {
+	RegisterRangeKind kind = RegisterRangeKind.callerSaved; /// Which register class this range belongs to.
+	uint first = 0; /// First physical register id in the range (inclusive).
+	uint last = 0; /// Last physical register id in the range (inclusive).
+}
+
 /// Target register file and calling-convention descriptor shared by x86-64, Mizu, and assembler backends.
 struct RegisterProfile {
 	const(uint)[] generalRegs; /// Allocatable general-purpose physical register ids in preference order.
 	const(uint)[] floatRegs; /// Allocatable floating-point physical register ids in preference order.
 	const(uint)[] generalArgRegs; /// ABI incoming general-purpose argument registers.
 	const(uint)[] floatArgRegs; /// ABI incoming floating-point argument registers.
+	const(uint)[] generalScratchRegs; /// Reserved general-purpose scratch registers for spill materialization.
+	const(uint)[] floatScratchRegs; /// Reserved floating-point scratch registers for spill materialization.
 	ulong[4] calleeSavedMask; /// 256-bit mask of physical register ids preserved across calls.
 	size_t targetIndex = 0; /// Per-target component index passed to `setPerTarget`.
 	uint generalReturnReg = 0; /// ABI general-purpose return register id.
@@ -73,6 +101,24 @@ struct RegisterProfile {
 	uint spillAlignment = 8; /// Required alignment of spill slots in bytes.
 	bool callsClobberCallerSaved = true; /// True if non-callee-saved registers are clobbered by direct calls.
 	bool unifiedArgSlots = false; /// True if general and float arguments share positional slot indices.
+}
+
+/// Owned backing storage for a `RegisterProfile` built dynamically from backend `RegisterRange` declarations.
+struct OwnedRegisterProfile {
+	fp.dynarray.DynamicArray!uint generalRegs; /// Owned allocatable general-purpose registers.
+	fp.dynarray.DynamicArray!uint floatRegs; /// Owned allocatable floating-point registers.
+	fp.dynarray.DynamicArray!uint generalArgRegs; /// Owned general ABI argument registers.
+	fp.dynarray.DynamicArray!uint floatArgRegs; /// Owned float ABI argument registers.
+	fp.dynarray.DynamicArray!uint generalScratchRegs; /// Owned reserved general scratch registers.
+	fp.dynarray.DynamicArray!uint floatScratchRegs; /// Owned reserved float scratch registers.
+	ulong[4] calleeSavedMask; /// 256-bit mask of callee-saved physical registers.
+	size_t targetIndex = 0; /// Per-target component index.
+	uint generalReturnReg = 0; /// ABI general-purpose return register id.
+	uint floatReturnReg = 0; /// ABI floating-point return register id.
+	uint spillSlotBytes = 8; /// Size of one scalar spill slot in bytes.
+	uint spillAlignment = 8; /// Required alignment of spill slots in bytes.
+	bool callsClobberCallerSaved = true; /// True if non-callee-saved registers are clobbered by calls.
+	bool unifiedArgSlots = false; /// True when no separate float bank was declared.
 }
 
 /// Frame slot allocated for a `std.stack.allocate` statement inside a lowered function.
@@ -156,10 +202,14 @@ RegisterProfile x64RegisterProfile(X64Abi abi = X64Abi.systemV, size_t targetInd
 	static immutable uint[4] winGenArgs = [1, 2, 8, 9];
 	static immutable uint[8] sysvFloatArgs = [16, 17, 18, 19, 20, 21, 22, 23];
 	static immutable uint[4] winFloatArgs = [16, 17, 18, 19];
+	static immutable uint[3] x64GenScratch = [10, 11, 0];
+	static immutable uint[2] x64FloatScratch = [30, 31];
 
 	RegisterProfile profile;
 	profile.targetIndex = targetIndex;
 	profile.floatRegs = xmmAlloc[];
+	profile.generalScratchRegs = x64GenScratch[];
+	profile.floatScratchRegs = x64FloatScratch[];
 	profile.generalReturnReg = 0;
 	profile.floatReturnReg = 16;
 	profile.spillSlotBytes = 8;
@@ -224,6 +274,7 @@ RegisterProfile mizuRegisterProfile(size_t targetIndex = 0) {
 		70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85,
 	];
 	static immutable uint[16] argRegs = [22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37];
+	static immutable uint[4] scratchRegs = [17, 18, 19, 20];
 
 	RegisterProfile profile;
 	profile.targetIndex = targetIndex;
@@ -231,6 +282,8 @@ RegisterProfile mizuRegisterProfile(size_t targetIndex = 0) {
 	profile.floatRegs = unified[];
 	profile.generalArgRegs = argRegs[];
 	profile.floatArgRegs = argRegs[];
+	profile.generalScratchRegs = scratchRegs[];
+	profile.floatScratchRegs = scratchRegs[];
 	profile.generalReturnReg = 22;
 	profile.floatReturnReg = 22;
 	profile.spillSlotBytes = 8;
@@ -240,6 +293,148 @@ RegisterProfile mizuRegisterProfile(size_t targetIndex = 0) {
 	foreach (uint reg; 38 .. 86)
 		profile.calleeSavedMask[reg / 64] |= (1UL << (reg % 64));
 	return profile;
+}
+
+/// Frees all register arrays owned by `owned` and resets it to empty.
+///
+/// Params:
+///   owned = Owned register profile to release.
+///
+/// Examples:
+/// ---
+/// static import fp.dynarray;
+/// OwnedRegisterProfile owned;
+/// free(owned);
+/// assert(fp.dynarray.size(owned.generalRegs) == 0);
+/// ---
+void free(ref OwnedRegisterProfile owned) {
+	fp.dynarray.free(owned.generalRegs);
+	fp.dynarray.free(owned.floatRegs);
+	fp.dynarray.free(owned.generalArgRegs);
+	fp.dynarray.free(owned.floatArgRegs);
+	fp.dynarray.free(owned.generalScratchRegs);
+	fp.dynarray.free(owned.floatScratchRegs);
+	owned = OwnedRegisterProfile.init;
+}
+
+/// Returns a borrowed `RegisterProfile` view backed by `owned` (valid while `owned` stays pinned and unmutated).
+///
+/// Params:
+///   owned = Backing `OwnedRegisterProfile`.
+///
+/// Returns: Borrowed `RegisterProfile` view.
+///
+/// Examples:
+/// ---
+/// OwnedRegisterProfile owned;
+/// scope(exit) free(owned);
+/// immutable RegisterRange[1] ranges = [RegisterRange(RegisterRangeKind.callerSaved, 1, 3)];
+/// assert(buildRegisterProfile(ranges[], owned));
+/// const view = profileOf(owned);
+/// assert(view.generalRegs.length == 3);
+/// ---
+RegisterProfile profileOf(ref const OwnedRegisterProfile owned) {
+	RegisterProfile profile;
+	profile.generalRegs = fp.dynarray.slice(owned.generalRegs);
+	profile.floatRegs = fp.dynarray.slice(owned.floatRegs);
+	profile.generalArgRegs = fp.dynarray.slice(owned.generalArgRegs);
+	profile.floatArgRegs = fp.dynarray.slice(owned.floatArgRegs);
+	profile.generalScratchRegs = fp.dynarray.slice(owned.generalScratchRegs);
+	profile.floatScratchRegs = fp.dynarray.slice(owned.floatScratchRegs);
+	profile.calleeSavedMask = owned.calleeSavedMask;
+	profile.targetIndex = owned.targetIndex;
+	profile.generalReturnReg = owned.generalReturnReg;
+	profile.floatReturnReg = owned.floatReturnReg;
+	profile.spillSlotBytes = owned.spillSlotBytes;
+	profile.spillAlignment = owned.spillAlignment;
+	profile.callsClobberCallerSaved = owned.callsClobberCallerSaved;
+	profile.unifiedArgSlots = owned.unifiedArgSlots;
+	return profile;
+}
+
+/// Builds an `OwnedRegisterProfile` from ordered backend `RegisterRange` declarations, preserving declaration order, excluding scratch registers from allocatable pools, and sharing the general bank for floats when no float ranges are declared.
+///
+/// Params:
+///   ranges = Ordered `compiler.assembler.*_registers` ranges declared by the target.
+///   owned = Output `OwnedRegisterProfile` populated on success (freed on failure).
+///   targetIndex = Per-target component index (default `0`).
+///   spillSlotBytes = Size of one scalar spill slot in bytes (default `8`).
+///   spillAlignment = Alignment of scalar spill slots in bytes (default `8`).
+///   clobber = Whether calls clobber caller-saved registers (default `CallClobber.callerSaved`).
+///
+/// Returns: `true` on success, `false` if a range is out of bounds or allocation is refused.
+///
+/// Examples:
+/// ---
+/// OwnedRegisterProfile owned;
+/// scope(exit) free(owned);
+/// immutable RegisterRange[3] ranges = [
+/// 	RegisterRange(RegisterRangeKind.argument, 7, 7),
+/// 	RegisterRange(RegisterRangeKind.calleeSaved, 3, 3),
+/// 	RegisterRange(RegisterRangeKind.scratch, 10, 11),
+/// ];
+/// assert(buildRegisterProfile(ranges[], owned));
+/// const view = profileOf(owned);
+/// assert(view.generalRegs == [7, 3]);
+/// assert(view.generalScratchRegs == [10, 11]);
+/// assert(view.unifiedArgSlots);
+/// ---
+bool buildRegisterProfile(
+	const(RegisterRange)[] ranges,
+	ref OwnedRegisterProfile owned,
+	size_t targetIndex = 0,
+	uint spillSlotBytes = 8,
+	uint spillAlignment = 8,
+	CallClobber clobber = CallClobber.callerSaved,
+) {
+	free(owned);
+	bool hasFloatBank = false;
+	foreach (ref range; ranges) {
+		if (range.first > range.last || range.last >= maxPhysicalRegs) return false;
+		if (isFloatRangeKind(range.kind)) hasFloatBank = true;
+	}
+	owned.targetIndex = targetIndex;
+	owned.spillSlotBytes = spillSlotBytes;
+	owned.spillAlignment = spillAlignment;
+	owned.callsClobberCallerSaved = clobber == CallClobber.callerSaved;
+	bool[maxPhysicalRegs] genScratch = false, floatScratch = false, emptyMask = false;
+	bool[maxPhysicalRegs] seenArgs = false, seenPool = false;
+	if (!appendRangeRegs(owned.generalScratchRegs, ranges, RegisterRangeKind.scratch, emptyMask, genScratch)
+		|| !appendRangeRegs(owned.floatScratchRegs, ranges, RegisterRangeKind.floatScratch, emptyMask, floatScratch)
+		|| !appendRangeRegs(owned.generalArgRegs, ranges, RegisterRangeKind.argument, genScratch, seenArgs)
+		|| !appendRangeRegs(owned.generalRegs, ranges, RegisterRangeKind.argument, genScratch, seenPool)
+		|| !appendRangeRegs(owned.generalRegs, ranges, RegisterRangeKind.callerSaved, genScratch, seenPool)
+		|| !appendRangeRegs(owned.generalRegs, ranges, RegisterRangeKind.calleeSaved, genScratch, seenPool)) {
+		free(owned);
+		return false;
+	}
+	foreach (ref range; ranges)
+		if (range.kind == RegisterRangeKind.calleeSaved || range.kind == RegisterRangeKind.floatCalleeSaved)
+			foreach (uint reg; range.first .. range.last + 1) pushMaskBit(owned.calleeSavedMask, reg);
+	owned.generalReturnReg = firstOrZero(owned.generalArgRegs, owned.generalRegs);
+	if (!hasFloatBank) {
+		owned.unifiedArgSlots = true;
+		owned.floatReturnReg = owned.generalReturnReg;
+		if (!copyRegArray(owned.floatRegs, fp.dynarray.slice(owned.generalRegs))
+			|| !copyRegArray(owned.floatArgRegs, fp.dynarray.slice(owned.generalArgRegs))
+			|| !copyRegArray(owned.floatScratchRegs, fp.dynarray.slice(owned.generalScratchRegs))) {
+			free(owned);
+			return false;
+		}
+		return true;
+	}
+	seenArgs[] = false;
+	seenPool[] = false;
+	if (!appendRangeRegs(owned.floatArgRegs, ranges, RegisterRangeKind.floatArgument, floatScratch, seenArgs)
+		|| !appendRangeRegs(owned.floatRegs, ranges, RegisterRangeKind.floatArgument, floatScratch, seenPool)
+		|| !appendRangeRegs(owned.floatRegs, ranges, RegisterRangeKind.floatCallerSaved, floatScratch, seenPool)
+		|| !appendRangeRegs(owned.floatRegs, ranges, RegisterRangeKind.floatCalleeSaved, floatScratch, seenPool)) {
+		free(owned);
+		return false;
+	}
+	owned.unifiedArgSlots = false;
+	owned.floatReturnReg = firstOrZero(owned.floatArgRegs, owned.floatRegs);
+	return true;
 }
 
 
@@ -489,11 +684,14 @@ bool allocate(ref doir.core.evaluation.Evaluation evaluation, ref const doir.cor
 
 	if (!discoverValues(state)) return abortAllocation(result);
 	if (!mergeShareClasses(state)) return abortAllocation(result);
+	if (!collectPins(state)) return abortAllocation(result);
 	if (!buildIntervals(state)) return abortAllocation(result);
+	if (!validatePinConflicts(state)) return abortAllocation(result);
 	if (!runLinearScan(state)) return abortAllocation(result);
 	if (!layoutStackFrame(state)) return abortAllocation(result);
 	if (!writeComponents(state)) return abortAllocation(result);
 
+	validateAllocation(state);
 	validateInvariants(*evaluation.store, lowered, profile, result);
 	return true;
 }
@@ -561,9 +759,11 @@ void validateInvariants(ref const ecrs.context.Context store, ref const doir.cor
 
 private struct ValueEntry {
 	ecrs.registry.EntityId entity = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId pinSite = ecrs.registry.invalidEntity;
 	uint defPos = 0;
 	uint ufParent = 0;
 	uint hintReg = noRegisterHint;
+	uint pinnedReg = noRegisterHint;
 	RegisterClass regClass = RegisterClass.general;
 }
 
@@ -583,6 +783,8 @@ private struct Interval {
 	uint start = uint.max;
 	uint end = 0;
 	uint hintReg = noRegisterHint;
+	uint pinnedReg = noRegisterHint;
+	ecrs.registry.EntityId pinSite = ecrs.registry.invalidEntity;
 	doir.core.components.lowering.PhysicalReg assigned;
 	RegisterClass regClass = RegisterClass.general;
 	bool crossesCall = false;
@@ -629,6 +831,51 @@ private void pushMaskBit(ref ulong[4] mask, uint reg) {
 	if (reg < maxPhysicalRegs) mask[reg / 64] |= (1UL << (reg % 64));
 }
 
+private bool isFloatRangeKind(RegisterRangeKind kind) {
+	return kind == RegisterRangeKind.floatCallerSaved || kind == RegisterRangeKind.floatCalleeSaved
+		|| kind == RegisterRangeKind.floatArgument || kind == RegisterRangeKind.floatScratch;
+}
+
+private bool appendRangeRegs(
+	ref fp.dynarray.DynamicArray!uint target,
+	const(RegisterRange)[] ranges,
+	RegisterRangeKind kind,
+	ref const bool[maxPhysicalRegs] excluded,
+	ref bool[maxPhysicalRegs] seen,
+) {
+	foreach (ref range; ranges) {
+		if (range.kind != kind) continue;
+		foreach (uint reg; range.first .. range.last + 1) {
+			if (excluded[reg] || seen[reg]) continue;
+			if (!fp.dynarray.pushBack(target, reg)) return false;
+			seen[reg] = true;
+		}
+	}
+	return true;
+}
+
+private bool copyRegArray(ref fp.dynarray.DynamicArray!uint target, const(uint)[] source) {
+	foreach (reg; source)
+		if (!fp.dynarray.pushBack(target, reg)) return false;
+	return true;
+}
+
+private uint firstOrZero(ref const fp.dynarray.DynamicArray!uint primary, ref const fp.dynarray.DynamicArray!uint fallback) {
+	if (fp.dynarray.size(primary) > 0) return primary[0];
+	if (fp.dynarray.size(fallback) > 0) return fallback[0];
+	return 0;
+}
+
+private ecrs.registry.EntityId sourceOf(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	if (const provenance = ecrs.context.findComponent!(doir.core.components.lowering.LoweredFrom)(store, entity))
+		if (provenance.source != ecrs.registry.invalidEntity) return provenance.source;
+	return entity;
+}
+
+private bool intervalsOverlap(ref const Interval left, ref const Interval right) {
+	return left.start <= right.end && right.start <= left.end;
+}
+
 
 // --- pass 1: value discovery and virtual register assignment -----------------
 
@@ -639,7 +886,7 @@ private bool isFloatType(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 }
 
 private bool producesRuntimeValue(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, const(char)[] path, const(char)[] builtin) {
-	if (path == "place_label" || path == "jump_to" || path == "jump_to_if" || path == "return" || path == "halt" || builtin == "assembler.share_register")
+	if (path == "place_label" || path == "jump_to" || path == "jump_to_if" || path == "return" || path == "halt" || builtin == "assembler.share_register" || builtin == "assembler.pin_register")
 		return false;
 	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, entity);
 	if (declared is null) return false;
@@ -678,7 +925,7 @@ private bool discoverValues(ref Allocator state) {
 			++genArg;
 		}
 		immutable index = cast(uint) fp.dynarray.size(state.values);
-		if (!fp.dynarray.pushBack(state.values, ValueEntry(parameter, 0, index, hint, regClass))) return refuse(state);
+		if (!fp.dynarray.pushBack(state.values, ValueEntry(parameter, ecrs.registry.invalidEntity, 0, index, hint, noRegisterHint, regClass))) return refuse(state);
 	}
 	return discoverStatements(state);
 }
@@ -706,7 +953,7 @@ private bool discoverStatements(ref Allocator state) {
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
 		immutable regClass = isFloatType(*evaluation, declared.type) ? RegisterClass.floating : RegisterClass.general;
 		immutable index = cast(uint) fp.dynarray.size(state.values);
-		if (!fp.dynarray.pushBack(state.values, ValueEntry(statement, pos, index, noRegisterHint, regClass))) return refuse(state);
+		if (!fp.dynarray.pushBack(state.values, ValueEntry(statement, ecrs.registry.invalidEntity, pos, index, noRegisterHint, noRegisterHint, regClass))) return refuse(state);
 	}
 	return true;
 }
@@ -767,18 +1014,71 @@ private bool mergeShareClasses(ref Allocator state) {
 		immutable first = findValueIndex(state, inputs.related[0]);
 		immutable second = findValueIndex(state, inputs.related[1]);
 		if (first == fp.pointer.notFound || second == fp.pointer.notFound) continue;
+		if (!checkShareTypes(state, statement, inputs.related[0], inputs.related[1], first, second)) return false;
 		immutable rootA = findRoot(state, cast(uint) first);
 		immutable rootB = findRoot(state, cast(uint) second);
-		if (state.values[rootA].regClass != state.values[rootB].regClass) {
-			cast(void) doir.core.evaluation.report(*evaluation, statement, diagnose.Kind.error, "REG-Share: cannot share a register between general and floating-point values", "ensure both operands of `compiler.assembler.share_register` belong to the same register class");
-			return false;
-		}
 		if (rootA != rootB) {
 			immutable keep = rootA < rootB ? rootA : rootB;
 			immutable drop = rootA < rootB ? rootB : rootA;
 			state.values[drop].ufParent = keep;
 			if (state.values[keep].hintReg == noRegisterHint) state.values[keep].hintReg = state.values[drop].hintReg;
 		}
+	}
+	return true;
+}
+
+private bool checkShareTypes(ref Allocator state, ecrs.registry.EntityId statement, ecrs.registry.EntityId firstEntity, ecrs.registry.EntityId secondEntity, size_t firstIndex, size_t secondIndex) {
+	auto evaluation = state.evaluation;
+	auto store = evaluation.store;
+	const typeA = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, firstEntity);
+	const typeB = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, secondEntity);
+	if (typeA !is null && typeB !is null) {
+		immutable sameType = doir.core.types.equivalent(*evaluation, typeA.type, typeB.type);
+		if (evaluation.refused) return false;
+		if (!sameType) {
+			immutable doir.core.diagnostics.Related[2] related = [
+				doir.core.diagnostics.Related([sourceOf(*store, firstEntity)], "first value bound here"),
+				doir.core.diagnostics.Related([sourceOf(*store, secondEntity)], "second value bound here"),
+			];
+			cast(void) doir.core.evaluation.report(*evaluation, sourceOf(*store, statement), diagnose.Kind.error, "REG-Share: cannot share a register between values of different types", "ensure both operands of `compiler.assembler.share_register` have the same type", related[]);
+			return false;
+		}
+	}
+	if (state.values[firstIndex].regClass != state.values[secondIndex].regClass) {
+		cast(void) doir.core.evaluation.report(*evaluation, sourceOf(*store, statement), diagnose.Kind.error, "REG-Share: cannot share a register between general and floating-point values", "ensure both operands of `compiler.assembler.share_register` belong to the same register class");
+		return false;
+	}
+	return true;
+}
+
+private bool collectPins(ref Allocator state) {
+	auto evaluation = state.evaluation;
+	auto store = evaluation.store;
+	const statements = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, state.lowered.root).related);
+	foreach (statement; statements) {
+		immutable callee = doir.core.types.through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, statement).callee);
+		char[128] builtinBuf;
+		if (doir.core.profile.builtinPath(*evaluation, callee, builtinBuf) != "assembler.pin_register") continue;
+		const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
+		if (inputs is null || fp.dynarray.size(inputs.related) < 3) continue;
+		immutable valueIndex = findValueIndex(state, inputs.related[1]);
+		if (valueIndex == fp.pointer.notFound) continue;
+		const regConstant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, inputs.related[2]);
+		if (regConstant is null || regConstant.kind != doir.core.components.semantics.ComptimeKind.integer || regConstant.bits >= maxPhysicalRegs) {
+			cast(void) doir.core.evaluation.report(*evaluation, sourceOf(*store, statement), diagnose.Kind.error, "REG-Phys: `compiler.assembler.pin_register` target register is out of range", "pass a valid physical register id below 256");
+			return false;
+		}
+		immutable reg = cast(uint) regConstant.bits;
+		immutable root = findRoot(state, cast(uint) valueIndex);
+		if (state.values[root].pinnedReg != noRegisterHint && state.values[root].pinnedReg != reg) {
+			immutable doir.core.diagnostics.Related[1] related = [
+				doir.core.diagnostics.Related([sourceOf(*store, state.values[root].pinSite)], "first pinned to a different register here"),
+			];
+			cast(void) doir.core.evaluation.report(*evaluation, sourceOf(*store, statement), diagnose.Kind.error, "REG-Phys: values sharing a register cannot be pinned to different physical registers", "pin every member of a `compiler.assembler.share_register` group to the same physical register", related[]);
+			return false;
+		}
+		state.values[root].pinnedReg = reg;
+		state.values[root].pinSite = statement;
 	}
 	return true;
 }
@@ -838,6 +1138,8 @@ private bool buildIntervals(ref Allocator state) {
 			fresh.start = state.values[i].defPos;
 			fresh.end = state.values[i].defPos;
 			fresh.hintReg = state.values[root].hintReg;
+			fresh.pinnedReg = state.values[root].pinnedReg;
+			fresh.pinSite = state.values[root].pinSite;
 			fresh.regClass = state.values[root].regClass;
 			if (!fp.dynarray.pushBack(state.intervals, fresh)) return refuse(state);
 		} else {
@@ -856,6 +1158,10 @@ private void extendUsesAndLoops(ref Allocator state) {
 	const statements = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, state.lowered.root).related);
 	foreach (i, statement; statements) {
 		immutable pos = cast(uint) (i + 1);
+		immutable callee = doir.core.types.through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, statement).callee);
+		char[128] builtinBuf;
+		const builtin = doir.core.profile.builtinPath(*state.evaluation, callee, builtinBuf);
+		if (builtin == "assembler.share_register" || builtin == "assembler.pin_register") continue;
 		const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
 		if (inputs is null) continue;
 		foreach (operand; fp.dynarray.slice(inputs.related)) {
@@ -890,6 +1196,33 @@ private void extendUsesAndLoops(ref Allocator state) {
 
 // --- pass 4: linear-scan physical register assignment ------------------------
 
+private bool validatePinConflicts(ref Allocator state) {
+	auto evaluation = state.evaluation;
+	auto store = evaluation.store;
+	const intervals = fp.dynarray.slice(state.intervals);
+	foreach (i; 0 .. intervals.length) {
+		const left = &intervals[i];
+		if (left.pinnedReg == noRegisterHint) continue;
+		foreach (j; i + 1 .. intervals.length) {
+			const right = &intervals[j];
+			if (right.pinnedReg != left.pinnedReg || !intervalsOverlap(*left, *right)) continue;
+			immutable doir.core.diagnostics.Related[1] related = [
+				doir.core.diagnostics.Related([sourceOf(*store, left.pinSite)], "other live value pinned to the same register here"),
+			];
+			cast(void) doir.core.evaluation.report(*evaluation, sourceOf(*store, right.pinSite), diagnose.Kind.error, "REG-Phys: two simultaneously live values are pinned to the same physical register", "pin overlapping values to distinct registers or shorten one live range", related[]);
+			return false;
+		}
+	}
+	return true;
+}
+
+private bool overlapsPinned(ref const Allocator state, ref const Interval iv, uint reg) {
+	foreach (ref other; fp.dynarray.slice(state.intervals))
+		if (other.pinnedReg == reg && other.canonicalId != iv.canonicalId && intervalsOverlap(iv, other))
+			return true;
+	return false;
+}
+
 private bool runLinearScan(ref Allocator state) {
 	immutable count = fp.dynarray.size(state.intervals);
 	if (!fp.dynarray.resize(state.order, count)) return refuse(state);
@@ -900,6 +1233,15 @@ private bool runLinearScan(ref Allocator state) {
 	foreach (index; fp.dynarray.slice(state.order)) {
 		auto iv = &state.intervals[index];
 		expireOldIntervals(state, iv.start, inUse);
+		if (iv.pinnedReg != noRegisterHint) {
+			assert(!inUse[iv.pinnedReg], "pinned register must be free after conflict validation and lookahead");
+			iv.assigned = doir.core.components.lowering.PhysicalReg(iv.pinnedReg, doir.core.components.lowering.PhysicalReg.Kind.register);
+			iv.isAssigned = true;
+			inUse[iv.pinnedReg] = true;
+			if (isCalleeSaved(*state.profile, iv.pinnedReg)) pushMaskBit(state.result.usedCalleeSavedMask, iv.pinnedReg);
+			if (!insertActive(state, index)) return refuse(state);
+			continue;
+		}
 		immutable chosen = pickFreeRegister(state, *iv, inUse);
 		if (chosen != noRegisterHint) {
 			iv.assigned = doir.core.components.lowering.PhysicalReg(chosen, doir.core.components.lowering.PhysicalReg.Kind.register);
@@ -929,6 +1271,9 @@ private void sortIntervalsByStart(ref Allocator state) {
 
 private bool intervalPrecedes(ref const Interval left, ref const Interval right) {
 	if (left.start != right.start) return left.start < right.start;
+	immutable leftPinned = left.pinnedReg != noRegisterHint;
+	immutable rightPinned = right.pinnedReg != noRegisterHint;
+	if (leftPinned != rightPinned) return leftPinned;
 	if (left.end != right.end) return left.end < right.end;
 	return left.canonicalId < right.canonicalId;
 }
@@ -949,17 +1294,17 @@ private void expireOldIntervals(ref Allocator state, uint currentStart, ref bool
 
 private uint pickFreeRegister(ref const Allocator state, ref const Interval iv, ref const bool[maxPhysicalRegs] inUse) {
 	const pool = iv.regClass == RegisterClass.floating ? state.profile.floatRegs : state.profile.generalRegs;
-	if (iv.hintReg != noRegisterHint && iv.hintReg < maxPhysicalRegs && !inUse[iv.hintReg]) {
+	if (iv.hintReg != noRegisterHint && iv.hintReg < maxPhysicalRegs && !inUse[iv.hintReg] && !overlapsPinned(state, iv, iv.hintReg)) {
 		if (!iv.crossesCall || isCalleeSaved(*state.profile, iv.hintReg))
 			foreach (reg; pool)
 				if (reg == iv.hintReg) return reg;
 	}
 	if (!iv.crossesCall) {
 		foreach (reg; pool)
-			if (reg < maxPhysicalRegs && !inUse[reg] && !isCalleeSaved(*state.profile, reg)) return reg;
+			if (reg < maxPhysicalRegs && !inUse[reg] && !isCalleeSaved(*state.profile, reg) && !overlapsPinned(state, iv, reg)) return reg;
 	}
 	foreach (reg; pool) {
-		if (reg >= maxPhysicalRegs || inUse[reg]) continue;
+		if (reg >= maxPhysicalRegs || inUse[reg] || overlapsPinned(state, iv, reg)) continue;
 		if (iv.crossesCall && !isCalleeSaved(*state.profile, reg)) continue;
 		return reg;
 	}
@@ -986,8 +1331,9 @@ private bool spillInterval(ref Allocator state, size_t intervalIndex, ref bool[m
 	immutable activeCount = fp.dynarray.size(state.active);
 	foreach_reverse (i, activeIndex; active) {
 		const cand = &state.intervals[activeIndex];
-		if (cand.regClass != iv.regClass) continue;
+		if (cand.regClass != iv.regClass || cand.pinnedReg != noRegisterHint) continue;
 		if (iv.crossesCall && !isCalleeSaved(*state.profile, cand.assigned.value)) continue;
+		if (overlapsPinned(state, *iv, cand.assigned.value)) continue;
 		if (cand.end > iv.end) {
 			victimPos = i;
 			break;
@@ -1048,6 +1394,37 @@ private bool writeComponents(ref Allocator state) {
 	return true;
 }
 
+private void validateAllocation(ref const Allocator state) {
+	const store = state.evaluation.store;
+	immutable target = state.profile.targetIndex;
+	const intervals = fp.dynarray.slice(state.intervals);
+	foreach (i; 0 .. intervals.length) {
+		const left = &intervals[i];
+		if (left.pinnedReg != noRegisterHint) {
+			assert(left.assigned.kind == doir.core.components.lowering.PhysicalReg.Kind.register, "pinned interval must stay in a register");
+			assert(left.assigned.value == left.pinnedReg, "pinned interval must receive its pinned register");
+		}
+		if (left.assigned.kind != doir.core.components.lowering.PhysicalReg.Kind.register) continue;
+		foreach (j; i + 1 .. intervals.length) {
+			const right = &intervals[j];
+			if (right.assigned.kind == doir.core.components.lowering.PhysicalReg.Kind.register && right.assigned.value == left.assigned.value)
+				assert(!intervalsOverlap(*left, *right), "overlapping intervals must not share a physical register");
+		}
+	}
+	foreach (i, ref entry; fp.dynarray.slice(state.values)) {
+		uint root = cast(uint) i;
+		while (state.values[root].ufParent != root) root = state.values[root].ufParent;
+		const iv = &intervals[state.rootToInterval[root]];
+		const vreg = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.VirtualReg)(*store, entry.entity, target);
+		const preg = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, entry.entity, target);
+		assert(vreg !is null, "written VirtualReg exists");
+		assert(vreg.id == iv.canonicalId, "written VirtualReg matches canonical interval id");
+		assert(preg !is null, "written PhysicalReg exists");
+		assert(preg.kind == iv.assigned.kind, "written PhysicalReg kind matches interval assignment");
+		assert(preg.value == iv.assigned.value, "written PhysicalReg value matches interval assignment");
+	}
+}
+
 
 // --- tests -------------------------------------------------------------------
 
@@ -1064,10 +1441,10 @@ version(unittest) {
 		~ "\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n"
 		~ "\tentity : type = comptime_base_type(%64, %64)\n"
 		~ "\tpointer : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n\tdisable_lowering_provenance : () -> void\n"
-		~ "\tassembler : namespace = {\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t}\n}\n";
+		~ "\tassembler : namespace = {\n\t\tregister : type = comptime_base_type(%64, %64)\n\t\tpin_register : (T: type, value: T, reg: register) -> register\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t}\n}\n";
 
 	private enum testStd = "std : namespace = {\n"
-		~ "\tu1 : alias = machine.u1\n\tu64 : alias = machine.u64\n\tf64 : alias = machine.f64\n\tpointer_sized : alias = machine.pointer_sized\n"
+		~ "\tu1 : alias = machine.u1\n\tu32 : alias = machine.u32\n\tu64 : alias = machine.u64\n\tf64 : alias = machine.f64\n\tpointer_sized : alias = machine.pointer_sized\n"
 		~ "\tnothing : void = void()\n"
 		~ "\tmeta : namespace = {\n\t\tentity : alias = compiler.entity\n\t}\n"
 		~ "\treturn : (T: deduced type, v: T) -> T\n\tblock_result : (T: deduced type, v: T) -> T\n"
@@ -1201,4 +1578,183 @@ version(unittest) {
 	assert(fixture.evaluation.refused, "evaluation.refused set on refusal");
 	assert(refused.stackFrameBytes == 0, "refused AllocationResult left empty");
 	fixture.evaluation.refused = false;
+}
+
+@system unittest { // buildRegisterProfile builds unified and split banks, preserves order, excludes scratch, and handles refusal
+	OwnedRegisterProfile unified;
+	scope(exit) free(unified);
+	immutable RegisterRange[4] mizuLike = [
+		RegisterRange(RegisterRangeKind.argument, 22, 23),
+		RegisterRange(RegisterRangeKind.callerSaved, 1, 2),
+		RegisterRange(RegisterRangeKind.calleeSaved, 38, 39),
+		RegisterRange(RegisterRangeKind.scratch, 17, 18),
+	];
+	assert(buildRegisterProfile(mizuLike[], unified, 2), "unified profile builds cleanly");
+	const uView = profileOf(unified);
+	assert(uView.targetIndex == 2, "target index propagated");
+	assert(uView.unifiedArgSlots, "omitting float ranges shares the general bank");
+	assert(uView.generalRegs == [22, 23, 1, 2, 38, 39], "declaration order preserved");
+	assert(uView.floatRegs == uView.generalRegs, "float pool mirrors general pool");
+	assert(uView.generalScratchRegs == [17, 18], "scratch regs captured");
+	assert(isCalleeSaved(uView, 38), "callee-saved bit set for 38");
+	assert(!isCalleeSaved(uView, 1), "caller-saved bit clear for 1");
+
+	OwnedRegisterProfile split;
+	scope(exit) free(split);
+	immutable RegisterRange[7] x64Like = [
+		RegisterRange(RegisterRangeKind.argument, 7, 7),
+		RegisterRange(RegisterRangeKind.argument, 6, 6),
+		RegisterRange(RegisterRangeKind.scratch, 10, 11),
+		RegisterRange(RegisterRangeKind.callerSaved, 10, 11),
+		RegisterRange(RegisterRangeKind.calleeSaved, 3, 3),
+		RegisterRange(RegisterRangeKind.floatArgument, 16, 17),
+		RegisterRange(RegisterRangeKind.floatScratch, 30, 31),
+	];
+	assert(buildRegisterProfile(x64Like[], split), "split float profile builds cleanly");
+	const sView = profileOf(split);
+	assert(!sView.unifiedArgSlots, "float ranges enable split arg slots");
+	assert(sView.generalRegs == [7, 6, 3], "scratch regs excluded from allocatable pool");
+	assert(sView.floatRegs == [16, 17], "float pool built separately");
+	assert(sView.floatScratchRegs == [30, 31], "float scratch regs captured");
+
+	immutable RegisterRange[1] bad = [RegisterRange(RegisterRangeKind.callerSaved, 5, 3)];
+	assert(!buildRegisterProfile(bad[], split), "inverted range rejected");
+	immutable RegisterRange[1] oob = [RegisterRange(RegisterRangeKind.callerSaved, 0, maxPhysicalRegs)];
+	assert(!buildRegisterProfile(oob[], split), "out-of-range register rejected");
+
+	OwnedRegisterProfile refused;
+	auto previous = fp.testing.limitAllocations(1);
+	assert(!buildRegisterProfile(x64Like[], refused), "refused profile build fails cleanly");
+	fp.testing.restoreAllocator(previous);
+	assert(fp.dynarray.size(refused.generalRegs) == 0, "refused profile cleaned up");
+}
+
+@system unittest { // pin_register enforces fixed registers, allows non-overlapping reuse, and rejects conflicts
+	Fixture fixture;
+	openFixture(fixture, "pinned_ok : (a: std.u64, b: std.u64) -> std.u64 = {\n"
+		~ "\tr7 : compiler.assembler.register = 7\n"
+		~ "\tsum : std.u64 = std.integer.add(a, b)\n"
+		~ "\t_ : compiler.assembler.register = compiler.assembler.pin_register(std.u64, sum, r7)\n"
+		~ "\tmid : std.u64 = std.integer.add(sum, a)\n"
+		~ "\tprod : std.u64 = std.integer.add(mid, b)\n"
+		~ "\t_ : compiler.assembler.register = compiler.assembler.pin_register(std.u64, prod, r7)\n"
+		~ "\t_ : _ = std.return(prod)\n}\n"
+		~ "pinned_conflict : (a: std.u64, b: std.u64) -> std.u64 = {\n"
+		~ "\tr3 : compiler.assembler.register = 3\n"
+		~ "\t_ : compiler.assembler.register = compiler.assembler.pin_register(std.u64, a, r3)\n"
+		~ "\t_ : compiler.assembler.register = compiler.assembler.pin_register(std.u64, b, r3)\n"
+		~ "\tsum : std.u64 = std.integer.add(a, b)\n"
+		~ "\t_ : _ = std.return(sum)\n}\n"
+		~ "share_pin_conflict : (a: std.u64, b: std.u64) -> std.u64 = {\n"
+		~ "\tr3 : compiler.assembler.register = 3\n"
+		~ "\tr6 : compiler.assembler.register = 6\n"
+		~ "\t_ : std.u64 = compiler.assembler.share_register(a, b)\n"
+		~ "\t_ : compiler.assembler.register = compiler.assembler.pin_register(std.u64, a, r3)\n"
+		~ "\t_ : compiler.assembler.register = compiler.assembler.pin_register(std.u64, b, r6)\n"
+		~ "\tsum : std.u64 = std.integer.add(a, b)\n"
+		~ "\t_ : _ = std.return(sum)\n}\n");
+	scope(exit) closeFixture(fixture);
+
+	const root = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program);
+	static immutable uint[1] oneReg = [7];
+	RegisterProfile tiny;
+	tiny.generalRegs = oneReg[];
+	tiny.generalArgRegs = oneReg[];
+	tiny.floatRegs = oneReg[];
+
+	// Even with a single-register pool, pinned `sum` and `prod` get reg 7 while overlapping `a` spills cleanly.
+	doir.core.lowering.LoweredFunction loweredOk;
+	scope(exit) doir.core.lowering.free(fixture.store, loweredOk);
+	assert(doir.core.lowering.lowerFunction(fixture.evaluation, root.related[0], null, loweredOk) == doir.core.lowering.Lowered.done, "pinned_ok lowers");
+	AllocationResult okResult;
+	scope(exit) free(okResult);
+	assert(allocate(fixture.evaluation, loweredOk, tiny, okResult), "pinned_ok allocates with single-reg pool");
+	assert(okResult.spillSlotCount > 0, "unpinned parameter spilled to make room for pin");
+
+	// Overlapping pins to the same register fail with REG-Phys.
+	doir.core.lowering.LoweredFunction loweredConflict;
+	scope(exit) doir.core.lowering.free(fixture.store, loweredConflict);
+	assert(doir.core.lowering.lowerFunction(fixture.evaluation, root.related[1], null, loweredConflict) == doir.core.lowering.Lowered.done, "pinned_conflict lowers");
+	AllocationResult badResult;
+	scope(exit) free(badResult);
+	const x64Profile = x64RegisterProfile();
+	immutable beforeOverlap = fp.dynarray.size(fixture.evaluation.diagnostics);
+	assert(!allocate(fixture.evaluation, loweredConflict, x64Profile, badResult), "overlapping pin rejected");
+	assert(fp.dynarray.size(fixture.evaluation.diagnostics) == beforeOverlap + 1, "one REG-Phys diagnostic reported");
+	assert(fp.string.startsWith(fp.string.slice(fixture.evaluation.diagnostics[$ - 1].message), "REG-Phys:"), "diagnostic carries REG-Phys tag");
+
+	// Conflicting pins inside a share_register group fail with REG-Phys.
+	doir.core.lowering.LoweredFunction loweredSharePin;
+	scope(exit) doir.core.lowering.free(fixture.store, loweredSharePin);
+	assert(doir.core.lowering.lowerFunction(fixture.evaluation, root.related[2], null, loweredSharePin) == doir.core.lowering.Lowered.done, "share_pin_conflict lowers");
+	immutable beforeSharePin = fp.dynarray.size(fixture.evaluation.diagnostics);
+	assert(!allocate(fixture.evaluation, loweredSharePin, x64Profile, badResult), "conflicting share_register pins rejected");
+	assert(fp.dynarray.size(fixture.evaluation.diagnostics) == beforeSharePin + 1, "one REG-Phys share conflict diagnostic reported");
+	assert(fp.string.startsWith(fp.string.slice(fixture.evaluation.diagnostics[$ - 1].message), "REG-Phys:"), "share conflict carries REG-Phys tag");
+}
+
+@system unittest { // REG-Share rejects structurally different types and seeded tight pools satisfy allocation invariants
+	Fixture fixture;
+	openFixture(fixture, "mixed : (a: std.u64, b: std.u32) -> std.u64 = {\n"
+		~ "\t_ : _ = std.return(a)\n}\n"
+		~ "seeded : (a: std.u64, b: std.u64, c: std.u64, d: std.u64) -> std.u64 = {\n"
+		~ "\tr3 : compiler.assembler.register = 3\n"
+		~ "\ts1 : std.u64 = std.integer.add(a, b)\n"
+		~ "\t_ : compiler.assembler.register = compiler.assembler.pin_register(std.u64, s1, r3)\n"
+		~ "\ts2 : std.u64 = std.integer.add(c, d)\n"
+		~ "\ts3 : std.u64 = std.integer.add(s1, s2)\n"
+		~ "\ts4 : std.u64 = std.integer.add(s3, a)\n"
+		~ "\t_ : _ = std.return(s4)\n}\n");
+	scope(exit) closeFixture(fixture);
+
+	const root = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program);
+	doir.core.lowering.LoweredFunction loweredMixed;
+	scope(exit) doir.core.lowering.free(fixture.store, loweredMixed);
+	assert(doir.core.lowering.lowerFunction(fixture.evaluation, root.related[0], null, loweredMixed) == doir.core.lowering.Lowered.done, "mixed lowers");
+
+	// Inject a detached share_register between u64 and u32 parameters to test REG-Share type checking directly.
+	immutable shareStmt = ecrs.context.addEntity(fixture.store);
+	assert(fp.dynarray.pushBack(loweredMixed.created, shareStmt), "tracks synthetic share");
+	immutable compilerNs = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.evaluation.levels[$ - 1]).related[8];
+	immutable asmNs = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, compilerNs).related[11];
+	immutable shareDecl = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, asmNs).related[2];
+	doir.core.components.ast.FunctionInputs shareInputs;
+	assert(fp.dynarray.pushBack(shareInputs.related, loweredMixed.parameters[0]), "adds first share input");
+	assert(fp.dynarray.pushBack(shareInputs.related, loweredMixed.parameters[1]), "adds second share input");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Call)(fixture.store, shareStmt, doir.core.components.ast.Call([shareDecl])), "sets call");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.FunctionInputs)(fixture.store, shareStmt, shareInputs), "sets inputs");
+	assert(fp.dynarray.pushBack(ecrs.context.getForWriting!(doir.core.components.ast.Block)(fixture.store, loweredMixed.root).related, shareStmt), "appends synthetic share");
+
+	AllocationResult badShare;
+	scope(exit) free(badShare);
+	const x64Profile = x64RegisterProfile();
+	immutable beforeShare = fp.dynarray.size(fixture.evaluation.diagnostics);
+	assert(!allocate(fixture.evaluation, loweredMixed, x64Profile, badShare), "u64/u32 share_register rejected");
+	assert(fp.dynarray.size(fixture.evaluation.diagnostics) == beforeShare + 1, "one REG-Share diagnostic reported");
+	assert(fp.string.startsWith(fp.string.slice(fixture.evaluation.diagnostics[$ - 1].message), "REG-Share:"), "diagnostic carries REG-Share tag");
+
+	// Seeded permutations of tiny register pools all satisfy validateAllocation invariants.
+	doir.core.lowering.LoweredFunction loweredSeeded;
+	scope(exit) doir.core.lowering.free(fixture.store, loweredSeeded);
+	assert(doir.core.lowering.lowerFunction(fixture.evaluation, root.related[1], null, loweredSeeded) == doir.core.lowering.Lowered.done, "seeded lowers");
+	ulong seed = 0x5EED_900D_1234_5678UL;
+	foreach (trial; 0 .. 16) {
+		uint[4] regs = [7, 6, 2, 3];
+		foreach (i; 0 .. regs.length) {
+			seed = seed * 6_364_136_223_846_793_005UL + 1_442_695_040_888_963_407UL;
+			immutable swapIdx = cast(size_t) ((seed >> 33) % regs.length);
+			immutable saved = regs[i];
+			regs[i] = regs[swapIdx];
+			regs[swapIdx] = saved;
+		}
+		immutable poolLen = 1 + (trial % 4);
+		RegisterProfile prof;
+		prof.generalRegs = regs[0 .. poolLen];
+		prof.floatRegs = regs[0 .. poolLen];
+		prof.generalArgRegs = regs[0 .. poolLen];
+		prof.calleeSavedMask[0] = 1UL << 3;
+		AllocationResult trialResult;
+		scope(exit) free(trialResult);
+		assert(allocate(fixture.evaluation, loweredSeeded, prof, trialResult), "seeded tight allocation succeeds");
+	}
 }

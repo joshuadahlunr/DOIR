@@ -1225,7 +1225,8 @@ private bool emitStatement(ref Emitter emitter, ecrs.registry.EntityId statement
 	char[256] buffer;
 	char[128] builtinBuf;
 	const path = doir.core.folding.stdPath(*emitter.evaluation, callee, buffer);
-	if (doir.core.profile.builtinPath(*emitter.evaluation, callee, builtinBuf) == "assembler.share_register") return true;
+	const builtin = doir.core.profile.builtinPath(*emitter.evaluation, callee, builtinBuf);
+	if (builtin == "assembler.share_register" || builtin == "assembler.pin_register") return true;
 	if (path == "place_label") return fp.dynarray.pushBack(emitter.labels, LabelTarget(statement, fp.dynarray.size(emitter.bytes)));
 	if (path == "jump_to" || path == "jump_to_if") return emitJump(emitter, statement, path == "jump_to_if");
 	if (path == "return") return emitReturn(emitter, statement);
