@@ -15,12 +15,14 @@ static import diagnose;
 static import doir.core.components.ast;
 static import doir.core.components.lowering;
 static import doir.core.components.semantics;
+static import doir.core.components.types;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
 static import doir.core.host_names;
 static import doir.core.lowering;
 static import doir.core.positions;
+static import doir.core.primitives;
 static import doir.core.resolution;
 static import doir.core.types;
 static import ecrs.context;
@@ -28,6 +30,8 @@ static import ecrs.registry;
 static import fp.algorithms;
 static import fp.dynarray;
 static import fp.pointer;
+static import fp.string;
+static import std.typecons;
 
 version(unittest) static import fp.testing;
 
@@ -196,7 +200,7 @@ RegisterProfile hostX64RegisterProfile(size_t targetIndex = 0) {
 	else return x64RegisterProfile(X64Abi.systemV, targetIndex);
 }
 
-/// Builds the unified register profile for the portable Mizu VM backend (`t0..t15` caller-saved, `a0..a47` callee-saved; `t16..t19` reserved as backend scratch).
+/// Builds the unified register profile for the portable Mizu VM backend (`a0..a15` caller-saved arguments, `t0..t15` caller-saved temporaries, `a16..a63` callee-saved; `t16..t19` reserved as backend scratch).
 ///
 /// Params:
 ///   targetIndex = Per-target component index (default `0`).
@@ -206,16 +210,17 @@ RegisterProfile hostX64RegisterProfile(size_t targetIndex = 0) {
 /// Examples:
 /// ---
 /// const profile = mizuRegisterProfile();
-/// assert(profile.generalRegs.length == 64);
-/// assert(isCalleeSaved(profile, 22));
-/// assert(!isCalleeSaved(profile, 1));
+/// assert(profile.generalRegs.length == 80);
+/// assert(isCalleeSaved(profile, 38));
+/// assert(!isCalleeSaved(profile, 22));
 /// ---
 RegisterProfile mizuRegisterProfile(size_t targetIndex = 0) {
-	static immutable uint[64] unified = [
-		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+	static immutable uint[80] unified = [
 		22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
 		38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53,
 		54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69,
+		70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85,
 	];
 	static immutable uint[16] argRegs = [22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37];
 
@@ -231,9 +236,195 @@ RegisterProfile mizuRegisterProfile(size_t targetIndex = 0) {
 	profile.spillAlignment = 8;
 	profile.callsClobberCallerSaved = true;
 	profile.unifiedArgSlots = true;
-	foreach (uint reg; 22 .. 70)
+	foreach (uint reg; 38 .. 86)
 		profile.calleeSavedMask[reg / 64] |= (1UL << (reg % 64));
 	return profile;
+}
+
+
+/// Callback mapping a lowered direct-call statement entity to its JIT function table slot index (`fp.pointer.notFound` if unresolved).
+alias SlotResolver = size_t function(void* context, ecrs.registry.EntityId callSite) @nogc nothrow;
+
+/// Bit-level layout of one aggregate field resolved for `pointers.load_field`, `pointers.store_field`, and `types.field_pointer`.
+struct FieldLayout {
+	ulong bitOffset = 0; /// Bit offset of the field from the start of the enclosing aggregate.
+	doir.core.primitives.Number number; /// Numeric width, signedness, and float kind of the field.
+	bool found = false; /// True if the field was found inside the aggregate.
+}
+
+/// Maps a resolved DOIR scalar or pointer type to its `doir.core.primitives.Number` descriptor.
+///
+/// Params:
+///   evaluation = Core evaluation holding the store and type layouts.
+///   typeEntity = Type entity (alias or concrete type).
+///
+/// Returns: `Number` descriptor (`width == 0` when `typeEntity` is void or not a scalar/pointer).
+///
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(numberOf(evaluation, ecrs.context.addEntity(store)).width == 0);
+/// ---
+doir.core.primitives.Number numberOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity) {
+	if (typeEntity == ecrs.registry.invalidEntity) return doir.core.primitives.Number(0, false, false);
+	immutable resolved = doir.core.types.demandThrough(evaluation, typeEntity);
+	immutable shape = doir.core.types.shapeOf(*evaluation.store, resolved);
+	if (shape == doir.core.types.Shape.pointer)
+		return doir.core.primitives.Number(size_t.sizeof * 8, false, false);
+	if (shape != doir.core.types.Shape.base) return doir.core.primitives.Number(0, false, false);
+	const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*evaluation.store, resolved);
+	if (definition is null || definition.size == 0 || definition.size > 64) return doir.core.primitives.Number(0, false, false);
+	immutable flags = doir.core.types.flagsAt(evaluation, resolved, doir.core.positions.end);
+	return doir.core.primitives.Number(definition.size, (flags & doir.core.components.ast.Flags.Signed) != 0, (flags & doir.core.components.ast.Flags.Float) != 0);
+}
+
+/// Computes the element stride in bytes for a pointer type's pointee (`pointers.element_pointer`), or `1` if unavailable.
+///
+/// Params:
+///   evaluation = Core evaluation holding the store.
+///   pointerType = Pointer type entity.
+///
+/// Returns: Stride in bytes (at least `1`).
+///
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(pointeeStrideBytes(evaluation, ecrs.context.addEntity(store)) == 1);
+/// ---
+ulong pointeeStrideBytes(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId pointerType) {
+	immutable resolved = doir.core.types.demandThrough(evaluation, pointerType);
+	const ptrComponent = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*evaluation.store, resolved);
+	if (ptrComponent is null) return 1;
+	immutable layout = doir.core.types.layoutOf(evaluation, doir.core.types.demandThrough(evaluation, ptrComponent.pointee));
+	if (layout.isNull) return 1;
+	immutable bytes = doir.core.types.stride(layout.get) / 8;
+	return bytes == 0 ? 1 : bytes;
+}
+
+/// Resolves the bit offset and numeric descriptor of `fieldEntity` within the aggregate pointed to by `pointerOrAggregate`.
+///
+/// Params:
+///   evaluation = Core evaluation holding the store.
+///   pointerOrAggregate = Pointer-to-aggregate or aggregate type entity.
+///   fieldEntity = Field declaration entity inside the aggregate.
+///
+/// Returns: Populated `FieldLayout` with `found == true` on success.
+///
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(!fieldLayoutOf(evaluation, ecrs.context.addEntity(store), ecrs.context.addEntity(store)).found);
+/// ---
+FieldLayout fieldLayoutOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId pointerOrAggregate, ecrs.registry.EntityId fieldEntity) {
+	ecrs.registry.EntityId aggregate = doir.core.types.demandThrough(evaluation, pointerOrAggregate);
+	if (const ptrComponent = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*evaluation.store, aggregate))
+		aggregate = doir.core.types.demandThrough(evaluation, ptrComponent.pointee);
+	if (doir.core.types.shapeOf(*evaluation.store, aggregate) != doir.core.types.Shape.aggregate) return FieldLayout.init;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
+	scope(exit) fp.dynarray.free(fields);
+	if (!doir.core.types.fieldsOf(evaluation, aggregate, fields)) return FieldLayout.init;
+	immutable fieldCount = fp.dynarray.size(fields);
+	fp.dynarray.DynamicArray!ulong offsets;
+	scope(exit) fp.dynarray.free(offsets);
+	if (!fp.dynarray.resize(offsets, fieldCount)) {
+		evaluation.refused = true;
+		return FieldLayout.init;
+	}
+	if (!doir.core.types.offsetsOf(evaluation, aggregate, fp.dynarray.slice(offsets))) return FieldLayout.init;
+	foreach (i, candidate; fp.dynarray.slice(fields)) {
+		if (candidate != fieldEntity) continue;
+		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, fieldEntity);
+		immutable fieldType = declared is null ? ecrs.registry.invalidEntity : declared.type;
+		return FieldLayout(offsets[i], numberOf(evaluation, fieldType), true);
+	}
+	return FieldLayout.init;
+}
+
+/// Maps a standard primitive path (`integer.*`, `float.*`, `bitwise_*`, `shift_*`, `logical_*`) to `doir.core.primitives.Operation`.
+///
+/// Params:
+///   path = Dot-separated path below `std`.
+///
+/// Returns: Matching `Operation`, or null if `path` is not a primitive arithmetic/comparison/bitwise/logical op.
+///
+/// Examples:
+/// ---
+/// assert(operationOf("integer.add").get == doir.core.primitives.Operation.add);
+/// assert(operationOf("float.is_less").get == doir.core.primitives.Operation.isLess);
+/// assert(operationOf("pointers.load").isNull);
+/// ---
+std.typecons.Nullable!(doir.core.primitives.Operation) operationOf(const(char)[] path) {
+	static struct Entry {
+		string name;
+		doir.core.primitives.Operation operation;
+	}
+	static immutable Entry[25] table = [
+		Entry("add", doir.core.primitives.Operation.add),
+		Entry("subtract", doir.core.primitives.Operation.subtract),
+		Entry("multiply", doir.core.primitives.Operation.multiply),
+		Entry("divide", doir.core.primitives.Operation.divide),
+		Entry("remainder", doir.core.primitives.Operation.remainder),
+		Entry("negate", doir.core.primitives.Operation.negate),
+		Entry("max", doir.core.primitives.Operation.max),
+		Entry("min", doir.core.primitives.Operation.min),
+		Entry("is_equal", doir.core.primitives.Operation.isEqual),
+		Entry("is_not_equal", doir.core.primitives.Operation.isNotEqual),
+		Entry("is_less", doir.core.primitives.Operation.isLess),
+		Entry("is_less_equal", doir.core.primitives.Operation.isLessEqual),
+		Entry("is_greater", doir.core.primitives.Operation.isGreater),
+		Entry("is_greater_equal", doir.core.primitives.Operation.isGreaterEqual),
+		Entry("is_negative", doir.core.primitives.Operation.isNegative),
+		Entry("is_positive", doir.core.primitives.Operation.isPositive),
+		Entry("bitwise_and", doir.core.primitives.Operation.bitwiseAnd),
+		Entry("bitwise_or", doir.core.primitives.Operation.bitwiseOr),
+		Entry("bitwise_xor", doir.core.primitives.Operation.bitwiseXor),
+		Entry("bitwise_not", doir.core.primitives.Operation.bitwiseNot),
+		Entry("shift_left", doir.core.primitives.Operation.shiftLeft),
+		Entry("shift_right", doir.core.primitives.Operation.shiftRight),
+		Entry("logical_and", doir.core.primitives.Operation.logicalAnd),
+		Entry("logical_or", doir.core.primitives.Operation.logicalOr),
+		Entry("logical_not", doir.core.primitives.Operation.logicalNot),
+	];
+	const(char)[] leaf = path;
+	if (fp.string.startsWith(path, "integer.")) leaf = path["integer.".length .. $];
+	else if (fp.string.startsWith(path, "float.")) leaf = path["float.".length .. $];
+	foreach (entry; table)
+		if (leaf == entry.name) return typeof(return)(entry.operation);
+	return typeof(return).init;
+}
+
+/// Maps a `would_overflow.*` path (`add`, `subtract`, `multiply`, `divide`, `remainder`, `shift_left`, `negate`) to its `Operation`.
+///
+/// Params:
+///   path = Dot-separated path below `std`.
+///
+/// Returns: Matching `Operation`, or null if `path` is not a `would_overflow` arithmetic/shift check.
+///
+/// Examples:
+/// ---
+/// assert(wouldOverflowOf("would_overflow.add").get == doir.core.primitives.Operation.add);
+/// assert(wouldOverflowOf("would_overflow.truncate").isNull);
+/// ---
+std.typecons.Nullable!(doir.core.primitives.Operation) wouldOverflowOf(const(char)[] path) {
+	if (!fp.string.startsWith(path, "would_overflow.")) return typeof(return).init;
+	const leaf = path["would_overflow.".length .. $];
+	if (leaf == "truncate") return typeof(return).init;
+	return operationOf(leaf);
 }
 
 
