@@ -15,6 +15,7 @@ static import doir.core.components.ast;
 static import doir.core.components.semantics;
 static import doir.core.components.source;
 static import doir.core.components.types;
+static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.host_names;
 static import doir.core.limits;
@@ -25,6 +26,7 @@ static import doir.core.strings;
 static import doir.core.types;
 static import ecrs.context;
 static import ecrs.registry;
+static import ecrs.storage;
 static import fp.algorithms;
 static import fp.dynarray;
 static import fp.pointer;
@@ -304,6 +306,468 @@ private extern(C) HookResult assertHook(void* host, ecrs.registry.EntityId site,
 
 
 
+// --- dynamic libraries, symbols, and static storage --------------------------
+
+/// Records a dynamic library handle from one or more candidate `c_string` paths (`FP-Library`), memoized per path list; serves both `std.load_library` and `compiler.load_library`.
+///
+/// Params:
+///   evaluation = Core evaluation owning the entity store and string table.
+///   site = Call declaration requesting the library.
+///   given = Comptime candidate path arguments (`ComptimeKind.bytes`).
+///   result = Receives `ComptimeKind.entity` naming the library entity.
+///
+/// Returns: `HookResult.done` on success, `HookResult.failed` on invalid path or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.semantics;
+/// static import doir.core.evaluation;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable pathId = doir.core.strings.intern(strings, "libc.so.6");
+/// immutable doir.core.components.semantics.Comptime[1] arguments = [doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], pathId.value, doir.core.components.semantics.ComptimeKind.bytes)];
+/// doir.core.components.semantics.Comptime output;
+/// assert(loadLibrary(evaluation, ecrs.context.addEntity(store), arguments[], output) == HookResult.done);
+/// ---
+HookResult loadLibrary(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(doir.core.components.semantics.Comptime)[] given, ref doir.core.components.semantics.Comptime result) {
+	if (evaluation.strings is null) return HookResult.pending;
+	if (given.length == 0) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Library: `load_library` requires at least one candidate library path", "pass one or more non-empty comptime string literals");
+		return HookResult.failed;
+	}
+	fp.dynarray.DynamicArray!(doir.core.strings.StringId) paths;
+	bool ownsPaths = true;
+	scope(exit) if (ownsPaths) fp.dynarray.free(paths);
+	foreach (ref item; given) {
+		if (item.kind != doir.core.components.semantics.ComptimeKind.bytes) {
+			cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Library: every path passed to `load_library` must be a comptime string", "pass string literals typed as `std.c_string` or `compiler.byte_pointer`");
+			return HookResult.failed;
+		}
+		immutable id = doir.core.strings.StringId(cast(uint) item.bits);
+		if (doir.core.strings.text(*evaluation.strings, id).length == 0) {
+			cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Library: library path must not be empty", "pass a non-empty dynamic library name or path");
+			return HookResult.failed;
+		}
+		if (!fp.dynarray.pushBack(paths, id)) {
+			evaluation.refused = true;
+			return HookResult.failed;
+		}
+	}
+	immutable existing = findMatchingLibrary(*evaluation.store, fp.dynarray.slice(paths));
+	if (existing != ecrs.registry.invalidEntity) {
+		result = doir.core.components.semantics.Comptime([existing], 0, doir.core.components.semantics.ComptimeKind.entity);
+		return HookResult.done;
+	}
+	auto store = evaluation.store;
+	immutable libEntity = doir.core.evaluation.createEntity(evaluation, site);
+	bool made = libEntity != ecrs.registry.invalidEntity
+		&& ecrs.context.setComponent!(doir.core.components.types.Library)(*store, libEntity, doir.core.components.types.Library([site], paths));
+	if (made) ownsPaths = false;
+	made = made
+		&& ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, libEntity, doir.core.components.semantics.MadeFor([site]))
+		&& doir.core.evaluation.wrote!(doir.core.components.types.Library)(evaluation, libEntity)
+		&& doir.core.evaluation.wrote!(doir.core.components.semantics.MadeFor)(evaluation, libEntity);
+	if (made) {
+		result = doir.core.components.semantics.Comptime([libEntity], 0, doir.core.components.semantics.ComptimeKind.entity);
+		return HookResult.done;
+	}
+	if (libEntity != ecrs.registry.invalidEntity && evaluation.createHook is null) ecrs.context.removeEntity(*store, libEntity);
+	evaluation.refused = true;
+	return HookResult.failed;
+}
+
+/// Binds a bodyless function prototype to a dynamic library in place (`FP-Load`); serves `compiler.load_from_library` and `std.meta.functions.load_from_library`.
+///
+/// Params:
+///   evaluation = Core evaluation owning the entity store.
+///   site = Call declaration binding the prototype.
+///   given = `[library, function]` entity arguments.
+///   result = Receives `ComptimeKind.entity` naming the prototype.
+///
+/// Returns: `HookResult.done` on success, `HookResult.failed` on invalid target, body, conflict, freeze, or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.semantics;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// doir.core.components.semantics.Comptime output;
+/// assert(loadFromLibrary(evaluation, ecrs.context.addEntity(store), null, output) == HookResult.failed);
+/// ---
+HookResult loadFromLibrary(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(doir.core.components.semantics.Comptime)[] given, ref doir.core.components.semantics.Comptime result) {
+	if (given.length != 2 || given[0].kind != doir.core.components.semantics.ComptimeKind.entity || given[1].kind != doir.core.components.semantics.ComptimeKind.entity) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Load: `load_from_library` expects a library and a function prototype", "pass the library from `load_library` and a bodyless function declaration");
+		return HookResult.failed;
+	}
+	auto store = evaluation.store;
+	ecrs.registry.EntityId libEntity = doir.core.types.through(*store, given[0].entity);
+	if (!ecrs.context.hasComponent!(doir.core.components.types.Library)(*store, libEntity))
+		if (const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, libEntity))
+			if (folded.kind == doir.core.components.semantics.ComptimeKind.entity) libEntity = doir.core.types.through(*store, folded.entity);
+	if (!ecrs.context.hasComponent!(doir.core.components.types.Library)(*store, libEntity)) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Load: first argument is not a dynamic library", "pass a handle returned by `load_library`");
+		return HookResult.failed;
+	}
+	immutable fnEntity = doir.core.types.demandThrough(evaluation, given[1].entity);
+	if (!isFunctionDeclaration(evaluation, fnEntity)) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Load: only a function prototype can be loaded from a library", "pass a bodyless function declaration");
+		return HookResult.failed;
+	}
+	if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, fnEntity)) {
+		immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([fnEntity], "this function defines a body here")];
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Load: cannot bind a function that already has a body to a library", "declare a bodyless prototype before calling `load_from_library`", related[]);
+		return HookResult.failed;
+	}
+	if (isFrozenLowerLevel(evaluation, site, fnEntity)) {
+		immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([fnEntity], "declared in a lower frozen level here")];
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-Freeze: cannot bind a lower level's frozen prototype to a library", "bind prototypes in the level that declares them", related[]);
+		return HookResult.failed;
+	}
+	if (const existing = ecrs.context.findComponent!(doir.core.components.types.ImportedFrom)(*store, fnEntity)) {
+		if (existing.library == libEntity) {
+			result = doir.core.components.semantics.Comptime([fnEntity], 0, doir.core.components.semantics.ComptimeKind.entity);
+			return HookResult.done;
+		}
+		immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([existing.site], "prototype was already bound to another library here")];
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Load: prototype is already bound to a different library", "bind each prototype to at most one dynamic library", related[]);
+		return HookResult.failed;
+	}
+	if (!ecrs.context.setComponent!(doir.core.components.types.ImportedFrom)(*store, fnEntity, doir.core.components.types.ImportedFrom([libEntity, site]))
+		|| !doir.core.evaluation.wrote!(doir.core.components.types.ImportedFrom)(evaluation, fnEntity)) {
+		evaluation.refused = true;
+		return HookResult.failed;
+	}
+	result = doir.core.components.semantics.Comptime([fnEntity], 0, doir.core.components.semantics.ComptimeKind.entity);
+	return HookResult.done;
+}
+
+/// Renames a function or static declaration's ABI symbol in place (`M-SymbolName`); serves `compiler.set_symbol_name` and `std.meta.functions.set_symbol_name`.
+///
+/// Params:
+///   evaluation = Core evaluation owning the entity store and string table.
+///   site = Call declaration renaming the symbol.
+///   given = `[functionOrStatic, name]` arguments.
+///   result = Receives `ComptimeKind.entity` naming the target declaration.
+///
+/// Returns: `HookResult.done` on success, `HookResult.failed` on non-function/static target, empty name, freeze, or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.semantics;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// doir.core.components.semantics.Comptime output;
+/// assert(setSymbolName(evaluation, ecrs.context.addEntity(store), null, output) == HookResult.failed);
+/// ---
+HookResult setSymbolName(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(doir.core.components.semantics.Comptime)[] given, ref doir.core.components.semantics.Comptime result) {
+	if (given.length != 2 || given[0].kind != doir.core.components.semantics.ComptimeKind.entity) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-SymbolName: only a function or static declaration has a symbol name", "pass a function or static declaration, not a scalar value");
+		return HookResult.failed;
+	}
+	if (evaluation.strings is null) return HookResult.pending;
+	if (given[1].kind != doir.core.components.semantics.ComptimeKind.bytes) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-SymbolName: symbol name must be a comptime string", "pass a string literal typed as `std.c_string` or `compiler.byte_pointer`");
+		return HookResult.failed;
+	}
+	immutable nameId = doir.core.strings.StringId(cast(uint) given[1].bits);
+	if (doir.core.strings.text(*evaluation.strings, nameId).length == 0) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-SymbolName: symbol name must not be empty", "pass a non-empty ABI symbol name");
+		return HookResult.failed;
+	}
+	auto store = evaluation.store;
+	immutable target = doir.core.types.demandThrough(evaluation, given[0].entity);
+	immutable owner = symbolOwnerOf(evaluation, target);
+	if (owner == ecrs.registry.invalidEntity) {
+		immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([target], "this declaration is not a function or static slot")];
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-SymbolName: only a function or static declaration has a symbol name", "pass a function or static declaration to `set_symbol_name`", related[]);
+		return HookResult.failed;
+	}
+	if (isFrozenLowerLevel(evaluation, site, owner)) {
+		immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([owner], "declared in a lower frozen level here")];
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-Freeze: cannot rename a symbol declared in a lower frozen level", "rename symbols in the level that declares them", related[]);
+		return HookResult.failed;
+	}
+	if (!ecrs.context.setComponent!(doir.core.components.types.SymbolName)(*store, owner, doir.core.components.types.SymbolName(nameId))
+		|| !doir.core.evaluation.wrote!(doir.core.components.types.SymbolName)(evaluation, owner)) {
+		evaluation.refused = true;
+		return HookResult.failed;
+	}
+	result = doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.entity);
+	return HookResult.done;
+}
+
+/// Allocates a zero-initialized static storage slot for `T` (`MEM-Static`), memoized per `(call, T)`.
+///
+/// Params:
+///   evaluation = Core evaluation owning the store.
+///   site = Enclosing evaluation site.
+///   call = Call entity owning the static slot.
+///   given = `[T]` type argument.
+///   result = Receives `ComptimeKind.staticPointer` targeting the `StaticSlot` entity.
+///
+/// Returns: `HookResult.done` on success, `HookResult.failed` on non-type, always-comptime type, or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.semantics;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// doir.core.components.semantics.Comptime output;
+/// assert(staticAllocate(evaluation, ecrs.context.addEntity(store), ecrs.context.addEntity(store), null, output) == HookResult.failed);
+/// ---
+HookResult staticAllocate(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] given, ref doir.core.components.semantics.Comptime result) {
+	immutable typeEntity = typeArgument(evaluation, site, given, 0);
+	if (typeEntity == ecrs.registry.invalidEntity) return HookResult.failed;
+	if ((doir.core.types.flagsAt(evaluation, typeEntity, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-Escape: an always-comptime type cannot live in static storage", "allocate a runtime value type in static storage instead");
+		return HookResult.failed;
+	}
+	immutable layout = doir.core.types.layoutOf(evaluation, typeEntity);
+	if (layout.isNull) return HookResult.failed;
+	immutable sizeBytes = layout.get.size == 0 ? 1UL : doir.core.types.storage(layout.get) / 8;
+	immutable alignBytes = layout.get.alignment == 0 ? 1UL : doir.core.types.storedAlignment(layout.get) / 8;
+	immutable effectiveSize = sizeBytes == 0 ? 1UL : sizeBytes;
+	immutable effectiveAlign = alignBytes == 0 ? 1UL : alignBytes;
+	immutable existing = findZeroStaticSlot(*evaluation.store, call, typeEntity);
+	if (existing != ecrs.registry.invalidEntity) {
+		result = doir.core.components.semantics.Comptime([existing], 0, doir.core.components.semantics.ComptimeKind.staticPointer);
+		return HookResult.done;
+	}
+	fp.dynarray.DynamicArray!ubyte emptyBytes;
+	return createStaticSlot(evaluation, site, call, typeEntity, doir.core.components.types.StaticRole.zero, effectiveSize, effectiveAlign, emptyBytes, result);
+}
+
+/// Allocates an initialized read-only static storage slot for a comptime scalar or string literal (`MEM-Static`, `MEM-String`).
+///
+/// Params:
+///   evaluation = Core evaluation owning the store and string table.
+///   site = Enclosing evaluation site.
+///   call = Call entity owning the static slot.
+///   given = `[value]` comptime scalar or byte-string argument.
+///   result = Receives `ComptimeKind.staticPointer` targeting the `StaticSlot` entity.
+///
+/// Returns: `HookResult.done` on success, `HookResult.failed` on non-storable value or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.semantics;
+/// static import doir.core.evaluation;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable textId = doir.core.strings.intern(strings, "hi");
+/// immutable doir.core.components.semantics.Comptime[1] arguments = [doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], textId.value, doir.core.components.semantics.ComptimeKind.bytes)];
+/// doir.core.components.semantics.Comptime output;
+/// assert(staticAllocateReadOnly(evaluation, ecrs.context.addEntity(store), ecrs.context.addEntity(store), arguments[], output) == HookResult.done);
+/// ---
+HookResult staticAllocateReadOnly(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] given, ref doir.core.components.semantics.Comptime result) {
+	if (given.length != 1) return HookResult.pending;
+	fp.dynarray.DynamicArray!ubyte payload;
+	bool ownsPayload = true;
+	scope(exit) if (ownsPayload) fp.dynarray.free(payload);
+	ecrs.registry.EntityId typeEntity = ecrs.registry.invalidEntity;
+	ulong sizeBytes = 1, alignBytes = 1;
+	if (given[0].kind == doir.core.components.semantics.ComptimeKind.bytes) {
+		if (evaluation.strings is null) return HookResult.pending;
+		const text = doir.core.strings.text(*evaluation.strings, doir.core.strings.StringId(cast(uint) given[0].bits));
+		sizeBytes = text.length + 1;
+		alignBytes = 1;
+		if (!fp.dynarray.resize(payload, cast(size_t) sizeBytes)) {
+			evaluation.refused = true;
+			return HookResult.failed;
+		}
+		foreach (i, character; text) payload[i] = cast(ubyte) character;
+		payload[text.length] = 0;
+	} else if (given[0].kind == doir.core.components.semantics.ComptimeKind.integer || given[0].kind == doir.core.components.semantics.ComptimeKind.float_) {
+		typeEntity = given[0].entity;
+		if (typeEntity != ecrs.registry.invalidEntity) {
+			immutable layout = doir.core.types.layoutOf(evaluation, typeEntity);
+			if (layout.isNull) return HookResult.failed;
+			immutable rawSize = doir.core.types.storage(layout.get) / 8;
+			immutable rawAlign = doir.core.types.storedAlignment(layout.get) / 8;
+			sizeBytes = rawSize == 0 ? 1UL : rawSize;
+			alignBytes = rawAlign == 0 ? 1UL : rawAlign;
+		} else {
+			sizeBytes = 8;
+			alignBytes = 8;
+		}
+		if (!fp.dynarray.resize(payload, cast(size_t) sizeBytes)) {
+			evaluation.refused = true;
+			return HookResult.failed;
+		}
+		foreach (i; 0 .. cast(size_t) sizeBytes)
+			payload[i] = i < 8 ? cast(ubyte) ((given[0].bits >> (i * 8)) & 0xFF) : 0;
+	} else {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-Escape: this value cannot be stored in read-only static storage", "pass a comptime integer, float, or string literal to `std.static.allocate_read_only`");
+		return HookResult.failed;
+	}
+	immutable existing = findReadOnlyStaticSlot(*evaluation.store, call, fp.dynarray.slice(payload));
+	if (existing != ecrs.registry.invalidEntity) {
+		result = doir.core.components.semantics.Comptime([existing], 0, doir.core.components.semantics.ComptimeKind.staticPointer);
+		return HookResult.done;
+	}
+	immutable status = createStaticSlot(evaluation, site, call, typeEntity, doir.core.components.types.StaticRole.readOnly, sizeBytes, alignBytes, payload, result);
+	if (status == HookResult.done) ownsPayload = false;
+	return status;
+}
+
+private HookResult createStaticSlot(
+	ref doir.core.evaluation.Evaluation evaluation,
+	ecrs.registry.EntityId site,
+	ecrs.registry.EntityId call,
+	ecrs.registry.EntityId typeEntity,
+	doir.core.components.types.StaticRole role,
+	ulong sizeBytes,
+	ulong alignBytes,
+	ref fp.dynarray.DynamicArray!ubyte payload,
+	ref doir.core.components.semantics.Comptime result,
+) {
+	auto store = evaluation.store;
+	immutable slotEntity = doir.core.evaluation.createEntity(evaluation, site);
+	immutable made = slotEntity != ecrs.registry.invalidEntity
+		&& ecrs.context.setComponent!(doir.core.components.types.StaticSlot)(*store, slotEntity, doir.core.components.types.StaticSlot([typeEntity, call], role, sizeBytes, alignBytes, payload))
+		&& ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, slotEntity, doir.core.components.semantics.MadeFor([site]))
+		&& doir.core.evaluation.wrote!(doir.core.components.types.StaticSlot)(evaluation, slotEntity)
+		&& doir.core.evaluation.wrote!(doir.core.components.semantics.MadeFor)(evaluation, slotEntity);
+	if (made) {
+		result = doir.core.components.semantics.Comptime([slotEntity], 0, doir.core.components.semantics.ComptimeKind.staticPointer);
+		return HookResult.done;
+	}
+	if (slotEntity != ecrs.registry.invalidEntity && evaluation.createHook is null) ecrs.context.removeEntity(*store, slotEntity);
+	evaluation.refused = true;
+	return HookResult.failed;
+}
+
+private ecrs.registry.EntityId findMatchingLibrary(ref const ecrs.context.Context store, const(doir.core.strings.StringId)[] paths) {
+	immutable compId = ecrs.registry.componentId!(doir.core.components.types.Library)();
+	auto storage = compId == fp.pointer.notFound ? null : ecrs.context.getStorage(store, compId);
+	if (storage is null) return ecrs.registry.invalidEntity;
+	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
+		if (owner == ecrs.registry.invalidEntity) continue;
+		const existing = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.types.Library)(store, owner).paths);
+		if (existing.length != paths.length) continue;
+		bool matches = true;
+		foreach (i; 0 .. paths.length)
+			if (existing[i] != paths[i]) {
+				matches = false;
+				break;
+			}
+		if (matches) return owner;
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+private ecrs.registry.EntityId findZeroStaticSlot(ref const ecrs.context.Context store, ecrs.registry.EntityId call, ecrs.registry.EntityId typeEntity) {
+	immutable compId = ecrs.registry.componentId!(doir.core.components.types.StaticSlot)();
+	auto storage = compId == fp.pointer.notFound ? null : ecrs.context.getStorage(store, compId);
+	if (storage is null) return ecrs.registry.invalidEntity;
+	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
+		if (owner == ecrs.registry.invalidEntity) continue;
+		const slot = ecrs.context.getComponent!(doir.core.components.types.StaticSlot)(store, owner);
+		if (slot.role == doir.core.components.types.StaticRole.zero && slot.site == call && slot.type == typeEntity) return owner;
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+private ecrs.registry.EntityId findReadOnlyStaticSlot(ref const ecrs.context.Context store, ecrs.registry.EntityId call, const(ubyte)[] payload) {
+	immutable compId = ecrs.registry.componentId!(doir.core.components.types.StaticSlot)();
+	auto storage = compId == fp.pointer.notFound ? null : ecrs.context.getStorage(store, compId);
+	if (storage is null) return ecrs.registry.invalidEntity;
+	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
+		if (owner == ecrs.registry.invalidEntity) continue;
+		const slot = ecrs.context.getComponent!(doir.core.components.types.StaticSlot)(store, owner);
+		if (slot.role != doir.core.components.types.StaticRole.readOnly || slot.site != call) continue;
+		const existing = fp.dynarray.slice(slot.bytes);
+		if (existing.length != payload.length) continue;
+		bool matches = true;
+		foreach (i; 0 .. payload.length)
+			if (existing[i] != payload[i]) {
+				matches = false;
+				break;
+			}
+		if (matches) return owner;
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+private bool isFunctionDeclaration(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
+	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, entity);
+	if (declared is null) return false;
+	immutable typeEntity = doir.core.types.demandThrough(evaluation, declared.type);
+	return doir.core.types.shapeOf(*evaluation.store, typeEntity) == doir.core.types.Shape.function_;
+}
+
+private ecrs.registry.EntityId symbolOwnerOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target) {
+	auto store = evaluation.store;
+	if (isFunctionDeclaration(evaluation, target)) return target;
+	if (ecrs.context.hasComponent!(doir.core.components.types.StaticSlot)(*store, target)) return target;
+	if (const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, target))
+		if (folded.kind == doir.core.components.semantics.ComptimeKind.staticPointer
+			&& ecrs.context.hasComponent!(doir.core.components.types.StaticSlot)(*store, folded.entity))
+			return folded.entity;
+	return ecrs.registry.invalidEntity;
+}
+
+private bool isFrozenLowerLevel(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target) {
+	immutable siteRoot = doir.core.modifiers.rootOf(*evaluation.store, site);
+	immutable targetRoot = doir.core.modifiers.rootOf(*evaluation.store, target);
+	if (siteRoot == ecrs.registry.invalidEntity || targetRoot == ecrs.registry.invalidEntity || siteRoot == targetRoot) return false;
+	immutable siteLevel = doir.core.evaluation.levelOf(evaluation, siteRoot);
+	immutable targetLevel = doir.core.evaluation.levelOf(evaluation, targetRoot);
+	return siteLevel != fp.pointer.notFound && targetLevel != fp.pointer.notFound && targetLevel > siteLevel;
+}
+
+// wrapper: C-ABI table entry for `load_library`
+private extern(C) HookResult loadLibraryHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	return loadLibrary(evaluationOf(host), site, argumentsOf(arguments, count), *result);
+}
+
+// wrapper: C-ABI table entry for `meta.functions.load_from_library`
+private extern(C) HookResult loadFromLibraryHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	return loadFromLibrary(evaluationOf(host), site, argumentsOf(arguments, count), *result);
+}
+
+// wrapper: C-ABI table entry for `meta.functions.set_symbol_name`
+private extern(C) HookResult setSymbolNameHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	return setSymbolName(evaluationOf(host), site, argumentsOf(arguments, count), *result);
+}
+
+// wrapper: C-ABI table entry for `static.allocate`
+private extern(C) HookResult staticAllocateHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	return staticAllocate(evaluationOf(host), site, call, argumentsOf(arguments, count), *result);
+}
+
+// wrapper: C-ABI table entry for `static.allocate_read_only`
+private extern(C) HookResult staticAllocateReadOnlyHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	return staticAllocateReadOnly(evaluationOf(host), site, call, argumentsOf(arguments, count), *result);
+}
+
+
 // --- machine primitives ------------------------------------------------------
 
 /// How to fix an operation undefined at comptime (`N-Undefined`, `C-Interpret`).
@@ -396,6 +860,7 @@ private extern(C) HookResult primitiveHook(doir.core.primitives.Operation operat
 
 /// The core's table: the hooks over the store and its types and the machine primitives' comptime bodies (`C-Interpret`), at the revision of `reference/host.doir` it implements.
 static immutable Entry[] entries = [
+	Entry("load_library", &loadLibraryHook),
 	Entry("meta.entity_of", &identity), Entry("meta.from_entity", &identity), Entry("meta.type_of", &typeOfHook),
 	Entry("meta.types.is_type", &askHook!(Query.isType)),
 	Entry("meta.types.array", &constructHook!(true, doir.core.components.ast.ReservedUnique.structural)),
@@ -414,6 +879,10 @@ static immutable Entry[] entries = [
 	Entry("meta.functions.always_inline", &modifyHook!(doir.core.components.ast.Flags.Inline)),
 	Entry("meta.functions.never_inline", &modifyHook!(doir.core.components.ast.Flags.NeverInline)),
 	Entry("meta.functions.always_inline_recursively", &modifyHook!(doir.core.components.ast.Flags.Flatten)),
+	Entry("meta.functions.load_from_library", &loadFromLibraryHook),
+	Entry("meta.functions.set_symbol_name", &setSymbolNameHook),
+	Entry("static.allocate", &staticAllocateHook),
+	Entry("static.allocate_read_only", &staticAllocateReadOnlyHook),
 	Entry("pointers.read_only", &modifyHook!(doir.core.components.ast.Flags.ReadOnly)),
 	Entry("diagnostics.assert", &assertHook),
 	Entry("numbers.widen", &convertHook!(Conversion.widen)), Entry("numbers.truncate", &convertHook!(Conversion.truncate)), Entry("numbers.float_convert", &convertHook!(Conversion.floatConvert)),
@@ -478,4 +947,82 @@ static immutable HostServices table = HostServices(doir.core.host_names.hostRevi
 		assert(listed, "an entry reference/host.doir does not list");
 		foreach (ref other; entries[0 .. i]) assert(other.name != entry.name, "an entry named twice");
 	}
+}
+
+@system unittest { // load_library, load_from_library, set_symbol_name, static.allocate, and static.allocate_read_only validate metadata and handle refusal
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+	scope(exit) doir.core.evaluation.free(evaluation);
+
+	immutable libPathA = doir.core.strings.intern(strings, "libc.so.6");
+	immutable libPathB = doir.core.strings.intern(strings, "libm.so.6");
+	immutable symName = doir.core.strings.intern(strings, "write");
+	immutable hello = doir.core.strings.intern(strings, "hello");
+	immutable site = ecrs.context.addEntity(store);
+
+	// load_library memoizes by path list.
+	immutable doir.core.components.semantics.Comptime[1] pathAArg = [doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], libPathA.value, doir.core.components.semantics.ComptimeKind.bytes)];
+	immutable doir.core.components.semantics.Comptime[1] pathBArg = [doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], libPathB.value, doir.core.components.semantics.ComptimeKind.bytes)];
+	doir.core.components.semantics.Comptime libA1, libA2, libB;
+	assert(loadLibrary(evaluation, site, pathAArg[], libA1) == HookResult.done, "loads libc");
+	assert(loadLibrary(evaluation, site, pathAArg[], libA2) == HookResult.done, "memoizes libc");
+	assert(libA1.entity == libA2.entity, "identical path list returns same library entity");
+	assert(loadLibrary(evaluation, site, pathBArg[], libB) == HookResult.done, "loads libm");
+	assert(libA1.entity != libB.entity, "different path list returns distinct library entity");
+
+	// Prototype vs function with body vs conflicting library.
+	immutable fnType = ecrs.context.addEntity(store);
+	assert(ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(store, fnType, doir.core.components.ast.TypeDefinition.init), "marks function type definition");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.FunctionInputs)(store, fnType, doir.core.components.ast.FunctionInputs.init), "marks function inputs");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.FunctionReturn)(store, fnType, doir.core.components.ast.FunctionReturn([ecrs.registry.invalidEntity])), "marks function return");
+	immutable proto = ecrs.context.addEntity(store);
+	assert(ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(store, proto, doir.core.components.ast.TypeOf([fnType])), "types prototype");
+	immutable definedFn = ecrs.context.addEntity(store);
+	assert(ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(store, definedFn, doir.core.components.ast.TypeOf([fnType])), "types defined function");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Block)(store, definedFn, doir.core.components.ast.Block.init), "gives function a body");
+
+	immutable doir.core.components.semantics.Comptime[2] bindA = [libA1, doir.core.components.semantics.Comptime([proto], 0, doir.core.components.semantics.ComptimeKind.entity)];
+	immutable doir.core.components.semantics.Comptime[2] bindB = [libB, doir.core.components.semantics.Comptime([proto], 0, doir.core.components.semantics.ComptimeKind.entity)];
+	immutable doir.core.components.semantics.Comptime[2] bindBody = [libA1, doir.core.components.semantics.Comptime([definedFn], 0, doir.core.components.semantics.ComptimeKind.entity)];
+	doir.core.components.semantics.Comptime bound;
+	assert(loadFromLibrary(evaluation, site, bindA[], bound) == HookResult.done, "binds prototype to libc");
+	assert(loadFromLibrary(evaluation, site, bindA[], bound) == HookResult.done, "idempotent repeat bind succeeds");
+	assert(loadFromLibrary(evaluation, site, bindB[], bound) == HookResult.failed, "conflicting second library rejected");
+	assert(loadFromLibrary(evaluation, site, bindBody[], bound) == HookResult.failed, "function with body rejected");
+
+	// set_symbol_name accepts functions and rejects scalar values.
+	immutable doir.core.components.semantics.Comptime[2] renameOk = [doir.core.components.semantics.Comptime([proto], 0, doir.core.components.semantics.ComptimeKind.entity), doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], symName.value, doir.core.components.semantics.ComptimeKind.bytes)];
+	immutable doir.core.components.semantics.Comptime[2] renameScalar = [doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 42, doir.core.components.semantics.ComptimeKind.integer), renameOk[1]];
+	assert(setSymbolName(evaluation, site, renameOk[], bound) == HookResult.done, "renames prototype symbol");
+	assert(ecrs.context.getComponent!(doir.core.components.types.SymbolName)(store, proto).value == symName, "SymbolName recorded");
+	assert(setSymbolName(evaluation, site, renameScalar[], bound) == HookResult.failed, "M-SymbolName rejects scalar value");
+
+	// static.allocate and static.allocate_read_only create StaticSlot entities.
+	immutable u64Type = ecrs.context.addEntity(store);
+	assert(ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(store, u64Type, doir.core.components.ast.TypeDefinition(64, 64, 0)), "defines u64");
+	immutable callA = ecrs.context.addEntity(store);
+	immutable callB = ecrs.context.addEntity(store);
+	immutable doir.core.components.semantics.Comptime[1] allocArg = [doir.core.components.semantics.Comptime([u64Type], 0, doir.core.components.semantics.ComptimeKind.entity)];
+	doir.core.components.semantics.Comptime zeroSlot, roStrSlot;
+	assert(staticAllocate(evaluation, site, callA, allocArg[], zeroSlot) == HookResult.done, "allocates zero static slot");
+	assert(zeroSlot.kind == doir.core.components.semantics.ComptimeKind.staticPointer, "returns staticPointer");
+	assert(ecrs.context.getComponent!(doir.core.components.types.StaticSlot)(store, zeroSlot.entity).sizeBytes == 8, "slot size is 8 bytes");
+	immutable doir.core.components.semantics.Comptime[1] roArg = [doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], hello.value, doir.core.components.semantics.ComptimeKind.bytes)];
+	assert(staticAllocateReadOnly(evaluation, site, callB, roArg[], roStrSlot) == HookResult.done, "allocates read-only string slot");
+	const roSlot = ecrs.context.getComponent!(doir.core.components.types.StaticSlot)(store, roStrSlot.entity);
+	assert(roSlot.role == doir.core.components.types.StaticRole.readOnly, "slot role is readOnly");
+	assert(roSlot.sizeBytes == 6, "includes terminating zero byte");
+	assert(roSlot.bytes[5] == 0, "null-terminated");
+
+	// Allocation refusal fails cleanly without leaking.
+	immutable newPath = doir.core.strings.intern(strings, "librefuse.so");
+	immutable doir.core.components.semantics.Comptime[1] refuseArg = [doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], newPath.value, doir.core.components.semantics.ComptimeKind.bytes)];
+	auto previous = fp.testing.limitAllocations(0);
+	assert(loadLibrary(evaluation, site, refuseArg[], bound) == HookResult.failed, "refused loadLibrary returns failed");
+	fp.testing.restoreAllocator(previous);
+	assert(evaluation.refused, "evaluation.refused set");
+	evaluation.refused = false;
 }

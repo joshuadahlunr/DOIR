@@ -16,6 +16,7 @@ module doir.emission;
 static import diagnose;
 static import doir.core.components.ast;
 static import doir.core.components.semantics;
+static import doir.core.components.types;
 static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.host;
@@ -280,6 +281,7 @@ doir.core.host.HookResult foldWith(ref doir.core.evaluation.Evaluation evaluatio
 		case Builtin.emitArtifact: return emitArtifact(state);
 		case Builtin.bitOrder: return declareBitOrder(state);
 		case Builtin.copy: return copy(state);
+		case Builtin.pointerAt: return pointerAt(state);
 	}
 }
 
@@ -395,12 +397,13 @@ private enum Builtin : ubyte {
 	emitArtifact,
 	bitOrder,
 	copy,
+	pointerAt,
 }
 
-private static immutable string[Builtin.max + 1] builtinNames = ["", "sections.make", "emit", "emit_bytes", "emit_bits", "reserve", "position", "patch", "emit_artifact", "assembler.bit_order", "sections.copy"];
+private static immutable string[Builtin.max + 1] builtinNames = ["", "sections.make", "emit", "emit_bytes", "emit_bits", "reserve", "position", "patch", "emit_artifact", "assembler.bit_order", "sections.copy", "sections.pointer_at"];
 
 // How many arguments each builtin takes, as `reference/compiler.doir` declares it.
-private static immutable size_t[Builtin.max + 1] arities = [0, 3, 2, 2, 3, 2, 1, 3, 2, 1, 2];
+private static immutable size_t[Builtin.max + 1] arities = [0, 3, 2, 2, 3, 2, 1, 3, 2, 1, 2, 2];
 
 // What a call being folded works on.
 private struct Fold {
@@ -513,8 +516,9 @@ private doir.core.host.HookResult write(ref Fold fold, Builtin builtin) {
 		}
 		return done(fold, text.length == 0 ? 0 : cast(ubyte) text[$ - 1]);
 	}
-	// A float is written as its bits, as an encoder loads a float constant (O-Bits).
-	const value = fold.arguments[1].kind == doir.core.components.semantics.ComptimeKind.float_ ? typeof(integerAt(fold, 1))(fold.arguments[1].bits) : integerAt(fold, 1);
+	// A float or static pointer is written as its bits (`O-Bits`), patched by placement when relocated.
+	immutable isRawBits = fold.arguments[1].kind == doir.core.components.semantics.ComptimeKind.float_ || fold.arguments[1].kind == doir.core.components.semantics.ComptimeKind.staticPointer;
+	const value = isRawBits ? typeof(integerAt(fold, 1))(fold.arguments[1].bits) : integerAt(fold, 1);
 	if (value.isNull) return reject(fold, "O-Bits: the value written is not a number", "pass a name bound to an integer or a float");
 	if (builtin == Builtin.emit) {
 		immutable written = appendBits(fold, *section, value.get & 0xFF, 8);
@@ -595,6 +599,27 @@ private doir.core.host.HookResult copy(ref Fold fold) {
 
 	assert(to.partialBits == 0, "a copy keeps the byte boundary");
 	return done(fold, integerAt(fold, 0).get);
+}
+
+// `compiler.sections.pointer_at(s, offset)`: returns a comptime static pointer into `s` at byte `offset` (`O-Section`).
+private doir.core.host.HookResult pointerAt(ref Fold fold) {
+	if (sectionAt(fold, 0) is null) return doir.core.host.HookResult.failed;
+	const offset = integerAt(fold, 1);
+	if (offset.isNull) return reject(fold, "O-Section: `compiler.sections.pointer_at` expects a byte offset", "pass a comptime `pointer_sized` offset from `compiler.position`");
+	immutable sectionIndex = cast(size_t) integerAt(fold, 0).get;
+	auto store = fold.evaluation.store;
+	immutable entity = doir.core.evaluation.createEntity(*fold.evaluation, fold.call);
+	immutable made = entity != ecrs.registry.invalidEntity
+		&& ecrs.context.setComponent!(doir.core.components.types.SectionPointer)(*store, entity, doir.core.components.types.SectionPointer([fold.call], sectionIndex, offset.get))
+		&& ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, entity, doir.core.components.semantics.MadeFor([fold.call]))
+		&& doir.core.evaluation.wrote!(doir.core.components.types.SectionPointer)(*fold.evaluation, entity)
+		&& doir.core.evaluation.wrote!(doir.core.components.semantics.MadeFor)(*fold.evaluation, entity);
+	if (!made) {
+		if (entity != ecrs.registry.invalidEntity && fold.evaluation.createHook is null) ecrs.context.removeEntity(*store, entity);
+		return refuse(fold);
+	}
+	*fold.result = doir.core.components.semantics.Comptime([entity], offset.get, doir.core.components.semantics.ComptimeKind.staticPointer);
+	return doir.core.host.HookResult.done;
 }
 
 private doir.core.host.HookResult rejectPartial(ref Fold fold, ref Section section, const(char)[] what) {

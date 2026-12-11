@@ -1154,7 +1154,8 @@ private std.typecons.Nullable!Binding lookUp(ref const Lowering lowering, ref do
 	const constant = doir.core.folding.valueOf(evaluation, argument);
 	if (!constant.isNull) {
 		doir.core.components.semantics.Comptime resolved = constant.get;
-		if (resolved.kind != doir.core.components.semantics.ComptimeKind.entity && resolved.entity != ecrs.registry.invalidEntity) resolved.entity = typeResolvedEntity(lowering, resolved.entity);
+		immutable isNumber = resolved.kind == doir.core.components.semantics.ComptimeKind.integer || resolved.kind == doir.core.components.semantics.ComptimeKind.float_;
+		if (isNumber && resolved.entity != ecrs.registry.invalidEntity) resolved.entity = typeResolvedEntity(lowering, resolved.entity);
 		return typeof(return)(Binding([argument, ecrs.registry.invalidEntity], resolved, noRegister));
 	}
 	// A `void` value is nothing, such as `std.nothing`, which a block hands back when it yields no value.
@@ -1174,7 +1175,7 @@ private bool rebind(ref Lowering lowering, ecrs.registry.EntityId line, Binding 
 private ecrs.registry.EntityId typeOfBinding(ref const Lowering lowering, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
 	const found = bindingOf(lowering, entity);
 	if (found !is null && found.register != noRegister && found.type != ecrs.registry.invalidEntity) return typeResolvedEntity(lowering, found.type);
-	if (found !is null && found.register == noRegister && found.value.kind != doir.core.components.semantics.ComptimeKind.entity) return typeResolvedEntity(lowering, found.value.entity);
+	if (found !is null && found.register == noRegister && (found.value.kind == doir.core.components.semantics.ComptimeKind.integer || found.value.kind == doir.core.components.semantics.ComptimeKind.float_)) return typeResolvedEntity(lowering, found.value.entity);
 	return typeResolved(lowering, evaluation, entity);
 }
 

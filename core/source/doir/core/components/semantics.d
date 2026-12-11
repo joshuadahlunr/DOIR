@@ -54,6 +54,7 @@ enum ComptimeKind : ubyte {
 	integer, /// An integer or `u1`, its bits in `bits`.
 	bytes, /// A string literal, its interned bytes' `doir.core.strings.StringId` in `bits`.
 	float_, /// A float, its `double`'s bits in `bits`.
+	staticPointer, /// A static pointer targeting a `StaticSlot` or `SectionPointer` `entity`, with byte offset in `bits`.
 }
 
 /// A comptime value: what a folded declaration is (`C-Call`), and what a host hook takes and gives (`H-Services`).

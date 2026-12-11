@@ -19,11 +19,13 @@ module doir.core.typing;
 
 static import diagnose;
 static import doir.core.components.ast;
+static import doir.core.components.semantics;
 static import doir.core.components.types;
 static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.limits;
 static import doir.core.positions;
+static import doir.core.profile;
 static import doir.core.resolution;
 static import doir.core.strings;
 static import doir.core.types;
@@ -348,9 +350,17 @@ private bool isStdMember(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	return root !is null && doir.core.evaluation.levelOf(evaluation, root.parent) != fp.pointer.notFound;
 }
 
-// Rejects `std.comptime_to_runtime` on a function (`C-FnType`) or an always-comptime type (`C-Type`).
+// Rejects `std.comptime_to_runtime` on a function (`C-FnType`), an always-comptime type (`C-Type`), or a raw string literal (`MEM-String`).
 private Typed checkToRuntime(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId callee, const(ecrs.registry.EntityId)[] arguments) {
 	if (arguments.length != 1 || !isStdMember(evaluation, callee, "comptime_to_runtime")) return Typed.typed;
+	immutable target = through(*evaluation.store, arguments[0]);
+	const literal = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*evaluation.store, target);
+	const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, target);
+	if ((literal !is null && literal.kind == doir.core.components.ast.ConstantVal.Kind.bytes)
+		|| (folded !is null && folded.kind == doir.core.components.semantics.ComptimeKind.bytes)) {
+		cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "MEM-String: a string literal is a compile-time byte sequence with no runtime address", "allocate it in static storage with `std.static.allocate_read_only` before calling `std.comptime_to_runtime`"); // a refusal sets `refused`
+		return Typed.failed;
+	}
 	immutable valueType = typeOf(evaluation, arguments[0]);
 	if (valueType == ecrs.registry.invalidEntity) return Typed.typed;
 	if (doir.core.types.shapeOf(*evaluation.store, valueType) == doir.core.types.Shape.function_) {
@@ -362,6 +372,45 @@ private Typed checkToRuntime(ref doir.core.evaluation.Evaluation evaluation, ecr
 		return Typed.failed;
 	}
 	return Typed.typed;
+}
+
+private bool isLoadLibrary(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee) {
+	if (isStdMember(evaluation, callee, "load_library")) return true;
+	char[128] buffer;
+	return doir.core.profile.builtinPath(evaluation, callee, buffer) == "load_library";
+}
+
+private bool isBytePointerType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type) {
+	auto store = evaluation.store;
+	const pointer = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*store, type);
+	if (pointer is null || pointer.length != 0) return false;
+	immutable pointee = doir.core.types.demandThrough(evaluation, pointer.pointee);
+	if (doir.core.types.shapeOf(*store, pointee) != doir.core.types.Shape.base) return false;
+	const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*store, pointee);
+	if (definition is null || definition.size != 8) return false;
+	immutable flags = doir.core.types.flagsAt(evaluation, pointee, doir.core.positions.end);
+	return (flags & (doir.core.components.ast.Flags.Signed | doir.core.components.ast.Flags.Float)) == 0;
+}
+
+private Typed typeLoadLibraryCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId callee, ecrs.registry.EntityId functionType, const(ecrs.registry.EntityId)[] parameters) {
+	auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*evaluation.store, call);
+	auto passed = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	if (passed.length == 0) {
+		cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "FP-Library: `load_library` requires at least one candidate library path", "pass one or more comptime `std.c_string` or `compiler.byte_pointer` paths");
+		return Typed.failed;
+	}
+	foreach (argument; passed) {
+		immutable actual = typeOf(evaluation, argument);
+		if (actual == ecrs.registry.invalidEntity) return Typed.pending;
+		if (generic(evaluation, actual)) return Typed.perSpecialization;
+		if (!isBytePointerType(evaluation, actual)) {
+			immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([argument], "this argument is not a byte pointer")];
+			cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "FP-Library: every path passed to `load_library` must be a `c_string` or `byte_pointer`", "pass comptime string literals typed as `std.c_string` or `compiler.byte_pointer`", related[]);
+			return Typed.failed;
+		}
+	}
+	Bindings bindings;
+	return bindResult(evaluation, call, callee, functionType, parameters, bindings);
 }
 
 // Whether `e` is the function std's namespace `space` declares as `name`, such as `types.pointer`.
@@ -482,7 +531,14 @@ private Typed typeFunctionCall(ref doir.core.evaluation.Evaluation evaluation, e
 		if (type is null && written !is null && doir.core.strings.text(*evaluation.strings, written.name) == "pack") return Typed.pending;
 		explicit[count++] = parameter;
 	}
-	// Values spread into a trailing pack are not typed yet (F-Pack); a pack forwarded whole is.
+	// Values spread into a trailing pack are typed for `load_library` (`FP-Library`); other pack spreads wait for `F-Pack`.
+	if (count > 0 && isLoadLibrary(evaluation, callee)) {
+		auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, call);
+		auto passed = inputs is null ? null : fp.dynarray.slice(inputs.related);
+		immutable pack = doir.core.resolution.builtinNamed(evaluation, "pack");
+		if (passed.length != 1 || typeOf(evaluation, passed[0]) != pack)
+			return typeLoadLibraryCall(evaluation, call, callee, functionType, parameters);
+	}
 	if (count > 0 && spreadsIntoPack(evaluation, call, explicit[count - 1], count)) return Typed.pending;
 	ecrs.registry.EntityId[maxParameters] arguments;
 	if (!argumentsOf(evaluation, call, callee, explicit[0 .. count], arguments)) return Typed.failed;

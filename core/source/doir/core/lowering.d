@@ -463,7 +463,8 @@ private ecrs.registry.EntityId createComptimeHolder(ref State state, ecrs.regist
 		state.evaluation.refused = true;
 		return ecrs.registry.invalidEntity;
 	}
-	immutable resolvedType = type != ecrs.registry.invalidEntity ? type : (value.kind != doir.core.components.semantics.ComptimeKind.entity ? value.entity : ecrs.registry.invalidEntity);
+	immutable isNumber = value.kind == doir.core.components.semantics.ComptimeKind.integer || value.kind == doir.core.components.semantics.ComptimeKind.float_;
+	immutable resolvedType = type != ecrs.registry.invalidEntity ? type : (isNumber ? value.entity : ecrs.registry.invalidEntity);
 	if (resolvedType != ecrs.registry.invalidEntity && !ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, holder, doir.core.components.ast.TypeOf([resolvedType]))) {
 		state.evaluation.refused = true;
 		return ecrs.registry.invalidEntity;
@@ -550,7 +551,7 @@ private ecrs.registry.EntityId resolvedLineType(ref State state, ecrs.registry.E
 
 private ecrs.registry.EntityId bindingType(ref State state, ref const Binding binding, ecrs.registry.EntityId fallbackEntity) {
 	if (binding.type != ecrs.registry.invalidEntity) return resolveTypeEntity(state, binding.type);
-	if (binding.kind == BindingKind.comptime && binding.value.kind != doir.core.components.semantics.ComptimeKind.entity && binding.value.entity != ecrs.registry.invalidEntity)
+	if (binding.kind == BindingKind.comptime && (binding.value.kind == doir.core.components.semantics.ComptimeKind.integer || binding.value.kind == doir.core.components.semantics.ComptimeKind.float_) && binding.value.entity != ecrs.registry.invalidEntity)
 		return resolveTypeEntity(state, binding.value.entity);
 	return resolvedLineType(state, fallbackEntity);
 }
@@ -585,9 +586,10 @@ private std.typecons.Nullable!Binding lookUpOperand(ref State state, ecrs.regist
 	const constant = doir.core.folding.valueOf(*evaluation, argument);
 	if (!constant.isNull) {
 		doir.core.components.semantics.Comptime resolved = constant.get;
-		if (resolved.kind != doir.core.components.semantics.ComptimeKind.entity && resolved.entity != ecrs.registry.invalidEntity)
+		immutable isNumber = resolved.kind == doir.core.components.semantics.ComptimeKind.integer || resolved.kind == doir.core.components.semantics.ComptimeKind.float_;
+		if (isNumber && resolved.entity != ecrs.registry.invalidEntity)
 			resolved.entity = resolveTypeEntity(state, resolved.entity);
-		immutable type = resolved.kind == doir.core.components.semantics.ComptimeKind.entity ? resolvedLineType(state, target) : resolved.entity;
+		immutable type = isNumber ? resolved.entity : resolvedLineType(state, target);
 		return typeof(return)(Binding(argument, ecrs.registry.invalidEntity, type, resolved, BindingKind.comptime));
 	}
 	if (resolvedLineType(state, target) == state.handles.voidType)
@@ -792,6 +794,8 @@ private Lowered lowerInlineReturn(ref State state, ecrs.registry.EntityId line, 
 private Lowered lowerToRuntime(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, ref const Binding operand) {
 	if (operand.kind != BindingKind.comptime)
 		return failLowering(*state.evaluation, line, "C-ToRuntime: this value is already runtime, so `std.comptime_to_runtime` cannot convert it", "use this runtime binding directly");
+	if (operand.value.kind == doir.core.components.semantics.ComptimeKind.bytes)
+		return failLowering(*state.evaluation, line, "MEM-String: a string literal is a compile-time byte sequence with no runtime address", "allocate it in static storage with `std.static.allocate_read_only` before calling `std.comptime_to_runtime`");
 	immutable resultType = resolvedLineType(state, line);
 	if (resultType != ecrs.registry.invalidEntity) {
 		if (doir.core.types.shapeOf(*state.evaluation.store, resultType) == doir.core.types.Shape.function_)
@@ -862,9 +866,10 @@ private Lowered foldCallLine(ref State state, ecrs.registry.EntityId line, const
 	}
 	final switch (doir.core.folding.foldCallWith(*evaluation, line, line, values[0 .. given.length], result)) {
 		case doir.core.folding.Folding.folded:
-			if (result.kind != doir.core.components.semantics.ComptimeKind.entity && result.entity != ecrs.registry.invalidEntity)
+			immutable isNumber = result.kind == doir.core.components.semantics.ComptimeKind.integer || result.kind == doir.core.components.semantics.ComptimeKind.float_;
+			if (isNumber && result.entity != ecrs.registry.invalidEntity)
 				result.entity = resolveTypeEntity(state, result.entity);
-			immutable type = result.kind == doir.core.components.semantics.ComptimeKind.entity ? resolvedLineType(state, line) : result.entity;
+			immutable type = isNumber ? result.entity : resolvedLineType(state, line);
 			return pushBinding(state, Binding(line, ecrs.registry.invalidEntity, type, result, BindingKind.comptime)) ? Lowered.done : Lowered.failed;
 		case doir.core.folding.Folding.notACall, doir.core.folding.Folding.failed: return Lowered.failed;
 		case doir.core.folding.Folding.pending: return Lowered.pending;

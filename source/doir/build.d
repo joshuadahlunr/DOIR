@@ -23,6 +23,7 @@ static import doir.comptime;
 static import doir.core.components.ast;
 static import doir.core.components.semantics;
 static import doir.core.components.source;
+static import doir.core.components.types;
 static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.folding;
@@ -60,7 +61,7 @@ enum builtinText = import("compiler.doir");
 enum builtinFile = "reference/compiler.doir";
 
 /// The rule tags whose every case a build decides, for `tests/conformance.py --profile full`; a reject case for any other tag that it passes is pending.
-static immutable string[15] decidedTags = ["O-Section", "O-Bits", "O-Fixup", "O-Artifact", "L-Scan", "L-Lower", "L-Tower", "L-Sema", "L-Bind", "L-Mono", "T-Value", "OS-Target", "T-Sig", "T-Optional", "IL-Steps"];
+static immutable string[16] decidedTags = ["O-Section", "O-Bits", "O-Fixup", "O-Artifact", "O-Format", "L-Scan", "L-Lower", "L-Tower", "L-Sema", "L-Bind", "L-Mono", "T-Value", "OS-Target", "T-Sig", "T-Optional", "IL-Steps"];
 
 /// The default backend a build with no target gets (`T-Value`): Mizu with the freestanding operating system and Mizu's portable binary, as `reference/backends.doir` pairs them, read as if it were `reference/default_backend.doir`.
 enum defaultBackendText = "// The default backend (T-Value): Mizu, freestanding, writing Mizu's portable binary.\n"
@@ -366,6 +367,7 @@ Outcome evaluate(ref Build build) {
 	}
 	evaluation.pendingAt = ecrs.registry.invalidEntity;
 	cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, true))(*evaluation, build.subject); // `refused` says if it failed
+	checkFormatImports(build);
 	immutable lowers = evaluation.program != ecrs.registry.invalidEntity && fp.dynarray.size(build.tower.levels) > build.tower.host;
 	if (lowers && !evaluation.refused && evaluation.pendingAt == ecrs.registry.invalidEntity && !reportedError(build))
 		if (doir.query.query!LowerProgram(*engine, LowerProgram.Key([build.subject, build.tower.levels[build.tower.host].root])) is null) evaluation.refused = true;
@@ -971,6 +973,59 @@ private ecrs.registry.EntityId fileRootOf(ref const Build build, ecrs.registry.E
 	return at;
 }
 
+private ecrs.registry.EntityId directChildNamed(ref const Build build, ecrs.registry.EntityId parent, const(char)[] wanted) {
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*build.activeEngine.store, parent);
+	if (block is null) return ecrs.registry.invalidEntity;
+	foreach (entry; fp.dynarray.slice(block.related)) {
+		const spelled = ecrs.context.findComponent!(doir.core.components.ast.Name)(*build.activeEngine.store, entry);
+		if (spelled !is null && doir.core.strings.text(*build.activeStrings, spelled.value) == wanted)
+			return doir.core.types.through(*build.activeEngine.store, entry);
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+private size_t towerLevelOf(ref const Build build, ecrs.registry.EntityId entity) {
+	auto store = build.activeEngine.store;
+	const levels = fp.dynarray.slice(build.tower.levels);
+	ecrs.registry.EntityId cursor = entity;
+	foreach (climb; 0 .. doir.core.locations.maxClimb) {
+		foreach (i, ref level; levels)
+			if (level.root == cursor) return i;
+		if (const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, cursor)) cursor = parent.parent;
+		else if (const made = ecrs.context.findComponent!(doir.core.components.semantics.MadeFor)(*store, cursor)) cursor = made.declaration;
+		else break;
+	}
+	return fp.pointer.notFound;
+}
+
+// Rejects any target whose format sets `object.dynamic_imports = 0` when a `load_from_library` binding belongs to or lowers onto it (`O-Format`).
+private void checkFormatImports(ref Build build) {
+	auto store = build.activeEngine.store;
+	immutable compId = ecrs.registry.componentId!(doir.core.components.types.ImportedFrom)();
+	auto storage = compId == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, compId);
+	if (storage is null) return;
+	const levels = fp.dynarray.slice(build.tower.levels);
+	foreach (targetIndex, ref level; levels) {
+		immutable objectNs = directChildNamed(build, level.root, "object");
+		if (objectNs == ecrs.registry.invalidEntity) continue;
+		immutable dynamicImports = directChildNamed(build, objectNs, "dynamic_imports");
+		if (dynamicImports == ecrs.registry.invalidEntity) continue;
+		const flagValue = doir.core.folding.valueOf(build.semantics.evaluation, dynamicImports);
+		if (flagValue.isNull || flagValue.get.kind != doir.core.components.semantics.ComptimeKind.integer || flagValue.get.bits != 0) continue;
+		foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
+			if (owner == ecrs.registry.invalidEntity) continue;
+			const imported = ecrs.context.getComponent!(doir.core.components.types.ImportedFrom)(*store, owner);
+			immutable ownerLevel = towerLevelOf(build, imported.site);
+			if (ownerLevel == fp.pointer.notFound) continue;
+			immutable belongs = ownerLevel == targetIndex || (targetIndex < 64 && (levels[ownerLevel].below & (1UL << targetIndex)) != 0);
+			if (!belongs) continue;
+			immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([dynamicImports], "format declares `object.dynamic_imports = 0` here")];
+			cast(void) doir.core.evaluation.report(build.semantics.evaluation, imported.site, diagnose.Kind.error, "O-Format: this format does not support dynamic library imports (`object.dynamic_imports = 0`)", "pair this target with a format that supports dynamic imports, such as `format.elf.doir`", related[]);
+			break;
+		}
+	}
+}
+
 // Folds the bodyless `compiler` builtins the core does not: the tower's (doir.tower) and the floor's assembler names, and passes the output builtins to doir.emission.
 private extern(C) doir.core.host.HookResult foldBuiltin(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId prototype, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
 	auto evaluation = cast(doir.core.evaluation.Evaluation*) host;
@@ -984,6 +1039,9 @@ private extern(C) doir.core.host.HookResult foldBuiltin(void* host, ecrs.registr
 	const path = doir.core.profile.builtinPath(*evaluation, prototype, buffer);
 	auto given = arguments[0 .. count];
 	if (fp.string.startsWith(path, "levels.")) return doir.tower.fold(build.tower, *evaluation, call, path["levels.".length .. $], given, result);
+	if (path == "load_library") return doir.core.host.loadLibrary(*evaluation, site, given, *result);
+	if (path == "load_from_library") return doir.core.host.loadFromLibrary(*evaluation, site, given, *result);
+	if (path == "set_symbol_name") return doir.core.host.setSymbolName(*evaluation, site, given, *result);
 	if (path == "paste_file") {
 		// The paste ran before evaluation (I-Paste); the call's value says nothing more.
 		if (!ecrs.context.hasComponent!(doir.core.components.semantics.Pasted)(*evaluation.store, call)) {
@@ -1515,5 +1573,39 @@ version(unittest) {
 		assert(open(build, Prelude.init, "p.doir", "f : (v: std.u8) -> std.u8 = {\n\tone : std.u8 = 1\n\t_ : _ = std.return(one)\n}\nseed : std.u8 = 7\nx : std.u8 = std.comptime_to_runtime(seed)\nr : std.u8 = f(x)\n_ : _ = std.halt()\n"), "C-Term build opens");
 		assert(evaluate(build) == Outcome.failed, "emitted return of constant fails");
 		assert(fp.string.startsWith(fp.string.slice(build.semantics.evaluation.diagnostics[0].message), "C-Term:"), "reports C-Term");
+	}
+}
+
+@system unittest { // MEM-String rejects raw string literals in comptime_to_runtime, accepts static.allocate_read_only, and O-Format rejects imports on flat targets
+	{
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "p.doir", "msg : std.c_string = \"hello\"\nrt : std.c_string = std.comptime_to_runtime(msg)\n"), "raw string build opens");
+		assert(evaluate(build) == Outcome.failed, "raw string literal rejected by comptime_to_runtime");
+		assert(fp.string.startsWith(fp.string.slice(build.semantics.evaluation.diagnostics[0].message), "MEM-String:"), "reports MEM-String");
+	}
+	{
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "p.doir", "msg : std.c_string = \"hello\"\nslot : std.c_string = std.static.allocate_read_only(msg)\nrt : std.c_string = std.comptime_to_runtime(slot)\n_ : _ = std.halt()\n"), "static string build opens");
+		assert(evaluate(build) == Outcome.built, "static.allocate_read_only pointer passes comptime_to_runtime");
+	}
+	{
+		enum flatImportBackends = "linux_flat : namespace = {\n"
+			~ "\tmachine_path : compiler.byte_pointer = \"reference/machine.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(machine_path)\n"
+			~ "\tos_path : compiler.byte_pointer = \"os/os.linux.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
+			~ "\tformat_path : compiler.byte_pointer = \"formats/format.flat.doir\"\n\toutput_path : compiler.byte_pointer = \"linux.bin\"\n"
+			~ "\t_ : compiler.pointer_sized = compiler.paste_file(format_path)\n}\n"
+			~ "export targets : namespace = {\n"
+			~ "\texport linux : compiler.level = compiler.levels.make(linux_flat)\n"
+			~ "\t_ : compiler.level = compiler.levels.lower_to(linux, compiler.levels.builtin, linux_flat.machine.schedule)\n"
+			~ "\t_ : compiler.level = compiler.levels.lower_to(std.level, linux, linux_flat.machine.schedule)\n}\n";
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "b.doir", flatImportBackends, Role.backends), "O-Format backends opens");
+		assert(evaluate(build) == Outcome.failed, "O-Format rejects dynamic imports on flat format");
+		assert(fp.dynarray.size(build.semantics.evaluation.diagnostics) >= 1, "reported diagnostic");
+		assert(fp.string.startsWith(fp.string.slice(build.semantics.evaluation.diagnostics[0].message), "O-Format:"), "reports O-Format");
+		assert(fp.dynarray.size(build.semantics.evaluation.diagnostics[0].annotations) == 1, "annotates dynamic_imports declaration");
 	}
 }
