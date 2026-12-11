@@ -1,0 +1,5 @@
+// backends: backends.linux_flat_bad.doir
+// Linux operating system paired with the flat format, which must be rejected under `O-Format`.
+zero_c : std.u8 = 0
+zero : std.u8 = std.comptime_to_runtime(zero_c)
+_ : void = std.os.process.exit(zero)

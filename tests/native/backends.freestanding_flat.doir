@@ -1,0 +1,16 @@
+// Freestanding x86-64 flat binary backend (`roadmap.md` Phase 9).
+x64_freestanding_flat : namespace = {
+	machine_path : compiler.byte_pointer = "../../machines/x86_64.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(machine_path)
+	os_path : compiler.byte_pointer = "../../os/os.freestanding.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	output_path : compiler.byte_pointer = "program.bin"
+	format_path : compiler.byte_pointer = "../../formats/format.flat.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+}
+
+export targets : namespace = {
+	export flat : compiler.level = compiler.levels.make(x64_freestanding_flat)
+	_ : compiler.level = compiler.levels.lower_to(flat, compiler.levels.builtin, x64_freestanding_flat.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, flat, x64_freestanding_flat.machine.schedule)
+}

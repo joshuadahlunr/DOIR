@@ -1069,12 +1069,16 @@ private bool emitStackOp(ref Emitter emitter, ecrs.registry.EntityId statement, 
 		return emit(emitter, mizu.opcode.Opcode(storeInst, target.register, scratchA, scratchB)) && commitDestination(emitter, target);
 	}
 	if (path == "stack.push" && inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
+		if (emitter.runtime.statementCallback !is null)
+			return failCompile(emitter, statement, "MEM-Stack: dynamic stack.push is not yet checked on the Mizu comptime host", "use stack.allocate for comptime stack storage");
 		if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
 		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackPush, mizu.opcode.Registers.zero, scratchA))
 			&& emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirStackAddress, target.register), 0))
 			&& commitDestination(emitter, target);
 	}
 	if (path == "stack.pop" && inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
+		if (emitter.runtime.statementCallback !is null)
+			return failCompile(emitter, statement, "MEM-Stack: dynamic stack.pop is not yet checked on the Mizu comptime host", "use stack.allocate for comptime stack storage");
 		if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
 		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackPop, mizu.opcode.Registers.zero, scratchA))
 			&& emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirStackAddress, target.register), 0))
@@ -1089,6 +1093,11 @@ private bool emitPointerOp(ref Emitter emitter, ecrs.registry.EntityId statement
 	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
 	if (path == "pointers.null")
 		return emitLoadConst(emitter, target.register, 0) && commitDestination(emitter, target);
+	if (inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
+		const ptrConst = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, inputs.related[0]);
+		if (ptrConst !is null && (ptrConst.kind == doir.core.components.semantics.ComptimeKind.bytes || ptrConst.kind == doir.core.components.semantics.ComptimeKind.staticPointer))
+			return failCompile(emitter, statement, "MEM-String: comptime byte string or static slot handle cannot be dereferenced as a raw pointer", "pass a runtime pointer or inspect comptime bytes through compiler builtins");
+	}
 	if (path == "pointers.is_null" && inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
 		if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
 		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.setIfEqual, target.register, scratchA, mizu.opcode.Registers.zero))

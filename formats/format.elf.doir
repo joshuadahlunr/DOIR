@@ -1,0 +1,1259 @@
+// The ELF64 executable format (`roadmap.md` Phase 9, rules O-Format, O-Section).
+// It emits a 64-bit ELF executable for the target's byte order, `elf_machine`, `elf_osabi`, `elf_interpreter`, and `elf_reloc_glob_dat`, defined beside the paste in the backends file.
+// When the object imports symbols from dynamic libraries, it emits `PT_PHDR`, `PT_INTERP`, `.hash`, `.dynsym`, `.dynstr`, `.rela.dyn`, `.plt`, `.dynamic`, and `.got`, using `compiler_impl.emit_import_stub` for machine-neutral PLT stubs.
+// When the object has no dynamic imports, it emits a freestanding ELF64 executable with no `PT_INTERP` and no `PT_DYNAMIC`.
+// It writes the executable image to `output_path`, which the backends file defines beside the paste (`O-Artifact`).
+
+export object : namespace = {
+	code_name : compiler.byte_pointer = ".text"
+	code_flags : compiler.pointer_sized = 1
+	code_alignment : compiler.pointer_sized = 4096
+	code : compiler.section = compiler.sections.make(code_name, code_flags, code_alignment)
+	code_base : compiler.pointer_sized = 0x500000
+	_ : compiler.section = compiler.sections.set_address(code, code_base)
+
+	ro_name : compiler.byte_pointer = ".rodata"
+	ro_flags : compiler.pointer_sized = 0
+	ro_alignment : compiler.pointer_sized = 4096
+	read_only : compiler.section = compiler.sections.make(ro_name, ro_flags, ro_alignment)
+
+	data_name : compiler.byte_pointer = ".data"
+	data_flags : compiler.pointer_sized = 2
+	data_alignment : compiler.pointer_sized = 4096
+	data : compiler.section = compiler.sections.make(data_name, data_flags, data_alignment)
+
+	zero_name : compiler.byte_pointer = ".bss"
+	zero_flags : compiler.pointer_sized = 6
+	zero_alignment : compiler.pointer_sized = 16
+	zero : compiler.section = compiler.sections.make(zero_name, zero_flags, zero_alignment)
+
+	dynamic_imports : compiler.pointer_sized = 1
+}
+
+// Binary encoding, string table, header, and relocation helpers for `compiler_impl.write_object`.
+elf_writer : namespace = {
+	// Returns `value` rounded up to a multiple of power-of-two `alignment`.
+	align_up : (value: compiler.pointer_sized, alignment: compiler.pointer_sized) -> compiler.pointer_sized = {
+		one : compiler.pointer_sized = 1
+		mask : compiler.pointer_sized = std.integer.subtract(alignment, one)
+		inv_mask : compiler.pointer_sized = std.bitwise_not(mask)
+		bumped : compiler.pointer_sized = std.integer.add(value, mask)
+		out : compiler.pointer_sized = std.bitwise_and(bumped, inv_mask)
+		_ : _ = std.return(out)
+	}
+
+	// Emits one byte extracted from `value` shifted right by `shift` bits.
+	emit_shifted_byte : (sec: compiler.section, value: compiler.pointer_sized, shift: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		shifted : compiler.pointer_sized = std.shift_right(value, shift)
+		raw : compiler.byte = std.numbers.truncate(shifted)
+		_ : compiler.byte = compiler.emit(sec, raw)
+		_ : _ = std.return(nothing)
+	}
+
+	// Emits a 16-bit integer in the target's `machine.byte_order`.
+	emit_u16 : (sec: compiler.section, value: compiler.pointer_sized) -> void = {
+		zero : compiler.pointer_sized = 0
+		eight : compiler.pointer_sized = 8
+		nothing : void = void()
+		is_be : machine.u1 = std.integer.is_not_equal(machine.byte_order, zero)
+		be_blk : block = {
+			_ : void = emit_shifted_byte(sec, value, eight)
+			_ : void = emit_shifted_byte(sec, value, zero)
+			_ : _ = std.block_result(nothing)
+		}
+		le_blk : block = {
+			_ : void = emit_shifted_byte(sec, value, zero)
+			_ : void = emit_shifted_byte(sec, value, eight)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(is_be, be_blk, le_blk)
+		_ : _ = std.return(nothing)
+	}
+
+	// Emits a 32-bit integer in the target's `machine.byte_order`.
+	emit_u32 : (sec: compiler.section, value: compiler.pointer_sized) -> void = {
+		zero : compiler.pointer_sized = 0
+		%8 : compiler.pointer_sized = 8
+		%16 : compiler.pointer_sized = 16
+		%24 : compiler.pointer_sized = 24
+		nothing : void = void()
+		is_be : machine.u1 = std.integer.is_not_equal(machine.byte_order, zero)
+		be_blk : block = {
+			_ : void = emit_shifted_byte(sec, value, %24)
+			_ : void = emit_shifted_byte(sec, value, %16)
+			_ : void = emit_shifted_byte(sec, value, %8)
+			_ : void = emit_shifted_byte(sec, value, zero)
+			_ : _ = std.block_result(nothing)
+		}
+		le_blk : block = {
+			_ : void = emit_shifted_byte(sec, value, zero)
+			_ : void = emit_shifted_byte(sec, value, %8)
+			_ : void = emit_shifted_byte(sec, value, %16)
+			_ : void = emit_shifted_byte(sec, value, %24)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(is_be, be_blk, le_blk)
+		_ : _ = std.return(nothing)
+	}
+
+	// Emits a 64-bit integer in the target's `machine.byte_order`.
+	emit_u64 : (sec: compiler.section, value: compiler.pointer_sized) -> void = {
+		zero : compiler.pointer_sized = 0
+		%32 : compiler.pointer_sized = 32
+		nothing : void = void()
+		hi : compiler.pointer_sized = std.shift_right(value, %32)
+		is_be : machine.u1 = std.integer.is_not_equal(machine.byte_order, zero)
+		be_blk : block = {
+			_ : void = emit_u32(sec, hi)
+			_ : void = emit_u32(sec, value)
+			_ : _ = std.block_result(nothing)
+		}
+		le_blk : block = {
+			_ : void = emit_u32(sec, value)
+			_ : void = emit_u32(sec, hi)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(is_be, be_blk, le_blk)
+		_ : _ = std.return(nothing)
+	}
+
+	// Appends a little-endian 64-bit word to an internal scratch table section.
+	emit_u64_le : (sec: compiler.section, value: compiler.pointer_sized) -> void = {
+		zero : compiler.pointer_sized = 0
+		%8 : compiler.pointer_sized = 8
+		%16 : compiler.pointer_sized = 16
+		%24 : compiler.pointer_sized = 24
+		%32 : compiler.pointer_sized = 32
+		%40 : compiler.pointer_sized = 40
+		%48 : compiler.pointer_sized = 48
+		%56 : compiler.pointer_sized = 56
+		nothing : void = void()
+		_ : void = emit_shifted_byte(sec, value, zero)
+		_ : void = emit_shifted_byte(sec, value, %8)
+		_ : void = emit_shifted_byte(sec, value, %16)
+		_ : void = emit_shifted_byte(sec, value, %24)
+		_ : void = emit_shifted_byte(sec, value, %32)
+		_ : void = emit_shifted_byte(sec, value, %40)
+		_ : void = emit_shifted_byte(sec, value, %48)
+		_ : void = emit_shifted_byte(sec, value, %56)
+		_ : _ = std.return(nothing)
+	}
+
+	// Reads a little-endian 64-bit word from an internal scratch table section at byte `offset`.
+	read_u64_le : (sec: compiler.section, offset: compiler.pointer_sized) -> compiler.pointer_sized = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		eight : compiler.pointer_sized = 8
+		nothing : void = void()
+		word_ptr : type = compiler.pointer(compiler.pointer_sized)
+		acc_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		idx_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(acc_cell, zero)
+		_ : compiler.pointer_sized = std.pointers.store(idx_cell, zero)
+		more : block = {
+			k : compiler.pointer_sized = std.pointers.load(idx_cell)
+			go : machine.u1 = std.integer.is_less(k, eight)
+			_ : _ = std.block_result(go)
+		}
+		step : block = {
+			k : compiler.pointer_sized = std.pointers.load(idx_cell)
+			pos : compiler.pointer_sized = std.integer.add(offset, k)
+			raw : compiler.byte = compiler.sections.byte_at(sec, pos)
+			wide : compiler.pointer_sized = std.numbers.widen(raw)
+			shift : compiler.pointer_sized = std.integer.multiply(k, eight)
+			placed : compiler.pointer_sized = std.shift_left(wide, shift)
+			cur : compiler.pointer_sized = std.pointers.load(acc_cell)
+			combined : compiler.pointer_sized = std.bitwise_or(cur, placed)
+			_ : compiler.pointer_sized = std.pointers.store(acc_cell, combined)
+			nk : compiler.pointer_sized = std.integer.add(k, one)
+			_ : compiler.pointer_sized = std.pointers.store(idx_cell, nk)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.while(more, step)
+		out : compiler.pointer_sized = std.pointers.load(acc_cell)
+		_ : _ = std.return(out)
+	}
+
+	// Patches one byte at `offset` with `value` shifted right by `shift` bits.
+	patch_shifted_byte : (sec: compiler.section, offset: compiler.pointer_sized, value: compiler.pointer_sized, shift: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		shifted : compiler.pointer_sized = std.shift_right(value, shift)
+		raw : compiler.byte = std.numbers.truncate(shifted)
+		_ : compiler.byte = compiler.patch(sec, offset, raw)
+		_ : _ = std.return(nothing)
+	}
+
+	// Patches a 16-bit integer at `offset` in the target's `machine.byte_order`.
+	patch_u16 : (sec: compiler.section, offset: compiler.pointer_sized, value: compiler.pointer_sized) -> void = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		eight : compiler.pointer_sized = 8
+		nothing : void = void()
+		p1 : compiler.pointer_sized = std.integer.add(offset, one)
+		is_be : machine.u1 = std.integer.is_not_equal(machine.byte_order, zero)
+		be_blk : block = {
+			_ : void = patch_shifted_byte(sec, offset, value, eight)
+			_ : void = patch_shifted_byte(sec, p1, value, zero)
+			_ : _ = std.block_result(nothing)
+		}
+		le_blk : block = {
+			_ : void = patch_shifted_byte(sec, offset, value, zero)
+			_ : void = patch_shifted_byte(sec, p1, value, eight)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(is_be, be_blk, le_blk)
+		_ : _ = std.return(nothing)
+	}
+
+	// Patches a 32-bit integer at `offset` in the target's `machine.byte_order`.
+	patch_u32 : (sec: compiler.section, offset: compiler.pointer_sized, value: compiler.pointer_sized) -> void = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		three : compiler.pointer_sized = 3
+		%8 : compiler.pointer_sized = 8
+		%16 : compiler.pointer_sized = 16
+		%24 : compiler.pointer_sized = 24
+		nothing : void = void()
+		p1 : compiler.pointer_sized = std.integer.add(offset, one)
+		p2 : compiler.pointer_sized = std.integer.add(offset, two)
+		p3 : compiler.pointer_sized = std.integer.add(offset, three)
+		is_be : machine.u1 = std.integer.is_not_equal(machine.byte_order, zero)
+		be_blk : block = {
+			_ : void = patch_shifted_byte(sec, offset, value, %24)
+			_ : void = patch_shifted_byte(sec, p1, value, %16)
+			_ : void = patch_shifted_byte(sec, p2, value, %8)
+			_ : void = patch_shifted_byte(sec, p3, value, zero)
+			_ : _ = std.block_result(nothing)
+		}
+		le_blk : block = {
+			_ : void = patch_shifted_byte(sec, offset, value, zero)
+			_ : void = patch_shifted_byte(sec, p1, value, %8)
+			_ : void = patch_shifted_byte(sec, p2, value, %16)
+			_ : void = patch_shifted_byte(sec, p3, value, %24)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(is_be, be_blk, le_blk)
+		_ : _ = std.return(nothing)
+	}
+
+	// Patches a 64-bit integer at `offset` in the target's `machine.byte_order`.
+	patch_u64 : (sec: compiler.section, offset: compiler.pointer_sized, value: compiler.pointer_sized) -> void = {
+		zero : compiler.pointer_sized = 0
+		four : compiler.pointer_sized = 4
+		%32 : compiler.pointer_sized = 32
+		nothing : void = void()
+		p4 : compiler.pointer_sized = std.integer.add(offset, four)
+		hi : compiler.pointer_sized = std.shift_right(value, %32)
+		is_be : machine.u1 = std.integer.is_not_equal(machine.byte_order, zero)
+		be_blk : block = {
+			_ : void = patch_u32(sec, offset, hi)
+			_ : void = patch_u32(sec, p4, value)
+			_ : _ = std.block_result(nothing)
+		}
+		le_blk : block = {
+			_ : void = patch_u32(sec, offset, value)
+			_ : void = patch_u32(sec, p4, hi)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(is_be, be_blk, le_blk)
+		_ : _ = std.return(nothing)
+	}
+
+	// Pads `sec` with zero bytes until its length reaches `target_size`.
+	pad_to : (sec: compiler.section, target_size: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		cur : compiler.pointer_sized = compiler.sections.size(sec)
+		need : machine.u1 = std.integer.is_less(cur, target_size)
+		do_pad : block = {
+			gap : compiler.pointer_sized = std.integer.subtract(target_size, cur)
+			_ : compiler.pointer_sized = compiler.reserve(sec, gap)
+			_ : _ = std.block_result(nothing)
+		}
+		skip_pad : block = {
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(need, do_pad, skip_pad)
+		_ : _ = std.return(nothing)
+	}
+
+	// Appends a NUL-terminated string `text` to `sec` and returns its starting byte offset.
+	emit_cstr : (sec: compiler.section, text: compiler.byte_pointer) -> compiler.pointer_sized = {
+		nul : compiler.byte = 0
+		start : compiler.pointer_sized = compiler.sections.size(sec)
+		_ : compiler.byte = compiler.emit_bytes(sec, text)
+		_ : compiler.byte = compiler.emit(sec, nul)
+		_ : _ = std.return(start)
+	}
+
+	// Returns 1 if the NUL-terminated strings at `off_a` in `sec_a` and `off_b` in `sec_b` are identical.
+	cstr_equal : (sec_a: compiler.section, off_a: compiler.pointer_sized, sec_b: compiler.section, off_b: compiler.pointer_sized) -> machine.u1 = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		zero_b : compiler.byte = 0
+		nothing : void = void()
+		word_ptr : type = compiler.pointer(compiler.pointer_sized)
+		idx_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		done_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		eq_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(idx_cell, zero)
+		_ : compiler.pointer_sized = std.pointers.store(done_cell, zero)
+		_ : compiler.pointer_sized = std.pointers.store(eq_cell, one)
+		more : block = {
+			d : compiler.pointer_sized = std.pointers.load(done_cell)
+			go : machine.u1 = std.integer.is_equal(d, zero)
+			_ : _ = std.block_result(go)
+		}
+		step : block = {
+			k : compiler.pointer_sized = std.pointers.load(idx_cell)
+			pa : compiler.pointer_sized = std.integer.add(off_a, k)
+			pb : compiler.pointer_sized = std.integer.add(off_b, k)
+			ba : compiler.byte = compiler.sections.byte_at(sec_a, pa)
+			bb : compiler.byte = compiler.sections.byte_at(sec_b, pb)
+			same : machine.u1 = std.integer.is_equal(ba, bb)
+			diff_blk : block = {
+				_ : compiler.pointer_sized = std.pointers.store(eq_cell, zero)
+				_ : compiler.pointer_sized = std.pointers.store(done_cell, one)
+				_ : _ = std.block_result(nothing)
+			}
+			same_blk : block = {
+				is_end : machine.u1 = std.integer.is_equal(ba, zero_b)
+				end_blk : block = {
+					_ : compiler.pointer_sized = std.pointers.store(done_cell, one)
+					_ : _ = std.block_result(nothing)
+				}
+				cont_blk : block = {
+					nk : compiler.pointer_sized = std.integer.add(k, one)
+					_ : compiler.pointer_sized = std.pointers.store(idx_cell, nk)
+					_ : _ = std.block_result(nothing)
+				}
+				_ : void = std.if(is_end, end_blk, cont_blk)
+				_ : _ = std.block_result(nothing)
+			}
+			_ : void = std.if(same, same_blk, diff_blk)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.while(more, step)
+		eq_word : compiler.pointer_sized = std.pointers.load(eq_cell)
+		out : machine.u1 = std.integer.is_not_equal(eq_word, zero)
+		_ : _ = std.return(out)
+	}
+
+	// Adds `lib_path` to `dynstr` and `lib_offs` if it is not already recorded, returning its offset in `dynstr`.
+	intern_library : (dynstr: compiler.section, lib_offs: compiler.section, scratch: compiler.section, lib_path: compiler.byte_pointer) -> compiler.pointer_sized = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		eight : compiler.pointer_sized = 8
+		nothing : void = void()
+		word_ptr : type = compiler.pointer(compiler.pointer_sized)
+		cand_off : compiler.pointer_sized = emit_cstr(scratch, lib_path)
+		table_bytes : compiler.pointer_sized = compiler.sections.size(lib_offs)
+		lib_count : compiler.pointer_sized = std.integer.divide(table_bytes, eight)
+		idx_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		found_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		res_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(idx_cell, zero)
+		_ : compiler.pointer_sized = std.pointers.store(found_cell, zero)
+		_ : compiler.pointer_sized = std.pointers.store(res_cell, zero)
+		more : block = {
+			k : compiler.pointer_sized = std.pointers.load(idx_cell)
+			f : compiler.pointer_sized = std.pointers.load(found_cell)
+			in_bounds : machine.u1 = std.integer.is_less(k, lib_count)
+			not_found : machine.u1 = std.integer.is_equal(f, zero)
+			go : machine.u1 = std.logical_and(in_bounds, not_found)
+			_ : _ = std.block_result(go)
+		}
+		step : block = {
+			k : compiler.pointer_sized = std.pointers.load(idx_cell)
+			slot : compiler.pointer_sized = std.integer.multiply(k, eight)
+			rec_off : compiler.pointer_sized = read_u64_le(lib_offs, slot)
+			matched : machine.u1 = cstr_equal(dynstr, rec_off, scratch, cand_off)
+			hit_blk : block = {
+				_ : compiler.pointer_sized = std.pointers.store(found_cell, one)
+				_ : compiler.pointer_sized = std.pointers.store(res_cell, rec_off)
+				_ : _ = std.block_result(nothing)
+			}
+			miss_blk : block = {
+				nk : compiler.pointer_sized = std.integer.add(k, one)
+				_ : compiler.pointer_sized = std.pointers.store(idx_cell, nk)
+				_ : _ = std.block_result(nothing)
+			}
+			_ : void = std.if(matched, hit_blk, miss_blk)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.while(more, step)
+		was_found : compiler.pointer_sized = std.pointers.load(found_cell)
+		need_add : machine.u1 = std.integer.is_equal(was_found, zero)
+		add_blk : block = {
+			new_off : compiler.pointer_sized = emit_cstr(dynstr, lib_path)
+			_ : void = emit_u64_le(lib_offs, new_off)
+			_ : compiler.pointer_sized = std.pointers.store(res_cell, new_off)
+			_ : _ = std.block_result(nothing)
+		}
+		keep_blk : block = {
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(need_add, add_blk, keep_blk)
+		out : compiler.pointer_sized = std.pointers.load(res_cell)
+		_ : _ = std.return(out)
+	}
+
+	// Emits a 64-byte `Elf64_Ehdr` with placeholder zero `e_shoff`, `e_shnum`, and `e_shstrndx`.
+	emit_ehdr : (file: compiler.section, entry_vaddr: compiler.pointer_sized, phnum: compiler.pointer_sized) -> void = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		%56 : compiler.pointer_sized = 56
+		%64 : compiler.pointer_sized = 64
+		b_mag0 : compiler.byte = 0x7F
+		b_mag1 : compiler.byte = 0x45
+		b_mag2 : compiler.byte = 0x4C
+		b_mag3 : compiler.byte = 0x46
+		b_class64 : compiler.byte = 2
+		b_ver1 : compiler.byte = 1
+		b_zero : compiler.byte = 0
+		nothing : void = void()
+		is_be : machine.u1 = std.integer.is_not_equal(machine.byte_order, zero)
+		be_data : block = {
+			v : compiler.byte = 2
+			_ : _ = std.block_result(v)
+		}
+		le_data : block = {
+			v : compiler.byte = 1
+			_ : _ = std.block_result(v)
+		}
+		b_data : compiler.byte = std.if(is_be, be_data, le_data)
+		b_osabi : compiler.byte = std.numbers.truncate(elf_osabi)
+		_ : compiler.byte = compiler.emit(file, b_mag0)
+		_ : compiler.byte = compiler.emit(file, b_mag1)
+		_ : compiler.byte = compiler.emit(file, b_mag2)
+		_ : compiler.byte = compiler.emit(file, b_mag3)
+		_ : compiler.byte = compiler.emit(file, b_class64)
+		_ : compiler.byte = compiler.emit(file, b_data)
+		_ : compiler.byte = compiler.emit(file, b_ver1)
+		_ : compiler.byte = compiler.emit(file, b_osabi)
+		// Remaining 8 bytes of `e_ident`: `EI_ABIVERSION` and 7 pad bytes.
+		pad8 : compiler.pointer_sized = 8
+		_ : compiler.pointer_sized = compiler.reserve(file, pad8)
+		_ : void = emit_u16(file, two)
+		_ : void = emit_u16(file, elf_machine)
+		_ : void = emit_u32(file, one)
+		_ : void = emit_u64(file, entry_vaddr)
+		_ : void = emit_u64(file, %64)
+		_ : void = emit_u64(file, zero)
+		_ : void = emit_u32(file, zero)
+		_ : void = emit_u16(file, %64)
+		_ : void = emit_u16(file, %56)
+		_ : void = emit_u16(file, phnum)
+		_ : void = emit_u16(file, %64)
+		_ : void = emit_u16(file, zero)
+		_ : void = emit_u16(file, zero)
+		_ : _ = std.return(nothing)
+	}
+
+	// Emits one 56-byte `Elf64_Phdr` entry.
+	emit_phdr : (file: compiler.section, p_type: compiler.pointer_sized, p_flags: compiler.pointer_sized, p_offset: compiler.pointer_sized, p_vaddr: compiler.pointer_sized, p_filesz: compiler.pointer_sized, p_memsz: compiler.pointer_sized, p_align: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		_ : void = emit_u32(file, p_type)
+		_ : void = emit_u32(file, p_flags)
+		_ : void = emit_u64(file, p_offset)
+		_ : void = emit_u64(file, p_vaddr)
+		_ : void = emit_u64(file, p_vaddr)
+		_ : void = emit_u64(file, p_filesz)
+		_ : void = emit_u64(file, p_memsz)
+		_ : void = emit_u64(file, p_align)
+		_ : _ = std.return(nothing)
+	}
+
+	// Emits the first 32 bytes of an `Elf64_Shdr` (`sh_name` through `sh_offset`).
+	emit_shdr_head : (file: compiler.section, sh_name: compiler.pointer_sized, sh_type: compiler.pointer_sized, sh_flags: compiler.pointer_sized, sh_addr: compiler.pointer_sized, sh_offset: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		_ : void = emit_u32(file, sh_name)
+		_ : void = emit_u32(file, sh_type)
+		_ : void = emit_u64(file, sh_flags)
+		_ : void = emit_u64(file, sh_addr)
+		_ : void = emit_u64(file, sh_offset)
+		_ : _ = std.return(nothing)
+	}
+
+	// Emits the last 32 bytes of an `Elf64_Shdr` (`sh_size` through `sh_entsize`).
+	emit_shdr_tail : (file: compiler.section, sh_size: compiler.pointer_sized, sh_link: compiler.pointer_sized, sh_info: compiler.pointer_sized, sh_align: compiler.pointer_sized, sh_entsize: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		_ : void = emit_u64(file, sh_size)
+		_ : void = emit_u32(file, sh_link)
+		_ : void = emit_u32(file, sh_info)
+		_ : void = emit_u64(file, sh_align)
+		_ : void = emit_u64(file, sh_entsize)
+		_ : _ = std.return(nothing)
+	}
+
+	// Emits one 16-byte `Elf64_Dyn` entry `(d_tag, d_val)`.
+	emit_dyn : (sec: compiler.section, tag: compiler.pointer_sized, value: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		_ : void = emit_u64(sec, tag)
+		_ : void = emit_u64(sec, value)
+		_ : _ = std.return(nothing)
+	}
+
+	// Emits one 24-byte undefined global function `Elf64_Sym` entry.
+	emit_undef_func_sym : (sec: compiler.section, name_off: compiler.pointer_sized) -> void = {
+		zero : compiler.pointer_sized = 0
+		st_info : compiler.byte = 0x12
+		st_other : compiler.byte = 0
+		nothing : void = void()
+		_ : void = emit_u32(sec, name_off)
+		_ : compiler.byte = compiler.emit(sec, st_info)
+		_ : compiler.byte = compiler.emit(sec, st_other)
+		_ : void = emit_u16(sec, zero)
+		_ : void = emit_u64(sec, zero)
+		_ : void = emit_u64(sec, zero)
+		_ : _ = std.return(nothing)
+	}
+
+	// Returns the 0-based import index matching `target`, or `import_count` if absent.
+	find_import_index : (imp_idx_sec: compiler.section, import_count: compiler.pointer_sized, target: compiler.entity) -> compiler.pointer_sized = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		eight : compiler.pointer_sized = 8
+		nothing : void = void()
+		word_ptr : type = compiler.pointer(compiler.pointer_sized)
+		idx_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		res_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(idx_cell, zero)
+		_ : compiler.pointer_sized = std.pointers.store(res_cell, import_count)
+		more : block = {
+			k : compiler.pointer_sized = std.pointers.load(idx_cell)
+			r : compiler.pointer_sized = std.pointers.load(res_cell)
+			in_bounds : machine.u1 = std.integer.is_less(k, import_count)
+			not_found : machine.u1 = std.integer.is_equal(r, import_count)
+			go : machine.u1 = std.logical_and(in_bounds, not_found)
+			_ : _ = std.block_result(go)
+		}
+		step : block = {
+			k : compiler.pointer_sized = std.pointers.load(idx_cell)
+			slot : compiler.pointer_sized = std.integer.multiply(k, eight)
+			sym_i : compiler.pointer_sized = read_u64_le(imp_idx_sec, slot)
+			sym : compiler.entity = compiler.symbols.at(sym_i)
+			matched : machine.u1 = std.integer.is_equal(sym, target)
+			hit_blk : block = {
+				_ : compiler.pointer_sized = std.pointers.store(res_cell, k)
+				_ : _ = std.block_result(nothing)
+			}
+			miss_blk : block = {
+				nk : compiler.pointer_sized = std.integer.add(k, one)
+				_ : compiler.pointer_sized = std.pointers.store(idx_cell, nk)
+				_ : _ = std.block_result(nothing)
+			}
+			_ : void = std.if(matched, hit_blk, miss_blk)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.while(more, step)
+		out : compiler.pointer_sized = std.pointers.load(res_cell)
+		_ : _ = std.return(out)
+	}
+
+	// Patches one unresolved import relocation inside `file` to point at its `.plt` stub.
+	patch_one_reloc : (file: compiler.section, rel_index: compiler.pointer_sized, imp_idx_sec: compiler.section, import_count: compiler.pointer_sized, plt_vaddr: compiler.pointer_sized, stub_size: compiler.pointer_sized, base_off: compiler.pointer_sized, base_vaddr: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		rel_off : compiler.pointer_sized = compiler.relocations.offset(rel_index)
+		rel_kind : compiler.pointer_sized = compiler.relocations.kind(rel_index)
+		rel_addend : compiler.pointer_sized = compiler.relocations.addend(rel_index)
+		rel_target : compiler.entity = compiler.relocations.target(rel_index)
+		imp_k : compiler.pointer_sized = find_import_index(imp_idx_sec, import_count, rel_target)
+		valid : machine.u1 = std.integer.is_less(imp_k, import_count)
+		do_patch : block = {
+			stub_delta : compiler.pointer_sized = std.integer.multiply(imp_k, stub_size)
+			stub_vaddr : compiler.pointer_sized = std.integer.add(plt_vaddr, stub_delta)
+			with_addend : compiler.pointer_sized = std.integer.add(stub_vaddr, rel_addend)
+			patch_file_off : compiler.pointer_sized = std.integer.add(base_off, rel_off)
+			patch_vaddr : compiler.pointer_sized = std.integer.add(base_vaddr, rel_off)
+			is_pc32 : machine.u1 = std.integer.is_equal(rel_kind, compiler.relocations.pc_relative_32)
+			pc32_blk : block = {
+				disp : compiler.pointer_sized = std.integer.subtract(with_addend, patch_vaddr)
+				_ : void = patch_u32(file, patch_file_off, disp)
+				_ : _ = std.block_result(nothing)
+			}
+			other_blk : block = {
+				is_abs32 : machine.u1 = std.integer.is_equal(rel_kind, compiler.relocations.absolute_32)
+				abs32_blk : block = {
+					_ : void = patch_u32(file, patch_file_off, with_addend)
+					_ : _ = std.block_result(nothing)
+				}
+				abs64_blk : block = {
+					_ : void = patch_u64(file, patch_file_off, with_addend)
+					_ : _ = std.block_result(nothing)
+				}
+				_ : void = std.if(is_abs32, abs32_blk, abs64_blk)
+				_ : _ = std.block_result(nothing)
+			}
+			_ : void = std.if(is_pc32, pc32_blk, other_blk)
+			_ : _ = std.block_result(nothing)
+		}
+		skip_patch : block = {
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(valid, do_patch, skip_patch)
+		_ : _ = std.return(nothing)
+	}
+}
+
+export compiler_impl : namespace = {
+	// Writes an ELF64 executable (dynamic when imports exist, freestanding otherwise) to `output_path` (`O-Format`, `O-Artifact`).
+	write_object : () -> compiler.pointer_sized = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		three : compiler.pointer_sized = 3
+		four : compiler.pointer_sized = 4
+		five : compiler.pointer_sized = 5
+		six : compiler.pointer_sized = 6
+		seven : compiler.pointer_sized = 7
+		eight : compiler.pointer_sized = 8
+		nine : compiler.pointer_sized = 9
+		ten : compiler.pointer_sized = 10
+		eleven : compiler.pointer_sized = 11
+		%16 : compiler.pointer_sized = 16
+		%24 : compiler.pointer_sized = 24
+		%30 : compiler.pointer_sized = 30
+		%32 : compiler.pointer_sized = 32
+		%40 : compiler.pointer_sized = 40
+		%56 : compiler.pointer_sized = 56
+		%60 : compiler.pointer_sized = 60
+		%62 : compiler.pointer_sized = 62
+		%64 : compiler.pointer_sized = 64
+		page : compiler.pointer_sized = 4096
+		base_vaddr : compiler.pointer_sized = 0x400000
+		plt_vaddr : compiler.pointer_sized = 0x480000
+		dyn_vaddr : compiler.pointer_sized = 0x4C0000
+		pt_gnu_stack : compiler.pointer_sized = 0x6474E551
+		b_zero : compiler.byte = 0
+		nothing : void = void()
+		word_ptr : type = compiler.pointer(compiler.pointer_sized)
+
+		// Collect placed section geometry and program entry point.
+		entry_sym : compiler.entity = compiler.symbols.entry()
+		entry_sec : compiler.section = compiler.symbols.section(entry_sym)
+		entry_sec_addr : compiler.pointer_sized = compiler.sections.address(entry_sec)
+		entry_off : compiler.pointer_sized = compiler.symbols.offset(entry_sym)
+		entry_vaddr : compiler.pointer_sized = std.integer.add(entry_sec_addr, entry_off)
+
+		text_vaddr : compiler.pointer_sized = compiler.sections.address(object.code)
+		text_size : compiler.pointer_sized = compiler.sections.size(object.code)
+		ro_vaddr : compiler.pointer_sized = compiler.sections.address(object.read_only)
+		ro_size : compiler.pointer_sized = compiler.sections.size(object.read_only)
+		data_vaddr : compiler.pointer_sized = compiler.sections.address(object.data)
+		data_size : compiler.pointer_sized = compiler.sections.size(object.data)
+		zero_vaddr : compiler.pointer_sized = compiler.sections.address(object.zero)
+		zero_size : compiler.pointer_sized = compiler.sections.size(object.zero)
+
+		has_ro : machine.u1 = std.integer.is_greater(ro_size, zero)
+		has_data : machine.u1 = std.integer.is_greater(data_size, zero)
+		has_zero : machine.u1 = std.integer.is_greater(zero_size, zero)
+		has_rw : machine.u1 = std.logical_or(has_data, has_zero)
+
+		// Compute unified RW segment virtual address and memory size covering `.data` and `.bss`.
+		rw_vaddr_data : block = { _ : _ = std.block_result(data_vaddr) ; }
+		rw_vaddr_zero : block = { _ : _ = std.block_result(zero_vaddr) ; }
+		rw_vaddr : compiler.pointer_sized = std.if(has_data, rw_vaddr_data, rw_vaddr_zero)
+
+		rw_memsz_with_data : block = {
+			both_blk : block = {
+				zero_end : compiler.pointer_sized = std.integer.add(zero_vaddr, zero_size)
+				span : compiler.pointer_sized = std.integer.subtract(zero_end, data_vaddr)
+				_ : _ = std.block_result(span)
+			}
+			only_data_blk : block = { _ : _ = std.block_result(data_size) ; }
+			sz : compiler.pointer_sized = std.if(has_zero, both_blk, only_data_blk)
+			_ : _ = std.block_result(sz)
+		}
+		rw_memsz_only_zero : block = { _ : _ = std.block_result(zero_size) ; }
+		rw_memsz : compiler.pointer_sized = std.if(has_data, rw_memsz_with_data, rw_memsz_only_zero)
+
+		// Create scratch sections for dynamic tables and symbol indices.
+		n_file : compiler.byte_pointer = "elf"
+		n_imp : compiler.byte_pointer = "elf_imp"
+		n_lib : compiler.byte_pointer = "elf_lib"
+		n_sname : compiler.byte_pointer = "elf_sname"
+		n_scr : compiler.byte_pointer = "elf_scr"
+		n_interp : compiler.byte_pointer = "elf_interp"
+		n_dynstr : compiler.byte_pointer = "elf_dynstr"
+		n_dynsym : compiler.byte_pointer = "elf_dynsym"
+		n_hash : compiler.byte_pointer = "elf_hash"
+		n_rela : compiler.byte_pointer = "elf_rela"
+		n_plt : compiler.byte_pointer = "elf_plt"
+		n_dyn : compiler.byte_pointer = "elf_dyn"
+		n_shstr : compiler.byte_pointer = "elf_shstr"
+
+		file : compiler.section = compiler.sections.make(n_file, zero, one)
+		imp_idx_sec : compiler.section = compiler.sections.make(n_imp, zero, one)
+		lib_offs_sec : compiler.section = compiler.sections.make(n_lib, zero, one)
+		sym_name_offs_sec : compiler.section = compiler.sections.make(n_sname, zero, one)
+		scratch_sec : compiler.section = compiler.sections.make(n_scr, zero, one)
+		interp_sec : compiler.section = compiler.sections.make(n_interp, zero, one)
+		dynstr_sec : compiler.section = compiler.sections.make(n_dynstr, zero, one)
+		dynsym_sec : compiler.section = compiler.sections.make(n_dynsym, zero, one)
+		hash_sec : compiler.section = compiler.sections.make(n_hash, zero, one)
+		rela_sec : compiler.section = compiler.sections.make(n_rela, zero, one)
+		plt_sec : compiler.section = compiler.sections.make(n_plt, zero, one)
+		dyn_sec : compiler.section = compiler.sections.make(n_dyn, zero, one)
+		shstr_sec : compiler.section = compiler.sections.make(n_shstr, zero, one)
+
+		// Scan placed symbols for dynamic library imports.
+		_ : compiler.byte = compiler.emit(dynstr_sec, b_zero)
+		sym_total : compiler.pointer_sized = compiler.symbols.count()
+		sym_i_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		imp_count_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(sym_i_cell, zero)
+		_ : compiler.pointer_sized = std.pointers.store(imp_count_cell, zero)
+		more_sym : block = {
+			si : compiler.pointer_sized = std.pointers.load(sym_i_cell)
+			go : machine.u1 = std.integer.is_less(si, sym_total)
+			_ : _ = std.block_result(go)
+		}
+		step_sym : block = {
+			si : compiler.pointer_sized = std.pointers.load(sym_i_cell)
+			sym : compiler.entity = compiler.symbols.at(si)
+			imp_flag : compiler.pointer_sized = compiler.symbols.is_imported(sym)
+			is_imp : machine.u1 = std.integer.is_not_equal(imp_flag, zero)
+			rec_blk : block = {
+				_ : void = elf_writer.emit_u64_le(imp_idx_sec, si)
+				lib_path : compiler.byte_pointer = compiler.symbols.library_path(sym)
+				_ : compiler.pointer_sized = elf_writer.intern_library(dynstr_sec, lib_offs_sec, scratch_sec, lib_path)
+				sym_name : compiler.byte_pointer = compiler.symbols.name(sym)
+				name_off : compiler.pointer_sized = elf_writer.emit_cstr(dynstr_sec, sym_name)
+				_ : void = elf_writer.emit_u64_le(sym_name_offs_sec, name_off)
+				cur_imp : compiler.pointer_sized = std.pointers.load(imp_count_cell)
+				next_imp : compiler.pointer_sized = std.integer.add(cur_imp, one)
+				_ : compiler.pointer_sized = std.pointers.store(imp_count_cell, next_imp)
+				_ : _ = std.block_result(nothing)
+			}
+			skip_blk : block = { _ : _ = std.block_result(nothing) ; }
+			_ : void = std.if(is_imp, rec_blk, skip_blk)
+			next_si : compiler.pointer_sized = std.integer.add(si, one)
+			_ : compiler.pointer_sized = std.pointers.store(sym_i_cell, next_si)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.while(more_sym, step_sym)
+
+		import_count : compiler.pointer_sized = std.pointers.load(imp_count_cell)
+		is_dynamic : machine.u1 = std.integer.is_greater(import_count, zero)
+		lib_bytes : compiler.pointer_sized = compiler.sections.size(lib_offs_sec)
+		lib_count : compiler.pointer_sized = std.integer.divide(lib_bytes, eight)
+		stub_size : alias = compiler_impl.import_stub_size
+
+		// Count program headers: base LOADs + GNU_STACK + optional RO/RW LOADs + dynamic headers.
+		ro_add_y : block = { _ : _ = std.block_result(one) ; }
+		ro_add_n : block = { _ : _ = std.block_result(zero) ; }
+		ro_ph : compiler.pointer_sized = std.if(has_ro, ro_add_y, ro_add_n)
+		rw_add_y : block = { _ : _ = std.block_result(one) ; }
+		rw_add_n : block = { _ : _ = std.block_result(zero) ; }
+		rw_ph : compiler.pointer_sized = std.if(has_rw, rw_add_y, rw_add_n)
+		dyn_ph_y : block = {
+			five_v : compiler.pointer_sized = 5
+			_ : _ = std.block_result(five_v)
+		}
+		dyn_ph_n : block = { _ : _ = std.block_result(zero) ; }
+		dyn_ph : compiler.pointer_sized = std.if(is_dynamic, dyn_ph_y, dyn_ph_n)
+		ph_base : compiler.pointer_sized = std.integer.add(three, ro_ph)
+		ph_base2 : compiler.pointer_sized = std.integer.add(ph_base, rw_ph)
+		phnum : compiler.pointer_sized = std.integer.add(ph_base2, dyn_ph)
+		phtab_size : compiler.pointer_sized = std.integer.multiply(phnum, %56)
+		after_phdrs : compiler.pointer_sized = std.integer.add(%64, phtab_size)
+
+		// Populate `.interp`, `.hash`, `.dynsym`, `.plt`, `.dynamic`, `.rela.dyn` when dynamic.
+		interp_off_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		interp_sz_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		hash_off_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		dynsym_off_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		dynstr_off_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		rela_off_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		meta_end_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		got_vaddr_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		got_sz_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(interp_off_cell, zero)
+		_ : compiler.pointer_sized = std.pointers.store(interp_sz_cell, zero)
+		_ : compiler.pointer_sized = std.pointers.store(hash_off_cell, zero)
+		_ : compiler.pointer_sized = std.pointers.store(dynsym_off_cell, zero)
+		_ : compiler.pointer_sized = std.pointers.store(dynstr_off_cell, zero)
+		_ : compiler.pointer_sized = std.pointers.store(rela_off_cell, zero)
+		_ : compiler.pointer_sized = std.pointers.store(meta_end_cell, after_phdrs)
+		_ : compiler.pointer_sized = std.pointers.store(got_vaddr_cell, zero)
+		_ : compiler.pointer_sized = std.pointers.store(got_sz_cell, zero)
+
+		build_dyn : block = {
+			_ : compiler.pointer_sized = elf_writer.emit_cstr(interp_sec, elf_interpreter)
+			interp_sz : compiler.pointer_sized = compiler.sections.size(interp_sec)
+
+			// Build SysV `.hash` with 1 bucket and `import_count + 1` chain entries.
+			nchain : compiler.pointer_sized = std.integer.add(import_count, one)
+			_ : void = elf_writer.emit_u32(hash_sec, one)
+			_ : void = elf_writer.emit_u32(hash_sec, nchain)
+			_ : void = elf_writer.emit_u32(hash_sec, one)
+			_ : void = elf_writer.emit_u32(hash_sec, zero)
+			hc_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(hc_cell, one)
+			more_hc : block = {
+				j : compiler.pointer_sized = std.pointers.load(hc_cell)
+				go : machine.u1 = std.integer.is_less_equal(j, import_count)
+				_ : _ = std.block_result(go)
+			}
+			step_hc : block = {
+				j : compiler.pointer_sized = std.pointers.load(hc_cell)
+				has_next : machine.u1 = std.integer.is_less(j, import_count)
+				nx_y : block = {
+					nj : compiler.pointer_sized = std.integer.add(j, one)
+					_ : _ = std.block_result(nj)
+				}
+				nx_n : block = { _ : _ = std.block_result(zero) ; }
+				chain_val : compiler.pointer_sized = std.if(has_next, nx_y, nx_n)
+				_ : void = elf_writer.emit_u32(hash_sec, chain_val)
+				nj2 : compiler.pointer_sized = std.integer.add(j, one)
+				_ : compiler.pointer_sized = std.pointers.store(hc_cell, nj2)
+				_ : _ = std.block_result(nothing)
+			}
+			_ : void = std.while(more_hc, step_hc)
+
+			// Build `.dynsym` (NULL symbol + `import_count` undefined global functions).
+			_ : compiler.pointer_sized = compiler.reserve(dynsym_sec, %24)
+			ds_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(ds_cell, zero)
+			more_ds : block = {
+				k : compiler.pointer_sized = std.pointers.load(ds_cell)
+				go : machine.u1 = std.integer.is_less(k, import_count)
+				_ : _ = std.block_result(go)
+			}
+			step_ds : block = {
+				k : compiler.pointer_sized = std.pointers.load(ds_cell)
+				slot : compiler.pointer_sized = std.integer.multiply(k, eight)
+				noff : compiler.pointer_sized = elf_writer.read_u64_le(sym_name_offs_sec, slot)
+				_ : void = elf_writer.emit_undef_func_sym(dynsym_sec, noff)
+				nk : compiler.pointer_sized = std.integer.add(k, one)
+				_ : compiler.pointer_sized = std.pointers.store(ds_cell, nk)
+				_ : _ = std.block_result(nothing)
+			}
+			_ : void = std.while(more_ds, step_ds)
+
+			// Compute offsets inside page 0 for `.interp`, `.hash`, `.dynsym`, `.dynstr`, `.rela.dyn`.
+			after_interp : compiler.pointer_sized = std.integer.add(after_phdrs, interp_sz)
+			hash_off : compiler.pointer_sized = elf_writer.align_up(after_interp, eight)
+			hash_sz : compiler.pointer_sized = compiler.sections.size(hash_sec)
+			after_hash : compiler.pointer_sized = std.integer.add(hash_off, hash_sz)
+			dynsym_off : compiler.pointer_sized = elf_writer.align_up(after_hash, eight)
+			dynsym_sz : compiler.pointer_sized = compiler.sections.size(dynsym_sec)
+			after_dynsym : compiler.pointer_sized = std.integer.add(dynsym_off, dynsym_sz)
+			dynstr_sz : compiler.pointer_sized = compiler.sections.size(dynstr_sec)
+			after_dynstr : compiler.pointer_sized = std.integer.add(after_dynsym, dynstr_sz)
+			rela_off : compiler.pointer_sized = elf_writer.align_up(after_dynstr, eight)
+			rela_sz : compiler.pointer_sized = std.integer.multiply(import_count, %24)
+			meta_end : compiler.pointer_sized = std.integer.add(rela_off, rela_sz)
+
+			// Build `.dynamic` entries (`lib_count` DT_NEEDED + 10 fixed entries) and place `.got` right after it.
+			hash_vaddr : compiler.pointer_sized = std.integer.add(base_vaddr, hash_off)
+			dynsym_vaddr : compiler.pointer_sized = std.integer.add(base_vaddr, dynsym_off)
+			dynstr_vaddr : compiler.pointer_sized = std.integer.add(base_vaddr, after_dynsym)
+			rela_vaddr : compiler.pointer_sized = std.integer.add(base_vaddr, rela_off)
+
+			li_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(li_cell, zero)
+			more_li : block = {
+				k : compiler.pointer_sized = std.pointers.load(li_cell)
+				go : machine.u1 = std.integer.is_less(k, lib_count)
+				_ : _ = std.block_result(go)
+			}
+			step_li : block = {
+				k : compiler.pointer_sized = std.pointers.load(li_cell)
+				slot : compiler.pointer_sized = std.integer.multiply(k, eight)
+				loff : compiler.pointer_sized = elf_writer.read_u64_le(lib_offs_sec, slot)
+				_ : void = elf_writer.emit_dyn(dyn_sec, one, loff)
+				nk : compiler.pointer_sized = std.integer.add(k, one)
+				_ : compiler.pointer_sized = std.pointers.store(li_cell, nk)
+				_ : _ = std.block_result(nothing)
+			}
+			_ : void = std.while(more_li, step_li)
+			_ : void = elf_writer.emit_dyn(dyn_sec, four, hash_vaddr)
+			_ : void = elf_writer.emit_dyn(dyn_sec, five, dynstr_vaddr)
+			_ : void = elf_writer.emit_dyn(dyn_sec, six, dynsym_vaddr)
+			_ : void = elf_writer.emit_dyn(dyn_sec, ten, dynstr_sz)
+			_ : void = elf_writer.emit_dyn(dyn_sec, eleven, %24)
+			_ : void = elf_writer.emit_dyn(dyn_sec, seven, rela_vaddr)
+			_ : void = elf_writer.emit_dyn(dyn_sec, eight, rela_sz)
+			_ : void = elf_writer.emit_dyn(dyn_sec, nine, %24)
+			_ : void = elf_writer.emit_dyn(dyn_sec, %30, eight)
+			_ : void = elf_writer.emit_dyn(dyn_sec, zero, zero)
+
+			dyn_sz : compiler.pointer_sized = compiler.sections.size(dyn_sec)
+			got_vaddr : compiler.pointer_sized = std.integer.add(dyn_vaddr, dyn_sz)
+			got_sz : compiler.pointer_sized = std.integer.multiply(import_count, eight)
+
+			// Build `.plt` via `compiler_impl.emit_import_stub` and `.rela.dyn` with `elf_reloc_glob_dat`.
+			pk_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(pk_cell, zero)
+			more_pk : block = {
+				k : compiler.pointer_sized = std.pointers.load(pk_cell)
+				go : machine.u1 = std.integer.is_less(k, import_count)
+				_ : _ = std.block_result(go)
+			}
+			step_pk : block = {
+				k : compiler.pointer_sized = std.pointers.load(pk_cell)
+				stub_delta : compiler.pointer_sized = std.integer.multiply(k, stub_size)
+				stub_addr : compiler.pointer_sized = std.integer.add(plt_vaddr, stub_delta)
+				got_delta : compiler.pointer_sized = std.integer.multiply(k, eight)
+				slot_addr : compiler.pointer_sized = std.integer.add(got_vaddr, got_delta)
+				_ : compiler.pointer_sized = compiler_impl.emit_import_stub(plt_sec, stub_addr, slot_addr)
+				sym_idx : compiler.pointer_sized = std.integer.add(k, one)
+				hi_info : compiler.pointer_sized = std.shift_left(sym_idx, %32)
+				r_info : compiler.pointer_sized = std.bitwise_or(hi_info, elf_reloc_glob_dat)
+				_ : void = elf_writer.emit_u64(rela_sec, slot_addr)
+				_ : void = elf_writer.emit_u64(rela_sec, r_info)
+				_ : void = elf_writer.emit_u64(rela_sec, zero)
+				nk : compiler.pointer_sized = std.integer.add(k, one)
+				_ : compiler.pointer_sized = std.pointers.store(pk_cell, nk)
+				_ : _ = std.block_result(nothing)
+			}
+			_ : void = std.while(more_pk, step_pk)
+
+			_ : compiler.pointer_sized = std.pointers.store(interp_off_cell, after_phdrs)
+			_ : compiler.pointer_sized = std.pointers.store(interp_sz_cell, interp_sz)
+			_ : compiler.pointer_sized = std.pointers.store(hash_off_cell, hash_off)
+			_ : compiler.pointer_sized = std.pointers.store(dynsym_off_cell, dynsym_off)
+			_ : compiler.pointer_sized = std.pointers.store(dynstr_off_cell, after_dynsym)
+			_ : compiler.pointer_sized = std.pointers.store(rela_off_cell, rela_off)
+			_ : compiler.pointer_sized = std.pointers.store(meta_end_cell, meta_end)
+			_ : compiler.pointer_sized = std.pointers.store(got_vaddr_cell, got_vaddr)
+			_ : compiler.pointer_sized = std.pointers.store(got_sz_cell, got_sz)
+			_ : _ = std.block_result(nothing)
+		}
+		skip_dyn : block = { _ : _ = std.block_result(nothing) ; }
+		_ : void = std.if(is_dynamic, build_dyn, skip_dyn)
+
+		// Compute page-aligned file offsets for every `PT_LOAD` segment.
+		meta_end : compiler.pointer_sized = std.pointers.load(meta_end_cell)
+		plt_sz : compiler.pointer_sized = compiler.sections.size(plt_sec)
+		dyn_sz : compiler.pointer_sized = compiler.sections.size(dyn_sec)
+		got_sz : compiler.pointer_sized = std.pointers.load(got_sz_cell)
+		dyn_seg_sz : compiler.pointer_sized = std.integer.add(dyn_sz, got_sz)
+
+		plt_off_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		dyn_off_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		text_off_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		ro_off_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		rw_off_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		cursor_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		first_page : compiler.pointer_sized = elf_writer.align_up(meta_end, page)
+		_ : compiler.pointer_sized = std.pointers.store(cursor_cell, first_page)
+		_ : compiler.pointer_sized = std.pointers.store(plt_off_cell, zero)
+		_ : compiler.pointer_sized = std.pointers.store(dyn_off_cell, zero)
+
+		place_dyn_files : block = {
+			c0 : compiler.pointer_sized = std.pointers.load(cursor_cell)
+			_ : compiler.pointer_sized = std.pointers.store(plt_off_cell, c0)
+			c1_raw : compiler.pointer_sized = std.integer.add(c0, plt_sz)
+			c1 : compiler.pointer_sized = elf_writer.align_up(c1_raw, page)
+			_ : compiler.pointer_sized = std.pointers.store(dyn_off_cell, c1)
+			c2_raw : compiler.pointer_sized = std.integer.add(c1, dyn_seg_sz)
+			c2 : compiler.pointer_sized = elf_writer.align_up(c2_raw, page)
+			_ : compiler.pointer_sized = std.pointers.store(cursor_cell, c2)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(is_dynamic, place_dyn_files, skip_dyn)
+
+		text_off : compiler.pointer_sized = std.pointers.load(cursor_cell)
+		_ : compiler.pointer_sized = std.pointers.store(text_off_cell, text_off)
+		after_text_raw : compiler.pointer_sized = std.integer.add(text_off, text_size)
+		after_text : compiler.pointer_sized = elf_writer.align_up(after_text_raw, page)
+		_ : compiler.pointer_sized = std.pointers.store(cursor_cell, after_text)
+
+		place_ro_file : block = {
+			c : compiler.pointer_sized = std.pointers.load(cursor_cell)
+			_ : compiler.pointer_sized = std.pointers.store(ro_off_cell, c)
+			raw_end : compiler.pointer_sized = std.integer.add(c, ro_size)
+			aligned_end : compiler.pointer_sized = elf_writer.align_up(raw_end, page)
+			_ : compiler.pointer_sized = std.pointers.store(cursor_cell, aligned_end)
+			_ : _ = std.block_result(nothing)
+		}
+		skip_ro_file : block = {
+			_ : compiler.pointer_sized = std.pointers.store(ro_off_cell, zero)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(has_ro, place_ro_file, skip_ro_file)
+
+		rw_off : compiler.pointer_sized = std.pointers.load(cursor_cell)
+		_ : compiler.pointer_sized = std.pointers.store(rw_off_cell, rw_off)
+
+		plt_off : compiler.pointer_sized = std.pointers.load(plt_off_cell)
+		dyn_off : compiler.pointer_sized = std.pointers.load(dyn_off_cell)
+		ro_off : compiler.pointer_sized = std.pointers.load(ro_off_cell)
+		interp_off : compiler.pointer_sized = std.pointers.load(interp_off_cell)
+		interp_sz : compiler.pointer_sized = std.pointers.load(interp_sz_cell)
+		hash_off : compiler.pointer_sized = std.pointers.load(hash_off_cell)
+		dynsym_off : compiler.pointer_sized = std.pointers.load(dynsym_off_cell)
+		dynstr_off : compiler.pointer_sized = std.pointers.load(dynstr_off_cell)
+		rela_off : compiler.pointer_sized = std.pointers.load(rela_off_cell)
+		got_vaddr : compiler.pointer_sized = std.pointers.load(got_vaddr_cell)
+
+		// Emit ELF64 header and program headers in specification order.
+		_ : void = elf_writer.emit_ehdr(file, entry_vaddr, phnum)
+
+		emit_pre_phdrs : block = {
+			phdr_vaddr : compiler.pointer_sized = std.integer.add(base_vaddr, %64)
+			interp_vaddr : compiler.pointer_sized = std.integer.add(base_vaddr, interp_off)
+			_ : void = elf_writer.emit_phdr(file, six, four, %64, phdr_vaddr, phtab_size, phtab_size, eight)
+			_ : void = elf_writer.emit_phdr(file, three, four, interp_off, interp_vaddr, interp_sz, interp_sz, one)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(is_dynamic, emit_pre_phdrs, skip_dyn)
+
+		// PT_LOAD for ELF headers and read-only dynamic tables at `base_vaddr`.
+		_ : void = elf_writer.emit_phdr(file, one, four, zero, base_vaddr, meta_end, meta_end, page)
+
+		emit_dyn_loads : block = {
+			_ : void = elf_writer.emit_phdr(file, one, five, plt_off, plt_vaddr, plt_sz, plt_sz, page)
+			_ : void = elf_writer.emit_phdr(file, one, six, dyn_off, dyn_vaddr, dyn_seg_sz, dyn_seg_sz, page)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(is_dynamic, emit_dyn_loads, skip_dyn)
+
+		// PT_LOAD for `.text`, optional `.rodata`, and optional `.data`/`.bss`.
+		_ : void = elf_writer.emit_phdr(file, one, five, text_off, text_vaddr, text_size, text_size, page)
+		emit_ro_phdr : block = {
+			_ : void = elf_writer.emit_phdr(file, one, four, ro_off, ro_vaddr, ro_size, ro_size, page)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(has_ro, emit_ro_phdr, skip_dyn)
+		emit_rw_phdr : block = {
+			_ : void = elf_writer.emit_phdr(file, one, six, rw_off, rw_vaddr, data_size, rw_memsz, page)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(has_rw, emit_rw_phdr, skip_dyn)
+
+		emit_post_phdrs : block = {
+			_ : void = elf_writer.emit_phdr(file, two, six, dyn_off, dyn_vaddr, dyn_sz, dyn_sz, eight)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(is_dynamic, emit_post_phdrs, skip_dyn)
+		_ : void = elf_writer.emit_phdr(file, pt_gnu_stack, six, zero, zero, zero, zero, %16)
+
+		// Copy page 0 dynamic tables, `.plt`, and `.dynamic` + `.got` when dynamic.
+		copy_dyn_data : block = {
+			_ : void = elf_writer.pad_to(file, interp_off)
+			_ : compiler.section = compiler.sections.copy(file, interp_sec)
+			_ : void = elf_writer.pad_to(file, hash_off)
+			_ : compiler.section = compiler.sections.copy(file, hash_sec)
+			_ : void = elf_writer.pad_to(file, dynsym_off)
+			_ : compiler.section = compiler.sections.copy(file, dynsym_sec)
+			_ : void = elf_writer.pad_to(file, dynstr_off)
+			_ : compiler.section = compiler.sections.copy(file, dynstr_sec)
+			_ : void = elf_writer.pad_to(file, rela_off)
+			_ : compiler.section = compiler.sections.copy(file, rela_sec)
+			_ : void = elf_writer.pad_to(file, plt_off)
+			_ : compiler.section = compiler.sections.copy(file, plt_sec)
+			_ : void = elf_writer.pad_to(file, dyn_off)
+			_ : compiler.section = compiler.sections.copy(file, dyn_sec)
+			_ : compiler.pointer_sized = compiler.reserve(file, got_sz)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(is_dynamic, copy_dyn_data, skip_dyn)
+
+		// Copy `.text`, optional `.rodata`, and optional `.data` at their page-aligned file offsets.
+		_ : void = elf_writer.pad_to(file, text_off)
+		_ : compiler.section = compiler.sections.copy(file, object.code)
+
+		copy_ro_data : block = {
+			_ : void = elf_writer.pad_to(file, ro_off)
+			_ : compiler.section = compiler.sections.copy(file, object.read_only)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(has_ro, copy_ro_data, skip_dyn)
+
+		copy_rw_data : block = {
+			_ : void = elf_writer.pad_to(file, rw_off)
+			_ : compiler.section = compiler.sections.copy(file, object.data)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(has_data, copy_rw_data, skip_dyn)
+
+		// Patch unresolved import relocations against the `.plt` stubs.
+		patch_all_relocs : block = {
+			rel_total : compiler.pointer_sized = compiler.relocations.count()
+			ri_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(ri_cell, zero)
+			more_rel : block = {
+				ri : compiler.pointer_sized = std.pointers.load(ri_cell)
+				go : machine.u1 = std.integer.is_less(ri, rel_total)
+				_ : _ = std.block_result(go)
+			}
+			step_rel : block = {
+				ri : compiler.pointer_sized = std.pointers.load(ri_cell)
+				rsec : compiler.section = compiler.relocations.section(ri)
+				in_code : machine.u1 = std.integer.is_equal(rsec, object.code)
+				in_ro : machine.u1 = std.integer.is_equal(rsec, object.read_only)
+				code_blk : block = {
+					_ : void = elf_writer.patch_one_reloc(file, ri, imp_idx_sec, import_count, plt_vaddr, stub_size, text_off, text_vaddr)
+					_ : _ = std.block_result(nothing)
+				}
+				non_code_blk : block = {
+					ro_blk : block = {
+						_ : void = elf_writer.patch_one_reloc(file, ri, imp_idx_sec, import_count, plt_vaddr, stub_size, ro_off, ro_vaddr)
+						_ : _ = std.block_result(nothing)
+					}
+					data_blk : block = {
+						_ : void = elf_writer.patch_one_reloc(file, ri, imp_idx_sec, import_count, plt_vaddr, stub_size, rw_off, data_vaddr)
+						_ : _ = std.block_result(nothing)
+					}
+					_ : void = std.if(in_ro, ro_blk, data_blk)
+					_ : _ = std.block_result(nothing)
+				}
+				_ : void = std.if(in_code, code_blk, non_code_blk)
+				nri : compiler.pointer_sized = std.integer.add(ri, one)
+				_ : compiler.pointer_sized = std.pointers.store(ri_cell, nri)
+				_ : _ = std.block_result(nothing)
+			}
+			_ : void = std.while(more_rel, step_rel)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(is_dynamic, patch_all_relocs, skip_dyn)
+
+		// Build `.shstrtab` and append it plus the aligned ELF64 section header table.
+		_ : compiler.byte = compiler.emit(shstr_sec, b_zero)
+		s_interp : compiler.byte_pointer = ".interp"
+		s_hash : compiler.byte_pointer = ".hash"
+		s_dynsym : compiler.byte_pointer = ".dynsym"
+		s_dynstr : compiler.byte_pointer = ".dynstr"
+		s_rela : compiler.byte_pointer = ".rela.dyn"
+		s_plt : compiler.byte_pointer = ".plt"
+		s_dynamic : compiler.byte_pointer = ".dynamic"
+		s_got : compiler.byte_pointer = ".got"
+		s_text : compiler.byte_pointer = ".text"
+		s_rodata : compiler.byte_pointer = ".rodata"
+		s_data : compiler.byte_pointer = ".data"
+		s_bss : compiler.byte_pointer = ".bss"
+		s_shstrtab : compiler.byte_pointer = ".shstrtab"
+
+		nm_interp : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_interp)
+		nm_hash : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_hash)
+		nm_dynsym : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_dynsym)
+		nm_dynstr : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_dynstr)
+		nm_rela : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_rela)
+		nm_plt : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_plt)
+		nm_dynamic : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_dynamic)
+		nm_got : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_got)
+		nm_text : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_text)
+		nm_rodata : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_rodata)
+		nm_data : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_data)
+		nm_bss : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_bss)
+		nm_shstrtab : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_shstrtab)
+
+		shstr_off : compiler.pointer_sized = compiler.sections.size(file)
+		shstr_sz : compiler.pointer_sized = compiler.sections.size(shstr_sec)
+		_ : compiler.section = compiler.sections.copy(file, shstr_sec)
+
+		after_shstr : compiler.pointer_sized = compiler.sections.size(file)
+		shoff : compiler.pointer_sized = elf_writer.align_up(after_shstr, eight)
+		_ : void = elf_writer.pad_to(file, shoff)
+
+		sh_count_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(sh_count_cell, one)
+
+		// Section 0: SHT_NULL.
+		_ : void = elf_writer.emit_shdr_head(file, zero, zero, zero, zero, zero)
+		_ : void = elf_writer.emit_shdr_tail(file, zero, zero, zero, zero, zero)
+
+		// Sections 1..8 (dynamic only): `.interp`, `.hash`, `.dynsym`, `.dynstr`, `.rela.dyn`, `.plt`, `.dynamic`, `.got`.
+		emit_dyn_shdrs : block = {
+			interp_vaddr : compiler.pointer_sized = std.integer.add(base_vaddr, interp_off)
+			hash_vaddr : compiler.pointer_sized = std.integer.add(base_vaddr, hash_off)
+			dynsym_vaddr : compiler.pointer_sized = std.integer.add(base_vaddr, dynsym_off)
+			dynstr_vaddr : compiler.pointer_sized = std.integer.add(base_vaddr, dynstr_off)
+			rela_vaddr : compiler.pointer_sized = std.integer.add(base_vaddr, rela_off)
+			hash_sz : compiler.pointer_sized = compiler.sections.size(hash_sec)
+			dynsym_sz : compiler.pointer_sized = compiler.sections.size(dynsym_sec)
+			dynstr_sz : compiler.pointer_sized = compiler.sections.size(dynstr_sec)
+			rela_sz : compiler.pointer_sized = compiler.sections.size(rela_sec)
+			got_off : compiler.pointer_sized = std.integer.add(dyn_off, dyn_sz)
+
+			_ : void = elf_writer.emit_shdr_head(file, nm_interp, one, two, interp_vaddr, interp_off)
+			_ : void = elf_writer.emit_shdr_tail(file, interp_sz, zero, zero, one, zero)
+
+			_ : void = elf_writer.emit_shdr_head(file, nm_hash, five, two, hash_vaddr, hash_off)
+			_ : void = elf_writer.emit_shdr_tail(file, hash_sz, three, zero, eight, four)
+
+			_ : void = elf_writer.emit_shdr_head(file, nm_dynsym, eleven, two, dynsym_vaddr, dynsym_off)
+			_ : void = elf_writer.emit_shdr_tail(file, dynsym_sz, four, one, eight, %24)
+
+			_ : void = elf_writer.emit_shdr_head(file, nm_dynstr, three, two, dynstr_vaddr, dynstr_off)
+			_ : void = elf_writer.emit_shdr_tail(file, dynstr_sz, zero, zero, one, zero)
+
+			_ : void = elf_writer.emit_shdr_head(file, nm_rela, four, two, rela_vaddr, rela_off)
+			_ : void = elf_writer.emit_shdr_tail(file, rela_sz, three, zero, eight, %24)
+
+			_ : void = elf_writer.emit_shdr_head(file, nm_plt, one, six, plt_vaddr, plt_off)
+			_ : void = elf_writer.emit_shdr_tail(file, plt_sz, zero, zero, %16, stub_size)
+
+			_ : void = elf_writer.emit_shdr_head(file, nm_dynamic, six, three, dyn_vaddr, dyn_off)
+			_ : void = elf_writer.emit_shdr_tail(file, dyn_sz, four, zero, eight, %16)
+
+			_ : void = elf_writer.emit_shdr_head(file, nm_got, one, three, got_vaddr, got_off)
+			_ : void = elf_writer.emit_shdr_tail(file, got_sz, zero, zero, eight, eight)
+
+			c : compiler.pointer_sized = std.pointers.load(sh_count_cell)
+			nc : compiler.pointer_sized = std.integer.add(c, eight)
+			_ : compiler.pointer_sized = std.pointers.store(sh_count_cell, nc)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(is_dynamic, emit_dyn_shdrs, skip_dyn)
+
+		// `.text` section header.
+		_ : void = elf_writer.emit_shdr_head(file, nm_text, one, six, text_vaddr, text_off)
+		_ : void = elf_writer.emit_shdr_tail(file, text_size, zero, zero, %16, zero)
+		c_after_text : compiler.pointer_sized = std.pointers.load(sh_count_cell)
+		c_after_text2 : compiler.pointer_sized = std.integer.add(c_after_text, one)
+		_ : compiler.pointer_sized = std.pointers.store(sh_count_cell, c_after_text2)
+
+		// Optional `.rodata`, `.data`, `.bss` section headers.
+		emit_ro_shdr : block = {
+			_ : void = elf_writer.emit_shdr_head(file, nm_rodata, one, two, ro_vaddr, ro_off)
+			_ : void = elf_writer.emit_shdr_tail(file, ro_size, zero, zero, %16, zero)
+			c : compiler.pointer_sized = std.pointers.load(sh_count_cell)
+			nc : compiler.pointer_sized = std.integer.add(c, one)
+			_ : compiler.pointer_sized = std.pointers.store(sh_count_cell, nc)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(has_ro, emit_ro_shdr, skip_dyn)
+
+		emit_data_shdr : block = {
+			_ : void = elf_writer.emit_shdr_head(file, nm_data, one, three, data_vaddr, rw_off)
+			_ : void = elf_writer.emit_shdr_tail(file, data_size, zero, zero, %16, zero)
+			c : compiler.pointer_sized = std.pointers.load(sh_count_cell)
+			nc : compiler.pointer_sized = std.integer.add(c, one)
+			_ : compiler.pointer_sized = std.pointers.store(sh_count_cell, nc)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(has_data, emit_data_shdr, skip_dyn)
+
+		emit_bss_shdr : block = {
+			bss_off : compiler.pointer_sized = std.integer.add(rw_off, data_size)
+			_ : void = elf_writer.emit_shdr_head(file, nm_bss, eight, three, zero_vaddr, bss_off)
+			_ : void = elf_writer.emit_shdr_tail(file, zero_size, zero, zero, %16, zero)
+			c : compiler.pointer_sized = std.pointers.load(sh_count_cell)
+			nc : compiler.pointer_sized = std.integer.add(c, one)
+			_ : compiler.pointer_sized = std.pointers.store(sh_count_cell, nc)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(has_zero, emit_bss_shdr, skip_dyn)
+
+		// Final section header: `.shstrtab`.
+		shstrndx : compiler.pointer_sized = std.pointers.load(sh_count_cell)
+		_ : void = elf_writer.emit_shdr_head(file, nm_shstrtab, three, zero, zero, shstr_off)
+		_ : void = elf_writer.emit_shdr_tail(file, shstr_sz, zero, zero, one, zero)
+		shnum : compiler.pointer_sized = std.integer.add(shstrndx, one)
+
+		// Patch `e_shoff`, `e_shnum`, and `e_shstrndx` in the ELF64 header.
+		_ : void = elf_writer.patch_u64(file, %40, shoff)
+		_ : void = elf_writer.patch_u16(file, %60, shnum)
+		_ : void = elf_writer.patch_u16(file, %62, shstrndx)
+
+		_ : compiler.section = compiler.emit_artifact(file, output_path)
+		_ : _ = std.return(one)
+	}
+}

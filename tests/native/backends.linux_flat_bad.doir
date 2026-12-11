@@ -1,0 +1,16 @@
+// Linux x86-64 paired with the flat format to verify `O-Format` rejection (`roadmap.md` Phase 9).
+x64_linux_flat_bad : namespace = {
+	machine_path : compiler.byte_pointer = "../../machines/x86_64.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(machine_path)
+	os_path : compiler.byte_pointer = "../../os/os.linux.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	output_path : compiler.byte_pointer = "program.bin"
+	format_path : compiler.byte_pointer = "../../formats/format.flat.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+}
+
+export targets : namespace = {
+	export bad : compiler.level = compiler.levels.make(x64_linux_flat_bad)
+	_ : compiler.level = compiler.levels.lower_to(bad, compiler.levels.builtin, x64_linux_flat_bad.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, bad, x64_linux_flat_bad.machine.schedule)
+}

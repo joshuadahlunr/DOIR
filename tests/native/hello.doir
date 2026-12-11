@@ -1,0 +1,12 @@
+// backends: backends.linux_elf.doir
+// Dynamic Linux ELF64 executable writing from `.rodata` through glibc `write` and exiting 42 through glibc `exit`.
+msg_lit : std.byte_pointer = "hello from DOIR\n"
+msg_static : std.byte_pointer = std.static.allocate_read_only(msg_lit)
+msg : std.byte_pointer = std.comptime_to_runtime(msg_static)
+msg_len_c : std.pointer_sized = 16
+msg_len : std.pointer_sized = std.comptime_to_runtime(msg_len_c)
+stdout : std.pointer_difference = std.os.files.standard_output()
+_ : std.pointer_difference = std.os.files.write(stdout, msg, msg_len)
+code_c : std.u8 = 42
+code : std.u8 = std.comptime_to_runtime(code_c)
+_ : void = std.os.process.exit(code)

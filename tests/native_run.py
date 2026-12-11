@@ -1,0 +1,172 @@
+"""Builds and verifies native x86-64 ELF, Intel HEX, flat, and `O-Format` programs in `tests/native/` (`roadmap.md` Phase 9).
+
+	uv run tests/native_run.py    # exits 1 on any failure
+
+Every build runs on any host via `bin/doir`; `readelf -a` and `objcopy` checks run when binutils are on `PATH`, and Linux x86-64 dynamic ELF binaries execute natively on Linux x86-64 hosts.
+"""
+
+import os
+import pathlib
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+NATIVE_DIR = ROOT / "tests" / "native"
+DOIR = ROOT / "bin" / ("doir.exe" if os.name == "nt" else "doir")
+
+
+def can_execute_linux_x64():
+	"""Whether this host can directly execute Linux x86-64 ELF64 binaries."""
+	return sys.platform == "linux" and platform.machine() in ("x86_64", "AMD64")
+
+
+def build_program(source_path, out_dir):
+	"""Runs `bin/doir` on `source_path` with `out_dir` as working directory."""
+	return subprocess.run([str(DOIR), str(source_path)], cwd=out_dir, capture_output=True, text=True, timeout=120)
+
+
+def check_readelf(binary_path, expect_dynamic, required_symbols=()):
+	"""Runs `readelf -a` when available and checks dynamic/freestanding ELF invariants."""
+	readelf = shutil.which("readelf")
+	if readelf is None:
+		return []
+	ran = subprocess.run([readelf, "-a", str(binary_path)], capture_output=True, text=True, timeout=30)
+	if ran.returncode != 0:
+		return [f"{binary_path.name}: `readelf -a` failed (exit {ran.returncode}): {ran.stderr.strip()}"]
+	if ran.stderr.strip():
+		return [f"{binary_path.name}: `readelf -a` reported warnings: {ran.stderr.strip()}"]
+	text = ran.stdout
+	problems = []
+	if "ELF64" not in text or "X86-64" not in text:
+		problems.append(f"{binary_path.name}: `readelf -a` did not report ELF64 X86-64")
+	if expect_dynamic:
+		if "INTERP" not in text:
+			problems.append(f"{binary_path.name}: dynamic ELF is missing `PT_INTERP`")
+		if "DYNAMIC" not in text or "Shared library: [libc.so.6]" not in text:
+			problems.append(f"{binary_path.name}: dynamic ELF is missing `DT_NEEDED` for `libc.so.6`")
+		if "R_X86_64_GLOB_DAT" not in text:
+			problems.append(f"{binary_path.name}: dynamic ELF is missing `R_X86_64_GLOB_DAT` relocations")
+		for symbol in required_symbols:
+			if f"R_X86_64_GLOB_DAT" not in text or f" {symbol} + 0" not in text:
+				problems.append(f"{binary_path.name}: dynamic ELF is missing relocation for `{symbol}`")
+	else:
+		if "INTERP" in text:
+			problems.append(f"{binary_path.name}: freestanding ELF unexpectedly contains `PT_INTERP`")
+		if "There is no dynamic section in this file." not in text:
+			problems.append(f"{binary_path.name}: freestanding ELF unexpectedly contains a dynamic section")
+	return problems
+
+
+def check_linux_elf(name, expected_stdout, expected_code, required_symbols):
+	"""Builds, inspects with `readelf`, and runs one Linux x86-64 dynamic ELF test program."""
+	source = NATIVE_DIR / name
+	with tempfile.TemporaryDirectory() as directory:
+		built = build_program(source, directory)
+		if built.returncode != 0:
+			return [f"{name}: build failed (exit {built.returncode}): {built.stderr.strip()}"]
+		binary = pathlib.Path(directory) / "program"
+		if not binary.exists():
+			return [f"{name}: build produced no `program` ELF artifact"]
+		raw = binary.read_bytes()
+		if raw[:4] != b"\x7fELF":
+			return [f"{name}: output does not start with ELF magic"]
+		problems = check_readelf(binary, expect_dynamic=True, required_symbols=required_symbols)
+		if problems:
+			return problems
+		if can_execute_linux_x64():
+			os.chmod(binary, 0o755)
+			ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+			if ran.stdout != expected_stdout:
+				problems.append(f"{name}: stdout was {ran.stdout!r}, expected {expected_stdout!r}")
+			if ran.returncode != expected_code:
+				problems.append(f"{name}: exit code was {ran.returncode}, expected {expected_code}")
+		return problems
+
+
+def check_freestanding_elf():
+	"""Builds a freestanding x86-64 ELF64 binary and verifies it has no `PT_INTERP` or `PT_DYNAMIC`."""
+	source = NATIVE_DIR / "freestanding_elf.doir"
+	with tempfile.TemporaryDirectory() as directory:
+		built = build_program(source, directory)
+		if built.returncode != 0:
+			return [f"freestanding_elf.doir: build failed (exit {built.returncode}): {built.stderr.strip()}"]
+		binary = pathlib.Path(directory) / "program.elf"
+		if not binary.exists():
+			return ["freestanding_elf.doir: build produced no `program.elf` artifact"]
+		if binary.read_bytes()[:4] != b"\x7fELF":
+			return ["freestanding_elf.doir: output does not start with ELF magic"]
+		return check_readelf(binary, expect_dynamic=False)
+
+
+def check_hex_flat_parity():
+	"""Verifies freestanding Intel HEX read back through `objcopy -I ihex -O binary` matches the flat image byte-for-byte."""
+	hex_src = NATIVE_DIR / "freestanding_hex.doir"
+	flat_src = NATIVE_DIR / "freestanding_flat.doir"
+	with tempfile.TemporaryDirectory() as directory:
+		built_hex = build_program(hex_src, directory)
+		if built_hex.returncode != 0:
+			return [f"freestanding_hex.doir: build failed (exit {built_hex.returncode}): {built_hex.stderr.strip()}"]
+		built_flat = build_program(flat_src, directory)
+		if built_flat.returncode != 0:
+			return [f"freestanding_flat.doir: build failed (exit {built_flat.returncode}): {built_flat.stderr.strip()}"]
+		hex_path = pathlib.Path(directory) / "program.hex"
+		flat_path = pathlib.Path(directory) / "program.bin"
+		if not hex_path.exists() or not flat_path.exists():
+			return ["hex/flat parity: missing output artifact"]
+		lines = [line.strip() for line in hex_path.read_text(encoding="ascii").splitlines() if line.strip()]
+		if not lines or lines[-1] != ":00000001FF":
+			return ["freestanding_hex.doir: Intel HEX output does not end with EOF record `:00000001FF`"]
+		objcopy = shutil.which("objcopy")
+		if objcopy is None:
+			return []
+		decoded_path = pathlib.Path(directory) / "decoded.bin"
+		conv = subprocess.run([objcopy, "-I", "ihex", "-O", "binary", str(hex_path), str(decoded_path)], capture_output=True, text=True, timeout=30)
+		if conv.returncode != 0:
+			return [f"hex/flat parity: `objcopy` failed (exit {conv.returncode}): {conv.stderr.strip()}"]
+		if decoded_path.read_bytes() != flat_path.read_bytes():
+			return ["hex/flat parity: `objcopy -I ihex -O binary` output differs from `format.flat.doir`"]
+		return []
+
+
+def check_reject_linux_flat():
+	"""Verifies Linux paired with `format.flat.doir` is rejected under `O-Format`."""
+	source = NATIVE_DIR / "reject_linux_flat.doir"
+	with tempfile.TemporaryDirectory() as directory:
+		built = build_program(source, directory)
+		if built.returncode == 0:
+			return ["reject_linux_flat.doir: build unexpectedly succeeded; expected `O-Format` rejection"]
+		output = built.stdout + built.stderr
+		if "O-Format:" not in output:
+			return [f"reject_linux_flat.doir: expected `O-Format:` diagnostic, got:\n{output.strip()}"]
+		return []
+
+
+def main():
+	if not DOIR.exists():
+		print(f"native_run: {DOIR} is missing; build it with `dub build --config=doir --compiler=ldc2`", file=sys.stderr)
+		return 1
+	checks = [
+		("hello.doir", lambda: check_linux_elf("hello.doir", "hello from DOIR\n", 42, ("write", "exit"))),
+		("calls.doir", lambda: check_linux_elf("calls.doir", "calls ok\n", 209, ("write", "exit"))),
+		("compute.doir", lambda: check_linux_elf("compute.doir", "compute ok\n", 134, ("write", "exit"))),
+		("freestanding_elf.doir", check_freestanding_elf),
+		("freestanding_hex/flat parity", check_hex_flat_parity),
+		("reject_linux_flat.doir", check_reject_linux_flat),
+	]
+	failed = 0
+	for label, run_check in checks:
+		problems = run_check()
+		if problems:
+			failed += 1
+			for problem in problems:
+				print(problem)
+	mode = "built, readelf-checked, and executed natively" if can_execute_linux_x64() else "built and inspected (native Linux x86-64 execution skipped on this host)"
+	print(f"native_run: {len(checks) - failed}/{len(checks)} native checks passed ({mode})")
+	return 1 if failed else 0
+
+
+if __name__ == "__main__":
+	sys.exit(main())

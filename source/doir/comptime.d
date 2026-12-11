@@ -378,6 +378,11 @@ private bool dispatchStatementHook(void* rawSession, ecrs.registry.EntityId stat
 	doir.core.components.semantics.Comptime folded;
 	final switch (doir.core.folding.foldCallWith(*evaluation, realSite, callTarget, arguments[0 .. argCount], folded)) {
 		case doir.core.folding.Folding.folded:
+			if (folded.kind == doir.core.components.semantics.ComptimeKind.staticPointer) {
+				isPending = true;
+				session.hookPending = true;
+				return false;
+			}
 			resultBits = folded.kind == doir.core.components.semantics.ComptimeKind.entity ? cast(ulong) folded.entity : folded.bits;
 			return true;
 		case doir.core.folding.Folding.pending:

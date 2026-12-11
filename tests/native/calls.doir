@@ -1,0 +1,82 @@
+// backends: backends.linux_elf.doir
+// Runs the same non-inlined calls, nested calls, early branch returns, and comptime specialization as `tests/mizu/calls.doir` natively on Linux x86-64.
+add_one_t : type = (a: std.numbers.u64) -> std.numbers.u64
+add_one : add_one_t = {
+	one : std.numbers.u64 = 1
+	one_runtime : std.numbers.u64 = std.comptime_to_runtime(one)
+	sum : std.numbers.u64 = std.integer.add(a, one_runtime)
+	_ : _ = std.return(sum)
+}
+
+add_two_and_multiply_t : type = (a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64
+add_two_and_multiply : add_two_and_multiply_t = {
+	once : std.numbers.u64 = add_one(a)
+	twice : std.numbers.u64 = add_one(once)
+	product : std.numbers.u64 = std.integer.multiply(twice, b)
+	_ : _ = std.return(product)
+}
+
+clamp_t : type = (v: std.numbers.u64, limit: std.numbers.u64) -> std.numbers.u64
+clamp : clamp_t = {
+	over : std.u1 = std.integer.is_greater(v, limit)
+	cut : block = {
+		_ : _ = std.return(limit)
+	}
+	keep : block = {
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(over, cut, keep)
+	_ : _ = std.return(v)
+}
+
+lane_count : type = std.types.distinct_copy(std.u8)
+_ : type = std.types.always_comptime(lane_count)
+scale_lanes : (T: type, lanes: lane_count, v: T) -> T = {
+	factor_bits : T = std.numbers.widen(lanes)
+	factor : T = std.comptime_to_runtime(factor_bits)
+	product : T = std.integer.multiply(v, factor)
+	_ : _ = std.return(product)
+}
+
+five_c : std.numbers.u64 = 5
+five : std.numbers.u64 = std.comptime_to_runtime(five_c)
+v1 : std.numbers.u64 = add_one(five)
+ten_c : std.numbers.u64 = 10
+ten : std.numbers.u64 = std.comptime_to_runtime(ten_c)
+v2 : std.numbers.u64 = add_one(ten)
+two_c : std.numbers.u64 = 2
+two : std.numbers.u64 = std.comptime_to_runtime(two_c)
+v3 : std.numbers.u64 = add_two_and_multiply(five, two)
+seven_c : std.numbers.u64 = 7
+seven : std.numbers.u64 = std.comptime_to_runtime(seven_c)
+v4 : std.numbers.u64 = clamp(v3, seven)
+hundred_c : std.numbers.u64 = 100
+hundred : std.numbers.u64 = std.comptime_to_runtime(hundred_c)
+thousand_c : std.numbers.u64 = 1000
+thousand : std.numbers.u64 = std.comptime_to_runtime(thousand_c)
+v5 : std.numbers.u64 = clamp(hundred, thousand)
+four_lanes : lane_count = 4
+three_lanes : lane_count = 3
+v6 : std.numbers.u64 = scale_lanes(std.numbers.u64, four_lanes, five)
+v7 : std.numbers.u64 = scale_lanes(std.numbers.u64, three_lanes, ten)
+v8 : std.numbers.u64 = scale_lanes(std.numbers.u64, three_lanes, seven)
+
+// 6 + 11 + 14 + 7 + 100 + 20 + 30 + 21 = 209.
+s1 : std.numbers.u64 = std.integer.add(v1, v2)
+s2 : std.numbers.u64 = std.integer.add(s1, v3)
+s3 : std.numbers.u64 = std.integer.add(s2, v4)
+s4 : std.numbers.u64 = std.integer.add(s3, v5)
+s5 : std.numbers.u64 = std.integer.add(s4, v6)
+s6 : std.numbers.u64 = std.integer.add(s5, v7)
+total : std.numbers.u64 = std.integer.add(s6, v8)
+
+ok_lit : std.byte_pointer = "calls ok\n"
+ok_static : std.byte_pointer = std.static.allocate_read_only(ok_lit)
+ok_ptr : std.byte_pointer = std.comptime_to_runtime(ok_static)
+ok_len_c : std.pointer_sized = 9
+ok_len : std.pointer_sized = std.comptime_to_runtime(ok_len_c)
+stdout : std.pointer_difference = std.os.files.standard_output()
+_ : std.pointer_difference = std.os.files.write(stdout, ok_ptr, ok_len)
+
+code : std.u8 = std.numbers.truncate(total)
+_ : void = std.os.process.exit(code)

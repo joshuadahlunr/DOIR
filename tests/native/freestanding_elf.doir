@@ -1,0 +1,12 @@
+// backends: backends.freestanding_elf.doir
+// Freestanding x86-64 ELF64 program with no dynamic libraries and no `PT_INTERP`.
+add_pair : (a: std.pointer_sized, b: std.pointer_sized) -> std.pointer_sized = {
+	sum : std.pointer_sized = std.integer.add(a, b)
+	_ : _ = std.return(sum)
+}
+c40 : std.pointer_sized = 40
+c2 : std.pointer_sized = 2
+r40 : std.pointer_sized = std.comptime_to_runtime(c40)
+r2 : std.pointer_sized = std.comptime_to_runtime(c2)
+ans : std.pointer_sized = add_pair(r40, r2)
+_ : _ = std.return(ans)

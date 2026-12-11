@@ -1,0 +1,186 @@
+// backends: backends.linux_elf.doir
+// Exercises System V AMD64 recursion, >6 integer arguments, odd stack alignment, 14-variable spilling across calls, SSE2 floats, `while`, `.rodata`, and `.bss` natively on Linux.
+fact : (n: std.numbers.u64) -> std.numbers.u64 = {
+	one_c : std.numbers.u64 = 1
+	one : std.numbers.u64 = std.comptime_to_runtime(one_c)
+	base : std.u1 = std.integer.is_less_equal(n, one)
+	ret_one : block = {
+		_ : _ = std.return(one)
+	}
+	cont : block = {
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(base, ret_one, cont)
+	prev : std.numbers.u64 = std.integer.subtract(n, one)
+	sub : std.numbers.u64 = fact(prev)
+	prod : std.numbers.u64 = std.integer.multiply(n, sub)
+	_ : _ = std.return(prod)
+}
+
+weighted8 : (a: std.numbers.u64, b: std.numbers.u64, c: std.numbers.u64, d: std.numbers.u64, e: std.numbers.u64, f: std.numbers.u64, g: std.numbers.u64, h: std.numbers.u64) -> std.numbers.u64 = {
+	ten_c : std.numbers.u64 = 10
+	ten : std.numbers.u64 = std.comptime_to_runtime(ten_c)
+	g_hi : std.numbers.u64 = std.integer.multiply(g, ten)
+	s1 : std.numbers.u64 = std.integer.add(a, b)
+	s2 : std.numbers.u64 = std.integer.add(s1, c)
+	s3 : std.numbers.u64 = std.integer.add(s2, d)
+	s4 : std.numbers.u64 = std.integer.add(s3, e)
+	s5 : std.numbers.u64 = std.integer.add(s4, f)
+	s6 : std.numbers.u64 = std.integer.add(s5, g_hi)
+	s7 : std.numbers.u64 = std.integer.add(s6, h)
+	_ : _ = std.return(s7)
+}
+
+odd7 : (a: std.numbers.u64, b: std.numbers.u64, c: std.numbers.u64, d: std.numbers.u64, e: std.numbers.u64, f: std.numbers.u64, g: std.numbers.u64) -> std.numbers.u64 = {
+	two_c : std.numbers.u64 = 2
+	two : std.numbers.u64 = std.comptime_to_runtime(two_c)
+	g2 : std.numbers.u64 = std.integer.multiply(g, two)
+	s1 : std.numbers.u64 = std.integer.add(a, b)
+	s2 : std.numbers.u64 = std.integer.add(s1, c)
+	s3 : std.numbers.u64 = std.integer.add(s2, d)
+	s4 : std.numbers.u64 = std.integer.add(s3, e)
+	s5 : std.numbers.u64 = std.integer.add(s4, f)
+	s6 : std.numbers.u64 = std.integer.add(s5, g2)
+	_ : _ = std.return(s6)
+}
+
+bump : (x: std.numbers.u64) -> std.numbers.u64 = {
+	c1 : std.numbers.u64 = 1
+	r1 : std.numbers.u64 = std.comptime_to_runtime(c1)
+	out : std.numbers.u64 = std.integer.add(x, r1)
+	_ : _ = std.return(out)
+}
+
+spill_sum : (seed: std.numbers.u64) -> std.numbers.u64 = {
+	c1 : std.numbers.u64 = 1
+	c2 : std.numbers.u64 = 2
+	c3 : std.numbers.u64 = 3
+	c4 : std.numbers.u64 = 4
+	c5 : std.numbers.u64 = 5
+	c6 : std.numbers.u64 = 6
+	c7 : std.numbers.u64 = 7
+	c8 : std.numbers.u64 = 8
+	c9 : std.numbers.u64 = 9
+	c10 : std.numbers.u64 = 10
+	c11 : std.numbers.u64 = 11
+	c12 : std.numbers.u64 = 12
+	c13 : std.numbers.u64 = 13
+	v1 : std.numbers.u64 = std.comptime_to_runtime(c1)
+	v2 : std.numbers.u64 = std.comptime_to_runtime(c2)
+	v3 : std.numbers.u64 = std.comptime_to_runtime(c3)
+	v4 : std.numbers.u64 = std.comptime_to_runtime(c4)
+	v5 : std.numbers.u64 = std.comptime_to_runtime(c5)
+	v6 : std.numbers.u64 = std.comptime_to_runtime(c6)
+	v7 : std.numbers.u64 = std.comptime_to_runtime(c7)
+	v8 : std.numbers.u64 = std.comptime_to_runtime(c8)
+	v9 : std.numbers.u64 = std.comptime_to_runtime(c9)
+	v10 : std.numbers.u64 = std.comptime_to_runtime(c10)
+	v11 : std.numbers.u64 = std.comptime_to_runtime(c11)
+	v12 : std.numbers.u64 = std.comptime_to_runtime(c12)
+	v13 : std.numbers.u64 = std.comptime_to_runtime(c13)
+	v14 : std.numbers.u64 = bump(seed)
+	a1 : std.numbers.u64 = std.integer.add(v1, v2)
+	a2 : std.numbers.u64 = std.integer.add(a1, v3)
+	a3 : std.numbers.u64 = std.integer.add(a2, v4)
+	a4 : std.numbers.u64 = std.integer.add(a3, v5)
+	a5 : std.numbers.u64 = std.integer.add(a4, v6)
+	a6 : std.numbers.u64 = std.integer.add(a5, v7)
+	a7 : std.numbers.u64 = std.integer.add(a6, v8)
+	a8 : std.numbers.u64 = std.integer.add(a7, v9)
+	a9 : std.numbers.u64 = std.integer.add(a8, v10)
+	a10 : std.numbers.u64 = std.integer.add(a9, v11)
+	a11 : std.numbers.u64 = std.integer.add(a10, v12)
+	a12 : std.numbers.u64 = std.integer.add(a11, v13)
+	a13 : std.numbers.u64 = std.integer.add(a12, v14)
+	_ : _ = std.return(a13)
+}
+
+float_check : (bias: std.numbers.f64) -> std.numbers.u64 = {
+	fa_c : std.numbers.f64 = 3.5
+	fb_c : std.numbers.f64 = 2.5
+	fc_c : std.numbers.f64 = 4.0
+	fd_c : std.numbers.f64 = 2.0
+	f16_c : std.numbers.f64 = 16.0
+	fa : std.numbers.f64 = std.comptime_to_runtime(fa_c)
+	fb : std.numbers.f64 = std.comptime_to_runtime(fb_c)
+	fc : std.numbers.f64 = std.comptime_to_runtime(fc_c)
+	fd : std.numbers.f64 = std.comptime_to_runtime(fd_c)
+	f16 : std.numbers.f64 = std.comptime_to_runtime(f16_c)
+	s1 : std.numbers.f64 = std.float.add(fa, fb)
+	p1 : std.numbers.f64 = std.float.multiply(s1, fc)
+	q1 : std.numbers.f64 = std.float.divide(p1, fd)
+	rt : std.numbers.f64 = std.square_root(f16)
+	sum : std.numbers.f64 = std.float.add(q1, rt)
+	adj : std.numbers.f64 = std.float.add(sum, bias)
+	out : std.numbers.u64 = std.numbers.float_convert(adj)
+	_ : _ = std.return(out)
+}
+
+c1 : std.numbers.u64 = 1
+c2 : std.numbers.u64 = 2
+c3 : std.numbers.u64 = 3
+c4 : std.numbers.u64 = 4
+c5 : std.numbers.u64 = 5
+c6 : std.numbers.u64 = 6
+c7 : std.numbers.u64 = 7
+c8 : std.numbers.u64 = 8
+c13 : std.numbers.u64 = 13
+r1 : std.numbers.u64 = std.comptime_to_runtime(c1)
+r2 : std.numbers.u64 = std.comptime_to_runtime(c2)
+r3 : std.numbers.u64 = std.comptime_to_runtime(c3)
+r4 : std.numbers.u64 = std.comptime_to_runtime(c4)
+r5 : std.numbers.u64 = std.comptime_to_runtime(c5)
+r6 : std.numbers.u64 = std.comptime_to_runtime(c6)
+r7 : std.numbers.u64 = std.comptime_to_runtime(c7)
+r8 : std.numbers.u64 = std.comptime_to_runtime(c8)
+r13 : std.numbers.u64 = std.comptime_to_runtime(c13)
+
+// fact(5) = 120, weighted8(1..8) = 99, odd7(1..7) = 35, spill_sum(13) = 105, float_check(0.0) = 16.
+f5 : std.numbers.u64 = fact(r5)
+w8 : std.numbers.u64 = weighted8(r1, r2, r3, r4, r5, r6, r7, r8)
+o7 : std.numbers.u64 = odd7(r1, r2, r3, r4, r5, r6, r7)
+sp : std.numbers.u64 = spill_sum(r13)
+fz_c : std.numbers.f64 = 0.0
+fz : std.numbers.f64 = std.comptime_to_runtime(fz_c)
+fl : std.numbers.u64 = float_check(fz)
+
+// Exercise `.bss` static storage + `while` loop accumulating 1..5 = 15 into `.bss`.
+word_ptr : type = compiler.pointer(std.numbers.u64)
+bss_c : word_ptr = std.static.allocate(std.numbers.u64)
+bss_p : word_ptr = std.comptime_to_runtime(bss_c)
+i_cell : word_ptr = std.stack.allocate(std.numbers.u64)
+_ : std.numbers.u64 = std.pointers.store(i_cell, r1)
+cond : block = {
+	iv : std.numbers.u64 = std.pointers.load(i_cell)
+	go : std.u1 = std.integer.is_less_equal(iv, r5)
+	_ : _ = std.block_result(go)
+}
+body : block = {
+	iv : std.numbers.u64 = std.pointers.load(i_cell)
+	cur : std.numbers.u64 = std.pointers.load(bss_p)
+	nxt_sum : std.numbers.u64 = std.integer.add(cur, iv)
+	_ : std.numbers.u64 = std.pointers.store(bss_p, nxt_sum)
+	nxt_i : std.numbers.u64 = std.integer.add(iv, r1)
+	_ : std.numbers.u64 = std.pointers.store(i_cell, nxt_i)
+	_ : _ = std.block_result(std.nothing)
+}
+_ : void = std.while(cond, body)
+bss_val : std.numbers.u64 = std.pointers.load(bss_p)
+
+// 120 + 99 + 35 + 105 + 16 + 15 = 390; 390 mod 256 = 134.
+t1 : std.numbers.u64 = std.integer.add(f5, w8)
+t2 : std.numbers.u64 = std.integer.add(t1, o7)
+t3 : std.numbers.u64 = std.integer.add(t2, sp)
+t4 : std.numbers.u64 = std.integer.add(t3, fl)
+total : std.numbers.u64 = std.integer.add(t4, bss_val)
+
+ok_lit : std.byte_pointer = "compute ok\n"
+ok_static : std.byte_pointer = std.static.allocate_read_only(ok_lit)
+ok_ptr : std.byte_pointer = std.comptime_to_runtime(ok_static)
+ok_len_c : std.pointer_sized = 11
+ok_len : std.pointer_sized = std.comptime_to_runtime(ok_len_c)
+stdout : std.pointer_difference = std.os.files.standard_output()
+_ : std.pointer_difference = std.os.files.write(stdout, ok_ptr, ok_len)
+
+code : std.u8 = std.numbers.truncate(total)
+_ : void = std.os.process.exit(code)

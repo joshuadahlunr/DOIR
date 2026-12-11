@@ -2161,3 +2161,32 @@ version(unittest) {
 	assert(fp.string.endsWith(text, ":00000001FF\n"), "ends with I32HEX EOF record");
 	assert(fp.string.contains(text, "486900"), "contains \"Hi\\0\" .rodata payload");
 }
+
+@system unittest { // Slice 9: format.elf.doir writes freestanding ELF64 without PT_INTERP and Linux dynamic ELF64 with PT_INTERP, PT_DYNAMIC, and libc imports
+	Build freeBuild;
+	scope(exit) free(freeBuild);
+	assert(open(freeBuild, Prelude.init, "tests/native/slice9_free.doir", "// backends: backends.freestanding_elf.doir\n"
+		~ "val : std.pointer_sized = 42\nval_r : std.pointer_sized = std.comptime_to_runtime(val)\n_ : _ = std.return(val_r)\n"), "opens freestanding ELF test");
+	assert(evaluate(freeBuild) == Outcome.built, "builds freestanding ELF64 cleanly");
+	assert(artifactsOf(freeBuild).length == 1, "emits one freestanding ELF64 artifact");
+	const freeBytes = doir.emission.contents(freeBuild.emission.sections[artifactsOf(freeBuild)[0].section]);
+	assert(freeBytes.length > 64, "freestanding ELF64 holds an ELF header");
+	assert(fp.string.startsWith(cast(const(char)[]) freeBytes, "\x7fELF"), "freestanding ELF64 has ELF magic");
+	assert(freeBytes[4] == 2, "freestanding ELF64 class is ELFCLASS64");
+	assert(freeBytes[5] == 1, "freestanding ELF64 data encoding is little-endian");
+	assert(freeBytes[18] == 62, "freestanding ELF64 machine is EM_X86_64");
+	assert(!fp.string.contains(cast(const(char)[]) freeBytes, "/lib64/ld-linux"), "freestanding ELF64 has no PT_INTERP");
+
+	Build dynBuild;
+	scope(exit) free(dynBuild);
+	assert(open(dynBuild, Prelude.init, "tests/native/slice9_dyn.doir", "// backends: backends.linux_elf.doir\n"
+		~ "code_c : std.u8 = 7\ncode : std.u8 = std.comptime_to_runtime(code_c)\n_ : void = std.os.process.exit(code)\n"), "opens dynamic ELF test");
+	assert(evaluate(dynBuild) == Outcome.built, "builds dynamic ELF64 cleanly");
+	assert(artifactsOf(dynBuild).length == 1, "emits one dynamic ELF64 artifact");
+	const dynBytes = doir.emission.contents(dynBuild.emission.sections[artifactsOf(dynBuild)[0].section]);
+	assert(dynBytes.length > 64, "dynamic ELF64 holds an ELF header");
+	assert(fp.string.startsWith(cast(const(char)[]) dynBytes, "\x7fELF"), "dynamic ELF64 has ELF magic");
+	assert(fp.string.contains(cast(const(char)[]) dynBytes, "/lib64/ld-linux-x86-64.so.2"), "dynamic ELF64 embeds interpreter path");
+	assert(fp.string.contains(cast(const(char)[]) dynBytes, "libc.so.6"), "dynamic ELF64 records libc.so.6 DT_NEEDED");
+	assert(fp.string.contains(cast(const(char)[]) dynBytes, "exit"), "dynamic ELF64 records imported exit symbol");
+}
