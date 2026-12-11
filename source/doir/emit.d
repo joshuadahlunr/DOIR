@@ -299,6 +299,86 @@ struct EmittedResult {
 	}
 }
 
+/// Bit-moveable memoization key for `PlaceSections`: one program root placed onto one target backend.
+struct PlaceKey {
+	mixin ecrs.relation.Relates!("program", "target");
+	size_t targetIndex = 0; /// Per-target component index.
+}
+
+/// Memoized value of `PlaceSections`: placed sections, symbols, and remaining unresolved import relocations.
+struct PlacedResult {
+	mixin ecrs.relation.Relates!"pendingAt" PendingRel;
+	doir.core.lowering.Lowered outcome = doir.core.lowering.Lowered.done; /// Placement outcome.
+	doir.emission.PlacedObject placed; /// Placed sections, symbols, and unresolved import relocations.
+	string pendingReason; /// Static reason string when `outcome == pending`.
+
+	/// Remaps every entity id held inside `self` (`E-Remap`).
+	///
+	/// Params:
+	///   self = Placed result to remap in place.
+	///   remap = Entity remapping table.
+	///
+	/// Examples:
+	/// ---
+	/// static import ecrs.registry;
+	/// PlacedResult result;
+	/// immutable ecrs.registry.EntityId[2] remap = [0, 2];
+	/// PlacedResult.remapEntities(result, remap[]);
+	/// assert(result.pendingAt == ecrs.registry.invalidEntity);
+	/// ---
+	static void remapEntities(ref PlacedResult self, const(ecrs.registry.EntityId)[] remap) @nogc nothrow {
+		PendingRel.remapEntities(self, remap);
+		doir.emission.PlacedObject.remapEntities(self.placed, remap);
+	}
+
+	/// Hashes placed outcome and placed object bytes for `fp.lifecycle.contentHash`.
+	///
+	/// Params:
+	///   self = Placed result to hash.
+	/// Returns: 64-bit content hash.
+	///
+	/// Examples:
+	/// ---
+	/// PlacedResult result;
+	/// assert(PlacedResult.contentHash(result) == PlacedResult.contentHash(result));
+	/// ---
+	static size_t contentHash(ref const PlacedResult self) @nogc nothrow {
+		ulong hash = fp.algorithms.chainStart;
+		hash = fp.algorithms.combine(hash, cast(ulong) self.outcome);
+		hash = fp.algorithms.combine(hash, self.pendingAt);
+		hash = fp.algorithms.combine(hash, doir.emission.PlacedObject.contentHash(self.placed));
+		return cast(size_t) hash;
+	}
+
+	/// Compares two placed results for `fp.lifecycle.equal`.
+	///
+	/// Params:
+	///   first = First placed result.
+	///   second = Second placed result.
+	/// Returns: True when both placed results are identical.
+	///
+	/// Examples:
+	/// ---
+	/// PlacedResult left, right;
+	/// assert(PlacedResult.equal(left, right));
+	/// ---
+	static bool equal(ref const PlacedResult first, ref const PlacedResult second) @nogc nothrow {
+		return PlaceSections.valueEqual(first, second);
+	}
+
+	/// Frees placed buffers when evicted or replaced.
+	///
+	/// Examples:
+	/// ---
+	/// PlacedResult result;
+	/// result.finalize();
+	/// assert(result.placed.sections.isNull);
+	/// ---
+	void finalize() @nogc nothrow {
+		doir.emission.free(placed);
+	}
+}
+
 /// Register ranges declared by one target backend and the lazily built `OwnedRegisterProfile`.
 struct TargetProfile {
 	mixin ecrs.relation.Relates!"target";
@@ -307,16 +387,39 @@ struct TargetProfile {
 	bool built = false; /// True once `profile` reflects `ranges`.
 }
 
-/// Stable 1-based slot number assigned to a `FunctionKey` so label numbers stay deterministic across edits.
+/// Stable 1-based slot number and symbol entity assigned to a `FunctionKey` so label numbers and relocation targets stay deterministic across edits.
 struct LabelSlot {
+	mixin ecrs.relation.Relates!"symbol" SymbolRel;
 	FunctionKey key; /// Function specialization key.
 	uint slot = 0; /// Stable 1-based slot id; entry label is `slot << 16`.
+
+	/// Remaps every entity id held in `symbol` and `key` (`E-Remap`).
+	///
+	/// Params:
+	///   self = Slot to remap in place.
+	///   remap = Entity remapping table.
+	///
+	/// Examples:
+	/// ---
+	/// static import ecrs.registry;
+	/// LabelSlot slot;
+	/// slot.symbol = 1;
+	/// immutable ecrs.registry.EntityId[2] remap = [0, 4];
+	/// LabelSlot.remapEntities(slot, remap[]);
+	/// assert(slot.symbol == 4);
+	/// ---
+	static void remapEntities(ref LabelSlot self, const(ecrs.registry.EntityId)[] remap) @nogc nothrow {
+		SymbolRel.remapEntities(self, remap);
+		FunctionKey.remapEntities(self.key, remap);
+	}
 }
 
-/// Build-owned state shared across `LowerFunction`, `AllocateRegisters`, and `EmitFunction`.
+/// Build-owned state shared across `LowerFunction`, `AllocateRegisters`, `EmitFunction`, and `PlaceSections`.
 struct EmitState {
 	fp.dynarray.DynamicArray!TargetProfile targets; /// Per-target declared register ranges and profiles; owned.
 	fp.dynarray.DynamicArray!LabelSlot labelSlots; /// Stable specialization-to-label slot map; owned.
+	doir.emission.Mark baseMark; /// Snapshot of `emission` taken before placement sync, so incremental rebuilds start clean; owned.
+	bool hasBaseMark = false; /// True once `baseMark` has been taken for this build.
 	doir.emission.Emission* emission = null; /// Borrowed build emission, set by `doir.build` before queries run.
 	ActiveFunction* active = null; /// Active emission frame while a machine body runs, or null.
 	size_t runtimeLines = 0; /// Top-level runtime lines lowered by the latest `emitProgram`.
@@ -353,6 +456,8 @@ void free(ref EmitState state) {
 	}
 	fp.dynarray.free(state.targets);
 	fp.dynarray.free(state.labelSlots);
+	fp.dynarray.free(state.baseMark.ends);
+	state.hasBaseMark = false;
 	state.active = null;
 	state.emission = null;
 }
@@ -701,6 +806,45 @@ struct EmitFunction {
 	}
 }
 
+/// Memoized placement query (`O-Section`, `O-Reloc`, `O-Format`): joins emitted function contributions, static slots, and section pointers, assigns addresses, and resolves internal relocations.
+struct PlaceSections {
+	alias Key = PlaceKey; /// Program root and target backend.
+	alias Value = PlacedResult; /// Placed sections, symbols, and unresolved import relocations.
+
+	/// Early-cutoff equality comparing placed bytes, symbols, and unresolved relocations.
+	///
+	/// Params:
+	///   first = Previous placed result.
+	///   second = New placed result.
+	/// Returns: True when both placed results are identical.
+	///
+	/// Examples:
+	/// ---
+	/// PlacedResult left, right;
+	/// assert(PlaceSections.valueEqual(left, right));
+	/// ---
+	static bool valueEqual(ref const Value first, ref const Value second) @nogc nothrow {
+		return first.outcome == second.outcome && first.pendingAt == second.pendingAt
+			&& doir.emission.placedEqual(first.placed, second.placed);
+	}
+
+	/// Places all reachable emitted functions, static slots, and imports for `key`.
+	///
+	/// Params:
+	///   engine = Query engine running the build.
+	///   key = Program and target backend to place.
+	/// Returns: Placed object result.
+	///
+	/// Examples:
+	/// ---
+	/// static import doir.query;
+	/// static assert(doir.query.isQuery!PlaceSections);
+	/// ---
+	static Value compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
+		return computePlaceSections(engine, key);
+	}
+}
+
 
 // --- assembler builtin folding -----------------------------------------------
 
@@ -798,33 +942,35 @@ doir.lowering.Lowered emitProgram(ref doir.query.QueryEngine engine, ref EmitSta
 	if (!flags.hasInline && hasTopLevelRuntime(*evaluation, program))
 		return failEmit(*evaluation, edgeSite, "L-Lower: the host's edge onto builtin has no `inline_functions`, so the program's runtime lines are never lowered", "add `inline_functions` to its pass list");
 
+	if (state.hasBaseMark) doir.emission.rewind(emission, state.baseMark);
+	if (!doir.emission.take(emission, state.baseMark)) return refuseEmit(*evaluation);
+	state.hasBaseMark = true;
+
 	FunctionKey programKey;
 	programKey.routine = program;
 	programKey.target = target;
 	programKey.targetIndex = targetIndex;
 
 	fp.dynarray.DynamicArray!FunctionKey worklist;
-	scope(exit) fp.dynarray.free(worklist);
-	immutable discovered = collectReachable(engine, state, *evaluation, programKey, worklist);
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) imports;
+	scope(exit) {
+		fp.dynarray.free(worklist);
+		fp.dynarray.free(imports);
+	}
+	immutable discovered = collectReachable(engine, state, *evaluation, programKey, worklist, imports, true);
 	if (discovered != doir.lowering.Lowered.done) return discovered;
 	if (state.runtimeLines == 0) return doir.lowering.Lowered.done;
 	if (fp.dynarray.size(worklist) > 1 && !flags.hasLowerFunctions)
 		return failEmit(*evaluation, edgeSite, "L-Lower: the program calls functions that survive inlining, and the host's edge onto builtin has no `lower_functions` after `inline_functions`", "add `lower_functions` to its pass list, after `inline_functions`");
 
-	foreach (index, key; fp.dynarray.slice(worklist)) {
-		const emitted = doir.query.query!EmitFunction(engine, key);
-		if (emitted is null) {
-			evaluation.refused = true;
-			return doir.lowering.Lowered.failed;
-		}
-		if (emitted.outcome != doir.core.lowering.Lowered.done)
-			return mapCoreOutcome(*evaluation, emitted.outcome, emitted.pendingAt, emitted.pendingReason);
-		if (!doir.emission.appendContribution(emission, emitted.contribution)) {
-			evaluation.refused = true;
-			return doir.lowering.Lowered.failed;
-		}
-		if (index > 0) ++state.emittedFunctions;
-	}
+	const placed = doir.query.query!PlaceSections(engine, PlaceKey([program, target], targetIndex));
+	if (placed is null) return refuseEmit(*evaluation);
+	if (placed.outcome != doir.core.lowering.Lowered.done)
+		return mapCoreOutcome(*evaluation, placed.outcome, placed.pendingAt, placed.pendingReason);
+	state.emittedFunctions = fp.dynarray.size(worklist) > 0 ? fp.dynarray.size(worklist) - 1 : 0;
+	if (!doir.emission.syncPlacedSections(emission, placed.placed)) return refuseEmit(*evaluation);
+	emission.placed = &placed.placed;
+	scope(exit) emission.placed = null;
 	return runWriteObject(state, *evaluation, program, target);
 }
 
@@ -889,6 +1035,7 @@ private struct ActiveFunction {
 	const(doir.core.regalloc.AllocationResult)* allocation = null;
 	doir.core.regalloc.RegisterProfile profile;
 	uint funcSlot = 0;
+	ecrs.registry.EntityId symbolEntity = ecrs.registry.invalidEntity;
 	uint[doir.core.regalloc.maxPhysicalRegs] calleeSavedRegs;
 	size_t calleeSavedCount = 0;
 	fp.dynarray.DynamicArray!LocalLabel localLabels;
@@ -1018,8 +1165,10 @@ private bool prepareActiveFunction(ref ActiveFunction active, ref EmitState stat
 	active.lowered = &lowered;
 	active.allocation = &allocation;
 	if (!resolveProfile(state, key.target, key.targetIndex, active.profile)) return false;
-	active.funcSlot = slotForKey(state, key);
-	if (active.funcSlot == 0) return false;
+	const slot = ensureSlot(state, evaluation, key);
+	if (slot is null) return false;
+	active.funcSlot = slot.slot;
+	active.symbolEntity = slot.symbol;
 	collectCalleeSaved(active);
 	return collectLocalLabels(active, evaluation, statements);
 }
@@ -1080,6 +1229,76 @@ private EmittedResult computeEmitFunction(ref doir.query.QueryEngine engine, Fun
 		result.pendingAt = evaluation.pendingAt;
 		result.pendingReason = evaluation.pendingReason;
 	}
+	transferDiagnostics(engine, *evaluation, reported);
+	if (evaluation.refused) {
+		evaluation.refused = false;
+		doir.query.fail(engine);
+	}
+	return result;
+}
+
+private PlacedResult computePlaceSections(ref doir.query.QueryEngine engine, PlaceKey key) {
+	auto semantics = cast(doir.semantics.Semantics*) engine.semantics;
+	auto evaluation = &semantics.evaluation;
+	auto state = emitStateOf(*semantics);
+	auto emission = state.emission;
+	assert(emission !is null, "EmitState.emission must be bound before PlaceSections runs");
+	PlacedResult result;
+	immutable reported = fp.dynarray.size(evaluation.diagnostics);
+	immutable savedPendingAt = evaluation.pendingAt;
+	immutable savedReason = evaluation.pendingReason;
+	evaluation.pendingAt = ecrs.registry.invalidEntity;
+	scope(exit) {
+		evaluation.pendingAt = savedPendingAt;
+		evaluation.pendingReason = savedReason;
+	}
+
+	FunctionKey programKey;
+	programKey.routine = key.program;
+	programKey.target = key.target;
+	programKey.targetIndex = key.targetIndex;
+	fp.dynarray.DynamicArray!FunctionKey worklist;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) imports;
+	fp.dynarray.DynamicArray!(doir.emission.PlacedContribution) items;
+	scope(exit) {
+		fp.dynarray.free(worklist);
+		fp.dynarray.free(imports);
+		fp.dynarray.free(items);
+	}
+	immutable discovered = collectReachable(engine, *state, *evaluation, programKey, worklist, imports, false);
+	if (discovered != doir.lowering.Lowered.done) {
+		result.outcome = toCoreOutcome(discovered);
+		result.pendingAt = evaluation.pendingAt;
+		result.pendingReason = evaluation.pendingReason;
+		transferDiagnostics(engine, *evaluation, reported);
+		if (evaluation.refused) {
+			evaluation.refused = false;
+			doir.query.fail(engine);
+		}
+		return result;
+	}
+	foreach (fnKey; fp.dynarray.slice(worklist)) {
+		const emitted = doir.query.query!EmitFunction(engine, fnKey);
+		if (emitted is null) {
+			doir.query.fail(engine);
+			result.outcome = doir.core.lowering.Lowered.failed;
+			return result;
+		}
+		if (emitted.outcome != doir.core.lowering.Lowered.done) {
+			result.outcome = emitted.outcome;
+			result.pendingAt = emitted.pendingAt;
+			result.pendingReason = emitted.pendingReason;
+			return result;
+		}
+		const slot = ensureSlot(*state, *evaluation, fnKey);
+		if (slot is null || !fp.dynarray.pushBack(items, doir.emission.PlacedContribution(slot.symbol, &emitted.contribution))) {
+			doir.query.fail(engine);
+			result.outcome = doir.core.lowering.Lowered.failed;
+			return result;
+		}
+	}
+	immutable ok = doir.emission.placeSections(*evaluation, *emission, key.target, key.program, fp.dynarray.slice(items), fp.dynarray.slice(imports), result.placed);
+	result.outcome = ok ? doir.core.lowering.Lowered.done : doir.core.lowering.Lowered.failed;
 	transferDiagnostics(engine, *evaluation, reported);
 	if (evaluation.refused) {
 		evaluation.refused = false;
@@ -1262,20 +1481,20 @@ private doir.lowering.Lowered emitDirectCallStatement(ref ActiveFunction active,
 	FunctionKey calleeKey;
 	if (!buildCalleeKey(*active.lowered, calleeRef, active.key.target, active.key.targetIndex, calleeKey))
 		return failEmit(evaluation, statement, "C-Specialize: direct call exceeds maximum inline specialization arguments", "reduce the number of comptime parameters on this function");
-	immutable calleeSlot = slotForKey(*active.state, calleeKey);
-	if (calleeSlot == 0) {
+	const calleeSlot = ensureSlot(*active.state, evaluation, calleeKey);
+	if (calleeSlot is null) {
 		evaluation.refused = true;
 		return doir.lowering.Lowered.failed;
 	}
 	prepareStatementDestination(active, evaluation, statement);
 	active.currentCall = statement;
-	active.calleeTarget = calleeRef.routine;
-	active.calleeLabelNumber = cast(ulong) calleeSlot << 16;
+	active.calleeTarget = calleeSlot.symbol;
+	active.calleeLabelNumber = cast(ulong) calleeSlot.slot << 16;
 	active.inCallMarshal = true;
 	scope(exit) active.inCallMarshal = false;
 
 	doir.core.components.semantics.Comptime[2] callArguments = [
-		doir.core.components.semantics.Comptime([calleeRef.routine], 0, doir.core.components.semantics.ComptimeKind.entity),
+		doir.core.components.semantics.Comptime([calleeSlot.symbol], 0, doir.core.components.semantics.ComptimeKind.entity),
 		doir.core.components.semantics.Comptime([statement], 0, doir.core.components.semantics.ComptimeKind.entity),
 	];
 	immutable ran = runHook(active, evaluation, statement, callHook, callArguments[], entityType(evaluation, statement));
@@ -1750,7 +1969,7 @@ private doir.core.host.HookResult foldLabelNumber(ref ActiveFunction active, ref
 	if (localNum != 0) return numberResult(evaluation, call, localNum, result);
 	if (entity == active.calleeTarget && active.calleeLabelNumber != 0)
 		return numberResult(evaluation, call, active.calleeLabelNumber, result);
-	if (entity == active.key.routine)
+	if (entity == active.symbolEntity || entity == active.key.routine)
 		return numberResult(evaluation, call, cast(ulong) active.funcSlot << 16, result);
 	return failHook(evaluation, call, "B-Label: this entity names no label or function in the active emission unit", "pass a label from `std.place_label()` or a direct callee");
 }
@@ -1794,7 +2013,7 @@ private const(doir.core.lowering.CalleeReference)* findCalleeReference(ref const
 	return null;
 }
 
-private doir.lowering.Lowered collectReachable(ref doir.query.QueryEngine engine, ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, FunctionKey rootKey, ref fp.dynarray.DynamicArray!FunctionKey worklist) {
+private doir.lowering.Lowered collectReachable(ref doir.query.QueryEngine engine, ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, FunctionKey rootKey, ref fp.dynarray.DynamicArray!FunctionKey worklist, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) imports, bool recordStats) {
 	if (!fp.dynarray.pushBack(worklist, rootKey)) return refuseEmit(evaluation);
 	for (size_t index = 0; index < fp.dynarray.size(worklist); ++index) {
 		immutable current = worklist[index];
@@ -1805,13 +2024,19 @@ private doir.lowering.Lowered collectReachable(ref doir.query.QueryEngine engine
 		}
 		if (lowered.outcome != doir.core.lowering.Lowered.done)
 			return mapCoreOutcome(evaluation, lowered.outcome, lowered.pendingAt, lowered.pendingReason);
-		if (index == 0) state.runtimeLines = lowered.runtimeLines;
+		if (index == 0 && recordStats) state.runtimeLines = lowered.runtimeLines;
 		if (index == 0 && lowered.runtimeLines == 0) return doir.lowering.Lowered.done;
-		state.emittedLabels += countPlaceLabels(evaluation, lowered.lowered.root);
+		if (recordStats) state.emittedLabels += countPlaceLabels(evaluation, lowered.lowered.root);
 		foreach (ref calleeRef; fp.dynarray.slice(lowered.lowered.callees)) {
-			++state.emittedCalls;
-			if (ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*evaluation.store, calleeRef.routine))
+			if (recordStats) ++state.emittedCalls;
+			if (ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*evaluation.store, calleeRef.routine)) {
+				bool seenImport = false;
+				foreach (existing; fp.dynarray.slice(imports)) {
+					if (existing == calleeRef.routine) seenImport = true;
+				}
+				if (!seenImport && !fp.dynarray.pushBack(imports, calleeRef.routine)) return refuseEmit(evaluation);
 				continue;
+			}
 			FunctionKey calleeKey;
 			if (!buildCalleeKey(lowered.lowered, calleeRef, current.target, current.targetIndex, calleeKey))
 				return failEmit(evaluation, calleeRef.callSite, "C-Specialize: direct call exceeds maximum inline specialization arguments", "reduce the number of comptime parameters on this function");
@@ -1846,12 +2071,21 @@ private bool buildCalleeKey(ref const doir.core.lowering.LoweredFunction lowered
 	return true;
 }
 
-private uint slotForKey(ref EmitState state, ref const FunctionKey key) {
+private const(LabelSlot)* ensureSlot(ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, ref const FunctionKey key) {
 	foreach (ref item; fp.dynarray.slice(state.labelSlots))
-		if (functionKeysEqual(item.key, key)) return item.slot;
+		if (functionKeysEqual(item.key, key)) return &item;
+	ecrs.registry.EntityId sym = key.routine;
+	if (key.keyCount > 0) {
+		sym = ecrs.context.addEntity(*evaluation.store);
+		if (sym == ecrs.registry.invalidEntity) return null;
+		if (const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, key.routine))
+			cast(void) ecrs.context.setComponent!(doir.core.components.ast.Name)(*evaluation.store, sym, *named);
+		if (const typed = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, key.routine))
+			cast(void) ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, sym, *typed);
+	}
 	immutable nextSlot = cast(uint) (fp.dynarray.size(state.labelSlots) + 1);
-	if (!fp.dynarray.pushBack(state.labelSlots, LabelSlot(key, nextSlot))) return 0;
-	return nextSlot;
+	if (!fp.dynarray.pushBack(state.labelSlots, LabelSlot([sym], key, nextSlot))) return null;
+	return &state.labelSlots[fp.dynarray.size(state.labelSlots) - 1];
 }
 
 private void collectCalleeSaved(ref ActiveFunction active) {
@@ -2223,7 +2457,11 @@ private doir.lowering.Lowered refuseEmit(ref doir.core.evaluation.Evaluation eva
 	static assert(ecrs.registry.hasRemapEntities!LoweredResult, "LoweredResult implements remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!AllocatedResult, "AllocatedResult implements remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!EmittedResult, "EmittedResult implements remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!PlaceKey, "PlaceKey implements remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!PlacedResult, "PlacedResult implements remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!LabelSlot, "LabelSlot implements remapEntities");
 	static assert(doir.query.isQuery!LowerFunction, "LowerFunction satisfies Query protocol");
 	static assert(doir.query.isQuery!AllocateRegisters, "AllocateRegisters satisfies Query protocol");
 	static assert(doir.query.isQuery!EmitFunction, "EmitFunction satisfies Query protocol");
+	static assert(doir.query.isQuery!PlaceSections, "PlaceSections satisfies Query protocol");
 }

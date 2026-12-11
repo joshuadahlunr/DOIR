@@ -63,7 +63,7 @@ enum builtinText = import("compiler.doir");
 enum builtinFile = "reference/compiler.doir";
 
 /// The rule tags whose every case a build decides, for `tests/conformance.py --profile full`; a reject case for any other tag that it passes is pending.
-static immutable string[16] decidedTags = ["O-Section", "O-Bits", "O-Fixup", "O-Artifact", "O-Format", "L-Scan", "L-Lower", "L-Tower", "L-Sema", "L-Bind", "L-Mono", "T-Value", "OS-Target", "T-Sig", "T-Optional", "IL-Steps"];
+static immutable string[17] decidedTags = ["O-Section", "O-Bits", "O-Fixup", "O-Reloc", "O-Artifact", "O-Format", "L-Scan", "L-Lower", "L-Tower", "L-Sema", "L-Bind", "L-Mono", "T-Value", "OS-Target", "T-Sig", "T-Optional", "IL-Steps"];
 
 /// The default backend a build with no target gets (`T-Value`): Mizu with the freestanding operating system and Mizu's portable binary, as `reference/backends.doir` pairs them, read as if it were `reference/default_backend.doir`.
 enum defaultBackendText = "// The default backend (T-Value): Mizu, freestanding, writing Mizu's portable binary.\n"
@@ -891,6 +891,8 @@ private bool ownsQuery(ref const Build build, ecrs.registry.EntityId owner) {
 	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!(doir.emit.AllocateRegisters))(*store, owner))
 		return doir.core.evaluation.levelOf(build.semantics.evaluation, key.key.target) != fp.pointer.notFound;
 	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!(doir.emit.EmitFunction))(*store, owner))
+		return doir.core.evaluation.levelOf(build.semantics.evaluation, key.key.target) != fp.pointer.notFound;
+	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!(doir.emit.PlaceSections))(*store, owner))
 		return doir.core.evaluation.levelOf(build.semantics.evaluation, key.key.target) != fp.pointer.notFound;
 	return false;
 }
@@ -1823,4 +1825,90 @@ version(unittest) {
 		assert(barSecond.outcome == doir.core.lowering.Lowered.done, "bar reused cleanly");
 		assert(doir.emit.emitCount == 3, "editing foo re-ran EmitFunction only for foo and not bar");
 	}
+}
+
+@system unittest { // Slice 5: PlaceSections resolves fixed addresses, internal relocations, static slots, imports, and exposes writer floor accessors in write_object
+	enum writerBackends = "mizu_inspect : namespace = {\n"
+		~ "\tmachine_path : compiler.byte_pointer = \"../machines/mizu.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(machine_path)\n"
+		~ "\tos_path : compiler.byte_pointer = \"../os/os.freestanding.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
+		~ "\texport object : namespace = {\n"
+		~ "\t\tcode_name : compiler.byte_pointer = \".text\"\n\t\tcode_flags : compiler.pointer_sized = 1\n\t\tcode_align : compiler.pointer_sized = 16\n"
+		~ "\t\tcode : compiler.section = compiler.sections.make(code_name, code_flags, code_align)\n"
+		~ "\t\tbase_addr : compiler.pointer_sized = 0x401000\n\t\t_ : compiler.section = compiler.sections.set_address(code, base_addr)\n"
+		~ "\t\tro_name : compiler.byte_pointer = \".rodata\"\n\t\tro_flags : compiler.pointer_sized = 0\n\t\tro_align : compiler.pointer_sized = 4096\n"
+		~ "\t\tread_only : compiler.section = compiler.sections.make(ro_name, ro_flags, ro_align)\n"
+		~ "\t\tdata : alias = read_only\n\t\tzero : alias = read_only\n\t\tdynamic_imports : compiler.pointer_sized = 1\n\t}\n"
+		~ "\texport compiler_impl : namespace = {\n"
+		~ "\t\twrite_object : () -> compiler.pointer_sized = {\n"
+		~ "\t\t\tout_name : compiler.byte_pointer = \"summary\"\n\t\t\tzero : compiler.pointer_sized = 0\n\t\t\tone : compiler.pointer_sized = 1\n"
+		~ "\t\t\t%64 : compiler.pointer_sized = 64\n"
+		~ "\t\t\tout : compiler.section = compiler.sections.make(out_name, zero, one)\n"
+		~ "\t\t\tsc : compiler.pointer_sized = compiler.sections.count()\n"
+		~ "\t\t\ts0 : compiler.section = compiler.sections.at(zero)\n"
+		~ "\t\t\ts1 : compiler.section = compiler.sections.at(one)\n"
+		~ "\t\t\ta0 : compiler.pointer_sized = compiler.sections.address(s0)\n"
+		~ "\t\t\ta1 : compiler.pointer_sized = compiler.sections.address(s1)\n"
+		~ "\t\t\tsz1 : compiler.pointer_sized = compiler.sections.size(s1)\n"
+		~ "\t\t\tb0 : compiler.byte = compiler.sections.byte_at(s1, zero)\n"
+		~ "\t\t\tfl0 : compiler.pointer_sized = compiler.sections.flags(s0)\n"
+		~ "\t\t\tn0 : compiler.byte_pointer = compiler.sections.name(s0)\n"
+		~ "\t\t\tsymc : compiler.pointer_sized = compiler.symbols.count()\n"
+		~ "\t\t\tent : compiler.entity = compiler.symbols.entry()\n"
+		~ "\t\t\tents : compiler.section = compiler.symbols.section(ent)\n"
+		~ "\t\t\tento : compiler.pointer_sized = compiler.symbols.offset(ent)\n"
+		~ "\t\t\tenti : compiler.pointer_sized = compiler.symbols.is_imported(ent)\n"
+		~ "\t\t\trelc : compiler.pointer_sized = compiler.relocations.count()\n"
+		~ "\t\t\t_ : compiler.pointer_sized = compiler.emit_bits(out, sc, %64)\n"
+		~ "\t\t\t_ : compiler.pointer_sized = compiler.emit_bits(out, a0, %64)\n"
+		~ "\t\t\t_ : compiler.pointer_sized = compiler.emit_bits(out, a1, %64)\n"
+		~ "\t\t\t_ : compiler.pointer_sized = compiler.emit_bits(out, sz1, %64)\n"
+		~ "\t\t\t_ : compiler.pointer_sized = compiler.emit_bits(out, fl0, %64)\n"
+		~ "\t\t\t_ : compiler.pointer_sized = compiler.emit_bits(out, symc, %64)\n"
+		~ "\t\t\t_ : compiler.pointer_sized = compiler.emit_bits(out, ents, %64)\n"
+		~ "\t\t\t_ : compiler.pointer_sized = compiler.emit_bits(out, ento, %64)\n"
+		~ "\t\t\t_ : compiler.pointer_sized = compiler.emit_bits(out, enti, %64)\n"
+		~ "\t\t\t_ : compiler.pointer_sized = compiler.emit_bits(out, relc, %64)\n"
+		~ "\t\t\t_ : compiler.byte = compiler.emit(out, b0)\n"
+		~ "\t\t\t_ : compiler.byte = compiler.emit_bytes(out, n0)\n"
+		~ "\t\t\tpath : compiler.byte_pointer = \"summary.bin\"\n"
+		~ "\t\t\t_ : compiler.section = compiler.emit_artifact(out, path)\n"
+		~ "\t\t\t_ : _ = std.return(one)\n"
+		~ "\t\t}\n"
+		~ "\t}\n"
+		~ "}\n"
+		~ "export targets : namespace = {\n"
+		~ "\texport mizu : compiler.level = compiler.levels.make(mizu_inspect)\n"
+		~ "\t_ : compiler.level = compiler.levels.lower_to(mizu, compiler.levels.builtin, mizu_inspect.machine.schedule)\n"
+		~ "\t_ : compiler.level = compiler.levels.lower_to(std.level, mizu, mizu_inspect.machine.schedule)\n}\n";
+
+	assert(fp.io.writeFile("bin/slice5_backends.doir", writerBackends), "writes temp backends");
+	scope(exit) cast(void) fp.io.removeFile("bin/slice5_backends.doir");
+	Build build;
+	scope(exit) free(build);
+	assert(open(build, Prelude.init, "slice5_prog.doir", "// backends: bin/slice5_backends.doir\n"
+		~ "msg : std.c_string = \"Hi!\"\n"
+		~ "slot : std.c_string = std.static.allocate_read_only(msg)\n"
+		~ "rt : std.c_string = std.comptime_to_runtime(slot)\n"
+		~ "_ : _ = std.halt()\n"), "slice5 program opens");
+	assert(evaluate(build) == Outcome.built, "slice5 program builds with writer floor queries");
+	assert(artifactsOf(build).length == 1, "one summary artifact emitted");
+	const bytes = doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]);
+	assert(bytes.length == 80 + 1 + 5, "10 u64 fields + 1 byte + \".text\"");
+	ulong readU64(size_t off) @nogc nothrow {
+		ulong word = 0;
+		foreach (i; 0 .. 8) word |= cast(ulong) bytes[off + i] << (i * 8);
+		return word;
+	}
+	assert(readU64(0) == 2, "2 placed sections (.text and .rodata)");
+	assert(readU64(8) == 0x401000, ".text fixed at 0x401000");
+	assert(readU64(16) == 0x402000, ".rodata aligned to 0x402000");
+	assert(readU64(24) == 4, ".rodata holds \"Hi!\\0\" (4 bytes)");
+	assert(readU64(32) == 1, ".text flags == executable (1)");
+	assert(readU64(40) >= 2, "symbols include entry and static slot");
+	assert(readU64(48) == 0, "entry lives in section 0 (.text)");
+	assert(readU64(56) == 0, "entry starts at offset 0");
+	assert(readU64(64) == 0, "entry is not imported");
+	assert(readU64(72) == 0, "zero unresolved relocations");
+	assert(bytes[80] == 'H', "byte_at(.rodata, 0) == 'H'");
+	assert(cast(const(char)[]) bytes[81 .. 86] == ".text", "sections.name(0) == \".text\"");
 }

@@ -19,14 +19,18 @@ static import doir.core.components.semantics;
 static import doir.core.components.types;
 static import doir.core.diagnostics;
 static import doir.core.evaluation;
+static import doir.core.folding;
 static import doir.core.host;
 static import doir.core.profile;
 static import doir.core.strings;
+static import doir.core.types;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
+static import ecrs.storage;
 static import fp.algorithms;
 static import fp.dynarray;
+static import fp.pointer;
 static import fp.string;
 static import std.typecons;
 
@@ -167,9 +171,131 @@ struct Section {
 	ulong flags; /// Its `SectionFlags`.
 	ulong alignment; /// Its alignment in bytes, a power of two.
 	ulong reserved; /// A zero-filled section's size in bytes.
+	ulong fixedAddress; /// Explicit load address set via `compiler.sections.set_address`, if `hasFixedAddress`.
+	bool hasFixedAddress; /// True when `compiler.sections.set_address` fixed this section's load address.
 	ubyte partial; /// The bits of the byte being filled, placed where the bit order puts them.
 	ubyte partialBits; /// How many bits of that byte are written, from 0 to 7.
 	bool partialReported; /// Whether a call needing a byte boundary has already reported this partial byte (`O-Fixup`).
+}
+
+/// One placed section inside a `PlacedObject`: aligned, joined across contributions, and patched for internal relocations (`O-Section`, `O-Format`).
+struct PlacedSection {
+	size_t section; /// Handle in `Emission.sections`.
+	ulong address; /// Assigned virtual or load address.
+	ulong flags; /// Its `SectionFlags`.
+	ulong alignment; /// Its alignment in bytes, a power of two.
+	ulong reserved; /// Placed byte size for a zero-filled section.
+	fp.dynarray.DynamicArray!ubyte bytes; /// Placed and internally relocated bytes; owned, empty when zero-filled.
+}
+
+/// One symbol in a `PlacedObject`: a defined function, static slot, section pointer, entry point, or dynamic library import (`O-Format`).
+struct PlacedSymbol {
+	mixin ecrs.relation.Relates!"entity";
+	fp.string.String name; /// ABI symbol name (`M-SymbolName` or declared name); owned.
+	size_t section; /// Defining section handle (0 for imported symbols).
+	ulong offset; /// Byte offset inside `section` (0 for imported symbols).
+	bool isImported; /// True when bound by `load_from_library` (`FP-Load`).
+	fp.string.String libraryPath; /// Library loader path for imported symbols; owned.
+}
+
+/// Input pairing one emitted symbol entity with its isolated `Contribution` for `placeSections`.
+struct PlacedContribution {
+	ecrs.registry.EntityId symbol = ecrs.registry.invalidEntity; /// Function or entry entity represented by `contribution`.
+	const(Contribution)* contribution = null; /// Borrowed isolated contribution emitted for `symbol`.
+}
+
+/// Complete placed object for one target (`roadmap.md` Phase 9): placed sections, symbols, and remaining unresolved import relocations.
+struct PlacedObject {
+	mixin ecrs.relation.Relates!"entry" EntryRel;
+	fp.dynarray.DynamicArray!PlacedSection sections; /// Placed sections in handle order; owned.
+	fp.dynarray.DynamicArray!PlacedSymbol symbols; /// Defined and imported symbols; owned.
+	fp.dynarray.DynamicArray!Relocation relocations; /// Unresolved relocations (imports) remaining for the format writer; owned.
+	bool ok = false; /// True when placement and internal relocation resolution succeeded.
+
+	/// Remaps every entity id held inside `entry`, `symbols`, and `relocations` (`E-Remap`).
+	///
+	/// Params:
+	///   self = Placed object to remap in place.
+	///   remap = Entity remapping table.
+	///
+	/// Examples:
+	/// ---
+	/// static import ecrs.registry;
+	/// PlacedObject placed;
+	/// placed.entry = 1;
+	/// immutable ecrs.registry.EntityId[2] remap = [0, 5];
+	/// PlacedObject.remapEntities(placed, remap[]);
+	/// assert(placed.entry == 5);
+	/// ---
+	static void remapEntities(ref PlacedObject self, const(ecrs.registry.EntityId)[] remap) @nogc nothrow {
+		EntryRel.remapEntities(self, remap);
+		foreach (ref sym; fp.dynarray.slice(self.symbols)) PlacedSymbol.remapEntities(sym, remap);
+		foreach (ref reloc; fp.dynarray.slice(self.relocations)) Relocation.remapEntities(reloc, remap);
+	}
+
+	/// Hashes placed sections, symbols, and relocations for `fp.lifecycle.contentHash`.
+	///
+	/// Params:
+	///   self = Placed object to hash.
+	/// Returns: 64-bit content hash.
+	///
+	/// Examples:
+	/// ---
+	/// PlacedObject placed;
+	/// assert(PlacedObject.contentHash(placed) == PlacedObject.contentHash(placed));
+	/// ---
+	static size_t contentHash(ref const PlacedObject self) @nogc nothrow {
+		ulong hash = fp.algorithms.chainStart;
+		hash = fp.algorithms.combine(hash, self.entry);
+		hash = fp.algorithms.combine(hash, self.ok ? 1UL : 0UL);
+		foreach (ref sec; fp.dynarray.slice(self.sections)) {
+			hash = fp.algorithms.combine(hash, sec.section);
+			hash = fp.algorithms.combine(hash, sec.address);
+			hash = fp.algorithms.combine(hash, sec.reserved);
+			hash = fp.algorithms.combine(hash, fp.algorithms.hashBytes(fp.dynarray.slice(sec.bytes)));
+		}
+		foreach (ref sym; fp.dynarray.slice(self.symbols)) {
+			hash = fp.algorithms.combine(hash, sym.entity);
+			hash = fp.algorithms.combine(hash, sym.section);
+			hash = fp.algorithms.combine(hash, sym.offset);
+			hash = fp.algorithms.combine(hash, sym.isImported ? 1UL : 0UL);
+			hash = fp.algorithms.combine(hash, fp.algorithms.hashBytes(cast(const(ubyte)[]) fp.string.slice(sym.name)));
+		}
+		foreach (ref reloc; fp.dynarray.slice(self.relocations)) {
+			hash = fp.algorithms.combine(hash, reloc.section);
+			hash = fp.algorithms.combine(hash, reloc.offset);
+			hash = fp.algorithms.combine(hash, reloc.target);
+		}
+		return cast(size_t) hash;
+	}
+
+	/// Compares two placed objects byte-for-byte for query early cutoff.
+	///
+	/// Params:
+	///   first = First placed object.
+	///   second = Second placed object.
+	/// Returns: True when sections, symbols, and relocations are identical.
+	///
+	/// Examples:
+	/// ---
+	/// PlacedObject left, right;
+	/// assert(PlacedObject.equal(left, right));
+	/// ---
+	static bool equal(ref const PlacedObject first, ref const PlacedObject second) @nogc nothrow {
+		return placedEqual(first, second);
+	}
+
+	/// Releases owned buffers when a memoized `PlaceSections` query value is evicted or replaced.
+	///
+	/// Examples:
+	/// ---
+	/// PlacedObject placed;
+	/// placed.finalize();
+	/// assert(placed.sections.isNull);
+	/// ---
+	void finalize() @nogc nothrow {
+		free(this);
+	}
 }
 
 /// A file the build writes once it succeeds (`O-Artifact`): `section`'s bytes, at `path` under the output directory.
@@ -186,6 +312,7 @@ struct Emission {
 	fp.dynarray.DynamicArray!Artifact artifacts; /// In the order they were asked for; owned.
 	fp.dynarray.DynamicArray!Relocation relocations; /// Relocations emitted directly on sections or appended from contributions; owned.
 	Contribution* activeContribution = null; /// Active isolated contribution while `EmitFunction` runs, or null for direct section writes.
+	const(PlacedObject)* placed = null; /// Active placed object while `compiler_impl.write_object` runs, or null before placement.
 	BitOrder bitOrder; /// The order declared at `bitOrderSite`, or `undeclared`.
 }
 
@@ -234,7 +361,160 @@ void free(ref Emission emission) {
 	fp.dynarray.free(emission.artifacts);
 	fp.dynarray.free(emission.relocations);
 	emission.activeContribution = null;
+	emission.placed = null;
 	emission.bitOrder = BitOrder.undeclared;
+}
+
+/// Frees all sections, symbols, and relocations owned by `placed`, leaving it empty.
+///
+/// Params:
+///   placed = Placed object to release.
+/// Examples:
+/// ---
+/// PlacedObject placed;
+/// free(placed);
+/// assert(placed.sections.isNull);
+/// ---
+void free(ref PlacedObject placed) {
+	fp.dynarray.free(placed.sections);
+	fp.dynarray.free(placed.symbols);
+	fp.dynarray.free(placed.relocations);
+	placed = PlacedObject.init;
+}
+
+/// Returns the placed byte size of `section`: `bytes.length` or `reserved` when zero-filled.
+///
+/// Params:
+///   section = Placed section to measure.
+/// Returns: Size in bytes.
+/// Examples:
+/// ---
+/// PlacedSection section;
+/// section.flags = SectionFlags.zeroFilled;
+/// section.reserved = 32;
+/// assert(placedSize(section) == 32);
+/// ---
+ulong placedSize(ref const PlacedSection section) {
+	return (section.flags & SectionFlags.zeroFilled) != 0 ? section.reserved : fp.dynarray.size(section.bytes);
+}
+
+/// Compares two `PlacedObject` values for structural equality (query early cutoff).
+///
+/// Params:
+///   first = First placed object.
+///   second = Second placed object.
+/// Returns: True when both objects contain identical sections, symbols, and relocations.
+/// Examples:
+/// ---
+/// PlacedObject left, right;
+/// assert(placedEqual(left, right));
+/// ---
+bool placedEqual(ref const PlacedObject first, ref const PlacedObject second) {
+	if (first.ok != second.ok || first.entry != second.entry) return false;
+	const leftSec = fp.dynarray.slice(first.sections);
+	const rightSec = fp.dynarray.slice(second.sections);
+	if (leftSec.length != rightSec.length) return false;
+	foreach (i; 0 .. leftSec.length) {
+		if (leftSec[i].section != rightSec[i].section || leftSec[i].address != rightSec[i].address
+			|| leftSec[i].flags != rightSec[i].flags || leftSec[i].alignment != rightSec[i].alignment
+			|| leftSec[i].reserved != rightSec[i].reserved
+			|| fp.dynarray.slice(leftSec[i].bytes) != fp.dynarray.slice(rightSec[i].bytes))
+			return false;
+	}
+	const leftSym = fp.dynarray.slice(first.symbols);
+	const rightSym = fp.dynarray.slice(second.symbols);
+	if (leftSym.length != rightSym.length) return false;
+	foreach (i; 0 .. leftSym.length) {
+		if (leftSym[i].entity != rightSym[i].entity || leftSym[i].section != rightSym[i].section
+			|| leftSym[i].offset != rightSym[i].offset || leftSym[i].isImported != rightSym[i].isImported
+			|| fp.string.slice(leftSym[i].name) != fp.string.slice(rightSym[i].name)
+			|| fp.string.slice(leftSym[i].libraryPath) != fp.string.slice(rightSym[i].libraryPath))
+			return false;
+	}
+	const leftRel = fp.dynarray.slice(first.relocations);
+	const rightRel = fp.dynarray.slice(second.relocations);
+	if (leftRel.length != rightRel.length) return false;
+	foreach (i; 0 .. leftRel.length)
+		if (leftRel[i].section != rightRel[i].section || leftRel[i].offset != rightRel[i].offset
+			|| leftRel[i].target != rightRel[i].target || leftRel[i].kind != rightRel[i].kind
+			|| leftRel[i].addend != rightRel[i].addend)
+			return false;
+	return true;
+}
+
+/// Joins and aligns comptime sections, `StaticSlot`s, `SectionPointer`s, and per-function `Contribution`s, assigns section addresses, resolves internal relocations, and retains unresolved import relocations (`O-Section`, `O-Reloc`, `O-Format`).
+///
+/// Params:
+///   evaluation = Active evaluation holding the store and strings.
+///   emission = Comptime emission holding section descriptors and comptime writes.
+///   target = Host target backend root entity (for `object.{read_only,data,zero}` and `machine.byte_order`).
+///   entry = Program root entry entity.
+///   contributions = Ordered emitted function contributions (entry first).
+///   importedCallees = Referenced `ImportedFrom` prototype entities discovered during lowering.
+///   output = Output `PlacedObject` populated on success (freed on failure).
+///
+/// Returns: True if placement and internal relocation resolution succeeded, false on error or refusal.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// Emission emission;
+/// PlacedObject placed;
+/// scope(exit) free(placed);
+/// immutable root = ecrs.context.addEntity(store);
+/// assert(placeSections(evaluation, emission, root, root, null, null, placed));
+/// assert(placed.ok);
+/// ---
+bool placeSections(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ecrs.registry.EntityId target, ecrs.registry.EntityId entry, const(PlacedContribution)[] contributions, const(ecrs.registry.EntityId)[] importedCallees, ref PlacedObject output) {
+	free(output);
+	output.entry = entry;
+	fp.dynarray.DynamicArray!Relocation pendingRelocs;
+	scope(exit) fp.dynarray.free(pendingRelocs);
+	if (!seedPlacedSections(evaluation, emission, output, pendingRelocs)) return abortPlacement(output);
+	if (!placeSectionPointers(evaluation, output)) return abortPlacement(output);
+	if (!placeContributions(evaluation, emission, contributions, output, pendingRelocs)) return abortPlacement(output);
+	if (!placeStaticSlots(evaluation, emission, target, output)) return abortPlacement(output);
+	if (!placeImportedSymbols(evaluation, importedCallees, fp.dynarray.slice(pendingRelocs), output)) return abortPlacement(output);
+	assignSectionAddresses(emission, output);
+	immutable bigEndian = targetByteOrder(evaluation, target) != 0;
+	if (!resolveRelocations(evaluation, fp.dynarray.slice(pendingRelocs), bigEndian, output)) return abortPlacement(output);
+	output.ok = true;
+	return true;
+}
+
+/// Copies the placed bytes and reserved sizes of `placed` back into `emission`'s corresponding sections so direct artifact emission (such as `format.flat.doir`) and `sections.copy` read the placed image.
+///
+/// Params:
+///   emission = Target emission to synchronize.
+///   placed = Finished placed object.
+///
+/// Returns: False on allocation refusal.
+/// Examples:
+/// ---
+/// Emission emission;
+/// PlacedObject placed;
+/// assert(syncPlacedSections(emission, placed));
+/// ---
+bool syncPlacedSections(ref Emission emission, ref const PlacedObject placed) {
+	foreach (ref placedSec; fp.dynarray.slice(placed.sections)) {
+		if (placedSec.section >= fp.dynarray.size(emission.sections)) continue;
+		auto section = &emission.sections[placedSec.section];
+		section.partial = 0;
+		section.partialBits = 0;
+		section.partialReported = false;
+		if ((section.flags & SectionFlags.zeroFilled) != 0) {
+			section.reserved = placedSec.reserved;
+			fp.dynarray.clear(section.bytes);
+		} else {
+			fp.dynarray.clear(section.bytes);
+			if (!fp.dynarray.concatenate(section.bytes, fp.dynarray.slice(placedSec.bytes))) return false;
+		}
+	}
+	return true;
 }
 
 /// Frees every section buffer and relocation list owned by `contribution`, leaving it empty.
@@ -521,6 +801,13 @@ doir.core.host.HookResult foldWith(ref doir.core.evaluation.Evaluation evaluatio
 		case Builtin.copy: return copy(state);
 		case Builtin.pointerAt: return pointerAt(state);
 		case Builtin.relocate: return relocate(state);
+		case Builtin.setAddress: return setAddress(state);
+		case Builtin.sectionsCount, Builtin.sectionsAt, Builtin.sectionsName, Builtin.sectionsFlags, Builtin.sectionsAddress, Builtin.sectionsSize, Builtin.sectionsByteAt:
+			return foldSectionQuery(state, builtin);
+		case Builtin.symbolsCount, Builtin.symbolsAt, Builtin.symbolsName, Builtin.symbolsSection, Builtin.symbolsOffset, Builtin.symbolsIsImported, Builtin.symbolsLibraryPath, Builtin.symbolsEntry:
+			return foldSymbolQuery(state, builtin);
+		case Builtin.relocationsCount, Builtin.relocationsSection, Builtin.relocationsOffset, Builtin.relocationsKind, Builtin.relocationsAddend, Builtin.relocationsTarget:
+			return foldRelocationQuery(state, builtin);
 	}
 }
 
@@ -638,12 +925,46 @@ private enum Builtin : ubyte {
 	copy,
 	pointerAt,
 	relocate,
+	setAddress,
+	sectionsCount,
+	sectionsAt,
+	sectionsName,
+	sectionsFlags,
+	sectionsAddress,
+	sectionsSize,
+	sectionsByteAt,
+	symbolsCount,
+	symbolsAt,
+	symbolsName,
+	symbolsSection,
+	symbolsOffset,
+	symbolsIsImported,
+	symbolsLibraryPath,
+	symbolsEntry,
+	relocationsCount,
+	relocationsSection,
+	relocationsOffset,
+	relocationsKind,
+	relocationsAddend,
+	relocationsTarget,
 }
 
-private static immutable string[Builtin.max + 1] builtinNames = ["", "sections.make", "emit", "emit_bytes", "emit_bits", "reserve", "position", "patch", "emit_artifact", "assembler.bit_order", "sections.copy", "sections.pointer_at", "relocate"];
+private static immutable string[Builtin.max + 1] builtinNames = [
+	"", "sections.make", "emit", "emit_bytes", "emit_bits", "reserve", "position", "patch", "emit_artifact",
+	"assembler.bit_order", "sections.copy", "sections.pointer_at", "relocate", "sections.set_address",
+	"sections.count", "sections.at", "sections.name", "sections.flags", "sections.address", "sections.size", "sections.byte_at",
+	"symbols.count", "symbols.at", "symbols.name", "symbols.section", "symbols.offset", "symbols.is_imported", "symbols.library_path", "symbols.entry",
+	"relocations.count", "relocations.section", "relocations.offset", "relocations.kind", "relocations.addend", "relocations.target",
+];
 
 // How many arguments each builtin takes, as `reference/compiler.doir` declares it.
-private static immutable size_t[Builtin.max + 1] arities = [0, 3, 2, 2, 3, 2, 1, 3, 2, 1, 2, 2, 5];
+private static immutable size_t[Builtin.max + 1] arities = [
+	0, 3, 2, 2, 3, 2, 1, 3, 2,
+	1, 2, 2, 5, 2,
+	0, 1, 1, 1, 1, 1, 2,
+	0, 1, 1, 1, 1, 1, 1, 0,
+	0, 1, 1, 1, 1, 1,
+];
 
 // What a call being folded works on.
 private struct Fold {
@@ -1014,6 +1335,442 @@ private doir.core.host.HookResult declareBitOrder(ref Fold fold) {
 	return done(fold, order.get);
 }
 
+// `compiler.sections.set_address(s, address)`: fixes a section's virtual or load address before placement (`O-Section`).
+private doir.core.host.HookResult setAddress(ref Fold fold) {
+	auto section = sectionAt(fold, 0);
+	if (section is null) return doir.core.host.HookResult.failed;
+	const address = integerAt(fold, 1);
+	if (address.isNull) return reject(fold, "O-Section: `compiler.sections.set_address` expects an integer address", "pass a comptime `pointer_sized` address");
+	section.fixedAddress = address.get;
+	section.hasFixedAddress = true;
+	return done(fold, integerAt(fold, 0).get);
+}
+
+// Folds `compiler.sections.{count, at, name, flags, address, size, byte_at}` (`O-Format`).
+private doir.core.host.HookResult foldSectionQuery(ref Fold fold, Builtin builtin) {
+	if (builtin == Builtin.sectionsName || builtin == Builtin.sectionsFlags) {
+		const section = sectionAt(fold, 0);
+		if (section is null) return doir.core.host.HookResult.failed;
+		if (builtin == Builtin.sectionsFlags) return done(fold, section.flags);
+		return stringResult(fold, fp.string.slice(section.name));
+	}
+	if (fold.emission.placed is null)
+		return reject(fold, "O-Format: placed section queries are available only after `place_sections` inside `compiler_impl.write_object`", "read placed section layout inside `compiler_impl.write_object`");
+	const placed = fold.emission.placed;
+	if (builtin == Builtin.sectionsCount) return done(fold, fp.dynarray.size(placed.sections));
+	if (builtin == Builtin.sectionsAt) {
+		const index = integerAt(fold, 0);
+		if (index.isNull || index.get >= fp.dynarray.size(placed.sections))
+			return reject(fold, "O-Format: `compiler.sections.at` index out of bounds", "pass an index below `compiler.sections.count()`");
+		return done(fold, placed.sections[cast(size_t) index.get].section);
+	}
+	const handle = integerAt(fold, 0);
+	if (handle.isNull || handle.get >= fp.dynarray.size(placed.sections))
+		return reject(fold, "O-Format: this section was not present when `place_sections` ran", "pass a placed object section handle");
+	const placedSec = &placed.sections[cast(size_t) handle.get];
+	if (builtin == Builtin.sectionsAddress) return done(fold, placedSec.address);
+	if (builtin == Builtin.sectionsSize) return done(fold, placedSize(*placedSec));
+	const offset = integerAt(fold, 1);
+	if (offset.isNull || offset.get >= placedSize(*placedSec))
+		return reject(fold, "O-Format: `compiler.sections.byte_at` offset out of bounds", "pass an offset below `compiler.sections.size(s)`");
+	immutable byteVal = (placedSec.flags & SectionFlags.zeroFilled) != 0 ? 0UL : placedSec.bytes[cast(size_t) offset.get];
+	return done(fold, byteVal);
+}
+
+// Folds `compiler.symbols.{count, at, name, section, offset, is_imported, library_path, entry}` (`O-Format`).
+private doir.core.host.HookResult foldSymbolQuery(ref Fold fold, Builtin builtin) {
+	if (fold.emission.placed is null)
+		return reject(fold, "O-Format: symbol queries are available only after `place_sections` inside `compiler_impl.write_object`", "read symbols inside `compiler_impl.write_object`");
+	const placed = fold.emission.placed;
+	if (builtin == Builtin.symbolsCount) return done(fold, fp.dynarray.size(placed.symbols));
+	if (builtin == Builtin.symbolsEntry) return entityResult(fold, placed.entry);
+	if (builtin == Builtin.symbolsAt) {
+		const index = integerAt(fold, 0);
+		if (index.isNull || index.get >= fp.dynarray.size(placed.symbols))
+			return reject(fold, "O-Format: `compiler.symbols.at` index out of bounds", "pass an index below `compiler.symbols.count()`");
+		return entityResult(fold, placed.symbols[cast(size_t) index.get].entity);
+	}
+	if (fold.arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return reject(fold, "O-Format: symbol accessor expects a symbol entity", "pass an entity from `compiler.symbols.at` or `compiler.symbols.entry`");
+	const sym = findPlacedSymbol(*placed, fold.arguments[0].entity);
+	if (sym is null)
+		return reject(fold, "O-Format: this entity is not a symbol in the placed object", "pass an entity returned by `compiler.symbols.at` or `compiler.symbols.entry`");
+	if (builtin == Builtin.symbolsName) return stringResult(fold, fp.string.slice(sym.name));
+	if (builtin == Builtin.symbolsSection) return done(fold, sym.section);
+	if (builtin == Builtin.symbolsOffset) return done(fold, sym.offset);
+	if (builtin == Builtin.symbolsIsImported) return done(fold, sym.isImported ? 1 : 0);
+	return stringResult(fold, fp.string.slice(sym.libraryPath));
+}
+
+// Folds `compiler.relocations.{count, section, offset, kind, addend, target}` (`O-Format`).
+private doir.core.host.HookResult foldRelocationQuery(ref Fold fold, Builtin builtin) {
+	if (fold.emission.placed is null)
+		return reject(fold, "O-Format: relocation queries are available only after `place_sections` inside `compiler_impl.write_object`", "read relocations inside `compiler_impl.write_object`");
+	const placed = fold.emission.placed;
+	if (builtin == Builtin.relocationsCount) return done(fold, fp.dynarray.size(placed.relocations));
+	const index = integerAt(fold, 0);
+	if (index.isNull || index.get >= fp.dynarray.size(placed.relocations))
+		return reject(fold, "O-Format: relocation index out of bounds", "pass an index below `compiler.relocations.count()`");
+	const reloc = &placed.relocations[cast(size_t) index.get];
+	if (builtin == Builtin.relocationsSection) return done(fold, reloc.section);
+	if (builtin == Builtin.relocationsOffset) return done(fold, reloc.offset);
+	if (builtin == Builtin.relocationsKind) return done(fold, cast(ulong) reloc.kind);
+	if (builtin == Builtin.relocationsAddend) return done(fold, cast(ulong) reloc.addend);
+	return entityResult(fold, reloc.target);
+}
+
+private doir.core.host.HookResult entityResult(ref Fold fold, ecrs.registry.EntityId entity) {
+	*fold.result = doir.core.components.semantics.Comptime([entity], 0, doir.core.components.semantics.ComptimeKind.entity);
+	return doir.core.host.HookResult.done;
+}
+
+private doir.core.host.HookResult stringResult(ref Fold fold, const(char)[] text) {
+	if (fold.evaluation.strings is null) return refuse(fold);
+	immutable id = doir.core.strings.intern(*fold.evaluation.strings, text);
+	if (id == doir.core.strings.refused) return refuse(fold);
+	*fold.result = doir.core.components.semantics.Comptime([typeOf(*fold.evaluation, fold.call)], id.value, doir.core.components.semantics.ComptimeKind.bytes);
+	return doir.core.host.HookResult.done;
+}
+
+
+// --- placement implementation ------------------------------------------------
+
+private bool abortPlacement(ref PlacedObject output) {
+	free(output);
+	return false;
+}
+
+private const(PlacedSymbol)* findPlacedSymbol(ref const PlacedObject placed, ecrs.registry.EntityId entity) {
+	foreach (ref sym; fp.dynarray.slice(placed.symbols)) {
+		if (sym.entity == entity) return &sym;
+	}
+	return null;
+}
+
+private bool seedPlacedSections(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ref PlacedObject output, ref fp.dynarray.DynamicArray!Relocation pendingRelocs) {
+	foreach (i, ref section; fp.dynarray.slice(emission.sections)) {
+		PlacedSection placedSec;
+		placedSec.section = i;
+		placedSec.flags = section.flags;
+		placedSec.alignment = section.alignment == 0 ? 1 : section.alignment;
+		placedSec.reserved = section.reserved;
+		if ((section.flags & SectionFlags.zeroFilled) == 0 && !fp.dynarray.concatenate(placedSec.bytes, fp.dynarray.slice(section.bytes))) {
+			evaluation.refused = true;
+			return false;
+		}
+		if (!fp.dynarray.pushBack(output.sections, placedSec)) {
+			evaluation.refused = true;
+			return false;
+		}
+	}
+	foreach (ref reloc; fp.dynarray.slice(emission.relocations)) {
+		if (!fp.dynarray.pushBack(pendingRelocs, reloc)) {
+			evaluation.refused = true;
+			return false;
+		}
+	}
+	return true;
+}
+
+private bool placeSectionPointers(ref doir.core.evaluation.Evaluation evaluation, ref PlacedObject output) {
+	auto store = evaluation.store;
+	immutable compId = ecrs.registry.componentId!(doir.core.components.types.SectionPointer)();
+	auto storage = compId == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, compId);
+	if (storage is null) return true;
+	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
+		if (owner == ecrs.registry.invalidEntity) continue;
+		const pointer = ecrs.context.getComponent!(doir.core.components.types.SectionPointer)(*store, owner);
+		if (pointer.section >= fp.dynarray.size(output.sections)) continue;
+		if (!addPlacedSymbol(evaluation, output, owner, pointer.section, pointer.offset, false, null)) return false;
+	}
+	return true;
+}
+
+private bool placeStaticSlots(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ecrs.registry.EntityId target, ref PlacedObject output) {
+	auto store = evaluation.store;
+	immutable compId = ecrs.registry.componentId!(doir.core.components.types.StaticSlot)();
+	auto storage = compId == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, compId);
+	if (storage is null || fp.dynarray.size(output.sections) == 0) return true;
+	immutable roSec = findObjectSection(evaluation, emission, target, "read_only");
+	immutable dataSec = findObjectSection(evaluation, emission, target, "data");
+	immutable zeroSec = findObjectSection(evaluation, emission, target, "zero");
+	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
+		if (owner == ecrs.registry.invalidEntity) continue;
+		const slot = ecrs.context.getComponent!(doir.core.components.types.StaticSlot)(*store, owner);
+		size_t secIdx = fp.pointer.notFound;
+		final switch (slot.role) {
+			case doir.core.components.types.StaticRole.readOnly:
+				secIdx = roSec;
+				break;
+			case doir.core.components.types.StaticRole.data:
+				secIdx = dataSec;
+				break;
+			case doir.core.components.types.StaticRole.zero:
+				secIdx = zeroSec;
+				break;
+		}
+		if (secIdx == fp.pointer.notFound || secIdx >= fp.dynarray.size(output.sections)) continue;
+		auto placedSec = &output.sections[secIdx];
+		immutable alignVal = slot.alignBytes == 0 ? 1 : slot.alignBytes;
+		if (!alignPlacedSection(*placedSec, alignVal)) {
+			evaluation.refused = true;
+			return false;
+		}
+		immutable offset = placedSize(*placedSec);
+		if (!appendStaticPayload(*placedSec, slot)) {
+			evaluation.refused = true;
+			return false;
+		}
+		if (!addPlacedSymbol(evaluation, output, owner, secIdx, offset, false, null)) return false;
+	}
+	return true;
+}
+
+private bool appendStaticPayload(ref PlacedSection section, ref const doir.core.components.types.StaticSlot slot) {
+	immutable sizeBytes = slot.sizeBytes == 0 ? 1 : slot.sizeBytes;
+	if ((section.flags & SectionFlags.zeroFilled) != 0) {
+		section.reserved += sizeBytes;
+		return true;
+	}
+	const initial = fp.dynarray.slice(slot.bytes);
+	immutable copyLen = initial.length < sizeBytes ? initial.length : cast(size_t) sizeBytes;
+	if (copyLen != 0 && !fp.dynarray.concatenate(section.bytes, initial[0 .. copyLen])) return false;
+	immutable pad = sizeBytes - copyLen;
+	if (pad != 0) {
+		immutable start = fp.dynarray.size(section.bytes);
+		if (fp.dynarray.resize(section.bytes, cast(size_t) (start + pad)) is null) return false;
+		fp.dynarray.slice(section.bytes)[start .. $] = 0;
+	}
+	return true;
+}
+
+private bool placeContributions(ref doir.core.evaluation.Evaluation evaluation, ref const Emission, const(PlacedContribution)[] contributions, ref PlacedObject output, ref fp.dynarray.DynamicArray!Relocation pendingRelocs) {
+	foreach (ref item; contributions) {
+		if (item.contribution is null) continue;
+		bool recordedSymbol = false;
+		foreach (ref part; fp.dynarray.slice(item.contribution.sections)) {
+			if (part.section >= fp.dynarray.size(output.sections)) continue;
+			auto placedSec = &output.sections[part.section];
+			immutable alignVal = placedSec.alignment > 16 ? 16 : placedSec.alignment;
+			if (placedSize(*placedSec) != 0 && !alignPlacedSection(*placedSec, alignVal)) {
+				evaluation.refused = true;
+				return false;
+			}
+			immutable startOffset = placedSize(*placedSec);
+			if (!recordedSymbol && item.symbol != ecrs.registry.invalidEntity && findPlacedSymbol(output, item.symbol) is null) {
+				if (!addPlacedSymbol(evaluation, output, item.symbol, part.section, startOffset, false, null)) return false;
+				recordedSymbol = true;
+			}
+			if ((placedSec.flags & SectionFlags.zeroFilled) != 0) placedSec.reserved += part.reserved;
+			else if (!fp.dynarray.concatenate(placedSec.bytes, fp.dynarray.slice(part.bytes))) {
+				evaluation.refused = true;
+				return false;
+			}
+			foreach (ref reloc; fp.dynarray.slice(item.contribution.relocations)) {
+				if (reloc.section != part.section) continue;
+				Relocation adjusted = reloc;
+				adjusted.offset += startOffset;
+				if (!fp.dynarray.pushBack(pendingRelocs, adjusted)) {
+					evaluation.refused = true;
+					return false;
+				}
+			}
+		}
+	}
+	return true;
+}
+
+private bool placeImportedSymbols(ref doir.core.evaluation.Evaluation evaluation, const(ecrs.registry.EntityId)[] importedCallees, const(Relocation)[] pendingRelocs, ref PlacedObject output) {
+	foreach (entity; importedCallees) {
+		if (!recordImportedEntity(evaluation, entity, output)) return false;
+	}
+	foreach (ref reloc; pendingRelocs) {
+		if (!recordImportedEntity(evaluation, reloc.target, output)) return false;
+	}
+	return true;
+}
+
+private bool recordImportedEntity(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, ref PlacedObject output) {
+	if (entity == ecrs.registry.invalidEntity || findPlacedSymbol(output, entity) !is null) return true;
+	const imported = ecrs.context.findComponent!(doir.core.components.types.ImportedFrom)(*evaluation.store, entity);
+	if (imported is null) return true;
+	const(char)[] libPath = null;
+	const library = ecrs.context.findComponent!(doir.core.components.types.Library)(*evaluation.store, imported.library);
+	if (library !is null && fp.dynarray.size(library.paths) != 0 && evaluation.strings !is null)
+		libPath = doir.core.strings.text(*evaluation.strings, library.paths[0]);
+	return addPlacedSymbol(evaluation, output, entity, 0, 0, true, libPath);
+}
+
+private bool addPlacedSymbol(ref doir.core.evaluation.Evaluation evaluation, ref PlacedObject output, ecrs.registry.EntityId entity, size_t section, ulong offset, bool isImported, const(char)[] libPath) {
+	const nameText = symbolNameText(evaluation, entity, output.entry);
+	PlacedSymbol sym;
+	sym.entity = entity;
+	sym.section = section;
+	sym.offset = offset;
+	sym.isImported = isImported;
+	if (nameText.length != 0) {
+		const copied = fp.string.clone(nameText);
+		if (copied.isNull) {
+			evaluation.refused = true;
+			return false;
+		}
+		sym.name = fp.string.String(cast(char*) copied.get.ptr);
+	}
+	if (libPath.length != 0) {
+		const copiedLib = fp.string.clone(libPath);
+		if (copiedLib.isNull) {
+			fp.string.free(sym.name);
+			evaluation.refused = true;
+			return false;
+		}
+		sym.libraryPath = fp.string.String(cast(char*) copiedLib.get.ptr);
+	}
+	if (!fp.dynarray.pushBack(output.symbols, sym)) {
+		evaluation.refused = true;
+		return false;
+	}
+	return true;
+}
+
+private const(char)[] symbolNameText(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, ecrs.registry.EntityId entry) {
+	if (evaluation.strings is null) return entity == entry ? "_start" : null;
+	if (const renamed = ecrs.context.findComponent!(doir.core.components.types.SymbolName)(*evaluation.store, entity))
+		return doir.core.strings.text(*evaluation.strings, renamed.value);
+	if (const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, entity))
+		return doir.core.strings.text(*evaluation.strings, named.value);
+	return entity == entry ? "_start" : null;
+}
+
+private void assignSectionAddresses(ref const Emission emission, ref PlacedObject output) {
+	ulong cursor = 0;
+	foreach (i, ref sec; fp.dynarray.slice(output.sections)) {
+		if (i < fp.dynarray.size(emission.sections) && emission.sections[i].hasFixedAddress)
+			sec.address = emission.sections[i].fixedAddress;
+		else
+			sec.address = fp.algorithms.alignUp(cursor, sec.alignment == 0 ? 1 : sec.alignment);
+		immutable end = sec.address + placedSize(sec);
+		if (end > cursor) cursor = end;
+	}
+}
+
+private bool resolveRelocations(ref doir.core.evaluation.Evaluation evaluation, const(Relocation)[] pendingRelocs, bool bigEndian, ref PlacedObject output) {
+	foreach (ref reloc; pendingRelocs) {
+		if (reloc.section >= fp.dynarray.size(output.sections)) {
+			cast(void) doir.core.evaluation.report(evaluation, reloc.site, diagnose.Kind.error, "O-Reloc: relocation refers to an unknown section", "pass a section created by `compiler.sections.make`");
+			return false;
+		}
+		const targetSym = findPlacedSymbol(output, reloc.target);
+		if (targetSym is null) {
+			cast(void) doir.core.evaluation.report(evaluation, reloc.site, diagnose.Kind.error, "O-Reloc: relocation targets a symbol with no placed definition or import", "relocate only against a defined function, static slot, section pointer, or imported symbol");
+			return false;
+		}
+		if (targetSym.isImported) {
+			if (!fp.dynarray.pushBack(output.relocations, reloc)) {
+				evaluation.refused = true;
+				return false;
+			}
+			continue;
+		}
+		if (!patchRelocation(evaluation, reloc, *targetSym, bigEndian, output)) return false;
+	}
+	return true;
+}
+
+private bool patchRelocation(ref doir.core.evaluation.Evaluation evaluation, ref const Relocation reloc, ref const PlacedSymbol targetSym, bool bigEndian, ref PlacedObject output) {
+	auto sec = &output.sections[reloc.section];
+	auto buffer = fp.dynarray.slice(sec.bytes);
+	immutable ulong targetAddr = output.sections[targetSym.section].address + targetSym.offset;
+	immutable ulong patchAddr = sec.address + reloc.offset;
+	immutable size_t width = reloc.kind == RelocationKind.absolute64 ? 8 : 4;
+	if (reloc.offset > buffer.length || buffer.length - reloc.offset < width) {
+		cast(void) doir.core.evaluation.report(evaluation, reloc.site, diagnose.Kind.error, "O-Reloc: relocation patch site extends past the end of its section", "emit enough placeholder bytes before recording a relocation at this offset");
+		return false;
+	}
+	ulong encoded = 0;
+	final switch (reloc.kind) {
+		case RelocationKind.absolute64:
+			encoded = cast(ulong) (cast(long) targetAddr + reloc.addend);
+			break;
+		case RelocationKind.absolute32:
+			immutable long val32 = cast(long) targetAddr + reloc.addend;
+			if (val32 < int.min || val32 > cast(long) uint.max) {
+				cast(void) doir.core.evaluation.report(evaluation, reloc.site, diagnose.Kind.error, "O-Reloc: 32-bit absolute relocation target address does not fit in 32 bits", "use `compiler.relocations.absolute_64` or place the target below 4 GiB");
+				return false;
+			}
+			encoded = cast(uint) val32;
+			break;
+		case RelocationKind.pcRelative32:
+			immutable long disp = cast(long) targetAddr + reloc.addend - cast(long) patchAddr;
+			if (disp < int.min || disp > int.max) {
+				cast(void) doir.core.evaluation.report(evaluation, reloc.site, diagnose.Kind.error, "O-Reloc: 32-bit PC-relative relocation displacement is out of signed 32-bit range", "place the target within 2 GiB of the call or load site");
+				return false;
+			}
+			encoded = cast(uint) cast(int) disp;
+			break;
+	}
+	immutable pos = cast(size_t) reloc.offset;
+	foreach (byteIdx; 0 .. width) {
+		immutable shift = (bigEndian ? (width - 1 - byteIdx) : byteIdx) * 8;
+		buffer[pos + byteIdx] = cast(ubyte) ((encoded >> shift) & 0xFF);
+	}
+	return true;
+}
+
+private bool alignPlacedSection(ref PlacedSection section, ulong alignment) {
+	immutable effective = alignment == 0 ? 1 : alignment;
+	immutable current = placedSize(section);
+	immutable aligned = fp.algorithms.alignUp(current, effective);
+	immutable pad = aligned - current;
+	if (pad == 0) return true;
+	if ((section.flags & SectionFlags.zeroFilled) != 0) {
+		section.reserved += pad;
+		return true;
+	}
+	immutable start = fp.dynarray.size(section.bytes);
+	if (fp.dynarray.resize(section.bytes, cast(size_t) (start + pad)) is null) return false;
+	fp.dynarray.slice(section.bytes)[start .. $] = 0;
+	return true;
+}
+
+private size_t findObjectSection(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ecrs.registry.EntityId target, string roleName) {
+	if (target == ecrs.registry.invalidEntity || evaluation.strings is null) return fp.pointer.notFound;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, target);
+	if (block is null) return fp.pointer.notFound;
+	foreach (entry; fp.dynarray.slice(block.related)) {
+		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, entry);
+		if (named is null || doir.core.strings.text(*evaluation.strings, named.value) != "object") continue;
+		const nsBlock = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, entry);
+		if (nsBlock is null) continue;
+		foreach (member; fp.dynarray.slice(nsBlock.related)) {
+			const memberName = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, member);
+			if (memberName is null || doir.core.strings.text(*evaluation.strings, memberName.value) != roleName) continue;
+			const foundValue = doir.core.folding.valueOf(evaluation, doir.core.types.through(*evaluation.store, member));
+			if (!foundValue.isNull && foundValue.get.kind == doir.core.components.semantics.ComptimeKind.integer && foundValue.get.bits < fp.dynarray.size(emission.sections))
+				return cast(size_t) foundValue.get.bits;
+		}
+	}
+	return fp.pointer.notFound;
+}
+
+private ulong targetByteOrder(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target) {
+	if (target == ecrs.registry.invalidEntity || evaluation.strings is null) return 0;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, target);
+	if (block is null) return 0;
+	foreach (entry; fp.dynarray.slice(block.related)) {
+		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, entry);
+		if (named is null || doir.core.strings.text(*evaluation.strings, named.value) != "machine") continue;
+		const nsBlock = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, entry);
+		if (nsBlock is null) continue;
+		foreach (member; fp.dynarray.slice(nsBlock.related)) {
+			const memberName = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, member);
+			if (memberName is null || doir.core.strings.text(*evaluation.strings, memberName.value) != "byte_order") continue;
+			const foundValue = doir.core.folding.valueOf(evaluation, doir.core.types.through(*evaluation.store, member));
+			if (!foundValue.isNull && foundValue.get.kind == doir.core.components.semantics.ComptimeKind.integer) return foundValue.get.bits;
+		}
+	}
+	return 0;
+}
+
 
 // --- tests -------------------------------------------------------------------
 
@@ -1197,9 +1954,133 @@ version(unittest) {
 	}
 	Fixture fixture;
 	scope(exit) tearDown(fixture);
-	assert(run(fixture, "_ : compiler.pointer_sized = compiler.sections.size(s)\n"), "a pending call is not a failure");
-	assert(fixture.evaluation.pendingAt == entry(fixture, 4), "reading a placed size waits for Phase 9");
-	assert(fp.string.contains(fixture.evaluation.pendingReason, "Phase 9"), "and says so");
+	assert(run(fixture, "_ : compiler.pointer_sized = compiler.sections.size(s)\n"), "evaluating reports premature placement read");
+	assert(diagnosticsOf(fixture).length == 1, "one O-Format error reported before placement");
+	assert(fp.string.startsWith(fp.string.slice(diagnosticsOf(fixture)[0].message), "O-Format:"), "reports O-Format when read before place_sections");
+}
+
+@system unittest { // placeSections joins aligned contributions, static slots, section pointers, resolves internal relocations, retains imports, and handles refusal
+	static assert(ecrs.registry.hasRemapEntities!PlacedSymbol, "PlacedSymbol implements remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!PlacedObject, "PlacedObject implements remapEntities");
+
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+	scope(exit) doir.core.evaluation.free(evaluation);
+
+	Emission emission;
+	scope(exit) free(emission);
+	Section codeSec;
+	codeSec.name = fp.string.clone(".text").get;
+	codeSec.flags = SectionFlags.executable;
+	codeSec.alignment = 16;
+	codeSec.fixedAddress = 0x401000;
+	codeSec.hasFixedAddress = true;
+	assert(fp.dynarray.pushBack(emission.sections, codeSec), "adds code section");
+
+	Section roSec;
+	roSec.name = fp.string.clone(".rodata").get;
+	roSec.flags = 0;
+	roSec.alignment = 4096;
+	assert(fp.dynarray.pushBack(emission.sections, roSec), "adds rodata section");
+
+	immutable entryEntity = ecrs.context.addEntity(store);
+	immutable helperEntity = ecrs.context.addEntity(store);
+	immutable importEntity = ecrs.context.addEntity(store);
+	immutable libEntity = ecrs.context.addEntity(store);
+	immutable secPtrEntity = ecrs.context.addEntity(store);
+
+	doir.core.components.types.Library lib;
+	assert(fp.dynarray.pushBack(lib.paths, doir.core.strings.intern(strings, "libc.so.6")), "adds library path");
+	assert(ecrs.context.setComponent!(doir.core.components.types.Library)(store, libEntity, lib), "attaches Library");
+	assert(ecrs.context.setComponent!(doir.core.components.types.ImportedFrom)(store, importEntity, doir.core.components.types.ImportedFrom([libEntity, importEntity])), "attaches ImportedFrom");
+	assert(ecrs.context.setComponent!(doir.core.components.types.SymbolName)(store, importEntity, doir.core.components.types.SymbolName(doir.core.strings.intern(strings, "write"))), "renames import");
+	assert(ecrs.context.setComponent!(doir.core.components.types.SectionPointer)(store, secPtrEntity, doir.core.components.types.SectionPointer([secPtrEntity], 1, 4)), "attaches SectionPointer");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Name)(store, helperEntity, doir.core.components.ast.Name(doir.core.strings.intern(strings, "helper"))), "names helper");
+
+	// Entry contribution: 5-byte call rel32 to helper, 5-byte call rel32 to import, 8-byte abs64 to secPtr (total 18 bytes).
+	Contribution entryContrib;
+	scope(exit) free(entryContrib);
+	SectionContribution entryPart;
+	entryPart.section = 0;
+	immutable ubyte[18] entryBytes = [0xE8, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+	assert(fp.dynarray.concatenate(entryPart.bytes, entryBytes[]), "adds entry bytes");
+	assert(fp.dynarray.pushBack(entryContrib.sections, entryPart), "adds entry section part");
+	assert(fp.dynarray.pushBack(entryContrib.relocations, Relocation([entryEntity, helperEntity], 0, 1, RelocationKind.pcRelative32, -4)), "reloc to helper");
+	assert(fp.dynarray.pushBack(entryContrib.relocations, Relocation([entryEntity, importEntity], 0, 6, RelocationKind.pcRelative32, -4)), "reloc to import");
+	assert(fp.dynarray.pushBack(entryContrib.relocations, Relocation([entryEntity, secPtrEntity], 0, 10, RelocationKind.absolute64, 0)), "abs64 to secPtr");
+
+	// Helper contribution: 1-byte ret (0xC3); placed at alignUp(18, 16) == 32.
+	Contribution helperContrib;
+	scope(exit) free(helperContrib);
+	SectionContribution helperPart;
+	helperPart.section = 0;
+	assert(fp.dynarray.pushBack(helperPart.bytes, cast(ubyte) 0xC3), "adds ret byte");
+	assert(fp.dynarray.pushBack(helperContrib.sections, helperPart), "adds helper section part");
+
+	const PlacedContribution[2] items = [
+		PlacedContribution(entryEntity, &entryContrib),
+		PlacedContribution(helperEntity, &helperContrib),
+	];
+	immutable ecrs.registry.EntityId[1] imports = [importEntity];
+	PlacedObject placed;
+	scope(exit) free(placed);
+	assert(placeSections(evaluation, emission, ecrs.registry.invalidEntity, entryEntity, items[], imports[], placed), "placement succeeds");
+	assert(placed.ok, "placed.ok is true");
+	assert(placed.sections[0].address == 0x401000, "code placed at fixed address");
+	assert(placed.sections[1].address == 0x402000, "rodata page-aligned after code");
+	assert(placedSize(placed.sections[0]) == 33, "18 bytes padded to 32 plus 1-byte helper");
+	assert(placed.sections[0].bytes[32] == 0xC3, "helper starts at offset 32");
+	// pcRelative32 to helper at 0x401020 from patch at 0x401001 with addend -4 => 32 - 1 - 4 = 27 (0x1B).
+	assert(placed.sections[0].bytes[1] == 27, "internal pc_relative_32 patched accurately");
+	// abs64 to secPtr at 0x402004 => low bytes 0x04, 0x20, 0x40, 0x00.
+	assert(placed.sections[0].bytes[10] == 0x04, "abs64 low byte");
+	assert(placed.sections[0].bytes[11] == 0x20, "abs64 second byte");
+	assert(placed.sections[0].bytes[12] == 0x40, "abs64 third byte");
+	// Only the import relocation survives for the writer.
+	assert(fp.dynarray.size(placed.relocations) == 1, "one unresolved import relocation kept");
+	assert(placed.relocations[0].target == importEntity, "unresolved relocation targets import");
+	assert(placed.relocations[0].offset == 6, "unresolved relocation offset preserved");
+	const impSym = findPlacedSymbol(placed, importEntity);
+	assert(impSym !is null, "import symbol present");
+	assert(impSym.isImported, "import symbol marked imported");
+	assert(fp.string.slice(impSym.name) == "write", "M-SymbolName honored");
+	assert(fp.string.slice(impSym.libraryPath) == "libc.so.6", "library path recorded");
+
+	// Out-of-range PC-relative relocation reports O-Reloc cleanly.
+	{
+		Contribution badContrib;
+		scope(exit) free(badContrib);
+		SectionContribution badPart;
+		badPart.section = 0;
+		immutable ubyte[5] badBytes = [0xE8, 0, 0, 0, 0];
+		assert(fp.dynarray.concatenate(badPart.bytes, badBytes[]), "adds bad bytes");
+		assert(fp.dynarray.pushBack(badContrib.sections, badPart), "adds bad section part");
+		assert(fp.dynarray.pushBack(badContrib.relocations, Relocation([entryEntity, helperEntity], 0, 1, RelocationKind.pcRelative32, 0x1_0000_0000L)), "out-of-range reloc");
+		const PlacedContribution[2] badItems = [
+			PlacedContribution(entryEntity, &badContrib),
+			PlacedContribution(helperEntity, &helperContrib),
+		];
+		PlacedObject badPlaced;
+		scope(exit) free(badPlaced);
+		immutable beforeDiag = fp.dynarray.size(evaluation.diagnostics);
+		assert(!placeSections(evaluation, emission, ecrs.registry.invalidEntity, entryEntity, badItems[], null, badPlaced), "out-of-range relocation fails");
+		assert(fp.dynarray.size(evaluation.diagnostics) == beforeDiag + 1, "one O-Reloc diagnostic reported");
+		assert(fp.string.startsWith(fp.string.slice(evaluation.diagnostics[beforeDiag].message), "O-Reloc:"), "reports O-Reloc");
+	}
+
+	// Refusal sweep over placeSections leaves no leaks.
+	foreach (limit; 0 .. 16) {
+		PlacedObject limited;
+		scope(exit) free(limited);
+		auto previous = fp.testing.limitAllocations(limit);
+		immutable ok = placeSections(evaluation, emission, ecrs.registry.invalidEntity, entryEntity, items[], imports[], limited);
+		fp.testing.restoreAllocator(previous);
+		assert(ok || evaluation.refused, "failure under budget sets refused");
+		evaluation.refused = false;
+	}
 }
 
 @system unittest { // copy appends a section's bytes, and a zero-filled section's size in zeros; a section copied into itself is reported (O-Format)
