@@ -1986,3 +1986,149 @@ version(unittest) {
 	assert(bytes[0] == 0x5A, "first copied byte");
 	assert(bytes[1] == 0x5A, "second copied byte");
 }
+
+version(unittest) {
+	private enum x64FlatBackends = "x64_flat : namespace = {\n"
+		~ "\tmachine_path : compiler.byte_pointer = \"../machines/x86_64.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(machine_path)\n"
+		~ "\tos_path : compiler.byte_pointer = \"../os/os.freestanding.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
+		~ "\toutput_path : compiler.byte_pointer = \"x64_prog.bin\"\n"
+		~ "\tformat_path : compiler.byte_pointer = \"../formats/format.flat.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(format_path)\n"
+		~ "}\n"
+		~ "export targets : namespace = {\n"
+		~ "\texport x64 : compiler.level = compiler.levels.make(x64_flat)\n"
+		~ "\t_ : compiler.level = compiler.levels.lower_to(x64, compiler.levels.builtin, x64_flat.machine.schedule)\n"
+		~ "\t_ : compiler.level = compiler.levels.lower_to(std.level, x64, x64_flat.machine.schedule)\n}\n";
+
+	private ulong buildAndRunX64(const(char)[] sourceBody) {
+		assert(fp.io.writeFile("bin/slice7_x64_backends.doir", x64FlatBackends), "writes x64 flat backends");
+		scope(exit) cast(void) fp.io.removeFile("bin/slice7_x64_backends.doir");
+		auto fullSource = fp.string.joined("// backends: bin/slice7_x64_backends.doir\n", sourceBody);
+		assert(!fullSource.isNull, "allocates x64 test source");
+		scope(exit) fp.string.free(fullSource.get);
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "slice7_x64.doir", fp.string.slice(fullSource.get)), "opens x64 test program");
+		assert(evaluate(build) == Outcome.built, "builds x64 test program cleanly");
+		assert(artifactsOf(build).length == 1, "emits one flat x64 image");
+		const bytes = doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]);
+		assert(bytes.length > 0, "emitted non-empty x64 machine code");
+		version(Posix) version(X86_64) {
+			static if (fp.pointer.executableMemorySupported) {
+				auto code = fp.dynarray.createExecutable!ubyte(bytes.length);
+				scope(exit) fp.dynarray.free(code);
+				assert(!code.isNull, "allocates executable memory");
+				assert(fp.dynarray.concatenate(code, bytes), "copies x64 bytes into executable page");
+				assert(fp.dynarray.makeExecutable(code), "switches page to executable");
+				alias EntryFn = extern(C) ulong function() @nogc nothrow;
+				auto entryFn = cast(EntryFn) fp.dynarray.slice(code).ptr;
+				return entryFn();
+			}
+		}
+		return 0;
+	}
+}
+
+@system unittest { // Slice 7a: x86_64.doir executes recursion, >6 stack arguments, signed/unsigned arithmetic, div/rem, shifts, and narrow widths natively
+	enum sourceText = "fact : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
+		~ "\tone : std.numbers.u64 = 1\n\tr_one : std.numbers.u64 = std.comptime_to_runtime(one)\n"
+		~ "\tbase : std.u1 = std.integer.is_less_equal(n, r_one)\n"
+		~ "\tt : block = {\n\t\t_ : _ = std.block_result(r_one)\n\t}\n"
+		~ "\tf : block = {\n\t\tprev : std.numbers.u64 = std.integer.subtract(n, r_one)\n"
+		~ "\t\tsub : std.numbers.u64 = fact(prev)\n\t\tprod : std.numbers.u64 = std.integer.multiply(n, sub)\n"
+		~ "\t\t_ : _ = std.block_result(prod)\n\t}\n"
+		~ "\tans : std.numbers.u64 = std.if(base, t, f)\n\t_ : _ = std.return(ans)\n}\n"
+		~ "weighted8 : (a: std.numbers.u64, b: std.numbers.u64, c: std.numbers.u64, d: std.numbers.u64, e: std.numbers.u64, f: std.numbers.u64, g: std.numbers.u64, h: std.numbers.u64) -> std.numbers.u64 = {\n"
+		~ "\t%2 : std.numbers.u64 = 2\n\t%3 : std.numbers.u64 = 3\n\t%4 : std.numbers.u64 = 4\n\t%5 : std.numbers.u64 = 5\n\t%6 : std.numbers.u64 = 6\n\t%7 : std.numbers.u64 = 7\n\t%8 : std.numbers.u64 = 8\n"
+		~ "\tr2 : std.numbers.u64 = std.comptime_to_runtime(%2)\n\tr3 : std.numbers.u64 = std.comptime_to_runtime(%3)\n\tr4 : std.numbers.u64 = std.comptime_to_runtime(%4)\n"
+		~ "\tr5 : std.numbers.u64 = std.comptime_to_runtime(%5)\n\tr6 : std.numbers.u64 = std.comptime_to_runtime(%6)\n\tr7 : std.numbers.u64 = std.comptime_to_runtime(%7)\n\tr8 : std.numbers.u64 = std.comptime_to_runtime(%8)\n"
+		~ "\tp2 : std.numbers.u64 = std.integer.multiply(b, r2)\n\ts0 : std.numbers.u64 = std.integer.add(a, p2)\n"
+		~ "\tp3 : std.numbers.u64 = std.integer.multiply(c, r3)\n\ts1 : std.numbers.u64 = std.integer.add(s0, p3)\n"
+		~ "\tp4 : std.numbers.u64 = std.integer.multiply(d, r4)\n\ts2 : std.numbers.u64 = std.integer.add(s1, p4)\n"
+		~ "\tp5 : std.numbers.u64 = std.integer.multiply(e, r5)\n\ts3 : std.numbers.u64 = std.integer.add(s2, p5)\n"
+		~ "\tp6 : std.numbers.u64 = std.integer.multiply(f, r6)\n\ts4 : std.numbers.u64 = std.integer.add(s3, p6)\n"
+		~ "\tp7 : std.numbers.u64 = std.integer.multiply(g, r7)\n\ts5 : std.numbers.u64 = std.integer.add(s4, p7)\n"
+		~ "\tp8 : std.numbers.u64 = std.integer.multiply(h, r8)\n\ts6 : std.numbers.u64 = std.integer.add(s5, p8)\n"
+		~ "\t_ : _ = std.return(s6)\n}\n"
+		~ "odd7 : (a: std.numbers.u64, b: std.numbers.u64, c: std.numbers.u64, d: std.numbers.u64, e: std.numbers.u64, f: std.numbers.u64, g: std.numbers.u64) -> std.numbers.u64 = {\n"
+		~ "\tab : std.numbers.u64 = std.integer.add(a, b)\n\tcd : std.numbers.u64 = std.integer.add(c, d)\n"
+		~ "\tef : std.numbers.u64 = std.integer.add(e, f)\n\tabcd : std.numbers.u64 = std.integer.add(ab, cd)\n"
+		~ "\tefg : std.numbers.u64 = std.integer.add(ef, g)\n\ts : std.numbers.u64 = std.integer.add(abcd, efg)\n"
+		~ "\t_ : _ = std.return(s)\n}\n"
+		~ "c1 : std.numbers.u64 = 1\nc2 : std.numbers.u64 = 2\nc3 : std.numbers.u64 = 3\nc4 : std.numbers.u64 = 4\nc5 : std.numbers.u64 = 5\nc6 : std.numbers.u64 = 6\nc7 : std.numbers.u64 = 7\nc8 : std.numbers.u64 = 8\n"
+		~ "v1 : std.numbers.u64 = std.comptime_to_runtime(c1)\nv2 : std.numbers.u64 = std.comptime_to_runtime(c2)\nv3 : std.numbers.u64 = std.comptime_to_runtime(c3)\nv4 : std.numbers.u64 = std.comptime_to_runtime(c4)\n"
+		~ "v5 : std.numbers.u64 = std.comptime_to_runtime(c5)\nv6 : std.numbers.u64 = std.comptime_to_runtime(c6)\nv7 : std.numbers.u64 = std.comptime_to_runtime(c7)\nv8 : std.numbers.u64 = std.comptime_to_runtime(c8)\n"
+		~ "r_fact : std.numbers.u64 = fact(v5)\n"
+		~ "r_w8 : std.numbers.u64 = weighted8(v1, v2, v3, v4, v5, v6, v7, v8)\n"
+		~ "r_o7 : std.numbers.u64 = odd7(v1, v2, v3, v4, v5, v6, v7)\n"
+		~ "neg15 : std.numbers.i64 = -15\nfour_i : std.numbers.i64 = 4\none_i : std.numbers.i64 = 1\n"
+		~ "rn15 : std.numbers.i64 = std.comptime_to_runtime(neg15)\nr4i : std.numbers.i64 = std.comptime_to_runtime(four_i)\nr1i : std.numbers.i64 = std.comptime_to_runtime(one_i)\n"
+		~ "q : std.numbers.i64 = std.integer.divide(rn15, r4i)\nrem : std.numbers.i64 = std.integer.remainder(rn15, r4i)\n"
+		~ "sh : std.numbers.i64 = std.shift_right(rn15, r1i)\n"
+		~ "qr : std.numbers.i64 = std.integer.add(q, rem)\nqrs : std.numbers.i64 = std.integer.add(qr, sh)\n"
+		~ "s_neg : std.numbers.i64 = std.integer.negate(qrs)\n"
+		~ "s_u : std.numbers.u64 = std.reinterpret_bits(s_neg)\n"
+		~ "t1 : std.numbers.u64 = std.integer.add(r_fact, r_w8)\nt2 : std.numbers.u64 = std.integer.add(r_o7, s_u)\n"
+		~ "total : std.numbers.u64 = std.integer.add(t1, t2)\n"
+		~ "_ : std.numbers.u64 = std.return(total)\n";
+	immutable result = buildAndRunX64(sourceText);
+	version(Posix) version(X86_64) {
+		static if (fp.pointer.executableMemorySupported) {
+			// fact(5)=120, weighted8(1..8)=204, odd7(1..7)=28, -(-3 + -3 + -8)=14 -> 366
+			assert(result == 366, "native x86-64 recursion, stack args, signed div/rem/sar return 366");
+		}
+	}
+}
+
+@system unittest { // Slice 7b: x86_64.doir executes spills, SSE2 floats/conversions/NaN, static read_only lea, while loops, stack.allocate, and pointers natively
+	enum sourceText = "id : (x: std.numbers.u64) -> std.numbers.u64 = {\n\t_ : _ = std.return(x)\n}\n"
+		~ "spill_sum : (seed: std.numbers.u64) -> std.numbers.u64 = {\n"
+		~ "\tc1 : std.numbers.u64 = 1\nc2 : std.numbers.u64 = 2\nc3 : std.numbers.u64 = 3\nc4 : std.numbers.u64 = 4\nc5 : std.numbers.u64 = 5\nc6 : std.numbers.u64 = 6\nc7 : std.numbers.u64 = 7\n"
+		~ "\tc8 : std.numbers.u64 = 8\nc9 : std.numbers.u64 = 9\nc10 : std.numbers.u64 = 10\nc11 : std.numbers.u64 = 11\nc12 : std.numbers.u64 = 12\nc13 : std.numbers.u64 = 13\nc14 : std.numbers.u64 = 14\n"
+		~ "\tv1 : std.numbers.u64 = std.comptime_to_runtime(c1)\nv2 : std.numbers.u64 = std.comptime_to_runtime(c2)\nv3 : std.numbers.u64 = std.comptime_to_runtime(c3)\nv4 : std.numbers.u64 = std.comptime_to_runtime(c4)\n"
+		~ "\tv5 : std.numbers.u64 = std.comptime_to_runtime(c5)\nv6 : std.numbers.u64 = std.comptime_to_runtime(c6)\nv7 : std.numbers.u64 = std.comptime_to_runtime(c7)\nv8 : std.numbers.u64 = std.comptime_to_runtime(c8)\n"
+		~ "\tv9 : std.numbers.u64 = std.comptime_to_runtime(c9)\nv10 : std.numbers.u64 = std.comptime_to_runtime(c10)\nv11 : std.numbers.u64 = std.comptime_to_runtime(c11)\nv12 : std.numbers.u64 = std.comptime_to_runtime(c12)\n"
+		~ "\tv13 : std.numbers.u64 = std.comptime_to_runtime(c13)\nv14 : std.numbers.u64 = std.comptime_to_runtime(c14)\n"
+		~ "\tv1s : std.numbers.u64 = std.integer.add(v1, seed)\n"
+		~ "\tping : std.numbers.u64 = id(v1s)\n"
+		~ "\ta1 : std.numbers.u64 = std.integer.add(ping, v2)\n\ta2 : std.numbers.u64 = std.integer.add(v3, v4)\n\ta : std.numbers.u64 = std.integer.add(a1, a2)\n"
+		~ "\tb1 : std.numbers.u64 = std.integer.add(v5, v6)\n\tb2 : std.numbers.u64 = std.integer.add(v7, v8)\n\tb : std.numbers.u64 = std.integer.add(b1, b2)\n"
+		~ "\tc1s : std.numbers.u64 = std.integer.add(v9, v10)\n\tc2s : std.numbers.u64 = std.integer.add(v11, v12)\n\tc : std.numbers.u64 = std.integer.add(c1s, c2s)\n"
+		~ "\td : std.numbers.u64 = std.integer.add(v13, v14)\n"
+		~ "\tab : std.numbers.u64 = std.integer.add(a, b)\n\tcd : std.numbers.u64 = std.integer.add(c, d)\n\tout : std.numbers.u64 = std.integer.add(ab, cd)\n\t_ : _ = std.return(out)\n}\n"
+		~ "float_check : (bias: std.numbers.u64) -> std.numbers.u64 = {\n"
+		~ "\ta : std.numbers.f64 = 3.5\nb : std.numbers.f64 = 2.5\nc : std.numbers.f64 = 4.0\nd : std.numbers.f64 = 2.0\ne : std.numbers.f64 = 16.0\n"
+		~ "\tra : std.numbers.f64 = std.comptime_to_runtime(a)\nrb : std.numbers.f64 = std.comptime_to_runtime(b)\n"
+		~ "\trc : std.numbers.f64 = std.comptime_to_runtime(c)\nrd : std.numbers.f64 = std.comptime_to_runtime(d)\nre : std.numbers.f64 = std.comptime_to_runtime(e)\n"
+		~ "\tsum : std.numbers.f64 = std.float.add(ra, rb)\n\tprod : std.numbers.f64 = std.float.multiply(sum, rc)\n"
+		~ "\tquo : std.numbers.f64 = std.float.divide(prod, rd)\n\trt : std.numbers.f64 = std.square_root(re)\n"
+		~ "\tcalc : std.numbers.f64 = std.float.add(quo, rt)\n"
+		~ "\ts_flt : std.numbers.f32 = std.numbers.float_convert(calc)\n\tw_flt : std.numbers.f64 = std.numbers.float_convert(s_flt)\n"
+		~ "\tas_u64 : std.numbers.u64 = std.numbers.float_convert(w_flt)\n\tout : std.numbers.u64 = std.integer.add(as_u64, bias)\n\t_ : _ = std.return(out)\n}\n"
+		~ "msg : std.c_string = \"Hello\"\n"
+		~ "ro_msg : std.c_string = std.static.allocate_read_only(msg)\n"
+		~ "ptr : std.c_string = std.comptime_to_runtime(ro_msg)\n"
+		~ "u64_ptr : type = std.types.pointer(std.numbers.u64)\n"
+		~ "acc : u64_ptr = std.stack.allocate(std.numbers.u64)\nidx : u64_ptr = std.stack.allocate(std.numbers.u64)\n"
+		~ "z : std.numbers.u64 = 0\none : std.numbers.u64 = 1\nfive : std.numbers.u64 = 5\n"
+		~ "rz : std.numbers.u64 = std.comptime_to_runtime(z)\nr1 : std.numbers.u64 = std.comptime_to_runtime(one)\nr5 : std.numbers.u64 = std.comptime_to_runtime(five)\n"
+		~ "_ : std.numbers.u64 = std.pointers.store(acc, rz)\n_ : std.numbers.u64 = std.pointers.store(idx, rz)\n"
+		~ "more : block = {\n\ti : std.numbers.u64 = std.pointers.load(idx)\n\tg : std.u1 = std.integer.is_less(i, r5)\n\t_ : _ = std.block_result(g)\n}\n"
+		~ "step : block = {\n\ti : std.numbers.u64 = std.pointers.load(idx)\n\tp : std.c_string = std.pointers.element_pointer(ptr, i)\n"
+		~ "\tch : std.numbers.u8 = std.pointers.load(p)\n\tchw : std.numbers.u64 = std.numbers.widen(ch)\n"
+		~ "\ts : std.numbers.u64 = std.pointers.load(acc)\n\tns : std.numbers.u64 = std.integer.add(s, chw)\n\t_ : std.numbers.u64 = std.pointers.store(acc, ns)\n"
+		~ "\tni : std.numbers.u64 = std.integer.add(i, r1)\n\t_ : std.numbers.u64 = std.pointers.store(idx, ni)\n\t_ : _ = std.block_result(std.nothing)\n}\n"
+		~ "_ : void = std.while(more, step)\n"
+		~ "str_sum : std.numbers.u64 = std.pointers.load(acc)\n"
+		~ "r_spill : std.numbers.u64 = spill_sum(rz)\n"
+		~ "r_flt : std.numbers.u64 = float_check(rz)\n"
+		~ "t1 : std.numbers.u64 = std.integer.add(str_sum, r_spill)\n"
+		~ "total : std.numbers.u64 = std.integer.add(t1, r_flt)\n"
+		~ "_ : std.numbers.u64 = std.return(total)\n";
+	immutable result = buildAndRunX64(sourceText);
+	version(Posix) version(X86_64) {
+		static if (fp.pointer.executableMemorySupported) {
+			// "Hello" sum = 72+101+108+108+111 = 500, spill_sum(1..14) = 105, float_check((3.5+2.5)*4/2 + sqrt(16)) = 16 -> 621
+			assert(result == 621, "native x86-64 spills, SSE2 floats, static read_only lea, while loop return 621");
+		}
+	}
+}

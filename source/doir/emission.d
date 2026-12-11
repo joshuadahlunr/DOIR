@@ -22,6 +22,7 @@ static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
 static import doir.core.profile;
+static import doir.core.resolution;
 static import doir.core.strings;
 static import doir.core.types;
 static import ecrs.context;
@@ -1755,7 +1756,9 @@ private size_t findObjectSection(ref doir.core.evaluation.Evaluation evaluation,
 		foreach (member; fp.dynarray.slice(nsBlock.related)) {
 			const memberName = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, member);
 			if (memberName is null || doir.core.strings.text(*evaluation.strings, memberName.value) != roleName) continue;
-			const foundValue = doir.core.folding.valueOf(evaluation, doir.core.types.through(*evaluation.store, member));
+			const resolved = doir.core.resolution.alpha(evaluation, member, member, null);
+			immutable targetEntity = resolved.outcome == doir.core.resolution.Outcome.found ? doir.core.types.demandThrough(evaluation, resolved.entity) : doir.core.types.demandThrough(evaluation, member);
+			const foundValue = doir.core.folding.valueOf(evaluation, targetEntity);
 			if (!foundValue.isNull && foundValue.get.kind == doir.core.components.semantics.ComptimeKind.integer && foundValue.get.bits < fp.dynarray.size(emission.sections))
 				return cast(size_t) foundValue.get.bits;
 		}
@@ -1775,7 +1778,9 @@ private ulong targetByteOrder(ref doir.core.evaluation.Evaluation evaluation, ec
 		foreach (member; fp.dynarray.slice(nsBlock.related)) {
 			const memberName = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, member);
 			if (memberName is null || doir.core.strings.text(*evaluation.strings, memberName.value) != "byte_order") continue;
-			const foundValue = doir.core.folding.valueOf(evaluation, doir.core.types.through(*evaluation.store, member));
+			const resolved = doir.core.resolution.alpha(evaluation, member, member, null);
+			immutable targetEntity = resolved.outcome == doir.core.resolution.Outcome.found ? doir.core.types.demandThrough(evaluation, resolved.entity) : doir.core.types.demandThrough(evaluation, member);
+			const foundValue = doir.core.folding.valueOf(evaluation, targetEntity);
 			if (!foundValue.isNull && foundValue.get.kind == doir.core.components.semantics.ComptimeKind.integer) return foundValue.get.bits;
 		}
 	}

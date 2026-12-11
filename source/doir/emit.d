@@ -1022,6 +1022,9 @@ private struct OperandOverride {
 private struct LocalLabel {
 	ecrs.registry.EntityId statement = ecrs.registry.invalidEntity;
 	ulong number = 0;
+	size_t section = fp.pointer.notFound;
+	ulong byteOffset = 0;
+	bool placed = false;
 }
 
 private struct CopyMove {
@@ -1224,7 +1227,9 @@ private EmittedResult computeEmitFunction(ref doir.query.QueryEngine engine, Fun
 		evaluation.pendingAt = savedPendingAt;
 		evaluation.pendingReason = savedReason;
 	}
-	immutable emitted = emitFunctionBody(active, *evaluation, statements);
+	doir.lowering.Lowered emitted = emitFunctionBody(active, *evaluation, statements);
+	if (emitted == doir.lowering.Lowered.done && !resolveLocalLabelRelocations(active, *evaluation, result.contribution))
+		emitted = doir.lowering.Lowered.failed;
 	if (emitted == doir.lowering.Lowered.done)
 		cast(void) doir.emission.finishContribution(*evaluation, *emission, result.contribution);
 	result.outcome = toCoreOutcome(emitted);
@@ -1316,7 +1321,8 @@ private PlacedResult computePlaceSections(ref doir.query.QueryEngine engine, Pla
 private doir.lowering.Lowered emitFunctionBody(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, const(ecrs.registry.EntityId)[] statements) {
 	immutable isProgram = active.key.routine == evaluation.program;
 	immutable needsPrologue = !isProgram || active.allocation.stackFrameBytes > 0
-		|| active.calleeSavedCount > 0 || fp.dynarray.size(active.lowered.callees) > 0;
+		|| active.calleeSavedCount > 0 || fp.dynarray.size(active.lowered.callees) > 0
+		|| hasReturnStatement(evaluation, statements);
 	if (!isProgram) {
 		immutable labelHook = findTargetStd(evaluation, active.key.target, "place_label");
 		if (labelHook == ecrs.registry.invalidEntity)
@@ -1440,6 +1446,7 @@ private doir.lowering.Lowered emitStatement(ref ActiveFunction active, ref doir.
 		immutable labelHook = findTargetStd(evaluation, active.key.target, "place_label");
 		if (labelHook == ecrs.registry.invalidEntity)
 			return failEmit(evaluation, statement, "T-Sig: the host target has no `std.place_label`", "give the machine a `std.place_label` body");
+		recordLocalLabelOffset(active, evaluation, statement);
 		active.currentLabelNumber = localLabelNumber(active, statement);
 		return runHook(active, evaluation, statement, labelHook, null, ecrs.registry.invalidEntity);
 	}
@@ -1478,8 +1485,10 @@ private doir.lowering.Lowered emitDirectCallStatement(ref ActiveFunction active,
 	immutable callHook = findTargetHook(evaluation, active.key.target, "call");
 	if (callHook == ecrs.registry.invalidEntity)
 		return failEmit(evaluation, statement, "T-Sig: the host target has no `compiler_impl.call`", "give the machine a `compiler_impl.call` body");
-	immutable copied = preCopyConflictingCallArgs(active, evaluation, statement, operands);
-	if (copied != doir.lowering.Lowered.done) return copied;
+	if (active.profile.unifiedArgSlots) {
+		immutable copied = preCopyConflictingCallArgs(active, evaluation, statement, operands);
+		if (copied != doir.lowering.Lowered.done) return copied;
+	}
 
 	FunctionKey calleeKey;
 	if (!buildCalleeKey(*active.lowered, calleeRef, active.key.target, active.key.targetIndex, calleeKey))
@@ -1765,6 +1774,9 @@ private doir.lowering.Lowered bindMachineParams(ref BodyRunner runner, ecrs.regi
 			value = defVal.get;
 		}
 		immutable argType = inferArgType(*evaluation, value, runnerLineType(runner, parameter));
+		immutable isNumber = value.kind == doir.core.components.semantics.ComptimeKind.integer || value.kind == doir.core.components.semantics.ComptimeKind.float_;
+		if (isNumber && value.entity == ecrs.registry.invalidEntity && argType != ecrs.registry.invalidEntity)
+			value.entity = argType;
 		if (!fp.dynarray.pushBack(runner.bindings, MachineBinding(parameter, argType, value)))
 			return refuseEmit(*evaluation);
 	}
@@ -1842,6 +1854,14 @@ private doir.lowering.Lowered executeLine(ref BodyRunner runner, ecrs.registry.E
 		}
 		return fp.dynarray.pushBack(runner.bindings, MachineBinding(line, runnerLineType(runner, line), doir.core.components.semantics.Comptime([reflected], 0, doir.core.components.semantics.ComptimeKind.entity))) ? doir.lowering.Lowered.done : refuseEmit(*evaluation);
 	}
+	if (path == "meta.type_of" && rawArgs.length == 1) {
+		const found = lookUpMachineOperand(runner, rawArgs[0]);
+		if (!found.isNull && found.get.value.kind == doir.core.components.semantics.ComptimeKind.entity) {
+			immutable resolved = entityType(*evaluation, found.get.value.entity);
+			if (resolved != ecrs.registry.invalidEntity)
+				return fp.dynarray.pushBack(runner.bindings, MachineBinding(line, runnerLineType(runner, line), doir.core.components.semantics.Comptime([resolved], 0, doir.core.components.semantics.ComptimeKind.entity))) ? doir.lowering.Lowered.done : refuseEmit(*evaluation);
+		}
+	}
 
 	doir.core.components.semantics.Comptime[maxMachineArguments] values;
 	foreach (i, argument; rawArgs) {
@@ -1872,9 +1892,9 @@ private doir.lowering.Lowered spliceMachineBlock(ref BodyRunner runner, ecrs.reg
 		return doir.lowering.Lowered.pending;
 	}
 	immutable mark = fp.dynarray.size(runner.bindings);
-	scope(exit) cast(void) fp.dynarray.resize(runner.bindings, mark);
 	BodyYield inner;
 	immutable ran = executeBlock(runner, blockEntity, depth + 1, inner);
+	cast(void) fp.dynarray.resize(runner.bindings, mark);
 	if (ran != doir.lowering.Lowered.done || !inner.yielded) return ran;
 	if (inner.returned) {
 		outerYield = inner;
@@ -2129,6 +2149,136 @@ private ulong localLabelNumber(ref const ActiveFunction active, ecrs.registry.En
 	foreach (ref item; fp.dynarray.slice(active.localLabels))
 		if (item.statement == statement) return item.number;
 	return 0;
+}
+
+private const(LocalLabel)* findLocalLabel(ref const ActiveFunction active, ecrs.registry.EntityId statement) {
+	foreach (ref item; fp.dynarray.slice(active.localLabels))
+		if (item.statement == statement) return &item;
+	return null;
+}
+
+private ulong contributionSectionSize(ref const doir.emission.Contribution contribution, size_t section) {
+	foreach (ref part; fp.dynarray.slice(contribution.sections))
+		if (part.section == section) return fp.dynarray.size(part.bytes);
+	return 0;
+}
+
+private size_t findTargetCodeSection(ref doir.core.evaluation.Evaluation evaluation, ref const doir.emission.Emission emission, ecrs.registry.EntityId target) {
+	if (target == ecrs.registry.invalidEntity || evaluation.strings is null) return fp.pointer.notFound;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, target);
+	if (block is null) return fp.pointer.notFound;
+	foreach (entry; fp.dynarray.slice(block.related)) {
+		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, entry);
+		if (named is null || doir.core.strings.text(*evaluation.strings, named.value) != "object") continue;
+		const nsBlock = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, entry);
+		if (nsBlock is null) continue;
+		foreach (member; fp.dynarray.slice(nsBlock.related)) {
+			const memberName = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, member);
+			if (memberName is null || doir.core.strings.text(*evaluation.strings, memberName.value) != "code") continue;
+			const resolved = doir.core.resolution.alpha(evaluation, member, member, null);
+			immutable targetEntity = resolved.outcome == doir.core.resolution.Outcome.found ? doir.core.types.demandThrough(evaluation, resolved.entity) : doir.core.types.demandThrough(evaluation, member);
+			const foundValue = doir.core.folding.valueOf(evaluation, targetEntity);
+			if (!foundValue.isNull && foundValue.get.kind == doir.core.components.semantics.ComptimeKind.integer && foundValue.get.bits < fp.dynarray.size(emission.sections))
+				return cast(size_t) foundValue.get.bits;
+		}
+	}
+	return fp.pointer.notFound;
+}
+
+private ulong targetByteOrder(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target) {
+	if (target == ecrs.registry.invalidEntity || evaluation.strings is null) return 0;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, target);
+	if (block is null) return 0;
+	foreach (entry; fp.dynarray.slice(block.related)) {
+		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, entry);
+		if (named is null || doir.core.strings.text(*evaluation.strings, named.value) != "machine") continue;
+		const nsBlock = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, entry);
+		if (nsBlock is null) continue;
+		foreach (member; fp.dynarray.slice(nsBlock.related)) {
+			const memberName = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, member);
+			if (memberName is null || doir.core.strings.text(*evaluation.strings, memberName.value) != "byte_order") continue;
+			const resolved = doir.core.resolution.alpha(evaluation, member, member, null);
+			immutable targetEntity = resolved.outcome == doir.core.resolution.Outcome.found ? doir.core.types.demandThrough(evaluation, resolved.entity) : doir.core.types.demandThrough(evaluation, member);
+			const foundValue = doir.core.folding.valueOf(evaluation, targetEntity);
+			if (!foundValue.isNull && foundValue.get.kind == doir.core.components.semantics.ComptimeKind.integer)
+				return foundValue.get.bits;
+		}
+	}
+	return 0;
+}
+
+private void recordLocalLabelOffset(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement) {
+	auto emission = active.state.emission;
+	if (emission is null || emission.activeContribution is null) return;
+	immutable codeSec = findTargetCodeSection(evaluation, *emission, active.key.target);
+	if (codeSec == fp.pointer.notFound) return;
+	immutable offset = contributionSectionSize(*emission.activeContribution, codeSec);
+	foreach (ref item; fp.dynarray.slice(active.localLabels)) {
+		if (item.statement != statement) continue;
+		item.section = codeSec;
+		item.byteOffset = offset;
+		item.placed = true;
+		return;
+	}
+}
+
+private bool resolveLocalLabelRelocations(ref const ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ref doir.emission.Contribution contribution) {
+	auto relocs = fp.dynarray.slice(contribution.relocations);
+	if (relocs.length == 0) return true;
+	immutable bigEndian = targetByteOrder(evaluation, active.key.target) != 0;
+	size_t kept = 0;
+	foreach (reloc; relocs) {
+		const label = findLocalLabel(active, reloc.target);
+		if (label is null) {
+			relocs[kept++] = reloc;
+			continue;
+		}
+		if (!label.placed || label.section != reloc.section) {
+			cast(void) failEmit(evaluation, reloc.site, "O-Reloc: intra-function jump targets an unplaced or cross-section label", "place the label in the same code section with `std.place_label`");
+			return false;
+		}
+		if (reloc.kind != doir.emission.RelocationKind.pcRelative32) {
+			cast(void) failEmit(evaluation, reloc.site, "O-Reloc: intra-function label relocation must use `pc_relative_32`", "use `compiler.relocations.pc_relative_32` for local branches");
+			return false;
+		}
+		if (!patchLocalDisp32(evaluation, contribution, reloc, label.byteOffset, bigEndian)) return false;
+	}
+	cast(void) fp.dynarray.resize(contribution.relocations, kept);
+	return true;
+}
+
+private bool patchLocalDisp32(ref doir.core.evaluation.Evaluation evaluation, ref doir.emission.Contribution contribution, ref const doir.emission.Relocation reloc, ulong targetOffset, bool bigEndian) {
+	foreach (ref part; fp.dynarray.slice(contribution.sections)) {
+		if (part.section != reloc.section) continue;
+		auto buffer = fp.dynarray.slice(part.bytes);
+		if (reloc.offset > buffer.length || buffer.length - reloc.offset < 4) {
+			cast(void) failEmit(evaluation, reloc.site, "O-Reloc: local label patch site extends past emitted bytes", "emit a 32-bit placeholder before recording the branch relocation");
+			return false;
+		}
+		immutable long displacement = cast(long) targetOffset + reloc.addend - cast(long) reloc.offset;
+		if (displacement < int.min || displacement > int.max) {
+			cast(void) failEmit(evaluation, reloc.site, "O-Reloc: local branch target exceeds signed 32-bit displacement", "keep local branch targets within 2 GiB");
+			return false;
+		}
+		immutable uint encoded = cast(uint) cast(int) displacement;
+		immutable pos = cast(size_t) reloc.offset;
+		foreach (byteIdx; 0 .. 4) {
+			immutable shift = (bigEndian ? (3 - byteIdx) : byteIdx) * 8;
+			buffer[pos + byteIdx] = cast(ubyte) ((encoded >> shift) & 0xFF);
+		}
+		return true;
+	}
+	cast(void) failEmit(evaluation, reloc.site, "O-Reloc: local branch relocation refers to an empty section contribution", "emit the branch instruction into `object.code` before relocating");
+	return false;
+}
+
+private bool hasReturnStatement(ref doir.core.evaluation.Evaluation evaluation, const(ecrs.registry.EntityId)[] statements) {
+	foreach (statement; statements) {
+		immutable callee = doir.core.types.through(*evaluation.store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*evaluation.store, statement).callee);
+		char[256] pathBuf;
+		if (doir.core.folding.stdPath(evaluation, callee, pathBuf) == "return") return true;
+	}
+	return false;
 }
 
 private void resetStatementState(ref ActiveFunction active, ecrs.registry.EntityId statement) {

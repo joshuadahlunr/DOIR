@@ -204,7 +204,7 @@ private struct ComptimeSession {
 	doir.core.regalloc.RegisterProfile profile;
 	doir.core.backends.mizu.MizuRuntime runtime;
 	fp.dynarray.DynamicArray!SlotEntry slots;
-	size_t compilingSlot = fp.pointer.notFound;
+	const(doir.core.lowering.LoweredFunction)* compilingLowered = null;
 	bool compilePending = false;
 	bool hookFailed = false;
 	bool hookPending = false;
@@ -265,26 +265,45 @@ private bool compileSlot(ref ComptimeSession session, size_t slotIndex) {
 	immutable savedCreateHook = evaluation.createHook;
 	doir.core.evaluation.WriteLog* savedWrites = null;
 	std.algorithm.mutation.swap(savedWrites, evaluation.writes);
-	immutable savedCompiling = session.compilingSlot;
+	const(doir.core.lowering.LoweredFunction)* savedLowered = null;
+	savedLowered = session.compilingLowered;
 	evaluation.createHook = null;
-	session.compilingSlot = slotIndex;
 	scope(exit) {
 		evaluation.createHook = savedCreateHook;
 		std.algorithm.mutation.swap(savedWrites, evaluation.writes);
-		session.compilingSlot = savedCompiling;
+		session.compilingLowered = savedLowered;
 	}
 
-	auto entry = &session.slots[slotIndex];
-	immutable lowered = doir.core.lowering.lowerFunction(*evaluation, entry.routine, entry.keys[0 .. entry.keyCount], entry.lowered, ecrs.registry.invalidEntity, null, doir.core.lowering.LowerMode.comptime);
+	immutable routine = session.slots[slotIndex].routine;
+	doir.core.lowering.KeyEntry[maxComptimeSpecKeys] specKeys = session.slots[slotIndex].keys;
+	immutable keyCount = session.slots[slotIndex].keyCount;
+
+	doir.core.lowering.LoweredFunction loweredIr;
+	immutable lowered = doir.core.lowering.lowerFunction(*evaluation, routine, specKeys[0 .. keyCount], loweredIr, ecrs.registry.invalidEntity, null, doir.core.lowering.LowerMode.comptime);
 	if (lowered != doir.core.lowering.Lowered.done) {
+		doir.core.lowering.free(*evaluation.store, loweredIr);
 		session.compilePending = lowered == doir.core.lowering.Lowered.pending;
 		return false;
 	}
-	if (!doir.core.regalloc.allocate(*evaluation, entry.lowered, session.profile, entry.allocation, doir.core.regalloc.ComponentWrite.writeStore))
+	doir.core.regalloc.AllocationResult allocation;
+	if (!doir.core.regalloc.allocate(*evaluation, loweredIr, session.profile, allocation, doir.core.regalloc.ComponentWrite.writeStore)) {
+		doir.core.regalloc.free(allocation);
+		doir.core.lowering.free(*evaluation.store, loweredIr);
 		return false;
-	if (!doir.core.backends.mizu.compileFunction(*evaluation, entry.lowered, entry.allocation, session.profile, session.runtime, &resolveCalleeSlot, &session, entry.compiled))
+	}
+	// Keep `loweredIr`, `allocation`, and `compiled` pinned on the stack while `resolveCalleeSlot` may grow `session.slots`.
+	session.compilingLowered = &loweredIr;
+	doir.core.backends.mizu.MizuFunction compiled;
+	if (!doir.core.backends.mizu.compileFunction(*evaluation, loweredIr, allocation, session.profile, session.runtime, &resolveCalleeSlot, &session, compiled)) {
+		doir.core.backends.mizu.free(compiled);
+		doir.core.regalloc.free(allocation);
+		doir.core.lowering.free(*evaluation.store, loweredIr);
 		return false;
-	entry = &session.slots[slotIndex]; // `resolveCalleeSlot` may have grown `session.slots`
+	}
+	auto entry = &session.slots[slotIndex];
+	entry.lowered = loweredIr;
+	entry.allocation = allocation;
+	entry.compiled = compiled;
 	entry.built = true;
 	session.runtime.slots[slotIndex] = doir.core.backends.mizu.entryOf(entry.compiled);
 	return true;
@@ -299,9 +318,9 @@ private bool lazyCompileSlot(void* rawSession, size_t slotIndex) {
 // wrapper: `doir.core.regalloc.SlotResolver` for `doir.core.backends.mizu.compileFunction`
 private size_t resolveCalleeSlot(void* rawSession, ecrs.registry.EntityId callSite) {
 	auto session = cast(ComptimeSession*) rawSession;
-	if (session is null || session.compilingSlot >= fp.dynarray.size(session.slots))
+	if (session is null || session.compilingLowered is null)
 		return fp.pointer.notFound;
-	const current = &session.slots[session.compilingSlot].lowered;
+	const current = session.compilingLowered;
 	foreach (ref calleeRef; fp.dynarray.slice(current.callees)) {
 		if (calleeRef.callSite != callSite) continue;
 		const keySlice = fp.dynarray.slice(current.calleeKeys)[calleeRef.keyStart .. calleeRef.keyStart + calleeRef.keyCount];
