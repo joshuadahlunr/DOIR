@@ -224,6 +224,10 @@ compiler : namespace = {
 	// Whether a call may be folded is a property of its callee, so the flag has to be reachable on a type from the level that declares it.
 	never_comptime : modifier_t
 
+	// Disables recording `LoweredFrom` provenance links and releases detached lowered IR blocks after codegen, trading correspondence and provenance-guided optimizations for smaller store and output sizes.
+	disable_lowering_provenance_t : type = () -> void	// Comptime
+	disable_lowering_provenance : disable_lowering_provenance_t
+
 	assembler : namespace = {
 		register : type = comptime_base_type(%64, %64)	// reuses the 64 above
 

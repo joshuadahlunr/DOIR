@@ -44,12 +44,13 @@ enum Builtin : ubyte {
 	pointer, /// `compiler.pointer(T)`, the pointer to `T` (`M-Ctor`).
 	alwaysInline, /// `compiler.always_inline(t)`, the floor's `Inline` modifier (`M-Flag`).
 	neverComptime, /// `compiler.never_comptime(t)`, the floor's `NeverComptime` modifier (`M-Flag`).
+	disableLoweringProvenance, /// `compiler.disable_lowering_provenance()`, disables `LoweredFrom` provenance and detached IR retention.
 }
 
-private static immutable string[Builtin.max + 1] builtinNames = ["", "base_type", "comptime_base_type", "signed_base_type", "float_base_type", "pointer", "always_inline", "never_comptime"];
+private static immutable string[Builtin.max + 1] builtinNames = ["", "base_type", "comptime_base_type", "signed_base_type", "float_base_type", "pointer", "always_inline", "never_comptime", "disable_lowering_provenance"];
 
 // The flag each floor modifier applies, 0 for a builtin that is no modifier.
-private static immutable uint[Builtin.max + 1] modifierFlag = [0, 0, 0, 0, 0, 0, doir.core.components.ast.Flags.Inline, doir.core.components.ast.Flags.NeverComptime];
+private static immutable uint[Builtin.max + 1] modifierFlag = [0, 0, 0, 0, 0, 0, doir.core.components.ast.Flags.Inline, doir.core.components.ast.Flags.NeverComptime, 0];
 
 /// How `fold` went.
 enum Folded : ubyte {
@@ -115,7 +116,7 @@ private Folded foldBaseType(ref doir.core.evaluation.Evaluation evaluation, ecrs
 	size_t unique = doir.core.components.ast.ReservedUnique.structural;
 	uint flags = 0;
 	final switch (builtin) {
-		case Builtin.none, Builtin.pointer, Builtin.alwaysInline, Builtin.neverComptime: assert(false, "folding a base type from no base type builtin");
+		case Builtin.none, Builtin.pointer, Builtin.alwaysInline, Builtin.neverComptime, Builtin.disableLoweringProvenance: assert(false, "folding a base type from no base type builtin");
 		case Builtin.baseType: break;
 		case Builtin.comptimeBaseType:
 			unique = doir.core.types.freshUnique(evaluation);
@@ -196,6 +197,17 @@ Folded fold(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Entity
 			return Folded.failed;
 		}
 		return doir.core.modifiers.apply(evaluation, declaration, arguments[0], modifierFlag[builtin]) ? Folded.folded : Folded.failed;
+	}
+	if (builtin == Builtin.disableLoweringProvenance) {
+		if (arguments.length != 0) {
+			cast(void) doir.core.evaluation.report(evaluation, declaration, diagnose.Kind.error, "H-Boot: `compiler.disable_lowering_provenance` takes no arguments", "call `compiler.disable_lowering_provenance()` with no arguments"); // a refusal sets `refused`
+			return Folded.failed;
+		}
+		evaluation.disableLoweringProvenance = true;
+		if (ecrs.context.setComponent!(doir.core.components.semantics.Comptime)(*store, declaration, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 0, doir.core.components.semantics.ComptimeKind.none))
+			&& doir.core.evaluation.wrote!(doir.core.components.semantics.Comptime)(evaluation, declaration)) return Folded.folded;
+		evaluation.refused = true;
+		return Folded.failed;
 	}
 	return builtin == Builtin.pointer ? foldPointer(evaluation, declaration, call.callee, arguments) : foldBaseType(evaluation, declaration, builtin, arguments);
 }

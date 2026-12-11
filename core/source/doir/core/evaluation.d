@@ -193,6 +193,7 @@ struct Evaluation {
 	TypeHook typeHook = null; /// Resolves a formal type parameter during specialized folding, or null.
 	void* typeContext = null; /// What `typeHook` works on, borrowed.
 	ecrs.registry.EntityId logOwner = ecrs.registry.invalidEntity; /// The owner of the effect-log entries written, in place of the declaration that writes them, or `invalidEntity`.
+	bool disableLoweringProvenance = false; /// When true (`compiler.disable_lowering_provenance()`), lowering skips `LoweredFrom` components and releases detached lowered IR after encoding.
 }
 
 /// Frees what `evaluation` owns, its diagnostics included.
