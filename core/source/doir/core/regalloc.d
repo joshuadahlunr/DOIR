@@ -1,5 +1,5 @@
 /// Target-parameterized linear-scan register allocator (`REG-Virt`, `REG-Share`, `REG-Phys`, `roadmap.md` Phase 8).
-/// Allocates virtual registers, merges `std.unsafe.share_register` equivalence classes via union-find, computes loop-extended live intervals, and writes per-target `VirtualReg` and `PhysicalReg` components onto entities in the libECRS store.
+/// Allocates virtual registers, merges `compiler.assembler.share_register` equivalence classes via union-find, computes loop-extended live intervals, and writes per-target `VirtualReg` and `PhysicalReg` components onto entities in the libECRS store.
 /// Uses `LoweredFrom.role` loop metadata when provenance is present, and falls back to backward jump-target analysis when `compiler.disable_lowering_provenance()` is active.
 ///
 /// Examples:
@@ -23,6 +23,7 @@ static import doir.core.host_names;
 static import doir.core.lowering;
 static import doir.core.positions;
 static import doir.core.primitives;
+static import doir.core.profile;
 static import doir.core.resolution;
 static import doir.core.types;
 static import ecrs.context;
@@ -516,7 +517,7 @@ uint stackOffsetOf(ref const AllocationResult result, ecrs.registry.EntityId sta
 	return uint.max;
 }
 
-/// Asserts structural invariants of `result` against `lowered` in `store`: every assigned parameter and value-producing statement carries matching per-target `VirtualReg` and `PhysicalReg`, and every `std.unsafe.share_register` pair shares both.
+/// Asserts structural invariants of `result` against `lowered` in `store`: every assigned parameter and value-producing statement carries matching per-target `VirtualReg` and `PhysicalReg`, and every `compiler.assembler.share_register` pair shares both.
 ///
 /// Params:
 ///   store = Entity store containing the lowered function.
@@ -637,8 +638,8 @@ private bool isFloatType(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	return (doir.core.types.flagsAt(evaluation, resolved, doir.core.positions.end) & doir.core.components.ast.Flags.Float) != 0;
 }
 
-private bool producesRuntimeValue(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, const(char)[] path) {
-	if (path == "place_label" || path == "jump_to" || path == "jump_to_if" || path == "return" || path == "halt" || path == "unsafe.share_register")
+private bool producesRuntimeValue(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, const(char)[] path, const(char)[] builtin) {
+	if (path == "place_label" || path == "jump_to" || path == "jump_to_if" || path == "return" || path == "halt" || builtin == "assembler.share_register")
 		return false;
 	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, entity);
 	if (declared is null) return false;
@@ -661,7 +662,7 @@ private bool discoverValues(ref Allocator state) {
 	auto store = evaluation.store;
 	size_t genArg = 0, floatArg = 0, unifiedArg = 0;
 	foreach (parameter; fp.dynarray.slice(state.lowered.parameters)) {
-		if (!producesRuntimeValue(*evaluation, parameter, null)) continue;
+		if (!producesRuntimeValue(*evaluation, parameter, null, null)) continue;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
 		immutable regClass = isFloatType(*evaluation, declared.type) ? RegisterClass.floating : RegisterClass.general;
 		uint hint = noRegisterHint;
@@ -690,7 +691,9 @@ private bool discoverStatements(ref Allocator state) {
 		immutable pos = cast(uint) (i + 1);
 		immutable callee = doir.core.types.through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, statement).callee);
 		char[256] buffer;
+		char[128] builtinBuf;
 		const path = doir.core.folding.stdPath(*evaluation, callee, buffer);
+		const builtin = doir.core.profile.builtinPath(*evaluation, callee, builtinBuf);
 		if (path == "place_label") {
 			if (!fp.dynarray.pushBack(state.labels, LabelPos(statement, pos))) return refuse(state);
 			continue;
@@ -699,7 +702,7 @@ private bool discoverStatements(ref Allocator state) {
 			if (!fp.dynarray.pushBack(state.callPositions, pos)) return refuse(state);
 		if (path == "stack.allocate")
 			if (!recordStackAllocation(state, statement)) return false;
-		if (!producesRuntimeValue(*evaluation, statement, path)) continue;
+		if (!producesRuntimeValue(*evaluation, statement, path, builtin)) continue;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
 		immutable regClass = isFloatType(*evaluation, declared.type) ? RegisterClass.floating : RegisterClass.general;
 		immutable index = cast(uint) fp.dynarray.size(state.values);
@@ -757,8 +760,8 @@ private bool mergeShareClasses(ref Allocator state) {
 	const statements = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, state.lowered.root).related);
 	foreach (statement; statements) {
 		immutable callee = doir.core.types.through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, statement).callee);
-		char[256] buffer;
-		if (doir.core.folding.stdPath(*evaluation, callee, buffer) != "unsafe.share_register") continue;
+		char[128] builtinBuf;
+		if (doir.core.profile.builtinPath(*evaluation, callee, builtinBuf) != "assembler.share_register") continue;
 		const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
 		if (inputs is null || fp.dynarray.size(inputs.related) < 2) continue;
 		immutable first = findValueIndex(state, inputs.related[0]);
@@ -767,7 +770,7 @@ private bool mergeShareClasses(ref Allocator state) {
 		immutable rootA = findRoot(state, cast(uint) first);
 		immutable rootB = findRoot(state, cast(uint) second);
 		if (state.values[rootA].regClass != state.values[rootB].regClass) {
-			cast(void) doir.core.evaluation.report(*evaluation, statement, diagnose.Kind.error, "REG-Share: cannot share a register between general and floating-point values", "ensure both operands of `std.unsafe.share_register` belong to the same register class");
+			cast(void) doir.core.evaluation.report(*evaluation, statement, diagnose.Kind.error, "REG-Share: cannot share a register between general and floating-point values", "ensure both operands of `compiler.assembler.share_register` belong to the same register class");
 			return false;
 		}
 		if (rootA != rootB) {
@@ -1060,7 +1063,8 @@ version(unittest) {
 		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
 		~ "\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n"
 		~ "\tentity : type = comptime_base_type(%64, %64)\n"
-		~ "\tpointer : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n\tdisable_lowering_provenance : () -> void\n}\n";
+		~ "\tpointer : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n\tdisable_lowering_provenance : () -> void\n"
+		~ "\tassembler : namespace = {\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t}\n}\n";
 
 	private enum testStd = "std : namespace = {\n"
 		~ "\tu1 : alias = machine.u1\n\tu64 : alias = machine.u64\n\tf64 : alias = machine.f64\n\tpointer_sized : alias = machine.pointer_sized\n"
@@ -1071,7 +1075,6 @@ version(unittest) {
 		~ "\tif : (T: deduced type, c: u1, t: block, e: block) -> T\n\twhile : (c: block, b: block) -> void\n"
 		~ "\tlogical_not : (a: u1) -> u1\n\tcopy : (T: type, v: T) -> T\n"
 		~ "\tcomptime_to_runtime_t : type = (T: deduced type, v: T) -> T\n\t_ : type = compiler.never_comptime(comptime_to_runtime_t)\n\tcomptime_to_runtime : comptime_to_runtime_t\n"
-		~ "\tunsafe : namespace = {\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t}\n"
 		~ "\tinteger : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t\tis_less : (T: deduced type, a: T, b: T) -> u1\n\t}\n"
 		~ "\tfloat : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t}\n"
 		~ "\tstack : namespace = {\n\t\tallocate : (T: type) -> _\n\t}\n"

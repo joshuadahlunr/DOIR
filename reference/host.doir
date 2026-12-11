@@ -7,7 +7,7 @@
 // A hook's value of a deduced type crosses as the entity naming its binding, and so does a `_` result, which the destination aliases (`A-Bind`).
 // A primitive's value of a deduced type crosses as a `compiler.byte_pointer` to its bytes in comptime memory, its type's entity giving the layout, and a result of a deduced type is written through `result`.
 host_services : namespace = {
-	revision : compiler.pointer_sized = 5
+	revision : compiler.pointer_sized = 6
 
 	import : (path: std.c_string) -> std.pointer_sized
 	// Also serves the floor's `compiler.load_library`, as `meta.functions.load_from_library` and `set_symbol_name` serve their `compiler` twins (H-Boot, OS-Target).
@@ -130,10 +130,6 @@ host_services : namespace = {
 		get : (p: compiler.entity, i: std.pointer_sized) -> compiler.entity
 	}
 
-	unsafe : namespace = {
-		share_register : (T: compiler.entity, a: compiler.entity, b: compiler.entity) -> compiler.entity
-	}
-
 	diagnostics : namespace = {
 		assert : (condition: std.u1, message: std.c_string)
 		info : (message: std.c_string, help: std.c_string, location: std.meta.source_location.location)
@@ -153,9 +149,10 @@ host_services : namespace = {
 
 	is_comptime_evaluation : () -> std.u1
 
-	// One zero-initialized `T` per call entity and `T`, for the life of the program (MEM-Static).
+	// Static storage slots for the life of the program (`MEM-Static`, `MEM-String`).
 	static : namespace = {
 		allocate : (T: compiler.entity) -> std.byte_pointer
+		allocate_read_only : (T: compiler.entity, value: compiler.entity) -> std.byte_pointer
 	}
 
 	// Comptime memory is the host's (MEM-Comptime): these run the machine's primitives over it, at the target's widths.

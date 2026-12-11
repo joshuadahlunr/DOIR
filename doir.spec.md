@@ -24,7 +24,7 @@ Every source identifier (including numbered names like `%1`) names a binding.
 │  [ Internal Compiler Lowering ]                                         │
 │          │                                                              │
 │          ▼ assigned to (if runtime)                                     │
-│   Virtual Register (Temporary) ◄── std.unsafe.share_register        │
+│   Virtual Register (Temporary) ◄── compiler.assembler.share_register  │
 │          │                         (merges two bindings into one vreg)  │
 │          ▼ allocated to                                                 │
 │   Physical Register / Spill Slot                                        │
@@ -168,7 +168,7 @@ DOIR distinguishes between aliasing a binding in source code and aliasing intern
 1. **Source Alias (`: alias =`):** Adds a second name for an existing binding (`A-Res`), and nothing more.
    The alias and its referent are the same object, so they share one type, one value, one virtual register and one physical register (`A-Transparent`).
    A call that hands back an existing type, function or binding also binds its destination as an alias (`A-Bind`).
-2. **Virtual Register Alias (`std.unsafe.share_register`):** Takes two distinct runtime bindings of one type and forces the compiler to assign them to the **same internal virtual register**, which subsequently maps to the **same physical register**.
+2. **Virtual Register Alias (`compiler.assembler.share_register`):** Takes two distinct runtime bindings of one type and forces the compiler to assign them to the **same internal virtual register**, which subsequently maps to the **same physical register**.
 
 ```rust
 // std.pointers.store returns its value argument, so %4 binds as a source alias of %3
@@ -180,7 +180,7 @@ DOIR distinguishes between aliasing a binding in source code and aliasing intern
 a : std.pointer_sized = std.add(%1, %2)
 // ... a is consumed ...
 b : std.pointer_sized = std.multiply(%2, %3)
-_ : std.pointer_sized = std.unsafe.share_register(a, b)
+_ : std.pointer_sized = compiler.assembler.share_register(a, b)
 // bindings a and b are forced to share one virtual register and one physical register (REG-Share).
 ```
 
@@ -203,7 +203,8 @@ log_t : type = (level: std.u8, text: std.c_string) -> void
 log : log_t = { ... }
 
 msg   : std.c_string = "connecting"
-msg_r : std.c_string = std.comptime_to_runtime(msg)
+msg_s : std.c_string = std.static.allocate_read_only(msg)
+msg_r : std.c_string = std.comptime_to_runtime(msg_s)
 _ : void = log(%level, msg_r)   // one body of log for every message
 ```
 
@@ -343,11 +344,12 @@ Under `H-Boot` this list is the bootstrap: every name below is there because the
 | `compiler.assembler.register_for`                                                             | `(T: type, value: T) -> register`                               | The physical register holding a runtime value; receives the binding, not its value (`C-Valid`).            |
 | `compiler.assembler.return_register`                                                          | `(_: type) -> register`                                         | The register a function returns through.                                                                   |
 | `compiler.assembler.placed_label`, `label_number`                                             | `() -> pointer_sized`, `(label: entity) -> pointer_sized`       | The number of the label the line being lowered places, and of a named label, each placement its own, for a machine that marks labels in its code (`B-Label`). |
-| `compiler.assembler.caller_saved_registers`, `callee_saved_registers`, `argument_registers`   | `(first: register, last: register) -> register`                 | Declares the machine's register classes; repeated calls add ranges rather than replace them.               |
+| `compiler.assembler.caller_saved_registers`, `callee_saved_registers`, `argument_registers`, `scratch_registers` | `(first: register, last: register) -> register` | Declares the machine's register classes and reserved scratch registers (plus optional `float_*_registers` for separate FP banks); repeated calls add ranges in order rather than replacing them. |
+| `compiler.assembler.frame_size`, `callee_saved_count`, `callee_saved_at`, `stack_offset` | see [`reference/compiler.doir`](reference/compiler.doir) | Frame size, used callee-saved registers, and `std.stack.allocate` offsets for `compiler_impl.prologue` and `epilogue` (`REG-Phys`). |
 | `compiler.argument_count`                                                                     | `(call: entity) -> pointer_sized`                               | Number of arguments passed to `call`; allows `compiler_impl` hooks to marshal arguments without violating `L-Mono`. |
 | `compiler.argument`                                                                           | `(call: entity, i: pointer_sized) -> entity`                    | Returns the binding entity handle of argument `i` of `call` (`L-Mono`, `T-Bridge`).                        |
 
-**Other builtins** (runtime or marker functions): `compiler.indicate_return` marks what a body hands back; `compiler.return` and `compiler.block_result` (`(T: deduced type, value: T) -> T`) say which register it is handed back in; `compiler.assembler.pin_register(T: type, value: T, register)`; `compiler.assembler.share_register` (`std.unsafe.share_register` above level 0); `compiler.assembler.begin_register_allocation`.
+**Other builtins** (runtime or marker functions): `compiler.indicate_return` marks what a body hands back; `compiler.return` and `compiler.block_result` (`(T: deduced type, value: T) -> T`) say which register it is handed back in; `compiler.assembler.pin_register(T: type, value: T, register)`; `compiler.assembler.share_register(T: deduced type, a: T, b: T) -> T`; `compiler.assembler.begin_register_allocation`.
 Constants and types: `compiler.pointer_sized` (host word), `compiler.byte`, `compiler.byte_pointer`, `compiler.entity` (the entity handle, `E-Remap`), `compiler.level` (a level of the tower, always-comptime, `T-Value`), `compiler.levels.builtin` (the builtin block as a level, `L-Lower`), `compiler.section` (an output section, always-comptime, `O-Section`), and the relocation kinds `compiler.relocations.absolute_64`, `absolute_32` and `pc_relative_32`.
 
 ---
@@ -1190,7 +1192,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   $$
   > **In Plain English:** You cannot feed a runtime variable into a compile-time computation the interpreter runs.
   > A host hook (`H-Hook`) or a level-0 builtin is different: it is handed each argument as a binding, not as a value, so it may take a runtime binding and read its identity — its entity, type, register, or attributes.
-  > That is what `std.meta.entity_of`, `std.attributes.*`, `std.unsafe.share_register`, `std.diagnostics.assert` and `compiler.assembler.register_for` do.
+  > That is what `std.meta.entity_of`, `std.attributes.*`, `compiler.assembler.share_register`, `std.diagnostics.assert` and `compiler.assembler.register_for` do.
   > A hook that needs the *value* of a runtime argument is ill-formed.
 - **[C-Order] Lexical Effect Ordering:**  
   $$
@@ -1621,17 +1623,21 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   $$
   \mathrm{std.static.allocate}(T) \rightsquigarrow v \quad \text{Flags}(v) \supseteq \{\text{Comptime}\} \quad v \text{ points to zero-initialized storage for one } T \text{ that lives as long as the program}
   $$
+  $$
+  \mathrm{std.static.allocate\_read\_only}(x) \rightsquigarrow v \quad \text{Flags}(v) \supseteq \{\text{Comptime}\} \quad v \text{ points to read-only static storage initialized with } x
+  $$
   > **In Plain English:** Each `std.static.allocate` call owns one slot of static storage, so a module can hold mutable state — a pluggable allocator, a counter.
+  > `std.static.allocate_read_only` allocates an initialized read-only static slot in `object.read_only` for a comptime value or string literal (`MEM-String`).
   > A slot belongs to the call entity and `T`: a splice or a specialization copies the call (`C-Inline`, `TF-Local`), so each copy has a slot of its own, while every folded run of one body with the same `T` shares one.
   > Its address is known before the program runs, like a function's (`FP-Address`), so the pointer is comptime and may be converted to runtime freely.
-  > Stores to it during comptime write its initial contents; stores at runtime change it from there.
+  > Stores to a writable slot during comptime write its initial contents; stores at runtime change it from there.
 - **[MEM-String] String Literal Storage:**  
   $$
-  \langle c : \tau = \texttt{"..."} \rangle \rightsquigarrow c \text{ points to read-only static storage holding the UTF-8 bytes and a zero byte}
+  \langle c : \tau = \texttt{"..."} \rangle \rightsquigarrow c \text{ is a comptime pointer to read-only comptime memory holding the UTF-8 bytes and a zero byte}; \qquad \mathrm{std.comptime\_to\_runtime}(c) \text{ is ill-formed}
   $$
-  > **In Plain English:** A string literal is a pointer into static storage, like `std.static.allocate`'s, so it is comptime and may be converted to runtime.
-  > Two identical literals may share storage.
-  > Writing through it is undefined (`MEM-Access`).
+  > **In Plain English:** A string literal is a compile-time value holding UTF-8 bytes and a terminating zero byte in read-only comptime memory, never silently emitted into the output binary.
+  > Passing a raw string literal directly to `std.comptime_to_runtime` is ill-formed (`MEM-Escape`): to move string bytes to runtime, allocate storage explicitly with `std.static.allocate_read_only` (or emit into `object.read_only` at level 1) and convert that static pointer instead.
+  > Writing through a string literal is undefined (`MEM-Access`).
 - **[MEM-Comptime] Comptime Memory:**  
   $$
   \frac{\text{a memory primitive executes during } \text{cmp}(n) \text{ (C-Interpret)}}{\text{it acts on the host's comptime memory, laid out for the target (H-Target), and its pointer results are Comptime}}
@@ -2061,9 +2067,9 @@ Both registers are components on the binding's own entity, indexed per target $\
   > **In Plain English:** If a value is needed at runtime under target $\tau$ (meaning it is not completely calculated and thrown away during compilation) and occupies any bits, the compiler automatically assigns it a unique virtual register for that target.
   > In a multi-target build, virtual registers are allocated independently per target, so x86 and SPIR-V temporaries never collide.
   > Aliases never receive one of their own (they have no `TypeOf`); they share their referent's (`A-Transparent`).
-- **[REG-Share] Virtual Register Sharing (`std.unsafe.share_register`):**  
+- **[REG-Share] Virtual Register Sharing (`compiler.assembler.share_register`):**  
   $$
-  \frac{e \vdash a \Downarrow e_1 \quad e \vdash b \Downarrow e_2 \quad v_1 = \text{VirtualReg}_\tau(e_1) \quad v_2 = \text{VirtualReg}_\tau(e_2)}{\mathrm{std.unsafe.share\_register}(a, b) \rightsquigarrow \forall e' : \text{VirtualReg}_\tau(e') = v_1 \Rightarrow \text{VirtualReg}_\tau(e') := v_2}
+  \frac{e \vdash a \Downarrow e_1 \quad e \vdash b \Downarrow e_2 \quad v_1 = \text{VirtualReg}_\tau(e_1) \quad v_2 = \text{VirtualReg}_\tau(e_2)}{\mathrm{compiler.assembler.share\_register}(a, b) \rightsquigarrow \forall e' : \text{VirtualReg}_\tau(e') = v_1 \Rightarrow \text{VirtualReg}_\tau(e') := v_2}
   $$
   > **In Plain English:** This unsafe intrinsic forces two distinct runtime values of one type to share the exact same virtual register within target $\tau$.
   > Everything already sharing either register joins the merged one, so sharing is transitive.
@@ -2141,7 +2147,7 @@ The three parts of a target each own one step: the machine encodes instructions 
   > `compiler.emit`, `emit_bytes`, `emit_bits` and `reserve` append to the section they are given; there is no output without one.
   > A format makes its sections under its own names (`.text`, `.rdata`, an address range) and gives each of four roles one of them: `object.code`, `object.read_only`, `object.data` and `object.zero`.
   > A machine's encoders write only to the roles, which resolve to the format's sections because the three files share one backend namespace (`R-Merge`), so the same encoder serves every format.
-  > Static storage is placed the same way: a slot comptime stored to goes in `object.data` with those contents, one never stored to in `object.zero` (`MEM-Static`), and string literals in `object.read_only` (`MEM-String`).
+  > Static storage is placed the same way: a writable slot comptime stored to goes in `object.data` with those contents, one never stored to in `object.zero`, and an explicit `std.static.allocate_read_only` slot (or level-1 read-only emission) in `object.read_only` (`MEM-Static`, `MEM-String`).
   > A zero-filled section holds a size and no bytes: `reserve` grows it, and any other write is ill-formed, with a diagnostic that annotates the write and the section's `make` and a hint to use `reserve`.
   > Placement places the sections made before it runs; a section a writer makes is scratch space for a file it is building, never placed, and reaches disk only through `compiler.emit_artifact` (`O-Artifact`).
 - **[O-Bits] Emission Is Bit-Granular:**  

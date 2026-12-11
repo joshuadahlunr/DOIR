@@ -110,6 +110,18 @@ export compiler_impl : namespace = {
 	_ : type = compiler.never_comptime(emit_return_t)
 	emit_return : emit_return_t
 
+	// Moves a spilled value between a stack frame slot at `offset` bytes and scratch register `reg` (`REG-Phys`).
+	spill_t : type = (T: type, reg: compiler.assembler.register, offset: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(spill_t)
+	load_spill : spill_t
+	store_spill : spill_t
+
+	// Size in bytes of one indirect import stub emitted by `emit_import_stub` (`O-Format`).
+	import_stub_size : compiler.pointer_sized
+	// Emits a PC-relative indirect jump stub into `section` transferring control from `stub_address` through the pointer slot at `slot_address` (`O-Format`).
+	import_stub_t : type = (section: compiler.section, stub_address: compiler.pointer_sized, slot_address: compiler.pointer_sized) -> compiler.pointer_sized
+	emit_import_stub : import_stub_t
+
 	// Bridge hooks (`T-Bridge`), needed only in a build with several targets; each side writes its half.
 	// Emits `function` as an entry point other targets can call.
 	export_entry : frame_t

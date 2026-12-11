@@ -95,6 +95,9 @@ compiler : namespace = {
 		// Appends every placed byte of `from` to `to`, so a writer copies a section without a loop over its bytes; a zero-filled `from` appends its size in zeros.
 		copy_t : type = (to: section, from: section) -> section	// Comptime
 		copy : copy_t
+		// Returns a comptime static pointer to `offset` bytes into section `s`, which may cross to runtime via `std.comptime_to_runtime` (`O-Section`).
+		pointer_at_t : type = (s: section, offset: pointer_sized) -> byte_pointer	// Comptime
+		pointer_at : pointer_at_t
 	}
 
 	// Emission (O-Bits): every write appends bits at the section's cursor, in the target's bit order.
@@ -250,17 +253,33 @@ compiler : namespace = {
 		label_number_t : type = (label: entity) -> pointer_sized	// Comptime
 		label_number : label_number_t
 
-		// Two assignments, one register.
+		// Two assignments, one register (`REG-Share`).
 		// Unsafe because the live ranges are merged without checking whether that loses a value the program still wanted.
-		share_register_t : type = (T: type, a: T, b: T) -> T	// SharedBody
+		share_register_t : type = (T: deduced type, a: T, b: T) -> T	// Comptime
 		share_register : share_register_t
 
 		// The machine's register classes, declared by the backend.
-		// Repeated calls add ranges rather than replace them.
-		register_range_t : type = (first: register, last: register) -> register	// Comptime | SharedBody
+		// Repeated calls add ranges in order rather than replacing them.
+		register_range_t : type = (first: register, last: register) -> register	// Comptime
 		caller_saved_registers : register_range_t
 		callee_saved_registers : register_range_t
 		argument_registers : register_range_t
+		// Reserved backend scratch registers excluded from allocation, used to materialize spilled operands (`REG-Phys`).
+		scratch_registers : register_range_t
+		// Optional separate floating-point register classes; omitting them shares the general bank.
+		float_caller_saved_registers : register_range_t
+		float_callee_saved_registers : register_range_t
+		float_argument_registers : register_range_t
+		float_scratch_registers : register_range_t
+
+		// Frame and callee-saved layout queries for `compiler_impl.prologue` and `epilogue` (`REG-Phys`).
+		frame_size_t : type = (function: entity) -> pointer_sized	// Comptime
+		frame_size : frame_size_t
+		callee_saved_count : frame_size_t
+		callee_saved_at_t : type = (function: entity, i: pointer_sized) -> register	// Comptime
+		callee_saved_at : callee_saved_at_t
+		stack_offset_t : type = (slot: entity) -> pointer_sized	// Comptime
+		stack_offset : stack_offset_t
 
 		begin_register_allocation_t : type = () -> register
 		begin_register_allocation : begin_register_allocation_t

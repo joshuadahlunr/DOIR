@@ -11,7 +11,7 @@ module doir.core.host_names;
 @nogc nothrow:
 
 /// The revision of `reference/host.doir` these names are.
-enum uint hostRevision = 5;
+enum uint hostRevision = 6;
 
 /// Every entry's name, in `reference/host.doir`'s order.
 static immutable string[] hookNames = [
@@ -99,7 +99,6 @@ static immutable string[] hookNames = [
 	"packs.count",
 	"packs.type_of",
 	"packs.get",
-	"unsafe.share_register",
 	"diagnostics.assert",
 	"diagnostics.info",
 	"diagnostics.warning",
@@ -112,6 +111,7 @@ static immutable string[] hookNames = [
 	"attributes.get",
 	"is_comptime_evaluation",
 	"static.allocate",
+	"static.allocate_read_only",
 	"stack.load",
 	"stack.store",
 	"stack.push",

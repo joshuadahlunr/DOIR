@@ -1,6 +1,6 @@
 /// Core lowering (`roadmap.md` Phase 8): lowers a resolved function or program root into a detached flat standard-DOIR `Block` in the libECRS store, keeping the structured source function untouched.
 /// Comptime expressions fold, `always_inline` and block-taking calls splice, and structured `std.if` / `std.while` / `std.for` flatten to `std.place_label`, `std.jump_to`, `std.jump_to_if`, and straight-line `Call` declarations.
-/// Scalar value-yielding runtime `std.if` lowers through `std.copy` + `std.unsafe.share_register` (`REG-Share`) so the joined value stays in one register; aggregate `std.if` lowers through a stack cell.
+/// Scalar value-yielding runtime `std.if` lowers through `std.copy` + `compiler.assembler.share_register` (`REG-Share`) so the joined value stays in one register; aggregate `std.if` lowers through a stack cell.
 /// Unless `compiler.disable_lowering_provenance()` is active, every created entity carries `LoweredFrom` linking back to its structured source entity and region role (`E-Remap`).
 ///
 /// Examples:
@@ -93,7 +93,7 @@ struct LoweredFunction {
 /// ---
 /// assert(isIntrinsicPrimitive("float.multiply"));
 /// assert(isIntrinsicPrimitive("stack.allocate"));
-/// assert(isIntrinsicPrimitive("unsafe.share_register"));
+/// assert(isIntrinsicPrimitive("copy"));
 /// assert(!isIntrinsicPrimitive("types.size_bits"));
 /// ---
 bool isIntrinsicPrimitive(const(char)[] path) {
@@ -102,10 +102,10 @@ bool isIntrinsicPrimitive(const(char)[] path) {
 		return true;
 	if (fp.string.startsWith(path, "pointers.") || fp.string.startsWith(path, "stack."))
 		return path != "pointers.read_only";
-	static immutable string[23] exact = [
+	static immutable string[22] exact = [
 		"return", "block_result", "run_block", "if", "while", "for",
 		"place_label", "jump_to", "jump_to_if", "halt",
-		"comptime_to_runtime", "copy", "unsafe.share_register",
+		"comptime_to_runtime", "copy",
 		"bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_not",
 		"shift_left", "shift_right", "logical_and", "logical_or", "logical_not",
 		"reinterpret_bits",
@@ -398,6 +398,18 @@ private ecrs.registry.EntityId findStd(ref doir.core.evaluation.Evaluation evalu
 	return ecrs.registry.invalidEntity;
 }
 
+private ecrs.registry.EntityId findCompiler(ref doir.core.evaluation.Evaluation evaluation, scope const(char[])[] path...) {
+	auto levels = fp.dynarray.slice(evaluation.levels);
+	if (levels.length == 0) return ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId current = childNamed(evaluation, levels[$ - 1], "compiler");
+	if (current == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	foreach (segment; path) {
+		current = childNamed(evaluation, current, segment);
+		if (current == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	}
+	return doir.core.types.through(*evaluation.store, current);
+}
+
 private StandardHandles collectHandles(ref doir.core.evaluation.Evaluation evaluation) {
 	StandardHandles handles;
 	handles.placeLabel = findStd(evaluation, "place_label");
@@ -405,7 +417,7 @@ private StandardHandles collectHandles(ref doir.core.evaluation.Evaluation evalu
 	handles.jumpToIf = findStd(evaluation, "jump_to_if");
 	handles.logicalNot = findStd(evaluation, "logical_not");
 	handles.copy = findStd(evaluation, "copy");
-	handles.shareRegister = findStd(evaluation, "unsafe", "share_register");
+	handles.shareRegister = findCompiler(evaluation, "assembler", "share_register");
 	handles.stackAllocate = findStd(evaluation, "stack", "allocate");
 	handles.pointersLoad = findStd(evaluation, "pointers", "load");
 	handles.pointersStore = findStd(evaluation, "pointers", "store");
@@ -808,7 +820,9 @@ private Lowered lowerCallOrFold(ref State state, ecrs.registry.EntityId line, ec
 	auto evaluation = state.evaluation;
 	auto store = evaluation.store;
 	char[128] builtinBuffer;
-	if (doir.core.profile.builtinPath(*evaluation, callee, builtinBuffer).length != 0)
+	const builtin = doir.core.profile.builtinPath(*evaluation, callee, builtinBuffer);
+	if (builtin == "assembler.share_register") return emitFlatPrimitive(state, line, callee, builtin, given);
+	if (builtin.length != 0)
 		return foldCallLine(state, line, given, true);
 	immutable deferHook = state.dynamicDepth > 0 && isEffectfulHook(path);
 	immutable neverComptime = (doir.core.folding.calleeFlags(*evaluation, line) & doir.core.components.ast.Flags.NeverComptime) != 0;
@@ -950,7 +964,7 @@ private Lowered emitJoinAssign(ref State state, ecrs.registry.EntityId line, ref
 		return emitCallStatement(state, line, state.handles.pointersStore, resultType, storeArgs[]) == ecrs.registry.invalidEntity ? Lowered.failed : Lowered.done;
 	}
 	if (state.handles.copy == ecrs.registry.invalidEntity || state.handles.shareRegister == ecrs.registry.invalidEntity) {
-		doir.core.evaluation.pending(*state.evaluation, line, "joining scalar `std.if` requires `std.copy` and `std.unsafe.share_register`");
+		doir.core.evaluation.pending(*state.evaluation, line, "joining scalar `std.if` requires `std.copy` and `compiler.assembler.share_register`");
 		return Lowered.pending;
 	}
 	immutable typeHolder = createComptimeHolder(state, line, doir.core.resolution.builtinNamed(*state.evaluation, "type"), doir.core.components.semantics.Comptime([resultType], 0, doir.core.components.semantics.ComptimeKind.entity));
@@ -1286,7 +1300,8 @@ version(unittest) {
 		~ "\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n"
 		~ "\tentity : type = comptime_base_type(%64, %64)\n"
 		~ "\tpointer : (T: type) -> type\n\talways_inline : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n"
-		~ "\tdisable_lowering_provenance : () -> void\n}\n";
+		~ "\tdisable_lowering_provenance : () -> void\n"
+		~ "\tassembler : namespace = {\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t}\n}\n";
 
 	private enum testStd = "std : namespace = {\n"
 		~ "\tu1 : alias = machine.u1\n\tu64 : alias = machine.u64\n\tpointer_sized : alias = machine.pointer_sized\n"
@@ -1297,7 +1312,6 @@ version(unittest) {
 		~ "\tif : (T: deduced type, c: u1, t: block, e: block) -> T\n\twhile : (c: block, b: block) -> void\n"
 		~ "\tlogical_not : (a: u1) -> u1\n\tcopy : (T: type, v: T) -> T\n"
 		~ "\tcomptime_to_runtime_t : type = (T: deduced type, v: T) -> T\n\t_ : type = compiler.never_comptime(comptime_to_runtime_t)\n\tcomptime_to_runtime : comptime_to_runtime_t\n"
-		~ "\tunsafe : namespace = {\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t}\n"
 		~ "\tinteger : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t\tis_less : (T: deduced type, a: T, b: T) -> u1\n\t}\n"
 		~ "\tstack : namespace = {\n\t\tallocate : (T: type) -> _\n\t}\n"
 		~ "\tpointers : namespace = {\n\t\tload : (T: deduced type, p: T) -> _\n\t\tstore : (T: deduced type, Tv: deduced type, p: T, v: Tv) -> Tv\n\t}\n}\n";
@@ -1355,9 +1369,11 @@ version(unittest) {
 	bool sawThenRole = false, sawJoinRole = false;
 	foreach (statement; statements) {
 		char[256] buffer;
-		const path = doir.core.folding.stdPath(fixture.evaluation, ecrs.context.getComponent!(doir.core.components.ast.Call)(fixture.store, statement).callee, buffer);
+		char[128] builtinBuf;
+		immutable callee = ecrs.context.getComponent!(doir.core.components.ast.Call)(fixture.store, statement).callee;
+		const path = doir.core.folding.stdPath(fixture.evaluation, callee, buffer);
 		if (path == "copy") ++copies;
-		if (path == "unsafe.share_register") ++shares;
+		if (doir.core.profile.builtinPath(fixture.evaluation, callee, builtinBuf) == "assembler.share_register") ++shares;
 		if (path == "place_label") ++labels;
 		if (path == "return") ++returns;
 		const provenance = ecrs.context.findComponent!(doir.core.components.lowering.LoweredFrom)(fixture.store, statement);

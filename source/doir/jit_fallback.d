@@ -22,6 +22,7 @@ static import doir.core.host_names;
 static import doir.core.jit;
 static import doir.core.lowering;
 static import doir.core.primitives;
+static import doir.core.profile;
 static import doir.core.regalloc;
 static import doir.core.strings;
 static import doir.core.types;
@@ -269,8 +270,8 @@ private bool assignFallbackValueSlots(ref CompilerState state) {
 	}
 	foreach (statement; statements) {
 		immutable callee = doir.core.types.through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, statement).callee);
-		char[256] buffer;
-		if (doir.core.folding.stdPath(*state.evaluation, callee, buffer) != "unsafe.share_register") continue;
+		char[128] builtinBuf;
+		if (doir.core.profile.builtinPath(*state.evaluation, callee, builtinBuf) != "assembler.share_register") continue;
 		const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
 		if (inputs is null || fp.dynarray.size(inputs.related) < 2) continue;
 		immutable first = findMappedValue(state, inputs.related[0]);
@@ -297,11 +298,12 @@ private bool compileStatementToFallback(ref CompilerState state, ecrs.registry.E
 	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
 	const arguments = inputs is null ? null : fp.dynarray.slice(inputs.related);
 	char[256] buffer;
+	char[128] builtinBuf;
 	const path = doir.core.folding.stdPath(*state.evaluation, callee, buffer);
 	instruction.destSlot = slotOfEntity(state, statement);
 	if (arguments.length >= 1) instruction.firstArg = slotOfEntity(state, arguments[0]);
 	if (arguments.length >= 2) instruction.secondArg = slotOfEntity(state, arguments[1]);
-	if (path == "unsafe.share_register" || path == "place_label") {
+	if (doir.core.profile.builtinPath(*state.evaluation, callee, builtinBuf) == "assembler.share_register" || path == "place_label") {
 		instruction.kind = OpKind.nop;
 		return true;
 	}
@@ -761,7 +763,8 @@ version(unittest) {
 		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
 		~ "\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n"
 		~ "\tentity : type = comptime_base_type(%64, %64)\n"
-		~ "\tpointer : (T: type) -> type\n\talways_comptime : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n\tpacked : (T: type) -> type\n\tdisable_lowering_provenance : () -> void\n}\n";
+		~ "\tpointer : (T: type) -> type\n\talways_comptime : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n\tpacked : (T: type) -> type\n\tdisable_lowering_provenance : () -> void\n"
+		~ "\tassembler : namespace = {\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t}\n}\n";
 
 	private enum testStd = "std : namespace = {\n"
 		~ "\tu1 : alias = machine.u1\n\tu8 : alias = machine.u8\n\tu16 : alias = machine.u16\n\tu32 : alias = machine.u32\n\tu64 : alias = machine.u64\n"
@@ -778,7 +781,6 @@ version(unittest) {
 		~ "\tshift_left : (T: deduced type, a: T, b: T) -> T\n\tshift_right : (T: deduced type, a: T, b: T) -> T\n"
 		~ "\tsquare_root : (T: deduced type, v: T) -> T\n\tis_infinite : (T: deduced type, v: T) -> u1\n\tis_not_a_number : (T: deduced type, v: T) -> u1\n"
 		~ "\tcomptime_to_runtime_t : type = (T: deduced type, v: T) -> T\n\t_ : type = compiler.never_comptime(comptime_to_runtime_t)\n\tcomptime_to_runtime : comptime_to_runtime_t\n"
-		~ "\tunsafe : namespace = {\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t}\n"
 		~ "\tnumbers : namespace = {\n\t\twiden : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout\n\t\ttruncate : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout\n\t\tfloat_convert : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout\n\t}\n"
 		~ "\twould_overflow : namespace = {\n"
 		~ "\t\tadd : (T: deduced type, a: T, b: T) -> u1\n\t\tsubtract : (T: deduced type, a: T, b: T) -> u1\n\t\tmultiply : (T: deduced type, a: T, b: T) -> u1\n"

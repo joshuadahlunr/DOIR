@@ -396,7 +396,12 @@ is_dot_entry : (entry: compiler.byte_pointer) -> machine.u1 = {
 // Reads `/proc/self/cmdline`, the arguments each ending in a zero byte, since glibc exposes no `argv`.
 // Copies argument `index` as `copy_name` does and returns its size, or `-invalid_argument` past the last; stores through `seen` how many arguments ended before it.
 scan_command_line : (index: machine.pointer_sized, buffer: compiler.byte_pointer, capacity: machine.pointer_sized, seen: pointer_sized_pointer) -> machine.pointer_difference = {
-	path : compiler.byte_pointer = "/proc/self/cmdline"
+	path_offset : compiler.pointer_sized = compiler.position(object.read_only)
+	path_bytes : compiler.byte_pointer = "/proc/self/cmdline"
+	_ : compiler.byte = compiler.emit_bytes(object.read_only, path_bytes)
+	path_nul : compiler.byte = 0
+	_ : compiler.byte = compiler.emit(object.read_only, path_nul)
+	path : compiler.byte_pointer = compiler.sections.pointer_at(object.read_only, path_offset)
 	path_runtime : compiler.byte_pointer = std.comptime_to_runtime(path)
 	no_mode : c_unsigned = 0
 	no_mode_runtime : c_unsigned = std.comptime_to_runtime(no_mode)

@@ -777,12 +777,6 @@ std : namespace = {
 		export get : get_t
 	}
 
-	unsafe : namespace = {
-		share_register_t : type = (T: deduced type, a: T, b: T) -> T
-		_ : type = types.always_comptime(share_register_t)
-		export share_register : share_register_t
-	}
-
 	// Host hooks: each receives its arguments as bindings, so a runtime condition needs no conversion to runtime (rules C-Valid, DG-Assert, DG-Report).
 	// The message is comptime.
 	diagnostics : namespace = {
@@ -963,12 +957,17 @@ std : namespace = {
 
 	// The heap is the operating system's, `std.os.heap` (rules MEM-Heap, OS-Sig).
 
-	// Static storage (rule MEM-Static): one zero-initialized `T` per call entity and `T`, for the life of the program.
-	// Its address is comptime; the caller names `pointer(T)` (rule D-Return).
+	// Static storage (rules MEM-Static, MEM-String): one zero-initialized `T` or initialized read-only slot for the life of the program.
+	// Its address is comptime and may cross to runtime via `std.comptime_to_runtime`; the caller names the pointer type (rule D-Return).
 	static : namespace = {
 		allocate_t : type = (T: type) -> _
 		_ : type = types.always_comptime(allocate_t)
 		export allocate : allocate_t
+
+		// Allocates read-only static storage initialized with `value` (a comptime value or string literal) and returns a static pointer to it.
+		allocate_read_only_t : type = (T: deduced type, value: T) -> _
+		_ : type = types.always_comptime(allocate_read_only_t)
+		export allocate_read_only : allocate_read_only_t
 	}
 
 	jump_relative_t : type = (instructions_to_jump: pointer_sized) -> byte_pointer

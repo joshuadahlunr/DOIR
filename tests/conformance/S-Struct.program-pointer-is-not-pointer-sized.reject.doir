@@ -7,6 +7,7 @@ f : (p: std.byte_pointer) -> std.pointer_sized = {
 	_ : _ = std.return(r)
 }
 text : std.byte_pointer = "abc"
-q : std.byte_pointer = std.comptime_to_runtime(text)
+text_static : std.byte_pointer = std.static.allocate_read_only(text)
+q : std.byte_pointer = std.comptime_to_runtime(text_static)
 r : std.pointer_sized = f(q)
 _ : _ = std.halt()

@@ -19,6 +19,7 @@ static import doir.core.host_names;
 static import doir.core.jit;
 static import doir.core.lowering;
 static import doir.core.primitives;
+static import doir.core.profile;
 static import doir.core.regalloc;
 static import doir.core.strings;
 static import doir.core.types;
@@ -1222,8 +1223,9 @@ private bool emitStatement(ref Emitter emitter, ecrs.registry.EntityId statement
 	auto store = emitter.evaluation.store;
 	immutable callee = doir.core.types.through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, statement).callee);
 	char[256] buffer;
+	char[128] builtinBuf;
 	const path = doir.core.folding.stdPath(*emitter.evaluation, callee, buffer);
-	if (path == "unsafe.share_register") return true;
+	if (doir.core.profile.builtinPath(*emitter.evaluation, callee, builtinBuf) == "assembler.share_register") return true;
 	if (path == "place_label") return fp.dynarray.pushBack(emitter.labels, LabelTarget(statement, fp.dynarray.size(emitter.bytes)));
 	if (path == "jump_to" || path == "jump_to_if") return emitJump(emitter, statement, path == "jump_to_if");
 	if (path == "return") return emitReturn(emitter, statement);
@@ -2064,7 +2066,8 @@ version(unittest) {
 		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
 		~ "\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n"
 		~ "\tentity : type = comptime_base_type(%64, %64)\n"
-		~ "\tpointer : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n}\n";
+		~ "\tpointer : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n"
+		~ "\tassembler : namespace = {\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t}\n}\n";
 
 	private enum testStd = "std : namespace = {\n"
 		~ "\tu1 : alias = machine.u1\n\tu8 : alias = machine.u8\n\tu64 : alias = machine.u64\n\ti64 : alias = machine.i64\n\tf64 : alias = machine.f64\n"
@@ -2076,7 +2079,6 @@ version(unittest) {
 		~ "\tif : (T: deduced type, c: u1, t: block, e: block) -> T\n\twhile : (c: block, b: block) -> void\n"
 		~ "\tlogical_not : (a: u1) -> u1\n\tcopy : (T: type, v: T) -> T\n\tsquare_root : (T: deduced type, v: T) -> T\n"
 		~ "\tcomptime_to_runtime_t : type = (T: deduced type, v: T) -> T\n\t_ : type = compiler.never_comptime(comptime_to_runtime_t)\n\tcomptime_to_runtime : comptime_to_runtime_t\n"
-		~ "\tunsafe : namespace = {\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t}\n"
 		~ "\tinteger : namespace = {\n"
 		~ "\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t\tsubtract : (T: deduced type, a: T, b: T) -> T\n\t\tmultiply : (T: deduced type, a: T, b: T) -> T\n"
 		~ "\t\tis_less : (T: deduced type, a: T, b: T) -> u1\n\t\tis_less_equal : (T: deduced type, a: T, b: T) -> u1\n"
