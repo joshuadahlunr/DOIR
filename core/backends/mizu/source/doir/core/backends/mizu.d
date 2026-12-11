@@ -447,16 +447,18 @@ const(doir.core.jit.JitBackendPlugin)* mizuBackendPlugin() {
 	return &mizuPluginVtable;
 }
 
-/// C-ABI dynamic plugin entry point exported by `libdoir-jit-mizu` for `doir.core.jit.loadBackendPlugin`.
-///
-/// Returns: Pointer to the immutable `mizu` `JitBackendPlugin` vtable.
-///
-/// Examples:
-/// ---
-/// assert(doir_jit_backend_v1() is mizuBackendPlugin());
-/// ---
-export extern(C) const(doir.core.jit.JitBackendPlugin)* doir_jit_backend_v1() {
-	return &mizuPluginVtable;
+version(DoirJitDynamicPlugin) {
+	/// C-ABI dynamic plugin entry point exported by `libdoir-jit-mizu` for `doir.core.jit.loadBackendPlugin`.
+	///
+	/// Returns: Pointer to the immutable `mizu` `JitBackendPlugin` vtable.
+	///
+	/// Examples:
+	/// ---
+	/// version(DoirJitDynamicPlugin) assert(doir_jit_backend_v1() is mizuBackendPlugin());
+	/// ---
+	export extern(C) const(doir.core.jit.JitBackendPlugin)* doir_jit_backend_v1() {
+		return &mizuPluginVtable;
+	}
 }
 
 private struct MizuPluginState {
@@ -482,6 +484,7 @@ private bool mizuLazyForward(void* rawState, size_t slot) @trusted {
 
 private extern(C) void* mizuPluginCreateRuntime(doir.core.jit.JitHostApi* hostApi) @trusted {
 	if (hostApi is null) return null;
+	if (hostApi.ecrsRegistry !is null) ecrs.registry.attachRegistry(hostApi.ecrsRegistry);
 	auto state = cast(MizuPluginState*) fp.pointer.allocator(null, MizuPluginState.sizeof);
 	if (state is null) return null;
 	*state = MizuPluginState.init;
@@ -529,8 +532,11 @@ private extern(C) bool mizuPluginCompileSlot(
 	if (state is null || evaluation is null || lowered is null || allocation is null || profile is null || output is null)
 		return false;
 	if (slot >= fp.dynarray.size(state.functions)) return false;
-	if (!compileFunction(*evaluation, *lowered, *allocation, *profile, state.runtime, &mizuResolveHostSlot, &state.host, state.functions[slot]))
+	MizuFunction compiled;
+	if (!compileFunction(*evaluation, *lowered, *allocation, *profile, state.runtime, &mizuResolveHostSlot, &state.host, compiled))
 		return false;
+	free(state.functions[slot]);
+	state.functions[slot] = compiled;
 	state.runtime.slots[slot] = entryOf(state.functions[slot]);
 	output.entry = null;
 	output.codeSize = cast(uint) fp.dynarray.size(state.functions[slot].code);

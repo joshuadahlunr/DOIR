@@ -148,6 +148,9 @@
 				{
 					"name": "dynamic",
 					"targetType": "dynamicLibrary",
+					"versions": [
+						"DoirJitDynamicPlugin"
+					],
 					"dflags-ldc": [
 						"-relocation-model=pic"
 					],
@@ -217,6 +220,9 @@
 				{
 					"name": "dynamic",
 					"targetType": "dynamicLibrary",
+					"versions": [
+						"DoirJitDynamicPlugin"
+					],
 					"dflags-ldc": [
 						"-relocation-model=pic"
 					],

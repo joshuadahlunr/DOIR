@@ -405,16 +405,18 @@ const(doir.core.jit.JitBackendPlugin)* x64BackendPlugin() {
 	return &x64PluginVtable;
 }
 
-/// C-ABI dynamic plugin entry point exported by `libdoir-jit-x64` for `doir.core.jit.loadBackendPlugin`.
-///
-/// Returns: Pointer to the immutable `x64` `JitBackendPlugin` vtable.
-///
-/// Examples:
-/// ---
-/// assert(doir_jit_backend_v1() is x64BackendPlugin());
-/// ---
-export extern(C) const(doir.core.jit.JitBackendPlugin)* doir_jit_backend_v1() {
-	return &x64PluginVtable;
+version(DoirJitDynamicPlugin) {
+	/// C-ABI dynamic plugin entry point exported by `libdoir-jit-x64` for `doir.core.jit.loadBackendPlugin`.
+	///
+	/// Returns: Pointer to the immutable `x64` `JitBackendPlugin` vtable.
+	///
+	/// Examples:
+	/// ---
+	/// version(DoirJitDynamicPlugin) assert(doir_jit_backend_v1() is x64BackendPlugin());
+	/// ---
+	export extern(C) const(doir.core.jit.JitBackendPlugin)* doir_jit_backend_v1() {
+		return &x64PluginVtable;
+	}
 }
 
 private struct X64PluginState {
@@ -434,6 +436,7 @@ private extern(C) bool x64PluginRegisterProfile(size_t targetIndex, doir.core.re
 
 private extern(C) void* x64PluginCreateRuntime(doir.core.jit.JitHostApi* hostApi) @trusted {
 	if (hostApi is null) return null;
+	if (hostApi.ecrsRegistry !is null) ecrs.registry.attachRegistry(hostApi.ecrsRegistry);
 	auto state = cast(X64PluginState*) fp.pointer.allocator(null, X64PluginState.sizeof);
 	if (state is null) return null;
 	*state = X64PluginState.init;
@@ -485,8 +488,11 @@ private extern(C) bool x64PluginCompileSlot(
 	if (state is null || evaluation is null || lowered is null || allocation is null || profile is null || output is null)
 		return false;
 	if (slot >= fp.dynarray.size(state.functions)) return false;
-	if (!compileFunction(*evaluation, *lowered, *allocation, *profile, state.runtime, &x64ResolveHostSlot, &state.host, state.functions[slot]))
+	NativeFunction compiled;
+	if (!compileFunction(*evaluation, *lowered, *allocation, *profile, state.runtime, &x64ResolveHostSlot, &state.host, compiled))
 		return false;
+	free(state.functions[slot]);
+	state.functions[slot] = compiled;
 	void* entry = entryOf(state.functions[slot]);
 	auto gotCell = slotAddress(state.runtime, slot);
 	if (gotCell !is null) *gotCell = entry;

@@ -38,6 +38,12 @@
 		},
 		"doir-core": {
 			"path": "core"
+		},
+		"doir-core:x64": {
+			"path": "core"
+		},
+		"doir-core:mizu": {
+			"path": "core"
 		}
 	},
 	"dflags-ldc": [

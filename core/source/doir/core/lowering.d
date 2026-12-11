@@ -710,6 +710,12 @@ private Lowered lowerLine(ref State state, ecrs.registry.EntityId line, size_t d
 	if (argumentCount == fp.pointer.notFound)
 		return failLowering(*evaluation, line, "L-Lower: this call passes more arguments than core lowering binds", "pass at most sixteen arguments");
 	const arguments = argumentBuf[0 .. argumentCount];
+	if (path == "meta.entity_of" && arguments.length == 1) {
+		ecrs.registry.EntityId reflected = doir.core.types.through(*store, arguments[0]);
+		if (const bound = findBinding(state, arguments[0]))
+			if (bound.kind == BindingKind.comptime && bound.value.kind == doir.core.components.semantics.ComptimeKind.entity) reflected = bound.value.entity;
+		return pushBinding(state, Binding(line, ecrs.registry.invalidEntity, state.handles.entityType, doir.core.components.semantics.Comptime([reflected], 0, doir.core.components.semantics.ComptimeKind.entity), BindingKind.comptime)) ? Lowered.done : Lowered.failed;
+	}
 	Binding[maxArguments] given;
 	bool hasRuntime = false;
 	foreach (i, argument; arguments) {

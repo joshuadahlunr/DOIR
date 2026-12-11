@@ -48,6 +48,7 @@ enum string jitBackendExportSymbol = "doir_jit_backend_v1";
 /// Host callbacks supplied by `Jit` to a backend plugin runtime when `createRuntime` is called.
 struct JitHostApi {
 	void* hostContext = null; /// Permanently stable host handle passed back to every callback below.
+	void* ecrsRegistry = null; /// Host `ecrs.registry.registryHandle()` so dynamic plugins share every `ComponentId`.
 	extern(C) bool function(void* hostContext, size_t slot) @nogc nothrow compileLazy = null; /// Compiles lazy `slot` on demand; returns true on success.
 	extern(C) void* function(void* hostContext, size_t slot) @nogc nothrow compileLazyNative = null; /// Compiles lazy `slot` and returns its native entry point (or null).
 	extern(C) size_t function(void* hostContext, ecrs.registry.EntityId callSite) @nogc nothrow resolveSlot = null; /// Resolves a direct call statement entity to its backend slot index (`fp.pointer.notFound` if missing).
@@ -218,9 +219,13 @@ Jit create(ref doir.core.evaluation.Evaluation evaluation, size_t targetIndex = 
 void free(ref Jit jit) @trusted {
 	if (jit.evaluation !is null && jit.evaluation.store !is null) {
 		auto store = jit.evaluation.store;
+		const backendName = activeBackendName(jit);
 		foreach (ref record; fp.dynarray.slice(jit.slots)) {
-			if (record.attachesComponent && record.routine != ecrs.registry.invalidEntity)
-				cast(void) ecrs.context.removeComponent!(doir.core.components.lowering.JitCompiled)(*store, record.routine);
+			if (record.attachesComponent && record.routine != ecrs.registry.invalidEntity) {
+				const attached = ecrs.context.findComponent!(doir.core.components.lowering.JitCompiled)(*store, record.routine);
+				if (attached !is null && attached.backendName == backendName && attached.slot == record.slot && attached.entry == record.entry && attached.lowered == record.lowered.root)
+					cast(void) ecrs.context.removeComponent!(doir.core.components.lowering.JitCompiled)(*store, record.routine);
+			}
 			doir.core.lowering.free(*store, record.lowered);
 			doir.core.regalloc.free(record.allocation);
 			fp.dynarray.free(record.key);
@@ -635,7 +640,7 @@ private bool ensureRuntime(ref Jit jit) @trusted {
 	}
 	*box = HostBox.init;
 	box.jit = &jit;
-	box.api = JitHostApi(box, &hostCompileLazy, &hostCompileLazyNative, &hostResolveSlot);
+	box.api = JitHostApi(box, ecrs.registry.registryHandle(), &hostCompileLazy, &hostCompileLazyNative, &hostResolveSlot);
 	void* runtime = chosen.createRuntime(&box.api);
 	if (runtime is null) {
 		cast(void) fp.pointer.allocator(box, 0);
