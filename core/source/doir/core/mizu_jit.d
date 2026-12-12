@@ -9,6 +9,7 @@
 /// ---
 module doir.core.mizu_jit;
 
+static import bc.thread;
 static import diagnose;
 static import doir.core.components.ast;
 static import doir.core.components.lowering;
@@ -35,6 +36,9 @@ static import fp.dynarray;
 static import fp.lifecycle;
 static import fp.pointer;
 static import fp.string;
+static import mizu.config;
+static import mizu.ffi.libffi;
+static import mizu.ffi.trampoline;
 static import mizu.instructions.core;
 static import mizu.instructions.unsafe;
 static import mizu.lookup;
@@ -121,6 +125,25 @@ enum HookKind : ubyte {
 	customHook, /// Delegated to `MizuRuntime.hostCallback`.
 	statementHook, /// Delegated to `MizuRuntime.statementCallback` with up to `maxHookArguments` live operands.
 	osCall, /// Dispatched portably through `doir.core.std.os.callOsSymbol`.
+	externalCall, /// Dispatched to an embedder-registered host callback or raw native C function (`I-Extern`, `L-Embed`).
+}
+
+/// Immutable side-table descriptor for one embedder-registered external C call (`I-Extern`, `L-Embed`).
+struct ExternalCallSpec {
+	doir.core.jit.HostExternalCallback genericCallback = null; /// Generic stateful callback when `!isNative`.
+	void* userdata = null; /// Opaque pointer forwarded to `genericCallback`.
+	void* nativeEntry = null; /// Raw `extern(C)` function pointer when `isNative`.
+	doir.core.jit.FunctionSignature signature; /// Scalar parameter and return kinds inferred from the DOIR prototype.
+	HookArgKind[doir.core.lowering.maxArguments] argKinds; /// Source location kind for each argument.
+	uint[doir.core.lowering.maxArguments] argLocs; /// Register index or stack spill offset for each argument.
+	ulong[doir.core.lowering.maxArguments] argConsts; /// Constant bit pattern for `HookArgKind.constant` arguments.
+	ubyte argCount = 0; /// Active argument count (`<= doir.core.lowering.maxArguments`).
+	bool isNative = false; /// True to invoke `nativeEntry` through `libffi` / `mizu.ffi.trampoline`.
+	mizu.ffi.trampoline.Handle trampolineHandle; /// Pre-resolved trampoline handle for WASI / `MizuNoLibFFI`.
+	static if (!mizu.config.noLibFFI) {
+		align(16) ubyte[mizu.ffi.libffi.cifStorageBytes] cif; /// Pre-prepared `ffi_cif` when `isNative`.
+		mizu.ffi.libffi.ffi_type*[doir.core.lowering.maxArguments] ffiArgTypes; /// Argument type pointers referenced by `cif`.
+	}
 }
 
 /// Immutable side-table descriptor executed by `doirHostHook`.
@@ -154,8 +177,10 @@ struct MizuRuntime {
 	fp.dynarray.DynamicArray!(mizu.opcode.Opcode*) slots; /// Mutable slot table mapping function slot indices to entry `Opcode*` (null if lazy).
 	fp.dynarray.DynamicArray!PrimitiveSpec primitives; /// Primitive operation descriptors referenced by `doirPrimitive`.
 	fp.dynarray.DynamicArray!HookSpec hooks; /// Host hook and `std.os` descriptors referenced by `doirHostHook`.
+	fp.dynarray.DynamicArray!(ExternalCallSpec*) externalCalls; /// Owned heap descriptors for embedder-registered external C calls (stable addresses for `ffi_cif`).
 	fp.dynarray.DynamicArray!MemSpec memSpecs; /// Checked comptime memory descriptors referenced by `doirComptimeMem`.
 	fp.dynarray.DynamicArray!StaticBacking staticBackings; /// Runtime-mode backing buffers for `std.static` slots.
+	doir.core.jit.JitHost* jitHost = null; /// Stable parent `JitHost` handle for resolving registered external functions.
 	LazyCompileCallback compileCallback = null; /// Invoked on first call to a null slot.
 	void* compileContext = null; /// Opaque pointer forwarded to `compileCallback`.
 	HostHookCallback hostCallback = null; /// Invoked for non-assert runtime host hooks.
@@ -165,7 +190,9 @@ struct MizuRuntime {
 	doir.core.std.memory.ComptimeMemory* comptimeMemory = null; /// Checked comptime memory active when `comptimeMode` is true.
 	doir.core.std.os.OsTable* osTable = null; /// Active `std.os` dispatch table, or null for the live host OS.
 	const(char)[] failureMessage; /// Trap or assertion failure message from the most recent execution.
-	ulong deadline = 0; /// Optional Mizu deadline counter (`0` disables deadline checks).
+	ulong deadline = 0; /// Optional Mizu deadline timestamp (`0` disables deadline checks).
+	ulong timeoutNs = 0; /// Optional per-call relative timeout in nanoseconds refreshed on outer calls.
+	uint callDepth = 0; /// Nesting depth of active `executeSlot` invocations on this runtime.
 	mizu.opcode.TrapCode lastTrapCode = mizu.opcode.TrapCode.none; /// VM trap code from the most recent execution.
 	doir.core.jit.TrapCode trapCode = doir.core.jit.TrapCode.none; /// Structured JIT trap reason from the most recent execution.
 	bool failed = false; /// True if the most recent execution trapped or failed an assertion.
@@ -204,6 +231,9 @@ void free(ref MizuRuntime runtime) @trusted {
 	fp.dynarray.free(runtime.slots);
 	fp.dynarray.free(runtime.primitives);
 	fp.dynarray.free(runtime.hooks);
+	foreach (spec; fp.dynarray.slice(runtime.externalCalls))
+		if (spec !is null) cast(void) fp.pointer.allocator(spec, 0);
+	fp.dynarray.free(runtime.externalCalls);
 	fp.dynarray.free(runtime.memSpecs);
 	foreach (ref backing; fp.dynarray.slice(runtime.staticBackings))
 		if (backing.data !is null) doir.core.std.memory.runtimeFree(backing.data);
@@ -413,6 +443,8 @@ extern(C) void* doirPrimitive(mizu.opcode.Opcode* programCounter, ulong* registe
 private bool runMizuHostHook(ref MizuRuntime runtime, ref const HookSpec hook, ulong* registers, ubyte* stackPointer, ref ulong resultBits, ref bool stopSilently) @trusted {
 	resultBits = 0;
 	stopSilently = false;
+	if (hook.kind == HookKind.externalCall)
+		return dispatchExternalCall(runtime, cast(size_t) hook.argConsts[0], registers, stackPointer, resultBits);
 	if (hook.kind == HookKind.statementHook || hook.kind == HookKind.osCall) {
 		ulong[maxHookArguments] argBits;
 		foreach (i; 0 .. hook.argCount) {
@@ -610,8 +642,15 @@ bool executeSlot(ref MizuRuntime runtime, size_t slot, const(ulong)[] arguments,
 		return false;
 	}
 	immutable savedDepth = runtime.comptimeMemory !is null ? runtime.comptimeMemory.currentFrame : 0;
+	immutable savedDeadline = runtime.deadline;
+	immutable outerCall = runtime.callDepth == 0;
+	if (outerCall && runtime.timeoutNs != 0)
+		runtime.deadline = bc.thread.monotonicNanoseconds() + runtime.timeoutNs;
+	++runtime.callDepth;
 	auto previousOs = doir.core.std.os.pushOsTable(runtime.osTable);
 	scope(exit) {
+		--runtime.callDepth;
+		if (outerCall) runtime.deadline = savedDeadline;
 		doir.core.std.os.popOsTable(previousOs);
 		if (runtime.comptimeMemory !is null) {
 			while (runtime.comptimeMemory.currentFrame > savedDepth)
@@ -657,9 +696,22 @@ const(doir.core.jit.NativeEngine)* mizuEngine() {
 	return &mizuEngineDescriptor;
 }
 
+private struct MizuClosure {
+	MizuEngineState* state = null;
+	size_t slot = 0;
+	doir.core.jit.FunctionSignature signature;
+	static if (!mizu.config.noLibFFI) {
+		align(16) ubyte[mizu.ffi.libffi.cifStorageBytes] cif;
+		mizu.ffi.libffi.ffi_type*[doir.core.lowering.maxArguments] ffiArgTypes;
+		void* writableClosure = null;
+		void* executableEntry = null;
+	}
+}
+
 private struct MizuEngineState {
 	MizuRuntime runtime;
 	fp.dynarray.DynamicArray!MizuFunction functions;
+	fp.dynarray.DynamicArray!(MizuClosure*) closures;
 	doir.core.jit.JitHost* host = null;
 }
 
@@ -679,14 +731,27 @@ private void* mizuCreateRuntime(void*, doir.core.jit.JitHost* host) @trusted {
 	if (state is null) return null;
 	*state = MizuEngineState.init;
 	state.host = host;
+	state.runtime.jitHost = host;
 	state.runtime.compileCallback = &mizuLazyForward;
 	state.runtime.compileContext = state;
 	return state;
 }
 
+private void freeClosure(MizuClosure* closure) @trusted {
+	if (closure is null) return;
+	static if (!mizu.config.noLibFFI) {
+		if (closure.writableClosure !is null)
+			mizu.ffi.libffi.ffi_closure_free(closure.writableClosure);
+	}
+	cast(void) fp.pointer.allocator(closure, 0);
+}
+
 private void mizuDestroyRuntime(void* raw) @trusted {
 	if (raw is null) return;
 	auto state = cast(MizuEngineState*) raw;
+	foreach (closure; fp.dynarray.slice(state.closures))
+		freeClosure(closure);
+	fp.dynarray.free(state.closures);
 	foreach (ref compiled; fp.dynarray.slice(state.functions))
 		free(compiled);
 	fp.dynarray.free(state.functions);
@@ -700,6 +765,7 @@ private size_t mizuAllocateSlot(void* raw) @trusted {
 	immutable slot = fp.dynarray.size(state.runtime.slots);
 	if (!fp.dynarray.pushBack(state.runtime.slots, cast(mizu.opcode.Opcode*) null)) return fp.pointer.notFound;
 	if (!fp.dynarray.pushBack(state.functions, MizuFunction.init)) return fp.pointer.notFound;
+	if (!fp.dynarray.pushBack(state.closures, cast(MizuClosure*) null)) return fp.pointer.notFound;
 	return slot;
 }
 
@@ -730,6 +796,140 @@ private bool mizuCallSlot(void* raw, size_t slot, const(ulong)[] arguments, cons
 	return executeSlot(state.runtime, slot, arguments, result);
 }
 
+private {
+	static if (!mizu.config.noLibFFI) {
+	private mizu.ffi.libffi.ffi_type* ffiTypeForKind(doir.core.jit.ValueKind kind) @trusted {
+		final switch (kind) {
+			case doir.core.jit.ValueKind.void_: return &mizu.ffi.libffi.ffi_type_void;
+			case doir.core.jit.ValueKind.u1, doir.core.jit.ValueKind.u8: return &mizu.ffi.libffi.ffi_type_uint8;
+			case doir.core.jit.ValueKind.u16: return &mizu.ffi.libffi.ffi_type_uint16;
+			case doir.core.jit.ValueKind.u32: return &mizu.ffi.libffi.ffi_type_uint32;
+			case doir.core.jit.ValueKind.u64: return &mizu.ffi.libffi.ffi_type_uint64;
+			case doir.core.jit.ValueKind.i8: return &mizu.ffi.libffi.ffi_type_sint8;
+			case doir.core.jit.ValueKind.i16: return &mizu.ffi.libffi.ffi_type_sint16;
+			case doir.core.jit.ValueKind.i32: return &mizu.ffi.libffi.ffi_type_sint32;
+			case doir.core.jit.ValueKind.i64: return &mizu.ffi.libffi.ffi_type_sint64;
+			case doir.core.jit.ValueKind.f32: return &mizu.ffi.libffi.ffi_type_float;
+			case doir.core.jit.ValueKind.f64: return &mizu.ffi.libffi.ffi_type_double;
+			case doir.core.jit.ValueKind.pointer: return &mizu.ffi.libffi.ffi_type_pointer;
+			case doir.core.jit.ValueKind.unsupported: return null;
+		}
+	}
+
+	private ulong readFfiArgumentBits(const(void)* rawArg, doir.core.jit.ValueKind kind) @trusted {
+		final switch (kind) {
+			case doir.core.jit.ValueKind.void_, doir.core.jit.ValueKind.unsupported: return 0;
+			case doir.core.jit.ValueKind.u1: return (*cast(const(ubyte)*) rawArg) & 1UL;
+			case doir.core.jit.ValueKind.u8: return *cast(const(ubyte)*) rawArg;
+			case doir.core.jit.ValueKind.u16: return *cast(const(ushort)*) rawArg;
+			case doir.core.jit.ValueKind.u32: return *cast(const(uint)*) rawArg;
+			case doir.core.jit.ValueKind.u64: return *cast(const(ulong)*) rawArg;
+			case doir.core.jit.ValueKind.i8: return cast(ulong) cast(long) *cast(const(byte)*) rawArg;
+			case doir.core.jit.ValueKind.i16: return cast(ulong) cast(long) *cast(const(short)*) rawArg;
+			case doir.core.jit.ValueKind.i32: return cast(ulong) cast(long) *cast(const(int)*) rawArg;
+			case doir.core.jit.ValueKind.i64: return cast(ulong) *cast(const(long)*) rawArg;
+			case doir.core.jit.ValueKind.f32: return *cast(const(uint)*) rawArg;
+			case doir.core.jit.ValueKind.f64: return *cast(const(ulong)*) rawArg;
+			case doir.core.jit.ValueKind.pointer: return cast(ulong) cast(size_t) *cast(const(void*)*) rawArg;
+		}
+	}
+
+	private void writeFfiClosureResult(void* rawResult, doir.core.jit.ValueKind kind, ulong bits) @trusted {
+		final switch (kind) {
+			case doir.core.jit.ValueKind.void_, doir.core.jit.ValueKind.unsupported:
+				return;
+			case doir.core.jit.ValueKind.u1:
+				*cast(size_t*) rawResult = cast(size_t) (bits & 1UL);
+				return;
+			case doir.core.jit.ValueKind.u8:
+				*cast(size_t*) rawResult = cast(size_t) (bits & 0xFFUL);
+				return;
+			case doir.core.jit.ValueKind.u16:
+				*cast(size_t*) rawResult = cast(size_t) (bits & 0xFFFFUL);
+				return;
+			case doir.core.jit.ValueKind.u32:
+				*cast(size_t*) rawResult = cast(size_t) (bits & 0xFFFF_FFFFUL);
+				return;
+			case doir.core.jit.ValueKind.u64:
+				*cast(ulong*) rawResult = bits;
+				return;
+			case doir.core.jit.ValueKind.i8:
+				*cast(ptrdiff_t*) rawResult = cast(ptrdiff_t) cast(byte) bits;
+				return;
+			case doir.core.jit.ValueKind.i16:
+				*cast(ptrdiff_t*) rawResult = cast(ptrdiff_t) cast(short) bits;
+				return;
+			case doir.core.jit.ValueKind.i32:
+				*cast(ptrdiff_t*) rawResult = cast(ptrdiff_t) cast(int) bits;
+				return;
+			case doir.core.jit.ValueKind.i64:
+				*cast(long*) rawResult = cast(long) bits;
+				return;
+			case doir.core.jit.ValueKind.f32:
+				*cast(uint*) rawResult = cast(uint) bits;
+				return;
+			case doir.core.jit.ValueKind.f64:
+				*cast(ulong*) rawResult = bits;
+				return;
+			case doir.core.jit.ValueKind.pointer:
+				*cast(void**) rawResult = cast(void*) cast(size_t) bits;
+				return;
+		}
+	}
+
+	private extern(C) void mizuClosureCallback(void*, void* rawResult, void** rawArgs, void* userData) @trusted {
+		auto closure = cast(MizuClosure*) userData;
+		if (closure is null || closure.state is null) return;
+		ulong[doir.core.lowering.maxArguments] argBits = 0;
+		foreach (i; 0 .. closure.signature.paramCount)
+			argBits[i] = readFfiArgumentBits(rawArgs[i], closure.signature.paramKinds[i]);
+		ulong resultBits;
+		resultBits = 0;
+		immutable ok = executeSlot(closure.state.runtime, closure.slot, argBits[0 .. closure.signature.paramCount], resultBits);
+		writeFfiClosureResult(rawResult, closure.signature.returnKind, ok ? resultBits : 0);
+	}
+	}
+}
+
+private void* mizuAddressOfSlot(void* raw, size_t slot) @trusted {
+	static if (mizu.config.noLibFFI) {
+		return null;
+	} else {
+		auto state = cast(MizuEngineState*) raw;
+		if (state is null || slot >= fp.dynarray.size(state.closures)) return null;
+		if (state.closures[slot] !is null) return state.closures[slot].executableEntry;
+		doir.core.jit.FunctionSignature sig;
+		if (!doir.core.jit.slotSignature(state.host, slot, sig)) return null;
+		auto closure = cast(MizuClosure*) fp.pointer.allocator(null, MizuClosure.sizeof);
+		if (closure is null) return null;
+		*closure = MizuClosure.init;
+		closure.state = state;
+		closure.slot = slot;
+		closure.signature = sig;
+		const retType = ffiTypeForKind(sig.returnKind);
+		if (retType is null) { freeClosure(closure); return null; }
+		foreach (i; 0 .. sig.paramCount) {
+			closure.ffiArgTypes[i] = ffiTypeForKind(sig.paramKinds[i]);
+			if (closure.ffiArgTypes[i] is null) { freeClosure(closure); return null; }
+		}
+		if (mizu.ffi.libffi.ffi_prep_cif(closure.cif.ptr, mizu.ffi.libffi.defaultAbi, sig.paramCount, cast(mizu.ffi.libffi.ffi_type*) retType, closure.ffiArgTypes.ptr) != mizu.ffi.libffi.ffi_status.FFI_OK) {
+			freeClosure(closure);
+			return null;
+		}
+		closure.writableClosure = mizu.ffi.libffi.ffi_closure_alloc(mizu.ffi.libffi.closureStorageBytes, &closure.executableEntry);
+		if (closure.writableClosure is null || closure.executableEntry is null) {
+			freeClosure(closure);
+			return null;
+		}
+		if (mizu.ffi.libffi.ffi_prep_closure_loc(closure.writableClosure, closure.cif.ptr, &mizuClosureCallback, closure, closure.executableEntry) != mizu.ffi.libffi.ffi_status.FFI_OK) {
+			freeClosure(closure);
+			return null;
+		}
+		state.closures[slot] = closure;
+		return closure.executableEntry;
+	}
+}
+
 private const(char)[] mizuLastFailure(const(void)* raw) @trusted {
 	const state = cast(const(MizuEngineState)*) raw;
 	return state is null ? null : state.runtime.failureMessage;
@@ -739,6 +939,7 @@ private void mizuConfigureComptime(void* raw, ref doir.core.jit.JitComptimeConfi
 	auto state = cast(MizuEngineState*) raw;
 	if (state is null) return;
 	state.runtime.deadline = config.deadlineNs;
+	state.runtime.timeoutNs = config.timeoutNs;
 	state.runtime.comptimeMemory = config.comptimeMemory;
 	state.runtime.osTable = config.osTable;
 	state.runtime.statementCallback = config.statementCallback;
@@ -751,6 +952,23 @@ private doir.core.jit.TrapCode mizuLastTrapCode(const(void)* raw) @trusted {
 	return state is null ? doir.core.jit.TrapCode.none : state.runtime.trapCode;
 }
 
+private void mizuClearTrap(void* raw) @trusted {
+	auto state = cast(MizuEngineState*) raw;
+	if (state is null) return;
+	state.runtime.failed = false;
+	state.runtime.hookPending = false;
+	state.runtime.lastTrapCode = mizu.opcode.TrapCode.none;
+	state.runtime.trapCode = doir.core.jit.TrapCode.none;
+	state.runtime.failureMessage = null;
+}
+
+private void mizuResetSlot(void* raw, size_t slot) @trusted {
+	auto state = cast(MizuEngineState*) raw;
+	if (state is null || slot >= fp.dynarray.size(state.functions)) return;
+	free(state.functions[slot]);
+	state.runtime.slots[slot] = null;
+}
+
 private static immutable doir.core.jit.NativeEngine mizuEngineDescriptor = doir.core.jit.NativeEngine(
 	"mizu",
 	&mizuRegisterProfile,
@@ -760,10 +978,12 @@ private static immutable doir.core.jit.NativeEngine mizuEngineDescriptor = doir.
 	null,
 	&mizuCompileSlot,
 	&mizuCallSlot,
-	null,
+	&mizuAddressOfSlot,
 	&mizuLastFailure,
 	&mizuConfigureComptime,
 	&mizuLastTrapCode,
+	&mizuClearTrap,
+	&mizuResetSlot,
 );
 
 
@@ -1219,11 +1439,19 @@ private bool emitStatement(ref Emitter emitter, ecrs.registry.EntityId statement
 		return emitFloatQueryOp(emitter, statement, path);
 	if (fp.string.startsWith(path, "would_overflow.")) return emitOverflowOp(emitter, statement, path);
 	if (!doir.core.regalloc.operationOf(path).isNull) return emitNumericOp(emitter, statement, path);
+	return emitCallOrHook(emitter, statement, callee, path);
+}
+
+private bool emitCallOrHook(ref Emitter emitter, ecrs.registry.EntityId statement, ecrs.registry.EntityId callee, const(char)[] path) {
 	if (fp.string.startsWith(path, "os.")) return emitOsCall(emitter, statement, path);
 	if (path.length != 0 && doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null) {
 		if (emitter.runtime.statementCallback !is null)
 			return emitStatementHookCall(emitter, statement, path);
 		return emitHostHookCall(emitter, statement, path);
+	}
+	if (path.length == 0 && emitter.runtime.jitHost !is null) {
+		if (const ext = doir.core.jit.resolveExternalForCallee(emitter.runtime.jitHost, callee))
+			return emitExternalCall(emitter, statement, callee, *ext);
 	}
 	return emitDirectCall(emitter, statement);
 }
@@ -1663,6 +1891,226 @@ private bool emitHostHookCall(ref Emitter emitter, ecrs.registry.EntityId statem
 		&& commitDestination(emitter, target);
 }
 
+private mizu.ffi.trampoline.Kind trampolineKindForKind(doir.core.jit.ValueKind kind) {
+	final switch (kind) {
+		case doir.core.jit.ValueKind.void_, doir.core.jit.ValueKind.unsupported: return mizu.ffi.trampoline.Kind.void_;
+		case doir.core.jit.ValueKind.u1, doir.core.jit.ValueKind.u8: return mizu.ffi.trampoline.Kind.u8;
+		case doir.core.jit.ValueKind.u16: return mizu.ffi.trampoline.Kind.u16;
+		case doir.core.jit.ValueKind.u32: return mizu.ffi.trampoline.Kind.u32;
+		case doir.core.jit.ValueKind.u64: return mizu.ffi.trampoline.Kind.u64;
+		case doir.core.jit.ValueKind.i8: return mizu.ffi.trampoline.Kind.i8;
+		case doir.core.jit.ValueKind.i16: return mizu.ffi.trampoline.Kind.i16;
+		case doir.core.jit.ValueKind.i32: return mizu.ffi.trampoline.Kind.i32;
+		case doir.core.jit.ValueKind.i64: return mizu.ffi.trampoline.Kind.i64;
+		case doir.core.jit.ValueKind.f32: return mizu.ffi.trampoline.Kind.f32;
+		case doir.core.jit.ValueKind.f64: return mizu.ffi.trampoline.Kind.f64;
+		case doir.core.jit.ValueKind.pointer: return mizu.ffi.trampoline.Kind.pointer;
+	}
+}
+
+private void packFfiArgument(ref ulong slot, doir.core.jit.ValueKind kind, ulong bits) @trusted {
+	final switch (kind) {
+		case doir.core.jit.ValueKind.void_, doir.core.jit.ValueKind.unsupported:
+			break;
+		case doir.core.jit.ValueKind.u1:
+			*cast(ubyte*) &slot = cast(ubyte) (bits & 1);
+			break;
+		case doir.core.jit.ValueKind.u8:
+			*cast(ubyte*) &slot = cast(ubyte) bits;
+			break;
+		case doir.core.jit.ValueKind.u16:
+			*cast(ushort*) &slot = cast(ushort) bits;
+			break;
+		case doir.core.jit.ValueKind.u32, doir.core.jit.ValueKind.f32:
+			*cast(uint*) &slot = cast(uint) bits;
+			break;
+		case doir.core.jit.ValueKind.u64, doir.core.jit.ValueKind.f64:
+			slot = bits;
+			break;
+		case doir.core.jit.ValueKind.i8:
+			*cast(byte*) &slot = cast(byte) bits;
+			break;
+		case doir.core.jit.ValueKind.i16:
+			*cast(short*) &slot = cast(short) bits;
+			break;
+		case doir.core.jit.ValueKind.i32:
+			*cast(int*) &slot = cast(int) bits;
+			break;
+		case doir.core.jit.ValueKind.i64:
+			*cast(long*) &slot = cast(long) bits;
+			break;
+		case doir.core.jit.ValueKind.pointer:
+			*cast(void**) &slot = cast(void*) cast(size_t) bits;
+			break;
+	}
+}
+
+private ulong unpackFfiResult(ref ulong rawResult, doir.core.jit.ValueKind kind) @trusted {
+	final switch (kind) {
+		case doir.core.jit.ValueKind.void_, doir.core.jit.ValueKind.unsupported: return 0;
+		case doir.core.jit.ValueKind.u1: return rawResult & 1UL;
+		case doir.core.jit.ValueKind.u8: return rawResult & 0xFFUL;
+		case doir.core.jit.ValueKind.u16: return rawResult & 0xFFFFUL;
+		case doir.core.jit.ValueKind.u32: return rawResult & 0xFFFF_FFFFUL;
+		case doir.core.jit.ValueKind.u64, doir.core.jit.ValueKind.i64, doir.core.jit.ValueKind.f64: return rawResult;
+		case doir.core.jit.ValueKind.i8: return cast(ulong) cast(long) cast(byte) rawResult;
+		case doir.core.jit.ValueKind.i16: return cast(ulong) cast(long) cast(short) rawResult;
+		case doir.core.jit.ValueKind.i32: return cast(ulong) cast(long) cast(int) rawResult;
+		case doir.core.jit.ValueKind.f32: return *cast(uint*) &rawResult;
+		case doir.core.jit.ValueKind.pointer: return cast(ulong) cast(size_t) *cast(void**) &rawResult;
+	}
+}
+
+private void invokeNativeExternal(ref const ExternalCallSpec spec, const(ulong)[] argBits, ref ulong resultBits) @trusted {
+	resultBits = 0;
+	static if (!mizu.config.noLibFFI) {
+		ulong[doir.core.lowering.maxArguments] storage = 0;
+		void*[doir.core.lowering.maxArguments] valuePtrs = null;
+		foreach (i; 0 .. spec.signature.paramCount) {
+			packFfiArgument(storage[i], spec.signature.paramKinds[i], argBits[i]);
+			valuePtrs[i] = &storage[i];
+		}
+		ulong rawResult = 0;
+		mizu.ffi.libffi.ffi_call(cast(void*) spec.cif.ptr, cast(void*) spec.nativeEntry, &rawResult, valuePtrs.ptr);
+		resultBits = unpackFfiResult(rawResult, spec.signature.returnKind);
+	} else {
+		mizu.ffi.trampoline.invoke(spec.trampolineHandle, spec.nativeEntry, argBits.ptr, &resultBits);
+	}
+}
+
+private bool dispatchExternalCall(ref MizuRuntime runtime, size_t index, ulong* registers, ubyte* stackPointer, ref ulong resultBits) @trusted {
+	if (index >= fp.dynarray.size(runtime.externalCalls) || runtime.externalCalls[index] is null) {
+		runtime.failed = true;
+		runtime.trapCode = doir.core.jit.TrapCode.invalidCall;
+		runtime.failureMessage = "Mizu: external host call descriptor out of range";
+		return false;
+	}
+	const spec = runtime.externalCalls[index];
+	ulong[doir.core.lowering.maxArguments] argBits = 0;
+	foreach (i; 0 .. spec.argCount) {
+		final switch (spec.argKinds[i]) {
+			case HookArgKind.constant:
+				argBits[i] = spec.argConsts[i];
+				break;
+			case HookArgKind.register:
+				argBits[i] = registers[spec.argLocs[i]];
+				break;
+			case HookArgKind.spill:
+				argBits[i] = *cast(const(ulong)*)(stackPointer + spec.argLocs[i]);
+				break;
+		}
+	}
+	// Preserve outer trap state across potentially re-entrant C -> DOIR calls.
+	immutable savedFailed = runtime.failed;
+	immutable savedPending = runtime.hookPending;
+	immutable savedMizuTrap = runtime.lastTrapCode;
+	immutable savedTrap = runtime.trapCode;
+	const savedMessage = runtime.failureMessage;
+	if (spec.isNative) {
+		invokeNativeExternal(*spec, argBits[0 .. spec.argCount], resultBits);
+		runtime.failed = savedFailed;
+		runtime.hookPending = savedPending;
+		runtime.lastTrapCode = savedMizuTrap;
+		runtime.trapCode = savedTrap;
+		runtime.failureMessage = savedMessage;
+		return true;
+	}
+	doir.core.jit.TrapCode outTrap = doir.core.jit.TrapCode.none;
+	const(char)* outMsg = null;
+	size_t outMsgLen = 0;
+	immutable ok = spec.genericCallback !is null && spec.genericCallback(
+		cast(void*) spec.userdata, argBits.ptr, spec.signature.paramKinds.ptr, spec.signature.paramCount,
+		spec.signature.returnKind, &resultBits, &outTrap, &outMsg, &outMsgLen,
+	);
+	if (ok) {
+		runtime.failed = savedFailed;
+		runtime.hookPending = savedPending;
+		runtime.lastTrapCode = savedMizuTrap;
+		runtime.trapCode = savedTrap;
+		runtime.failureMessage = savedMessage;
+		return true;
+	}
+	runtime.failed = true;
+	runtime.trapCode = outTrap != doir.core.jit.TrapCode.none ? outTrap : doir.core.jit.TrapCode.hookFailed;
+	runtime.failureMessage = (outMsg !is null && outMsgLen != 0) ? outMsg[0 .. outMsgLen] : "host callback failed";
+	return false;
+}
+
+private bool emitExternalCall(ref Emitter emitter, ecrs.registry.EntityId statement, ecrs.registry.EntityId callee, ref const doir.core.jit.ExternalFunction ext) @trusted {
+	doir.core.jit.FunctionSignature sig;
+	if (!doir.core.jit.signatureOf(*emitter.evaluation, callee, sig))
+		return failCompile(emitter, statement, "Mizu: external host function signature is not representable in scalar C ABI", "use scalar integers, floats, pointers, or void");
+	auto store = emitter.evaluation.store;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
+	const operands = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	if (operands.length != sig.paramCount)
+		return failCompile(emitter, statement, "Mizu: external host call argument count does not match prototype", "pass one argument per runtime parameter");
+	auto spec = cast(ExternalCallSpec*) fp.pointer.allocator(null, ExternalCallSpec.sizeof);
+	if (spec is null) return refuse(emitter);
+	*spec = ExternalCallSpec.init;
+	spec.genericCallback = ext.genericCallback;
+	spec.userdata = cast(void*) ext.userdata;
+	spec.nativeEntry = cast(void*) ext.nativeEntry;
+	spec.isNative = ext.isNative;
+	spec.signature = sig;
+	spec.argCount = cast(ubyte) operands.length;
+	foreach (i, operand; operands) {
+		if (const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, operand, emitter.profile.targetIndex)) {
+			spec.argKinds[i] = phys.kind == doir.core.components.lowering.PhysicalReg.Kind.register ? HookArgKind.register : HookArgKind.spill;
+			spec.argLocs[i] = phys.value;
+		} else if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, operand)) {
+			spec.argKinds[i] = HookArgKind.constant;
+			spec.argConsts[i] = comptimeBitsOf(emitter, *constant);
+		} else {
+			spec.argKinds[i] = HookArgKind.constant;
+			spec.argConsts[i] = 0;
+		}
+	}
+	if (spec.isNative && !prepareNativeExternalSpec(emitter, statement, *spec)) {
+		cast(void) fp.pointer.allocator(spec, 0);
+		return false;
+	}
+	immutable extIndex = fp.dynarray.size(emitter.runtime.externalCalls);
+	if (!fp.dynarray.pushBack(emitter.runtime.externalCalls, spec)) {
+		cast(void) fp.pointer.allocator(spec, 0);
+		return refuse(emitter);
+	}
+	HookSpec hook;
+	hook.statement = statement;
+	hook.kind = HookKind.externalCall;
+	hook.argConsts[0] = cast(ulong) extIndex;
+	immutable hookIndex = cast(uint) fp.dynarray.size(emitter.runtime.hooks);
+	if (!fp.dynarray.pushBack(emitter.runtime.hooks, hook)) return refuse(emitter);
+	immutable target = destinationOf(emitter, statement);
+	return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirHostHook, target.register), hookIndex))
+		&& commitDestination(emitter, target);
+}
+
+private bool prepareNativeExternalSpec(ref Emitter emitter, ecrs.registry.EntityId statement, ref ExternalCallSpec spec) @trusted {
+	static if (!mizu.config.noLibFFI) {
+		const retType = ffiTypeForKind(spec.signature.returnKind);
+		if (retType is null)
+			return failCompile(emitter, statement, "Mizu: unsupported native return type", "use a scalar C type");
+		foreach (i; 0 .. spec.signature.paramCount) {
+			spec.ffiArgTypes[i] = ffiTypeForKind(spec.signature.paramKinds[i]);
+			if (spec.ffiArgTypes[i] is null)
+				return failCompile(emitter, statement, "Mizu: unsupported native parameter type", "use scalar C parameter types");
+		}
+		if (mizu.ffi.libffi.ffi_prep_cif(spec.cif.ptr, mizu.ffi.libffi.defaultAbi, spec.signature.paramCount, cast(mizu.ffi.libffi.ffi_type*) retType, spec.ffiArgTypes.ptr) != mizu.ffi.libffi.ffi_status.FFI_OK)
+			return failCompile(emitter, statement, "Mizu: failed to prepare libffi call interface for native host function", "check the native function signature");
+		return true;
+	} else {
+		mizu.ffi.trampoline.Kind[doir.core.lowering.maxArguments + 1] kinds;
+		kinds[0] = trampolineKindForKind(spec.signature.returnKind);
+		foreach (i; 0 .. spec.signature.paramCount)
+			kinds[i + 1] = trampolineKindForKind(spec.signature.paramKinds[i]);
+		spec.trampolineHandle = mizu.ffi.trampoline.find(kinds[0 .. spec.signature.paramCount + 1]);
+		if (!mizu.ffi.trampoline.isValid(spec.trampolineHandle))
+			return failCompile(emitter, statement, "Mizu: native host function exceeds WASI trampoline arity limit", "use a generic doir_host_fn_t callback for >4 arguments on WASI");
+		return true;
+	}
+}
+
 private bool emitDirectCall(ref Emitter emitter, ecrs.registry.EntityId statement) {
 	if (emitter.resolveSlot is null)
 		return failCompile(emitter, statement, "Mizu: direct call has no slot resolver", "provide a SlotResolver when compiling functions with callees");
@@ -1982,4 +2430,112 @@ version(unittest) {
 	assert(doir.core.jit.lastTrapCode(jit) == doir.core.jit.TrapCode.exitCalled, "reports TrapCode.exitCalled");
 	assert(osCtx.exitCalled, "ComptimeOsContext recorded exit");
 	assert(osCtx.exitStatus == 9, "ComptimeOsContext captured status 9");
+}
+
+@system unittest { // Mizu libffi closures (addressOf), generic & native host callbacks, re-entrancy, and trap safety
+	static struct CallbackState {
+		doir.core.jit.Jit* jit = null;
+		ulong bias = 0;
+		bool forceTrap = false;
+	}
+	static extern(C) ulong nativeMulAdd(ulong left, ulong right, ulong extra) @nogc nothrow {
+		return left * right + extra;
+	}
+	static extern(C) double nativeScale(double value, long factor) @nogc nothrow {
+		return value * cast(double) factor;
+	}
+	static extern(C) bool hostBounce(
+		void* raw,
+		const(ulong)* argBits,
+		const(doir.core.jit.ValueKind)* argKinds,
+		size_t argCount,
+		doir.core.jit.ValueKind returnKind,
+		ulong* resultBits,
+		doir.core.jit.TrapCode* outTrap,
+		const(char)** outMsg,
+		size_t* outMsgLen,
+	) @nogc nothrow {
+		auto state = cast(CallbackState*) raw;
+		if (state.forceTrap) {
+			static immutable char[12] reason = "custom fault";
+			*outTrap = doir.core.jit.TrapCode.hookFailed;
+			*outMsg = reason.ptr;
+			*outMsgLen = reason.length;
+			return false;
+		}
+		assert(argCount == 1, "host_bounce receives 1 argument");
+		assert(argKinds[0] == doir.core.jit.ValueKind.u64, "host_bounce arg kind is u64");
+		assert(returnKind == doir.core.jit.ValueKind.u64, "host_bounce return kind is u64");
+		ulong[1] reArgs = [argBits[0]];
+		ulong nested;
+		nested = 0;
+		assert(doir.core.jit.call(*state.jit, "double_it", reArgs[], nested), "re-entrant DOIR call inside host callback succeeds");
+		*resultBits = nested + state.bias;
+		return true;
+	}
+
+	Fixture fixture;
+	openFixture(fixture,
+		"host_mul_add : (a: std.u64, b: std.u64, c: std.u64) -> std.u64\n"
+		~ "host_scale : (v: std.f64, k: std.i64) -> std.f64\n"
+		~ "host_bounce : (x: std.u64) -> std.u64\n"
+		~ "double_it : (x: std.u64) -> std.u64 = {\n\tret : std.u64 = std.integer.add(x, x)\n\t_ : _ = std.return(ret)\n}\n"
+		~ "call_hosts : (a: std.u64, b: std.u64) -> std.u64 = {\n"
+		~ "\tone : std.u64 = host_mul_add(a, b, a)\n"
+		~ "\ttwo : std.u64 = host_bounce(one)\n"
+		~ "\t_ : _ = std.return(two)\n}\n"
+		~ "mix_float : (v: std.f64, k: std.i64) -> std.f64 = {\n"
+		~ "\ts : std.f64 = host_scale(v, k)\n"
+		~ "\t_ : _ = std.return(s)\n}\n"
+		~ "bad_div : (a: std.u64, b: std.u64) -> std.u64 = {\n\tq : std.u64 = std.integer.divide(a, b)\n\t_ : _ = std.return(q)\n}\n");
+	scope(exit) closeFixture(fixture);
+
+	auto jit = doir.core.jit.create(fixture.evaluation);
+	scope(exit) doir.core.jit.free(jit);
+
+	CallbackState cbState = CallbackState(&jit, 5, false);
+	assert(doir.core.jit.registerNativeFunction(jit, "host_mul_add", cast(void*) &nativeMulAdd), "registers native u64 callback");
+	assert(doir.core.jit.registerNativeFunction(jit, "host_scale", cast(void*) &nativeScale), "registers native f64/i64 callback");
+	assert(doir.core.jit.registerHostFunction(jit, "host_bounce", &hostBounce, &cbState), "registers generic re-entrant host callback");
+
+	ulong answer;
+	answer = 0;
+	ulong[2] callArgs = [3, 4];
+	// host_mul_add(3, 4, 3) == 15; host_bounce(15) -> double_it(15) + 5 == 35
+	assert(doir.core.jit.call(jit, "call_hosts", callArgs[], answer), "calls DOIR invoking native + re-entrant generic callbacks");
+	assert(answer == 35, "combined native + re-entrant callback result equals 35");
+
+	double sample = 2.5;
+	ulong[2] floatArgs = [*cast(ulong*) &sample, cast(ulong) 6L];
+	assert(doir.core.jit.call(jit, "mix_float", floatArgs[], answer), "calls DOIR invoking native float callback");
+	assert(*cast(double*) &answer == 15.0, "native float callback returned 15.0");
+
+	cbState.forceTrap = true;
+	assert(!doir.core.jit.call(jit, "call_hosts", callArgs[], answer), "generic callback failure traps cleanly");
+	assert(doir.core.jit.lastTrapCode(jit) == doir.core.jit.TrapCode.hookFailed, "reports TrapCode.hookFailed from generic callback");
+	assert(doir.core.jit.lastFailure(jit) == "custom fault", "preserves custom callback trap message");
+	cbState.forceTrap = false;
+
+	assert(doir.core.jit.compileNamed(jit, "bad_div"), "compiles bad_div for closure trap check");
+	static if (!mizu.config.noLibFFI) {
+		alias TwoU64Fn = extern(C) ulong function(ulong, ulong) @nogc nothrow;
+		alias MixFloatFn = extern(C) double function(double, long) @nogc nothrow;
+		const rawCallHosts = doir.core.jit.addressOf(jit, "call_hosts");
+		assert(rawCallHosts !is null, "Mizu addressOf returns libffi closure on native hosts");
+		auto directCallHosts = cast(TwoU64Fn) rawCallHosts;
+		assert(directCallHosts(3, 4) == 35, "direct C-ABI call to Mizu closure returns 35");
+
+		const rawMix = doir.core.jit.addressOf(jit, "mix_float");
+		assert(rawMix !is null, "Mizu addressOf returns float libffi closure");
+		auto directMix = cast(MixFloatFn) rawMix;
+		assert(directMix(2.5, 6) == 15.0, "direct C-ABI float call to Mizu closure returns 15.0");
+
+		const rawDiv = doir.core.jit.addressOf(jit, "bad_div");
+		assert(rawDiv !is null, "Mizu addressOf returns bad_div closure");
+		auto directDiv = cast(TwoU64Fn) rawDiv;
+		assert(directDiv(10, 0) == 0, "trapping Mizu closure returns zero safely");
+		assert(doir.core.jit.lastTrapCode(jit) == doir.core.jit.TrapCode.undefinedOperation, "trapping Mizu closure records TrapCode.undefinedOperation");
+	} else {
+		assert(doir.core.jit.addressOf(jit, "call_hosts") is null, "Mizu addressOf returns null without libffi (WASI)");
+	}
 }

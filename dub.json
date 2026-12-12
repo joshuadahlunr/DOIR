@@ -109,6 +109,49 @@
 			],
 			"targetPath": "bin",
 			"targetName": "gen-mizu"
+		},
+		{
+			"name": "capi-static",
+			"targetType": "staticLibrary",
+			"sourcePaths": [
+				"source"
+			],
+			"excludedSourceFiles": [
+				"source/main.d",
+				"source/doir/lsp/**"
+			],
+			"importPaths": [
+				"source"
+			],
+			"dflags-posix-ldc": [
+				"-relocation-model=pic"
+			],
+			"targetPath": "bin",
+			"targetName": "doir"
+		},
+		{
+			"name": "capi-shared",
+			"targetType": "dynamicLibrary",
+			"sourcePaths": [
+				"source"
+			],
+			"excludedSourceFiles": [
+				"source/main.d",
+				"source/doir/lsp/**"
+			],
+			"importPaths": [
+				"source"
+			],
+			"dflags-posix-ldc": [
+				"-relocation-model=pic"
+			],
+			"libs-posix": [
+				"ffi",
+				"pthread",
+				"m"
+			],
+			"targetPath": "bin",
+			"targetName": "doir"
 		}
 	],
 	"subConfigurations": {

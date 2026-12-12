@@ -1097,6 +1097,8 @@ private Lowered lowerTargetCall(ref State state, ecrs.registry.EntityId line, ec
 	if (doir.core.evaluation.hasBody(*store, callee) && isMachineEmitterBody(*evaluation, callee, state.targetHost))
 		return emitFlatPrimitive(state, line, callee, path, given);
 	if (!doir.core.evaluation.hasBody(*store, callee)) {
+		if (evaluation.externalHook !is null && evaluation.externalHook(evaluation.externalContext, callee))
+			return emitFlatCall(state, line, callee, given);
 		doir.core.evaluation.pending(*evaluation, line, "core lowering cannot lower a call to an external prototype without a body");
 		return Lowered.pending;
 	}
@@ -1117,8 +1119,10 @@ private Lowered lowerCallOrFold(ref State state, ecrs.registry.EntityId line, ec
 		return foldCallLine(state, line, given, true);
 	}
 	immutable deferHook = state.dynamicDepth > 0 && isEffectfulHook(path);
+	immutable isHostExternal = path.length == 0 && !doir.core.evaluation.hasBody(*store, callee)
+		&& evaluation.externalHook !is null && evaluation.externalHook(evaluation.externalContext, callee);
 	immutable neverComptime = (doir.core.folding.calleeFlags(*evaluation, line) & doir.core.components.ast.Flags.NeverComptime) != 0;
-	if (!hasRuntime && !deferHook && !neverComptime && !isPerExecutionPrimitive(path, state.mode)) {
+	if (!hasRuntime && !deferHook && !neverComptime && !isHostExternal && !isPerExecutionPrimitive(path, state.mode)) {
 		immutable folded = foldCallLine(state, line, given, false);
 		if (folded != Lowered.pending) return folded;
 	}
@@ -1128,6 +1132,7 @@ private Lowered lowerCallOrFold(ref State state, ecrs.registry.EntityId line, ec
 	if (fp.string.startsWith(path, "os.")) return emitFlatCall(state, line, callee, given);
 	if (path.length != 0 && doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null)
 		return emitFlatCall(state, line, callee, given);
+	if (isHostExternal) return emitFlatCall(state, line, callee, given);
 	if (!doir.core.evaluation.hasBody(*store, callee)) {
 		doir.core.evaluation.pending(*evaluation, line, "core lowering cannot lower a call to an external prototype without a body");
 		return Lowered.pending;

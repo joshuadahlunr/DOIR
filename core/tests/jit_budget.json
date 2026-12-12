@@ -1,0 +1,66 @@
+{
+	"schema_version": 1,
+	"headroom_note": "CI budget = max(baseline * 4.0, baseline + floor) to tolerate runner jitter while catching regressions",
+	"tiers": {
+		"mizu": {
+			"cold_startup_ms": {
+				"baseline": 22.271,
+				"budget_max": 89.08
+			},
+			"warm_startup_ms": {
+				"baseline": 2.535,
+				"budget_max": 10.14
+			},
+			"compile_64fn_ms": {
+				"baseline": 1.843,
+				"budget_max": 11.84
+			},
+			"compile_per_fn_us": {
+				"baseline": 28.8,
+				"budget_max": 228.8
+			},
+			"dispatch_address_of_ns": {
+				"baseline": 85.4,
+				"budget_max": 341.6
+			},
+			"fib26_ms": {
+				"baseline": 15.986,
+				"budget_max": 63.94
+			},
+			"sum_2m_ms": {
+				"baseline": 55.297,
+				"budget_max": 221.19
+			}
+		},
+		"core": {
+			"cold_startup_ms": {
+				"baseline": 49.018,
+				"budget_max": 196.07
+			},
+			"warm_startup_ms": {
+				"baseline": 4.31,
+				"budget_max": 17.24
+			},
+			"compile_64fn_ms": {
+				"baseline": 33.995,
+				"budget_max": 135.98
+			},
+			"compile_per_fn_us": {
+				"baseline": 531.2,
+				"budget_max": 2124.8
+			},
+			"dispatch_address_of_ns": {
+				"baseline": 11.6,
+				"budget_max": 111.6
+			},
+			"fib26_ms": {
+				"baseline": 0.84,
+				"budget_max": 5.84
+			},
+			"sum_2m_ms": {
+				"baseline": 1.722,
+				"budget_max": 6.89
+			}
+		}
+	}
+}

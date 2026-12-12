@@ -17,6 +17,8 @@ Read `STYLE.md` before writing or reviewing code.
 | Core `std` & live `std.os` suite | `dub build --config=std-suite --compiler=ldc2 && bin/doir-core-std-suite` |
 | Native vs emulated float parity | `python3 tests/float_parity.py` |
 | Core conformance | `dub build --config=check --compiler=ldc2 && uv run ../tests/conformance.py --checker bin/doir-core --profile core` |
+| C99 embedding (`libdoir_core`) | `python3 tests/embed_test.py` (add `--wasi` or `--wasi-only` for `wasm32-wasip1`) |
+| JIT performance budget | `python3 tests/jit_budget.py` (`--update-baseline` to refresh `tests/jit_budget.json`) |
 | Coverage | `python3 tools/coverage.py` |
 | wasm32-wasi (single-threaded) | `python3 tools/wasi.py --node --single-threaded` |
 | wasm32-wasi (threaded) | `python3 tools/wasi.py --node` |
@@ -33,9 +35,9 @@ Read `STYLE.md` before writing or reviewing code.
 - **Nothing above it.**
   No `doir.core` module imports another `doir` module (`tools/lint.py` reports one as `LAYER-Import`), and there is no `doir/package.d`, since the root package `doir` is shared with DOIR.
   The incremental commit, the query engine, the printer and formatter, and the language server belong to DOIR.
-- **Baked-in Mizu, native JIT via DOIR backends.**
-  `DOIRcore` ships with `doir.core.mizu_jit` baked directly into `doir.core.jit` so every architecture (x86-64, ARM64, Windows, macOS, Linux, and `wasm32-wasi`) runs comptime and embedder JIT code with zero plugin setup.
-  Full `DOIR` attaches its DOIR-backend native JIT (`doir.jit_native`, driven by `machines/x86_64.doir` + `os/os.comptime.doir` + `formats/format.jit.doir` or `compiler.jit_backend(level)`) through `doir.core.jit.NativeEngine` while keeping Mizu as the portable fallback and differential twin (`H-Det`).
+- **Mizu JIT, Core JIT, and C99 embedding (`libdoir_core`).**
+  `DOIRcore` ships with **Mizu JIT** (`doir.core.mizu_jit`, with `libffi` closures for `doir_address_of` on native OSes) and **Core JIT** (`doir.core.{emission, jit_loader, emit, jit_native}`, compiling through DOIR-source backends such as `machines/x86_64.doir` + `os/os.comptime.doir` + `formats/format.jit.doir` into W^X `RX` memory).
+  `doir.core.capi` and `include/doir_core.h` expose both tiers over a unified opaque `doir_context_t*` handle (`libdoir_core.{a,so}` and `bin/wasi/libdoir_core.a` via `tools/build_capi.py`) without embedding `.doir` sources; full `DOIR`'s `libdoir` (`include/doir.h`) extends the same handle for **Full JIT** (`P-Full`, custom towers, and incremental re-JIT).
 - **The core profile.**
   A call the core profile rejects is reported as `P-Core`, annotated at the call, with a hint saying the program needs the full compiler.
   DOIR evaluates with `Evaluation.profile` set to `Profile.full`, which rejects nothing, and folds the bodyless `compiler` builtins the core does not through `Evaluation.builtinHook`; the core never implements those itself.

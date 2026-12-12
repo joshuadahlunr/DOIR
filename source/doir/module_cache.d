@@ -13,8 +13,11 @@ static import diagnose;
 static import doir.core.components.ast;
 static import doir.core.components.semantics;
 static import doir.core.components.source;
+static import doir.core.emission;
+static import doir.core.emit;
 static import doir.core.evaluation;
 static import doir.core.imports;
+static import doir.core.jit_native;
 static import doir.core.limits;
 static import doir.core.modifiers;
 static import doir.core.modules;
@@ -23,8 +26,6 @@ static import doir.core.paste;
 static import doir.core.regalloc;
 static import doir.core.semantics;
 static import doir.core.strings;
-static import doir.emission;
-static import doir.emit;
 static import ecrs.context;
 static import ecrs.registry;
 static import fp.dynarray;
@@ -85,7 +86,7 @@ struct BackendCacheMeta {
 	ulong sourceHash = 0; /// Hash of the primary backends file text.
 	ulong builtinDefinesHash = 0; /// Hash of `compiler.doir` and active `-D` defines.
 	ulong targetFingerprint = 0; /// Full target fingerprint computed from backend + pasted files + defines.
-	doir.emission.BitOrder bitOrder = doir.emission.BitOrder.undeclared; /// Declared target bit order.
+	doir.core.emission.BitOrder bitOrder = doir.core.emission.BitOrder.undeclared; /// Declared target bit order.
 	fp.dynarray.DynamicArray!BackendSectionMeta sections; /// Declared sections in exact handle order; owned.
 	fp.dynarray.DynamicArray!BackendProfileMeta profiles; /// Declared target register profiles; owned.
 }
@@ -516,8 +517,8 @@ bool checkBackendCache(ref const ModuleCache cache, const(char)[] backendPath, c
 /// Examples:
 /// ---
 /// static import doir.core.evaluation;
-/// static import doir.emission;
-/// static import doir.emit;
+/// static import doir.core.emission;
+/// static import doir.core.emit;
 /// static import ecrs.context;
 /// static import ecrs.registry;
 /// auto store = ecrs.context.create();
@@ -525,11 +526,11 @@ bool checkBackendCache(ref const ModuleCache cache, const(char)[] backendPath, c
 /// auto evaluation = doir.core.evaluation.Evaluation(&store);
 /// scope(exit) doir.core.evaluation.free(evaluation);
 /// ModuleCache cache;
-/// doir.emission.Emission emission;
-/// doir.emit.EmitState emitState;
+/// doir.core.emission.Emission emission;
+/// doir.core.emit.EmitCore emitState;
 /// assert(saveBackendCache(cache, evaluation, emission, emitState, ecrs.registry.invalidEntity, "reference/backends.doir", "", 1));
 /// ---
-bool saveBackendCache(ref ModuleCache cache, ref doir.core.evaluation.Evaluation evaluation, ref const doir.emission.Emission emission, ref const doir.emit.EmitState emitState, ecrs.registry.EntityId backendsRoot, const(char)[] backendPath, const(char)[] backendText, ulong builtinDefinesHash) {
+bool saveBackendCache(ref ModuleCache cache, ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.emission.Emission emission, ref const doir.core.emit.EmitCore emitState, ecrs.registry.EntityId backendsRoot, const(char)[] backendPath, const(char)[] backendText, ulong builtinDefinesHash) {
 	if (!isEnabled(cache) || builtinDefinesHash == 0 || backendsRoot == ecrs.registry.invalidEntity || backendPath.length == 0) return true;
 	const cachePathOpt = backendCachePath(fp.string.slice(cache.rootDir), backendPath);
 	if (cachePathOpt.isNull) return false;
@@ -1129,7 +1130,54 @@ private bool readUint64(const(ubyte)[] data, ref size_t offset, ref ulong value)
 	return true;
 }
 
-private bool encodeBackendMeta(ref const doir.core.evaluation.Evaluation evaluation, ref const doir.emission.Emission emission, ref const doir.emit.EmitState emitState, ulong sourceHash, ulong builtinDefinesHash, ulong targetFingerprint, ref fp.dynarray.DynamicArray!ubyte output) {
+/// Wraps `cache` into a `doir.core.jit_native.BackendDiskCache` callback adapter so `doir.core.jit_native` can reuse `_backends/` cache files without importing `doir.module_cache` or skewing user-backend cache hit/miss counters.
+///
+/// Params:
+///   cache = Borrowed `ModuleCache` pointer, or null.
+///
+/// Returns: Callback adapter referencing `cache`.
+/// Examples:
+/// ---
+/// const adapter = backendDiskCache(null);
+/// assert(adapter.context is null);
+/// ---
+doir.core.jit_native.BackendDiskCache backendDiskCache(ModuleCache* cache) {
+	doir.core.jit_native.BackendDiskCache adapter;
+	adapter.context = cache;
+	adapter.check = &checkDiskBackendAdapter;
+	adapter.save = &saveDiskBackendAdapter;
+	return adapter;
+}
+
+private bool checkDiskBackendAdapter(void* rawCache, const(char)[] backendPath, const(char)[] primaryText, ulong hash, doir.core.evaluation.ReadFile reader, ref fp.dynarray.DynamicArray!ubyte outBytes) @trusted {
+	auto cache = cast(ModuleCache*) rawCache;
+	if (cache is null || !isEnabled(*cache)) return false;
+	immutable savedHits = cache.backendCacheHits;
+	immutable savedMisses = cache.backendCacheMisses;
+	scope(exit) {
+		cache.backendCacheHits = savedHits;
+		cache.backendCacheMisses = savedMisses;
+	}
+	BackendCacheMeta diskMeta;
+	scope(exit) free(diskMeta);
+	return checkBackendCache(*cache, backendPath, primaryText, hash, reader, outBytes, diskMeta);
+}
+
+private void saveDiskBackendAdapter(void* rawCache, ref doir.core.evaluation.Evaluation evaluation, ref doir.core.emission.Emission emission, ecrs.registry.EntityId targetRoot, const(char)[] backendPath, const(char)[] primaryText, ulong hash) @trusted {
+	auto cache = cast(ModuleCache*) rawCache;
+	if (cache is null || !isEnabled(*cache)) return;
+	immutable savedHits = cache.backendCacheHits;
+	immutable savedMisses = cache.backendCacheMisses;
+	scope(exit) {
+		cache.backendCacheHits = savedHits;
+		cache.backendCacheMisses = savedMisses;
+	}
+	doir.core.emit.EmitCore tempEmitState;
+	scope(exit) doir.core.emit.free(tempEmitState);
+	cast(void) saveBackendCache(*cache, evaluation, emission, tempEmitState, targetRoot, backendPath, primaryText, hash);
+}
+
+private bool encodeBackendMeta(ref const doir.core.evaluation.Evaluation evaluation, ref const doir.core.emission.Emission emission, ref const doir.core.emit.EmitCore emitState, ulong sourceHash, ulong builtinDefinesHash, ulong targetFingerprint, ref fp.dynarray.DynamicArray!ubyte output) {
 	static immutable ubyte[4] magic = ['D', 'O', 'B', 'M'];
 	if (!fp.dynarray.concatenate(output, magic[]) || !appendUint32(output, backendMetaVersion)
 		|| !appendUint64(output, sourceHash) || !appendUint64(output, builtinDefinesHash) || !appendUint64(output, targetFingerprint)
@@ -1175,8 +1223,8 @@ private bool decodeBackendMeta(const(ubyte)[] data, ref BackendCacheMeta output)
 	if (!readUint32(data, offset, metaVersion) || metaVersion != backendMetaVersion) return false;
 	if (!readUint64(data, offset, output.sourceHash) || !readUint64(data, offset, output.builtinDefinesHash) || !readUint64(data, offset, output.targetFingerprint))
 		return false;
-	if (offset >= data.length || data[offset] > doir.emission.BitOrder.max) return false;
-	output.bitOrder = cast(doir.emission.BitOrder) data[offset++];
+	if (offset >= data.length || data[offset] > doir.core.emission.BitOrder.max) return false;
+	output.bitOrder = cast(doir.core.emission.BitOrder) data[offset++];
 	return decodeBackendSections(data, offset, output) && decodeBackendProfiles(data, offset, output) && offset == data.length;
 }
 

@@ -20,11 +20,13 @@ static import diagnose;
 static import doir.core.components.ast;
 static import doir.core.components.lowering;
 static import doir.core.components.semantics;
+static import doir.core.components.types;
 static import doir.core.evaluation;
 static import doir.core.lowering;
 static import doir.core.mizu_jit;
 static import doir.core.positions;
 static import doir.core.regalloc;
+static import doir.core.resolution;
 static import doir.core.std.memory;
 static import doir.core.std.os;
 static import doir.core.strings;
@@ -33,6 +35,7 @@ static import ecrs.context;
 static import ecrs.registry;
 static import fp.dynarray;
 static import fp.pointer;
+static import fp.string;
 static import std.algorithm.mutation;
 
 version(unittest) static import fp.testing;
@@ -52,9 +55,56 @@ enum TrapCode : ubyte {
 	outOfMemory, /// Comptime memory or stack limit exceeded (`IL-Memory`).
 	timeout, /// Comptime evaluation exceeded its wall-clock deadline (`IL-Steps`).
 	exitCalled, /// `std.os.process.exit` was called during comptime execution.
-	hookFailed, /// A `HostServices` or `compiler.*` hook failed during execution.
+	hookFailed, /// A `HostServices`, external host callback, or `compiler.*` hook failed during execution.
 	hookPending, /// A `HostServices` or `compiler.*` hook returned `pending`.
 	invalidCall, /// Slot out of range, missing entry, or lazy callee compilation failed.
+}
+
+/// Scalar C-ABI value kind exchanged across the embedder boundary (`L-Embed`).
+enum ValueKind : ubyte {
+	void_ = 0, /// `void` (valid only as return type).
+	u1 = 1, /// 1-bit boolean / `u1`.
+	u8 = 2, /// Unsigned 8-bit integer (`uint8_t`).
+	u16 = 3, /// Unsigned 16-bit integer (`uint16_t`).
+	u32 = 4, /// Unsigned 32-bit integer (`uint32_t`).
+	u64 = 5, /// Unsigned 64-bit integer (`uint64_t`).
+	i8 = 6, /// Signed 8-bit integer (`int8_t`).
+	i16 = 7, /// Signed 16-bit integer (`int16_t`).
+	i32 = 8, /// Signed 32-bit integer (`int32_t`).
+	i64 = 9, /// Signed 64-bit integer (`int64_t`).
+	f32 = 10, /// IEEE-754 binary32 (`float`).
+	f64 = 11, /// IEEE-754 binary64 (`double`).
+	pointer = 12, /// Raw pointer (`void*`).
+	unsupported = 255, /// Aggregate-by-value or non-scalar type not representable directly across the scalar C ABI.
+}
+
+/// Scalar C-ABI signature of a DOIR routine (`L-Embed`).
+struct FunctionSignature {
+	ValueKind returnKind = ValueKind.void_; /// Return value kind.
+	ValueKind[doir.core.lowering.maxArguments] paramKinds; /// Parameter value kinds in declaration order (excluding `AlwaysComptime` parameters).
+	ubyte paramCount = 0; /// Active parameter count (`<= doir.core.lowering.maxArguments`).
+}
+
+/// Generic embedder callback invoked when JIT'd DOIR code calls a registered host function prototype (`I-Extern`, `L-Embed`).
+alias HostExternalCallback = extern(C) bool function(
+	void* userdata,
+	const(ulong)* argBits,
+	const(ValueKind)* argKinds,
+	size_t argCount,
+	ValueKind returnKind,
+	ulong* resultBits,
+	TrapCode* outTrap,
+	const(char)** outTrapMessage,
+	size_t* outTrapMessageLen,
+) @nogc nothrow;
+
+/// Embedder-registered external C function bound to bodyless DOIR prototypes by name or `SymbolName` (`I-Extern`, `L-Embed`).
+struct ExternalFunction {
+	fp.string.String name; /// Prototype name or `SymbolName` matched during lowering and emission.
+	HostExternalCallback genericCallback = null; /// Generic stateful callback with structured trap reporting.
+	void* userdata = null; /// Opaque caller pointer forwarded to `genericCallback`.
+	void* nativeEntry = null; /// Direct `extern(C)` function pointer when `isNative` is true.
+	bool isNative = false; /// True to invoke `nativeEntry` directly using the DOIR prototype's C ABI signature.
 }
 
 /// Callback invoked by an execution engine during comptime execution for `HostServices` and `compiler.*` statements (`C-Interpret`, `H-Hook`).
@@ -70,11 +120,13 @@ alias StatementHookCallback = extern(C) bool function(
 /// Execution configuration supplied by `Jit` to its active engine for comptime evaluation (`C-Interpret`, `IL-Steps`, `IL-Memory`).
 struct JitComptimeConfig {
 	ulong deadlineNs = 0; /// Monotonic nanosecond deadline (`bc.thread.monotonicNanoseconds()`); `0` disables timeout polling.
+	ulong timeoutNs = 0; /// Optional per-call relative timeout in nanoseconds; refreshed automatically on each outer invocation (including direct `addressOf` calls).
 	doir.core.std.memory.ComptimeMemory* comptimeMemory = null; /// Checked comptime memory store, or null for unchecked runtime execution.
 	doir.core.std.os.OsTable* osTable = null; /// Active `std.os` dispatch table, or null to use the live host OS table.
 	StatementHookCallback statementCallback = null; /// Optional callback for `HostServices` and `compiler.*` statements.
 	void* statementContext = null; /// Opaque pointer forwarded to `statementCallback`.
 	bool comptimeMode = false; /// True to enable checked comptime memory, `N-Undefined` traps, and cooperative deadline polling.
+	bool enableDeadlinePoll = false; /// True to emit cooperative `IL-Steps` deadline polls even outside comptime mode (for embedded timeout enforcement).
 }
 
 /// Metadata produced by `NativeEngine.compileSlot` for one compiled function.
@@ -103,6 +155,8 @@ struct NativeEngine {
 	const(char)[] function(const(void)* runtime) @nogc nothrow lastFailure = null; /// Optional: returns the failure message from the most recent `callSlot`.
 	void function(void* runtime, ref JitComptimeConfig config) @nogc nothrow configureComptime = null; /// Optional: applies comptime execution configuration before compilation or execution.
 	TrapCode function(const(void)* runtime) @nogc nothrow lastTrapCode = null; /// Optional: returns the structured `TrapCode` from the most recent `callSlot`.
+	void function(void* runtime) @nogc nothrow clearTrap = null; /// Optional: clears the most recent trap code and failure message.
+	void function(void* runtime, size_t slot) @nogc nothrow resetSlot = null; /// Optional: resets `slot` back to uncompiled/lazy state so the next call re-JITs it in place.
 }
 
 /// Checks whether `engine` supplies all required callbacks.
@@ -185,6 +239,146 @@ size_t resolveCallSlot(JitHost* host, ecrs.registry.EntityId callSite) {
 	return fp.pointer.notFound;
 }
 
+/// Classifies a DOIR type entity into its C-ABI scalar `ValueKind` (`ValueKind.unsupported` for non-scalar types).
+///
+/// Params:
+///   evaluation = Core evaluation holding the store and levels.
+///   typeEntity = Type entity to classify (`invalidEntity` maps to `ValueKind.void_`).
+///
+/// Returns: Matching `ValueKind`.
+///
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(valueKindOf(evaluation, ecrs.registry.invalidEntity) == ValueKind.void_);
+/// ---
+ValueKind valueKindOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity) {
+	if (typeEntity == ecrs.registry.invalidEntity) return ValueKind.void_;
+	immutable resolved = doir.core.types.demandThrough(evaluation, typeEntity);
+	if (resolved == doir.core.resolution.builtinNamed(evaluation, "void")) return ValueKind.void_;
+	immutable shape = doir.core.types.shapeOf(*evaluation.store, resolved);
+	if (shape == doir.core.types.Shape.pointer) return ValueKind.pointer;
+	if (shape != doir.core.types.Shape.base) return ValueKind.unsupported;
+	immutable number = doir.core.regalloc.numberOf(evaluation, resolved);
+	if (number.float_) {
+		if (number.width == 32) return ValueKind.f32;
+		if (number.width == 64) return ValueKind.f64;
+		return ValueKind.unsupported;
+	}
+	if (number.signed) {
+		if (number.width == 8) return ValueKind.i8;
+		if (number.width == 16) return ValueKind.i16;
+		if (number.width == 32) return ValueKind.i32;
+		if (number.width == 64) return ValueKind.i64;
+		return ValueKind.unsupported;
+	}
+	if (number.width == 1) return ValueKind.u1;
+	if (number.width == 8) return ValueKind.u8;
+	if (number.width == 16) return ValueKind.u16;
+	if (number.width == 32) return ValueKind.u32;
+	if (number.width == 64) return ValueKind.u64;
+	return ValueKind.unsupported;
+}
+
+/// Extracts the scalar C-ABI `FunctionSignature` of routine entity `routine`, returning `false` if any parameter or return type is unsupported or exceeds `maxArguments`.
+///
+/// Params:
+///   evaluation = Core evaluation holding the store and levels.
+///   routine = Function declaration or prototype entity.
+///   output = Receives the extracted `FunctionSignature`.
+///
+/// Returns: `true` if `routine` has a valid scalar C-ABI signature.
+///
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// FunctionSignature sig;
+/// assert(!signatureOf(evaluation, ecrs.context.addEntity(store), sig));
+/// ---
+bool signatureOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId routine, ref FunctionSignature output) {
+	output = FunctionSignature.init;
+	auto store = evaluation.store;
+	if (store is null || routine == ecrs.registry.invalidEntity) return false;
+	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, routine);
+	if (declared is null) return false;
+	immutable fnType = doir.core.types.demandThrough(evaluation, declared.type);
+	if (doir.core.types.shapeOf(*store, fnType) != doir.core.types.Shape.function_) return false;
+	if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, fnType)) {
+		foreach (parameter; fp.dynarray.slice(inputs.related)) {
+			const paramDecl = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
+			if (paramDecl is null) return false;
+			immutable paramType = doir.core.types.demandThrough(evaluation, paramDecl.type);
+			if ((doir.core.types.flagsAt(evaluation, paramType, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0)
+				continue;
+			if (output.paramCount >= doir.core.lowering.maxArguments) return false;
+			immutable kind = valueKindOf(evaluation, paramType);
+			if (kind == ValueKind.void_ || kind == ValueKind.unsupported) return false;
+			output.paramKinds[output.paramCount++] = kind;
+		}
+	}
+	if (const returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*store, fnType)) {
+		immutable retKind = valueKindOf(evaluation, returned.type);
+		if (retKind == ValueKind.unsupported) return false;
+		output.returnKind = retKind;
+	}
+	return true;
+}
+
+/// Resolves the scalar `FunctionSignature` of backend slot `slot` through `host`.
+///
+/// Params:
+///   host = Stable JIT host handle passed to `createRuntime`.
+///   slot = Backend slot index.
+///   output = Receives the extracted `FunctionSignature`.
+///
+/// Returns: `true` if `slot` maps to a routine with a valid scalar C-ABI signature.
+///
+/// Examples:
+/// ---
+/// FunctionSignature sig;
+/// assert(!slotSignature(null, 0, sig));
+/// ---
+bool slotSignature(JitHost* host, size_t slot, ref FunctionSignature output) {
+	if (host is null || host.jit is null || host.jit.evaluation is null) return false;
+	foreach (ref record; fp.dynarray.slice(host.jit.slots)) {
+		if (record.slot != slot) continue;
+		if (record.isProgramRoot) {
+			output = FunctionSignature.init;
+			return true;
+		}
+		return signatureOf(*host.jit.evaluation, record.routine, output);
+	}
+	return false;
+}
+
+/// Resolves a registered external host function matching bodyless prototype `callee` through `host`, or null if none matches.
+///
+/// Params:
+///   host = Stable JIT host handle passed to `createRuntime`.
+///   callee = Bodyless prototype entity in `evaluation.store`.
+///
+/// Returns: Pointer to the matching `ExternalFunction`, or null if unregistered.
+///
+/// Examples:
+/// ---
+/// assert(resolveExternalForCallee(null, 0) is null);
+/// ---
+const(ExternalFunction)* resolveExternalForCallee(JitHost* host, ecrs.registry.EntityId callee) {
+	if (host is null || host.jit is null) return null;
+	return findExternalForEntity(*host.jit, callee);
+}
+
 
 // --- Jit embedder API --------------------------------------------------------
 
@@ -205,6 +399,7 @@ private struct SlotRecord {
 struct Jit {
 	doir.core.evaluation.Evaluation* evaluation = null; /// Core evaluation owning the store, strings, positions, and levels.
 	fp.dynarray.DynamicArray!SlotRecord slots; /// Compiled and lazy function slots owned by this JIT.
+	fp.dynarray.DynamicArray!ExternalFunction externals; /// Registered host C callbacks and raw native C functions (`I-Extern`, `L-Embed`).
 	const(NativeEngine)* overrideEngine = null; /// Optional native engine override installed via `setNativeEngine`, or null for baked-in Mizu.
 	void* overrideContext = null; /// Optional opaque caller context forwarded to `overrideEngine.createRuntime`.
 	const(NativeEngine)* activeEngine = null; /// Active engine descriptor once initialized.
@@ -284,8 +479,122 @@ void free(ref Jit jit) @trusted {
 		jit.activeEngine.destroyRuntime(jit.runtime);
 	if (jit.hostBox !is null)
 		cast(void) fp.pointer.allocator(jit.hostBox, 0);
+	foreach (ref item; fp.dynarray.slice(jit.externals))
+		fp.string.free(item.name);
+	fp.dynarray.free(jit.externals);
 	fp.dynarray.free(jit.slots);
 	jit = Jit.init;
+}
+
+/// Registers a generic stateful C callback callable from DOIR scripts declaring a bodyless prototype named `name` (`I-Extern`, `L-Embed`).
+///
+/// Params:
+///   jit = JIT instance.
+///   name = Prototype name or `SymbolName` to bind.
+///   callback = Generic callback invoked on calls to `name`.
+///   userdata = Opaque pointer forwarded to `callback`.
+///
+/// Returns: `true` on success, `false` on invalid arguments or allocation refusal.
+///
+/// Examples:
+/// ---
+/// Jit jit;
+/// assert(!registerHostFunction(jit, "", null, null));
+/// ---
+bool registerHostFunction(ref Jit jit, const(char)[] name, HostExternalCallback callback, void* userdata = null) {
+	if (name.length == 0 || callback is null) return false;
+	return upsertExternal(jit, name, callback, userdata, null, false);
+}
+
+/// Registers a raw `extern(C)` native function pointer callable from DOIR scripts declaring a bodyless prototype named `name` (`I-Extern`, `L-Embed`).
+///
+/// Params:
+///   jit = JIT instance.
+///   name = Prototype name or `SymbolName` to bind.
+///   nativeEntry = Directly callable `extern(C)` function pointer matching the DOIR prototype's signature.
+///
+/// Returns: `true` on success, `false` on invalid arguments or allocation refusal.
+///
+/// Examples:
+/// ---
+/// Jit jit;
+/// assert(!registerNativeFunction(jit, "", null));
+/// ---
+bool registerNativeFunction(ref Jit jit, const(char)[] name, void* nativeEntry) {
+	if (name.length == 0 || nativeEntry is null) return false;
+	return upsertExternal(jit, name, null, null, nativeEntry, true);
+}
+
+/// Finds a registered external host function by `name`, or null if none is registered.
+///
+/// Params:
+///   jit = JIT instance.
+///   name = Symbol name to search.
+///
+/// Returns: Matching `ExternalFunction` pointer, or null.
+///
+/// Examples:
+/// ---
+/// Jit jit;
+/// assert(findExternal(jit, "missing") is null);
+/// ---
+const(ExternalFunction)* findExternal(ref const Jit jit, const(char)[] name) {
+	if (name.length == 0) return null;
+	foreach (ref item; fp.dynarray.slice(jit.externals))
+		if (fp.string.slice(item.name) == name) return &item;
+	return null;
+}
+
+/// Finds a registered external host function matching prototype entity `callee` by its `SymbolName` (if set) or `Name`.
+///
+/// Params:
+///   jit = JIT instance.
+///   callee = Prototype entity in `jit.evaluation.store`.
+///
+/// Returns: Matching `ExternalFunction` pointer, or null.
+///
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// Jit jit;
+/// assert(findExternalForEntity(jit, ecrs.registry.invalidEntity) is null);
+/// ---
+const(ExternalFunction)* findExternalForEntity(ref const Jit jit, ecrs.registry.EntityId callee) {
+	if (jit.evaluation is null || jit.evaluation.store is null || jit.evaluation.strings is null || callee == ecrs.registry.invalidEntity)
+		return null;
+	if (const symbol = ecrs.context.findComponent!(doir.core.components.types.SymbolName)(*jit.evaluation.store, callee)) {
+		const found = findExternal(jit, doir.core.strings.text(*jit.evaluation.strings, symbol.value));
+		if (found !is null) return found;
+	}
+	if (const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*jit.evaluation.store, callee))
+		return findExternal(jit, doir.core.strings.text(*jit.evaluation.strings, named.value));
+	return null;
+}
+
+/// Looks up the top-level declaration named `name` inside `jit.evaluation.program`, or returns `invalidEntity` if absent.
+///
+/// Params:
+///   jit = JIT instance.
+///   name = Top-level declaration name.
+///
+/// Returns: Routine entity id, or `ecrs.registry.invalidEntity`.
+///
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// Jit jit;
+/// assert(findTopLevelFunction(jit, "missing") == ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId findTopLevelFunction(ref const Jit jit, const(char)[] name) {
+	if (jit.evaluation is null || jit.evaluation.store is null || jit.evaluation.strings is null || jit.evaluation.program == ecrs.registry.invalidEntity)
+		return ecrs.registry.invalidEntity;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*jit.evaluation.store, jit.evaluation.program);
+	if (block is null) return ecrs.registry.invalidEntity;
+	foreach (entry; fp.dynarray.slice(block.related)) {
+		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*jit.evaluation.store, entry);
+		if (named !is null && doir.core.strings.text(*jit.evaluation.strings, named.value) == name) return entry;
+	}
+	return ecrs.registry.invalidEntity;
 }
 
 /// Attaches an optional in-process native `NativeEngine` override (such as full `DOIR`'s `doir.jit_native`) before first compilation, or passes null to use baked-in Mizu.
@@ -379,6 +688,76 @@ void setComptimeConfig(ref Jit jit, JitComptimeConfig config) {
 TrapCode lastTrapCode(ref const Jit jit) {
 	if (jit.activeEngine is null || jit.activeEngine.lastTrapCode is null || jit.runtime is null) return TrapCode.none;
 	return jit.activeEngine.lastTrapCode(jit.runtime);
+}
+
+/// Clears any recorded trap code and failure message on `jit`'s active engine runtime.
+///
+/// Params:
+///   jit = JIT instance.
+///
+/// Examples:
+/// ---
+/// Jit jit;
+/// clearLastTrap(jit);
+/// assert(lastTrapCode(jit) == TrapCode.none);
+/// ---
+void clearLastTrap(ref Jit jit) {
+	if (jit.activeEngine !is null && jit.activeEngine.clearTrap !is null && jit.runtime !is null)
+		jit.activeEngine.clearTrap(jit.runtime);
+}
+
+/// Marks every slot belonging to `routine` uncompiled so the next call re-lowers and re-JITs it in place (preserving slot indices and `addressOf` entry pointers).
+///
+/// Params:
+///   jit = JIT instance.
+///   routine = Source function entity to invalidate.
+///
+/// Returns: `true` if at least one slot was invalidated.
+///
+/// Examples:
+/// ---
+/// Jit jit;
+/// assert(!invalidateRoutine(jit, 1));
+/// ---
+bool invalidateRoutine(ref Jit jit, ecrs.registry.EntityId routine) {
+	bool invalidated = false;
+	foreach (index; 0 .. fp.dynarray.size(jit.slots)) {
+		if (jit.slots[index].routine != routine) continue;
+		invalidateSlotRecord(jit, index);
+		invalidated = true;
+	}
+	return invalidated;
+}
+
+/// Marks every compiled slot in `jit` uncompiled so subsequent calls re-JIT with updated settings (e.g. deadline polling) or updated ASTs.
+///
+/// Params:
+///   jit = JIT instance.
+///
+/// Examples:
+/// ---
+/// Jit jit;
+/// invalidateAllSlots(jit);
+/// assert(jit.slots.isNull);
+/// ---
+void invalidateAllSlots(ref Jit jit) {
+	foreach (index; 0 .. fp.dynarray.size(jit.slots))
+		invalidateSlotRecord(jit, index);
+}
+
+private void invalidateSlotRecord(ref Jit jit, size_t index) {
+	auto record = &jit.slots[index];
+	if (jit.evaluation !is null && jit.evaluation.store !is null) {
+		if (record.attachesComponent && record.routine != ecrs.registry.invalidEntity
+			&& ecrs.context.hasComponent!(doir.core.components.lowering.JitCompiled)(*jit.evaluation.store, record.routine))
+			cast(void) ecrs.context.removeComponent!(doir.core.components.lowering.JitCompiled)(*jit.evaluation.store, record.routine);
+		doir.core.lowering.free(*jit.evaluation.store, record.lowered);
+	}
+	doir.core.regalloc.free(record.allocation);
+	record.compiled = false;
+	record.codeSize = 0;
+	if (jit.activeEngine !is null && jit.activeEngine.resetSlot !is null && jit.runtime !is null)
+		jit.activeEngine.resetSlot(jit.runtime, record.slot);
 }
 
 /// Compiles `routine` (optionally specialized by `specializationKey`) immediately using the selected backend plugin, emitting lazy stubs for direct callees and attaching `JitCompiled` to `routine` in `evaluation.store`.
@@ -777,16 +1156,21 @@ private bool lowerAndAllocateSlot(
 	auto evaluation = jit.evaluation;
 	jit.lastCompilePending = false;
 	immutable savedCreateHook = evaluation.createHook;
+	immutable savedExternalHook = evaluation.externalHook;
+	void* savedExternalContext;
+	savedExternalContext = evaluation.externalContext;
 	doir.core.evaluation.WriteLog* savedWrites = null;
-	if (jit.lowerMode == doir.core.lowering.LowerMode.comptime) {
-		evaluation.createHook = null;
-		std.algorithm.mutation.swap(savedWrites, evaluation.writes);
+	if (fp.dynarray.size(jit.externals) != 0) {
+		evaluation.externalHook = &jitExternalPredicate;
+		evaluation.externalContext = &jit;
 	}
+	evaluation.createHook = null;
+	std.algorithm.mutation.swap(savedWrites, evaluation.writes);
 	scope(exit) {
-		if (jit.lowerMode == doir.core.lowering.LowerMode.comptime) {
-			evaluation.createHook = savedCreateHook;
-			std.algorithm.mutation.swap(savedWrites, evaluation.writes);
-		}
+		evaluation.externalHook = savedExternalHook;
+		evaluation.externalContext = savedExternalContext;
+		evaluation.createHook = savedCreateHook;
+		std.algorithm.mutation.swap(savedWrites, evaluation.writes);
 	}
 	immutable loweredOutcome = isProgramRoot
 		? doir.core.lowering.lowerProgram(*evaluation, routine, lowered)
@@ -859,16 +1243,38 @@ private bool attachCompiledComponent(ref Jit jit, ecrs.registry.EntityId routine
 	return true;
 }
 
-private ecrs.registry.EntityId findTopLevelFunction(ref const Jit jit, const(char)[] name) {
-	if (jit.evaluation is null || jit.evaluation.store is null || jit.evaluation.strings is null || jit.evaluation.program == ecrs.registry.invalidEntity)
-		return ecrs.registry.invalidEntity;
-	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*jit.evaluation.store, jit.evaluation.program);
-	if (block is null) return ecrs.registry.invalidEntity;
-	foreach (entry; fp.dynarray.slice(block.related)) {
-		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*jit.evaluation.store, entry);
-		if (named !is null && doir.core.strings.text(*jit.evaluation.strings, named.value) == name) return entry;
+private bool upsertExternal(ref Jit jit, const(char)[] name, HostExternalCallback callback, void* userdata, void* nativeEntry, bool isNative) {
+	foreach (ref item; fp.dynarray.slice(jit.externals)) {
+		if (fp.string.slice(item.name) != name) continue;
+		item.genericCallback = callback;
+		item.userdata = userdata;
+		item.nativeEntry = nativeEntry;
+		item.isNative = isNative;
+		return true;
 	}
-	return ecrs.registry.invalidEntity;
+	auto ownedName = fp.string.clone(name);
+	if (ownedName.isNull) {
+		if (jit.evaluation !is null) jit.evaluation.refused = true;
+		return false;
+	}
+	ExternalFunction entry;
+	entry.name = ownedName.get;
+	ownedName = typeof(ownedName).init;
+	entry.genericCallback = callback;
+	entry.userdata = userdata;
+	entry.nativeEntry = nativeEntry;
+	entry.isNative = isNative;
+	if (!fp.dynarray.pushBack(jit.externals, entry)) {
+		fp.string.free(entry.name);
+		if (jit.evaluation !is null) jit.evaluation.refused = true;
+		return false;
+	}
+	return true;
+}
+
+private bool jitExternalPredicate(void* context, ecrs.registry.EntityId callee) @trusted {
+	auto jit = cast(Jit*) context;
+	return jit !is null && findExternalForEntity(*jit, callee) !is null;
 }
 
 private bool isDefinedFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {

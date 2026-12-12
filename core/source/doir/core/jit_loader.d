@@ -8,9 +8,9 @@
 /// assert(validateInvariants(image));
 /// assert(findSymbol(image, "missing") is null);
 /// ---
-module doir.jit_loader;
+module doir.core.jit_loader;
 
-static import doir.emission;
+static import doir.core.emission;
 static import ecrs.registry;
 static import ecrs.relation;
 static import fp.dynarray;
@@ -42,7 +42,7 @@ struct LoadedLibrary {
 	fp.io.library.Library* handle = null; /// Borrowed OS handle closed by `free`.
 }
 
-/// Page-backed in-memory native executable image loaded from a `doir.emission.PlacedObject`; owned, freed by `free`.
+/// Page-backed in-memory native executable image loaded from a `doir.core.emission.PlacedObject`; owned, freed by `free`.
 struct LoadedImage {
 	void* base = null; /// Contiguous page-aligned mapping allocated via `fp.pointer.allocatePages`; owned.
 	size_t mappedBytes = 0; /// Total mapped byte length passed to `fp.pointer.freePages`.
@@ -146,7 +146,7 @@ void* findSymbolByEntity(ref const LoadedImage image, ecrs.registry.EntityId ent
 /// Returns false on unsupported hosts (such as WASI), unresolved imports, W^X section overlap, or allocation refusal, leaving `image` clean.
 ///
 /// Params:
-///   placed = Finished placed object from `doir.emission.placeSections`.
+///   placed = Finished placed object from `doir.core.emission.placeSections`.
 ///   image = Receives the loaded executable image (previous contents are freed).
 ///   resolver = Optional host symbol resolver called before `fp.io.library`.
 ///   resolverContext = Opaque context pointer passed to `resolver`.
@@ -154,13 +154,13 @@ void* findSymbolByEntity(ref const LoadedImage image, ecrs.registry.EntityId ent
 /// Returns: True if `image` is ready to execute, false on failure.
 /// Examples:
 /// ---
-/// static import doir.emission;
-/// doir.emission.PlacedObject empty;
+/// static import doir.core.emission;
+/// doir.core.emission.PlacedObject empty;
 /// LoadedImage image;
 /// scope(exit) free(image);
 /// assert(!loadImage(empty, image));
 /// ---
-bool loadImage(ref const doir.emission.PlacedObject placed, ref LoadedImage image, HostSymbolResolver resolver = null, void* resolverContext = null) @trusted {
+bool loadImage(ref const doir.core.emission.PlacedObject placed, ref LoadedImage image, HostSymbolResolver resolver = null, void* resolverContext = null) @trusted {
 	free(image);
 	static if (!fp.pointer.executableMemorySupported) {
 		return false;
@@ -227,12 +227,12 @@ private size_t alignUp(size_t value, size_t alignment) {
 	return ((value - 1) / alignment + 1) * alignment;
 }
 
-private ulong placedSectionSize(ref const doir.emission.PlacedSection section) {
-	return (section.flags & doir.emission.SectionFlags.zeroFilled) != 0
+private ulong placedSectionSize(ref const doir.core.emission.PlacedSection section) {
+	return (section.flags & doir.core.emission.SectionFlags.zeroFilled) != 0
 		? section.reserved : fp.dynarray.size(section.bytes);
 }
 
-private bool computeLayout(ref const doir.emission.PlacedObject placed, ref ImageLayout layout) {
+private bool computeLayout(ref const doir.core.emission.PlacedObject placed, ref ImageLayout layout) {
 	const sections = fp.dynarray.slice(placed.sections);
 	if (sections.length == 0) return false;
 	immutable page = fp.pointer.pageSize();
@@ -268,10 +268,10 @@ private bool computeLayout(ref const doir.emission.PlacedObject placed, ref Imag
 	return true;
 }
 
-private bool copySections(ref const doir.emission.PlacedObject placed, ref const ImageLayout layout, ref LoadedImage image) @trusted {
+private bool copySections(ref const doir.core.emission.PlacedObject placed, ref const ImageLayout layout, ref LoadedImage image) @trusted {
 	auto destinationBase = cast(ubyte*) image.base;
 	foreach (ref section; fp.dynarray.slice(placed.sections)) {
-		if ((section.flags & doir.emission.SectionFlags.zeroFilled) != 0) continue;
+		if ((section.flags & doir.core.emission.SectionFlags.zeroFilled) != 0) continue;
 		const source = fp.dynarray.slice(section.bytes);
 		if (source.length == 0) continue;
 		immutable offset = cast(size_t) (section.address - layout.baseAddress);
@@ -282,7 +282,7 @@ private bool copySections(ref const doir.emission.PlacedObject placed, ref const
 	return true;
 }
 
-private bool bindImports(ref const doir.emission.PlacedObject placed, ref const ImageLayout layout, ref LoadedImage image, HostSymbolResolver resolver, void* resolverContext, ref fp.dynarray.DynamicArray!ImportBinding bindings) @trusted {
+private bool bindImports(ref const doir.core.emission.PlacedObject placed, ref const ImageLayout layout, ref LoadedImage image, HostSymbolResolver resolver, void* resolverContext, ref fp.dynarray.DynamicArray!ImportBinding bindings) @trusted {
 	auto base = cast(ubyte*) image.base;
 	size_t slotIndex = 0;
 	foreach (ref symbol; fp.dynarray.slice(placed.symbols)) {
@@ -348,13 +348,13 @@ private bool emitImportStub(ubyte* destination, size_t stubOffset, size_t gotOff
 	}
 }
 
-private bool patchRelocations(ref const doir.emission.PlacedObject placed, ref const ImageLayout layout, ref LoadedImage image, const(ImportBinding)[] imports) @trusted {
+private bool patchRelocations(ref const doir.core.emission.PlacedObject placed, ref const ImageLayout layout, ref LoadedImage image, const(ImportBinding)[] imports) @trusted {
 	auto base = cast(ubyte*) image.base;
 	foreach (ref relocation; fp.dynarray.slice(placed.relocations)) {
 		const section = findPlacedSection(placed, relocation.section);
 		if (section is null) return false;
 		immutable patchOffset = cast(size_t) (section.address - layout.baseAddress + relocation.offset);
-		immutable width = relocation.kind == doir.emission.RelocationKind.absolute64 ? 8 : 4;
+		immutable width = relocation.kind == doir.core.emission.RelocationKind.absolute64 ? 8 : 4;
 		if (patchOffset + width > image.mappedBytes) return false;
 		immutable patchAddress = cast(ulong) cast(size_t) (base + patchOffset);
 
@@ -362,15 +362,15 @@ private bool patchRelocations(ref const doir.emission.PlacedObject placed, ref c
 		if (!resolveRelocationTarget(placed, layout, image, imports, relocation, targetAddress))
 			return false;
 		final switch (relocation.kind) {
-			case doir.emission.RelocationKind.absolute64:
+			case doir.core.emission.RelocationKind.absolute64:
 				writeLittleEndian64(base + patchOffset, cast(ulong) (cast(long) targetAddress + relocation.addend));
 				break;
-			case doir.emission.RelocationKind.absolute32:
+			case doir.core.emission.RelocationKind.absolute32:
 				immutable long absoluteValue = cast(long) targetAddress + relocation.addend;
 				if (absoluteValue < 0 || absoluteValue > uint.max) return false;
 				writeLittleEndian32(base + patchOffset, cast(uint) absoluteValue);
 				break;
-			case doir.emission.RelocationKind.pcRelative32:
+			case doir.core.emission.RelocationKind.pcRelative32:
 				immutable long delta = cast(long) targetAddress - cast(long) patchAddress + relocation.addend;
 				if (delta < int.min || delta > int.max) return false;
 				writeLittleEndian32(base + patchOffset, cast(uint) cast(int) delta);
@@ -380,10 +380,10 @@ private bool patchRelocations(ref const doir.emission.PlacedObject placed, ref c
 	return true;
 }
 
-private bool resolveRelocationTarget(ref const doir.emission.PlacedObject placed, ref const ImageLayout layout, ref const LoadedImage image, const(ImportBinding)[] imports, ref const doir.emission.Relocation relocation, ref ulong targetAddress) @trusted {
+private bool resolveRelocationTarget(ref const doir.core.emission.PlacedObject placed, ref const ImageLayout layout, ref const LoadedImage image, const(ImportBinding)[] imports, ref const doir.core.emission.Relocation relocation, ref ulong targetAddress) @trusted {
 	foreach (ref item; imports) {
 		if (item.entity != relocation.target) continue;
-		const pointer = relocation.kind == doir.emission.RelocationKind.pcRelative32 ? item.stubAddress : item.resolvedAddress;
+		const pointer = relocation.kind == doir.core.emission.RelocationKind.pcRelative32 ? item.stubAddress : item.resolvedAddress;
 		targetAddress = cast(ulong) cast(size_t) pointer;
 		return true;
 	}
@@ -398,13 +398,13 @@ private bool resolveRelocationTarget(ref const doir.emission.PlacedObject placed
 	return false;
 }
 
-private const(doir.emission.PlacedSection)* findPlacedSection(ref const doir.emission.PlacedObject placed, size_t handle) {
+private const(doir.core.emission.PlacedSection)* findPlacedSection(ref const doir.core.emission.PlacedObject placed, size_t handle) {
 	foreach (ref section; fp.dynarray.slice(placed.sections))
 		if (section.section == handle) return &section;
 	return null;
 }
 
-private bool recordDefinedSymbols(ref const doir.emission.PlacedObject placed, ref const ImageLayout layout, ref LoadedImage image) @trusted {
+private bool recordDefinedSymbols(ref const doir.core.emission.PlacedObject placed, ref const ImageLayout layout, ref LoadedImage image) @trusted {
 	auto base = cast(ubyte*) image.base;
 	foreach (ref symbol; fp.dynarray.slice(placed.symbols)) {
 		if (symbol.isImported) continue;
@@ -426,7 +426,7 @@ private bool recordDefinedSymbols(ref const doir.emission.PlacedObject placed, r
 	return true;
 }
 
-private bool sealPages(ref const doir.emission.PlacedObject placed, ref const ImageLayout layout, ref LoadedImage image) @trusted {
+private bool sealPages(ref const doir.core.emission.PlacedObject placed, ref const ImageLayout layout, ref LoadedImage image) @trusted {
 	immutable pageCount = layout.sectionsEnd / layout.pageSize;
 	fp.dynarray.DynamicArray!ubyte perms;
 	scope(exit) fp.dynarray.free(perms);
@@ -441,10 +441,10 @@ private bool sealPages(ref const doir.emission.PlacedObject placed, ref const Im
 		immutable firstPage = startOffset / layout.pageSize;
 		immutable lastPage = (startOffset + length - 1) / layout.pageSize;
 		ubyte bit = pageRead;
-		if ((section.flags & doir.emission.SectionFlags.executable) != 0) bit |= pageExec;
-		if ((section.flags & doir.emission.SectionFlags.writable) != 0) bit |= pageWrite;
+		if ((section.flags & doir.core.emission.SectionFlags.executable) != 0) bit |= pageExec;
+		if ((section.flags & doir.core.emission.SectionFlags.writable) != 0) bit |= pageWrite;
 		foreach (pageIndex; firstPage .. lastPage + 1)
-			if (pageIndex < pagePerms.length) pagePerms[pageIndex] |= bit;
+			if (pageIndex < pagePerms.length) pagePerms[cast(size_t) pageIndex] |= bit;
 	}
 
 	auto base = cast(ubyte*) image.base;
@@ -493,16 +493,16 @@ version(unittest) {
 @system unittest { // W^X in-memory image loading: RX code, R-only rodata, RW data, and GOT+trampoline import call on x86-64
 	version(Posix) version(X86_64) {
 		static if (fp.pointer.executableMemorySupported) {
-			doir.emission.PlacedObject placed;
-			scope(exit) doir.emission.free(placed);
+			doir.core.emission.PlacedObject placed;
+			scope(exit) doir.core.emission.free(placed);
 			placed.entry = ecrs.registry.EntityId(10);
 			placed.ok = true;
 
 			immutable page = fp.pointer.pageSize();
-			doir.emission.PlacedSection codeSec;
+			doir.core.emission.PlacedSection codeSec;
 			codeSec.section = 0;
 			codeSec.address = 0;
-			codeSec.flags = doir.emission.SectionFlags.executable;
+			codeSec.flags = doir.core.emission.SectionFlags.executable;
 			codeSec.alignment = page;
 			// Loads rodata + data via RIP-relative addressing, calls `host_add_three` via GOT stub, and returns the sum.
 			immutable int roDisp = cast(int) (page - 11);
@@ -517,7 +517,7 @@ version(unittest) {
 			];
 			assert(fp.dynarray.concatenate(codeSec.bytes, codeBytes[]), "append code bytes");
 
-			doir.emission.PlacedSection roSec;
+			doir.core.emission.PlacedSection roSec;
 			roSec.section = 1;
 			roSec.address = page;
 			roSec.flags = 0;
@@ -525,10 +525,10 @@ version(unittest) {
 			ubyte[8] roBytes = [10, 0, 0, 0, 0, 0, 0, 0];
 			assert(fp.dynarray.concatenate(roSec.bytes, roBytes[]), "append rodata bytes");
 
-			doir.emission.PlacedSection dataSec;
+			doir.core.emission.PlacedSection dataSec;
 			dataSec.section = 2;
 			dataSec.address = 2 * page;
-			dataSec.flags = doir.emission.SectionFlags.writable;
+			dataSec.flags = doir.core.emission.SectionFlags.writable;
 			dataSec.alignment = page;
 			ubyte[8] dataBytes = [29, 0, 0, 0, 0, 0, 0, 0];
 			assert(fp.dynarray.concatenate(dataSec.bytes, dataBytes[]), "append data bytes");
@@ -537,25 +537,25 @@ version(unittest) {
 			assert(fp.dynarray.pushBack(placed.sections, roSec), "push rodata section");
 			assert(fp.dynarray.pushBack(placed.sections, dataSec), "push data section");
 
-			doir.emission.PlacedSymbol entrySym;
+			doir.core.emission.PlacedSymbol entrySym;
 			entrySym.entity = ecrs.registry.EntityId(10);
 			entrySym.name = fp.string.clone("entry").get;
 			entrySym.section = 0;
 			entrySym.offset = 0;
 			assert(fp.dynarray.pushBack(placed.symbols, entrySym), "push entry symbol");
 
-			doir.emission.PlacedSymbol importSym;
+			doir.core.emission.PlacedSymbol importSym;
 			importSym.entity = ecrs.registry.EntityId(20);
 			importSym.name = fp.string.clone("host_add_three").get;
 			importSym.isImported = true;
 			assert(fp.dynarray.pushBack(placed.symbols, importSym), "push imported symbol");
 
-			doir.emission.Relocation callReloc;
+			doir.core.emission.Relocation callReloc;
 			callReloc.site = ecrs.registry.EntityId(10);
 			callReloc.target = ecrs.registry.EntityId(20);
 			callReloc.section = 0;
 			callReloc.offset = 19;
-			callReloc.kind = doir.emission.RelocationKind.pcRelative32;
+			callReloc.kind = doir.core.emission.RelocationKind.pcRelative32;
 			callReloc.addend = -4;
 			assert(fp.dynarray.pushBack(placed.relocations, callReloc), "push import call relocation");
 

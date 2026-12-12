@@ -13,7 +13,7 @@ static import doir.core.components.semantics;
 static import doir.core.comptime;
 static import doir.core.evaluation;
 static import doir.core.host;
-static import doir.jit_native;
+static import doir.core.jit_native;
 static import doir.module_cache;
 static import ecrs.registry;
 
@@ -49,7 +49,7 @@ struct Host {
 	ecrs.registry.EntityId jitBackendRoot = ecrs.registry.invalidEntity; /// Optional `compiler.jit_backend(level)` override root from `doir.tower`.
 	ecrs.registry.EntityId defaultNativeTarget = ecrs.registry.invalidEntity; /// Lazily cached `x64_comptime_jit` target root in this build's evaluation.
 	doir.core.comptime.ComptimeRunner runner; /// Persistent comptime runner caching compiled JIT slots across calls in one build revision; owned.
-	doir.jit_native.NativeJitContext nativeCtx; /// Stable context pointer referenced by `runner.nativeContext` while cached slots live.
+	doir.core.jit_native.NativeJitContext nativeCtx; /// Stable context pointer referenced by `runner.nativeContext` while cached slots live.
 	ulong cachedRevision = ulong.max; /// Query engine revision the cached JIT slots belong to.
 }
 
@@ -105,7 +105,7 @@ bool parseComptimeHost(const(char)[] text, ref ComptimeHost output) {
 /// ---
 void invalidate(ref Host host) {
 	doir.core.comptime.free(host.runner);
-	host.nativeCtx = doir.jit_native.NativeJitContext.init;
+	host.nativeCtx = doir.core.jit_native.NativeJitContext.init;
 }
 
 /// Frees every cached JIT slot and runtime owned by `host`, resetting it to `Host.init`.
@@ -162,16 +162,17 @@ doir.core.host.HookResult evaluate(ref Host host, ref doir.core.evaluation.Evalu
 
 	ecrs.registry.EntityId selectedTarget = ecrs.registry.invalidEntity;
 	bool useNative = false;
+	auto diskCache = doir.module_cache.backendDiskCache(host.moduleCache);
 	if (host.host != ComptimeHost.mizu) {
 		if (host.jitBackendRoot != ecrs.registry.invalidEntity) {
-			if (doir.jit_native.isMizuTarget(evaluation, host.jitBackendRoot)) {
+			if (doir.core.jit_native.isMizuTarget(evaluation, host.jitBackendRoot)) {
 				host.runner.host = ComptimeHost.mizu;
-			} else if (doir.jit_native.supported) {
+			} else if (doir.core.jit_native.supported) {
 				selectedTarget = host.jitBackendRoot;
 				useNative = true;
 			}
-		} else if (doir.jit_native.supported
-			&& doir.jit_native.ensureDefaultComptimeTarget(evaluation, host.preludeDir, host.moduleCache, host.defaultNativeTarget)) {
+		} else if (doir.core.jit_native.supported
+			&& doir.core.jit_native.ensureDefaultComptimeTarget(evaluation, host.preludeDir, host.moduleCache !is null ? &diskCache : null, host.defaultNativeTarget)) {
 			selectedTarget = host.defaultNativeTarget;
 			useNative = true;
 		}
@@ -184,9 +185,9 @@ doir.core.host.HookResult evaluate(ref Host host, ref doir.core.evaluation.Evalu
 			host.runner.nesting = host.nesting;
 			host.runner.runs = host.runs;
 			host.runner.host = host.host;
-			host.nativeCtx = doir.jit_native.NativeJitContext(&evaluation, selectedTarget);
+			host.nativeCtx = doir.core.jit_native.NativeJitContext(&evaluation, selectedTarget);
 		}
-		host.runner.nativeEngine = doir.jit_native.nativeEngine();
+		host.runner.nativeEngine = doir.core.jit_native.nativeEngine();
 		host.runner.nativeContext = &host.nativeCtx;
 	} else {
 		host.runner.nativeEngine = null;

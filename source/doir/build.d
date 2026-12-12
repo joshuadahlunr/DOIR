@@ -1,5 +1,5 @@
 /// A build (`roadmap.md` Phases 6 and 7): the builtin block, the backends file, `standard.doir` and the file the build is for, read into one store, their tower read from them before anything is evaluated (`L-Scan`, `doir.tower`), and the levels evaluated once each, the lowest first (`L-Stage`), by DOIRcore under the full profile (`P-Full`).
-/// The output builtins fold through `doir.emission` and the tower's through `doir.tower`, and the files the build asks for are written only once it succeeds (`O-Artifact`).
+/// The output builtins fold through `doir.core.emission` and the tower's through `doir.tower`, and the files the build asks for are written only once it succeeds (`O-Artifact`).
 /// A build with no target gets the default backend, Mizu with the freestanding operating system and Mizu's portable binary (`T-Value`), but no backend lowers anything until descent is built, so its artifacts are the sections comptime emitted.
 /// Each declaration is evaluated as its `doir.semantics.Evaluate` query, on a query engine over the build's store, so `typeOf` is the memoized `type_of`; `artifactsOf` is `emit_object`.
 ///
@@ -25,9 +25,12 @@ static import doir.core.components.semantics;
 static import doir.core.components.source;
 static import doir.core.components.types;
 static import doir.core.diagnostics;
+static import doir.core.emission;
+static import doir.core.emit;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
+static import doir.core.jit_loader;
 static import doir.core.limits;
 static import doir.core.locations;
 static import doir.core.modules;
@@ -36,9 +39,7 @@ static import doir.core.profile;
 static import doir.core.regalloc;
 static import doir.core.strings;
 static import doir.core.types;
-static import doir.emission;
 static import doir.emit;
-static import doir.jit_loader;
 static import doir.lowering;
 static import doir.module_cache;
 static import doir.passes;
@@ -116,13 +117,13 @@ struct Build {
 	doir.query.QueryEngine* activeEngine; /// The engine queries run on, either `&engine` or a borrowed engine.
 	doir.core.strings.Strings* activeStrings; /// The string table queries read, either `&strings` or borrowed.
 	doir.semantics.Semantics semantics; /// The core's evaluation under the full profile, which the engine's `Evaluate` queries run; owned.
-	doir.emission.Emission emission; /// What their comptime emitted; owned.
+	doir.core.emission.Emission emission; /// What their comptime emitted; owned.
 	doir.tower.Tower tower; /// Their tower; owned.
 	doir.passes.PassRegistry passes; /// Unified compiler pass, built-in check, and `bind_pass` registry; owned.
 	bool passesReady; /// True once `passes` has been populated for this build.
 	doir.emit.EmitState emit; /// Per-function query-owned lowering, regalloc, and emission state; owned.
-	doir.jit_loader.LoadedImage jitImage; /// In-memory W^X native image populated when a schedule runs `jit_load_memory`; owned.
-	doir.jit_loader.HostSymbolResolver jitResolver = null; /// Optional host symbol resolver forwarded to `jit_load_memory`.
+	doir.core.jit_loader.LoadedImage jitImage; /// In-memory W^X native image populated when a schedule runs `jit_load_memory`; owned.
+	doir.core.jit_loader.HostSymbolResolver jitResolver = null; /// Optional host symbol resolver forwarded to `jit_load_memory`.
 	void* jitResolverContext = null; /// Opaque context forwarded to `jitResolver`.
 	doir.lowering.Lowering lowering; /// Legacy lowering state kept for comptime runs until Slice 6; owned.
 	doir.lowering.Lowering* active; /// The lowering the builtins work on, a comptime run's while one compiles, or null for `lowering`.
@@ -353,11 +354,11 @@ void free(ref Build build) {
 	doir.comptime.free(build.comptime);
 	doir.passes.free(build.passes);
 	build.passesReady = false;
-	doir.jit_loader.free(build.jitImage);
+	doir.core.jit_loader.free(build.jitImage);
 	doir.tower.free(build.tower);
 	doir.emit.free(build.emit);
 	doir.lowering.free(build.lowering);
-	doir.emission.free(build.emission);
+	doir.core.emission.free(build.emission);
 	doir.semantics.free(build.semantics);
 	doir.module_cache.free(build.moduleCache);
 	doir.module_cache.free(build.cachedBackendMeta);
@@ -424,7 +425,66 @@ Outcome evaluate(ref Build build) {
 	if (lowers && !evaluation.refused && evaluation.pendingAt == ecrs.registry.invalidEntity && !reportedError(build))
 		if (doir.query.query!LowerProgram(*engine, LowerProgram.Key([build.subject, build.tower.levels[build.tower.host].root])) is null) evaluation.refused = true;
 	if (!gatherDiagnostics(build)) evaluation.refused = true;
-	cast(void) doir.emission.finishContributions(*evaluation, build.emission); // what it finds is reported
+	cast(void) doir.core.emission.finishContributions(*evaluation, build.emission); // what it finds is reported
+	if (evaluation.refused || engine.refused) return Outcome.refused;
+	foreach (ref diagnostic; fp.dynarray.slice(evaluation.diagnostics))
+		if (diagnostic.kind == diagnose.Kind.error) return Outcome.failed;
+	return evaluation.pendingAt == ecrs.registry.invalidEntity ? Outcome.built : Outcome.pending;
+}
+
+/// Evaluates `build` for in-process **Full JIT** execution (`roadmap.md` Phase 13): evaluates and freezes lower levels, evaluates the subject, executes `L-Sema` checks, and runs custom tower passes down to `std.level` without retiring AST declarations or emitting target artifacts.
+///
+/// Params:
+///   build = An opened build.
+///
+/// Returns: Evaluation outcome; diagnostics are collected in `build.semantics.evaluation.diagnostics`.
+/// Examples:
+/// ---
+/// Build build;
+/// scope(exit) free(build);
+/// assert(open(build, Prelude.init, "a.doir", "x : std.u8 = 1\n"));
+/// assert(evaluateForJit(build) == Outcome.built);
+/// ---
+Outcome evaluateForJit(ref Build build) {
+	assert(build.subject != ecrs.registry.invalidEntity, "evaluating a build that is not open");
+
+	auto engine = build.activeEngine;
+	if (build.comptime.cachedRevision != engine.revision) {
+		doir.comptime.invalidate(build.comptime);
+		build.comptime.cachedRevision = engine.revision;
+	}
+	diagnose.Manager* savedDiagnostics;
+	savedDiagnostics = engine.diagnostics;
+	engine.diagnostics = null;
+	scope(exit) engine.diagnostics = savedDiagnostics;
+	auto evaluation = &build.semantics.evaluation;
+	if (evaluation.refused) return Outcome.refused;
+	if (build.unreadable || build.tower.failed || hasSyntaxErrors(build)) return Outcome.failed;
+	immutable subject = doir.core.evaluation.levelOf(*evaluation, build.subject);
+	assert(subject != fp.pointer.notFound, "the file the build is for is a level");
+	evaluateAndFreezeLowerLevels(build, subject, true);
+	evaluation.pendingAt = ecrs.registry.invalidEntity;
+	evaluation.targetSensitivity = doir.core.evaluation.TargetSensitivity.none;
+	evaluation.sensitivitySite = ecrs.registry.invalidEntity;
+	cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, true))(*evaluation, build.subject);
+	if (!evaluation.refused && !reportedError(build))
+		if (!runChecksForEvaluated(build, true)) evaluation.refused = true;
+	if (!evaluation.refused && evaluation.pendingAt == ecrs.registry.invalidEntity && !reportedError(build)) {
+		immutable stdLevel = build.tower.standard;
+		if (stdLevel < fp.dynarray.size(build.tower.levels)) {
+			immutable stdRoot = build.tower.levels[stdLevel].root;
+			if (stdRoot != build.subject) {
+				const lowered = doir.query.query!LowerForJit(*engine, LowerForJit.Key([build.subject, stdRoot]));
+				if (lowered is null) {
+					evaluation.refused = true;
+				} else if (*lowered == doir.lowering.Lowered.pending && evaluation.pendingAt == ecrs.registry.invalidEntity) {
+					evaluation.pendingAt = build.subject;
+					evaluation.pendingReason = "custom tower pass returned pending";
+				}
+			}
+		}
+	}
+	if (!gatherDiagnostics(build)) evaluation.refused = true;
 	if (evaluation.refused || engine.refused) return Outcome.refused;
 	foreach (ref diagnostic; fp.dynarray.slice(evaluation.diagnostics))
 		if (diagnostic.kind == diagnose.Kind.error) return Outcome.failed;
@@ -510,6 +570,17 @@ struct LowerProgram {
 	}
 }
 
+private struct LowerForJit {
+	alias Key = ecrs.relation.Relation!2;
+	alias Value = doir.lowering.Lowered;
+
+	static Value compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
+		auto evaluation = &(cast(doir.semantics.Semantics*) engine.semantics).evaluation;
+		auto build = cast(Build*) evaluation.builtinContext;
+		return runDescentPipeline(*build, engine, key.related[0], key.related[1]);
+	}
+}
+
 /// `type_of`: the type `declaration` is declared with, through its aliases, evaluating it first if it has not been (`R-Order`), as the build's `doir.semantics.Evaluate` query.
 /// Returns `ecrs.registry.invalidEntity` if it has none, or cannot be evaluated, which is reported.
 ///
@@ -545,7 +616,7 @@ ecrs.registry.EntityId typeOf(ref Build build, ecrs.registry.EntityId declaratio
 /// scope(exit) free(build);
 /// assert(artifactsOf(build).length == 0);
 /// ---
-const(doir.emission.Artifact)[] artifactsOf(ref const Build build) {
+const(doir.core.emission.Artifact)[] artifactsOf(ref const Build build) {
 	return fp.dynarray.slice(build.emission.artifacts);
 }
 
@@ -566,7 +637,7 @@ const(doir.emission.Artifact)[] artifactsOf(ref const Build build) {
 /// assert(writeArtifacts(build, "bin").files == 0);
 /// ---
 Written writeArtifacts(ref const Build build, const(char)[] directory) {
-	assert(doir.emission.validateInvariants(build.emission), "writing an inconsistent emission");
+	assert(doir.core.emission.validateInvariants(build.emission), "writing an inconsistent emission");
 
 	Written written;
 	auto artifacts = artifactsOf(build);
@@ -891,7 +962,7 @@ private bool replayBackendEmission(ref Build build) {
 	foreach (ref item; fp.dynarray.slice(build.cachedBackendMeta.sections)) {
 		const copiedName = fp.string.clone(fp.string.slice(item.name));
 		if (copiedName.isNull && fp.string.size(item.name) > 0) return false;
-		doir.emission.Section section;
+		doir.core.emission.Section section;
 		section.name = copiedName.isNull ? fp.string.String.init : cast(fp.string.String) copiedName.get;
 		section.flags = item.flags;
 		section.alignment = item.alignment;
@@ -913,7 +984,7 @@ private bool replayBackendProfiles(ref Build build) {
 			? build.backendsRoot : directChildNamed(build, build.backendsRoot, targetName);
 		if (targetRoot == ecrs.registry.invalidEntity) continue;
 		foreach (ref range; fp.dynarray.slice(profile.ranges))
-			if (!doir.emit.addRegisterRange(build.emit, targetRoot, range.kind, range.first, range.last))
+			if (!doir.core.emit.addRegisterRange(build.emit.core, targetRoot, range.kind, range.first, range.last))
 				return false;
 	}
 	return true;
@@ -1114,7 +1185,7 @@ private void evaluateAndFreezeLowerLevels(ref Build build, size_t skipIndex, boo
 		if (i == skipIndex || doir.semantics.isFrozen(build.semantics, i)) continue;
 		if (!doir.semantics.freezeLevel(build.semantics, i)) evaluation.refused = true;
 		if (!build.backendsFromCache && root == build.backendsRoot && doir.module_cache.isEnabled(build.moduleCache) && !reportedError(build))
-			cast(void) doir.module_cache.saveBackendCache(build.moduleCache, *evaluation, build.emission, build.emit, root, fp.string.slice(build.backendsPathOwned), fp.string.slice(build.backendsTextOwned), build.builtinDefinesHash);
+			cast(void) doir.module_cache.saveBackendCache(build.moduleCache, *evaluation, build.emission, build.emit.core, root, fp.string.slice(build.backendsPathOwned), fp.string.slice(build.backendsTextOwned), build.builtinDefinesHash);
 		if (!build.standardFromCache && root == standardRoot(build) && doir.module_cache.isEnabled(build.moduleCache) && !reportedError(build))
 			cast(void) doir.module_cache.saveStandardCache(build.moduleCache, *evaluation, root, fp.string.slice(build.standardPath), fp.string.slice(build.standardText));
 	}
@@ -1255,6 +1326,8 @@ private bool ownsQuery(ref const Build build, ecrs.registry.EntityId owner) {
 		return doir.core.evaluation.levelOf(build.semantics.evaluation, fileRootOf(build, key.key.related[1])) != fp.pointer.notFound;
 	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!LowerProgram)(*store, owner))
 		return key.key.related[0] == build.subject;
+	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!LowerForJit)(*store, owner))
+		return key.key.related[0] == build.subject;
 	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!(doir.emit.LowerFunction))(*store, owner))
 		return doir.core.evaluation.levelOf(build.semantics.evaluation, key.key.target) != fp.pointer.notFound;
 	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!(doir.emit.AllocateRegisters))(*store, owner))
@@ -1282,8 +1355,20 @@ private bool reportedError(ref Build build) {
 	return false;
 }
 
-// Copies what every query reported into the build's diagnostics, in the order the queries were first demanded; false on refusal.
-private bool gatherDiagnostics(ref Build build) {
+/// Copies what every query reported into the build's diagnostics, in the order the queries were first demanded; false on refusal.
+///
+/// Params:
+///   build = Active build whose query diagnostics should be gathered.
+///
+/// Returns: True on success, false on allocation refusal.
+/// Examples:
+/// ---
+/// Build build;
+/// scope(exit) free(build);
+/// assert(open(build, Prelude.init, "a.doir", "x : std.u8 = 1\n"));
+/// assert(gatherDiagnostics(build));
+/// ---
+package(doir) bool gatherDiagnostics(ref Build build) {
 	auto store = build.activeEngine.store;
 	immutable id = ecrs.registry.componentId!(doir.components.query.QueryDiagnostics)();
 	auto storage = id == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, id);
@@ -1537,7 +1622,7 @@ private void checkFormatImports(ref Build build) {
 	}
 }
 
-// Folds the bodyless `compiler` builtins the core does not: the tower's (doir.tower) and the floor's assembler names, and passes the output builtins to doir.emission.
+// Folds the bodyless `compiler` builtins the core does not: the tower's (doir.tower) and the floor's assembler names, and passes the output builtins to doir.core.emission.
 private extern(C) doir.core.host.HookResult foldBuiltin(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId prototype, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
 	auto evaluation = cast(doir.core.evaluation.Evaluation*) host;
 	assert(evaluation !is null, "folding with no evaluation");
@@ -1572,13 +1657,13 @@ private extern(C) doir.core.host.HookResult foldBuiltin(void* host, ecrs.registr
 		return doir.core.host.HookResult.done;
 	}
 	if (isAssemblerRuntimeBuiltin(path)) {
-		if (build.emit.active !is null)
-			return doir.emit.foldAssembler(build.emit, *evaluation, call, path, given, *result);
+		if (build.emit.core.active !is null)
+			return doir.core.emit.foldAssembler(build.emit.core, *evaluation, call, path, given, *result);
 		return doir.lowering.fold(*activeLowering(*build), *evaluation, call, path, given, *result);
 	}
 	if (fp.string.startsWith(path, "assembler.") && path != "assembler.bit_order")
 		return foldRegisterRange(*build, *evaluation, site, path, given, result);
-	return doir.emission.foldWith(*evaluation, build.emission, call, prototype, given, result);
+	return doir.core.emission.foldWith(*evaluation, build.emission, call, prototype, given, result);
 }
 
 private bool isAssemblerRuntimeBuiltin(const(char)[] path) {
@@ -1596,7 +1681,7 @@ private doir.core.host.HookResult foldRegisterRange(ref Build build, ref doir.co
 		if (parseRegisterRangeKind(path, rangeKind)) {
 			immutable levelIdx = towerLevelOf(build, site);
 			immutable targetRoot = levelIdx < fp.dynarray.size(build.tower.levels) ? build.tower.levels[levelIdx].root : ecrs.registry.invalidEntity;
-			if (!doir.emit.addRegisterRange(build.emit, targetRoot, rangeKind, cast(uint) given[0].bits, cast(uint) given[1].bits)) {
+			if (!doir.core.emit.addRegisterRange(build.emit.core, targetRoot, rangeKind, cast(uint) given[0].bits, cast(uint) given[1].bits)) {
 				evaluation.refused = true;
 				return doir.core.host.HookResult.failed;
 			}
@@ -1641,19 +1726,19 @@ private extern(C) doir.core.host.HookResult runComptime(void* host, ecrs.registr
 	return doir.comptime.evaluate(build.comptime, *evaluation, call, prototype, arguments[0 .. count], *result);
 }
 
-private bool writeArtifact(ref const Build build, const(char)[] directory, ref const doir.emission.Artifact artifact) {
+private bool writeArtifact(ref const Build build, const(char)[] directory, ref const doir.core.emission.Artifact artifact) {
 	auto path = fp.io.joinPath(directory, fp.string.slice(artifact.path));
 	if (path.isNull) return false;
 	scope(exit) fp.string.free(path.get);
 	const section = &build.emission.sections[artifact.section];
-	if ((section.flags & doir.emission.SectionFlags.zeroFilled) == 0) return fp.io.writeFile(fp.string.slice(path.get), cast(const(char)[]) doir.emission.contents(*section));
+	if ((section.flags & doir.core.emission.SectionFlags.zeroFilled) == 0) return fp.io.writeFile(fp.string.slice(path.get), cast(const(char)[]) doir.core.emission.contents(*section));
 	fp.dynarray.DynamicArray!ubyte zeros; // `ubyte.init` is 0, where `char.init` is 0xFF
 	scope(exit) fp.dynarray.free(zeros);
-	if (fp.dynarray.resize(zeros, cast(size_t) doir.emission.size(*section)) is null) return false;
+	if (fp.dynarray.resize(zeros, cast(size_t) doir.core.emission.size(*section)) is null) return false;
 	return fp.io.writeFile(fp.string.slice(path.get), cast(const(char)[]) fp.dynarray.slice(zeros));
 }
 
-private bool removeArtifact(const(char)[] directory, ref const doir.emission.Artifact artifact) {
+private bool removeArtifact(const(char)[] directory, ref const doir.core.emission.Artifact artifact) {
 	auto path = fp.io.joinPath(directory, fp.string.slice(artifact.path));
 	if (path.isNull) return false;
 	scope(exit) fp.string.free(path.get);
@@ -1682,7 +1767,7 @@ private bool reportSyntaxErrors(ref const Build build, ref const doir.core.evalu
 }
 
 // Reports that `artifact` of `build` writes the path `first` of `earlier` already does.
-private bool reportShared(ref const Build build, ref const doir.emission.Artifact artifact, ref const Build earlier, ref const doir.emission.Artifact first, ref diagnose.Manager manager) {
+private bool reportShared(ref const Build build, ref const doir.core.emission.Artifact artifact, ref const Build earlier, ref const doir.core.emission.Artifact first, ref diagnose.Manager manager) {
 	auto message = fp.string.joined("O-Artifact: this run writes `", artifact.path, "` from two builds, and each file is written once");
 	if (message.isNull) return false;
 	diagnose.Diagnostic out_;
@@ -1887,7 +1972,7 @@ version(unittest) {
 	auto artifacts = artifactsOf(build);
 	assert(artifacts.length == 1, "write_object asks for one file");
 	assert(fp.string.slice(artifacts[0].path) == "program.mizu", "at the backends file's path");
-	const bytes = doir.emission.contents(build.emission.sections[artifacts[0].section]);
+	const bytes = doir.core.emission.contents(build.emission.sections[artifacts[0].section]);
 	assert(bytes.length == 16 + 4 * 16 + 16, "the header, two loads, the add, the halt and the terminator");
 	assert(bytes[16] == 0x06, "the constant loads its low half");
 	assert(bytes[32] == 0x07, "then its high half");
@@ -1927,7 +2012,7 @@ version(unittest) {
 		~ "_ : void = std.if(r, b, b)\n_ : void = std.if(c, b, b)\n_ : _ = std.halt()\n"), "the build opens");
 	assert(evaluate(build) == Outcome.built, "the program builds");
 	assert(build.emit.emittedLabels == 2, "only the runtime if places labels");
-	const bytes = doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]);
+	const bytes = doir.core.emission.contents(build.emission.sections[artifactsOf(build)[0].section]);
 	size_t labels = 0, branches = 0;
 	for (size_t at = 16; at + 16 <= bytes.length; at += 16) {
 		labels += bytes[at] == 0x01;
@@ -1967,7 +2052,7 @@ version(unittest) {
 			~ "pinned : compiler.assembler.register = 1\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, res, pinned)\n"
 			~ "_ : _ = std.halt()\n"), "recursive factorial opens");
 		assert(evaluate(build) == Outcome.built, "recursive factorial builds with saved registers");
-		auto loaded = mizu.portable_format.fromPortable(doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]));
+		auto loaded = mizu.portable_format.fromPortable(doir.core.emission.contents(build.emission.sections[artifactsOf(build)[0].section]));
 		assert(!loaded.isNull, "Mizu loads recursive binary");
 		scope(exit) fp.dynarray.free(loaded.get.program);
 		auto program = fp.dynarray.slice(loaded.get.program);
@@ -1990,7 +2075,7 @@ version(unittest) {
 		assert(evaluate(build) == Outcome.built, "specialized calls build (C-Specialize, C-RuntimeParam)");
 		assert(build.emit.emittedFunctions == 2, "two specializations: four and three lanes");
 		assert(build.emit.emittedCalls == 3, "across three calls");
-		auto loaded = mizu.portable_format.fromPortable(doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]));
+		auto loaded = mizu.portable_format.fromPortable(doir.core.emission.contents(build.emission.sections[artifactsOf(build)[0].section]));
 		assert(!loaded.isNull, "Mizu loads the binary");
 		scope(exit) fp.dynarray.free(loaded.get.program);
 		auto program = fp.dynarray.slice(loaded.get.program);
@@ -2018,7 +2103,7 @@ version(unittest) {
 		assert(!value.isNull, "the call has a value");
 		assert(value.get.bits == 40, "and counts to 40 on Mizu");
 		assert(build.comptime.runs == 1, "in one run");
-		foreach (ref section; fp.dynarray.slice(build.emission.sections)) assert(doir.emission.size(section) == 0 || fp.string.slice(section.name) == "stack", "its code is cut back out of the host's sections");
+		foreach (ref section; fp.dynarray.slice(build.emission.sections)) assert(doir.core.emission.size(section) == 0 || fp.string.slice(section.name) == "stack", "its code is cut back out of the host's sections");
 	}
 	{
 		Build build;
@@ -2192,7 +2277,7 @@ version(unittest) {
 			if (i == 0 || doir.core.evaluation.fileOf(build.semantics.evaluation, root) is null) continue;
 			cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, false))(build.semantics.evaluation, root);
 		}
-		auto profile = doir.emit.targetProfile(build.emit, target);
+		auto profile = doir.core.emit.targetProfile(build.emit.core, target);
 		assert(profile !is null, "target profile collected from mizu.doir");
 		fp.dynarray.clear(profile.ranges);
 		profile.built = false;
@@ -2207,7 +2292,7 @@ version(unittest) {
 		assert(alloc !is null, "allocation query returned a result");
 		assert(alloc.ok, "allocation succeeded");
 		assert(alloc.allocation.spillSlotCount > 0, "constrained pool spilled values to stack");
-		auto loaded = mizu.portable_format.fromPortable(doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]));
+		auto loaded = mizu.portable_format.fromPortable(doir.core.emission.contents(build.emission.sections[artifactsOf(build)[0].section]));
 		assert(!loaded.isNull, "Mizu loads spilled binary");
 		scope(exit) fp.dynarray.free(loaded.get.program);
 		auto program = fp.dynarray.slice(loaded.get.program);
@@ -2245,7 +2330,7 @@ version(unittest) {
 			~ "reg2 : compiler.assembler.register = 31\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, looped, reg2)\n"
 			~ "keep : std.numbers.u64 = std.integer.add(picked, looped)\n_ : _ = std.halt()\n"), "features build opens");
 		assert(evaluate(build) == Outcome.built, "features program builds cleanly");
-		auto loaded = mizu.portable_format.fromPortable(doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]));
+		auto loaded = mizu.portable_format.fromPortable(doir.core.emission.contents(build.emission.sections[artifactsOf(build)[0].section]));
 		assert(!loaded.isNull, "Mizu loads features binary");
 		scope(exit) fp.dynarray.free(loaded.get.program);
 		auto program = fp.dynarray.slice(loaded.get.program);
@@ -2367,7 +2452,7 @@ version(unittest) {
 		~ "_ : _ = std.halt()\n"), "slice5 program opens");
 	assert(evaluate(build) == Outcome.built, "slice5 program builds with writer floor queries");
 	assert(artifactsOf(build).length == 1, "one summary artifact emitted");
-	const bytes = doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]);
+	const bytes = doir.core.emission.contents(build.emission.sections[artifactsOf(build)[0].section]);
 	assert(bytes.length == 80 + 1 + 5, "10 u64 fields + 1 byte + \".text\"");
 	ulong readU64(size_t off) @nogc nothrow {
 		ulong word = 0;
@@ -2471,7 +2556,7 @@ version(unittest) {
 	assert(!folded.isNull, "sum_to folded at comptime");
 	assert(folded.get.bits == 15, "sum(0..5) == 15 on target-independent Mizu bridge");
 	assert(artifactsOf(build).length == 1, "looping write_object emitted one artifact");
-	const bytes = doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]);
+	const bytes = doir.core.emission.contents(build.emission.sections[artifactsOf(build)[0].section]);
 	assert(bytes.length == 2, "looping write_object doubled the 1-byte halt marker");
 	assert(bytes[0] == 0x5A, "first copied byte");
 	assert(bytes[1] == 0x5A, "second copied byte");
@@ -2500,7 +2585,7 @@ version(unittest) {
 		assert(open(build, Prelude.init, "slice7_x64.doir", fp.string.slice(fullSource.get)), "opens x64 test program");
 		assert(evaluate(build) == Outcome.built, "builds x64 test program cleanly");
 		assert(artifactsOf(build).length == 1, "emits one flat x64 image");
-		const bytes = doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]);
+		const bytes = doir.core.emission.contents(build.emission.sections[artifactsOf(build)[0].section]);
 		assert(bytes.length > 0, "emitted non-empty x64 machine code");
 		version(Posix) version(X86_64) {
 			static if (fp.pointer.executableMemorySupported) {
@@ -2646,7 +2731,7 @@ version(unittest) {
 		~ "wide : std.numbers.u64 = std.numbers.widen(ch)\n_ : std.numbers.u64 = std.return(wide)\n"), "opens hex test program");
 	assert(evaluate(build) == Outcome.built, "builds hex image cleanly");
 	assert(artifactsOf(build).length == 1, "emits one hex artifact");
-	const text = cast(const(char)[]) doir.emission.contents(build.emission.sections[artifactsOf(build)[0].section]);
+	const text = cast(const(char)[]) doir.core.emission.contents(build.emission.sections[artifactsOf(build)[0].section]);
 	assert(fp.string.startsWith(text, ":020000040001F9\n"), "starts with extended linear address 0x0001");
 	assert(fp.string.endsWith(text, ":00000001FF\n"), "ends with I32HEX EOF record");
 	assert(fp.string.contains(text, "486900"), "contains \"Hi\\0\" .rodata payload");
@@ -2659,7 +2744,7 @@ version(unittest) {
 		~ "val : std.pointer_sized = 42\nval_r : std.pointer_sized = std.comptime_to_runtime(val)\n_ : _ = std.return(val_r)\n"), "opens freestanding ELF test");
 	assert(evaluate(freeBuild) == Outcome.built, "builds freestanding ELF64 cleanly");
 	assert(artifactsOf(freeBuild).length == 1, "emits one freestanding ELF64 artifact");
-	const freeBytes = doir.emission.contents(freeBuild.emission.sections[artifactsOf(freeBuild)[0].section]);
+	const freeBytes = doir.core.emission.contents(freeBuild.emission.sections[artifactsOf(freeBuild)[0].section]);
 	assert(freeBytes.length > 64, "freestanding ELF64 holds an ELF header");
 	assert(fp.string.startsWith(cast(const(char)[]) freeBytes, "\x7fELF"), "freestanding ELF64 has ELF magic");
 	assert(freeBytes[4] == 2, "freestanding ELF64 class is ELFCLASS64");
@@ -2673,7 +2758,7 @@ version(unittest) {
 		~ "code_c : std.u8 = 7\ncode : std.u8 = std.comptime_to_runtime(code_c)\n_ : void = std.os.process.exit(code)\n"), "opens dynamic ELF test");
 	assert(evaluate(dynBuild) == Outcome.built, "builds dynamic ELF64 cleanly");
 	assert(artifactsOf(dynBuild).length == 1, "emits one dynamic ELF64 artifact");
-	const dynBytes = doir.emission.contents(dynBuild.emission.sections[artifactsOf(dynBuild)[0].section]);
+	const dynBytes = doir.core.emission.contents(dynBuild.emission.sections[artifactsOf(dynBuild)[0].section]);
 	assert(dynBytes.length > 64, "dynamic ELF64 holds an ELF header");
 	assert(fp.string.startsWith(cast(const(char)[]) dynBytes, "\x7fELF"), "dynamic ELF64 has ELF magic");
 	assert(fp.string.contains(cast(const(char)[]) dynBytes, "/lib64/ld-linux-x86-64.so.2"), "dynamic ELF64 embeds interpreter path");
@@ -3025,7 +3110,7 @@ version(unittest) {
 			~ "_ : _ = std.halt()\n"), "opens Mizu DSL program");
 		assert(evaluate(mizuBuild) == Outcome.built, "lowers and builds DSL program on Mizu");
 		assert(artifactsOf(mizuBuild).length == 1, "emits one Mizu artifact");
-		const bytes = doir.emission.contents(mizuBuild.emission.sections[artifactsOf(mizuBuild)[0].section]);
+		const bytes = doir.core.emission.contents(mizuBuild.emission.sections[artifactsOf(mizuBuild)[0].section]);
 		auto loaded = mizu.portable_format.fromPortable(bytes);
 		assert(!loaded.isNull, "Mizu binary loads cleanly");
 		scope(exit) fp.dynarray.free(loaded.get.program);
@@ -3119,7 +3204,7 @@ version(unittest) {
 			assert(cold.moduleCache.backendCacheHits == 0, "cold build has 0 backend cache hits");
 			assert(cold.moduleCache.stdCacheMisses == 1, "cold build populates _std/standard.bin.doir");
 			assert(artifactsOf(cold).length == 1, "cold build emits one ELF artifact");
-			assert(fp.dynarray.concatenate(coldElf, doir.emission.contents(cold.emission.sections[artifactsOf(cold)[0].section])), "copies cold ELF bytes");
+			assert(fp.dynarray.concatenate(coldElf, doir.core.emission.contents(cold.emission.sections[artifactsOf(cold)[0].section])), "copies cold ELF bytes");
 		}
 		{
 			Build warm;
@@ -3131,7 +3216,7 @@ version(unittest) {
 			assert(warm.moduleCache.stdCacheHits == 1, "warm build hits _std/standard.bin.doir");
 			assert(warm.moduleCache.stdCacheMisses == 0, "warm build has 0 std misses");
 			assert(artifactsOf(warm).length == 1, "warm build emits one ELF artifact");
-			const warmElf = doir.emission.contents(warm.emission.sections[artifactsOf(warm)[0].section]);
+			const warmElf = doir.core.emission.contents(warm.emission.sections[artifactsOf(warm)[0].section]);
 			assert(warmElf == fp.dynarray.slice(coldElf), "warm cached backend produces byte-for-byte identical ELF64");
 		}
 	}

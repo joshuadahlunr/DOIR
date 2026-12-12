@@ -197,6 +197,46 @@ OsTable comptimeOsTable(ComptimeOsContext* context) {
 	return table;
 }
 
+/// Bitmask controlling which `std.os.*` areas are enabled in a `sandboxedOsTable` (`OS-Unsupported`, `roadmap.md` Phase 13).
+enum OsPolicy : uint {
+	denyAll = 0u, /// Deny every `std.os.*` call.
+	allowHeap = 1u << 0, /// Permit `std.os.heap.*`.
+	allowTime = 1u << 1, /// Permit `std.os.time.*`.
+	allowFiles = 1u << 2, /// Permit `std.os.files.*`.
+	allowDirs = 1u << 3, /// Permit `std.os.directories.*`.
+	allowProcess = 1u << 4, /// Permit `std.os.process.*`.
+	allowMemory = 1u << 5, /// Permit `std.os.memory.*`.
+	allowThreads = 1u << 6, /// Permit `std.os.threads.*`.
+	sandboxed = allowHeap | allowTime, /// Default embedder sandbox: pure heap and clocks only.
+	live = 0x7Fu, /// Permit every `std.os.*` family on the live host OS.
+}
+
+/// Returns an `OsTable` filtered by `policyBits` (`OsPolicy`), routing every denied family to stubs that fail with `std.os.errors.unsupported` (`OS-Unsupported`).
+///
+/// Params:
+///   policyBits = Bitmask of `OsPolicy` flags (defaults to `OsPolicy.sandboxed`).
+///
+/// Returns: Policy-filtered `OsTable`.
+///
+/// Examples:
+/// ---
+/// auto table = sandboxedOsTable(OsPolicy.sandboxed);
+/// Instant now;
+/// assert(table.timeMonotonic(table.context, &now) == 0);
+/// assert(table.filesStandardOutput(table.context) < 0);
+/// ---
+OsTable sandboxedOsTable(uint policyBits = OsPolicy.sandboxed) {
+	OsTable table = hostOsTable();
+	if ((policyBits & OsPolicy.allowFiles) == 0) applyDeniedFiles(table);
+	if ((policyBits & OsPolicy.allowDirs) == 0) applyDeniedDirs(table);
+	if ((policyBits & OsPolicy.allowProcess) == 0) applyDeniedProcess(table);
+	if ((policyBits & OsPolicy.allowMemory) == 0) applyDeniedMemory(table);
+	if ((policyBits & OsPolicy.allowTime) == 0) applyDeniedTime(table);
+	if ((policyBits & OsPolicy.allowThreads) == 0) applyDeniedThreads(table);
+	if ((policyBits & OsPolicy.allowHeap) == 0) applyDeniedHeap(table);
+	return table;
+}
+
 /// Installs `table` as this thread's active `OsTable` for direct C-ABI `std.os.*` symbol calls and returns the previous active pointer (restore with `popOsTable`).
 ///
 /// Params:
@@ -296,6 +336,116 @@ bool callOsSymbol(OsTable* table, const(char)[] symbolName, const(ulong)[] argum
 	return callThreadsHeapSymbol(active, symbolName, arguments, result);
 }
 
+
+private void applyDeniedFiles(ref OsTable table) {
+	table.filesStandardInput = &denyRet0;
+	table.filesStandardOutput = &denyRet0;
+	table.filesStandardError = &denyRet0;
+	table.filesOpen = &denyFilesOpen;
+	table.filesClose = &denyRet1;
+	table.filesRead = &denyFilesRead;
+	table.filesWrite = &denyFilesWrite;
+	table.filesSeek = &denyFilesSeek;
+	table.filesRemove = &denyStr1;
+	table.filesRename = &denyStr2;
+}
+
+private void applyDeniedDirs(ref OsTable table) {
+	table.directoriesCreate = &denyDirCreate;
+	table.directoriesRemove = &denyStr1;
+	table.directoriesOpen = &denyStr1;
+	table.directoriesNext = &denyFilesRead;
+	table.directoriesClose = &denyRet1;
+	table.directoriesCurrent = &denyBuf2;
+	table.directoriesChange = &denyStr1;
+}
+
+private void applyDeniedProcess(ref OsTable table) {
+	table.processExit = &denyProcessExit;
+	table.processArgumentCount = &denyZero;
+	table.processArgument = &denyProcessArg;
+	table.processEnvironment = &denyProcessEnv;
+}
+
+private void applyDeniedMemory(ref OsTable table) {
+	table.memoryPageSize = &denyZero;
+	table.memoryMap = &denyPtr2;
+	table.memoryUnmap = &denyUnmap;
+	table.memoryProtect = &denyProtect;
+}
+
+private void applyDeniedTime(ref OsTable table) {
+	table.timeMonotonic = &denyInstant;
+	table.timeWallClock = &denyInstant;
+	table.timeSleep = &denySleep;
+}
+
+private void applyDeniedThreads(ref OsTable table) {
+	table.threadsStart = &denyThreadsStart;
+	table.threadsJoin = &denyRet1;
+	table.threadsYield = &denyRet0;
+	table.threadsCreateLock = &denyPtr0;
+	table.threadsFreeLock = &denyVoidPtr1;
+	table.threadsAcquire = &denyVoidPtr1;
+	table.threadsRelease = &denyVoidPtr1;
+	table.threadsCreateCondition = &denyPtr0;
+	table.threadsFreeCondition = &denyVoidPtr1;
+	table.threadsWait = &denyVoidPtr2;
+	table.threadsWakeOne = &denyVoidPtr1;
+	table.threadsWakeAll = &denyVoidPtr1;
+}
+
+private void applyDeniedHeap(ref OsTable table) {
+	table.heapAllocate = &denyPtr2;
+	table.heapReallocate = &denyHeapRealloc;
+	table.heapFree = &denyVoidPtr1;
+}
+
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ptrdiff_t denyRet0(void*) { return fail(fp.os.OsError.unsupported); }
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ptrdiff_t denyRet1(void*, ptrdiff_t) { return fail(fp.os.OsError.unsupported); }
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ptrdiff_t denyStr1(void*, const(char)*) { return fail(fp.os.OsError.unsupported); }
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ptrdiff_t denyStr2(void*, const(char)*, const(char)*) { return fail(fp.os.OsError.unsupported); }
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ptrdiff_t denyFilesOpen(void*, const(char)*, size_t, size_t) { return fail(fp.os.OsError.unsupported); }
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ptrdiff_t denyFilesRead(void*, ptrdiff_t, ubyte*, size_t) { return fail(fp.os.OsError.unsupported); }
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ptrdiff_t denyFilesWrite(void*, ptrdiff_t, const(ubyte)*, size_t) { return fail(fp.os.OsError.unsupported); }
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ptrdiff_t denyFilesSeek(void*, ptrdiff_t, ptrdiff_t, size_t) { return fail(fp.os.OsError.unsupported); }
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ptrdiff_t denyDirCreate(void*, const(char)*, size_t) { return fail(fp.os.OsError.unsupported); }
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ptrdiff_t denyBuf2(void*, ubyte*, size_t) { return fail(fp.os.OsError.unsupported); }
+private extern(C) void denyProcessExit(void*, ubyte) {}
+// wrapper: OsTable sandboxed denial stub
+private extern(C) size_t denyZero(void*) { return 0; }
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ptrdiff_t denyProcessArg(void*, size_t, ubyte*, size_t) { return fail(fp.os.OsError.unsupported); }
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ptrdiff_t denyProcessEnv(void*, const(char)*, ubyte*, size_t) { return fail(fp.os.OsError.unsupported); }
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ubyte* denyPtr0(void*) { return null; }
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ubyte* denyPtr2(void*, size_t, size_t) { return null; }
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ptrdiff_t denyUnmap(void*, ubyte*, size_t) { return fail(fp.os.OsError.unsupported); }
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ptrdiff_t denyProtect(void*, ubyte*, size_t, size_t) { return fail(fp.os.OsError.unsupported); }
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ptrdiff_t denyInstant(void*, Instant*) { return fail(fp.os.OsError.unsupported); }
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ptrdiff_t denySleep(void*, size_t, size_t) { return fail(fp.os.OsError.unsupported); }
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ptrdiff_t denyThreadsStart(void*, ubyte*, ubyte*) { return fail(fp.os.OsError.unsupported); }
+private extern(C) void denyVoidPtr1(void*, ubyte*) {}
+private extern(C) void denyVoidPtr2(void*, ubyte*, ubyte*) {}
+// wrapper: OsTable sandboxed denial stub
+private extern(C) ubyte* denyHeapRealloc(void*, ubyte*, size_t, size_t) { return null; }
 
 // --- thread-local state and handle tables ------------------------------------
 
@@ -1051,4 +1201,23 @@ private bool callThreadsHeapSymbol(OsTable* table, const(char)[] name, const(ulo
 		assert(table.threadsJoin(table.context, threadHandle) == 0, "threads.join waits cleanly");
 		assert(sharedData.value == 42, "worker thread wrote expected value");
 	}
+}
+
+@system unittest {
+	// Sandboxed OsTable permits heap and time while denying files, dirs, process, memory, and threads.
+	auto sandbox = sandboxedOsTable(OsPolicy.sandboxed);
+	Instant now;
+	assert(sandbox.timeMonotonic(sandbox.context, &now) == 0, "sandboxed time.monotonic allowed");
+	ubyte* mem = sandbox.heapAllocate(sandbox.context, 32, 8);
+	assert(mem !is null, "sandboxed heap.allocate allowed");
+	sandbox.heapFree(sandbox.context, mem);
+	assert(sandbox.filesStandardOutput(sandbox.context) == fail(fp.os.OsError.unsupported), "sandboxed files denied");
+	assert(sandbox.directoriesOpen(sandbox.context, ".") == fail(fp.os.OsError.unsupported), "sandboxed dirs denied");
+	assert(sandbox.processEnvironment(sandbox.context, "PATH", null, 0) == fail(fp.os.OsError.unsupported), "sandboxed process denied");
+	assert(sandbox.memoryPageSize(sandbox.context) == 0, "sandboxed memory denied");
+	assert(sandbox.threadsYield(sandbox.context) == fail(fp.os.OsError.unsupported), "sandboxed threads denied");
+
+	auto denied = sandboxedOsTable(OsPolicy.denyAll);
+	assert(denied.timeMonotonic(denied.context, &now) == fail(fp.os.OsError.unsupported), "denyAll denies time");
+	assert(denied.heapAllocate(denied.context, 16, 8) is null, "denyAll denies heap");
 }

@@ -11,7 +11,7 @@
 /// assert(fp.dynarray.size(emission.sections) == 0);
 /// assert(validateInvariants(emission));
 /// ---
-module doir.emission;
+module doir.core.emission;
 
 static import diagnose;
 static import doir.core.components.ast;

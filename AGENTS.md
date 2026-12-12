@@ -43,6 +43,8 @@ Three reference codebases guide implementation (`rustc-architecture.md` summariz
 | Mizu instruction table | `dub build --config=gen-mizu --compiler=ldc2 && bin/gen-mizu --check machines/mizu.instructions.doir` (write it without `--check` after Mizu changes) |
 | Mizu programs | `uv run tests/mizu_run.py` (build `bin/doir` first; runs on MizuRunner, `$MIZU_RUNNER` or `mizu` on `PATH`, else skipped) |
 | Native x86-64 programs | `uv run tests/native_run.py` (build `bin/doir` first) |
+| Full JIT C99 embedding (`libdoir`) | `python3 tests/embed_full_test.py` |
+| 3-JIT release benchmark | `python3 tests/bench_three_jits.py` |
 | Comptime `H-Det` differential | `uv run tests/hdet_diff.py` (build `bin/doir` and `core/bin/doir-core` first) |
 | Editing simulation | `dub build --config=simulate --build=unittest --compiler=ldc2 && bin/doir-simulate [--seed S] [--seeds K] [--steps N] [--trace] [file.doir...]` |
 | Coverage | `python3 tools/coverage.py` |
@@ -52,7 +54,7 @@ Keep the command line minimal: build configuration belongs in DOIR source, and o
 `source/doir/build.d` is a build (`roadmap.md` Phases 6, 7 and 11): the builtin block, the backends file, `standard.doir` and the file the build is for, read from the checkout above `bin/`, evaluated by DOIRcore under the full profile, one `doir.semantics.Evaluate` query per declaration, with the bodyless `compiler` builtins folded through its `builtinHook`.
 `source/doir/module_cache.d` manages the opt-in `--module-root` mirrored `.bin.doir` cache (including `_std/standard.bin.doir` and `_external/<hash>-<stem>.bin.doir`) with header-only staleness checks and early cutoff on exported `interfaceHash`; `source/doir/modules.d` compiles unified library `.bin.doir` bundles (`--strict-portable`, `--bundle-deps`) and dispatches `--humanize`.
 `source/doir/semantics.d` runs the core inside the query engine: its read log becomes `Reads`, its writes `Outputs`, and `freezeLevel`/`unfreeze` are `freeze_level` (`L-Freeze`).
-`source/doir/tower.d` reads the build's tower from source before evaluation (`L-Scan`), and `source/doir/emission.d` folds the output builtins.
+`source/doir/tower.d` reads the build's tower from source before evaluation (`L-Scan`), `doir.core.emission` folds the output builtins, and `source/doir/capi.d` + `include/doir.h` expose **Full JIT** (`libdoir.{a,so}` via `tools/build_capi.py`) extending `libdoir_core`'s `doir_context_t*` with incremental edits/re-JIT, custom P-Full towers, and `compiler.jit_backend(level)` overrides.
 `source/doir/lowering.d` lowers the program's `Runtime` lines for the host target once the build evaluates (`L-Entry`, `L-Lower`): it runs the passes the host's edge onto builtin names, inlining each callee's body (the backend's, for a std primitive), folding comptime lines through the core and splicing blocks, emitting functions that survive inlining through `compiler_impl`, registers naive until Phase 9; `doir.build.LowerProgram` runs it as a query that retires the program's declarations (`L-Erase`), and the host's `compiler_impl.write_object` then writes the binary.
 `source/doir/comptime.d` delegates comptime execution to `doir.core.comptime` (Phase 10), running non-foldable comptime functions on native `x64` JIT by default on x86-64 with Mizu as portable fallback and differential twin (`--comptime-host=jit|mizu`, `--comptime-timeout`, `H-Det`).
 DOIR's debug and unittest builds are optimized, since Mizu's dispatch needs tail calls; an unoptimized one overflows the native stack on a long comptime loop.

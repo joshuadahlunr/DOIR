@@ -1,5 +1,5 @@
 /// Full-path DOIR-backend native x86-64 JIT and comptime execution engine (`roadmap.md` Phase 12, `C-Interpret`, `H-Det`, `L-Lower`).
-/// Compiles lowered comptime functions through the real DOIR compiler pipeline (`machines/x86_64.doir` + `os/os.comptime.doir` + `formats/format.jit.doir`, or any user `compiler.jit_backend(level)` override) via `doir.emit.emitStandaloneFunction`, `doir.emission.placeSections`, and `doir.jit_loader.loadImage` into strictly W^X-sealed memory.
+/// Compiles lowered comptime functions through the real DOIR compiler pipeline (`machines/x86_64.doir` + `os/os.comptime.doir` + `formats/format.jit.doir`, or any user `compiler.jit_backend(level)` override) via `doir.core.emit.emitStandaloneFunction`, `doir.core.emission.placeSections`, and `doir.core.jit_loader.loadImage` into strictly W^X-sealed memory.
 /// Routes checked `ComptimeMemory` operations, `N-Undefined` arithmetic traps, `N-Overflow` predicates, cooperative `IL-Steps` deadline polls, `DG-Assert`, `HostServices`, and `std.os.*` hooks through register-preserving W^X runtime stubs with zero RWX mappings.
 ///
 /// Examples:
@@ -8,18 +8,21 @@
 /// assert(doir.core.jit.isValidEngine(nativeEngine()));
 /// assert(nativeEngine().name == "x64");
 /// ---
-module doir.jit_native;
+module doir.core.jit_native;
 
 static import bc.thread;
 static import doir.core.components.ast;
 static import doir.core.components.lowering;
 static import doir.core.components.semantics;
 static import doir.core.components.types;
+static import doir.core.emission;
+static import doir.core.emit;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
 static import doir.core.host_names;
 static import doir.core.jit;
+static import doir.core.jit_loader;
 static import doir.core.lowering;
 static import doir.core.modules;
 static import doir.core.parse;
@@ -35,11 +38,6 @@ static import doir.core.std.numbers;
 static import doir.core.std.os;
 static import doir.core.strings;
 static import doir.core.types;
-static import doir.emission;
-static import doir.emit;
-static import doir.jit_loader;
-static import doir.lowering;
-static import doir.module_cache;
 static import ecrs.context;
 static import ecrs.registry;
 static import fp.dynarray;
@@ -154,13 +152,51 @@ bool isMizuTarget(ref const doir.core.evaluation.Evaluation evaluation, ecrs.reg
 	return false;
 }
 
-/// Ensures `targetRoot` points to the evaluated `x64_comptime_jit` namespace inside `evaluation.store`, loading and caching `reference/backends.comptime_x64.doir` once per process (and on disk in `_backends/` when `moduleCache` is enabled).
+/// Optional on-disk `.bin.doir` backend cache callbacks supplied by full `DOIR` (`doir.module_cache`) without introducing a layering dependency from `DOIRcore` upward.
+struct BackendDiskCache {
+	void* context = null; /// Opaque cache state forwarded to `check` and `save`.
+	bool function(void* context, const(char)[] backendPath, const(char)[] primaryText, ulong hash, doir.core.evaluation.ReadFile reader, ref fp.dynarray.DynamicArray!ubyte outBytes) @nogc nothrow check = null; /// Loads a fresh cached `.bin.doir` backend snapshot into `outBytes`, returning true on cache hit.
+	void function(void* context, ref doir.core.evaluation.Evaluation evaluation, ref doir.core.emission.Emission emission, ecrs.registry.EntityId targetRoot, const(char)[] backendPath, const(char)[] primaryText, ulong hash) @nogc nothrow save = null; /// Persists a newly compiled backend snapshot to disk.
+}
+
+/// Loads a precompiled `x64_comptime_jit` `.bin.doir` backend snapshot directly from memory bytes into `evaluation.store` (`roadmap.md` Phase 13).
+///
+/// Params:
+///   evaluation = Active evaluation (must hold `compiler.doir` at its bottom level).
+///   backendBytes = Precompiled `.bin.doir` bytes produced from `reference/backends.comptime_x64.doir`.
+///   virtualPath = Virtual path label attached to the loaded backend module.
+///   targetRoot = Input/output target namespace entity (`x64_comptime_jit`).
+///
+/// Returns: True when `targetRoot` is ready for native JIT emission.
+///
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// ecrs.registry.EntityId target = ecrs.registry.invalidEntity;
+/// assert(!loadComptimeTargetFromBytes(evaluation, null, "backend.bin.doir", target));
+/// ---
+bool loadComptimeTargetFromBytes(ref doir.core.evaluation.Evaluation evaluation, const(ubyte)[] backendBytes, const(char)[] virtualPath, ref ecrs.registry.EntityId targetRoot) @trusted {
+	if (evaluation.store is null || evaluation.strings is null || evaluation.positions is null || backendBytes.length == 0)
+		return false;
+	if (targetRoot != ecrs.registry.invalidEntity && ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, targetRoot))
+		return true;
+	if (fp.dynarray.size(evaluation.levels) == 0) return false;
+	return spliceComptimeTargetBytes(evaluation, backendBytes, virtualPath, targetRoot);
+}
+
+/// Ensures `targetRoot` points to the evaluated `x64_comptime_jit` namespace inside `evaluation.store`, loading and caching `reference/backends.comptime_x64.doir` once per process (and on disk when `diskCache` is supplied).
 /// Splices the cached backend outside `evaluation.levels` with `writes = null` so user resolution and incremental query logs remain untouched.
 ///
 /// Params:
 ///   evaluation = Active build evaluation (must hold `compiler.doir` at its bottom level).
 ///   preludeDir = Directory holding `reference/backends.comptime_x64.doir` (empty string for current checkout root).
-///   moduleCache = Optional on-disk `.bin.doir` module cache, or null.
+///   diskCache = Optional on-disk `.bin.doir` backend cache callbacks, or null.
 ///   targetRoot = Input/output cached target namespace entity (reused immediately if already valid).
 ///
 /// Returns: True when `targetRoot` is ready for native JIT emission, false on unreadable files or refusal.
@@ -177,7 +213,7 @@ bool isMizuTarget(ref const doir.core.evaluation.Evaluation evaluation, ecrs.reg
 /// ecrs.registry.EntityId target = ecrs.context.invalidEntity;
 /// assert(!ensureDefaultComptimeTarget(evaluation, "/definitely/nonexistent/", null, target));
 /// ---
-bool ensureDefaultComptimeTarget(ref doir.core.evaluation.Evaluation evaluation, const(char)[] preludeDir, doir.module_cache.ModuleCache* moduleCache, ref ecrs.registry.EntityId targetRoot) @trusted {
+bool ensureDefaultComptimeTarget(ref doir.core.evaluation.Evaluation evaluation, const(char)[] preludeDir, const(BackendDiskCache)* diskCache, ref ecrs.registry.EntityId targetRoot) @trusted {
 	if (evaluation.store is null || evaluation.strings is null || evaluation.positions is null) return false;
 	if (targetRoot != ecrs.registry.invalidEntity && ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, targetRoot))
 		return true;
@@ -187,9 +223,44 @@ bool ensureDefaultComptimeTarget(ref doir.core.evaluation.Evaluation evaluation,
 	if (path.isNull) return false;
 	scope(exit) fp.string.free(path);
 
-	const cached = obtainDefaultBackendBytes(fp.string.slice(path), moduleCache);
+	const cached = obtainDefaultBackendBytes(evaluation, preludeDir, fp.string.slice(path), diskCache);
 	if (cached.length == 0) return false;
+	return spliceComptimeTargetBytes(evaluation, cached, fp.string.slice(path), targetRoot);
+}
 
+/// Copies the compiled `.bin.doir` snapshot for `reference/backends.comptime_x64.doir` into `output` so embedders can persist it for warm zero-parse Core JIT startup (`roadmap.md` Phase 13).
+///
+/// Params:
+///   evaluation = Active evaluation holding `compiler.doir` at its bottom level.
+///   preludeDir = Directory holding `reference/backends.comptime_x64.doir`.
+///   diskCache = Optional on-disk `.bin.doir` backend cache callbacks, or null.
+///   output = Receives a copy of the `.bin.doir` bytes.
+///
+/// Returns: True on success, false if unreadable or allocation fails.
+///
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import fp.dynarray;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// fp.dynarray.DynamicArray!ubyte bytes;
+/// assert(!exportDefaultBackendBytes(evaluation, "/nonexistent/", null, bytes));
+/// ---
+bool exportDefaultBackendBytes(ref const doir.core.evaluation.Evaluation evaluation, const(char)[] preludeDir, const(BackendDiskCache)* diskCache, ref fp.dynarray.DynamicArray!ubyte output) @trusted {
+	if (evaluation.store is null || evaluation.strings is null || evaluation.positions is null) return false;
+	auto path = joinPreludePath(preludeDir, "reference/backends.comptime_x64.doir");
+	if (path.isNull) return false;
+	scope(exit) fp.string.free(path);
+	const cached = obtainDefaultBackendBytes(evaluation, preludeDir, fp.string.slice(path), diskCache);
+	if (cached.length == 0) return false;
+	return fp.dynarray.concatenate(output, cached);
+}
+
+private bool spliceComptimeTargetBytes(ref doir.core.evaluation.Evaluation evaluation, const(ubyte)[] payload, const(char)[] virtualPath, ref ecrs.registry.EntityId targetRoot) @trusted {
 	doir.core.evaluation.WriteLog* savedWrites = null;
 	std.algorithm.mutation.swap(savedWrites, evaluation.writes);
 	immutable savedCreateHook = evaluation.createHook;
@@ -203,7 +274,7 @@ bool ensureDefaultComptimeTarget(ref doir.core.evaluation.Evaluation evaluation,
 		evaluation.pendingReason = savedReason;
 	}
 
-	immutable loadedRoot = doir.core.modules.loadModuleInterface(evaluation, ecrs.registry.invalidEntity, cached, fp.string.slice(path), 0, doir.core.modules.TargetCheck.ignore);
+	immutable loadedRoot = doir.core.modules.loadModuleInterface(evaluation, ecrs.registry.invalidEntity, payload, virtualPath, 0, doir.core.modules.TargetCheck.ignore);
 	if (loadedRoot == ecrs.registry.invalidEntity) return false;
 	targetRoot = findNamedChild(evaluation, loadedRoot, "x64_comptime_jit");
 	return targetRoot != ecrs.registry.invalidEntity;
@@ -211,8 +282,6 @@ bool ensureDefaultComptimeTarget(ref doir.core.evaluation.Evaluation evaluation,
 
 
 // --- process-static backend `.bin.doir` cache --------------------------------
-
-private enum string compilerPreludeText = import("compiler.doir");
 
 private struct ProcessBackendCache {
 	fp.string.String path;
@@ -222,29 +291,40 @@ private struct ProcessBackendCache {
 
 private __gshared ProcessBackendCache processCache;
 
-private const(ubyte)[] obtainDefaultBackendBytes(const(char)[] backendPath, doir.module_cache.ModuleCache* moduleCache) @trusted {
-	auto text = fp.io.readFile(backendPath);
+private const(char)[] findCompilerText(ref const doir.core.evaluation.Evaluation evaluation, const(char)[] preludeDir, ref fp.string.String ownedFallback) @trusted {
+	const levels = fp.dynarray.slice(evaluation.levels);
+	if (levels.length != 0) {
+		immutable builtinRoot = levels[$ - 1];
+		foreach (ref file; fp.dynarray.slice(evaluation.files))
+			if (file.root == builtinRoot && fp.string.size(file.text) != 0)
+				return fp.string.slice(file.text);
+	}
+	auto compPath = joinPreludePath(preludeDir, "reference/compiler.doir");
+	if (compPath.isNull) return null;
+	scope(exit) fp.string.free(compPath);
+	auto loaded = doir.core.evaluation.readSourceFile(evaluation, fp.string.slice(compPath));
+	if (loaded.isNull) return null;
+	ownedFallback = loaded.get;
+	loaded = typeof(loaded).init;
+	return fp.string.slice(ownedFallback);
+}
+
+private const(ubyte)[] obtainDefaultBackendBytes(ref const doir.core.evaluation.Evaluation evaluation, const(char)[] preludeDir, const(char)[] backendPath, const(BackendDiskCache)* diskCache) @trusted {
+	auto text = doir.core.evaluation.readSourceFile(evaluation, backendPath);
 	if (text.isNull) return null;
 	scope(exit) fp.string.free(text.get);
+	fp.string.String ownedCompiler;
+	scope(exit) fp.string.free(ownedCompiler);
+	const compilerText = findCompilerText(evaluation, preludeDir, ownedCompiler);
+	if (compilerText.length == 0) return null;
 	const primaryText = fp.string.slice(text.get);
-	immutable hash = doir.core.modules.hashText(primaryText) ^ doir.core.modules.hashText(compilerPreludeText);
+	immutable hash = doir.core.modules.hashText(primaryText) ^ doir.core.modules.hashText(compilerText);
 	if (fp.dynarray.size(processCache.bytes) != 0 && processCache.sourceHash == hash && fp.string.slice(processCache.path) == backendPath)
 		return fp.dynarray.slice(processCache.bytes);
 
-	immutable savedHits = moduleCache !is null ? moduleCache.backendCacheHits : 0;
-	immutable savedMisses = moduleCache !is null ? moduleCache.backendCacheMisses : 0;
-	scope(exit) {
-		if (moduleCache !is null) {
-			moduleCache.backendCacheHits = savedHits;
-			moduleCache.backendCacheMisses = savedMisses;
-		}
-	}
-
 	fp.dynarray.DynamicArray!ubyte diskBytes;
-	doir.module_cache.BackendCacheMeta diskMeta;
-	scope(exit) doir.module_cache.free(diskMeta);
-	if (moduleCache !is null && doir.module_cache.isEnabled(*moduleCache)
-		&& doir.module_cache.checkBackendCache(*moduleCache, backendPath, primaryText, hash, &readHostFile, diskBytes, diskMeta)) {
+	if (diskCache !is null && diskCache.check !is null
+		&& diskCache.check(cast(void*) diskCache.context, backendPath, primaryText, hash, evaluation.readFile, diskBytes)) {
 		storeProcessCache(backendPath, hash, fp.dynarray.slice(diskBytes));
 		fp.dynarray.free(diskBytes);
 		return fp.dynarray.slice(processCache.bytes);
@@ -253,7 +333,7 @@ private const(ubyte)[] obtainDefaultBackendBytes(const(char)[] backendPath, doir
 
 	fp.dynarray.DynamicArray!ubyte built;
 	scope(exit) fp.dynarray.free(built);
-	if (!compileDefaultBackendToBytes(backendPath, primaryText, hash, moduleCache, built))
+	if (!compileDefaultBackendToBytes(evaluation, backendPath, primaryText, compilerText, hash, diskCache, built))
 		return null;
 	storeProcessCache(backendPath, hash, fp.dynarray.slice(built));
 	return fp.dynarray.slice(processCache.bytes);
@@ -269,11 +349,6 @@ private void storeProcessCache(const(char)[] backendPath, ulong hash, const(ubyt
 	processCache.sourceHash = hash;
 }
 
-// wrapper: `checkBackendCache` file-reader callback signature
-private std.typecons.Nullable!(fp.string.String) readHostFile(const(char)[] path) {
-	return fp.io.readFile(path);
-}
-
 private bool addTextFile(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId root, const(char)[] path, const(char)[] text) {
 	auto cloned = fp.string.clone(text);
 	if (cloned.isNull) return false;
@@ -284,7 +359,7 @@ private bool addTextFile(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	return true;
 }
 
-private bool compileDefaultBackendToBytes(const(char)[] backendPath, const(char)[] primaryText, ulong hash, doir.module_cache.ModuleCache* moduleCache, ref fp.dynarray.DynamicArray!ubyte output) @trusted {
+private bool compileDefaultBackendToBytes(ref const doir.core.evaluation.Evaluation sourceEval, const(char)[] backendPath, const(char)[] primaryText, const(char)[] compilerText, ulong hash, const(BackendDiskCache)* diskCache, ref fp.dynarray.DynamicArray!ubyte output) @trusted {
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
 	doir.core.strings.Strings strings;
@@ -294,16 +369,19 @@ private bool compileDefaultBackendToBytes(const(char)[] backendPath, const(char)
 	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
 	scope(exit) doir.core.evaluation.free(evaluation);
 	evaluation.profile = doir.core.profile.Profile.full;
+	evaluation.readFile = sourceEval.readFile;
+	evaluation.readFileHook = sourceEval.readFileHook;
+	evaluation.readFileContext = cast(void*) sourceEval.readFileContext;
 
-	doir.emission.Emission tempEmission;
-	scope(exit) doir.emission.free(tempEmission);
+	doir.core.emission.Emission tempEmission;
+	scope(exit) doir.core.emission.free(tempEmission);
 	evaluation.builtinHook = &backendBuildFold;
 	evaluation.builtinContext = &tempEmission;
 
-	auto builtinParsed = doir.core.parse.parse(store, strings, positions, compilerPreludeText);
+	auto builtinParsed = doir.core.parse.parse(store, strings, positions, compilerText);
 	auto backendParsed = doir.core.parse.parse(store, strings, positions, primaryText);
 	if (builtinParsed.isNull || backendParsed.isNull) return false;
-	if (!addTextFile(evaluation, builtinParsed.get.root, "reference/compiler.doir", compilerPreludeText)
+	if (!addTextFile(evaluation, builtinParsed.get.root, "reference/compiler.doir", compilerText)
 		|| !addTextFile(evaluation, backendParsed.get.root, backendPath, primaryText))
 		return false;
 	if (!doir.core.evaluation.addLevel(evaluation, backendParsed.get.root)
@@ -341,17 +419,14 @@ private bool compileDefaultBackendToBytes(const(char)[] backendPath, const(char)
 	auto written = writtenOpt.get;
 	scope(exit) doir.core.modules.free(written);
 	if (!fp.dynarray.concatenate(output, fp.dynarray.slice(written.bytes))) return false;
-	if (moduleCache !is null && doir.module_cache.isEnabled(*moduleCache)) {
-		doir.emit.EmitState tempEmitState;
-		scope(exit) doir.emit.free(tempEmitState);
-		cast(void) doir.module_cache.saveBackendCache(*moduleCache, evaluation, tempEmission, tempEmitState, backendParsed.get.root, backendPath, primaryText, hash);
-	}
+	if (diskCache !is null && diskCache.save !is null)
+		diskCache.save(cast(void*) diskCache.context, evaluation, tempEmission, backendParsed.get.root, backendPath, primaryText, hash);
 	return true;
 }
 
 private extern(C) doir.core.host.HookResult backendBuildFold(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId prototype, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
 	auto evaluation = cast(doir.core.evaluation.Evaluation*) host;
-	auto emission = cast(doir.emission.Emission*) evaluation.builtinContext;
+	auto emission = cast(doir.core.emission.Emission*) evaluation.builtinContext;
 	const given = count == 0 ? null : arguments[0 .. count];
 	char[128] pathBuf;
 	const path = doir.core.profile.builtinPath(*evaluation, prototype, pathBuf);
@@ -375,7 +450,7 @@ private extern(C) doir.core.host.HookResult backendBuildFold(void* host, ecrs.re
 		*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 0, doir.core.components.semantics.ComptimeKind.integer);
 		return doir.core.host.HookResult.done;
 	}
-	return doir.emission.foldWith(*evaluation, *emission, call, prototype, given, result);
+	return doir.core.emission.foldWith(*evaluation, *emission, call, prototype, given, result);
 }
 
 private fp.string.String joinPreludePath(const(char)[] preludeDir, const(char)[] relative) {
@@ -433,8 +508,10 @@ private struct StubSlab {
 	void* ctEnterFrame = null;
 	void* ctExitFrame = null;
 	void* lazyHelper = null;
+	void* guardedHelper = null;
 	void* slotStubsBase = null;
 	void* lazyThunksBase = null;
+	void* guardedEntriesBase = null;
 }
 
 private void freeSlab(ref StubSlab slab) @trusted {
@@ -670,18 +747,43 @@ private void emitLazyHelperStub(ref ByteBuf buffer, ulong runtimeAddr, ulong com
 	putBytes(buffer, 0x41, 0xFF, 0xE3); // jmp r11
 }
 
+private void emitGuardedEntryHelper(ref ByteBuf buffer, ulong runtimeAddr, ulong handlerAddr) {
+	putBytes(buffer, 0x55, 0x48, 0x89, 0xE5); // push rbp; mov rbp, rsp
+	putBytes(buffer, 0x48, 0x81, 0xEC); // sub rsp, 128 (stays 16-byte aligned)
+	putU32(buffer, 128);
+	putBytes(buffer, 0x48, 0x89, 0x7D, 0xD0); // mov [rbp-48], rdi
+	putBytes(buffer, 0x48, 0x89, 0x75, 0xD8); // mov [rbp-40], rsi
+	putBytes(buffer, 0x48, 0x89, 0x55, 0xE0); // mov [rbp-32], rdx
+	putBytes(buffer, 0x48, 0x89, 0x4D, 0xE8); // mov [rbp-24], rcx
+	putBytes(buffer, 0x4C, 0x89, 0x45, 0xF0); // mov [rbp-16], r8
+	putBytes(buffer, 0x4C, 0x89, 0x4D, 0xF8); // mov [rbp-8], r9
+	foreach (k; 0 .. 8)
+		putBytes(buffer, 0xF2, 0x0F, 0x11, cast(ubyte) (0x45 | (k << 3)), cast(ubyte) (-112 + k * 8));
+	emitMovAbs64(buffer, 7, runtimeAddr); // rdi = runtime
+	putBytes(buffer, 0x4C, 0x89, 0xDE); // mov rsi, r11 (slot)
+	putBytes(buffer, 0x48, 0x8D, 0x55, 0xD0); // lea rdx, [rbp-48] (gprArgs)
+	putBytes(buffer, 0x48, 0x8D, 0x4D, 0x90); // lea rcx, [rbp-112] (xmmArgs)
+	putBytes(buffer, 0x4C, 0x8D, 0x45, 0x10); // lea r8, [rbp+16] (callerStackArgs)
+	putBytes(buffer, 0x4C, 0x8D, 0x4D, 0x88); // lea r9, [rbp-120] (&outXmm0)
+	emitMovAbs64(buffer, 0, handlerAddr); // rax = &doirNativeGuardedCall
+	putBytes(buffer, 0xFF, 0xD0); // call rax
+	putBytes(buffer, 0xF2, 0x0F, 0x10, 0x45, 0x88); // movsd xmm0, [rbp-120]
+	putBytes(buffer, 0xC9, 0xC3); // leave; ret
+}
+
 private bool buildStubSlab(ref StubSlab slab, void* runtimePtr, ulong* pollCounterPtr, void** slotJumpTablePtr) @trusted {
 	static if (!supported) {
 		return false;
 	} else {
-		enum size_t slabRequestBytes = 32_768;
+		enum size_t slabRequestBytes = 49_152;
 		slab.base = fp.pointer.allocatePages(slabRequestBytes, slab.mappedBytes);
 		if (slab.base is null) return false;
 		ByteBuf buffer = ByteBuf(cast(ubyte*) slab.base, 0, slab.mappedBytes, false);
 
 		immutable rtAddr = cast(ulong) cast(size_t) runtimePtr;
-		immutable lazyHelperOffset = emitCoreRuntimeStubs(buffer, slab, rtAddr, cast(ulong) cast(size_t) pollCounterPtr);
-		emitSlotJumpStubs(buffer, slab, slotJumpTablePtr, lazyHelperOffset);
+		size_t guardedHelperOffset = 0;
+		immutable lazyHelperOffset = emitCoreRuntimeStubs(buffer, slab, rtAddr, cast(ulong) cast(size_t) pollCounterPtr, guardedHelperOffset);
+		emitSlotJumpStubs(buffer, slab, slotJumpTablePtr, lazyHelperOffset, guardedHelperOffset);
 		if (buffer.overflow || !fp.pointer.protectPagesExecutable(slab.base, slab.mappedBytes)) {
 			freeSlab(slab);
 			return false;
@@ -690,7 +792,7 @@ private bool buildStubSlab(ref StubSlab slab, void* runtimePtr, ulong* pollCount
 	}
 }
 
-private size_t emitCoreRuntimeStubs(ref ByteBuf buffer, ref StubSlab slab, ulong rtAddr, ulong counterAddr) @trusted {
+private size_t emitCoreRuntimeStubs(ref ByteBuf buffer, ref StubSlab slab, ulong rtAddr, ulong counterAddr, ref size_t guardedHelperOffset) @trusted {
 	alignTo(buffer, 16);
 	slab.invoke = cast(InvokeTrampolineFn) (buffer.data + buffer.pos);
 	emitInvokeStub(buffer);
@@ -713,10 +815,14 @@ private size_t emitCoreRuntimeStubs(ref ByteBuf buffer, ref StubSlab slab, ulong
 	immutable lazyHelperOffset = buffer.pos;
 	slab.lazyHelper = buffer.data + buffer.pos;
 	emitLazyHelperStub(buffer, rtAddr, cast(ulong) cast(size_t) &doirCtCompileLazy);
+	alignTo(buffer, 16);
+	guardedHelperOffset = buffer.pos;
+	slab.guardedHelper = buffer.data + buffer.pos;
+	emitGuardedEntryHelper(buffer, rtAddr, cast(ulong) cast(size_t) &doirNativeGuardedCall);
 	return lazyHelperOffset;
 }
 
-private void emitSlotJumpStubs(ref ByteBuf buffer, ref StubSlab slab, void** slotJumpTablePtr, size_t lazyHelperOffset) @trusted {
+private void emitSlotJumpStubs(ref ByteBuf buffer, ref StubSlab slab, void** slotJumpTablePtr, size_t lazyHelperOffset, size_t guardedHelperOffset) @trusted {
 	alignTo(buffer, 16);
 	slab.slotStubsBase = buffer.data + buffer.pos;
 	foreach (slot; 0 .. maxNativeSlots) {
@@ -735,6 +841,16 @@ private void emitSlotJumpStubs(ref ByteBuf buffer, ref StubSlab slab, void** slo
 		putU32(buffer, cast(uint) (cast(int) lazyHelperOffset - cast(int) (buffer.pos + 4)));
 		while (buffer.pos < start + 16) putB(buffer, 0x90);
 	}
+	alignTo(buffer, 16);
+	slab.guardedEntriesBase = buffer.data + buffer.pos;
+	foreach (slot; 0 .. maxNativeSlots) {
+		immutable start = buffer.pos;
+		putBytes(buffer, 0x41, 0xBB); // mov r11d, imm32
+		putU32(buffer, cast(uint) slot);
+		putB(buffer, 0xE9); // jmp rel32 guardedHelper
+		putU32(buffer, cast(uint) (cast(int) guardedHelperOffset - cast(int) (buffer.pos + 4)));
+		while (buffer.pos < start + 16) putB(buffer, 0x90);
+	}
 }
 
 private void* slotStubAddress(ref const StubSlab slab, size_t slot) @trusted {
@@ -743,6 +859,10 @@ private void* slotStubAddress(ref const StubSlab slab, size_t slot) @trusted {
 
 private void* lazyThunkAddress(ref const StubSlab slab, size_t slot) @trusted {
 	return cast(ubyte*) slab.lazyThunksBase + slot * 16;
+}
+
+private void* guardedEntryAddress(ref const StubSlab slab, size_t slot) @trusted {
+	return cast(ubyte*) slab.guardedEntriesBase + slot * 16;
 }
 
 
@@ -755,7 +875,7 @@ private struct TypeMeta {
 }
 
 private struct NativeSlot {
-	doir.jit_loader.LoadedImage image;
+	doir.core.jit_loader.LoadedImage image;
 	ecrs.registry.EntityId symbolEntity = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId importEntity = ecrs.registry.invalidEntity;
 	TypeMeta[doir.core.lowering.maxArguments] paramMeta;
@@ -764,7 +884,7 @@ private struct NativeSlot {
 	bool compiled = false;
 }
 
-private enum NativeHookKind : ubyte { assertHook, statementHook, osCall }
+private enum NativeHookKind : ubyte { assertHook, statementHook, osCall, externalCall }
 
 private struct NativeHookRecord {
 	NativeHookKind kind = NativeHookKind.assertHook;
@@ -773,17 +893,35 @@ private struct NativeHookRecord {
 	char[64] osName = 0;
 	size_t osNameLen = 0;
 	TypeMeta returnMeta;
+	doir.core.jit.HostExternalCallback externalCallback = null;
+	void* externalUserdata = null;
+	doir.core.jit.FunctionSignature externalSignature;
+}
+
+private struct NativeExternalImport {
+	ecrs.registry.EntityId callee = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId importEntity = ecrs.registry.invalidEntity;
+	void* entryAddress = null;
+}
+
+private struct NativeStaticBacking {
+	ecrs.registry.EntityId entity = ecrs.registry.invalidEntity;
+	ubyte* data = null;
+	size_t sizeBytes = 0;
 }
 
 private struct NativeJitRuntime {
 	doir.core.jit.JitHost* host = null;
 	doir.core.evaluation.Evaluation* evaluation = null;
 	ecrs.registry.EntityId targetRoot = ecrs.registry.invalidEntity;
-	doir.emit.EmitState emitState;
-	doir.emission.Emission emission;
+	doir.core.emit.EmitCore emitState;
+	doir.core.emission.Emission emission;
 	ecrs.registry.EntityId slotLibraryEntity = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId externalLibraryEntity = ecrs.registry.invalidEntity;
 	fp.dynarray.DynamicArray!NativeSlot slots;
 	fp.dynarray.DynamicArray!NativeHookRecord hooks;
+	fp.dynarray.DynamicArray!NativeExternalImport externalImports;
+	fp.dynarray.DynamicArray!NativeStaticBacking staticBackings;
 	void*[maxNativeSlots] slotJumpTable;
 	StubSlab slab;
 	TrapFrame* activeTrapFrame = null;
@@ -1080,6 +1218,8 @@ private ulong dispatchHookOp(NativeJitRuntime* runtime, ulong fnId, ulong hookIn
 	if (fnId == 16) {
 		ulong resultBits;
 		resultBits = 0;
+		if (hook.kind == NativeHookKind.externalCall)
+			return dispatchNativeExternalHook(runtime, hook, rawArgs);
 		bool isPending;
 		isPending = false;
 		if (runtime.comptime.statementCallback is null
@@ -1106,7 +1246,97 @@ private ulong dispatchHookOp(NativeJitRuntime* runtime, ulong fnId, ulong hookIn
 }
 
 
-// --- StandaloneHooks callbacks for doir.emit ---------------------------------
+private ulong dispatchNativeExternalHook(NativeJitRuntime* runtime, ref const NativeHookRecord hook, const(ulong)[] rawArgs) @trusted {
+	immutable savedTrap = runtime.trapCode;
+	const savedMessage = runtime.failureMessage;
+	immutable savedPending = runtime.hookPending;
+	immutable savedFailed = runtime.failed;
+	ulong resultBits = 0;
+	doir.core.jit.TrapCode outTrap = doir.core.jit.TrapCode.none;
+	const(char)* outMsg = null;
+	size_t outMsgLen = 0;
+	immutable ok = hook.externalCallback !is null && hook.externalCallback(
+		cast(void*) hook.externalUserdata,
+		rawArgs.ptr,
+		hook.externalSignature.paramKinds.ptr,
+		hook.externalSignature.paramCount,
+		hook.externalSignature.returnKind,
+		&resultBits,
+		&outTrap,
+		&outMsg,
+		&outMsgLen,
+	);
+	if (ok) {
+		runtime.trapCode = savedTrap;
+		runtime.failureMessage = savedMessage;
+		runtime.hookPending = savedPending;
+		runtime.failed = savedFailed;
+		return normalizeForX64(resultBits, hook.returnMeta.width, hook.returnMeta.signed, hook.returnMeta.isFloat);
+	}
+	immutable trap = outTrap != doir.core.jit.TrapCode.none ? outTrap : doir.core.jit.TrapCode.hookFailed;
+	const message = (outMsg !is null && outMsgLen != 0) ? outMsg[0 .. outMsgLen] : "host callback failed";
+	raiseTrap(runtime, trap, message);
+	return 0;
+}
+
+private extern(C) ulong doirNativeGuardedCall(NativeJitRuntime* runtime, size_t slot, const(ulong)* gprArgs, const(ulong)* xmmArgs, const(ulong)* callerStackArgs, ulong* outXmm0) @trusted {
+	if (outXmm0 !is null) *outXmm0 = 0;
+	if (runtime is null || slot >= fp.dynarray.size(runtime.slots)) return 0;
+	if (!runtime.slots[slot].compiled && !doir.core.jit.compileLazySlot(runtime.host, slot))
+		return 0;
+	void* entry = runtime.slots[slot].image.entryAddress;
+	if (entry is null) return 0;
+
+	const refSlot = &runtime.slots[slot];
+	size_t genIdx = 0, xmmIdx = 0, stackCount = 0;
+	foreach (i; 0 .. refSlot.paramCount) {
+		if (refSlot.paramMeta[i].isFloat) {
+			if (xmmIdx < 8) ++xmmIdx;
+			else ++stackCount;
+		} else {
+			if (genIdx < 6) ++genIdx;
+			else ++stackCount;
+		}
+	}
+
+	runtime.trapCode = doir.core.jit.TrapCode.none;
+	runtime.failureMessage = null;
+	runtime.hookPending = false;
+	runtime.failed = false;
+	runtime.pollCounter = 1024;
+
+	immutable savedDepth = runtime.comptime.comptimeMemory !is null ? runtime.comptime.comptimeMemory.currentFrame : 0;
+	TrapFrame* savedTrapFrame;
+	savedTrapFrame = runtime.activeTrapFrame;
+	immutable savedDeadline = runtime.comptime.deadlineNs;
+	if (savedTrapFrame is null && runtime.comptime.timeoutNs != 0)
+		runtime.comptime.deadlineNs = bc.thread.monotonicNanoseconds() + runtime.comptime.timeoutNs;
+	auto previousOs = doir.core.std.os.pushOsTable(runtime.comptime.osTable);
+	TrapFrame frame;
+	runtime.activeTrapFrame = &frame;
+	scope(exit) {
+		runtime.activeTrapFrame = savedTrapFrame;
+		if (savedTrapFrame is null) runtime.comptime.deadlineNs = savedDeadline;
+		doir.core.std.os.popOsTable(previousOs);
+		if (runtime.comptime.comptimeMemory !is null) {
+			while (runtime.comptime.comptimeMemory.currentFrame > savedDepth)
+				doir.core.std.memory.exitFrame(*runtime.comptime.comptimeMemory);
+		}
+	}
+
+	ulong fltResult = 0;
+	ubyte trapped = 0;
+	immutable gprResult = runtime.slab.invoke(entry, gprArgs, xmmArgs, callerStackArgs, stackCount, &frame, &fltResult, &trapped);
+	if (trapped != 0 || runtime.failed || runtime.hookPending) {
+		if (outXmm0 !is null) *outXmm0 = 0;
+		return 0;
+	}
+	if (outXmm0 !is null) *outXmm0 = fltResult;
+	return gprResult;
+}
+
+
+// --- StandaloneHooks callbacks for doir.core.emit ---------------------------------
 
 private ecrs.registry.EntityId resolveNativeCallSymbol(void* rawRuntime, ecrs.registry.EntityId callSite) @trusted {
 	auto runtime = cast(NativeJitRuntime*) rawRuntime;
@@ -1120,9 +1350,66 @@ private ecrs.registry.EntityId resolveNativeCallSymbol(void* rawRuntime, ecrs.re
 	return runtime.slots[targetSlot].importEntity;
 }
 
-private bool isNativeStatementHook(void* rawRuntime, ecrs.registry.EntityId, const(char)[] path, const(char)[] builtin) @trusted {
+private ecrs.registry.EntityId ensureExternalLibrary(ref NativeJitRuntime runtime, ref doir.core.evaluation.Evaluation evaluation) {
+	if (runtime.externalLibraryEntity != ecrs.registry.invalidEntity) return runtime.externalLibraryEntity;
+	immutable libEntity = ecrs.context.addEntity(*evaluation.store);
+	if (libEntity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	doir.core.components.types.Library lib;
+	immutable id = doir.core.strings.intern(*evaluation.strings, "doir-ext");
+	if (!fp.dynarray.pushBack(lib.paths, id) || !ecrs.context.setComponent!(doir.core.components.types.Library)(*evaluation.store, libEntity, lib)) {
+		fp.dynarray.free(lib.paths);
+		return ecrs.registry.invalidEntity;
+	}
+	runtime.externalLibraryEntity = libEntity;
+	return libEntity;
+}
+
+private ecrs.registry.EntityId resolveNativeExternalSymbol(void* rawRuntime, ecrs.registry.EntityId callee) @trusted {
 	auto runtime = cast(NativeJitRuntime*) rawRuntime;
-	if (runtime is null || runtime.comptime.statementCallback is null) return false;
+	if (runtime is null || runtime.host is null || runtime.evaluation is null) return ecrs.registry.invalidEntity;
+	const ext = doir.core.jit.resolveExternalForCallee(runtime.host, callee);
+	if (ext is null || !ext.isNative || ext.nativeEntry is null) return ecrs.registry.invalidEntity;
+	foreach (ref item; fp.dynarray.slice(runtime.externalImports))
+		if (item.callee == callee) {
+			item.entryAddress = cast(void*) ext.nativeEntry;
+			return item.importEntity;
+		}
+	immutable libEntity = ensureExternalLibrary(*runtime, *runtime.evaluation);
+	if (libEntity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	immutable imp = ecrs.context.addEntity(*runtime.evaluation.store);
+	if (imp == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	immutable extIndex = fp.dynarray.size(runtime.externalImports);
+	char[24] buffer = void;
+	buffer[0 .. 4] = "ext_";
+	size_t pos = 4;
+	size_t digits = extIndex;
+	char[16] rev = void;
+	size_t rlen = 0;
+	do {
+		rev[rlen++] = cast(char) ('0' + (digits % 10));
+		digits /= 10;
+	} while (digits != 0);
+	while (rlen > 0) buffer[pos++] = rev[--rlen];
+	immutable nameId = doir.core.strings.intern(*runtime.evaluation.strings, buffer[0 .. pos]);
+	if (!ecrs.context.setComponent!(doir.core.components.types.ImportedFrom)(*runtime.evaluation.store, imp, doir.core.components.types.ImportedFrom([libEntity, ecrs.registry.invalidEntity]))
+		|| !ecrs.context.setComponent!(doir.core.components.types.SymbolName)(*runtime.evaluation.store, imp, doir.core.components.types.SymbolName(nameId)))
+		return ecrs.registry.invalidEntity;
+	if (!fp.dynarray.pushBack(runtime.externalImports, NativeExternalImport(callee, imp, cast(void*) ext.nativeEntry)))
+		return ecrs.registry.invalidEntity;
+	return imp;
+}
+
+private bool isNativeStatementHook(void* rawRuntime, ecrs.registry.EntityId statement, const(char)[] path, const(char)[] builtin) @trusted {
+	auto runtime = cast(NativeJitRuntime*) rawRuntime;
+	if (runtime is null) return false;
+	if (path.length == 0 && builtin.length == 0 && runtime.host !is null && runtime.evaluation !is null && runtime.evaluation.store !is null) {
+		if (const callComp = ecrs.context.findComponent!(doir.core.components.ast.Call)(*runtime.evaluation.store, statement)) {
+			immutable callee = doir.core.types.through(*runtime.evaluation.store, callComp.callee);
+			const ext = doir.core.jit.resolveExternalForCallee(runtime.host, callee);
+			if (ext !is null && !ext.isNative) return true;
+		}
+	}
+	if (runtime.comptime.statementCallback is null) return false;
 	if (builtin.length != 0 && builtin != "assembler.share_register" && builtin != "assembler.pin_register")
 		return true;
 	if (path.length == 0 || doir.core.lowering.isIntrinsicPrimitive(path)) return false;
@@ -1150,11 +1437,23 @@ private ulong registerNativeStatementHook(void* rawRuntime, ecrs.registry.Entity
 	if (runtime is null) return ulong.max;
 	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, statement);
 	immutable meta = declared is null ? TypeMeta(64, false, false) : typeMetaOf(evaluation, declared.type);
-	immutable index = fp.dynarray.size(runtime.hooks);
 	NativeHookRecord rec;
-	rec.kind = NativeHookKind.statementHook;
 	rec.statement = statement;
 	rec.returnMeta = meta;
+	if (const callComp = ecrs.context.findComponent!(doir.core.components.ast.Call)(*evaluation.store, statement)) {
+		immutable callee = doir.core.types.through(*evaluation.store, callComp.callee);
+		const ext = doir.core.jit.resolveExternalForCallee(runtime.host, callee);
+		if (ext !is null && !ext.isNative) {
+			if (!doir.core.jit.signatureOf(evaluation, callee, rec.externalSignature)) return ulong.max;
+			rec.kind = NativeHookKind.externalCall;
+			rec.externalCallback = ext.genericCallback;
+			rec.externalUserdata = cast(void*) ext.userdata;
+			immutable index = fp.dynarray.size(runtime.hooks);
+			return fp.dynarray.pushBack(runtime.hooks, rec) ? index : ulong.max;
+		}
+	}
+	rec.kind = NativeHookKind.statementHook;
+	immutable index = fp.dynarray.size(runtime.hooks);
 	if (!fp.dynarray.pushBack(runtime.hooks, rec)) return ulong.max;
 	return index;
 }
@@ -1183,16 +1482,51 @@ private bool registerNativeComptimeConstant(void* rawRuntime, ref const doir.cor
 	auto runtime = cast(NativeJitRuntime*) rawRuntime;
 	if (runtime is null) return false;
 	if (constant.kind == doir.core.components.semantics.ComptimeKind.bytes) {
-		address = constant.bits;
+		if (runtime.comptime.comptimeMode) {
+			address = constant.bits;
+			return true;
+		}
+		if (evaluation.strings is null) return false;
+		const text = doir.core.strings.text(*evaluation.strings, doir.core.strings.StringId(cast(uint) constant.bits));
+		auto backing = doir.core.std.memory.runtimeAllocate(text.length + 1, 1);
+		if (backing is null) return false;
+		foreach (i, character; text) backing[i] = cast(ubyte) character;
+		backing[text.length] = 0;
+		if (!fp.dynarray.pushBack(runtime.staticBackings, NativeStaticBacking(ecrs.registry.invalidEntity, backing, text.length + 1))) {
+			doir.core.std.memory.runtimeFree(backing);
+			return false;
+		}
+		address = cast(ulong) cast(size_t) backing;
 		return true;
 	}
 	if (constant.kind != doir.core.components.semantics.ComptimeKind.staticPointer) return false;
 	const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*evaluation.store, constant.entity);
-	if (slot is null || runtime.comptime.comptimeMemory is null) return false;
-	immutable access = slot.role == doir.core.components.types.StaticRole.readOnly ? doir.core.std.memory.AccessMode.readOnly : doir.core.std.memory.AccessMode.readWrite;
-	ubyte* base = doir.core.std.memory.registerStatic(*runtime.comptime.comptimeMemory, constant.entity, fp.dynarray.slice(slot.bytes), cast(size_t) slot.sizeBytes, cast(size_t) slot.alignBytes, access);
-	if (base is null) return false;
-	address = cast(ulong) cast(size_t) (base + cast(size_t) constant.bits);
+	if (slot is null) return false;
+	if (runtime.comptime.comptimeMemory !is null) {
+		immutable access = slot.role == doir.core.components.types.StaticRole.readOnly ? doir.core.std.memory.AccessMode.readOnly : doir.core.std.memory.AccessMode.readWrite;
+		ubyte* base = doir.core.std.memory.registerStatic(*runtime.comptime.comptimeMemory, constant.entity, fp.dynarray.slice(slot.bytes), cast(size_t) slot.sizeBytes, cast(size_t) slot.alignBytes, access);
+		if (base is null) return false;
+		address = cast(ulong) cast(size_t) (base + cast(size_t) constant.bits);
+		return true;
+	}
+	foreach (ref existing; fp.dynarray.slice(runtime.staticBackings))
+		if (existing.entity == constant.entity && existing.data !is null) {
+			address = cast(ulong) cast(size_t) (existing.data + cast(size_t) constant.bits);
+			return true;
+		}
+	immutable allocBytes = slot.sizeBytes == 0 ? 1 : cast(size_t) slot.sizeBytes;
+	immutable allocAlign = slot.alignBytes == 0 ? 1 : cast(size_t) slot.alignBytes;
+	auto backing = doir.core.std.memory.runtimeAllocate(allocBytes, allocAlign);
+	if (backing is null) return false;
+	foreach (i; 0 .. allocBytes) backing[i] = 0;
+	const initBytes = fp.dynarray.slice(slot.bytes);
+	immutable copyLen = initBytes.length < allocBytes ? initBytes.length : allocBytes;
+	foreach (i; 0 .. copyLen) backing[i] = initBytes[i];
+	if (!fp.dynarray.pushBack(runtime.staticBackings, NativeStaticBacking(constant.entity, backing, allocBytes))) {
+		doir.core.std.memory.runtimeFree(backing);
+		return false;
+	}
+	address = cast(ulong) cast(size_t) (backing + cast(size_t) constant.bits);
 	return true;
 }
 
@@ -1213,6 +1547,15 @@ private void* resolveNativeImageSymbol(void* rawRuntime, const(char)[] libraryPa
 			parsed = parsed * 10 + cast(size_t) (character - '0');
 		}
 		if (parsed < maxNativeSlots) return slotStubAddress(runtime.slab, parsed);
+	}
+	if (libraryPath == "doir-ext" && fp.string.startsWith(symbolName, "ext_")) {
+		size_t parsed = 0;
+		foreach (character; symbolName[4 .. $]) {
+			if (character < '0' || character > '9') return null;
+			parsed = parsed * 10 + cast(size_t) (character - '0');
+		}
+		if (parsed < fp.dynarray.size(runtime.externalImports))
+			return runtime.externalImports[parsed].entryAddress;
 	}
 	return null;
 }
@@ -1239,7 +1582,7 @@ private bool seedRuntimeEmission(ref NativeJitRuntime runtime, ref doir.core.eva
 		}
 	}
 	foreach (i; 0 .. maxIndex + 1) {
-		doir.emission.Section sec;
+		doir.core.emission.Section sec;
 		sec.flags = 1;
 		sec.alignment = 4096;
 		if (!fp.dynarray.pushBack(runtime.emission.sections, sec)) return false;
@@ -1248,7 +1591,7 @@ private bool seedRuntimeEmission(ref NativeJitRuntime runtime, ref doir.core.eva
 		runtime.emission.sections[indices[k]].flags = flags[k];
 		runtime.emission.sections[indices[k]].alignment = 4096;
 	}
-	runtime.emission.bitOrder = doir.emission.BitOrder.leastSignificantFirst;
+	runtime.emission.bitOrder = doir.core.emission.BitOrder.leastSignificantFirst;
 	runtime.emissionSeeded = true;
 	return true;
 }
@@ -1326,7 +1669,7 @@ private void nativeDestroyRuntime(void* raw) @trusted {
 	if (raw is null) return;
 	auto runtime = cast(NativeJitRuntime*) raw;
 	foreach (ref item; fp.dynarray.slice(runtime.slots)) {
-		doir.jit_loader.free(item.image);
+		doir.core.jit_loader.free(item.image);
 		if (runtime.evaluation !is null && runtime.evaluation.store !is null) {
 			if (item.symbolEntity != ecrs.registry.invalidEntity)
 				cast(void) ecrs.context.removeEntity(*runtime.evaluation.store, item.symbolEntity);
@@ -1334,12 +1677,24 @@ private void nativeDestroyRuntime(void* raw) @trusted {
 				cast(void) ecrs.context.removeEntity(*runtime.evaluation.store, item.importEntity);
 		}
 	}
-	if (runtime.evaluation !is null && runtime.evaluation.store !is null && runtime.slotLibraryEntity != ecrs.registry.invalidEntity)
-		cast(void) ecrs.context.removeEntity(*runtime.evaluation.store, runtime.slotLibraryEntity);
+	foreach (ref ext; fp.dynarray.slice(runtime.externalImports)) {
+		if (runtime.evaluation !is null && runtime.evaluation.store !is null && ext.importEntity != ecrs.registry.invalidEntity)
+			cast(void) ecrs.context.removeEntity(*runtime.evaluation.store, ext.importEntity);
+	}
+	if (runtime.evaluation !is null && runtime.evaluation.store !is null) {
+		if (runtime.slotLibraryEntity != ecrs.registry.invalidEntity)
+			cast(void) ecrs.context.removeEntity(*runtime.evaluation.store, runtime.slotLibraryEntity);
+		if (runtime.externalLibraryEntity != ecrs.registry.invalidEntity)
+			cast(void) ecrs.context.removeEntity(*runtime.evaluation.store, runtime.externalLibraryEntity);
+	}
+	foreach (ref backing; fp.dynarray.slice(runtime.staticBackings))
+		if (backing.data !is null) doir.core.std.memory.runtimeFree(backing.data);
+	fp.dynarray.free(runtime.staticBackings);
+	fp.dynarray.free(runtime.externalImports);
 	fp.dynarray.free(runtime.slots);
 	fp.dynarray.free(runtime.hooks);
-	doir.emit.free(runtime.emitState);
-	doir.emission.free(runtime.emission);
+	doir.core.emit.free(runtime.emitState);
+	doir.core.emission.free(runtime.emission);
 	freeSlab(runtime.slab);
 	cast(void) fp.pointer.allocator(runtime, 0);
 }
@@ -1386,42 +1741,45 @@ private bool nativeCompileSlot(void* raw, size_t slot, ref doir.core.evaluation.
 	runtime.compilingSlot = slot;
 	scope(exit) runtime.compilingSlot = savedCompilingSlot;
 
-	doir.emit.StandaloneHooks hooks;
+	doir.core.emit.StandaloneHooks hooks;
 	hooks.context = runtime;
 	hooks.comptimeMode = runtime.comptime.comptimeMode;
 	hooks.hasComptimeMemory = runtime.comptime.comptimeMemory !is null;
+	hooks.pollDeadline = runtime.comptime.deadlineNs != 0 || runtime.comptime.timeoutNs != 0 || runtime.comptime.enableDeadlinePoll;
+	hooks.checkedArith = true;
 	hooks.resolveCallSymbol = &resolveNativeCallSymbol;
+	hooks.resolveExternalSymbol = &resolveNativeExternalSymbol;
 	hooks.isStatementHook = &isNativeStatementHook;
 	hooks.registerStatementHook = &registerNativeStatementHook;
 	hooks.registerOsCall = &registerNativeOsCall;
 	hooks.registerAssert = &registerNativeAssert;
 	hooks.registerComptimeConstant = &registerNativeComptimeConstant;
 
-	doir.emission.Contribution contribution;
-	scope(exit) doir.emission.free(contribution);
+	doir.core.emission.Contribution contribution;
+	scope(exit) doir.core.emission.free(contribution);
 	immutable symEntity = runtime.slots[slot].symbolEntity;
-	immutable emitted = doir.emit.emitStandaloneFunction(runtime.emitState, evaluation, runtime.emission, runtime.targetRoot, lowered.source, symEntity, lowered, *allocation, *profile, contribution, &hooks);
-	if (emitted != doir.lowering.Lowered.done) return false;
+	immutable emitted = doir.core.emit.emitStandaloneFunction(runtime.emitState, evaluation, runtime.emission, runtime.targetRoot, lowered.source, symEntity, lowered, *allocation, *profile, contribution, &hooks);
+	if (emitted != doir.core.lowering.Lowered.done) return false;
 
-	doir.emission.PlacedContribution[1] items = [doir.emission.PlacedContribution(symEntity, &contribution)];
-	doir.emission.PlacedObject placed;
-	scope(exit) doir.emission.free(placed);
-	if (!doir.emission.placeSections(evaluation, runtime.emission, runtime.targetRoot, symEntity, items[], null, placed))
+	doir.core.emission.PlacedContribution[1] items = [doir.core.emission.PlacedContribution(symEntity, &contribution)];
+	doir.core.emission.PlacedObject placed;
+	scope(exit) doir.core.emission.free(placed);
+	if (!doir.core.emission.placeSections(evaluation, runtime.emission, runtime.targetRoot, symEntity, items[], null, placed))
 		return false;
 
-	doir.jit_loader.LoadedImage image;
-	if (!doir.jit_loader.loadImage(placed, image, &resolveNativeImageSymbol, runtime))
+	doir.core.jit_loader.LoadedImage image;
+	if (!doir.core.jit_loader.loadImage(placed, image, &resolveNativeImageSymbol, runtime))
 		return false;
 	if (image.entryAddress is null) {
-		doir.jit_loader.free(image);
+		doir.core.jit_loader.free(image);
 		return false;
 	}
-	doir.jit_loader.free(runtime.slots[slot].image);
+	doir.core.jit_loader.free(runtime.slots[slot].image);
 	runtime.slots[slot].image = image;
 	runtime.slots[slot].compiled = true;
 	runtime.slotJumpTable[slot] = image.entryAddress;
 
-	output.entry = image.entryAddress;
+	output.entry = guardedEntryAddress(runtime.slab, slot);
 	output.codeSize = cast(uint) (fp.dynarray.size(contribution.sections) > 0 ? fp.dynarray.size(contribution.sections[0].bytes) : 0);
 	output.isNativeEntry = true;
 	return true;
@@ -1478,11 +1836,15 @@ private bool nativeCallSlot(void* raw, size_t slot, const(ulong)[] arguments, co
 	immutable savedDepth = runtime.comptime.comptimeMemory !is null ? runtime.comptime.comptimeMemory.currentFrame : 0;
 	TrapFrame* savedTrapFrame;
 	savedTrapFrame = runtime.activeTrapFrame;
+	immutable savedDeadline = runtime.comptime.deadlineNs;
+	if (savedTrapFrame is null && runtime.comptime.timeoutNs != 0)
+		runtime.comptime.deadlineNs = bc.thread.monotonicNanoseconds() + runtime.comptime.timeoutNs;
 	auto previousOs = doir.core.std.os.pushOsTable(runtime.comptime.osTable);
 	TrapFrame frame;
 	runtime.activeTrapFrame = &frame;
 	scope(exit) {
 		runtime.activeTrapFrame = savedTrapFrame;
+		if (savedTrapFrame is null) runtime.comptime.deadlineNs = savedDeadline;
 		doir.core.std.os.popOsTable(previousOs);
 		if (runtime.comptime.comptimeMemory !is null) {
 			while (runtime.comptime.comptimeMemory.currentFrame > savedDepth)
@@ -1506,7 +1868,7 @@ private bool nativeCallSlot(void* raw, size_t slot, const(ulong)[] arguments, co
 private void* nativeAddressOfSlot(void* raw, size_t slot) @trusted {
 	auto runtime = cast(NativeJitRuntime*) raw;
 	if (runtime is null || slot >= fp.dynarray.size(runtime.slots)) return null;
-	return runtime.slots[slot].compiled ? runtime.slots[slot].image.entryAddress : slotStubAddress(runtime.slab, slot);
+	return guardedEntryAddress(runtime.slab, slot);
 }
 
 private const(char)[] nativeLastFailure(const(void)* raw) @trusted {
@@ -1525,6 +1887,23 @@ private doir.core.jit.TrapCode nativeLastTrapCode(const(void)* raw) @trusted {
 	return runtime is null ? doir.core.jit.TrapCode.none : runtime.trapCode;
 }
 
+private void nativeClearTrap(void* raw) @trusted {
+	auto runtime = cast(NativeJitRuntime*) raw;
+	if (runtime is null) return;
+	runtime.trapCode = doir.core.jit.TrapCode.none;
+	runtime.failureMessage = null;
+	runtime.hookPending = false;
+	runtime.failed = false;
+}
+
+private void nativeResetSlot(void* raw, size_t slot) @trusted {
+	auto runtime = cast(NativeJitRuntime*) raw;
+	if (runtime is null || slot >= fp.dynarray.size(runtime.slots)) return;
+	runtime.slots[slot].compiled = false;
+	if (slot < maxNativeSlots)
+		runtime.slotJumpTable[slot] = lazyThunkAddress(runtime.slab, slot);
+}
+
 private static immutable doir.core.jit.NativeEngine nativeX64Engine = doir.core.jit.NativeEngine(
 	"x64",
 	&nativeRegisterProfile,
@@ -1538,6 +1917,8 @@ private static immutable doir.core.jit.NativeEngine nativeX64Engine = doir.core.
 	&nativeLastFailure,
 	&nativeConfigureComptime,
 	&nativeLastTrapCode,
+	&nativeClearTrap,
+	&nativeResetSlot,
 );
 
 
@@ -1567,10 +1948,18 @@ version(unittest) {
 		world.store = ecrs.context.create();
 		world.evaluation = doir.core.evaluation.Evaluation(&world.store, &world.strings, &world.positions);
 		world.evaluation.profile = doir.core.profile.Profile.full;
+		const(char)[] baseDir = "";
 		auto stdText = fp.io.readFile("std/standard.doir");
+		if (stdText.isNull) {
+			baseDir = "..";
+			stdText = fp.io.readFile("../std/standard.doir");
+		}
 		assert(!stdText.isNull, "reads std/standard.doir");
-		auto compText = fp.string.clone(compilerPreludeText);
-		assert(!compText.isNull, "clones compiler.doir");
+		auto compPath = joinPreludePath(baseDir, "reference/compiler.doir");
+		assert(!compPath.isNull, "builds compiler.doir path");
+		scope(exit) fp.string.free(compPath);
+		auto compText = fp.io.readFile(fp.string.slice(compPath));
+		assert(!compText.isNull, "reads reference/compiler.doir");
 		auto machText = fp.string.clone(doir.core.machine.source);
 		assert(!machText.isNull, "clones machine");
 		auto progText = fp.string.clone(source);
@@ -1580,10 +1969,13 @@ version(unittest) {
 		immutable sRoot = doir.core.parse.parse(world.store, world.strings, world.positions, fp.string.slice(stdText.get)).get.root;
 		immutable mRoot = doir.core.parse.parse(world.store, world.strings, world.positions, fp.string.slice(machText.get)).get.root;
 		immutable cRoot = doir.core.parse.parse(world.store, world.strings, world.positions, fp.string.slice(compText.get)).get.root;
+		auto stdPath = joinPreludePath(baseDir, "std/standard.doir");
+		assert(!stdPath.isNull, "builds standard.doir path");
+		scope(exit) fp.string.free(stdPath);
 		assert(doir.core.evaluation.addFile(world.evaluation, pRoot, "test.doir", progText.get), "adds prog");
-		assert(doir.core.evaluation.addFile(world.evaluation, sRoot, "std/standard.doir", stdText.get), "adds std");
+		assert(doir.core.evaluation.addFile(world.evaluation, sRoot, fp.string.slice(stdPath), stdText.get), "adds std");
 		assert(doir.core.evaluation.addFile(world.evaluation, mRoot, "machine", machText.get), "adds mach");
-		assert(doir.core.evaluation.addFile(world.evaluation, cRoot, "reference/compiler.doir", compText.get), "adds comp");
+		assert(doir.core.evaluation.addFile(world.evaluation, cRoot, fp.string.slice(compPath), compText.get), "adds comp");
 		assert(doir.core.evaluation.addLevel(world.evaluation, pRoot), "lvl prog");
 		assert(doir.core.evaluation.addLevel(world.evaluation, sRoot), "lvl std");
 		assert(doir.core.evaluation.addLevel(world.evaluation, mRoot), "lvl mach");
@@ -1593,7 +1985,7 @@ version(unittest) {
 		world.evaluation.program = pRoot;
 		foreach_reverse (lvl; fp.dynarray.slice(world.evaluation.levels)[1 .. $])
 			assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => doir.core.semantics.evaluate(state, declaration, null))(world.evaluation, lvl), "evaluates prelude");
-		assert(ensureDefaultComptimeTarget(world.evaluation, "", null, world.targetRoot), "loads cached x64_comptime_jit target");
+		assert(ensureDefaultComptimeTarget(world.evaluation, baseDir, null, world.targetRoot), "loads cached x64_comptime_jit target");
 	}
 }
 
@@ -1668,5 +2060,122 @@ version(unittest) {
 
 		assert(!doir.core.jit.call(jit, "spin", null, answer), "infinite loop traps on deadline");
 		assert(doir.core.jit.lastTrapCode(jit) == doir.core.jit.TrapCode.timeout, "reports TrapCode.timeout");
+	}
+}
+
+@system unittest { // Core JIT runtime mode: raw C callbacks, re-entrant generic callbacks, raw C pointers, and trap-safe addressOf
+	static if (supported) {
+		static struct NativeCbState {
+			doir.core.jit.Jit* jit = null;
+			ulong bias = 0;
+			bool forceTrap = false;
+		}
+		static extern(C) ulong rawMulAdd(ulong left, ulong right, ulong extra) @nogc nothrow {
+			return left * right + extra;
+		}
+		static extern(C) double rawScale(double value, long factor) @nogc nothrow {
+			return value * cast(double) factor;
+		}
+		static extern(C) bool nativeHostBounce(
+			void* raw,
+			const(ulong)* argBits,
+			const(doir.core.jit.ValueKind)* argKinds,
+			size_t argCount,
+			doir.core.jit.ValueKind returnKind,
+			ulong* resultBits,
+			doir.core.jit.TrapCode* outTrap,
+			const(char)** outMsg,
+			size_t* outMsgLen,
+		) @nogc nothrow {
+			auto state = cast(NativeCbState*) raw;
+			if (state.forceTrap) {
+				static immutable char[12] reason = "native fault";
+				*outTrap = doir.core.jit.TrapCode.hookFailed;
+				*outMsg = reason.ptr;
+				*outMsgLen = reason.length;
+				return false;
+			}
+			assert(argCount == 1, "host_bounce receives 1 arg");
+			assert(argKinds[0] == doir.core.jit.ValueKind.u64, "host_bounce arg kind is u64");
+			assert(returnKind == doir.core.jit.ValueKind.u64, "host_bounce return kind is u64");
+			ulong[1] reArgs = [argBits[0]];
+			ulong nested;
+			nested = 0;
+			assert(doir.core.jit.call(*state.jit, "double_it", reArgs[], nested), "re-entrant Core JIT call succeeds");
+			*resultBits = nested + state.bias;
+			return true;
+		}
+
+		NativeTestWorld world;
+		openWorld(world,
+			"u64_ptr : type = compiler.pointer(std.numbers.u64)\n"
+			~ "host_mul_add : (a: std.numbers.u64, b: std.numbers.u64, c: std.numbers.u64) -> std.numbers.u64\n"
+			~ "host_scale : (v: std.numbers.f64, k: std.numbers.i64) -> std.numbers.f64\n"
+			~ "host_bounce : (x: std.numbers.u64) -> std.numbers.u64\n"
+			~ "double_it : (x: std.numbers.u64) -> std.numbers.u64 = {\n\tret : std.numbers.u64 = std.integer.add(x, x)\n\t_ : _ = std.return(ret)\n}\n"
+			~ "call_hosts : (a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64 = {\n"
+			~ "\tone : std.numbers.u64 = host_mul_add(a, b, a)\n"
+			~ "\ttwo : std.numbers.u64 = host_bounce(one)\n"
+			~ "\t_ : _ = std.return(two)\n}\n"
+			~ "mix_float : (v: std.numbers.f64, k: std.numbers.i64) -> std.numbers.f64 = {\n"
+			~ "\ts : std.numbers.f64 = host_scale(v, k)\n"
+			~ "\t_ : _ = std.return(s)\n}\n"
+			~ "bump_ptr : (p: u64_ptr, delta: std.numbers.u64) -> std.numbers.u64 = {\n"
+			~ "\told : std.numbers.u64 = std.pointers.load(p)\n"
+			~ "\tnext : std.numbers.u64 = std.integer.add(old, delta)\n"
+			~ "\t_ : std.numbers.u64 = std.pointers.store(p, next)\n"
+			~ "\t_ : _ = std.return(next)\n}\n"
+			~ "bad_div : (a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64 = {\n"
+			~ "\tq : std.numbers.u64 = std.integer.divide(a, b)\n\t_ : _ = std.return(q)\n}\n");
+		scope(exit) closeWorld(world);
+		assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => doir.core.semantics.evaluate(state, declaration, null))(world.evaluation, world.program), "evaluates Core JIT runtime test program");
+
+		NativeJitContext context = NativeJitContext(&world.evaluation, world.targetRoot);
+		auto jit = doir.core.jit.create(world.evaluation);
+		scope(exit) doir.core.jit.free(jit);
+		assert(doir.core.jit.setNativeEngine(jit, nativeEngine(), &context), "attaches Core JIT native engine");
+
+		NativeCbState cbState = NativeCbState(&jit, 5, false);
+		assert(doir.core.jit.registerNativeFunction(jit, "host_mul_add", cast(void*) &rawMulAdd), "registers raw C u64 callback");
+		assert(doir.core.jit.registerNativeFunction(jit, "host_scale", cast(void*) &rawScale), "registers raw C float callback");
+		assert(doir.core.jit.registerHostFunction(jit, "host_bounce", &nativeHostBounce, &cbState), "registers re-entrant generic callback");
+
+		assert(doir.core.jit.compileNamed(jit, "call_hosts"), "compiles call_hosts natively");
+		assert(doir.core.jit.compileNamed(jit, "mix_float"), "compiles mix_float natively");
+		assert(doir.core.jit.compileNamed(jit, "bump_ptr"), "compiles bump_ptr natively");
+		assert(doir.core.jit.compileNamed(jit, "bad_div"), "compiles bad_div natively");
+
+		alias TwoU64Fn = extern(C) ulong function(ulong, ulong) @nogc nothrow;
+		alias MixFloatFn = extern(C) double function(double, long) @nogc nothrow;
+		alias BumpPtrFn = extern(C) ulong function(ulong*, ulong) @nogc nothrow;
+
+		const rawCallHosts = doir.core.jit.addressOf(jit, "call_hosts");
+		assert(rawCallHosts !is null, "Core JIT addressOf returns guarded native entry");
+		auto directCallHosts = cast(TwoU64Fn) rawCallHosts;
+		assert(directCallHosts(3, 4) == 35, "direct native C call with raw + re-entrant generic callbacks returns 35");
+
+		const rawMix = doir.core.jit.addressOf(jit, "mix_float");
+		assert(rawMix !is null, "Core JIT addressOf returns float native entry");
+		auto directMix = cast(MixFloatFn) rawMix;
+		assert(directMix(2.5, 6) == 15.0, "direct native float C call returns 15.0");
+
+		ulong hostCell = 100;
+		const rawBump = doir.core.jit.addressOf(jit, "bump_ptr");
+		assert(rawBump !is null, "Core JIT addressOf returns pointer native entry");
+		auto directBump = cast(BumpPtrFn) rawBump;
+		assert(directBump(&hostCell, 23) == 123, "Core JIT runtime mode mutates raw host C pointer directly");
+		assert(hostCell == 123, "host C variable updated in place");
+
+		cbState.forceTrap = true;
+		assert(directCallHosts(3, 4) == 0, "trapping generic callback through guarded addressOf returns 0 safely");
+		assert(doir.core.jit.lastTrapCode(jit) == doir.core.jit.TrapCode.hookFailed, "records TrapCode.hookFailed from guarded addressOf");
+		assert(doir.core.jit.lastFailure(jit) == "native fault", "preserves trap message from guarded addressOf");
+		cbState.forceTrap = false;
+
+		const rawDiv = doir.core.jit.addressOf(jit, "bad_div");
+		assert(rawDiv !is null, "Core JIT addressOf returns bad_div entry");
+		auto directDiv = cast(TwoU64Fn) rawDiv;
+		assert(directDiv(10, 0) == 0, "div-by-zero through guarded addressOf returns 0 safely");
+		assert(doir.core.jit.lastTrapCode(jit) == doir.core.jit.TrapCode.undefinedOperation, "records TrapCode.undefinedOperation from guarded addressOf");
 	}
 }

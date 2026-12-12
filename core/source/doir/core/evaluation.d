@@ -190,6 +190,9 @@ alias ReadFile = std.typecons.Nullable!(fp.string.String) function(const(char)[]
 /// Stateful file reader override (e.g. LSP open-document shadowing) invoked before `readFile`; returns empty `Nullable` if unreadable.
 alias ReadFileHook = std.typecons.Nullable!(fp.string.String) function(void* context, const(char)[] path) @nogc nothrow;
 
+/// Predicate reporting whether a bodyless function prototype is bound to an embedder-supplied external C callback (`I-Extern`, `L-Embed`).
+alias ExternalSymbolHook = bool function(void* context, ecrs.registry.EntityId callee) @nogc nothrow;
+
 /// A memoized aggregate layout in bits for an entity read at `doir.core.positions.end`.
 struct CachedLayout {
 	ulong size; /// Aggregate size in bits.
@@ -262,6 +265,8 @@ struct Evaluation {
 	ulong targetFingerprint = 0; /// Deterministic 64-bit hash of the active target's machine/OS/defines configuration.
 	ReadFileHook readFileHook = null; /// Optional stateful file reader invoked before `readFile` (e.g. LSP open-document shadowing).
 	void* readFileContext = null; /// Borrowed context passed to `readFileHook`, or null.
+	ExternalSymbolHook externalHook = null; /// Optional predicate recognizing embedder-supplied external host functions (`I-Extern`, `L-Embed`).
+	void* externalContext = null; /// Borrowed context passed to `externalHook`, or null.
 }
 
 /// Reads `path` through `evaluation.readFileHook` when installed, falling back to `evaluation.readFile`.
@@ -427,7 +432,11 @@ bool markAnswered(ref Evaluation evaluation, ecrs.registry.EntityId entity) {
 	}
 	immutable base = cast(size_t) entity * questionCount;
 	evaluation.states[base + Question.value] = State.answered;
-	evaluation.states[base + Question.resolution] = State.answered;
+	immutable unresolvedAlias = evaluation.store !is null
+		&& ecrs.context.hasComponent!(doir.core.components.ast.LookupAlias)(*evaluation.store, entity)
+		&& !ecrs.context.hasComponent!(doir.core.components.ast.Alias)(*evaluation.store, entity);
+	if (!unresolvedAlias)
+		evaluation.states[base + Question.resolution] = State.answered;
 	return true;
 }
 

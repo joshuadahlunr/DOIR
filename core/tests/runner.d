@@ -43,9 +43,14 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"doir.core.semantics",
 	"doir.core.lowering",
 	"doir.core.regalloc",
+	"doir.core.emission",
+	"doir.core.jit_loader",
+	"doir.core.emit",
 	"doir.core.mizu_jit",
 	"doir.core.jit",
+	"doir.core.jit_native",
 	"doir.core.comptime",
+	"doir.core.capi",
 );
 
 private int runEveryTest() {

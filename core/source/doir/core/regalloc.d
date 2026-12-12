@@ -951,6 +951,7 @@ private bool isCallClobberingStatement(ref const Allocator state, ecrs.registry.
 	if (state.lowered.isComptime && (fp.string.startsWith(path, "stack.") || path == "pointers.load" || path == "pointers.store" || path == "pointers.load_field" || path == "pointers.store_field" || path == "pointers.difference"))
 		return true;
 	if (ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*state.evaluation.store, callee)) return true;
+	if (path.length == 0 && !doir.core.evaluation.hasBody(*state.evaluation.store, callee)) return true;
 	if (path.length != 0 && doir.core.lowering.isIntrinsicPrimitive(path)) return false;
 	foreach (ref item; fp.dynarray.slice(state.lowered.callees))
 		if (item.callSite == statement) return true;

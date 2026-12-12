@@ -116,6 +116,41 @@
 			],
 			"targetPath": "bin",
 			"targetName": "doir-core-std-suite"
+		},
+		{
+			"name": "capi-static",
+			"targetType": "staticLibrary",
+			"sourcePaths": [
+				"source"
+			],
+			"importPaths": [
+				"source"
+			],
+			"dflags-posix-ldc": [
+				"-relocation-model=pic"
+			],
+			"targetPath": "bin",
+			"targetName": "doir_core"
+		},
+		{
+			"name": "capi-shared",
+			"targetType": "dynamicLibrary",
+			"sourcePaths": [
+				"source"
+			],
+			"importPaths": [
+				"source"
+			],
+			"dflags-posix-ldc": [
+				"-relocation-model=pic"
+			],
+			"libs-posix": [
+				"ffi",
+				"pthread",
+				"m"
+			],
+			"targetPath": "bin",
+			"targetName": "doir_core"
 		}
 	],
 	"subConfigurations": {

@@ -32,9 +32,9 @@ static import doir.bench;
 static import doir.build;
 static import doir.checks;
 static import doir.comptime;
+static import doir.core.emission;
 static import doir.core.strings;
 static import doir.core.syntax.parser;
-static import doir.emission;
 static import doir.lsp.server;
 static import doir.mizu_runner;
 static import doir.module_cache;
@@ -401,7 +401,7 @@ private int printAll(ref diagnose.Manager manager) {
 }
 
 // Reports that `artifact` cannot be written under `output`; false if that report was refused.
-private bool reportUnwritable(ref diagnose.Manager manager, const(char)[] output, ref const doir.emission.Artifact artifact) {
+private bool reportUnwritable(ref diagnose.Manager manager, const(char)[] output, ref const doir.core.emission.Artifact artifact) {
 	diagnose.Diagnostic diagnostic;
 	diagnostic.kind = diagnose.Kind.error;
 	diagnostic.code = "O-Artifact";
@@ -590,7 +590,7 @@ private int runTargetCommand(int argc, char** argv, doir.build.Prelude prelude) 
 		return 0;
 	}
 	foreach (ref artifact; doir.build.artifactsOf(build)) {
-		const bytes = doir.emission.contents(build.emission.sections[artifact.section]);
+		const bytes = doir.core.emission.contents(build.emission.sections[artifact.section]);
 		if (doir.mizu_runner.isPortableMizuBytes(bytes)) {
 			const ran = doir.mizu_runner.runPortableBytes(bytes);
 			if (ran.ok) return 0;
