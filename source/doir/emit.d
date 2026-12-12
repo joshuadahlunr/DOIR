@@ -343,6 +343,11 @@ struct EmitState {
 	size_t emittedFunctions = 0; /// Non-program function specializations emitted by the latest `emitProgram`.
 	size_t emittedCalls = 0; /// Direct call sites emitted by the latest `emitProgram`.
 	size_t emittedLabels = 0; /// Intra-function `place_label` statements emitted by the latest `emitProgram`.
+	const(ecrs.registry.EntityId)[] exportedEntries = null; /// Routines exported by the active target across a `T-Bridge`.
+	bool emitProgramRoot = true; /// True when the active target runs top-level program statements; false on non-host targets exporting bridge entries.
+	doir.core.lowering.BridgePredicate isBridgeCall = null; /// Optional predicate identifying cross-target bridge calls (`T-Order`, `T-Bridge`).
+	ecrs.registry.EntityId function(void* context, ecrs.registry.EntityId callSite, ecrs.registry.EntityId callee) @nogc nothrow resolveBridgeHook = null; /// Optional resolver returning `compiler_impl.bridges.<peer>.call` for cross-target calls (`T-Bridge`).
+	void* bridgeContext = null; /// Opaque context forwarded to `isBridgeCall` and `resolveBridgeHook`.
 }
 
 /// Hook context binding `EmitState` and `doir.core.emission.Emission` for query compute callbacks.
@@ -862,7 +867,9 @@ private doir.passes.PassOutcome passLowerFunctions(ref doir.passes.PassContext c
 		if (emitted.outcome != doir.core.lowering.Lowered.done)
 			return toPassOutcome(mapCoreOutcome(*context.evaluation, emitted.outcome, emitted.pendingAt, emitted.pendingReason));
 	}
-	pipeline.state.emittedFunctions = fp.dynarray.size(pipeline.worklist) > 0 ? fp.dynarray.size(pipeline.worklist) - 1 : 0;
+	pipeline.state.emittedFunctions = fp.dynarray.size(pipeline.worklist) > 0
+		? (pipeline.state.emitProgramRoot ? fp.dynarray.size(pipeline.worklist) - 1 : fp.dynarray.size(pipeline.worklist))
+		: 0;
 	pipeline.loweredFunctions = true;
 	return doir.passes.PassOutcome.done;
 }
@@ -962,6 +969,16 @@ private LoweredResult computeLowerFunction(ref doir.query.QueryEngine engine, Fu
 		foreach (i; 0 .. key.keyCount) specKeys[i] = doir.core.lowering.KeyEntry([key.keys[i].parameter], key.keys[i].value);
 		result.outcome = doir.core.lowering.lowerFunction(*evaluation, key.routine, specKeys[0 .. key.keyCount], result.lowered, key.target, &reads);
 	}
+	if (result.outcome == doir.core.lowering.Lowered.done) {
+		auto semantics = cast(doir.semantics.Semantics*) engine.semantics;
+		auto state = semantics.emitContext !is null ? cast(EmitState*) semantics.emitContext : null;
+		if (!doir.core.lowering.threadEffectOrder(*evaluation, result.lowered, state !is null ? state.isBridgeCall : null, state !is null ? state.bridgeContext : null)) {
+			evaluation.refused = true;
+			result.outcome = doir.core.lowering.Lowered.failed;
+		} else {
+			assert(doir.core.lowering.verifyEffectOrder(*evaluation, result.lowered), "T-Order: lowered effect chain violated");
+		}
+	}
 	if (result.outcome == doir.core.lowering.Lowered.pending) {
 		result.pendingAt = evaluation.pendingAt;
 		result.pendingReason = evaluation.pendingReason;
@@ -1034,7 +1051,21 @@ private EmittedResult computeEmitFunction(ref doir.query.QueryEngine engine, Fun
 		evaluation.pendingAt = savedPendingAt;
 		evaluation.pendingReason = savedReason;
 	}
-	result.outcome = doir.core.emit.emitBoundFunction(state.core, *evaluation, *emission, key, lowered.lowered, allocated.allocation, result.contribution);
+	doir.core.emit.StandaloneHooks hooks;
+	bool useHooks = false;
+	foreach (exported; state.exportedEntries) {
+		if (exported == key.routine) {
+			hooks.isExportedEntry = true;
+			useHooks = true;
+			break;
+		}
+	}
+	if (state.resolveBridgeHook !is null) {
+		hooks.resolveBridgeHook = state.resolveBridgeHook;
+		hooks.context = state.bridgeContext;
+		useHooks = true;
+	}
+	result.outcome = doir.core.emit.emitBoundFunction(state.core, *evaluation, *emission, key, lowered.lowered, allocated.allocation, result.contribution, useHooks ? &hooks : null);
 	if (result.outcome == doir.core.lowering.Lowered.pending) {
 		result.pendingAt = evaluation.pendingAt;
 		result.pendingReason = evaluation.pendingReason;
@@ -1107,7 +1138,9 @@ private PlacedResult computePlaceSections(ref doir.query.QueryEngine engine, Pla
 			return result;
 		}
 	}
-	immutable ok = doir.core.emission.placeSections(*evaluation, *emission, key.target, key.program, fp.dynarray.slice(items), fp.dynarray.slice(imports), result.placed);
+	immutable useExportEntry = !state.emitProgramRoot && state.exportedEntries.length > 0;
+	immutable entrySymbol = useExportEntry ? state.exportedEntries[0] : key.program;
+	immutable ok = doir.core.emission.placeSections(*evaluation, *emission, key.target, entrySymbol, fp.dynarray.slice(items), fp.dynarray.slice(imports), result.placed);
 	result.outcome = ok ? doir.core.lowering.Lowered.done : doir.core.lowering.Lowered.failed;
 	transferDiagnostics(engine, *evaluation, reported);
 	if (evaluation.refused) {
@@ -1126,8 +1159,27 @@ private EmitState* emitStateOf(ref doir.semantics.Semantics semantics) {
 }
 
 
+private bool seedWorklist(ref const EmitState state, FunctionKey rootKey, ref fp.dynarray.DynamicArray!FunctionKey worklist) {
+	if (state.emitProgramRoot && !fp.dynarray.pushBack(worklist, rootKey)) return false;
+	foreach (exported; state.exportedEntries) {
+		FunctionKey exportKey;
+		exportKey.routine = exported;
+		exportKey.target = rootKey.target;
+		exportKey.targetIndex = rootKey.targetIndex;
+		bool seenExport = false;
+		foreach (ref existing; fp.dynarray.slice(worklist))
+			if (doir.core.emit.functionKeysEqual(existing, exportKey)) seenExport = true;
+		if (!seenExport && !fp.dynarray.pushBack(worklist, exportKey)) return false;
+	}
+	return true;
+}
+
 private doir.lowering.Lowered collectReachable(ref doir.query.QueryEngine engine, ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, FunctionKey rootKey, ref fp.dynarray.DynamicArray!FunctionKey worklist, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) imports, bool recordStats) {
-	if (!fp.dynarray.pushBack(worklist, rootKey)) return refuseEmit(evaluation);
+	if (!seedWorklist(state, rootKey, worklist)) return refuseEmit(evaluation);
+	if (!state.emitProgramRoot) {
+		if (recordStats) state.runtimeLines = state.exportedEntries.length;
+		if (fp.dynarray.size(worklist) == 0) return doir.lowering.Lowered.done;
+	}
 	for (size_t index = 0; index < fp.dynarray.size(worklist); ++index) {
 		immutable current = worklist[index];
 		const lowered = doir.query.query!LowerFunction(engine, current);
@@ -1137,11 +1189,15 @@ private doir.lowering.Lowered collectReachable(ref doir.query.QueryEngine engine
 		}
 		if (lowered.outcome != doir.core.lowering.Lowered.done)
 			return mapCoreOutcome(evaluation, lowered.outcome, lowered.pendingAt, lowered.pendingReason);
-		if (index == 0 && recordStats) state.runtimeLines = lowered.runtimeLines;
-		if (index == 0 && lowered.runtimeLines == 0) return doir.lowering.Lowered.done;
+		if (state.emitProgramRoot && index == 0) {
+			if (recordStats) state.runtimeLines = lowered.runtimeLines;
+			if (lowered.runtimeLines == 0 && state.exportedEntries.length == 0) return doir.lowering.Lowered.done;
+		}
 		if (recordStats) state.emittedLabels += countPlaceLabels(evaluation, lowered.lowered.root);
 		foreach (ref calleeRef; fp.dynarray.slice(lowered.lowered.callees)) {
 			if (recordStats) ++state.emittedCalls;
+			if (state.isBridgeCall !is null && state.isBridgeCall(state.bridgeContext, calleeRef.callSite, calleeRef.routine))
+				continue;
 			if (ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*evaluation.store, calleeRef.routine)) {
 				bool seenImport = false;
 				foreach (existing; fp.dynarray.slice(imports)) {
@@ -1160,6 +1216,46 @@ private doir.lowering.Lowered collectReachable(ref doir.query.QueryEngine engine
 		}
 	}
 	return doir.lowering.Lowered.done;
+}
+
+/// Runs a bundle level's `compiler_impl.write_bundle` over the build emission's populated `thinArtifacts` (`O-Bundle`).
+///
+/// Params:
+///   state = Build emit state holding the comptime host.
+///   evaluation = Active evaluation holding the bundle level.
+///   site = Site entity for diagnostics (typically the program or bundle site).
+///   bundleRoot = Bundle level root entity declaring `compiler_impl.write_bundle`.
+///
+/// Returns: Lowering outcome (`done`, `pending`, or `failed`).
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(runWriteBundle(state, evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity) == doir.lowering.Lowered.failed);
+/// ---
+doir.lowering.Lowered runWriteBundle(ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId bundleRoot) {
+	immutable writer = doir.core.emit.findTargetHook(evaluation, bundleRoot, "write_bundle");
+	if (writer == ecrs.registry.invalidEntity)
+		return failEmit(evaluation, site, "O-Bundle: the bundle level has no `compiler_impl.write_bundle`", "declare `compiler_impl.write_bundle` in the bundle namespace");
+	if (state.comptime !is null) {
+		doir.core.components.semantics.Comptime ignored;
+		final switch (doir.comptime.evaluate(*state.comptime, evaluation, site, writer, null, ignored, doir.comptime.FailurePolicy.reportErrors)) {
+			case doir.core.host.HookResult.done:
+				return doir.lowering.Lowered.done;
+			case doir.core.host.HookResult.pending:
+				return doir.lowering.Lowered.pending;
+			case doir.core.host.HookResult.failed:
+				return doir.lowering.Lowered.failed;
+		}
+	}
+	return mapCoreOutcome(evaluation, doir.core.emit.runZeroArgBody(state.core, evaluation, site, writer, bundleRoot), evaluation.pendingAt, evaluation.pendingReason);
 }
 
 private doir.lowering.Lowered runWriteObject(ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId program, ecrs.registry.EntityId target) {

@@ -227,6 +227,19 @@ private extern(C) HookResult modifyHook(uint flag)(void* host, ecrs.registry.Ent
 	return modify(host, site, argumentsOf(arguments, count), flag, result);
 }
 
+// meta.targets.compile_for: records that `declaration` is live on `target` (`T-Live`).
+private extern(C) HookResult compileForHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	auto evaluation = &evaluationOf(host);
+	auto given = argumentsOf(arguments, count);
+	if (given.length != 2 || given[0].kind != doir.core.components.semantics.ComptimeKind.entity || given[1].kind != doir.core.components.semantics.ComptimeKind.entity) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "T-Live: std.targets.compile_for expects a declaration and a target level", "pass a declaration and a target level such as `targets.mizu`");
+		return HookResult.failed;
+	}
+	if (!doir.core.modifiers.applyTarget(*evaluation, site, given[0].entity, given[1].entity))
+		return HookResult.failed;
+	return answer(result, given[0]);
+}
+
 
 // --- type queries ------------------------------------------------------------
 
@@ -964,6 +977,7 @@ static immutable Entry[] entries = [
 	Entry("meta.functions.always_inline_recursively", &modifyHook!(doir.core.components.ast.Flags.Flatten)),
 	Entry("meta.functions.load_from_library", &loadFromLibraryHook),
 	Entry("meta.functions.set_symbol_name", &setSymbolNameHook),
+	Entry("meta.targets.compile_for", &compileForHook),
 	Entry("meta.source_location.get", &doir.core.host_reflection.sourceLocationGetHook),
 	Entry("meta.source_location.start_line", &doir.core.host_reflection.sourceStartLineHook),
 	Entry("meta.source_location.start_column", &doir.core.host_reflection.sourceStartColumnHook),

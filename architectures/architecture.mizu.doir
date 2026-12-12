@@ -1,12 +1,12 @@
-// The Mizu backend (`roadmap.md` Phase 7c): the Mizu VM as a machine, written to satisfy `reference/machine.doir` (`T-Sig`), against Mizu's own instruction set.
-// A backends file pastes it into a namespace beside an operating system and `format.mizu.doir` (`OS-Target`, `O-Format`), makes that namespace a level and lowers it onto `compiler.levels.builtin` (`reference/backends.doir`).
-// Its instruction ids are those of `mizu.instructions.doir`, generated from the Mizu that runs its binaries (`tools/gen_mizu.d`), so the two cannot drift.
+// The Mizu architecture ISA backend (`roadmap.md` Phases 7c & 14): the Mizu VM instruction set and `std` primitives.
+// A backends file pastes it beside `abis/abi.mizu.doir`, an operating system, and `formats/format.mizu.doir` (`OS-Target`, `O-Format`), makes that namespace a level and lowers it onto `compiler.levels.builtin` (`reference/backends.doir`).
+// Its instruction ids are those of `architecture.mizu.instructions.doir`, generated from the Mizu that runs its binaries (`tools/gen_mizu.d`), so the two cannot drift.
 // Lowering runs a primitive's body once per call to emit its instructions (`L-Lower`); a primitive without one is a symbol lowering does not reach yet (`I-Extern`).
 // Its signatures name only level-0 and machine entities (`L-Mono`).
 
 // Mizu's instruction ids and the table hash its binaries carry; `format.mizu.doir` writes the hash into each binary's header.
 export instructions : namespace = {
-	path : compiler.byte_pointer = "mizu.instructions.doir"
+	path : compiler.byte_pointer = "architecture.mizu.instructions.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(path)
 }
 
@@ -49,22 +49,12 @@ export machine : namespace = {
 	a8 : compiler.assembler.register = 30
 	a233 : compiler.assembler.register = 255
 
-	// Register classes, as ranges; a repeated call adds a range.
-	// `x0`, `t16`, and `ra` are reserved; `t17` through `t19` are spill scratch registers.
-	_ : compiler.assembler.register = compiler.assembler.caller_saved_registers(t0, t15)
-	_ : compiler.assembler.register = compiler.assembler.scratch_registers(t17, t19)
-	_ : compiler.assembler.register = compiler.assembler.argument_registers(a0, a7)
-	_ : compiler.assembler.register = compiler.assembler.callee_saved_registers(a8, a233)
-
 	// Mizu stores every word least significant byte first, and its opcodes' fields are whole words, so its bits fill bytes least significant first too (`O-Bits`).
 	_ : compiler.pointer_sized = compiler.assembler.bit_order(compiler.assembler.least_significant_first)
 
 	// The passes of the edges onto and out of Mizu (`L-Lower`): `std_schedule` lowers standard DOIR onto Mizu and `schedule` emits, places, and writes the target image.
 	std_schedule : compiler.byte_pointer = "inline_functions"
 	schedule : compiler.byte_pointer = "sequential(assign_registers, materialize_immediates, materialize_labels, lower_functions, place_sections, write_object)"
-
-	// Closes the register classes; the return and yield registers are named per type, not per class.
-	_ : compiler.assembler.register = compiler.assembler.begin_register_allocation()
 }
 
 // Mizu's encoders and the extensions a program may call beyond `std` (`T-Device`); lowering runs the bodies, and the encoders write into `object.code`.
@@ -182,142 +172,6 @@ export mizu : namespace = {
 		a : compiler.assembler.register = compiler.assembler.register_for(T, value)
 		_ : compiler.pointer_sized = emit_opcode(instructions.core.debug_print, machine.x0, a, machine.x0)
 	}
-}
-
-// The calling-convention hooks (`T-Sig`): the five primitives a machine supplies for `std` to emit a function that inlining and folding did not remove.
-// The compiler calls them itself while lowering.
-// Each carries NeverComptime: every argument is known at compile time, so without it the evaluator would run them and emit nothing.
-// `compiler.entity` is the handle `std.meta.entity` aliases, so `L-Mono` holds.
-export compiler_impl : namespace = {
-	// `function` is a declaration handle, not a value: a call site cannot name a label buried in the callee's body (`R-Unqual` walks outward only), so lowering hands over the function itself.
-	frame_t : type = (function: compiler.entity)
-	_ : type = compiler.never_comptime(frame_t)
-	callee_saved_loop_t : type = (function: compiler.entity, i: compiler.pointer_sized, count: compiler.pointer_sized, offset: compiler.pointer_sized)
-	_ : type = compiler.never_comptime(callee_saved_loop_t)
-	save_callee_saved : callee_saved_loop_t = {
-		more : machine.u1 = std.integer.is_less(i, count)
-		save_one : block = {
-			reg : compiler.assembler.register = compiler.assembler.callee_saved_at(function, i)
-			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, offset)
-			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, reg, machine.t16)
-			one : compiler.pointer_sized = 1
-			eight : compiler.pointer_sized = 8
-			next_i : compiler.pointer_sized = std.integer.add(i, one)
-			next_offset : compiler.pointer_sized = std.integer.add(offset, eight)
-			_ : void = save_callee_saved(function, next_i, count, next_offset)
-		}
-		done : block = {}
-		_ : void = std.if(more, save_one, done)
-	}
-	restore_callee_saved : callee_saved_loop_t = {
-		more : machine.u1 = std.integer.is_less(i, count)
-		restore_one : block = {
-			reg : compiler.assembler.register = compiler.assembler.callee_saved_at(function, i)
-			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, offset)
-			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, reg, machine.t16, machine.x0)
-			one : compiler.pointer_sized = 1
-			eight : compiler.pointer_sized = 8
-			next_i : compiler.pointer_sized = std.integer.add(i, one)
-			next_offset : compiler.pointer_sized = std.integer.add(offset, eight)
-			_ : void = restore_callee_saved(function, next_i, count, next_offset)
-		}
-		done : block = {}
-		_ : void = std.if(more, restore_one, done)
-	}
-
-	// Frame setup below `function`'s entry label: pushes the local frame, return address, and used callee-saved registers onto Mizu's stack.
-	prologue : frame_t = {
-		frame : compiler.pointer_sized = compiler.assembler.frame_size(function)
-		count : compiler.pointer_sized = compiler.assembler.callee_saved_count(function)
-		eight : compiler.pointer_sized = 8
-		saved_bytes : compiler.pointer_sized = std.integer.multiply(count, eight)
-		ra_end : compiler.pointer_sized = std.integer.add(frame, eight)
-		total : compiler.pointer_sized = std.integer.add(ra_end, saved_bytes)
-		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.stack_push_immediate, machine.x0, total)
-		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, frame)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, machine.ra, machine.t16)
-		zero : compiler.pointer_sized = 0
-		_ : void = save_callee_saved(function, zero, count, ra_end)
-	}
-	// Teardown: restores callee-saved registers and the return address from Mizu's stack, pops the frame, and jumps back.
-	epilogue : frame_t = {
-		frame : compiler.pointer_sized = compiler.assembler.frame_size(function)
-		count : compiler.pointer_sized = compiler.assembler.callee_saved_count(function)
-		eight : compiler.pointer_sized = 8
-		saved_bytes : compiler.pointer_sized = std.integer.multiply(count, eight)
-		ra_end : compiler.pointer_sized = std.integer.add(frame, eight)
-		total : compiler.pointer_sized = std.integer.add(ra_end, saved_bytes)
-		zero : compiler.pointer_sized = 0
-		_ : void = restore_callee_saved(function, zero, count, ra_end)
-		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, frame)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, machine.ra, machine.t16, machine.x0)
-		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.stack_pop_immediate, machine.x0, total)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.x0, machine.ra, machine.x0)
-	}
-
-	// Moves a spilled 64-bit register slot between Mizu's stack frame and scratch register `reg` (`REG-Phys`).
-	spill_t : type = (T: type, reg: compiler.assembler.register, offset: compiler.pointer_sized)
-	_ : type = compiler.never_comptime(spill_t)
-	load_spill : spill_t = {
-		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, offset)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, reg, machine.t16, machine.x0)
-	}
-	store_spill : spill_t = {
-		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, offset)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, reg, machine.t16)
-	}
-
-	// One move per argument, into the register its position names.
-	// Recursive, since each argument lands in a different register: `i` is the slot as much as the index.
-	pass_arguments_t : type = (call: compiler.entity, i: machine.pointer_sized)
-	_ : type = compiler.never_comptime(pass_arguments_t)
-	pass_arguments : pass_arguments_t = {
-		count : compiler.pointer_sized = compiler.argument_count(call)
-		more : machine.u1 = std.integer.is_less(i, count)
-		pass_one : block = {
-			argument : compiler.entity = compiler.argument(call, i)
-			from : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, argument)
-			first : machine.pointer_sized = 22	// a0
-			slot : machine.pointer_sized = std.integer.add(first, i)
-			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, slot, from, machine.x0)
-			one : machine.pointer_sized = 1
-			next : machine.pointer_sized = std.integer.add(i, one)
-			_ : void = pass_arguments(call, next)
-		}
-		passed : block = {}
-		_ : void = std.if(more, pass_one, passed)
-	}
-
-	// Passes the call's arguments, leaves the return address in the return-address register for the prologue to spill, and jumps to `function`'s entry label.
-	transfer_t : type = (function: compiler.entity, call: compiler.entity)
-	_ : type = compiler.never_comptime(transfer_t)
-	// The call's own register holds the entry's address for the jump, then the result, copied out of `a0`.
-	call : transfer_t = {
-		zero : machine.pointer_sized = 0
-		_ : void = pass_arguments(call, zero)
-		number : compiler.pointer_sized = compiler.assembler.label_number(function)
-		out : compiler.assembler.register = compiler.assembler.return_register(compiler.pointer_sized)
-		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, out, number)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.ra, out, machine.x0)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, out, machine.a0, machine.x0)
-	}
-
-	// Moves `value` into the return register, `a0`, and tears the frame down there: Mizu's teardown is one jump, so each exit point has its own (`WF-Term`).
-	emit_return_t : type = (T: deduced type, value: T, function: compiler.entity)
-	_ : type = compiler.never_comptime(emit_return_t)
-	emit_return : emit_return_t = {
-		from : compiler.assembler.register = compiler.assembler.register_for(T, value)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.a0, from, machine.x0)
-		_ : void = epilogue(function)
-	}
-
-	// Bridge hooks (`T-Bridge`), needed only in a build with several targets; each side writes its half.
-	// Emits `function` as an entry point other targets can call.
-	export_entry : frame_t
-	// One namespace per target this backend calls into, named after the declaration holding the target (`targets.spirv` gives `bridges.spirv`).
-	// Its `call : transfer_t` marshals arguments and result, replacing `call` above for a callee live only there; a target with no namespace here cannot be called from this one.
-	// Mizu calls no other target, so it declares none.
-	bridges : namespace = {}
 }
 
 // Backend primitives (`T-Sig`, `I-Extern`): the bodyless prototypes of `standard.doir` that are neither host hooks nor emulated, under the same names, so `R-Mangle` gives them the same symbols.

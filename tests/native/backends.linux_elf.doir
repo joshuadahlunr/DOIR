@@ -1,7 +1,9 @@
 // Linux x86-64 dynamic ELF64 backend for native end-to-end tests (`roadmap.md` Phase 9).
 x64_linux_elf : namespace = {
-	machine_path : compiler.byte_pointer = "../../machines/x86_64.doir"
-	_ : compiler.pointer_sized = compiler.paste_file(machine_path)
+	arch_path : compiler.byte_pointer = "../../architectures/architecture.x86.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "../../abis/abi.x86.sysv.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
 	os_path : compiler.byte_pointer = "../../os/os.linux.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(os_path)
 	output_path : compiler.byte_pointer = "program"

@@ -1,5 +1,5 @@
 /// Full-path DOIR-backend native x86-64 JIT and comptime execution engine (`roadmap.md` Phase 12, `C-Interpret`, `H-Det`, `L-Lower`).
-/// Compiles lowered comptime functions through the real DOIR compiler pipeline (`machines/x86_64.doir` + `os/os.comptime.doir` + `formats/format.jit.doir`, or any user `compiler.jit_backend(level)` override) via `doir.core.emit.emitStandaloneFunction`, `doir.core.emission.placeSections`, and `doir.core.jit_loader.loadImage` into strictly W^X-sealed memory.
+/// Compiles lowered comptime functions through the real DOIR compiler pipeline (`architectures/architecture.x86.doir` + `abis/abi.x86.sysv.doir` + `os/os.comptime.doir` + `formats/format.jit.doir`, or any user `compiler.jit_backend(level)` override) via `doir.core.emit.emitStandaloneFunction`, `doir.core.emission.placeSections`, and `doir.core.jit_loader.loadImage` into strictly W^X-sealed memory.
 /// Routes checked `ComptimeMemory` operations, `N-Undefined` arithmetic traps, `N-Overflow` predicates, cooperative `IL-Steps` deadline polls, `DG-Assert`, `HostServices`, and `std.os.*` hooks through register-preserving W^X runtime stubs with zero RWX mappings.
 ///
 /// Examples:
@@ -82,12 +82,12 @@ const(doir.core.jit.NativeEngine)* nativeEngine() {
 	return &nativeX64Engine;
 }
 
-/// Returns the System V AMD64 register profile matching `machines/x86_64.doir` (`xmm0..xmm12` allocatable, `xmm13..xmm14` float scratch, `r10..r11` general scratch, reserving `xmm15` for internal encoder ops).
+/// Returns the System V AMD64 register profile matching `abis/abi.x86.sysv.doir` (`xmm0..xmm12` allocatable, `xmm13..xmm14` float scratch, `r10..r11` general scratch, reserving `xmm15` for internal encoder ops).
 ///
 /// Params:
 ///   targetIndex = Per-target component index.
 ///
-/// Returns: Populated `RegisterProfile` matching `machines/x86_64.doir`.
+/// Returns: Populated `RegisterProfile` matching `abis/abi.x86.sysv.doir`.
 ///
 /// Examples:
 /// ---
@@ -446,7 +446,7 @@ private extern(C) doir.core.host.HookResult backendBuildFold(void* host, ecrs.re
 		*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], value, doir.core.components.semantics.ComptimeKind.integer);
 		return doir.core.host.HookResult.done;
 	}
-	if (path == "assembler.register_range" || path == "jit_backend" || fp.string.startsWith(path, "levels.")) {
+	if (path == "assembler.register_range" || path == "assembler.unified_argument_slots" || path == "jit_backend" || fp.string.startsWith(path, "levels.")) {
 		*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 0, doir.core.components.semantics.ComptimeKind.integer);
 		return doir.core.host.HookResult.done;
 	}

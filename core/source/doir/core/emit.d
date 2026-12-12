@@ -1,5 +1,5 @@
 /// Standalone per-function machine body emitter (`roadmap.md` Phase 9, Phase 12 & Phase 13).
-/// Evaluates DOIR-source machine emitter bodies (`machines/x86_64.doir`, `os/os.comptime.doir`, `formats/format.jit.doir`, etc.) against detached lowered IR and linear-scan register allocations without requiring a `QueryEngine`, writing bytes and relocations into an isolated `doir.core.emission.Contribution`.
+/// Evaluates DOIR-source architecture/ABI emitter bodies (`architectures/architecture.x86.doir`, `abis/abi.x86.sysv.doir`, `os/os.comptime.doir`, `formats/format.jit.doir`, etc.) against detached lowered IR and linear-scan register allocations without requiring a `QueryEngine`, writing bytes and relocations into an isolated `doir.core.emission.Contribution`.
 /// Full `DOIR`'s `doir.emit` wraps this engine inside memoized `LowerFunction`, `AllocateRegisters`, `EmitFunction`, and `PlaceSections` queries.
 ///
 /// Examples:
@@ -112,6 +112,7 @@ struct TargetProfile {
 	mixin ecrs.relation.Relates!"target";
 	fp.dynarray.DynamicArray!(doir.core.regalloc.RegisterRange) ranges; /// Declared register ranges, in evaluation order.
 	doir.core.regalloc.OwnedRegisterProfile profile; /// Built register profile for this target.
+	bool unifiedArgSlots = false; /// True when the ABI declares shared positional GPR/float argument slots (e.g. Win64).
 	bool built = false; /// True once `profile` reflects `ranges`.
 }
 
@@ -158,7 +159,9 @@ struct StandaloneHooks {
 	bool hasComptimeMemory = false; /// True when `ComptimeMemory` frame enter/exit and checked memory calls should be emitted.
 	bool pollDeadline = false; /// True to emit cooperative `IL-Steps` deadline polls at function entries and labels even outside comptime mode.
 	bool checkedArith = false; /// True to emit trap-safe checked division, remainder, shift, overflow, and halt helpers even outside comptime mode.
+	bool isExportedEntry = false; /// True when emitting a cross-target entry function through `compiler_impl.export_entry` (`T-Bridge`).
 	ecrs.registry.EntityId function(void* context, ecrs.registry.EntityId callSite) @nogc nothrow resolveCallSymbol = null; /// Returns the relocation symbol entity for a direct call site.
+	ecrs.registry.EntityId function(void* context, ecrs.registry.EntityId callSite, ecrs.registry.EntityId callee) @nogc nothrow resolveBridgeHook = null; /// Returns `compiler_impl.bridges.<peer>.call` for a cross-target call site, or `invalidEntity` for ordinary calls (`T-Bridge`).
 	ecrs.registry.EntityId function(void* context, ecrs.registry.EntityId callee) @nogc nothrow resolveExternalSymbol = null; /// Returns the relocation symbol entity for a bodyless registered external C prototype, or `invalidEntity`.
 	bool function(void* context, ecrs.registry.EntityId statement, const(char)[] path, const(char)[] builtin) @nogc nothrow isStatementHook = null; /// True when `statement` dispatches through a runtime comptime or host-callback hook instead of a machine emitter body.
 	ulong function(void* context, ecrs.registry.EntityId statement, ref doir.core.evaluation.Evaluation evaluation) @nogc nothrow registerStatementHook = null; /// Registers a `HostServices`, external callback, or compiler hook call and returns its hook index, or `ulong.max` on failure.
@@ -227,6 +230,34 @@ bool addRegisterRange(ref EmitCore state, ecrs.registry.EntityId target, doir.co
 	return true;
 }
 
+/// Marks `target` as using shared positional integer/float argument slots (`compiler.assembler.unified_argument_slots`, e.g. Win64).
+///
+/// Params:
+///   state = Build emit state.
+///   target = Backend level root entity.
+///
+/// Returns: False on allocation refusal.
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// EmitCore state;
+/// scope(exit) free(state);
+/// assert(enableUnifiedArgSlots(state, ecrs.registry.EntityId(5)));
+/// assert(targetProfile(state, ecrs.registry.EntityId(5)).unifiedArgSlots);
+/// ---
+bool enableUnifiedArgSlots(ref EmitCore state, ecrs.registry.EntityId target) {
+	foreach (ref item; fp.dynarray.slice(state.targets)) {
+		if (item.target != target) continue;
+		item.unifiedArgSlots = true;
+		item.built = false;
+		return true;
+	}
+	TargetProfile created;
+	created.target = target;
+	created.unifiedArgSlots = true;
+	return fp.dynarray.pushBack(state.targets, created);
+}
+
 /// Finds the `TargetProfile` recorded for `target`, or null if none was registered.
 ///
 /// Params:
@@ -275,6 +306,7 @@ bool resolveProfile(ref EmitCore state, ecrs.registry.EntityId target, size_t ta
 	if (!entry.built) {
 		if (!doir.core.regalloc.buildRegisterProfile(fp.dynarray.slice(entry.ranges), entry.profile, targetIndex))
 			return false;
+		if (entry.unifiedArgSlots) entry.profile.unifiedArgSlots = true;
 		entry.built = true;
 	}
 	entry.profile.targetIndex = targetIndex;
@@ -481,6 +513,7 @@ doir.core.lowering.Lowered emitStandaloneFunction(
 	active.funcSlot = 1;
 	active.symbolEntity = symbolEntity;
 	active.standalone = hooks;
+	active.standaloneEntry = hooks !is null;
 	collectCalleeSaved(active);
 	if (!collectLocalLabels(active, evaluation, statements)) return refuseEmit(evaluation);
 
@@ -647,6 +680,7 @@ private struct ActiveFunction {
 	bool resultIsFloat = false;
 	bool inCallMarshal = false;
 	StandaloneHooks* standalone = null;
+	bool standaloneEntry = false;
 }
 
 private struct MachineBinding {
@@ -682,6 +716,7 @@ private struct BodyYield {
 ///   lowered = Detached lowered IR for `key`.
 ///   allocation = Register and frame allocation for `lowered`.
 ///   contribution = Output contribution populated on `Lowered.done`.
+///   hooks = Optional standalone/bridge hooks (`isExportedEntry`, `resolveBridgeHook`, etc.), or null.
 ///
 /// Returns: Emission outcome (`done`, `pending`, or `failed`).
 /// Examples:
@@ -704,7 +739,7 @@ private struct BodyYield {
 /// scope(exit) doir.core.emission.free(contribution);
 /// assert(emitBoundFunction(state, evaluation, emission, key, lowered, allocation, contribution) == doir.core.lowering.Lowered.failed);
 /// ---
-doir.core.lowering.Lowered emitBoundFunction(ref EmitCore state, ref doir.core.evaluation.Evaluation evaluation, ref doir.core.emission.Emission emission, FunctionKey key, ref const doir.core.lowering.LoweredFunction lowered, ref const doir.core.regalloc.AllocationResult allocation, ref doir.core.emission.Contribution contribution) {
+doir.core.lowering.Lowered emitBoundFunction(ref EmitCore state, ref doir.core.evaluation.Evaluation evaluation, ref doir.core.emission.Emission emission, FunctionKey key, ref const doir.core.lowering.LoweredFunction lowered, ref const doir.core.regalloc.AllocationResult allocation, ref doir.core.emission.Contribution contribution, StandaloneHooks* hooks = null) {
 	const rootBlock = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, lowered.root);
 	if (rootBlock is null)
 		return failEmit(evaluation, key.routine, "L-Lower: bound emission requires a lowered function block", "lower the function before emitting it");
@@ -717,6 +752,7 @@ doir.core.lowering.Lowered emitBoundFunction(ref EmitCore state, ref doir.core.e
 	active.key = key;
 	active.lowered = &lowered;
 	active.allocation = &allocation;
+	active.standalone = hooks;
 	if (!resolveProfile(state, key.target, key.targetIndex, active.profile)) {
 		evaluation.refused = true;
 		return doir.core.lowering.Lowered.failed;
@@ -757,7 +793,7 @@ doir.core.lowering.Lowered emitBoundFunction(ref EmitCore state, ref doir.core.e
 // --- function emission pipeline ----------------------------------------------
 
 private doir.core.lowering.Lowered emitFunctionBody(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, const(ecrs.registry.EntityId)[] statements) {
-	immutable isStandalone = active.standalone !is null;
+	immutable isStandalone = active.standaloneEntry;
 	immutable isProgram = active.key.routine == evaluation.program;
 	immutable needsPrologue = isStandalone || !isProgram || active.allocation.stackFrameBytes > 0
 		|| active.calleeSavedCount > 0 || fp.dynarray.size(active.lowered.callees) > 0
@@ -772,9 +808,14 @@ private doir.core.lowering.Lowered emitFunctionBody(ref ActiveFunction active, r
 		if (placed != doir.core.lowering.Lowered.done) return placed;
 	}
 	if (needsPrologue) {
-		immutable prologue = findTargetHook(evaluation, active.key.target, "prologue");
+		immutable exportedEntry = active.standalone !is null && active.standalone.isExportedEntry;
+		immutable prologue = exportedEntry
+			? findTargetHook(evaluation, active.key.target, "export_entry")
+			: findTargetHook(evaluation, active.key.target, "prologue");
 		if (prologue == ecrs.registry.invalidEntity)
-			return failEmit(evaluation, active.key.routine, "T-Sig: the host target has no `compiler_impl.prologue`, so this function cannot be emitted", "give the machine a `compiler_impl.prologue` body");
+			return failEmit(evaluation, active.key.routine,
+				exportedEntry ? "T-Bridge: target has no `compiler_impl.export_entry`, so this cross-target entry cannot be emitted" : "T-Sig: the host target has no `compiler_impl.prologue`, so this function cannot be emitted",
+				exportedEntry ? "give the target backend a `compiler_impl.export_entry` body" : "give the machine a `compiler_impl.prologue` body");
 		doir.core.components.semantics.Comptime[1] frameArg = [doir.core.components.semantics.Comptime([active.key.routine], 0, doir.core.components.semantics.ComptimeKind.entity)];
 		active.currentStatement = active.key.routine;
 		immutable pro = runHook(active, evaluation, active.key.routine, prologue, frameArg[], ecrs.registry.invalidEntity);
@@ -909,7 +950,7 @@ private doir.core.lowering.Lowered emitStatement(ref ActiveFunction active, ref 
 	}
 	const inputsComp = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
 	const operands = inputsComp is null ? null : fp.dynarray.slice(inputsComp.related);
-	if (path == "return") {
+	if (path == "return" || builtin == "return") {
 		endedWithReturn = true;
 		return emitReturnStatement(active, evaluation, statement, operands);
 	}
@@ -952,11 +993,12 @@ private doir.core.lowering.Lowered emitReturnStatement(ref ActiveFunction active
 	return runHook(active, evaluation, statement, hook, returnArguments[], ecrs.registry.invalidEntity);
 }
 
-private doir.core.lowering.Lowered emitCallToResolvedSymbol(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ecrs.registry.EntityId targetSym, ulong targetLabel, const(ecrs.registry.EntityId)[] operands) {
-	immutable callHook = findTargetHook(evaluation, active.key.target, "call");
+private doir.core.lowering.Lowered emitCallToResolvedSymbol(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ecrs.registry.EntityId targetSym, ulong targetLabel, const(ecrs.registry.EntityId)[] operands, ecrs.registry.EntityId bridgeHook = ecrs.registry.invalidEntity) {
+	immutable callHook = bridgeHook != ecrs.registry.invalidEntity ? bridgeHook : findTargetHook(evaluation, active.key.target, "call");
 	if (callHook == ecrs.registry.invalidEntity)
 		return failEmit(evaluation, statement, "T-Sig: the host target has no `compiler_impl.call`", "give the machine a `compiler_impl.call` body");
-	if (active.profile.unifiedArgSlots) {
+	immutable singleBankUnified = active.profile.unifiedArgSlots && active.profile.generalArgRegs.ptr == active.profile.floatArgRegs.ptr;
+	if (singleBankUnified) {
 		immutable copied = preCopyConflictingCallArgs(active, evaluation, statement, operands);
 		if (copied != doir.core.lowering.Lowered.done) return copied;
 	}
@@ -995,7 +1037,10 @@ private doir.core.lowering.Lowered emitDirectCallStatement(ref ActiveFunction ac
 		targetSym = calleeSlot.symbol;
 		targetLabel = cast(ulong) calleeSlot.slot << 16;
 	}
-	return emitCallToResolvedSymbol(active, evaluation, statement, targetSym, targetLabel, operands);
+	ecrs.registry.EntityId bridgeHook = ecrs.registry.invalidEntity;
+	if (active.standalone !is null && active.standalone.resolveBridgeHook !is null)
+		bridgeHook = active.standalone.resolveBridgeHook(active.standalone.context, statement, calleeRef.routine);
+	return emitCallToResolvedSymbol(active, evaluation, statement, targetSym, targetLabel, operands, bridgeHook);
 }
 
 private bool isCheckedArithPath(const(char)[] path) {
@@ -1499,9 +1544,11 @@ private doir.core.lowering.Lowered executeLine(ref BodyRunner runner, ecrs.regis
 		}
 		values[i] = found.get.value;
 	}
-	if (path == "return" || path == "block_result") {
+	char[128] builtinBuf;
+	immutable isReturnOp = path == "return" || (path.length == 0 && doir.core.profile.builtinPath(*evaluation, callee, builtinBuf) == "return");
+	if (isReturnOp || path == "block_result") {
 		yield.yielded = true;
-		yield.returned = path == "return";
+		yield.returned = isReturnOp;
 		if (rawArgs.length == 1) yield.value = values[0];
 		yield.type = runnerLineType(runner, line);
 		return doir.core.lowering.Lowered.done;
@@ -1780,7 +1827,10 @@ const(LabelSlot)* ensureSlot(ref EmitCore state, ref doir.core.evaluation.Evalua
 		if (const typed = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, key.routine))
 			cast(void) ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, sym, *typed);
 	}
-	immutable nextSlot = cast(uint) (fp.dynarray.size(state.labelSlots) + 1);
+	uint perTargetCount = 0;
+	foreach (ref item; fp.dynarray.slice(state.labelSlots))
+		if (item.key.target == key.target) ++perTargetCount;
+	immutable nextSlot = perTargetCount + 1;
 	if (!fp.dynarray.pushBack(state.labelSlots, LabelSlot([sym], key, nextSlot))) return null;
 	return &state.labelSlots[fp.dynarray.size(state.labelSlots) - 1];
 }
@@ -1848,9 +1898,8 @@ private size_t findTargetCodeSection(ref doir.core.evaluation.Evaluation evaluat
 	return fp.pointer.notFound;
 }
 
-private ulong targetByteOrder(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target) {
-	if (target == ecrs.registry.invalidEntity || evaluation.strings is null) return 0;
-	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, target);
+private ulong targetByteOrderInBlock(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId blockRoot, ref bool found) {
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, blockRoot);
 	if (block is null) return 0;
 	foreach (entry; fp.dynarray.slice(block.related)) {
 		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, entry);
@@ -1863,9 +1912,26 @@ private ulong targetByteOrder(ref doir.core.evaluation.Evaluation evaluation, ec
 			const resolved = doir.core.resolution.alpha(evaluation, member, member, null);
 			immutable targetEntity = resolved.outcome == doir.core.resolution.Outcome.found ? doir.core.types.demandThrough(evaluation, resolved.entity) : doir.core.types.demandThrough(evaluation, member);
 			const foundValue = doir.core.folding.valueOf(evaluation, targetEntity);
-			if (!foundValue.isNull && foundValue.get.kind == doir.core.components.semantics.ComptimeKind.integer)
+			if (!foundValue.isNull && foundValue.get.kind == doir.core.components.semantics.ComptimeKind.integer) {
+				found = true;
 				return foundValue.get.bits;
+			}
 		}
+	}
+	return 0;
+}
+
+private ulong targetByteOrder(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target) {
+	if (target == ecrs.registry.invalidEntity || evaluation.strings is null) return 0;
+	bool found = false;
+	immutable direct = targetByteOrderInBlock(evaluation, target, found);
+	if (found) return direct;
+	immutable targetLvl = doir.core.evaluation.levelOf(evaluation, target);
+	if (targetLvl == fp.pointer.notFound) return 0;
+	foreach (i, root; fp.dynarray.slice(evaluation.levels)) {
+		if (i == targetLvl || root == target || !doir.core.evaluation.sees(evaluation, targetLvl, i)) continue;
+		immutable below = targetByteOrderInBlock(evaluation, root, found);
+		if (found) return below;
 	}
 	return 0;
 }
@@ -2122,10 +2188,26 @@ private ecrs.registry.EntityId findTargetUnder(ref doir.core.evaluation.Evaluati
 		segments[count++] = path[start .. i];
 		start = i + 1;
 	}
-	return findTargetPath(evaluation, target, segments[0 .. count]);
+	return findTargetPathWithBelow(evaluation, target, segments[0 .. count]);
 }
 
-/// Looks up `compiler_impl.<name>` inside backend namespace `target`, or returns `invalidEntity`.
+// Searches `target` first, then any lower helper/architecture level visible beneath `target` (`T-Device`).
+private ecrs.registry.EntityId findTargetPathWithBelow(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, const(char[])[] segments) {
+	immutable direct = findTargetPath(evaluation, target, segments);
+	if (direct != ecrs.registry.invalidEntity) return direct;
+	immutable targetLvl = doir.core.evaluation.levelOf(evaluation, target);
+	if (targetLvl == fp.pointer.notFound) return ecrs.registry.invalidEntity;
+	const levels = fp.dynarray.slice(evaluation.levels);
+	foreach (i, root; levels) {
+		if (i == targetLvl || root == target) continue;
+		if (!doir.core.evaluation.sees(evaluation, targetLvl, i)) continue;
+		immutable found = findTargetPath(evaluation, root, segments);
+		if (found != ecrs.registry.invalidEntity) return found;
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+/// Looks up `compiler_impl.<name>` inside backend namespace `target` (or a shared `T-Device` level below it), or returns `invalidEntity`.
 ///
 /// Params:
 ///   evaluation = Active evaluation holding the store and strings.
@@ -2146,7 +2228,31 @@ private ecrs.registry.EntityId findTargetUnder(ref doir.core.evaluation.Evaluati
 /// ---
 ecrs.registry.EntityId findTargetHook(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, string name) {
 	const(char[])[2] path = ["compiler_impl", name];
-	return findTargetPath(evaluation, target, path[]);
+	return findTargetPathWithBelow(evaluation, target, path[]);
+}
+
+/// Looks up `compiler_impl.bridges.<peerName>.call` inside backend namespace `target` (or a shared level below it) (`T-Bridge`).
+///
+/// Params:
+///   evaluation = Active evaluation holding the store and strings.
+///   target = Caller backend namespace root entity.
+///   peerName = Declaration name of the callee's target (e.g. `"b"`, `"spirv"`).
+///
+/// Returns: Bridge call hook entity id, or `ecrs.registry.invalidEntity`.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(findTargetBridgeCall(evaluation, ecrs.registry.invalidEntity, "b") == ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId findTargetBridgeCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, const(char)[] peerName) {
+	const(char[])[4] path = ["compiler_impl", "bridges", peerName, "call"];
+	return findTargetPathWithBelow(evaluation, target, path[]);
 }
 
 private doir.core.host.HookResult numberResult(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ulong value, ref doir.core.components.semantics.Comptime result) {

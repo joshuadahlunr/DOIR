@@ -38,7 +38,7 @@ CORPUS = ROOT / "tests/conformance"
 
 
 # The tags whose cases need the full profile's tower, targets or output (P-Core); every `O-` tag is one too.
-FULL_TAGS = {"L-Tower", "L-Scan", "L-Lower", "L-Sema", "L-Bind", "T-Value", "T-Split", "T-Bridge", "T-Live", "OS-Target"}
+FULL_TAGS = {"L-Tower", "L-Scan", "L-Lower", "L-Sema", "L-Bind", "T-Value", "T-Split", "T-Bridge", "T-Live", "T-Device", "T-Order", "OS-Target"}
 
 
 def profile_of(case, tag, name):

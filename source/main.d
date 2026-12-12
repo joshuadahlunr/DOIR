@@ -340,6 +340,12 @@ private bool commitInputFiles(ref doir.query.QueryEngine engine, ref doir.core.s
 	return true;
 }
 
+// Reports `T-Split` comptime query-sharing statistics to `stderr` for multi-target builds (`roadmap.md` Phase 14).
+private void reportTargetStats(ref const doir.build.Build build) {
+	if (build.targetStats.targetCount > 1)
+		cast(void) fp.io.print(fp.io.Console.error, "doir: multi-target (", build.targetStats.targetCount, " targets): ", build.targetStats.sharedEvaluatedOnce, " shared comptime queries evaluated once, ", build.targetStats.perTargetEvaluated, " per-target\n");
+}
+
 // Builds a single committed file directly in `engine`'s store; writes if `writing`, prints diagnostics, and returns exit status.
 private int buildSingle(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ecrs.registry.EntityId file, ref const Inputs inputs, bool writing, doir.build.Prelude prelude, ref diagnose.Manager manager) {
 	doir.build.Build build;
@@ -349,6 +355,7 @@ private int buildSingle(ref doir.query.QueryEngine engine, ref doir.core.strings
 	build.comptime.host = inputs.comptimeHost;
 	immutable outcome = doir.build.evaluate(build);
 	if (outcome == doir.build.Outcome.refused || !doir.build.report(build, manager)) return outOfMemory();
+	if (outcome == doir.build.Outcome.built) reportTargetStats(build);
 	doir.build.Build*[1] one = [&build];
 	if (outcome == doir.build.Outcome.built && writing && !writeAll(one[], manager)) return outOfMemory();
 	return printAll(manager);
@@ -369,6 +376,7 @@ private int buildAll(size_t at, bool built, doir.build.Build*[] builds, const(ch
 		build.comptime.host = inputs.comptimeHost;
 		immutable outcome = doir.build.evaluate(build);
 		if (outcome == doir.build.Outcome.refused || !doir.build.report(build, manager)) return outOfMemory();
+		if (outcome == doir.build.Outcome.built) reportTargetStats(build);
 		return buildAll(at + 1, built && outcome == doir.build.Outcome.built, builds, paths, texts, inputs, writing, prelude, workers, manager);
 	}
 	if (built && writing && !writeAll(builds, manager)) return outOfMemory();

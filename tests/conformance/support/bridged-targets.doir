@@ -1,0 +1,71 @@
+// Backends for T-Bridge and T-Order: System V x86-64 host (`a`) bridging to a Win64 x86-64 flat kernel (`b`).
+// profile: full
+b_backend : namespace = {
+	arch_path : compiler.byte_pointer = "../../../architectures/architecture.x86.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "../../../abis/abi.x86.win64.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "../../../os/os.freestanding.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	output_path : compiler.byte_pointer = "kernel.bin"
+	format_path : compiler.byte_pointer = "../../../formats/format.flat.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+}
+a_backend : namespace = {
+	arch_path : compiler.byte_pointer = "../../../architectures/architecture.x86.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "../../../abis/abi.x86.sysv.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "../../../os/os.linux.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	elf_machine : compiler.pointer_sized = 62
+	elf_osabi : compiler.pointer_sized = 0
+	elf_interpreter : compiler.byte_pointer = "/lib64/ld-linux-x86-64.so.2"
+	elf_reloc_glob_dat : compiler.pointer_sized = 6
+	output_path : compiler.byte_pointer = "bridged.elf"
+	format_path : compiler.byte_pointer = "../../../formats/format.elf.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+	export compiler_impl : namespace = {
+		bridges : namespace = {
+			b : namespace = {
+				// Embeds the Win64 kernel bytes inline behind a short jump and invokes them using Win64 ABI (`rcx, rdx, r8, r9`, 32B shadow space).
+				call_t : type = (function: compiler.entity, call: compiler.entity)
+				_ : type = compiler.never_comptime(call_t)
+				call : call_t = {
+					zero : compiler.pointer_sized = 0
+					one : compiler.pointer_sized = 1
+					four : compiler.pointer_sized = 4
+					shadow : compiler.pointer_sized = 32
+					op_e9 : compiler.pointer_sized = 0xE9
+					op_e8 : compiler.pointer_sized = 0xE8
+					k_size : compiler.pointer_sized = compiler.artifacts.size(zero)
+					_ : compiler.pointer_sized = x64.emit_byte(op_e9)
+					_ : compiler.pointer_sized = x64.emit_u32(k_size)
+					k_start : compiler.pointer_sized = compiler.position(object.code)
+					_ : compiler.section = compiler.artifacts.copy(object.code, zero)
+					arg0 : compiler.entity = compiler.argument(call, zero)
+					r0 : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, arg0)
+					_ : compiler.pointer_sized = x64.mov_rr(machine.rcx, r0)
+					_ : compiler.pointer_sized = x64.sub_rsp(shadow)
+					_ : compiler.pointer_sized = x64.emit_byte(op_e8)
+					rel_pos : compiler.pointer_sized = compiler.position(object.code)
+					next_rip : compiler.pointer_sized = std.integer.add(rel_pos, four)
+					disp : compiler.pointer_sized = std.integer.subtract(k_start, next_rip)
+					_ : compiler.pointer_sized = x64.emit_u32(disp)
+					_ : compiler.pointer_sized = x64.add_rsp(shadow)
+					out : compiler.assembler.register = compiler.assembler.return_register(compiler.pointer_sized)
+					_ : compiler.pointer_sized = x64.mov_rr(out, machine.rax)
+				}
+			}
+		}
+	}
+}
+export targets : namespace = {
+	export a : compiler.level = compiler.levels.make(a_backend)
+	export b : compiler.level = compiler.levels.make(b_backend)
+	_ : compiler.level = compiler.levels.lower_to(a, compiler.levels.builtin, a_backend.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(b, compiler.levels.builtin, b_backend.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, a, a_backend.machine.std_schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, b, b_backend.machine.std_schedule)
+	_ : compiler.level = compiler.levels.set_host(a)
+}

@@ -306,11 +306,19 @@ struct Artifact {
 	size_t section; /// The index of the section in `Emission.sections`.
 }
 
-/// What a build's comptime has emitted: its sections, relocations, the files it asked for, and the bit order it declared.
+/// One thin artifact produced by a slice target of a bundle (`O-Bundle`), exposed through `compiler.artifacts.*` inside `compiler_impl.write_bundle`.
+struct ThinArtifact {
+	fp.string.String path; /// Relative path emitted by the slice; owned.
+	fp.dynarray.DynamicArray!ubyte bytes; /// Complete bytes of the thin artifact; owned.
+	size_t slice = 0; /// Zero-based index of the target slice in `compiler.levels.bundle`.
+}
+
+/// What a build's comptime has emitted: its sections, relocations, the files it asked for, thin slice artifacts, and the bit order it declared.
 struct Emission {
 	mixin ecrs.relation.Relates!"bitOrderSite";
 	fp.dynarray.DynamicArray!Section sections; /// Indexed by the handle `make` gave back; owned.
 	fp.dynarray.DynamicArray!Artifact artifacts; /// In the order they were asked for; owned.
+	fp.dynarray.DynamicArray!ThinArtifact thinArtifacts; /// Thin slice artifacts fed into `compiler_impl.write_bundle` (`O-Bundle`); owned.
 	fp.dynarray.DynamicArray!Relocation relocations; /// Relocations emitted directly on sections or appended from contributions; owned.
 	Contribution* activeContribution = null; /// Active isolated contribution while `EmitFunction` runs, or null for direct section writes.
 	const(PlacedObject)* placed = null; /// Active placed object while `compiler_impl.write_object` runs, or null before placement.
@@ -358,12 +366,132 @@ void free(ref Emission emission) {
 		fp.dynarray.free(section.bytes);
 	}
 	foreach (ref artifact; fp.dynarray.slice(emission.artifacts)) fp.string.free(artifact.path);
+	foreach (ref thin; fp.dynarray.slice(emission.thinArtifacts)) {
+		fp.string.free(thin.path);
+		fp.dynarray.free(thin.bytes);
+	}
 	fp.dynarray.free(emission.sections);
 	fp.dynarray.free(emission.artifacts);
+	fp.dynarray.free(emission.thinArtifacts);
 	fp.dynarray.free(emission.relocations);
 	emission.activeContribution = null;
 	emission.placed = null;
 	emission.bitOrder = BitOrder.undeclared;
+}
+
+/// Appends a thin artifact emitted by bundle slice `slice` to `emission.thinArtifacts` (`O-Bundle`).
+///
+/// Params:
+///   emission = Bundle emission receiving the thin artifact.
+///   slice = Zero-based slice index in `compiler.levels.bundle`.
+///   path = Relative artifact path emitted by the slice.
+///   bytes = Complete artifact bytes.
+///
+/// Returns: True on success, false on allocation refusal.
+/// Examples:
+/// ---
+/// static import fp.dynarray;
+/// Emission emission;
+/// scope(exit) free(emission);
+/// immutable ubyte[2] payload = [1, 2];
+/// assert(addThinArtifact(emission, 0, "slice.bin", payload[]));
+/// assert(fp.dynarray.size(emission.thinArtifacts) == 1);
+/// ---
+bool addThinArtifact(ref Emission emission, size_t slice, const(char)[] path, const(ubyte)[] bytes) {
+	ThinArtifact thin;
+	thin.slice = slice;
+	const copiedPath = fp.string.clone(path);
+	if (copiedPath.isNull && path.length > 0) return false;
+	if (!copiedPath.isNull) thin.path = cast(fp.string.String) copiedPath.get;
+	if (bytes.length > 0 && !fp.dynarray.concatenate(thin.bytes, bytes)) {
+		fp.string.free(thin.path);
+		return false;
+	}
+	if (!fp.dynarray.pushBack(emission.thinArtifacts, thin)) {
+		fp.string.free(thin.path);
+		fp.dynarray.free(thin.bytes);
+		return false;
+	}
+	return true;
+}
+
+/// Copies every artifact emitted in `source` into `destination`, rejecting cross-target path collisions (`O-Artifact`).
+///
+/// Params:
+///   evaluation = Active evaluation for reporting path collisions.
+///   destination = Build-level emission receiving merged artifacts.
+///   source = One target's isolated emission.
+///
+/// Returns: True if every artifact merged without collision or refusal.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// Emission merged, source;
+/// assert(mergeArtifacts(evaluation, merged, source));
+/// ---
+bool mergeArtifacts(ref doir.core.evaluation.Evaluation evaluation, ref Emission destination, ref const Emission source) {
+	foreach (ref item; fp.dynarray.slice(source.artifacts)) {
+		const path = fp.string.slice(item.path);
+		foreach (ref existing; fp.dynarray.slice(destination.artifacts)) {
+			if (fp.string.slice(existing.path) != path) continue;
+			auto message = fp.string.joined("O-Artifact: two targets both write `", path, "`, and each file is written once");
+			if (message.isNull) {
+				evaluation.refused = true;
+				return false;
+			}
+			scope(exit) fp.string.free(message.get);
+			const doir.core.diagnostics.Related[1] first = [doir.core.diagnostics.Related([existing.site], "the path is first written here")];
+			cast(void) doir.core.evaluation.report(evaluation, item.site, diagnose.Kind.error, fp.string.slice(message.get), "give each target a distinct output path", first[]);
+			return false;
+		}
+		const srcSec = &source.sections[item.section];
+		Section copiedSec;
+		copiedSec.made = srcSec.made;
+		copiedSec.lastWrite = srcSec.lastWrite;
+		copiedSec.flags = srcSec.flags;
+		copiedSec.alignment = srcSec.alignment;
+		copiedSec.reserved = srcSec.reserved;
+		copiedSec.fixedAddress = srcSec.fixedAddress;
+		copiedSec.hasFixedAddress = srcSec.hasFixedAddress;
+		const nameCopy = fp.string.clone(fp.string.slice(srcSec.name));
+		if (nameCopy.isNull && fp.string.size(srcSec.name) > 0) {
+			evaluation.refused = true;
+			return false;
+		}
+		if (!nameCopy.isNull) copiedSec.name = cast(fp.string.String) nameCopy.get;
+		if (fp.dynarray.size(srcSec.bytes) > 0 && !fp.dynarray.concatenate(copiedSec.bytes, fp.dynarray.slice(srcSec.bytes))) {
+			fp.string.free(copiedSec.name);
+			evaluation.refused = true;
+			return false;
+		}
+		immutable newIndex = fp.dynarray.size(destination.sections);
+		if (!fp.dynarray.pushBack(destination.sections, copiedSec)) {
+			fp.string.free(copiedSec.name);
+			fp.dynarray.free(copiedSec.bytes);
+			evaluation.refused = true;
+			return false;
+		}
+		Artifact copiedArt;
+		copiedArt.site = item.site;
+		copiedArt.section = newIndex;
+		const pathCopy = fp.string.clone(path);
+		if (pathCopy.isNull && path.length > 0) {
+			evaluation.refused = true;
+			return false;
+		}
+		if (!pathCopy.isNull) copiedArt.path = cast(fp.string.String) pathCopy.get;
+		if (!fp.dynarray.pushBack(destination.artifacts, copiedArt)) {
+			fp.string.free(copiedArt.path);
+			evaluation.refused = true;
+			return false;
+		}
+	}
+	return true;
 }
 
 /// Frees all sections, symbols, and relocations owned by `placed`, leaving it empty.
@@ -809,6 +937,8 @@ doir.core.host.HookResult foldWith(ref doir.core.evaluation.Evaluation evaluatio
 			return foldSymbolQuery(state, builtin);
 		case Builtin.relocationsCount, Builtin.relocationsSection, Builtin.relocationsOffset, Builtin.relocationsKind, Builtin.relocationsAddend, Builtin.relocationsTarget:
 			return foldRelocationQuery(state, builtin);
+		case Builtin.artifactsCount, Builtin.artifactsSize, Builtin.artifactsSlice, Builtin.artifactsPath, Builtin.artifactsByteAt, Builtin.artifactsCopy:
+			return foldArtifactQuery(state, builtin);
 	}
 }
 
@@ -948,6 +1078,12 @@ private enum Builtin : ubyte {
 	relocationsKind,
 	relocationsAddend,
 	relocationsTarget,
+	artifactsCount,
+	artifactsSize,
+	artifactsSlice,
+	artifactsPath,
+	artifactsByteAt,
+	artifactsCopy,
 }
 
 private static immutable string[Builtin.max + 1] builtinNames = [
@@ -956,6 +1092,7 @@ private static immutable string[Builtin.max + 1] builtinNames = [
 	"sections.count", "sections.at", "sections.name", "sections.flags", "sections.address", "sections.size", "sections.byte_at",
 	"symbols.count", "symbols.at", "symbols.name", "symbols.section", "symbols.offset", "symbols.is_imported", "symbols.library_path", "symbols.entry",
 	"relocations.count", "relocations.section", "relocations.offset", "relocations.kind", "relocations.addend", "relocations.target",
+	"artifacts.count", "artifacts.size", "artifacts.slice", "artifacts.path", "artifacts.byte_at", "artifacts.copy",
 ];
 
 // How many arguments each builtin takes, as `reference/compiler.doir` declares it.
@@ -965,6 +1102,7 @@ private static immutable size_t[Builtin.max + 1] arities = [
 	0, 1, 1, 1, 1, 1, 2,
 	0, 1, 1, 1, 1, 1, 1, 0,
 	0, 1, 1, 1, 1, 1,
+	0, 1, 1, 1, 2, 2,
 ];
 
 // What a call being folded works on.
@@ -1429,6 +1567,41 @@ private doir.core.host.HookResult foldRelocationQuery(ref Fold fold, Builtin bui
 	if (builtin == Builtin.relocationsKind) return done(fold, cast(ulong) reloc.kind);
 	if (builtin == Builtin.relocationsAddend) return done(fold, cast(ulong) reloc.addend);
 	return entityResult(fold, reloc.target);
+}
+
+// Folds `compiler.artifacts.{count, size, slice, path, byte_at, copy}` inside `compiler_impl.write_bundle` (`O-Bundle`).
+private doir.core.host.HookResult foldArtifactQuery(ref Fold fold, Builtin builtin) {
+	const artifacts = fp.dynarray.slice(fold.emission.thinArtifacts);
+	if (builtin == Builtin.artifactsCount) return done(fold, artifacts.length);
+	if (builtin == Builtin.artifactsCopy) {
+		WriteTarget target;
+		if (!writeTargetAt(fold, 0, target)) return doir.core.host.HookResult.failed;
+		const index = integerAt(fold, 1);
+		if (index.isNull || index.get >= artifacts.length)
+			return reject(fold, "O-Bundle: `compiler.artifacts.copy` index out of bounds", "pass an index below `compiler.artifacts.count()`");
+		if ((target.meta.flags & SectionFlags.zeroFilled) != 0) {
+			const doir.core.diagnostics.Related[1] made = [doir.core.diagnostics.Related([target.meta.made], "the section is made zero-filled here")];
+			return reject(fold, "O-Section: a zero-filled section holds a size and no bytes, so nothing can be copied into it", "copy into a section that is not zero-filled", made[]);
+		}
+		if (*target.partialBits != 0) return rejectPartialTarget(fold, target, "`compiler.artifacts.copy`");
+		const payload = fp.dynarray.slice(artifacts[cast(size_t) index.get].bytes);
+		if (payload.length > maxSectionBytes - fp.dynarray.size(*target.bytes))
+			return rejectJoined(fold, sizeHint, null, "O-Section: this copy grows section `", target.meta.name, "` past the ", maxSectionBytes, " bytes one section holds");
+		if (payload.length > 0 && !fp.dynarray.concatenate(*target.bytes, payload)) return refuse(fold);
+		*target.lastWrite = fold.call;
+		return done(fold, integerAt(fold, 0).get);
+	}
+	const index = integerAt(fold, 0);
+	if (index.isNull || index.get >= artifacts.length)
+		return reject(fold, "O-Bundle: artifact index out of bounds", "pass an index below `compiler.artifacts.count()`");
+	const item = &artifacts[cast(size_t) index.get];
+	if (builtin == Builtin.artifactsSize) return done(fold, fp.dynarray.size(item.bytes));
+	if (builtin == Builtin.artifactsSlice) return done(fold, item.slice);
+	if (builtin == Builtin.artifactsPath) return stringResult(fold, fp.string.slice(item.path));
+	const offset = integerAt(fold, 1);
+	if (offset.isNull || offset.get >= fp.dynarray.size(item.bytes))
+		return reject(fold, "O-Bundle: `compiler.artifacts.byte_at` offset out of bounds", "pass an offset below `compiler.artifacts.size(i)`");
+	return done(fold, item.bytes[cast(size_t) offset.get]);
 }
 
 private doir.core.host.HookResult entityResult(ref Fold fold, ecrs.registry.EntityId entity) {

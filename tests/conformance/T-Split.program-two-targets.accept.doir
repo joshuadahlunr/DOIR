@@ -1,0 +1,6 @@
+// T-Split: shared levels evaluate target-independent comptime declarations once and target-dependent ones per target across a two-target bundle. backends: support/bundled-targets.doir
+shared_const : compiler.pointer_sized = 10
+ptr_bits : std.pointer_sized = std.types.size_bits(std.pointer_sized)
+seed : std.u8 = 3
+x : std.u8 = std.comptime_to_runtime(seed)
+_ : _ = std.halt()

@@ -42,6 +42,7 @@ static import doir.core.types;
 static import doir.emit;
 static import doir.lowering;
 static import doir.module_cache;
+static import doir.multitarget;
 static import doir.passes;
 static import doir.query;
 static import doir.semantics;
@@ -72,11 +73,12 @@ enum builtinText = import("compiler.doir");
 enum builtinFile = "reference/compiler.doir";
 
 /// The rule tags whose every case a build decides, for `tests/conformance.py --profile full`; a reject case for any other tag that it passes is pending.
-static immutable string[24] decidedTags = ["O-Section", "O-Bits", "O-Fixup", "O-Reloc", "O-Artifact", "O-Format", "L-Scan", "L-Lower", "L-Tower", "L-Sema", "L-Bind", "L-Mono", "T-Value", "OS-Target", "T-Sig", "T-Optional", "IL-Steps", "I-Import", "I-Export", "I-ExportPath", "I-ExportNS", "R-Merge", "M-Freeze", "Q-Cycle"];
+static immutable string[30] decidedTags = ["O-Section", "O-Bits", "O-Fixup", "O-Reloc", "O-Artifact", "O-Format", "O-Bundle", "L-Scan", "L-Lower", "L-Tower", "L-Sema", "L-Bind", "L-Mono", "T-Value", "OS-Target", "T-Sig", "T-Optional", "T-Live", "T-Bridge", "T-Order", "T-Split", "T-Device", "IL-Steps", "I-Import", "I-Export", "I-ExportPath", "I-ExportNS", "R-Merge", "M-Freeze", "Q-Cycle"];
 
 /// The default backend a build with no target gets (`T-Value`): Mizu with the freestanding operating system and Mizu's portable binary, as `reference/backends.doir` pairs them, read as if it were `reference/default_backend.doir`.
 enum defaultBackendText = "// The default backend (T-Value): Mizu, freestanding, writing Mizu's portable binary.\n"
-	~ "machine_path : compiler.byte_pointer = \"../machines/mizu.doir\"\n_ : compiler.pointer_sized = compiler.paste_file(machine_path)\n"
+	~ "arch_path : compiler.byte_pointer = \"../architectures/architecture.mizu.doir\"\n_ : compiler.pointer_sized = compiler.paste_file(arch_path)\n"
+	~ "abi_path : compiler.byte_pointer = \"../abis/abi.mizu.doir\"\n_ : compiler.pointer_sized = compiler.paste_file(abi_path)\n"
 	~ "os_path : compiler.byte_pointer = \"../os/os.freestanding.doir\"\n_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
 	~ "format_path : compiler.byte_pointer = \"../formats/format.mizu.doir\"\noutput_path : compiler.byte_pointer = \"program.mizu\"\n"
 	~ "table_hash : alias = instructions.table_hash\nformat_version : alias = instructions.format_version\n_ : compiler.pointer_sized = compiler.paste_file(format_path)\n"
@@ -118,6 +120,10 @@ struct Build {
 	doir.core.strings.Strings* activeStrings; /// The string table queries read, either `&strings` or borrowed.
 	doir.semantics.Semantics semantics; /// The core's evaluation under the full profile, which the engine's `Evaluate` queries run; owned.
 	doir.core.emission.Emission emission; /// What their comptime emitted; owned.
+	fp.dynarray.DynamicArray!(doir.core.emission.Emission) targetEmissions; /// Per-target isolated emissions during multi-target builds; owned.
+	doir.core.emission.Emission* activeEmission = null; /// Emission currently receiving output builtins (`&emission` or `&targetEmissions[k]`), or null.
+	doir.multitarget.TargetStats targetStats; /// `T-Split` query-sharing metrics for the latest `evaluate`.
+	doir.multitarget.MultiTargetPlan multiTargetPlan; /// Multi-target liveness, bridge resolution, and non-host export plan; owned.
 	doir.tower.Tower tower; /// Their tower; owned.
 	doir.passes.PassRegistry passes; /// Unified compiler pass, built-in check, and `bind_pass` registry; owned.
 	bool passesReady; /// True once `passes` has been populated for this build.
@@ -355,9 +361,14 @@ void free(ref Build build) {
 	doir.passes.free(build.passes);
 	build.passesReady = false;
 	doir.core.jit_loader.free(build.jitImage);
+	doir.multitarget.free(build.multiTargetPlan);
 	doir.tower.free(build.tower);
 	doir.emit.free(build.emit);
 	doir.lowering.free(build.lowering);
+	foreach (ref targetEmission; fp.dynarray.slice(build.targetEmissions))
+		doir.core.emission.free(targetEmission);
+	fp.dynarray.free(build.targetEmissions);
+	build.activeEmission = null;
 	doir.core.emission.free(build.emission);
 	doir.semantics.free(build.semantics);
 	doir.module_cache.free(build.moduleCache);
@@ -413,6 +424,9 @@ Outcome evaluate(ref Build build) {
 	if (build.unreadable || build.tower.failed || hasSyntaxErrors(build)) return Outcome.failed;
 	immutable subject = doir.core.evaluation.levelOf(*evaluation, build.subject);
 	assert(subject != fp.pointer.notFound, "the file the build is for is a level");
+	if (fp.dynarray.size(build.tower.targets) > 1)
+		return evaluateMultiTarget(build);
+	build.targetStats = doir.multitarget.TargetStats(fp.dynarray.size(build.tower.targets), 0, 0);
 	evaluateAndFreezeLowerLevels(build, subject, true);
 	evaluation.pendingAt = ecrs.registry.invalidEntity;
 	evaluation.targetSensitivity = doir.core.evaluation.TargetSensitivity.none;
@@ -420,6 +434,8 @@ Outcome evaluate(ref Build build) {
 	cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, true))(*evaluation, build.subject); // `refused` says if it failed
 	if (!evaluation.refused && !reportedError(build))
 		if (!runChecksForEvaluated(build, true)) evaluation.refused = true;
+	if (!evaluation.refused && !reportedError(build))
+		if (!doir.multitarget.analyzeLiveness(build.multiTargetPlan, build.tower, *evaluation, build.subject)) evaluation.refused = true;
 	checkFormatImports(build);
 	immutable lowers = evaluation.program != ecrs.registry.invalidEntity && fp.dynarray.size(build.tower.levels) > build.tower.host;
 	if (lowers && !evaluation.refused && evaluation.pendingAt == ecrs.registry.invalidEntity && !reportedError(build))
@@ -986,6 +1002,8 @@ private bool replayBackendProfiles(ref Build build) {
 		foreach (ref range; fp.dynarray.slice(profile.ranges))
 			if (!doir.core.emit.addRegisterRange(build.emit.core, targetRoot, range.kind, range.first, range.last))
 				return false;
+		if (profile.unifiedArgSlots && !doir.core.emit.enableUnifiedArgSlots(build.emit.core, targetRoot))
+			return false;
 	}
 	return true;
 }
@@ -1184,9 +1202,9 @@ private void evaluateAndFreezeLowerLevels(ref Build build, size_t skipIndex, boo
 	foreach_reverse (i, root; levels) {
 		if (i == skipIndex || doir.semantics.isFrozen(build.semantics, i)) continue;
 		if (!doir.semantics.freezeLevel(build.semantics, i)) evaluation.refused = true;
-		if (!build.backendsFromCache && root == build.backendsRoot && doir.module_cache.isEnabled(build.moduleCache) && !reportedError(build))
+		if (!build.backendsFromCache && root == build.backendsRoot && doir.module_cache.isEnabled(build.moduleCache) && fp.dynarray.size(build.tower.targets) <= 1 && !reportedError(build))
 			cast(void) doir.module_cache.saveBackendCache(build.moduleCache, *evaluation, build.emission, build.emit.core, root, fp.string.slice(build.backendsPathOwned), fp.string.slice(build.backendsTextOwned), build.builtinDefinesHash);
-		if (!build.standardFromCache && root == standardRoot(build) && doir.module_cache.isEnabled(build.moduleCache) && !reportedError(build))
+		if (!build.standardFromCache && root == standardRoot(build) && doir.module_cache.isEnabled(build.moduleCache) && fp.dynarray.size(build.tower.targets) <= 1 && !reportedError(build))
 			cast(void) doir.module_cache.saveStandardCache(build.moduleCache, *evaluation, root, fp.string.slice(build.standardPath), fp.string.slice(build.standardText));
 	}
 }
@@ -1235,11 +1253,12 @@ private doir.lowering.Lowered runDescentPipeline(ref Build build, ref doir.query
 	}
 	doir.emit.EmitPipeline pipeline;
 	pipeline.state = &build.emit;
-	pipeline.emission = &build.emission;
+	pipeline.emission = activeEmissionOf(build);
 	pipeline.jitImage = &build.jitImage;
 	pipeline.jitResolver = build.jitResolver;
 	pipeline.jitResolverContext = build.jitResolverContext;
 	scope(exit) doir.emit.free(pipeline);
+	immutable resolvedTargetIdx = doir.tower.targetIndexOf(build.tower, target);
 	doir.passes.PassContext context;
 	context.engine = &engine;
 	context.evaluation = evaluation;
@@ -1249,7 +1268,7 @@ private doir.lowering.Lowered runDescentPipeline(ref Build build, ref doir.query
 	context.program = program;
 	context.target = target;
 	context.activeRoot = program;
-	context.targetIndex = 0;
+	context.targetIndex = resolvedTargetIdx == fp.pointer.notFound ? 0 : resolvedTargetIdx;
 	const edges = fp.dynarray.slice(build.tower.edges);
 	foreach (edgeIndex; fp.dynarray.slice(pathEdges)) {
 		const edge = &edges[edgeIndex];
@@ -1615,6 +1634,11 @@ private void checkFormatImports(ref Build build) {
 			if (ownerLevel == fp.pointer.notFound) continue;
 			immutable belongs = ownerLevel == targetIndex || (targetIndex < 64 && (levels[ownerLevel].below & (1UL << targetIndex)) != 0);
 			if (!belongs) continue;
+			if (build.multiTargetPlan.targetCount > 1) {
+				immutable tIdx = doir.tower.targetIndexOf(build.tower, level.root);
+				if (tIdx != fp.pointer.notFound && tIdx < 64 && (doir.multitarget.liveMaskOf(build.multiTargetPlan, owner) & (1UL << tIdx)) == 0)
+					continue;
+			}
 			immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([dynamicImports], "format declares `object.dynamic_imports = 0` here")];
 			cast(void) doir.core.evaluation.report(build.semantics.evaluation, imported.site, diagnose.Kind.error, "O-Format: this format does not support dynamic library imports (`object.dynamic_imports = 0`)", "pair this target with a format that supports dynamic imports, such as `format.elf.doir`", related[]);
 			break;
@@ -1663,7 +1687,312 @@ private extern(C) doir.core.host.HookResult foldBuiltin(void* host, ecrs.registr
 	}
 	if (fp.string.startsWith(path, "assembler.") && path != "assembler.bit_order")
 		return foldRegisterRange(*build, *evaluation, site, path, given, result);
-	return doir.core.emission.foldWith(*evaluation, build.emission, call, prototype, given, result);
+	return doir.core.emission.foldWith(*evaluation, *activeEmissionForSite(*build, site), call, prototype, given, result);
+}
+
+// --- multi-target orchestration (Phase 14: T-Split, T-Live, T-Bridge, O-Bundle) ---
+
+private doir.core.emission.Emission* activeEmissionOf(ref Build build) {
+	return build.activeEmission !is null ? build.activeEmission : &build.emission;
+}
+
+private doir.core.emission.Emission* activeEmissionForSite(ref Build build, ecrs.registry.EntityId site) {
+	if (build.activeEmission !is null) return build.activeEmission;
+	if (fp.dynarray.size(build.targetEmissions) > 0) {
+		immutable levelIdx = towerLevelOf(build, site);
+		if (levelIdx < fp.dynarray.size(build.tower.levels)) {
+			immutable targetIdx = doir.tower.targetIndexOf(build.tower, build.tower.levels[levelIdx].root);
+			if (targetIdx < fp.dynarray.size(build.targetEmissions))
+				return &build.targetEmissions[targetIdx];
+		}
+	}
+	return &build.emission;
+}
+
+private ulong allTargetsMaskOf(ref const doir.tower.Tower tower) {
+	immutable count = fp.dynarray.size(tower.targets);
+	return count == 0 ? 0UL : (count >= 64 ? ~0UL : ((1UL << count) - 1UL));
+}
+
+private size_t popcountMask(ulong value) {
+	size_t count = 0;
+	while (value != 0) {
+		value &= value - 1;
+		++count;
+	}
+	return count;
+}
+
+private ulong reachesOfRoot(ref const Build build, ecrs.registry.EntityId root) {
+	immutable towerIdx = doir.tower.levelOfRoot(build.tower, root);
+	return towerIdx == fp.pointer.notFound ? 0UL : doir.tower.reachesTargets(build.tower, towerIdx);
+}
+
+// Callback for `Semantics.targetEntityHook`: true when `entity` belongs to a level reaching strictly fewer than all targets (`T-Split`).
+private bool isTargetSpecificEntity(void* rawContext, ecrs.registry.EntityId entity) {
+	auto build = cast(const(Build)*) rawContext;
+	immutable levelIdx = towerLevelOf(*build, entity);
+	if (levelIdx == fp.pointer.notFound) return false;
+	immutable reaches = doir.tower.reachesTargets(build.tower, levelIdx);
+	return reaches != 0 && reaches != allTargetsMaskOf(build.tower);
+}
+
+// Filters every evaluation level's visibility mask (`R-Unqual`) so shared levels see only `targetIdx`'s backend branch (`T-Split`).
+private bool configureTargetVisibility(ref Build build, size_t targetIdx) {
+	auto evaluation = &build.semantics.evaluation;
+	const towerLevels = fp.dynarray.slice(build.tower.levels);
+	const evalLevels = fp.dynarray.slice(evaluation.levels);
+	immutable ulong targetBit = targetIdx < 64 ? (1UL << targetIdx) : 0UL;
+	foreach (evalIdx, root; evalLevels) {
+		immutable towerIdx = doir.tower.levelOfRoot(build.tower, root);
+		if (towerIdx == fp.pointer.notFound) continue;
+		ulong below = towerLevels[towerIdx].below;
+		if (towerLevels[towerIdx].kind == doir.tower.LevelKind.file)
+			foreach (ref inner; towerLevels)
+				if (inner.kind == doir.tower.LevelKind.namespace && fileRootOf(build, inner.root) == root) below |= inner.below;
+		ulong mask = 0;
+		foreach (candidateIdx; 0 .. towerLevels.length) {
+			if ((below & (1UL << candidateIdx)) == 0) continue;
+			immutable reaches = doir.tower.reachesTargets(build.tower, candidateIdx);
+			if (reaches != 0 && (reaches & targetBit) == 0) continue;
+			immutable evalPos = doir.core.evaluation.levelOf(*evaluation, towerLevels[candidateIdx].root);
+			if (evalPos != fp.pointer.notFound && evalPos > evalIdx && evalPos < doir.core.evaluation.maxTowerLevels)
+				mask |= 1UL << evalPos;
+		}
+		if (!doir.core.evaluation.setBelow(*evaluation, evalIdx, mask)) return false;
+	}
+	return true;
+}
+
+// Evaluates and freezes every non-shared lower level (`popcount(reaches) <= 1`), routing target-level emission builtins into `build.targetEmissions[k]`.
+private void evaluateNonSharedLevels(ref Build build) {
+	auto evaluation = &build.semantics.evaluation;
+	auto evalLevels = fp.dynarray.slice(evaluation.levels);
+	foreach_reverse (evalIdx, root; evalLevels) {
+		if (popcountMask(reachesOfRoot(build, root)) > 1) continue;
+		if (doir.core.evaluation.fileOf(*evaluation, root) is null) continue;
+		immutable isSubject = root == build.subject;
+		if (isSubject) {
+			evaluation.pendingAt = ecrs.registry.invalidEntity;
+			evaluation.targetSensitivity = doir.core.evaluation.TargetSensitivity.none;
+			evaluation.sensitivitySite = ecrs.registry.invalidEntity;
+		}
+		cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, isSubject))(*evaluation, root);
+	}
+	if (build.emission.bitOrder != doir.core.emission.BitOrder.undeclared) {
+		foreach (ref targetEmission; fp.dynarray.slice(build.targetEmissions))
+			if (targetEmission.bitOrder == doir.core.emission.BitOrder.undeclared)
+				targetEmission.bitOrder = build.emission.bitOrder;
+	}
+	foreach_reverse (evalIdx, root; evalLevels) {
+		if (root == build.subject || popcountMask(reachesOfRoot(build, root)) > 1 || doir.semantics.isFrozen(build.semantics, evalIdx))
+			continue;
+		if (!doir.semantics.freezeLevel(build.semantics, evalIdx)) evaluation.refused = true;
+	}
+}
+
+// Evaluates shared levels (`popcount(reaches) > 1`, lowest first) under the active target visibility and freezes shared lower levels.
+private void evaluateSharedLevels(ref Build build, bool runChecks) {
+	auto evaluation = &build.semantics.evaluation;
+	auto evalLevels = fp.dynarray.slice(evaluation.levels);
+	foreach_reverse (evalIdx, root; evalLevels) {
+		if (popcountMask(reachesOfRoot(build, root)) <= 1) continue;
+		if (doir.core.evaluation.fileOf(*evaluation, root) is null) continue;
+		immutable isSubject = root == build.subject;
+		if (isSubject) {
+			evaluation.pendingAt = ecrs.registry.invalidEntity;
+			evaluation.targetSensitivity = doir.core.evaluation.TargetSensitivity.none;
+			evaluation.sensitivitySite = ecrs.registry.invalidEntity;
+		}
+		cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, isSubject))(*evaluation, root);
+	}
+	if (runChecks && !evaluation.refused && !reportedError(build))
+		if (!runChecksForEvaluated(build, false)) evaluation.refused = true;
+	foreach_reverse (evalIdx, root; evalLevels) {
+		if (root == build.subject || popcountMask(reachesOfRoot(build, root)) <= 1 || doir.semantics.isFrozen(build.semantics, evalIdx))
+			continue;
+		if (!doir.semantics.freezeLevel(build.semantics, evalIdx)) evaluation.refused = true;
+	}
+	if (runChecks && !evaluation.refused && !reportedError(build))
+		if (!runChecksForEvaluated(build, true)) evaluation.refused = true;
+}
+
+// Switches active target visibility to `targetIdx`, evicting only target-dependent queries in shared levels (`T-Split`), and re-evaluates them.
+private bool switchActiveTarget(ref Build build, size_t targetIdx) {
+	auto evaluation = &build.semantics.evaluation;
+	doir.comptime.invalidate(build.comptime);
+	if (!configureTargetVisibility(build, targetIdx)) {
+		evaluation.refused = true;
+		return false;
+	}
+	ecrs.registry.EntityId[doir.core.evaluation.maxTowerLevels] sharedRoots;
+	size_t sharedCount = 0;
+	foreach (root; fp.dynarray.slice(evaluation.levels)) {
+		if (popcountMask(reachesOfRoot(build, root)) <= 1) continue;
+		doir.semantics.unfreeze(build.semantics, root);
+		if (sharedCount < sharedRoots.length) sharedRoots[sharedCount++] = root;
+	}
+	build.targetStats.perTargetEvaluated += doir.semantics.evictTargetDependent(build.semantics, sharedRoots[0 .. sharedCount]);
+	evaluateSharedLevels(build, true);
+	return !evaluation.refused && !reportedError(build);
+}
+
+// Copies every artifact emitted by `source` into `destination.thinArtifacts` tagged with `sliceIndex`.
+private bool copyThinArtifacts(ref doir.core.evaluation.Evaluation evaluation, ref doir.core.emission.Emission destination, ref const doir.core.emission.Emission source, size_t sliceIndex) {
+	foreach (ref item; fp.dynarray.slice(source.artifacts)) {
+		const bytes = doir.core.emission.contents(source.sections[item.section]);
+		if (!doir.core.emission.addThinArtifact(destination, sliceIndex, fp.string.slice(item.path), bytes)) {
+			evaluation.refused = true;
+			return false;
+		}
+	}
+	return true;
+}
+
+private struct EmitPlan {
+	size_t[64] order;
+	size_t count = 0;
+	size_t hostTargetIndex = fp.pointer.notFound;
+}
+
+// Builds target emission order: bundle slices in declaration order, or non-host targets before the host target so bridge payloads are ready.
+private EmitPlan buildEmitOrder(ref const Build build) {
+	EmitPlan result;
+	if (build.tower.bundled) {
+		foreach (sliceLevel; fp.dynarray.slice(build.tower.bundleSlices)) {
+			immutable targetIndex = doir.tower.targetIndexOf(build.tower, build.tower.levels[sliceLevel].root);
+			if (targetIndex != fp.pointer.notFound && result.count < result.order.length) result.order[result.count++] = targetIndex;
+		}
+		return result;
+	}
+	if (build.tower.host < fp.dynarray.size(build.tower.levels))
+		result.hostTargetIndex = doir.tower.targetIndexOf(build.tower, build.tower.levels[build.tower.host].root);
+	immutable targetCount = fp.dynarray.size(build.tower.targets);
+	foreach (targetIndex; 0 .. targetCount)
+		if (targetIndex != result.hostTargetIndex && result.count < result.order.length) result.order[result.count++] = targetIndex;
+	if (result.hostTargetIndex != fp.pointer.notFound && result.count < result.order.length) result.order[result.count++] = result.hostTargetIndex;
+	return result;
+}
+
+// Lowers and emits one target `targetIndex`, returning false to stop the target loop on error, refusal, or pending.
+private bool emitOneTarget(ref Build build, size_t targetIndex, size_t hostTargetIndex, ref size_t activeTarget) {
+	auto evaluation = &build.semantics.evaluation;
+	auto engine = build.activeEngine;
+	immutable isHostOrSlice = build.tower.bundled || targetIndex == hostTargetIndex;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) targetExports;
+	scope(exit) fp.dynarray.free(targetExports);
+	if (!doir.multitarget.exportsForTarget(build.multiTargetPlan, targetIndex, targetExports)) {
+		evaluation.refused = true;
+		return false;
+	}
+	if (!isHostOrSlice && fp.dynarray.size(targetExports) == 0) return true;
+	if (targetIndex != activeTarget) {
+		if (!switchActiveTarget(build, targetIndex)) return false;
+		activeTarget = targetIndex;
+	}
+	if (!build.tower.bundled && targetIndex == hostTargetIndex) {
+		foreach (peerIndex; 0 .. fp.dynarray.size(build.targetEmissions)) {
+			if (peerIndex == hostTargetIndex) continue;
+			if (!copyThinArtifacts(*evaluation, build.targetEmissions[targetIndex], build.targetEmissions[peerIndex], peerIndex))
+				return false;
+		}
+	}
+	build.activeEmission = &build.targetEmissions[targetIndex];
+	build.emit.emission = &build.targetEmissions[targetIndex];
+	build.emit.hasBaseMark = false;
+	build.emit.emitProgramRoot = isHostOrSlice;
+	build.emit.exportedEntries = fp.dynarray.slice(targetExports);
+	auto bridgeContext = doir.multitarget.BridgeContext(&build.multiTargetPlan, engine.store, targetIndex);
+	build.emit.isBridgeCall = &doir.multitarget.isBridgeCallCallback;
+	build.emit.resolveBridgeHook = &doir.multitarget.resolveBridgeHookCallback;
+	build.emit.bridgeContext = &bridgeContext;
+	scope(exit) {
+		build.emit.exportedEntries = null;
+		build.emit.emitProgramRoot = true;
+		build.emit.isBridgeCall = null;
+		build.emit.resolveBridgeHook = null;
+		build.emit.bridgeContext = null;
+	}
+	immutable targetRoot = build.tower.levels[build.tower.targets[targetIndex]].root;
+	if (doir.query.query!LowerProgram(*engine, LowerProgram.Key([build.subject, targetRoot])) is null) {
+		evaluation.refused = true;
+		return false;
+	}
+	cast(void) doir.core.emission.finishContributions(*evaluation, build.targetEmissions[targetIndex]);
+	return !evaluation.refused && evaluation.pendingAt == ecrs.registry.invalidEntity && !reportedError(build);
+}
+
+// Multi-target `evaluate` path (`T-Split`, `T-Live`, `T-Bridge`, `T-Order`, `O-Bundle`).
+private Outcome evaluateMultiTarget(ref Build build) {
+	const engine = build.activeEngine;
+	auto evaluation = &build.semantics.evaluation;
+	immutable targetCount = fp.dynarray.size(build.tower.targets);
+	build.targetStats = doir.multitarget.TargetStats(targetCount, 0, 0);
+	foreach (ref oldEmission; fp.dynarray.slice(build.targetEmissions))
+		doir.core.emission.free(oldEmission);
+	fp.dynarray.clear(build.targetEmissions);
+	foreach (slotIndex; 0 .. targetCount)
+		if (!fp.dynarray.pushBack(build.targetEmissions, doir.core.emission.Emission.init)) return Outcome.refused;
+
+	build.semantics.targetEntityHook = &isTargetSpecificEntity;
+	build.semantics.targetEntityContext = &build;
+	scope(exit) {
+		build.semantics.targetEntityHook = null;
+		build.semantics.targetEntityContext = null;
+		build.activeEmission = null;
+		build.emit.emission = &build.emission;
+	}
+
+	immutable emitPlan = buildEmitOrder(build);
+	size_t activeTarget = (!build.tower.bundled && emitPlan.hostTargetIndex != fp.pointer.notFound)
+		? emitPlan.hostTargetIndex : (emitPlan.count > 0 ? emitPlan.order[0] : 0);
+
+	evaluateNonSharedLevels(build);
+	if (!evaluation.refused && !reportedError(build)) {
+		if (!configureTargetVisibility(build, activeTarget)) evaluation.refused = true;
+		else evaluateSharedLevels(build, true);
+	}
+	foreach (root; fp.dynarray.slice(evaluation.levels))
+		if (popcountMask(reachesOfRoot(build, root)) > 1)
+			doir.semantics.countLevelSharing(build.semantics, root, build.targetStats.sharedEvaluatedOnce, build.targetStats.perTargetEvaluated);
+	if (!evaluation.refused && !reportedError(build))
+		if (!doir.multitarget.analyzeLiveness(build.multiTargetPlan, build.tower, *evaluation, build.subject)) evaluation.refused = true;
+	checkFormatImports(build);
+	if (!evaluation.refused && !reportedError(build))
+		if (!doir.multitarget.analyzeBridges(build.multiTargetPlan, build.tower, *evaluation, build.subject)) evaluation.refused = true;
+
+	immutable lowers = evaluation.program != ecrs.registry.invalidEntity
+		&& (build.tower.bundled || build.tower.host < fp.dynarray.size(build.tower.levels));
+	if (lowers && !evaluation.refused && evaluation.pendingAt == ecrs.registry.invalidEntity && !reportedError(build)) {
+		foreach (targetIndex; emitPlan.order[0 .. emitPlan.count])
+			if (!emitOneTarget(build, targetIndex, emitPlan.hostTargetIndex, activeTarget)) break;
+	}
+	finalizeMultiTargetArtifacts(build, lowers, emitPlan.order[0 .. emitPlan.count]);
+	if (!gatherDiagnostics(build)) evaluation.refused = true;
+	cast(void) doir.core.emission.finishContributions(*evaluation, build.emission);
+	if (evaluation.refused || engine.refused) return Outcome.refused;
+	foreach (ref diagnostic; fp.dynarray.slice(evaluation.diagnostics))
+		if (diagnostic.kind == diagnose.Kind.error) return Outcome.failed;
+	return evaluation.pendingAt == ecrs.registry.invalidEntity ? Outcome.built : Outcome.pending;
+}
+
+private void finalizeMultiTargetArtifacts(ref Build build, bool lowers, const(size_t)[] emitOrder) {
+	auto evaluation = &build.semantics.evaluation;
+	build.activeEmission = &build.emission;
+	build.emit.emission = &build.emission;
+	if (!lowers || evaluation.refused || evaluation.pendingAt != ecrs.registry.invalidEntity || reportedError(build))
+		return;
+	if (build.tower.bundled) {
+		foreach (sliceIdx, targetIdx; emitOrder)
+			if (!copyThinArtifacts(*evaluation, build.emission, build.targetEmissions[targetIdx], sliceIdx))
+				return;
+		immutable bundleRoot = build.tower.levels[build.tower.bundleLevel].root;
+		cast(void) doir.emit.runWriteBundle(build.emit, *evaluation, build.subject, bundleRoot);
+	} else {
+		foreach (targetIdx; emitOrder)
+			if (!doir.core.emission.mergeArtifacts(*evaluation, build.emission, build.targetEmissions[targetIdx]))
+				return;
+	}
 }
 
 private bool isAssemblerRuntimeBuiltin(const(char)[] path) {
@@ -1676,6 +2005,16 @@ private bool isAssemblerRuntimeBuiltin(const(char)[] path) {
 }
 
 private doir.core.host.HookResult foldRegisterRange(ref Build build, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(char)[] path, const(doir.core.components.semantics.Comptime)[] given, doir.core.components.semantics.Comptime* result) {
+	if (path == "assembler.unified_argument_slots") {
+		immutable levelIdx = towerLevelOf(build, site);
+		immutable targetRoot = levelIdx < fp.dynarray.size(build.tower.levels) ? build.tower.levels[levelIdx].root : ecrs.registry.invalidEntity;
+		if (!doir.core.emit.enableUnifiedArgSlots(build.emit.core, targetRoot)) {
+			evaluation.refused = true;
+			return doir.core.host.HookResult.failed;
+		}
+		*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 1, doir.core.components.semantics.ComptimeKind.integer);
+		return doir.core.host.HookResult.done;
+	}
 	if (fp.string.endsWith(path, "_registers") && given.length == 2) {
 		doir.core.regalloc.RegisterRangeKind rangeKind;
 		if (parseRegisterRangeKind(path, rangeKind)) {
@@ -2389,7 +2728,8 @@ version(unittest) {
 
 @system unittest { // Slice 5: PlaceSections resolves fixed addresses, internal relocations, static slots, imports, and exposes writer floor accessors in write_object
 	enum writerBackends = "mizu_inspect : namespace = {\n"
-		~ "\tmachine_path : compiler.byte_pointer = \"../machines/mizu.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(machine_path)\n"
+		~ "\tarch_path : compiler.byte_pointer = \"../architectures/architecture.mizu.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(arch_path)\n"
+		~ "\tabi_path : compiler.byte_pointer = \"../abis/abi.mizu.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(abi_path)\n"
 		~ "\tos_path : compiler.byte_pointer = \"../os/os.freestanding.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
 		~ "\texport object : namespace = {\n"
 		~ "\t\tcode_name : compiler.byte_pointer = \".text\"\n\t\tcode_flags : compiler.pointer_sized = 1\n\t\tcode_align : compiler.pointer_sized = 16\n"
@@ -2564,7 +2904,8 @@ version(unittest) {
 
 version(unittest) {
 	private enum x64FlatBackends = "x64_flat : namespace = {\n"
-		~ "\tmachine_path : compiler.byte_pointer = \"../machines/x86_64.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(machine_path)\n"
+		~ "\tarch_path : compiler.byte_pointer = \"../architectures/architecture.x86.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(arch_path)\n"
+		~ "\tabi_path : compiler.byte_pointer = \"../abis/abi.x86.sysv.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(abi_path)\n"
 		~ "\tos_path : compiler.byte_pointer = \"../os/os.freestanding.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
 		~ "\toutput_path : compiler.byte_pointer = \"x64_prog.bin\"\n"
 		~ "\tformat_path : compiler.byte_pointer = \"../formats/format.flat.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(format_path)\n"
@@ -2710,7 +3051,8 @@ version(unittest) {
 
 @system unittest { // Slice 8: format.hex.doir writes valid I32HEX records with 04 extended linear addressing, skips .bss, and ends with EOF
 	enum hexBackends = "x64_hex : namespace = {\n"
-		~ "\tmachine_path : compiler.byte_pointer = \"../machines/x86_64.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(machine_path)\n"
+		~ "\tarch_path : compiler.byte_pointer = \"../architectures/architecture.x86.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(arch_path)\n"
+		~ "\tabi_path : compiler.byte_pointer = \"../abis/abi.x86.sysv.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(abi_path)\n"
 		~ "\tos_path : compiler.byte_pointer = \"../os/os.freestanding.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
 		~ "\toutput_path : compiler.byte_pointer = \"image.hex\"\n"
 		~ "\tformat_path : compiler.byte_pointer = \"../formats/format.hex.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(format_path)\n"
@@ -3135,7 +3477,8 @@ version(unittest) {
 	// 3. Omitting `write_object` from a target schedule emits zero artifacts (zero implicit compiler steps).
 	{
 		enum noWriteBackends = "mizu_nowrite : namespace = {\n"
-			~ "\tmachine_path : compiler.byte_pointer = \"../machines/mizu.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(machine_path)\n"
+			~ "\tarch_path : compiler.byte_pointer = \"../architectures/architecture.mizu.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(arch_path)\n"
+		~ "\tabi_path : compiler.byte_pointer = \"../abis/abi.mizu.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(abi_path)\n"
 			~ "\tos_path : compiler.byte_pointer = \"../os/os.freestanding.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
 			~ "\tformat_path : compiler.byte_pointer = \"../formats/format.mizu.doir\"\n\toutput_path : compiler.byte_pointer = \"never.mizu\"\n"
 			~ "\ttable_hash : alias = instructions.table_hash\n\tformat_version : alias = instructions.format_version\n"
@@ -3221,11 +3564,12 @@ version(unittest) {
 		}
 	}
 
-	// 2. Full-path native in-memory JIT via machines/x86_64.doir + formats/format.jit.doir + jit_load_memory.
+	// 2. Full-path native in-memory JIT via architectures/architecture.x86.doir + abis/abi.x86.sysv.doir + formats/format.jit.doir + jit_load_memory.
 	version(Posix) version(X86_64) {
 		static if (fp.pointer.executableMemorySupported) {
 			enum jitBackends = "x64_jit : namespace = {\n"
-				~ "\tmachine_path : compiler.byte_pointer = \"../machines/x86_64.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(machine_path)\n"
+				~ "\tarch_path : compiler.byte_pointer = \"../architectures/architecture.x86.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(arch_path)\n"
+		~ "\tabi_path : compiler.byte_pointer = \"../abis/abi.x86.sysv.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(abi_path)\n"
 				~ "\tos_path : compiler.byte_pointer = \"../os/os.freestanding.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
 				~ "\tformat_path : compiler.byte_pointer = \"../formats/format.jit.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(format_path)\n"
 				~ "\texport host_api : namespace = {\n"

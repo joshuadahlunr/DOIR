@@ -931,7 +931,7 @@ private bool isFloatType(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 }
 
 private bool producesRuntimeValue(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, const(char)[] path, const(char)[] builtin) {
-	if (path == "place_label" || path == "jump_to" || path == "jump_to_if" || path == "return" || path == "halt" || builtin == "assembler.share_register" || builtin == "assembler.pin_register")
+	if (path == "place_label" || path == "jump_to" || path == "jump_to_if" || path == "return" || path == "halt" || builtin == "return" || builtin == "assembler.share_register" || builtin == "assembler.pin_register")
 		return false;
 	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, entity);
 	if (declared is null) return false;

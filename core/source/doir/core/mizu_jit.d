@@ -1423,11 +1423,11 @@ private bool emitStatement(ref Emitter emitter, ecrs.registry.EntityId statement
 	const path = doir.core.folding.stdPath(*emitter.evaluation, callee, buffer);
 	const builtin = doir.core.profile.builtinPath(*emitter.evaluation, callee, builtinBuf);
 	if (builtin == "assembler.share_register" || builtin == "assembler.pin_register") return true;
+	if (path == "return" || builtin == "return") return emitReturn(emitter, statement);
 	if (builtin.length != 0 && emitter.runtime.statementCallback !is null)
 		return emitStatementHookCall(emitter, statement, builtin);
 	if (path == "place_label") return emitPlaceLabel(emitter, statement);
 	if (path == "jump_to" || path == "jump_to_if") return emitJump(emitter, statement, path == "jump_to_if");
-	if (path == "return") return emitReturn(emitter, statement);
 	if (path == "halt") return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.halt));
 	if (path == "comptime_to_runtime") return emitComptimeToRuntime(emitter, statement);
 	if (path == "copy" || path == "reinterpret_bits") return emitCopyOrReinterpret(emitter, statement, path == "copy");

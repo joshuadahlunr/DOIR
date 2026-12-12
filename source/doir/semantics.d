@@ -38,6 +38,7 @@ static import doir.core.components.semantics;
 static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.folding;
+static import doir.core.limits;
 static import doir.core.profile;
 static import doir.core.semantics;
 static import doir.core.types;
@@ -46,6 +47,7 @@ static import doir.query;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
+static import ecrs.storage;
 static import fp.dynarray;
 static import fp.pointer;
 static import fp.string;
@@ -69,6 +71,9 @@ struct Semantics {
 	doir.core.evaluation.Evaluation evaluation; /// Over the engine's store, under the full profile; owned.
 	doir.query.QueryEngine* engine; /// The engine, borrowed.
 	void* emitContext = null; /// Borrowed `doir.emit.EmitState` for lowering and emission queries, or null.
+	bool function(void* context, ecrs.registry.EntityId entity) @nogc nothrow targetEntityHook = null; /// Optional predicate returning true when `entity` belongs to a target-specific backend level (`T-Split`).
+	void* targetEntityContext = null; /// Opaque context forwarded to `targetEntityHook`.
+	bool childTargetDependent = false; /// Accumulates transitive target dependence across nested `demandValue` calls (`T-Split`).
 	doir.query.Revision revision; /// The revision the evaluation's layout memo was made in.
 	ulong frozen; /// Which levels are frozen (`L-Freeze`), a bit per level index of the evaluation.
 }
@@ -80,11 +85,12 @@ enum Outcome : ubyte {
 	pending, /// It needs what the full compiler does not do yet, said by `Evaluated.reason`.
 }
 
-/// The value of `Evaluate`: how the evaluation went, and why and where it is pending if it is.
+/// The value of `Evaluate`: how the evaluation went, why and where it is pending if it is, and whether its reads depended on a target backend (`T-Split`).
 struct Evaluated {
 	mixin ecrs.relation.Relates!"at"; /// The call it is pending at, or `invalidEntity`.
 	Outcome outcome; /// How it went.
 	string reason; /// Why it is pending, a static string; empty otherwise.
+	bool targetDependent = false; /// True when recorded reads or sensitivity touched a target-specific entity (`T-Split`).
 }
 
 
@@ -243,9 +249,155 @@ void unfreeze(ref Semantics semantics, ecrs.registry.EntityId root) {
 	}
 	semantics.frozen &= ~reached;
 	foreach (levelIndex; 0 .. count)
-		if ((reached & (1UL << levelIndex)) != 0)
+		if ((reached & (1UL << levelIndex)) != 0 && ecrs.context.hasComponent!(doir.core.components.effects.FrozenRoot)(*semantics.engine.store, semantics.evaluation.levels[levelIndex]))
 			cast(void) ecrs.context.removeComponent!(doir.core.components.effects.FrozenRoot)(*semantics.engine.store, semantics.evaluation.levels[levelIndex]);
 	assert(!isFrozen(semantics, edited), "the edited level stays frozen");
+}
+
+/// Evicts every target-dependent `Evaluate` query (and any query in `levelRoots` that transitively read one) across `levelRoots`, leaving target-independent memos intact, and clears cached type layouts before switching active targets (`T-Split`).
+///
+/// Params:
+///   semantics = Attached semantics.
+///   levelRoots = Root block entities of the shared levels (e.g. `std` and program).
+///
+/// Returns: Number of target-dependent declarations evicted.
+/// Examples:
+/// ---
+/// static import doir.query;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// Semantics semantics;
+/// scope(exit) free(semantics);
+/// assert(attach(semantics, engine, null));
+/// immutable ecrs.registry.EntityId[1] roots = [ecrs.context.addEntity(store)];
+/// assert(evictTargetDependent(semantics, roots[]) == 0);
+/// ---
+size_t evictTargetDependent(ref Semantics semantics, const(ecrs.registry.EntityId)[] levelRoots) {
+	if (semantics.engine is null || levelRoots.length == 0) return 0;
+	fp.dynarray.free(semantics.evaluation.layouts);
+	fp.dynarray.free(semantics.evaluation.states);
+	auto store = semantics.engine.store;
+	immutable keyId = ecrs.registry.componentId!(doir.components.query.QueryKey!Evaluate)();
+	auto storage = keyId == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, keyId);
+	if (storage is null) return 0;
+
+	struct Candidate {
+		ecrs.registry.EntityId owner;
+		ecrs.registry.EntityId declaration;
+		bool evict;
+	}
+	fp.dynarray.DynamicArray!Candidate candidates;
+	scope(exit) fp.dynarray.free(candidates);
+	size_t maxEntityId = 0;
+	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
+		if (owner == ecrs.registry.invalidEntity) continue;
+		const cached = ecrs.context.findComponent!(doir.components.query.QueryValue!Evaluate)(*store, owner);
+		if (cached is null) continue;
+		immutable declaration = ecrs.context.getComponent!(doir.components.query.QueryKey!Evaluate)(*store, owner).key.related[0];
+		if (!belongsToAnyLevel(semantics, declaration, levelRoots)) continue;
+		if (cast(size_t) declaration > maxEntityId) maxEntityId = cast(size_t) declaration;
+		if (!fp.dynarray.pushBack(candidates, Candidate(owner, declaration, cached.value.targetDependent))) return 0;
+	}
+
+	fp.dynarray.DynamicArray!ubyte evictedMap;
+	scope(exit) fp.dynarray.free(evictedMap);
+	if (!fp.dynarray.resize(evictedMap, maxEntityId + 1)) return 0;
+	auto evictedFlags = fp.dynarray.slice(evictedMap);
+	evictedFlags[] = 0;
+	auto items = fp.dynarray.slice(candidates);
+	foreach (ref item; items)
+		if (item.evict) evictedFlags[cast(size_t) item.declaration] = 1;
+
+	// Fixed-point closure: if a shared query read an entity whose evaluation is evicted, evict it too so no stale target-0 type/alias survives (`T-Split`).
+	foreach (round; 0 .. items.length) {
+		bool added = false;
+		foreach (ref item; items) {
+			if (item.evict) continue;
+			const reads = ecrs.context.findComponent!(doir.components.query.Reads)(*store, item.owner);
+			if (reads is null) continue;
+			foreach (readEntity; fp.dynarray.slice(reads.related)) {
+				immutable readIndex = cast(size_t) readEntity;
+				if (readIndex >= evictedFlags.length || evictedFlags[readIndex] == 0) continue;
+				item.evict = true;
+				evictedFlags[cast(size_t) item.declaration] = 1;
+				added = true;
+				break;
+			}
+		}
+		if (!added) break;
+	}
+
+	size_t evicted = 0;
+	foreach (ref item; items) {
+		if (!item.evict) continue;
+		doir.query.evict!Evaluate(*semantics.engine, Evaluate.Key([item.declaration]));
+		++evicted;
+	}
+	return evicted;
+}
+
+private bool belongsToAnyLevel(ref const Semantics semantics, ecrs.registry.EntityId entity, const(ecrs.registry.EntityId)[] levelRoots) {
+	foreach (root; levelRoots)
+		if (belongsToLevel(semantics, entity, root)) return true;
+	return false;
+}
+
+/// Counts how many cached `Evaluate` queries inside `levelRoot` were target-independent (`sharedOnce`) versus target-dependent (`perTarget`) (`T-Split`).
+///
+/// Params:
+///   semantics = Attached semantics.
+///   levelRoot = Root entity of a shared level.
+///   sharedOnce = Incremented for each target-independent cached query in `levelRoot`.
+///   perTarget = Incremented for each target-dependent cached query in `levelRoot`.
+/// Examples:
+/// ---
+/// static import doir.query;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// Semantics semantics;
+/// scope(exit) free(semantics);
+/// assert(attach(semantics, engine, null));
+/// size_t sharedOnce = 0, perTarget = 0;
+/// countLevelSharing(semantics, ecrs.context.addEntity(store), sharedOnce, perTarget);
+/// assert(sharedOnce == 0);
+/// assert(perTarget == 0);
+/// ---
+void countLevelSharing(ref const Semantics semantics, ecrs.registry.EntityId levelRoot, ref size_t sharedOnce, ref size_t perTarget) {
+	if (semantics.engine is null || levelRoot == ecrs.registry.invalidEntity) return;
+	auto store = semantics.engine.store;
+	immutable keyId = ecrs.registry.componentId!(doir.components.query.QueryKey!Evaluate)();
+	auto storage = keyId == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, keyId);
+	if (storage is null) return;
+	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
+		if (owner == ecrs.registry.invalidEntity) continue;
+		const cached = ecrs.context.findComponent!(doir.components.query.QueryValue!Evaluate)(*store, owner);
+		if (cached is null) continue;
+		immutable declaration = ecrs.context.getComponent!(doir.components.query.QueryKey!Evaluate)(*store, owner).key.related[0];
+		if (!belongsToLevel(semantics, declaration, levelRoot)) continue;
+		if (cached.value.targetDependent) ++perTarget;
+		else ++sharedOnce;
+	}
+}
+
+private bool belongsToLevel(ref const Semantics semantics, ecrs.registry.EntityId entity, ecrs.registry.EntityId levelRoot) {
+	auto store = semantics.engine.store;
+	ecrs.registry.EntityId cursor = entity;
+	foreach (climb; 0 .. doir.core.limits.maxChain) {
+		if (cursor == levelRoot) return true;
+		if (cursor != entity && doir.core.evaluation.levelOf(semantics.evaluation, cursor) != fp.pointer.notFound)
+			return false;
+		if (const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, cursor)) cursor = parent.parent;
+		else if (const made = ecrs.context.findComponent!(doir.core.components.semantics.MadeFor)(*store, cursor)) cursor = made.declaration;
+		else break;
+	}
+	return false;
 }
 
 
@@ -366,6 +518,8 @@ private Evaluated evaluateOwned(ref Semantics semantics, ecrs.registry.EntityId 
 	std.algorithm.mutation.swap(outerWrites, evaluation.writes);
 	immutable outerOwner = evaluation.logOwner, outerPendingAt = evaluation.pendingAt;
 	immutable outerReason = evaluation.pendingReason;
+	immutable outerSensitivity = evaluation.targetSensitivity;
+	immutable outerChildDep = semantics.childTargetDependent;
 	immutable reported = fp.dynarray.size(evaluation.diagnostics);
 	doir.core.evaluation.WriteLog writes;
 	doir.core.evaluation.ReadLog reads;
@@ -378,14 +532,20 @@ private Evaluated evaluateOwned(ref Semantics semantics, ecrs.registry.EntityId 
 		evaluation.logOwner = outerOwner;
 		evaluation.pendingAt = outerPendingAt;
 		evaluation.pendingReason = outerReason;
+		evaluation.targetSensitivity = cast(doir.core.evaluation.TargetSensitivity) (outerSensitivity | evaluation.targetSensitivity);
+		semantics.childTargetDependent = outerChildDep;
 	}
 	evaluation.writes = &writes;
 	evaluation.logOwner = doir.query.currentQuery(*engine);
 	evaluation.pendingAt = ecrs.registry.invalidEntity;
+	evaluation.targetSensitivity = doir.core.evaluation.TargetSensitivity.none;
+	semantics.childTargetDependent = false;
 	immutable answered = doir.core.semantics.evaluate(*evaluation, declaration, &reads);
-
-	Evaluated result = Evaluated([ecrs.registry.invalidEntity], answered ? Outcome.answered : Outcome.failed);
-	if (evaluation.pendingAt != ecrs.registry.invalidEntity) result = Evaluated([evaluation.pendingAt], Outcome.pending, evaluation.pendingReason);
+	immutable isTargetDep = semantics.childTargetDependent
+		|| evaluation.targetSensitivity != doir.core.evaluation.TargetSensitivity.none
+		|| readsTargetEntity(semantics, fp.dynarray.slice(reads.entities));
+	Evaluated result = Evaluated([ecrs.registry.invalidEntity], answered ? Outcome.answered : Outcome.failed, null, isTargetDep);
+	if (evaluation.pendingAt != ecrs.registry.invalidEntity) result = Evaluated([evaluation.pendingAt], Outcome.pending, evaluation.pendingReason, isTargetDep);
 	// What it wrote is recorded even when it failed, so a re-run strips it.
 	foreach (ref item; fp.dynarray.slice(writes.items))
 		if (!doir.query.recordOutput(*engine, doir.components.query.Output(item.component, item.strip, item.hash, [item.entity]), doir.query.OutputUniqueness.shared_)) return result;
@@ -398,6 +558,20 @@ private Evaluated evaluateOwned(ref Semantics semantics, ecrs.registry.EntityId 
 		doir.query.fail(*engine);
 	}
 	return result;
+}
+
+// Returns true when any recorded read entity belongs to a target-specific backend level or already evaluated as target-dependent (`T-Split`).
+private bool readsTargetEntity(ref Semantics semantics, const(ecrs.registry.EntityId)[] entities) {
+	if (semantics.targetEntityHook is null) return false;
+	auto store = semantics.engine.store;
+	foreach (entity; entities) {
+		if (semantics.targetEntityHook(semantics.targetEntityContext, entity)) return true;
+		immutable queryEntity = doir.query.find!Evaluate(*semantics.engine, Evaluate.Key([entity]));
+		if (queryEntity == ecrs.registry.invalidEntity) continue;
+		const cached = ecrs.context.findComponent!(doir.components.query.QueryValue!Evaluate)(*store, queryEntity);
+		if (cached !is null && cached.value.targetDependent) return true;
+	}
+	return false;
 }
 
 // Moves the diagnostics the core reported since `from` to the running query (Q-Cycle, and every rule the core checks).
@@ -418,6 +592,7 @@ private void reportThrough(ref doir.query.QueryEngine engine, ref doir.core.eval
 private bool demandValue(void* context, ecrs.registry.EntityId declaration) {
 	auto semantics = cast(Semantics*) context;
 	const evaluated = doir.query.query!Evaluate(*semantics.engine, Evaluate.Key([declaration]));
+	if (evaluated !is null && evaluated.targetDependent) semantics.childTargetDependent = true;
 	return evaluated !is null && evaluated.outcome != Outcome.failed;
 }
 

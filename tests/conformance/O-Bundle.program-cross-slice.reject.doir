@@ -1,0 +1,9 @@
+// O-Bundle: bundled slices are independent executables, so calling a function restricted to slice `b` from the top level (live on `a` and `b`) is rejected. backends: support/bundled-targets.doir
+only_b : (v: std.u8) -> std.u8 = {
+	_ : _ = std.return(v)
+}
+_ : _ = std.targets.compile_for(only_b, targets.b)
+seed : std.u8 = 7
+x : std.u8 = std.comptime_to_runtime(seed)
+r : std.u8 = only_b(x)
+_ : _ = std.halt()

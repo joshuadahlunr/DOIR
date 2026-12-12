@@ -268,7 +268,7 @@ private Folding foldCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 		result = doir.core.components.semantics.Comptime([sourceEntityIn(*store, frame, inputs.related[0])], 0, doir.core.components.semantics.ComptimeKind.entity);
 		return Folding.folded;
 	}
-	immutable entityFirstArg = stdName == "attributes.has" || stdName == "attributes.mark" || stdName == "attributes.set" || stdName == "attributes.get" || stdName == "meta.types.field_pointer";
+	immutable entityFirstArg = stdName == "attributes.has" || stdName == "attributes.mark" || stdName == "attributes.set" || stdName == "attributes.get" || stdName == "meta.types.field_pointer" || stdName == "targets.compile_for";
 	fp.dynarray.DynamicArray!(doir.core.components.semantics.Comptime) values;
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) sources;
 	scope(exit) fp.dynarray.free(values);
@@ -444,10 +444,13 @@ private Folding runDeclarations(ref doir.core.evaluation.Evaluation evaluation, 
 		doir.core.components.semantics.Comptime value;
 		if (auto call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, entity)) {
 			char[256] buffer;
-			const path = pathBelowStd(evaluation, through(*store, call.callee), buffer);
+			const resolvedCallee = through(*store, call.callee);
+			const path = pathBelowStd(evaluation, resolvedCallee, buffer);
 			auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, entity);
 			auto arguments = inputs is null ? null : fp.dynarray.slice(inputs.related);
-			if (path == terminator) {
+			char[128] builtinBuf;
+			immutable isTerminator = path == terminator || (terminator == "return" && path.length == 0 && doir.core.profile.builtinPath(evaluation, resolvedCallee, builtinBuf) == "return");
+			if (isTerminator) {
 				const handed = arguments.length != 1 ? typeof(valueIn(evaluation, null, entity)).init : valueIn(evaluation, &frame, arguments[0]);
 				if (handed.isNull) return Folding.pending;
 				result = handed.get;

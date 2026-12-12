@@ -1,5 +1,5 @@
 // Comptime sandbox OS layer (`C-Interpret`, `MEM-*`, `N-Undefined`, `IL-Steps`, `H-Hook`, `OS-Target`).
-// Pairs with `machines/x86_64.doir` and `formats/format.jit.doir` to run comptime DOIR functions through the full native x86-64 compiler pipeline while routing checked memory, undefined arithmetic checks, overflow predicates, deadline polling, and host/OS hooks through the virtual `"doir-comptime"` library resolved in memory by `doir.jit_loader`.
+// Pairs with `architectures/architecture.x86.doir`, `abis/abi.x86.sysv.doir`, and `formats/format.jit.doir` to run comptime DOIR functions through the full native x86-64 compiler pipeline while routing checked memory, undefined arithmetic checks, overflow predicates, deadline polling, and host/OS hooks through the virtual `"doir-comptime"` library resolved in memory by `doir.core.jit_loader`.
 
 export std : namespace = {
 	export os : namespace = {}

@@ -563,44 +563,15 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
 - **Verification:** `core/tests/embed_test.py` (static, shared, and `--wasi-only` under Node), `core/tests/jit_budget.py`, `tests/embed_full_test.py` (static and shared), and `tests/bench_three_jits.py` all pass with strict `-std=c99 -Wall -Wextra -Werror -pedantic`, wired into `tools/test_all.py --wasi`.
   (ARM64 native JIT, macOS universal Mach-O, WebAssembly, and C backends are scheduled in Phase 18 so Phases 12–17 keep focus on the full x86-64 compiler.)
 
-### Phase 14: Multi-Target Builds and Target Bridges
+### Phase 14: Multi-Target Builds and Target Bridges — **Complete**
 - **Goal:** Retargeting via machine signatures (`T-Sig`) and heterogeneity inside a single build: a build names a set of targets (`T-Value`), and one program can call code lowered for more than one of them.
   Chapter 7 cannot run without this.
-- **Deliverables:**
-  - Machine signature interface (`T-Sig`): `machine.u1`, `machine.u8`, `machine.u32` or `machine.u64` by pointer width, `machine.pointer_sized`, `machine.pointer_difference`, `machine.byte_order`, the optional types (`T-Optional`), the `compiler_impl` hooks, the register classes, and the descent schedule.
-    `reference/machine.doir` is the contract to check a machine against.
-  - The tower as a DAG (`L-Tower`, `L-Lower`): every backend lowered onto `builtin` is a target, `std` lowered onto each by explicit edges, intermediate levels that are not targets (a slang level onto SPIR-V), and per-target descent along `next_σ`, an edge with no passes handing its level down to be lowered with its head.
-    `std.targets.compile_for` restricts a declaration to a subset of the targets (`T-Live`), and descent and emission run once per target.
-    A build with one target is the old case unchanged.
-  - The host target: `compiler.levels.set_host` marks the target that runs the program's root as a script (`L-Entry`); a single target is the host, and several targets with no host, or two, is an error.
-    Only the host's root is held to `WF-Term`.
-  - Per-target lookup (`R-Unqual`, `I-Extern`): under target τ, looking down from a level sees only the levels below it whose way down reaches τ or no target at all, so `std` prototypes bind to τ's definitions.
-  - Per-target comptime: `evaluate_comptime` (the spec's `cmp`) is keyed by ⟨entity, position, target⟩ inside a level and ⟨entity, target⟩ once it is frozen, for every level that reads a machine signature (`T-Split`).
-    Sharing comes from dependencies, not early cutoff: an evaluation whose recorded dependencies include no machine-level entity cannot depend on the target, so its memo answers every target's key and it runs once.
-    An answer that reads a machine entity (a resolved `std.u8`) runs per target, so how much of a shared level is evaluated once is measured (Phase 19), not assumed.
-  - The bridge hooks inspect a call's arguments through `compiler.argument_count` and `compiler.argument`.
-    They are floor names (`H-Boot`): a backend cannot name `std.meta` (`L-Mono`), so code below `std` needs them in `compiler`.
-  - Targets, not device classes.
-    There is no cpu/gpu enum in the language: a target is whatever backend the build lowers onto `builtin`, so one build can carry x86 and wasm, another SPIR-V and slang, and a third all four (`T-Device`).
-    What each level can reach is declared by the levels themselves, not inferred from a hardware category.
-  - Bridges (`T-Bridge`).
-    Each backend writes its own half of a crossing, naming its peer by the declaration that holds its target: `compiler_impl.export_entry` emits a function other targets can call, and `compiler_impl.bridges.<target>.call` marshals the arguments and result and replaces `compiler_impl.call` for a callee live only on that target.
-    A pair whose caller declares no namespace for the callee's target cannot call across, and the failed lookup names both targets.
-    A callee live for several other targets is ill-formed to call across.
-  - Cross-target effect order.
-    `T-Order` orders effects within a target lexically and across targets only at a bridge call, which acts as a barrier.
-    Enforcing that barrier in descent is built here, as internal state tokens that carry effect order as a data edge through effectful calls (`ir-design.md` §2); they are a compiler IR, not surface syntax, so the spec needs no new rule.
-    A dot product whose vectors are built on one target and multiplied on another is a cross-target ordering problem, and without this the class in Chapter 7 cannot state what its program does.
-  - Shared backend code (`T-Device`): two targets share encoder code by both lowering onto a level that holds it; a level is live only for the targets below it (`T-Live`).
-  - `format.pe.doir`, so x86 pairs with Windows as well as Linux.
-  - Bundles (`O-Bundle`): `compiler.levels.bundle` makes several targets alternatives, each the host of its own slice, and the bundle level's `compiler_impl.write_bundle` joins their thin artifacts through `compiler.artifacts`.
-    Slices cooperate with no one: a call from one to code live only on another is rejected, naming both.
-    Phase 14 verifies `O-Bundle` over x86-64 / Mizu slices; macOS `os.macos.doir`, `format.macho.doir`, `format.universal.doir`, and `machines/arm64.doir` follow in Phase 18.
-- **Verification:** One source file declares functions live for two different targets and compiles in a single build to both, and the build reports how many of the shared levels' comptime queries were evaluated once and how many per target.
-  A declaration restricted to a target the build does not name is reported dead.
-  A call across a pair with no declared bridge is rejected with a diagnostic naming both targets.
-  A build naming one target produces output identical to the same build under the previous single-target rule.
-  A multi-slice bundle rejects cross-slice calls and produces each thin slice byte for byte equal to its single-target build.
+- **Status (Complete):**
+  - **4-layer orthogonal backend composition (`architectures/`, `abis/`, `os/`, `formats/`):** Renamed `machines/` to `architectures/` (`architecture.x86.doir`, `architecture.mizu.doir`, `architecture.mizu.instructions.doir`) and split calling conventions into `abis/` (`abi.x86.sysv.doir`, `abi.x86.win64.doir`, `abi.mizu.doir`), keeping `os/` architecture-agnostic and `formats/` architecture- and OS-agnostic; `doir.tower.pastes` enforces at most one OS, one format, and one ABI per target (`OS-Target`).
+  - **Microsoft x64 (Win64) ABI & PE32+ executable format (`format.pe.doir`):** Added `compiler.assembler.unified_argument_slots()` (`rcx/xmm0`..`r9/xmm3`), 128-bit `movdqu` GPR+XMM6..12 callee-saved register preservation (`load_xmm128`/`store_xmm128`), 32-byte shadow space, `[rbp + 48 + 8*index]` incoming stack arguments, and full PE32+ executable emission in `formats/format.pe.doir` (DOS/COFF/240-byte PE32+ Optional Header, `.text`, `.rdata`, `.data`/`.bss`, W^X `.thunk` stubs via `compiler_impl.emit_import_stub`, and DLL-grouped `.idata` with IAT, Import Directory Table, ILT, and Hint/Name entries verified with `llvm-readobj` and `llvm-objdump`).
+  - **Multi-target tower, `T-Live`, `T-Split`, `T-Device`, `T-Bridge`, `T-Order`, and `O-Bundle`:** Implemented `std.targets.compile_for` (`doir.core.modifiers.applyTarget` + `doir.core.host.compileForHook`), `doir.multitarget` (`analyzeLiveness`, `analyzeBridges`, `TargetStats`), dependency-driven `T-Split` memoization with `O(N+E)` fixed-point target-dependent eviction (`doir.semantics.evictTargetDependent`, `countLevelSharing`, per-target `R-Unqual` visibility, and `stderr` sharing summary on multi-target builds), internal `EffectKind`/`EffectEdge` state-token effect chains with `EffectKind.bridgeBarrier` (`T-Order`, verified in `doir.core.lowering.verifyEffectOrder`), isolated per-target `Emission`s (`O-Artifact` collision checks + `compiler.artifacts.*` thin artifacts for `write_bundle` and host bridges), and per-target deterministic label slot numbering.
+- **Verification:** Full-profile conformance (`47/47`, including `T-Live`, `T-Bridge`, `T-Order`, `T-Split`, `T-Device`, `O-Bundle` accept/reject cases) and `tests/multitarget_run.py` (5/5: `O-Bundle` x86-64 ELF + Mizu unpacked, executed natively + via `doir run`, and byte-for-byte identical to single-target builds; executable System V ELF → 6-argument Win64 flat-binary kernel `T-Bridge` + `T-Order` memory barrier + `T-Device` running natively on Linux x86-64; dual-target Linux ELF + Windows PE32+ verified with native execution + `llvm-readobj`/`llvm-objdump`; `O-Artifact` cross-target collision rejection; diagnostic verification), wired into `tools/test_all.py`.
+  (macOS `os.macos.doir`, `format.macho.doir`, `format.universal.doir`, and `architectures/architecture.arm64.doir` follow in Phase 18.)
 
 ### Phase 15: Standard Library (`std`) Integration
 - **Goal:** Self-contained `standard.doir` compiled over multiple machine targets.

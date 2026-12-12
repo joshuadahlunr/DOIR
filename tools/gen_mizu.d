@@ -1,4 +1,4 @@
-/// Writes `mizu.instructions.doir`, Mizu's instruction ids as DOIR constants, from `mizu.lookup.defaultLookup` (`roadmap.md` Phase 7c).
+/// Writes `architecture.mizu.instructions.doir`, Mizu's instruction ids as DOIR constants, from `mizu.lookup.defaultLookup` (`roadmap.md` Phase 7c).
 /// The Mizu backend encodes each opcode with these ids, and a Mizu binary's header carries the table hash, so they must come from the Mizu that runs the binary.
 /// `bin/gen-mizu path` writes the file; `bin/gen-mizu --check path` exits 1 if it is not what would be written.
 module gen_mizu;
@@ -20,7 +20,7 @@ static import mizu.serialize;
 extern(C) int main(int argc, char** argv) {
 	immutable checking = argc == 3 && fp.string.slice(argv[1]) == "--check";
 	if (argc != 2 && !checking) {
-		cast(void) fp.io.print(fp.io.Console.error, "usage: gen-mizu [--check] machines/mizu.instructions.doir\n"); // failing either way
+		cast(void) fp.io.print(fp.io.Console.error, "usage: gen-mizu [--check] architectures/architecture.mizu.instructions.doir\n"); // failing either way
 		return 2;
 	}
 	const path = fp.string.slice(argv[argc - 1]);
@@ -42,9 +42,9 @@ extern(C) int main(int argc, char** argv) {
 // Appends the whole file to `text`; false on refusal.
 private bool describe(ref fp.string.String text) {
 	alias table = mizu.lookup.defaultLookup;
-	bool ok = fp.string.concatenate(text, "// Mizu's instruction ids, written by `tools/gen_mizu.d` from `mizu.lookup.defaultLookup`; regenerate it with `bin/gen-mizu machines/mizu.instructions.doir`, never by hand.\n"
+	bool ok = fp.string.concatenate(text, "// Mizu's instruction ids, written by `tools/gen_mizu.d` from `mizu.lookup.defaultLookup`; regenerate it with `bin/gen-mizu architectures/architecture.mizu.instructions.doir`, never by hand.\n"
 		~ "// A Mizu binary's header carries `table_hash`, and Mizu refuses a binary whose table differs from its own (`mizu.serialize.fromBinary`).\n"
-		~ "// Each id is named after its instruction in snake_case, in the namespace of its module; `mizu.doir` pastes this file.\n\n");
+		~ "// Each id is named after its instruction in snake_case, in the namespace of its module; `architecture.mizu.doir` pastes this file.\n\n");
 	ok = ok && putNumber(text, "table_hash", table.tableHash, "");
 	ok = ok && putNumber(text, "format_version", mizu.serialize.binaryFormatVersion, "");
 	const(char)[] open = null;

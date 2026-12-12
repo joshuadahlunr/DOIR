@@ -1,0 +1,4 @@
+// T-Device: two targets share a lower helper level without `waysDown` ambiguity. backends: support/shared-device-targets.doir
+seed : std.u8 = 7
+x : std.u8 = std.comptime_to_runtime(seed)
+_ : _ = std.halt()

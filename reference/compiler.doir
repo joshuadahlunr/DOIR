@@ -274,6 +274,9 @@ compiler : namespace = {
 		float_callee_saved_registers : register_range_t
 		float_argument_registers : register_range_t
 		float_scratch_registers : register_range_t
+		// Marks an ABI whose integer and floating-point arguments share positional slots (e.g. Win64: rcx/xmm0 .. r9/xmm3).
+		unified_argument_slots_t : type = () -> pointer_sized	// Comptime
+		unified_argument_slots : unified_argument_slots_t
 
 		// Frame and callee-saved layout queries for `compiler_impl.prologue` and `epilogue` (`REG-Phys`).
 		frame_size_t : type = (function: entity) -> pointer_sized	// Comptime

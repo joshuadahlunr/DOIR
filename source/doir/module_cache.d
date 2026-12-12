@@ -79,6 +79,7 @@ struct BackendSectionMeta {
 struct BackendProfileMeta {
 	fp.string.String targetName; /// Target namespace name inside the backends file (empty for file root); owned.
 	fp.dynarray.DynamicArray!(doir.core.regalloc.RegisterRange) ranges; /// Declared register ranges; owned.
+	bool unifiedArgSlots = false; /// True when the ABI declared `compiler.assembler.unified_argument_slots()`.
 }
 
 /// Sidecar metadata replayed alongside `_backends/<hash>-<stem>.bin.doir`; owned, freed by `free`.
@@ -1102,7 +1103,7 @@ private bool ensureParentDirectories(const(char)[] path) {
 	return true;
 }
 
-private enum uint backendMetaVersion = 1;
+private enum uint backendMetaVersion = 2;
 
 private bool appendUint32(ref fp.dynarray.DynamicArray!ubyte output, uint value) {
 	ubyte[4] raw = [cast(ubyte) (value & 0xFF), cast(ubyte) ((value >> 8) & 0xFF), cast(ubyte) ((value >> 16) & 0xFF), cast(ubyte) ((value >> 24) & 0xFF)];
@@ -1203,6 +1204,7 @@ private bool encodeBackendMeta(ref const doir.core.evaluation.Evaluation evaluat
 		const ranges = fp.dynarray.slice(profile.ranges);
 		if (!appendUint32(output, cast(uint) targetName.length)
 			|| !fp.dynarray.concatenate(output, cast(const(ubyte)[]) targetName)
+			|| !fp.dynarray.pushBack(output, profile.unifiedArgSlots ? cast(ubyte) 1 : cast(ubyte) 0)
 			|| !appendUint32(output, cast(uint) ranges.length))
 			return false;
 		foreach (ref range; ranges) {
@@ -1273,6 +1275,11 @@ private bool decodeBackendProfiles(const(ubyte)[] data, ref size_t offset, ref B
 			if (cloned.isNull) return false;
 			entry.targetName = cast(fp.string.String) cloned.get;
 		}
+		if (offset >= data.length) {
+			fp.string.free(entry.targetName);
+			return false;
+		}
+		entry.unifiedArgSlots = data[offset++] != 0;
 		uint rangeCount;
 		rangeCount = 0;
 		if (!readUint32(data, offset, rangeCount)) {

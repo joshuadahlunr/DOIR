@@ -1,0 +1,46 @@
+// Backends for T-Device: two targets sharing a lower helper level (`shared_device`) via empty-pass edges beside their edges onto `builtin`.
+// profile: full
+shared_defs : namespace = {
+	export device_common : namespace = {
+		magic_tag : compiler.pointer_sized = 42
+	}
+}
+a_backend : namespace = {
+	arch_path : compiler.byte_pointer = "../../../architectures/architecture.mizu.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "../../../abis/abi.mizu.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "../../../os/os.freestanding.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	output_path : compiler.byte_pointer = "dev_a.mizu"
+	table_hash : alias = instructions.table_hash
+	format_version : alias = instructions.format_version
+	format_path : compiler.byte_pointer = "../../../formats/format.mizu.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+}
+b_backend : namespace = {
+	arch_path : compiler.byte_pointer = "../../../architectures/architecture.mizu.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "../../../abis/abi.mizu.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "../../../os/os.freestanding.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	output_path : compiler.byte_pointer = "dev_b.mizu"
+	table_hash : alias = instructions.table_hash
+	format_version : alias = instructions.format_version
+	format_path : compiler.byte_pointer = "../../../formats/format.mizu.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+}
+empty_passes : compiler.byte_pointer = ""
+export targets : namespace = {
+	export shared_device : compiler.level = compiler.levels.make(shared_defs)
+	export a : compiler.level = compiler.levels.make(a_backend)
+	export b : compiler.level = compiler.levels.make(b_backend)
+	_ : compiler.level = compiler.levels.lower_to(a, shared_device, empty_passes)
+	_ : compiler.level = compiler.levels.lower_to(b, shared_device, empty_passes)
+	_ : compiler.level = compiler.levels.lower_to(a, compiler.levels.builtin, a_backend.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(b, compiler.levels.builtin, b_backend.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, a, a_backend.machine.std_schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, b, b_backend.machine.std_schedule)
+	_ : compiler.level = compiler.levels.set_host(a)
+}

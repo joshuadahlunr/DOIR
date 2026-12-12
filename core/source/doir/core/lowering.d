@@ -355,6 +355,105 @@ void freeArrays(ref LoweredFunction lowered) {
 	lowered = LoweredFunction.init;
 }
 
+/// Callback reporting whether a lowered direct call `callee` crosses targets as a `T-Bridge` barrier (`T-Order`).
+alias BridgePredicate = bool function(void* context, ecrs.registry.EntityId callSite, ecrs.registry.EntityId callee) @nogc nothrow;
+
+/// Threads internal `EffectEdge` state tokens through every lowered statement in `lowered`, preserving lexical `C-Order` within a target and placing an explicit `EffectKind.bridgeBarrier` on every cross-target `T-Bridge` call (`T-Order`).
+///
+/// Params:
+///   evaluation = Core evaluation owning the store and string table.
+///   lowered = Detached lowered function whose statements receive `EffectEdge` components.
+///   isBridge = Optional callback returning true for cross-target bridge call sites, or null.
+///   bridgeContext = Opaque context forwarded to `isBridge`.
+///
+/// Returns: True on success, false on allocation refusal.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// LoweredFunction lowered;
+/// assert(threadEffectOrder(evaluation, lowered));
+/// assert(verifyEffectOrder(evaluation, lowered));
+/// ---
+bool threadEffectOrder(ref doir.core.evaluation.Evaluation evaluation, ref const LoweredFunction lowered, BridgePredicate isBridge = null, void* bridgeContext = null) {
+	if (lowered.root == ecrs.registry.invalidEntity || evaluation.store is null) return true;
+	auto store = evaluation.store;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, lowered.root);
+	if (block is null) return true;
+	ecrs.registry.EntityId previous = ecrs.registry.invalidEntity;
+	foreach (statement; fp.dynarray.slice(block.related)) {
+		immutable kind = classifyStatementEffect(evaluation, lowered, statement, isBridge, bridgeContext);
+		if (kind == doir.core.components.lowering.EffectKind.pure_) continue;
+		if (!ecrs.context.setComponent!(doir.core.components.lowering.EffectEdge)(*store, statement, doir.core.components.lowering.EffectEdge([previous], kind))) {
+			evaluation.refused = true;
+			return false;
+		}
+		previous = statement;
+	}
+	return true;
+}
+
+/// Verifies that every effectful statement in `lowered` forms an unbroken, strictly forward `EffectEdge` chain and that every `bridgeBarrier` orders all preceding effects before all subsequent effects (`T-Order`).
+///
+/// Params:
+///   evaluation = Core evaluation owning the store.
+///   lowered = Lowered function to verify.
+///
+/// Returns: True if the `EffectEdge` chain is valid.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// LoweredFunction lowered;
+/// assert(verifyEffectOrder(evaluation, lowered));
+/// ---
+bool verifyEffectOrder(ref const doir.core.evaluation.Evaluation evaluation, ref const LoweredFunction lowered) {
+	if (lowered.root == ecrs.registry.invalidEntity || evaluation.store is null) return true;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, lowered.root);
+	if (block is null) return true;
+	ecrs.registry.EntityId expectedPrev = ecrs.registry.invalidEntity;
+	foreach (statement; fp.dynarray.slice(block.related)) {
+		const edge = ecrs.context.findComponent!(doir.core.components.lowering.EffectEdge)(*evaluation.store, statement);
+		if (edge is null) continue;
+		if (edge.previous != expectedPrev) return false;
+		expectedPrev = statement;
+	}
+	return true;
+}
+
+private doir.core.components.lowering.EffectKind classifyStatementEffect(ref doir.core.evaluation.Evaluation evaluation, ref const LoweredFunction lowered, ecrs.registry.EntityId statement, BridgePredicate isBridge, void* bridgeContext) {
+	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*evaluation.store, statement);
+	if (call is null) return doir.core.components.lowering.EffectKind.pure_;
+	immutable callee = doir.core.types.through(*evaluation.store, call.callee);
+	if (isBridge !is null && isBridge(bridgeContext, statement, callee))
+		return doir.core.components.lowering.EffectKind.bridgeBarrier;
+	foreach (ref direct; fp.dynarray.slice(lowered.callees)) {
+		if (direct.callSite != statement) continue;
+		if (isBridge !is null && isBridge(bridgeContext, statement, direct.routine))
+			return doir.core.components.lowering.EffectKind.bridgeBarrier;
+		return doir.core.components.lowering.EffectKind.call;
+	}
+	char[256] pathBuf;
+	const path = doir.core.folding.stdPath(evaluation, callee, pathBuf);
+	if (path.length == 0)
+		return doir.core.components.lowering.EffectKind.call;
+	if (fp.string.startsWith(path, "os.") || path == "diagnostics.assert" || path == "halt")
+		return doir.core.components.lowering.EffectKind.osEffect;
+	if (path == "pointers.store" || path == "pointers.store_field" || path == "stack.store" || path == "stack.push" || path == "stack.pop")
+		return doir.core.components.lowering.EffectKind.memoryWrite;
+	if (path == "pointers.load" || path == "pointers.load_field" || path == "stack.load")
+		return doir.core.components.lowering.EffectKind.memoryRead;
+	return doir.core.components.lowering.EffectKind.pure_;
+}
+
 /// Asserts structural invariants of `lowered` in `store`: every statement in `lowered.root` is a flat standard-DOIR `Call` parented to `lowered.root`, and `LoweredFrom` presence matches `provenanceRecorded`.
 ///
 /// Params:
@@ -534,6 +633,8 @@ private StandardHandles collectHandles(ref doir.core.evaluation.Evaluation evalu
 	handles.pointersLoad = findStd(evaluation, "pointers", "load");
 	handles.pointersStore = findStd(evaluation, "pointers", "store");
 	handles.returnOp = findStd(evaluation, "return");
+	if (handles.returnOp == ecrs.registry.invalidEntity)
+		handles.returnOp = findCompiler(evaluation, "return");
 	handles.u1Type = findStd(evaluation, "u1");
 	if (handles.u1Type == ecrs.registry.invalidEntity) {
 		const(char[])[2] machineU1 = ["machine", "u1"];
@@ -884,7 +985,9 @@ private Lowered lowerLine(ref State state, ecrs.registry.EntityId line, size_t d
 		hasRuntime |= given[i].kind != BindingKind.comptime;
 	}
 	if (path == "place_label") return placePrecreatedLabel(state, line);
-	if (path == "return" || path == "block_result") return lowerTerminator(state, line, path == "return", given[0 .. arguments.length], yield);
+	char[128] builtinBuf;
+	immutable isReturnOp = path == "return" || (path.length == 0 && doir.core.profile.builtinPath(*evaluation, callee, builtinBuf) == "return");
+	if (isReturnOp || path == "block_result") return lowerTerminator(state, line, isReturnOp, given[0 .. arguments.length], yield);
 	if (path == "run_block" && arguments.length == 1) return spliceBlock(state, line, given[0], depth, RegionMode.directSplice, yield);
 	if (path == "if" && arguments.length == 3) return lowerIf(state, line, given[0 .. 3], depth, yield);
 	if (path == "while" && arguments.length == 2) return lowerWhile(state, line, given[0 .. 2], depth);

@@ -5,7 +5,7 @@
  *   - Mizu JIT (`doir_mizu_jit_create`): portable Mizu VM + libffi closures
  *     (`doir_address_of` on native OSes, NULL on wasm32-wasi).
  *   - Core JIT (`doir_core_jit_create`): P-Core waterfall + DOIR-source native
- *     x86-64 JIT (`machines/x86_64.doir` + `os/os.comptime.doir` + `format.jit.doir`).
+ *     x86-64 JIT (`architectures/architecture.x86.doir` + `abis/abi.x86.sysv.doir` + `os/os.comptime.doir` + `formats/format.jit.doir`).
  *   - Full JIT (`doir_full_jit_create`, in `<doir.h>` / `libdoir`): full P-Full
  *     query compiler + custom towers/passes + incremental re-JIT.
  *

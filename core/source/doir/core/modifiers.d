@@ -32,6 +32,7 @@ static import doir.core.strings;
 static import doir.core.types;
 static import ecrs.context;
 static import ecrs.registry;
+static import ecrs.relation;
 static import ecrs.storage;
 static import fp.dynarray;
 static import fp.pointer;
@@ -204,6 +205,68 @@ bool apply(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityI
 			return true;
 		}
 		doir.core.logs.removeOwnerEntries!(doir.core.components.effects.FlagsLog)(*store, target, 0, owner);
+	}
+	evaluation.refused = true;
+	return false;
+}
+
+/// Applies `std.targets.compile_for` from declaration `site` to what `subject` stands for (`T-Live`, `M-Alias`): appends `target` to `subject`'s positioned `OnLog`, checking `M-Freeze`.
+/// Rejects namespaces and declarations in frozen lower levels or imported files; returns false on error or allocation refusal.
+///
+/// Params:
+///   evaluation = Core evaluation owning the store and positions.
+///   site = Call declaration applying `compile_for`.
+///   subject = Declaration being restricted to `target`.
+///   target = Target backend level root entity.
+///
+/// Returns: True on success, false on diagnostic failure or refusal.
+/// Examples:
+/// ---
+/// static import doir.core.components.effects;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable site = ecrs.context.addEntity(store), decl = ecrs.context.addEntity(store), target = ecrs.context.addEntity(store);
+/// assert(applyTarget(evaluation, site, decl, target));
+/// assert(ecrs.context.hasComponent!(doir.core.components.effects.OnLog)(store, decl));
+/// ---
+bool applyTarget(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId subject, ecrs.registry.EntityId target) {
+	auto store = evaluation.store;
+	foreach (hop; 0 .. doir.core.limits.maxChain) {
+		const alias_ = ecrs.context.findComponent!(doir.core.components.ast.Alias)(*store, subject);
+		if (alias_ is null) break;
+		subject = alias_.target;
+	}
+	if (const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, subject)) {
+		if ((flags.flags & doir.core.components.ast.Flags.Namespace) != 0) {
+			immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([subject], "this is a namespace")];
+			cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "T-Live: a namespace cannot be passed to std.targets.compile_for", "restrict the namespace's member declarations individually instead", related[]);
+			return false;
+		}
+	}
+	immutable ownRoot = rootOf(*store, site), subjectRoot = rootOf(*store, subject);
+	immutable own = ownRoot == ecrs.registry.invalidEntity ? fp.pointer.notFound : doir.core.evaluation.levelOf(evaluation, ownRoot);
+	immutable subjectLevel = subjectRoot == ecrs.registry.invalidEntity ? fp.pointer.notFound : doir.core.evaluation.levelOf(evaluation, subjectRoot);
+	if (own != fp.pointer.notFound && subjectLevel != fp.pointer.notFound && subjectLevel > own) {
+		reportFrozen(evaluation, site, subject, false);
+		return false;
+	}
+	if (subjectRoot != ecrs.registry.invalidEntity && subjectRoot != ownRoot && ecrs.context.hasComponent!(doir.core.components.effects.FrozenRoot)(*store, subjectRoot)) {
+		reportFrozen(evaluation, site, subject, true);
+		return false;
+	}
+	const key = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*store, site);
+	immutable at = key is null ? doir.core.positions.end : key.at;
+	immutable owner = evaluation.logOwner == ecrs.registry.invalidEntity ? site : evaluation.logOwner;
+	auto log = ecrs.context.ensureComponent!(doir.core.components.effects.OnLog)(*store, subject);
+	alias Entry = doir.core.logs.Entry!(ecrs.relation.Relation!1);
+	if (log !is null && (evaluation.positions is null ? fp.dynarray.pushBack(log.entries, Entry([owner], at, ecrs.relation.Relation!1([target])))
+		: doir.core.logs.insertInOrder(*evaluation.positions, log.entries, Entry([owner], at, ecrs.relation.Relation!1([target]))))
+		&& doir.core.evaluation.wroteWith(evaluation, subject, ecrs.registry.componentId!(doir.core.components.effects.OnLog)(), &doir.core.logs.removeOwnerEntries!(doir.core.components.effects.OnLog), &doir.core.logs.ownerHash!(doir.core.components.effects.OnLog))) {
+		return true;
 	}
 	evaluation.refused = true;
 	return false;

@@ -65,6 +65,23 @@ struct LoweredFrom {
 	RegionRole role = RegionRole.statement; /// Structural role of this entity within its source region.
 }
 
+/// Classification of side effects on a lowered IR statement (`T-Order`, `C-Order`, `ir-design.md` §2).
+enum EffectKind : ubyte {
+	pure_, /// Pure value computation with no observable side effect.
+	memoryRead, /// Pointer or stack memory read.
+	memoryWrite, /// Pointer or stack memory mutation.
+	osEffect, /// Operating-system call, assertion, or program halt.
+	call, /// Direct intra-target or external function call.
+	bridgeBarrier, /// Cross-target `T-Bridge` call acting as an ordering barrier across targets (`T-Order`).
+}
+
+/// Internal state-token data edge threading effect order through lowered statements (`T-Order`, `E-Remap`).
+/// `previous` links to the immediately preceding effectful statement (or `invalidEntity` for the first effect in a function).
+struct EffectEdge {
+	mixin ecrs.relation.Relates!"previous";
+	EffectKind kind = EffectKind.pure_; /// Effect category of this statement.
+}
+
 /// Compiled JIT artifact attached directly to a compiled function entity in the entity store (`L-Embed`).
 /// Owned by the live `doir.core.jit.Jit` instance and removed on `free`.
 struct JitCompiled {
@@ -223,5 +240,6 @@ void removePerTarget(C)(ref ecrs.context.Context store, ecrs.registry.EntityId e
 
 @system unittest { // E-Remap hooks exist on all entity-holding lowering components
 	static assert(ecrs.registry.hasRemapEntities!LoweredFrom, "LoweredFrom must implement remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!EffectEdge, "EffectEdge must implement remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!JitCompiled, "JitCompiled must implement remapEntities");
 }

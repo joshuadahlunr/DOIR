@@ -36,7 +36,7 @@ Read `STYLE.md` before writing or reviewing code.
   No `doir.core` module imports another `doir` module (`tools/lint.py` reports one as `LAYER-Import`), and there is no `doir/package.d`, since the root package `doir` is shared with DOIR.
   The incremental commit, the query engine, the printer and formatter, and the language server belong to DOIR.
 - **Mizu JIT, Core JIT, and C99 embedding (`libdoir_core`).**
-  `DOIRcore` ships with **Mizu JIT** (`doir.core.mizu_jit`, with `libffi` closures for `doir_address_of` on native OSes) and **Core JIT** (`doir.core.{emission, jit_loader, emit, jit_native}`, compiling through DOIR-source backends such as `machines/x86_64.doir` + `os/os.comptime.doir` + `formats/format.jit.doir` into W^X `RX` memory).
+  `DOIRcore` ships with **Mizu JIT** (`doir.core.mizu_jit`, with `libffi` closures for `doir_address_of` on native OSes) and **Core JIT** (`doir.core.{emission, jit_loader, emit, jit_native}`, compiling through DOIR-source backends such as `architectures/architecture.x86.doir` + `abis/abi.x86.sysv.doir` + `os/os.comptime.doir` + `formats/format.jit.doir` into W^X `RX` memory).
   `doir.core.capi` and `include/doir_core.h` expose both tiers over a unified opaque `doir_context_t*` handle (`libdoir_core.{a,so}` and `bin/wasi/libdoir_core.a` via `tools/build_capi.py`) without embedding `.doir` sources; full `DOIR`'s `libdoir` (`include/doir.h`) extends the same handle for **Full JIT** (`P-Full`, custom towers, and incremental re-JIT).
 - **The core profile.**
   A call the core profile rejects is reported as `P-Core`, annotated at the call, with a hint saying the program needs the full compiler.

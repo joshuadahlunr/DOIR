@@ -89,8 +89,8 @@ struct Named {
 
 /// A tower call the scan read, with the callee and the arguments it resolved them to, so evaluation folds the call without resolving them again from a level that cannot see them (`L-Scan`).
 struct Site {
-	mixin ecrs.relation.Relates!("call", "callee", "first", "second", "third");
-	ubyte count; /// How many of `first`, `second` and `third` are arguments.
+	mixin ecrs.relation.Relates!("call", "callee");
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) arguments; /// Resolved argument declaration entities; owned.
 }
 
 /// A build's tower; owned, freed by `free`.
@@ -102,10 +102,13 @@ struct Tower {
 	fp.dynarray.DynamicArray!size_t targets; /// The levels with an explicit edge onto `builtin` (`L-Lower`), by index.
 	fp.dynarray.DynamicArray!size_t hosts; /// The targets `set_host` names, by index.
 	fp.dynarray.DynamicArray!size_t jitBackends; /// The levels `compiler.jit_backend` names, by index.
+	fp.dynarray.DynamicArray!size_t bundleSlices; /// Ordered target level indices named by `compiler.levels.bundle` (`O-Bundle`).
 	fp.dynarray.DynamicArray!Site sites; /// Every tower call read at level scope, resolved.
 	size_t host = fp.pointer.notFound; /// The host target, set by `finishTower` (`T-Value`).
 	size_t jitBackend = fp.pointer.notFound; /// Explicit JIT/comptime backend level override set by `compiler.jit_backend`, or `fp.pointer.notFound` for the default host backend.
-	bool bundled; /// Whether a `compiler.levels.bundle` call is written, which `roadmap.md` Phase 12 builds.
+	size_t bundleLevel = fp.pointer.notFound; /// Bundle writer level named by `compiler.levels.bundle`, or `fp.pointer.notFound`.
+	ecrs.registry.EntityId bundleSite = ecrs.registry.invalidEntity; /// Call site of `compiler.levels.bundle`.
+	bool bundled; /// Whether a `compiler.levels.bundle` call is written (`O-Bundle`).
 	size_t standard = fp.pointer.notFound; /// The level of `standard.doir`'s root, whose signature every target it sits over provides (`T-Sig`), or `fp.pointer.notFound`.
 	bool failed; /// Whether the scan reported an error.
 }
@@ -138,6 +141,7 @@ enum levelScopeHint = "write it at level scope, in a file's root or a namespace,
 /// assert(tower.levels.isNull);
 /// ---
 void free(ref Tower tower) {
+	foreach (ref site; fp.dynarray.slice(tower.sites)) fp.dynarray.free(site.arguments);
 	fp.dynarray.free(tower.levels);
 	fp.dynarray.free(tower.edges);
 	fp.dynarray.free(tower.checks);
@@ -145,7 +149,85 @@ void free(ref Tower tower) {
 	fp.dynarray.free(tower.targets);
 	fp.dynarray.free(tower.hosts);
 	fp.dynarray.free(tower.jitBackends);
+	fp.dynarray.free(tower.bundleSlices);
 	fp.dynarray.free(tower.sites);
+}
+
+/// Bitmask of target indices `k` (`0 .. targets.length - 1`) reachable from `levelIndex` (`R-Unqual`, `T-Live`).
+///
+/// Params:
+///   tower = A finished tower.
+///   levelIndex = Level index in `tower.levels`.
+///
+/// Returns: Bitmask with bit `k` set when `levelIndex` is or sits above `tower.targets[k]`.
+/// Examples:
+/// ---
+/// Tower tower;
+/// assert(reachesTargets(tower, 0) == 0);
+/// ---
+ulong reachesTargets(ref const Tower tower, size_t levelIndex) {
+	const levels = fp.dynarray.slice(tower.levels);
+	if (levelIndex >= levels.length) return 0;
+	ulong mask = 0;
+	foreach (k, targetLevel; fp.dynarray.slice(tower.targets)) {
+		if (k >= 64) break;
+		if (levelIndex == targetLevel || (levels[levelIndex].below & (1UL << targetLevel)) != 0)
+			mask |= 1UL << k;
+	}
+	return mask;
+}
+
+/// Index `k` in `tower.targets` whose backend root is `targetRoot`, or `fp.pointer.notFound`.
+///
+/// Params:
+///   tower = A finished tower.
+///   targetRoot = Backend level root entity.
+///
+/// Returns: Zero-based target index, or `fp.pointer.notFound`.
+/// Examples:
+/// ---
+/// static import fp.pointer;
+/// Tower tower;
+/// assert(targetIndexOf(tower, 1) == fp.pointer.notFound);
+/// ---
+size_t targetIndexOf(ref const Tower tower, ecrs.registry.EntityId targetRoot) {
+	const levels = fp.dynarray.slice(tower.levels);
+	foreach (k, targetLevel; fp.dynarray.slice(tower.targets))
+		if (targetLevel < levels.length && levels[targetLevel].root == targetRoot) return k;
+	return fp.pointer.notFound;
+}
+
+/// Declaration name of target `targetIdx` (e.g. `"a"`, `"spirv"` for `targets.spirv`), used to locate `compiler_impl.bridges.<name>` (`T-Bridge`).
+///
+/// Params:
+///   tower = A finished tower.
+///   store = Entity store.
+///   strings = String table.
+///   targetIdx = Zero-based index into `tower.targets`.
+///
+/// Returns: Target declaration name, or empty slice if unnamed.
+/// Examples:
+/// ---
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// Tower tower;
+/// assert(targetName(tower, store, strings, 0).length == 0);
+/// ---
+const(char)[] targetName(ref const Tower tower, ref const ecrs.context.Context store, ref const doir.core.strings.Strings strings, size_t targetIdx) {
+	const targets = fp.dynarray.slice(tower.targets);
+	const levels = fp.dynarray.slice(tower.levels);
+	if (targetIdx >= targets.length || targets[targetIdx] >= levels.length) return null;
+	const level = &levels[targets[targetIdx]];
+	if (level.site != ecrs.registry.invalidEntity) {
+		if (const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(store, level.site))
+			return doir.core.strings.text(strings, named.value);
+	}
+	if (const rootNamed = ecrs.context.findComponent!(doir.core.components.ast.Name)(store, level.root))
+		return doir.core.strings.text(strings, rootNamed.value);
+	return null;
 }
 
 /// The index of the level rooted at `root`, or `fp.pointer.notFound`.
@@ -382,11 +464,10 @@ bool bindSites(ref const Tower tower, ref ecrs.context.Context store) {
 	assert(!tower.failed, "binding the calls of a tower the scan rejected");
 
 	foreach (ref site; fp.dynarray.slice(tower.sites)) {
-		immutable ecrs.registry.EntityId[3] arguments = [site.first, site.second, site.third];
 		doir.core.components.ast.FunctionInputs inputs;
 		bool owned = true;
 		scope(exit) if (owned) inputs.finalize();
-		foreach (argument; arguments[0 .. site.count])
+		foreach (argument; fp.dynarray.slice(site.arguments))
 			if (!fp.dynarray.pushBack(inputs.related, argument)) return false;
 		if (!ecrs.context.setComponent!(doir.core.components.ast.Call)(store, site.call, doir.core.components.ast.Call([site.callee]))) return false;
 		if (!ecrs.context.setComponent!(doir.core.components.ast.FunctionInputs)(store, site.call, inputs)) return false;
@@ -437,12 +518,20 @@ doir.core.host.HookResult fold(ref const Tower tower, ref doir.core.evaluation.E
 		*result = doir.core.components.semantics.Comptime([at], 0, doir.core.components.semantics.ComptimeKind.entity);
 		return doir.core.host.HookResult.done;
 	}
+	if (name == "bundle") {
+		if (arguments.length < 3 || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity) {
+			cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "O-Bundle: bundle expects a bundle level and at least two target levels", "write `compiler.levels.bundle(universal, target_a, target_b)`");
+			return doir.core.host.HookResult.failed;
+		}
+		*result = doir.core.components.semantics.Comptime([arguments[0].entity], 0, doir.core.components.semantics.ComptimeKind.entity);
+		return doir.core.host.HookResult.done;
+	}
 	size_t arity = 0;
 	if (name == "make" || name == "set_host" || name == "jit_backend") arity = 1;
 	else if (name == "check" || name == "bind_pass") arity = 2;
 	else if (name == "lower_to") arity = 3;
 	if (arity == 0 || arguments.length != arity || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity) {
-		doir.core.evaluation.pending(evaluation, call, "this tower builtin builds a bundle, or is one the scan does not read, which roadmap.md Phase 12 implements");
+		doir.core.evaluation.pending(evaluation, call, "this tower builtin is not recognized by the tower scan");
 		return doir.core.host.HookResult.pending;
 	}
 	*result = doir.core.components.semantics.Comptime([arguments[0].entity], 0, doir.core.components.semantics.ComptimeKind.entity);
@@ -566,9 +655,18 @@ private bool record(ref Scan scan, ecrs.registry.EntityId entity, Call call, con
 	if (callee == ecrs.registry.invalidEntity) return true;
 	foreach (argument; arguments)
 		if (argument == ecrs.registry.invalidEntity) return true;
-	ecrs.registry.EntityId[3] padded = ecrs.registry.invalidEntity;
-	foreach (i, argument; arguments) padded[i] = argument;
-	return fp.dynarray.pushBack(scan.tower.sites, Site([entity, callee, padded[0], padded[1], padded[2]], cast(ubyte) arguments.length));
+	Site site = Site([entity, callee]);
+	foreach (argument; arguments) {
+		if (!fp.dynarray.pushBack(site.arguments, argument)) {
+			fp.dynarray.free(site.arguments);
+			return false;
+		}
+	}
+	if (!fp.dynarray.pushBack(scan.tower.sites, site)) {
+		fp.dynarray.free(site.arguments);
+		return false;
+	}
+	return true;
 }
 
 // Reads the tower call `entity` makes at level scope.
@@ -587,9 +685,7 @@ private bool read(ref Scan scan, ecrs.registry.EntityId entity, Call call) {
 			if (led.level == fp.pointer.notFound) return true; // reported
 			immutable ecrs.registry.EntityId[1] host = [led.declaration];
 			return fp.dynarray.pushBack(scan.tower.hosts, led.level) && scan.record(entity, call, host[]);
-		case Call.bundle:
-			scan.tower.bundled = true;
-			return true;
+		case Call.bundle: return scan.readBundle(entity, arguments);
 		case Call.jitBackend:
 			if (arguments.length != 1) return scan.fail(entity, "T-Value: compiler.jit_backend takes the one level that compiles JIT and comptime code", "pass a backend level, as in `compiler.jit_backend(x64_jit)`");
 			immutable led = scan.levelNamed(entity, arguments[0]);
@@ -661,6 +757,36 @@ private bool readBindPass(ref Scan scan, ecrs.registry.EntityId entity, const(do
 		}
 	immutable ecrs.registry.EntityId[2] written = [function_.declaration, scan.resolve(entity, arguments[1]).declaration];
 	return scan.record(entity, Call.bindPass, written[]) && fp.dynarray.pushBack(scan.tower.bound, Named([entity, function_.declaration], name, scan.levelContaining(function_.declaration)));
+}
+
+private bool readBundle(ref Scan scan, ecrs.registry.EntityId entity, const(doir.core.strings.StringId)[] arguments) {
+	if (scan.tower.bundled) {
+		immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([scan.tower.bundleSite], "first bundle declared here")];
+		return scan.fail(entity, "O-Bundle: a build declares at most one bundle", "keep one compiler.levels.bundle call per build", related[]);
+	}
+	if (arguments.length < 3)
+		return scan.fail(entity, "O-Bundle: a bundle needs at least two target slices, since a single target is already the host of its own file", "pass the bundle level and at least two target levels, as in `compiler.levels.bundle(universal, a, b)`");
+	immutable from = scan.levelNamed(entity, arguments[0]);
+	if (from.level == fp.pointer.notFound) return true; // reported
+	if (from.level == 0)
+		return scan.fail(entity, "O-Bundle: compiler.levels.builtin cannot be a bundle writer level", "make a namespace level with `compiler_impl.write_bundle` and pass it as the first argument");
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) recorded;
+	scope(exit) fp.dynarray.free(recorded);
+	if (!fp.dynarray.pushBack(recorded, from.declaration)) return false;
+	foreach (argName; arguments[1 .. $]) {
+		immutable slice = scan.levelNamed(entity, argName);
+		if (slice.level == fp.pointer.notFound) return true; // reported
+		foreach (earlier; fp.dynarray.slice(scan.tower.bundleSlices)) {
+			if (earlier == slice.level)
+				return scan.fail(entity, "O-Bundle: the same target cannot appear twice in one bundle", "list each target slice once");
+		}
+		if (!fp.dynarray.pushBack(scan.tower.bundleSlices, slice.level) || !fp.dynarray.pushBack(recorded, slice.declaration))
+			return false;
+	}
+	scan.tower.bundled = true;
+	scan.tower.bundleLevel = from.level;
+	scan.tower.bundleSite = entity;
+	return scan.record(entity, Call.bundle, fp.dynarray.slice(recorded));
 }
 
 // Follows an import at level scope whose path is bound to a string literal, reporting each tower call in the file it names (L-Scan, I-Import).
@@ -836,36 +962,45 @@ private const(ecrs.registry.EntityId)[] mergedWith(ref Scan scan, ecrs.registry.
 
 // --- finishing ---
 
-// What a file pasted by the paste call `paste` into `block` is: an operating system declares `std.os`, a format `object` (OS-Target, O-Format).
-private bool pastedDeclares(ref Scan scan, ecrs.registry.EntityId block, ecrs.registry.EntityId paste, bool operatingSystem) {
+private enum PasteRole : ubyte { operatingSystem, format, abi }
+
+// What a file pasted by the paste call `paste` into `block` is: an operating system declares `std.os`, a format `object`, an ABI `compiler_impl.prologue` (`OS-Target`, `O-Format`).
+private bool pastedDeclares(ref Scan scan, ecrs.registry.EntityId block, ecrs.registry.EntityId paste, PasteRole role) {
 	const pasted = ecrs.context.findComponent!(doir.core.components.semantics.Pasted)(*scan.store, paste);
 	if (pasted is null) return false;
-	immutable wanted = doir.core.strings.find(*scan.strings, operatingSystem ? "std" : "object"), os = doir.core.strings.find(*scan.strings, "os");
+	immutable wanted = doir.core.strings.find(*scan.strings, role == PasteRole.operatingSystem ? "std" : role == PasteRole.format ? "object" : "compiler_impl");
+	immutable nested = doir.core.strings.find(*scan.strings, role == PasteRole.operatingSystem ? "os" : "prologue");
 	foreach (child; scan.childrenOf(block)) {
 		const from = ecrs.context.findComponent!(doir.core.components.semantics.PastedFrom)(*scan.store, child);
 		if (from is null || from.root != pasted.root || scan.nameOf(child) != wanted || !scan.isNamespace(child)) continue;
-		if (!operatingSystem) return true;
+		if (role == PasteRole.format) return true;
 		foreach (inner; scan.childrenOf(child))
-			if (scan.nameOf(inner) == os && scan.isNamespace(inner)) return true;
+			if (scan.nameOf(inner) == nested && (role != PasteRole.operatingSystem || scan.isNamespace(inner))) return true;
 	}
 	return false;
 }
 
-// A target pastes one operating system and one format (OS-Target): two would define each `std.os` or `object` name twice.
+// A target pastes at most one operating system, one format, and one ABI (`OS-Target`).
 private bool pastes(ref Scan scan) {
 	foreach (ref level; fp.dynarray.slice(scan.tower.levels)) {
 		if (level.kind != LevelKind.namespace) continue;
-		foreach (operatingSystem; [true, false]) {
+		foreach (role; [PasteRole.operatingSystem, PasteRole.format, PasteRole.abi]) {
 			ecrs.registry.EntityId first = ecrs.registry.invalidEntity;
 			foreach (child; scan.childrenOf(level.root)) {
-				if (!scan.pastedDeclares(level.root, child, operatingSystem)) continue;
+				if (!scan.pastedDeclares(level.root, child, role)) continue;
 				if (first == ecrs.registry.invalidEntity) {
 					first = child;
 					continue;
 				}
-				immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([first], operatingSystem ? "the first operating system is pasted here" : "the first format is pasted here")];
-				if (!scan.fail(child, operatingSystem ? "OS-Target: this backend pastes a second operating system, and a target has one, so every std.os name would be defined twice" : "OS-Target: this backend pastes a second executable format, and a target has one, so every object name would be defined twice",
-					"paste one per backend, and make another backend namespace for the other", related[])) return false;
+				const firstLabel = role == PasteRole.operatingSystem ? "the first operating system is pasted here"
+					: role == PasteRole.format ? "the first format is pasted here" : "the first ABI is pasted here";
+				const message = role == PasteRole.operatingSystem
+					? "OS-Target: this backend pastes a second operating system, and a target has one, so every std.os name would be defined twice"
+					: role == PasteRole.format
+						? "OS-Target: this backend pastes a second executable format, and a target has one, so every object name would be defined twice"
+						: "OS-Target: this backend pastes a second calling-convention ABI, and a target has one, so every compiler_impl hook would be defined twice";
+				const doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([first], firstLabel)];
+				if (!scan.fail(child, message, "paste one per backend, and make another backend namespace for the other", related[])) return false;
 				break;
 			}
 		}
@@ -1219,7 +1354,25 @@ private bool chooseHost(ref Scan scan) {
 		scan.tower.host = targets[0];
 		return true;
 	}
-	if (targets.length == 0 || scan.tower.bundled) return true;
+	if (targets.length == 0) return true;
+	if (scan.tower.bundled) {
+		if (hosts.length > 0) {
+			immutable hostSite = scan.tower.levels[hosts[0]].site != ecrs.registry.invalidEntity ? scan.tower.levels[hosts[0]].site : scan.tower.levels[hosts[0]].root;
+			immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([scan.tower.bundleSite], "bundle declared here")];
+			return scan.fail(hostSite, "O-Bundle: a bundled build needs no set_host, since each slice is the host of its own artifact", "remove set_host when using compiler.levels.bundle", related[]);
+		}
+		foreach (slice; fp.dynarray.slice(scan.tower.bundleSlices)) {
+			bool isTarget = false;
+			foreach (target; targets) isTarget |= target == slice;
+			if (!isTarget)
+				return scan.fail(scan.tower.bundleSite, "O-Bundle: every bundle slice must be a target that lowers onto compiler.levels.builtin", "lower each bundled slice onto compiler.levels.builtin");
+		}
+		immutable bundleRoot = scan.tower.levels[scan.tower.bundleLevel].root;
+		if (scan.findPath(bundleRoot, "compiler_impl.write_bundle").declaration == ecrs.registry.invalidEntity)
+			return scan.fail(scan.tower.bundleSite, "O-Bundle: bundle level does not declare `compiler_impl.write_bundle`", "define `compiler_impl.write_bundle` in the bundle namespace");
+		scan.tower.host = fp.pointer.notFound;
+		return true;
+	}
 	if (hosts.length == 1) {
 		scan.tower.host = hosts[0];
 		return true;
@@ -1232,16 +1385,25 @@ private bool chooseHost(ref Scan scan) {
 	return scan.fail(scan.tower.levels[targets[0]].site, "T-Value: set_host names more than one target, and exactly one is the host", "keep one compiler.levels.set_host call", related[0 .. named]);
 }
 
-// Each target std sits over provides sig(std) (T-Sig), checked once per target.
+// Searches `target` and every non-builtin level beneath `target` (`T-Device`) for `name`.
+private bool targetProvides(ref Scan scan, size_t target, const(char)[] name) {
+	if (scan.findPath(scan.tower.levels[target].root, name).declaration != ecrs.registry.invalidEntity) return true;
+	const below = scan.tower.levels[target].below;
+	foreach (i; 1 .. fp.dynarray.size(scan.tower.levels))
+		if ((below & (1UL << i)) != 0 && scan.findPath(scan.tower.levels[i].root, name).declaration != ecrs.registry.invalidEntity)
+			return true;
+	return false;
+}
+
+// Each target std sits over provides sig(std) (T-Sig), checked once per target across the target and its `T-Device` lower levels.
 private bool signatures(ref Scan scan) {
 	if (scan.tower.standard == fp.pointer.notFound) return true;
 	foreach (target; fp.dynarray.slice(scan.tower.targets)) {
 		if (!(scan.tower.levels[scan.tower.standard].below & (1UL << target))) continue;
-		immutable root = scan.tower.levels[target].root;
-		immutable at = scan.tower.levels[target].site != ecrs.registry.invalidEntity ? scan.tower.levels[target].site : root;
+		immutable at = scan.tower.levels[target].site != ecrs.registry.invalidEntity ? scan.tower.levels[target].site : scan.tower.levels[target].root;
 		foreach (name; requiredNames)
-			if (scan.findPath(root, name).declaration == ecrs.registry.invalidEntity && !scan.failMissing(at, name)) return false;
-		if (scan.findPath(root, "machine.u32").declaration == ecrs.registry.invalidEntity && scan.findPath(root, "machine.u64").declaration == ecrs.registry.invalidEntity && !scan.failMissing(at, "machine.u32` or `machine.u64")) return false;
+			if (!scan.targetProvides(target, name) && !scan.failMissing(at, name)) return false;
+		if (!scan.targetProvides(target, "machine.u32") && !scan.targetProvides(target, "machine.u64") && !scan.failMissing(at, "machine.u32` or `machine.u64")) return false;
 	}
 	return true;
 }
