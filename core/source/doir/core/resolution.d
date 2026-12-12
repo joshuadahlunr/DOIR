@@ -37,6 +37,7 @@ static import doir.core.evaluation;
 static import doir.core.limits;
 static import doir.core.locations;
 static import doir.core.strings;
+static import doir.core.types;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
@@ -105,6 +106,29 @@ private struct Named {
 	ecrs.registry.EntityId entity;
 }
 
+// Whether `first` and `second` are duplicate aliases to the same underlying entity from repeated imports (`I-Import`).
+private bool sameImportedTarget(ref const ecrs.context.Context store, ecrs.registry.EntityId first, ecrs.registry.EntityId second) {
+	if (!ecrs.context.hasComponent!(doir.core.components.semantics.ImportProxy)(store, first)
+		&& !ecrs.context.hasComponent!(doir.core.components.semantics.ImportProxy)(store, second))
+		return false;
+	return doir.core.types.through(store, first) == doir.core.types.through(store, second);
+}
+
+private bool fromExportedNamespace(ref const ecrs.context.Context store, ecrs.registry.EntityId first, ecrs.registry.EntityId second) {
+	if (const proxy = ecrs.context.findComponent!(doir.core.components.semantics.ImportProxy)(store, first))
+		if (proxy.fromExportedNamespace) return true;
+	if (const proxy = ecrs.context.findComponent!(doir.core.components.semantics.ImportProxy)(store, second))
+		if (proxy.fromExportedNamespace) return true;
+	return false;
+}
+
+// Resolves a synthetic import proxy to its underlying declaration entity so clash diagnostics carry a source span.
+private ecrs.registry.EntityId clashLocation(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	if (const proxy = ecrs.context.findComponent!(doir.core.components.semantics.ImportProxy)(store, entity))
+		return proxy.source;
+	return entity;
+}
+
 // Reports `later` as a second declaration of a name `earlier` declares; `merged` names the namespace both are in when they meet through a merge.
 private void reportClash(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId earlier, ecrs.registry.EntityId later, ecrs.registry.EntityId merged) {
 	fp.string.String message;
@@ -114,15 +138,19 @@ private void reportClash(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*evaluation.store, later);
 	auto type = parent is null ? null : ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, parent.parent);
 	immutable inBody = type !is null && isFunctionType(*evaluation.store, type.type) && ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, parent.parent);
+	immutable exportedNs = fromExportedNamespace(*evaluation.store, earlier, later);
+	const mergedSuffix = exportedNs ? "` is declared twice in one namespace, whose declarations merge (R-Merge, I-ExportNS)" : "` is declared twice in one namespace, whose declarations merge (R-Merge)";
 	immutable built = fp.string.concatenate(message, "WF-Unique: `") && fp.string.concatenate(message, spelled)
-		&& fp.string.concatenate(message, merged == ecrs.registry.invalidEntity ? "` is declared twice in one block" : "` is declared twice in one namespace, whose declarations merge (R-Merge)")
+		&& fp.string.concatenate(message, merged == ecrs.registry.invalidEntity ? "` is declared twice in one block" : mergedSuffix)
 		&& (!inBody || fp.string.concatenate(message, "; a binding is bound exactly once, never reassigned (SSA)"));
-	immutable doir.core.diagnostics.Related[1] first = [doir.core.diagnostics.Related([earlier], "it is first declared here")];
+	immutable earlierAt = clashLocation(*evaluation.store, earlier);
+	immutable laterAt = clashLocation(*evaluation.store, later);
+	immutable doir.core.diagnostics.Related[1] first = [doir.core.diagnostics.Related([earlierAt], "it is first declared here")];
 	if (!built) {
 		evaluation.refused = true;
 		return;
 	}
-	cast(void) doir.core.evaluation.report(evaluation, later, diagnose.Kind.error, fp.string.slice(message), merged == ecrs.registry.invalidEntity ? uniqueHint : mergedHint, first[]); // a refusal sets `refused`
+	cast(void) doir.core.evaluation.report(evaluation, laterAt, diagnose.Kind.error, fp.string.slice(message), merged == ecrs.registry.invalidEntity ? uniqueHint : mergedHint, first[]); // a refusal sets `refused`
 }
 
 // Reports every name of `index` declared twice: across non-namespaces in one block, or inside the namespaces of one name that merge.
@@ -135,7 +163,8 @@ private void checkUnique(ref doir.core.evaluation.Evaluation evaluation, const(e
 		bool allNamespaces = true;
 		foreach (entity; index[i .. j]) allNamespaces &= isNamespace(*store, entity);
 		if (!allNamespaces) {
-			foreach (entity; index[i + 1 .. j]) reportClash(evaluation, index[i], entity, ecrs.registry.invalidEntity);
+			foreach (entity; index[i + 1 .. j])
+				if (!sameImportedTarget(*store, index[i], entity)) reportClash(evaluation, index[i], entity, ecrs.registry.invalidEntity);
 		}
 		else if (j - i > 1) checkMerged(evaluation, index[i .. j], depth);
 		i = j;
@@ -153,7 +182,8 @@ private void checkMerged(ref doir.core.evaluation.Evaluation evaluation, const(e
 				auto inEarlier = indexOf(evaluation, earlierNamespace, depth + 1);
 				immutable at = fp.algorithms.lowerBound!((candidate, targetId) => nameOf(*evaluation.store, candidate).value < targetId.value)(inEarlier, targetName);
 				if (at < inEarlier.length && nameOf(*evaluation.store, inEarlier[at]) == targetName) {
-					if (!(isNamespace(*evaluation.store, inEarlier[at]) && isNamespace(*evaluation.store, entity)))
+					if (!(isNamespace(*evaluation.store, inEarlier[at]) && isNamespace(*evaluation.store, entity))
+						&& !sameImportedTarget(*evaluation.store, inEarlier[at], entity))
 						reportClash(evaluation, inEarlier[at], entity, earlierNamespace);
 					break;
 				}
@@ -168,12 +198,24 @@ private bool buildIndex(ref doir.core.evaluation.Evaluation evaluation, ecrs.reg
 	auto entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, block);
 	fp.dynarray.DynamicArray!Named named;
 	scope(exit) fp.dynarray.free(named);
+	size_t order = 0;
 	if (entries !is null)
-		foreach (i, entity; fp.dynarray.slice(entries.related)) {
+		foreach (entity; fp.dynarray.slice(entries.related)) {
 			immutable name = nameOf(*store, entity);
-			if (name != doir.core.strings.unnamed && !fp.dynarray.pushBack(named, Named(name, i, entity))) {
+			if (name != doir.core.strings.unnamed && !fp.dynarray.pushBack(named, Named(name, order++, entity))) {
 				evaluation.refused = true;
 				return false;
+			}
+			if (const view = ecrs.context.findComponent!(doir.core.components.semantics.ImportedView)(*store, entity)) {
+				if (const viewBlock = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, view.viewRoot)) {
+					foreach (projected; fp.dynarray.slice(viewBlock.related)) {
+						immutable projectedName = nameOf(*store, projected);
+						if (projectedName != doir.core.strings.unnamed && !fp.dynarray.pushBack(named, Named(projectedName, order++, projected))) {
+							evaluation.refused = true;
+							return false;
+						}
+					}
+				}
 			}
 		}
 	std.algorithm.sorting.sort!((ref firstEntity, ref secondEntity) => firstEntity.name.value != secondEntity.name.value ? firstEntity.name.value < secondEntity.name.value : firstEntity.index < secondEntity.index)(fp.dynarray.slice(named));
@@ -344,22 +386,33 @@ private ecrs.registry.EntityId functionTypeOf(ref doir.core.evaluation.Evaluatio
 	return isFunction ? type.entity : ecrs.registry.invalidEntity;
 }
 
-// Whether an enclosing block from `from` holds an unread import that might declare a missing name.
-private bool importsOnTheWay(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId from) {
+// Evaluates any unexecuted `std.import(...)` calls in blocks enclosing `from` (`R-Order`); returns true if any ran and attached an `ImportedView`.
+private bool demandBlockImports(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId from) {
 	auto store = evaluation.store;
-	immutable import_ = doir.core.evaluation.stdImportStringId(evaluation);
-	if (import_ == doir.core.strings.unnamed) return false;
+	immutable importName = doir.core.evaluation.stdImportStringId(evaluation);
+	if (importName == doir.core.strings.unnamed) return false;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) candidates;
+	scope(exit) fp.dynarray.free(candidates);
 	ecrs.registry.EntityId at = from;
 	foreach (climb; 0 .. doir.core.locations.maxClimb) {
-		if (auto block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, at))
-			foreach (entity; fp.dynarray.slice(block.related))
+		if (auto block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, at)) {
+			foreach (entity; fp.dynarray.slice(block.related)) {
+				if (entity == from || ecrs.context.hasComponent!(doir.core.components.semantics.ImportedView)(*store, entity)) continue;
+				if (doir.core.evaluation.stateOf(evaluation, entity, doir.core.evaluation.Question.value) != doir.core.evaluation.State.unasked) continue;
 				if (auto call = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(*store, entity))
-					if (call.name == import_) return true;
+					if (call.name == importName) cast(void) fp.dynarray.pushBack(candidates, entity);
+			}
+		}
 		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
-		if (parent is null) return false;
+		if (parent is null) break;
 		at = parent.parent;
 	}
-	return false;
+	bool loadedAny = false;
+	foreach (candidate; fp.dynarray.slice(candidates)) {
+		doir.core.types.demand(evaluation, candidate);
+		if (ecrs.context.hasComponent!(doir.core.components.semantics.ImportedView)(*store, candidate)) loadedAny = true;
+	}
+	return loadedAny;
 }
 
 // Entry named `name` in block `at` or its merged sibling namespaces (R-Merge); invalid if none.
@@ -378,8 +431,8 @@ private ecrs.registry.EntityId mergedEntry(ref doir.core.evaluation.Evaluation e
 	return ecrs.registry.invalidEntity;
 }
 
-// The first declaration named `name` on the scope chain of `from`, outward, then at the roots of the levels below (R-Unqual).
-private Found lookupFirst(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId from, doir.core.strings.StringId name, doir.core.evaluation.ReadLog* log) {
+// Searches `from`'s enclosing blocks and lower levels for `name` without triggering new imports.
+private Found searchFirst(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId from, doir.core.strings.StringId name, doir.core.evaluation.ReadLog* log) {
 	auto store = evaluation.store;
 	ecrs.registry.EntityId child = from, at = from;
 	foreach (climb; 0 .. doir.core.locations.maxClimb) {
@@ -415,7 +468,15 @@ private Found lookupFirst(ref doir.core.evaluation.Evaluation evaluation, ecrs.r
 			if (through.outcome == Outcome.found && isNamespace(*store, through.entity)) return found(entity);
 		}
 	}
-	return Found([ecrs.registry.invalidEntity], importsOnTheWay(evaluation, from) ? Outcome.pending : Outcome.missing);
+	return Found([ecrs.registry.invalidEntity], Outcome.missing);
+}
+
+// First declaration named `name` on `from`'s scope chain or lower levels, demanding imports on miss (`R-Order`).
+private Found lookupFirst(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId from, doir.core.strings.StringId name, doir.core.evaluation.ReadLog* log) {
+	immutable firstTry = searchFirst(evaluation, from, name, log);
+	if (firstTry.outcome != Outcome.missing) return firstTry;
+	if (demandBlockImports(evaluation, from)) return searchFirst(evaluation, from, name, log);
+	return firstTry;
 }
 
 // How many namespaces one merged namespace may be written as (R-Merge); more are not searched.
@@ -453,6 +514,49 @@ private Found member(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 		}
 	}
 	return Found([ecrs.registry.invalidEntity], Outcome.missing);
+}
+
+// Whether `site` belongs to an infrastructure level below level 0 (`std`, target backends, or `builtin`), whose internal `machine.*` reads do not taint user libraries.
+private bool isInsideLowerInfrastructure(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site) {
+	if (site == ecrs.registry.invalidEntity) return false;
+	auto store = evaluation.store;
+	ecrs.registry.EntityId at = site;
+	foreach (climb; 0 .. doir.core.locations.maxClimb) {
+		immutable level = doir.core.evaluation.levelOf(evaluation, at);
+		if (level != fp.pointer.notFound) return level > 0;
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
+		if (parent is null) break;
+		at = parent.parent;
+	}
+	return false;
+}
+
+// Records target-specific comptime reads (`machine.*` or `-D` defines) on `evaluation` for `.bin.doir` portability tracking.
+private void noteTargetSensitivity(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId resolved) {
+	if (evaluation.strings is null || resolved == ecrs.registry.invalidEntity) return;
+	if (isInsideLowerInfrastructure(evaluation, site)) return;
+	auto store = evaluation.store;
+	immutable machineId = doir.core.strings.find(*evaluation.strings, "machine");
+	if (machineId != doir.core.strings.unnamed) {
+		ecrs.registry.EntityId at = resolved;
+		foreach (climb; 0 .. doir.core.locations.maxClimb) {
+			if (nameOf(*store, at) == machineId && isNamespace(*store, at)) {
+				doir.core.evaluation.recordTargetSensitivity(evaluation, doir.core.evaluation.TargetSensitivity.machineNamespace, site);
+				break;
+			}
+			const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
+			if (parent is null) break;
+			at = parent.parent;
+		}
+	}
+	auto range = doir.core.locations.rootRange(*store, resolved);
+	if (!range.isNull) {
+		if (auto file = doir.core.evaluation.fileOf(evaluation, range.get.root)) {
+			const filePath = fp.string.slice(file.path);
+			if (filePath == "command line (-D)" || filePath == "<defines>")
+				doir.core.evaluation.recordTargetSensitivity(evaluation, doir.core.evaluation.TargetSensitivity.commandLineDefine, site);
+		}
+	}
 }
 
 // bounded: `IL-Chain`, through `alpha`
@@ -497,15 +601,19 @@ Found lookup(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Entit
 	foreach (segment; 0 .. doir.core.limits.maxNesting + 1) {
 		size_t end = start;
 		while (end < text.length && text[end] != '.') ++end;
-		immutable name = doir.core.strings.find(*evaluation.strings, text[start .. end]);
+		auto name = doir.core.strings.find(*evaluation.strings, text[start .. end]);
 		if (name == doir.core.strings.unnamed) {
-			immutable pendingImport = segment == 0 && importsOnTheWay(evaluation, from);
-			return pendingImport ? Found([ecrs.registry.invalidEntity], Outcome.pending) : Found([ecrs.registry.invalidEntity], Outcome.missing);
+			if (segment == 0 && demandBlockImports(evaluation, from))
+				name = doir.core.strings.find(*evaluation.strings, text[start .. end]);
+			if (name == doir.core.strings.unnamed) return Found([ecrs.registry.invalidEntity], Outcome.missing);
 		}
 		at = segment == 0 ? lookupFirst(evaluation, from, name, log) : member(evaluation, at.entity, from, name, log);
 		if (at.outcome != Outcome.found) return at;
 		if (!doir.core.evaluation.read(evaluation, log, at.entity)) return Found([ecrs.registry.invalidEntity], Outcome.failed);
-		if (end >= text.length) return at;
+		if (end >= text.length) {
+			noteTargetSensitivity(evaluation, from, at.entity);
+			return at;
+		}
 		start = end + 1;
 	}
 	return Found([ecrs.registry.invalidEntity], Outcome.missing);
@@ -553,6 +661,91 @@ private bool insideBlockValue(ref doir.core.evaluation.Evaluation evaluation, ec
 	return false;
 }
 
+// Direct child named `name` inside `block`, or invalid if none.
+private ecrs.registry.EntityId directChildNamed(ref const ecrs.context.Context store, ecrs.registry.EntityId block, doir.core.strings.StringId name) {
+	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(store, block);
+	if (entries is null) return ecrs.registry.invalidEntity;
+	foreach (entry; fp.dynarray.slice(entries.related))
+		if (nameOf(store, entry) == name) return entry;
+	return ecrs.registry.invalidEntity;
+}
+
+// Finds an unexported declaration named `name` in any imported file in `from`'s enclosing blocks (`I-Export`).
+private ecrs.registry.EntityId hiddenImportedUnqualified(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId from, doir.core.strings.StringId name) {
+	auto store = evaluation.store;
+	ecrs.registry.EntityId at = from;
+	foreach (climb; 0 .. doir.core.locations.maxClimb) {
+		if (const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, at)) {
+			foreach (entry; fp.dynarray.slice(block.related)) {
+				const view = ecrs.context.findComponent!(doir.core.components.semantics.ImportedView)(*store, entry);
+				if (view is null) continue;
+				immutable hidden = directChildNamed(*store, view.importedRoot, name);
+				if (hidden != ecrs.registry.invalidEntity) return hidden;
+			}
+		}
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, at);
+		if (parent is null) break;
+		at = parent.parent;
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+// Reports `I-Export` or `I-ExportPath` when a missing name exists unexported inside an imported module; returns true if reported.
+private bool reportHiddenImport(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId subject, ecrs.registry.EntityId from, const(char)[] text) {
+	auto store = evaluation.store;
+	size_t start = 0;
+	ecrs.registry.EntityId current = ecrs.registry.invalidEntity;
+	foreach (segment; 0 .. doir.core.limits.maxNesting + 1) {
+		size_t end = start;
+		while (end < text.length && text[end] != '.') ++end;
+		const segmentText = text[start .. end];
+		immutable name = doir.core.strings.find(*evaluation.strings, segmentText);
+		if (name == doir.core.strings.unnamed) return false;
+		if (segment == 0) {
+			immutable first = searchFirst(evaluation, from, name, null);
+			if (first.outcome != Outcome.found) {
+				immutable hidden = hiddenImportedUnqualified(evaluation, from, name);
+				if (hidden == ecrs.registry.invalidEntity) return false;
+				fp.string.String message;
+				scope(exit) fp.string.free(message);
+				if (!fp.string.append(message, "I-Export: `", segmentText, "` is declared in an imported file, but not exported")) {
+					evaluation.refused = true;
+					return true;
+				}
+				immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([hidden], "declared here without `export`")];
+				cast(void) doir.core.evaluation.report(evaluation, subject, diagnose.Kind.error, fp.string.slice(message), "mark the declaration `export` in the imported file if importers should see it", related[]);
+				return true;
+			}
+			current = first.entity;
+		} else {
+			immutable next = member(evaluation, current, from, name, null);
+			if (next.outcome != Outcome.found) {
+				ecrs.registry.EntityId[maxMerged] buffer;
+				foreach (groupEntry; mergedGroup(evaluation, current, buffer)) {
+					const proxy = ecrs.context.findComponent!(doir.core.components.semantics.ImportProxy)(*store, groupEntry);
+					if (proxy is null) continue;
+					immutable hidden = directChildNamed(*store, proxy.source, name);
+					if (hidden == ecrs.registry.invalidEntity) continue;
+					fp.string.String message;
+					scope(exit) fp.string.free(message);
+					if (!fp.string.append(message, "I-ExportPath: `", segmentText, "` is declared inside imported namespace `", text[0 .. start - 1], "`, but not exported")) {
+						evaluation.refused = true;
+						return true;
+					}
+					immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([hidden], "declared here without `export`")];
+					cast(void) doir.core.evaluation.report(evaluation, subject, diagnose.Kind.error, fp.string.slice(message), "mark the member or its enclosing namespace `export` in the imported file", related[]);
+					return true;
+				}
+				return false;
+			}
+			current = next.entity;
+		}
+		if (end >= text.length) return false;
+		start = end + 1;
+	}
+	return false;
+}
+
 /// Reports at `subject` that the path `path`, written at `from`, names nothing: `R-Unqual` if its first segment is missing, noting a parameter of another function's type (`R-Param`), else `R-Qual`.
 /// A refused allocation loses the report and sets `evaluation.refused`.
 ///
@@ -583,6 +776,7 @@ private bool insideBlockValue(ref doir.core.evaluation.Evaluation evaluation, ec
 /// ---
 void reportMissing(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId subject, ecrs.registry.EntityId from, doir.core.strings.StringId path) {
 	const text = doir.core.strings.text(*evaluation.strings, path);
+	if (reportHiddenImport(evaluation, subject, from, text)) return;
 	size_t first = 0;
 	while (first < text.length && text[first] != '.') ++first;
 	bool qualified = false;
@@ -1127,13 +1321,13 @@ version(unittest) {
 
 }
 
-@system unittest { // a call whose argument is pending on an unimplemented import writes no partial Call/FunctionInputs
+@system unittest { // a call whose argument is missing writes no partial Call/FunctionInputs and reports R-Unqual
 	Fixture fixture;
-	setUp(fixture, "std : namespace = {\n\timport : (path: T) -> T\n\tuse : (a: T, b: T) -> T\n}\nT : type = {}\n_ : T = std.import(T)\nr : T = std.use(T, from_import)\n");
+	setUp(fixture, "std : namespace = {\n\tuse : (a: T, b: T) -> T\n}\nT : type = {}\nr : T = std.use(T, missing_name)\n");
 	scope(exit) tearDown(fixture);
-	immutable call = at(fixture, fixture.root, 3);
-	assert(resolveDeclaration(fixture.evaluation, call, null), "pending import argument does not fail resolution");
-	assert(!ecrs.context.hasComponent!(doir.core.components.ast.Call)(fixture.store, call), "no partial Call written when an argument is pending");
-	assert(!ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(fixture.store, call), "no truncated FunctionInputs written when an argument is pending");
-	assert(fixture.evaluation.pendingAt == call, "call is recorded as pending on the import");
+	immutable call = at(fixture, fixture.root, 2);
+	assert(!resolveDeclaration(fixture.evaluation, call, null), "missing argument fails resolution");
+	assert(!ecrs.context.hasComponent!(doir.core.components.ast.Call)(fixture.store, call), "no partial Call written when an argument is missing");
+	assert(!ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(fixture.store, call), "no truncated FunctionInputs written when an argument is missing");
+	assert(fp.dynarray.size(fixture.evaluation.diagnostics) == 1, "missing argument produces one diagnostic");
 }

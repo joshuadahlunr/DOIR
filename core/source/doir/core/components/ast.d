@@ -228,6 +228,69 @@ struct LookupCall {
 /// The unresolved arguments of a call, every one a name (`WF-Arg`), stood in for by `FunctionInputs`.
 struct LookupFunctionInputs {
 	fp.dynarray.DynamicArray!(doir.core.strings.StringId) names; /// The argument names, in order; an owned fp dynarray, compared and hashed by its contents.
+
+	/// Encodes `self.names` into `out_` for `ecrs.serialization`.
+	///
+	/// Params:
+	///   self = Lookup inputs component to encode.
+	///   out_ = Output byte buffer.
+	///
+	/// Returns: True on success, or false on allocation refusal.
+	///
+	/// Examples:
+	/// ---
+	/// static import doir.core.strings;
+	/// static import fp.dynarray;
+	/// LookupFunctionInputs inputs, decoded;
+	/// scope(exit) fp.dynarray.free(inputs.names);
+	/// scope(exit) fp.dynarray.free(decoded.names);
+	/// assert(fp.dynarray.pushBack(inputs.names, doir.core.strings.StringId(3)));
+	/// fp.dynarray.DynamicArray!ubyte bytes;
+	/// scope(exit) fp.dynarray.free(bytes);
+	/// assert(LookupFunctionInputs.serialize(inputs, bytes));
+	/// const(ubyte)[] raw = fp.dynarray.slice(bytes);
+	/// assert(LookupFunctionInputs.deserialize(decoded, raw));
+	/// assert(raw.length == 0);
+	/// assert(decoded.names[0] == doir.core.strings.StringId(3));
+	/// ---
+	static bool serialize(const ref LookupFunctionInputs self, ref fp.dynarray.DynamicArray!ubyte out_) @trusted @nogc nothrow {
+		auto items = fp.dynarray.slice(self.names);
+		immutable ulong count = items.length;
+		if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) &count)[0 .. count.sizeof])) return false;
+		if (count == 0) return true;
+		return fp.dynarray.concatenate(out_, (cast(const(ubyte)*) items.ptr)[0 .. cast(size_t) count * doir.core.strings.StringId.sizeof]);
+	}
+
+	/// Decodes `self.names` from `data`, advancing `data` past the consumed bytes.
+	///
+	/// Params:
+	///   self = Empty lookup inputs component to populate.
+	///   data = Input byte slice advanced past the decoded bytes.
+	///
+	/// Returns: True on success, or false if `data` is malformed or allocation fails.
+	///
+	/// Examples:
+	/// ---
+	/// LookupFunctionInputs decoded;
+	/// static immutable ubyte[2] truncated = [1, 0];
+	/// const(ubyte)[] data = truncated[];
+	/// assert(!LookupFunctionInputs.deserialize(decoded, data));
+	/// assert(decoded.names.isNull);
+	/// ---
+	static bool deserialize(ref LookupFunctionInputs self, ref const(ubyte)[] data) @trusted @nogc nothrow {
+		ulong count;
+		if (data.length < count.sizeof) return false;
+		fp.lifecycle.copy((cast(ubyte*) &count)[0 .. count.sizeof], data[0 .. count.sizeof]);
+		auto rest = data[count.sizeof .. $];
+		if (count > rest.length / doir.core.strings.StringId.sizeof) return false;
+		immutable bytes = cast(size_t) count * doir.core.strings.StringId.sizeof;
+		if (count > 0) {
+			if (fp.dynarray.growToSize(self.names, cast(size_t) count) is null) return false;
+			fp.lifecycle.copy((cast(ubyte*) self.names.ptr)[0 .. bytes], rest[0 .. bytes]);
+		}
+		data = rest[bytes .. $];
+		return true;
+	}
 }
 
 /// The target of `x : alias = y`, stood in for by `Alias` (`A-Res`).
@@ -248,6 +311,7 @@ struct LookupValue {
 	static assert(ecrs.registry.hasRemapEntities!FunctionInputs, "FunctionInputs must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!FunctionReturn, "FunctionReturn must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!Call, "Call must have remapEntities");
+	static assert(ecrs.registry.hasSerialize!LookupFunctionInputs, "LookupFunctionInputs must have serialize hooks");
 }
 
 version(unittest) static import doir.core.testing;

@@ -224,6 +224,8 @@ doir.core.host.HookResult evaluate(
 	ref doir.core.components.semantics.Comptime result,
 	FailurePolicy policy = FailurePolicy.softenToPending,
 ) {
+	if (!doir.core.evaluation.ensureBodyHydrated(evaluation, routine))
+		return doir.core.host.HookResult.failed;
 	immutable returnKind = returnKindOf(evaluation, call, routine);
 	if (returnKind.category == ReturnCategory.unsupported)
 		return pending(evaluation, call, "the comptime host hands back only void, a number of at most 64 bits, a pointer, a string, or an entity/type");

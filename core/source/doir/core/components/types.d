@@ -17,6 +17,7 @@ static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
 static import fp.dynarray;
+static import fp.lifecycle;
 
 @nogc nothrow:
 
@@ -49,6 +50,72 @@ struct Library {
 	/// ---
 	void finalize() @nogc nothrow {
 		fp.dynarray.free(paths);
+	}
+
+	/// Encodes `self` (`site` and `paths`) into `out_` for `ecrs.serialization`.
+	///
+	/// Params:
+	///   self = Library component to encode.
+	///   out_ = Output byte buffer.
+	///
+	/// Returns: True on success, or false on allocation refusal.
+	///
+	/// Examples:
+	/// ---
+	/// static import doir.core.strings;
+	/// static import fp.dynarray;
+	/// Library lib = Library([4]), decoded;
+	/// scope(exit) lib.finalize();
+	/// scope(exit) decoded.finalize();
+	/// assert(fp.dynarray.pushBack(lib.paths, doir.core.strings.StringId(2)));
+	/// fp.dynarray.DynamicArray!ubyte bytes;
+	/// scope(exit) fp.dynarray.free(bytes);
+	/// assert(Library.serialize(lib, bytes));
+	/// const(ubyte)[] raw = fp.dynarray.slice(bytes);
+	/// assert(Library.deserialize(decoded, raw));
+	/// assert(raw.length == 0);
+	/// assert(decoded.site == 4);
+	/// assert(decoded.paths[0] == doir.core.strings.StringId(2));
+	/// ---
+	static bool serialize(const ref Library self, ref fp.dynarray.DynamicArray!ubyte out_) @trusted @nogc nothrow {
+		auto items = fp.dynarray.slice(self.paths);
+		immutable ulong count = items.length;
+		if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) self.related.ptr)[0 .. self.related.sizeof])) return false;
+		if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) &count)[0 .. count.sizeof])) return false;
+		if (count == 0) return true;
+		return fp.dynarray.concatenate(out_, (cast(const(ubyte)*) items.ptr)[0 .. cast(size_t) count * doir.core.strings.StringId.sizeof]);
+	}
+
+	/// Decodes `self` from `data`, advancing `data` past the consumed bytes.
+	///
+	/// Params:
+	///   self = Empty library component to populate.
+	///   data = Input byte slice advanced past the decoded bytes.
+	///
+	/// Returns: True on success, or false if `data` is malformed or allocation fails.
+	///
+	/// Examples:
+	/// ---
+	/// Library decoded;
+	/// static immutable ubyte[2] truncated = [1, 0];
+	/// const(ubyte)[] data = truncated[];
+	/// assert(!Library.deserialize(decoded, data));
+	/// assert(decoded.paths.isNull);
+	/// ---
+	static bool deserialize(ref Library self, ref const(ubyte)[] data) @trusted @nogc nothrow {
+		ulong count;
+		if (data.length < self.related.sizeof + count.sizeof) return false;
+		fp.lifecycle.copy((cast(ubyte*) self.related.ptr)[0 .. self.related.sizeof], data[0 .. self.related.sizeof]);
+		fp.lifecycle.copy((cast(ubyte*) &count)[0 .. count.sizeof], data[self.related.sizeof .. self.related.sizeof + count.sizeof]);
+		auto rest = data[self.related.sizeof + count.sizeof .. $];
+		if (count > rest.length / doir.core.strings.StringId.sizeof) return false;
+		immutable bytes = cast(size_t) count * doir.core.strings.StringId.sizeof;
+		if (count > 0) {
+			if (fp.dynarray.growToSize(self.paths, cast(size_t) count) is null) return false;
+			fp.lifecycle.copy((cast(ubyte*) self.paths.ptr)[0 .. bytes], rest[0 .. bytes]);
+		}
+		data = rest[bytes .. $];
+		return true;
 	}
 }
 
@@ -83,6 +150,83 @@ struct StaticSlot {
 	void finalize() @nogc nothrow {
 		fp.dynarray.free(bytes);
 	}
+
+	/// Encodes `self` (`type`, `site`, metadata, and initial `bytes`) into `out_` for `ecrs.serialization`.
+	///
+	/// Params:
+	///   self = Static slot component to encode.
+	///   out_ = Output byte buffer.
+	///
+	/// Returns: True on success, or false on allocation refusal.
+	///
+	/// Examples:
+	/// ---
+	/// static import fp.dynarray;
+	/// StaticSlot slot = StaticSlot([2, 3], StaticRole.readOnly, 2, 1), decoded;
+	/// scope(exit) slot.finalize();
+	/// scope(exit) decoded.finalize();
+	/// assert(fp.dynarray.pushBack(slot.bytes, cast(ubyte) 0xAB));
+	/// assert(fp.dynarray.pushBack(slot.bytes, cast(ubyte) 0xCD));
+	/// fp.dynarray.DynamicArray!ubyte encoded;
+	/// scope(exit) fp.dynarray.free(encoded);
+	/// assert(StaticSlot.serialize(slot, encoded));
+	/// const(ubyte)[] raw = fp.dynarray.slice(encoded);
+	/// assert(StaticSlot.deserialize(decoded, raw));
+	/// assert(raw.length == 0);
+	/// assert(decoded.type == 2);
+	/// assert(decoded.site == 3);
+	/// assert(decoded.bytes[1] == 0xCD);
+	/// ---
+	static bool serialize(const ref StaticSlot self, ref fp.dynarray.DynamicArray!ubyte out_) @trusted @nogc nothrow {
+		auto payload = fp.dynarray.slice(self.bytes);
+		immutable ulong count = payload.length;
+		if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) self.related.ptr)[0 .. self.related.sizeof])) return false;
+		if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) &self.role)[0 .. self.role.sizeof])) return false;
+		if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) &self.sizeBytes)[0 .. self.sizeBytes.sizeof])) return false;
+		if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) &self.alignBytes)[0 .. self.alignBytes.sizeof])) return false;
+		if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) &count)[0 .. count.sizeof])) return false;
+		return count == 0 || fp.dynarray.concatenate(out_, payload);
+	}
+
+	/// Decodes `self` from `data`, advancing `data` past the consumed bytes.
+	///
+	/// Params:
+	///   self = Empty static slot component to populate.
+	///   data = Input byte slice advanced past the decoded bytes.
+	///
+	/// Returns: True on success, or false if `data` is malformed or allocation fails.
+	///
+	/// Examples:
+	/// ---
+	/// StaticSlot decoded;
+	/// static immutable ubyte[2] truncated = [1, 0];
+	/// const(ubyte)[] data = truncated[];
+	/// assert(!StaticSlot.deserialize(decoded, data));
+	/// assert(decoded.bytes.isNull);
+	/// ---
+	static bool deserialize(ref StaticSlot self, ref const(ubyte)[] data) @trusted @nogc nothrow {
+		enum headerBytes = self.related.sizeof + self.role.sizeof + self.sizeBytes.sizeof + self.alignBytes.sizeof + ulong.sizeof;
+		if (data.length < headerBytes) return false;
+		auto rest = data;
+		fp.lifecycle.copy((cast(ubyte*) self.related.ptr)[0 .. self.related.sizeof], rest[0 .. self.related.sizeof]);
+		rest = rest[self.related.sizeof .. $];
+		fp.lifecycle.copy((cast(ubyte*) &self.role)[0 .. self.role.sizeof], rest[0 .. self.role.sizeof]);
+		rest = rest[self.role.sizeof .. $];
+		fp.lifecycle.copy((cast(ubyte*) &self.sizeBytes)[0 .. self.sizeBytes.sizeof], rest[0 .. self.sizeBytes.sizeof]);
+		rest = rest[self.sizeBytes.sizeof .. $];
+		fp.lifecycle.copy((cast(ubyte*) &self.alignBytes)[0 .. self.alignBytes.sizeof], rest[0 .. self.alignBytes.sizeof]);
+		rest = rest[self.alignBytes.sizeof .. $];
+		ulong count;
+		fp.lifecycle.copy((cast(ubyte*) &count)[0 .. count.sizeof], rest[0 .. count.sizeof]);
+		rest = rest[count.sizeof .. $];
+		if (count > rest.length) return false;
+		if (count > 0) {
+			if (fp.dynarray.growToSize(self.bytes, cast(size_t) count) is null) return false;
+			fp.lifecycle.copy(self.bytes.ptr[0 .. cast(size_t) count], rest[0 .. cast(size_t) count]);
+		}
+		data = rest[cast(size_t) count .. $];
+		return true;
+	}
 }
 
 /// A comptime static pointer to byte `offset` inside object `section`, created by `compiler.sections.pointer_at` (`O-Section`).
@@ -114,6 +258,8 @@ struct SourceLocationValue {
 	static assert(ecrs.registry.hasRemapEntities!ImportedFrom, "ImportedFrom must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!StaticSlot, "StaticSlot must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!SectionPointer, "SectionPointer must have remapEntities");
+	static assert(ecrs.registry.hasSerialize!Library, "Library must have serialize hooks");
+	static assert(ecrs.registry.hasSerialize!StaticSlot, "StaticSlot must have serialize hooks");
 }
 
 version(unittest) static import doir.core.testing;

@@ -152,6 +152,7 @@ def main():
 		("hello.doir", lambda: check_linux_elf("hello.doir", "hello from DOIR\n", 42, ("write", "exit"))),
 		("calls.doir", lambda: check_linux_elf("calls.doir", "calls ok\n", 209, ("write", "exit"))),
 		("compute.doir", lambda: check_linux_elf("compute.doir", "compute ok\n", 134, ("write", "exit"))),
+		("imports.doir", lambda: check_linux_elf("imports.doir", "imports ok\n", 190, ("write", "exit"))),
 		("freestanding_elf.doir", check_freestanding_elf),
 		("freestanding_hex/flat parity", check_hex_flat_parity),
 		("reject_linux_flat.doir", check_reject_linux_flat),

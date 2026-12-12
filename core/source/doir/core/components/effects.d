@@ -15,6 +15,7 @@ module doir.core.components.effects;
 static import doir.core.logs;
 static import ecrs.registry;
 static import ecrs.relation;
+static import ecrs.storage;
 
 @nogc nothrow:
 
@@ -58,6 +59,12 @@ struct On {
 /// The member functions of an overload set, folded from its positioned log at freeze (`TF-Overload`).
 struct Overloads {
 	mixin ecrs.relation.Relates;
+}
+
+/// Marks a level or imported module root whose evaluation has finished and frozen (`L-Freeze`, `I-Import`, `M-Freeze`).
+struct FrozenRoot {
+	ecrs.storage.Tag tag; /// A tag carries nothing.
+	alias tag this;
 }
 
 @system unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)

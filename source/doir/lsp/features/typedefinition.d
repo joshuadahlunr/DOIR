@@ -31,16 +31,26 @@ package(doir) void typeDefinition(ref doir.lsp.session.Session session, bc.json.
 	auto found = doir.lsp.store.declarationAt(session, opened.file, doir.lsp.session.offsetAt(session, parameters["position"], text)).declaration;
 	// The type is named where the declaration is, so it is looked up from there.
 	if (found.entity != ecrs.registry.invalidEntity) {
-		auto type = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*session.engine.store, found.entity);
-		found = type is null ? doir.lsp.store.Found(ecrs.registry.invalidEntity) : doir.lsp.store.resolve(session, opened.file, found.start, doir.core.strings.text(*session.strings, type.name));
+		if (found.binaryOnly) found = doir.lsp.store.Found(ecrs.registry.invalidEntity);
+		else {
+			immutable declFile = found.file == ecrs.registry.invalidEntity ? opened.file : found.file;
+			auto type = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*session.engine.store, found.entity);
+			found = type is null ? doir.lsp.store.Found(ecrs.registry.invalidEntity) : doir.lsp.store.resolve(session, declFile, found.start, doir.core.strings.text(*session.strings, type.name));
+		}
 	}
 	bc.json.Document doc;
 	auto response = doir.lsp.session.response(doc, id);
-	if (found.entity == ecrs.registry.invalidEntity) bc.json.set(response, "result", null);
+	if (found.entity == ecrs.registry.invalidEntity || found.binaryOnly) bc.json.set(response, "result", null);
 	else {
-		auto location = bc.json.setObject(response, "result");
-		bc.json.set(location, "uri", fp.string.slice(opened.uri));
-		doir.lsp.session.range(session, bc.json.setObject(location, "range"), text, found.start, found.end);
+		immutable targetFile = found.file == ecrs.registry.invalidEntity ? opened.file : found.file;
+		const targetUri = doir.lsp.session.uriOf(session, targetFile);
+		if (targetUri.length == 0) bc.json.set(response, "result", null);
+		else {
+			const targetText = doir.source.textOf(*session.engine, targetFile);
+			auto location = bc.json.setObject(response, "result");
+			bc.json.set(location, "uri", targetUri);
+			doir.lsp.session.range(session, bc.json.setObject(location, "range"), targetText, found.start, found.end);
+		}
 	}
 	doir.lsp.session.send(session, doc);
 }

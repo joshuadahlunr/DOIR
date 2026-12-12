@@ -12,7 +12,7 @@
 	"dependencies": {
 		"libecrs": {
 			"repository": "git+https://github.com/doir-lang/libECRS.git",
-			"version": "58d8acf45dbead0a4e0b845bf77f928e3f6bbabc"
+			"version": "2e423ee84ef681b9341f8fe4fee31dc89897f1be"
 		},
 		"bc-threads": {
 			"repository": "git+https://github.com/doir-lang/bc-threads.git",

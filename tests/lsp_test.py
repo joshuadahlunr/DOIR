@@ -7,6 +7,7 @@ import json
 import pathlib
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -14,8 +15,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 class Client:
 	"""One `doir lsp` process and the messages it sent that no check has consumed yet."""
 
-	def __init__(self, server, encodings, initialization_options=None):
-		self.process = subprocess.Popen([str(server), "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+	def __init__(self, server, encodings, initialization_options=None, extra_args=None):
+		cmd = [str(server), "lsp"] + (list(extra_args) if extra_args else [])
+		self.process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 		self.pending = []
 		self.next_id = 1
 		result = self.request("initialize", {"processId": None, "rootUri": None, "capabilities": {"general": {"positionEncodings": encodings}}, "initializationOptions": initialization_options})
@@ -334,6 +336,110 @@ def test_comptime(server):
 	check(client.close() == 0, "the server did not exit cleanly", "exit after shutdown should return 0")
 
 
+def test_cross_file_modules(server):
+	"""Cross-file LSP across std.import: definition, typeDefinition, hover, live open-document shadowing, references, rename, source-less .bin.doir hover, and --module-root warm LSP (roadmap.md Phase 11)."""
+	with tempfile.TemporaryDirectory() as tmp:
+		root = pathlib.Path(tmp)
+		lib_path = root / "math_lib.doir"
+		lib_text = (
+			"// Constant factor\n"
+			"export factor : std.u8 = 10\n"
+			"export add_t : type = (x: std.u8, y: std.u8) -> std.u8\n"
+			"export add : add_t = {\n"
+			"\ts : std.u8 = std.integer.add(x, y)\n"
+			"\t_ : _ = std.return(s)\n"
+			"}\n"
+		)
+		lib_path.write_text(lib_text, encoding="utf-8")
+		app_path = root / "app.doir"
+		app_text = (
+			"math : namespace = {\n"
+			'\tp : std.c_string = "math_lib.doir"\n'
+			"\t_ : _ = std.import(p)\n"
+			"}\n"
+			"val : std.u8 = math.factor\n"
+			"fn_ref : math.add_t = math.add\n"
+		)
+		app_path.write_text(app_text, encoding="utf-8")
+		lib_uri = lib_path.as_uri()
+		app_uri = app_path.as_uri()
+
+		client = Client(server, ["utf-8"])
+		check(open_document(client, app_uri, app_text) == [], "app.doir reported diagnostics", "cross-file import sample should parse cleanly")
+
+		# 1. Cross-file definition into background-loaded math_lib.doir.
+		target = client.request("textDocument/definition", {"textDocument": {"uri": app_uri}, "position": {"line": 4, "character": 22}})
+		check(target and target["uri"] == lib_uri and target["range"]["start"] == {"line": 1, "character": 0}, f"definition of math.factor returned {target}", "definition should jump to math_lib.doir's factor")
+		target = client.request("textDocument/definition", {"textDocument": {"uri": app_uri}, "position": {"line": 5, "character": 28}})
+		check(target and target["uri"] == lib_uri and target["range"]["start"] == {"line": 3, "character": 0}, f"definition of math.add returned {target}", "definition should jump to math_lib.doir's add")
+
+		# 2. Cross-file typeDefinition through imported type and imported value.
+		tdef = client.request("textDocument/typeDefinition", {"textDocument": {"uri": app_uri}, "position": {"line": 5, "character": 1}})
+		check(tdef and tdef["uri"] == lib_uri and tdef["range"]["start"] == {"line": 2, "character": 0}, f"typeDefinition of fn_ref returned {tdef}", "typeDefinition should follow math.add_t across std.import")
+		tdef = client.request("textDocument/typeDefinition", {"textDocument": {"uri": app_uri}, "position": {"line": 5, "character": 28}})
+		check(tdef and tdef["uri"] == lib_uri and tdef["range"]["start"] == {"line": 2, "character": 0}, f"typeDefinition of math.add returned {tdef}", "typeDefinition of imported function should resolve add_t in math_lib.doir")
+
+		# 3. Cross-file hover (declaration header, doc comment, evaluated type & value).
+		def hover(uri, line, character):
+			res = client.request("textDocument/hover", {"textDocument": {"uri": uri}, "position": {"line": line, "character": character}})
+			return res["contents"]["value"] if res else ""
+		h = hover(app_uri, 4, 22)
+		check("export factor : std.u8 = 10" in h and "Constant factor" in h and "type: `u8`" in h and "value: `10`" in h, f"cross-file hover showed {h!r}", "hover should show imported declaration, doc comment, type, and comptime value")
+
+		# 4. Live open-document shadowing: unsaved buffer edit overrides disk immediately.
+		check(open_document(client, lib_uri, lib_text, version=1) == [], "math_lib.doir reported diagnostics", "library should parse cleanly")
+		change(client, lib_uri, 2, (1, 25), (1, 27), "77")
+		check(client.diagnostics(lib_uri, 2) == [], "unsaved edit in math_lib.doir produced diagnostics", "editing constant value should be clean")
+		h_live = hover(app_uri, 4, 22)
+		check("export factor : std.u8 = 77" in h_live and "value: `77`" in h_live, f"shadowed cross-file hover showed {h_live!r}", "hover from app.doir must reflect unsaved open-document edit in math_lib.doir")
+
+		# 5. Cross-file references and multi-file rename across math_lib.doir and app.doir.
+		refs = client.request("textDocument/references", {"textDocument": {"uri": app_uri}, "position": {"line": 4, "character": 22}, "context": {"includeDeclaration": True}})
+		ref_pairs = sorted((r["uri"], r["range"]["start"]["line"], r["range"]["start"]["character"]) for r in refs or [])
+		check(ref_pairs == sorted([(lib_uri, 1, 7), (app_uri, 4, 20)]), f"cross-file references gave {ref_pairs}", "references should include declaration in math_lib.doir and use in app.doir")
+		renamed = client.request("textDocument/rename", {"textDocument": {"uri": app_uri}, "position": {"line": 4, "character": 22}, "newName": "scale"})
+		check(renamed and set(renamed["changes"].keys()) == {lib_uri, app_uri}, f"cross-file rename gave {renamed}", "rename must produce edits for both math_lib.doir and app.doir")
+		live_lib_text = lib_text.replace("= 10", "= 77")
+		check("export scale : std.u8 = 77" in apply_edits(live_lib_text, renamed["changes"][lib_uri]), "rename did not update math_lib.doir", "declaration should rename to scale")
+		check("val : std.u8 = math.scale" in apply_edits(app_text, renamed["changes"][app_uri]), "rename did not update app.doir", "call site should rename to math.scale")
+
+		# 6. Source-less .bin.doir: build unified binary module, delete source, verify hover & null definition.
+		bin_src = root / "bin_src.doir"
+		bin_src.write_text(lib_text, encoding="utf-8")
+		bin_mod = root / "bin_math.bin.doir"
+		built = subprocess.run([str(server), "module", "--strict-portable", "-o", str(bin_mod), str(bin_src)], capture_output=True, text=True, timeout=60)
+		check(built.returncode == 0 and bin_mod.exists(), f"doir module failed ({built.returncode}): {built.stderr}", "building .bin.doir for LSP binary hover test must succeed")
+		bin_src.unlink()
+		bin_app_path = root / "bin_app.doir"
+		bin_app_text = (
+			"bmod : namespace = {\n"
+			'\tp : std.c_string = "bin_math.bin.doir"\n'
+			"\t_ : _ = std.import(p)\n"
+			"}\n"
+			"x : std.u8 = bmod.factor\n"
+			"f : _ = bmod.add\n"
+		)
+		bin_app_path.write_text(bin_app_text, encoding="utf-8")
+		bin_app_uri = bin_app_path.as_uri()
+		check(open_document(client, bin_app_uri, bin_app_text) == [], "bin_app.doir reported diagnostics", "importing .bin.doir should parse cleanly")
+		check(client.request("textDocument/definition", {"textDocument": {"uri": bin_app_uri}, "position": {"line": 4, "character": 19}}) is None, "definition into source-less .bin.doir was not null", "binary module has no source location")
+		h_bin_val = hover(bin_app_uri, 4, 19)
+		check("factor" in h_bin_val and "type: `u8`" in h_bin_val and "value: `10`" in h_bin_val, f"source-less .bin.doir value hover showed {h_bin_val!r}", "binary hover should synthesize .doir declaration with type and folded value")
+		h_bin_fn = hover(bin_app_uri, 5, 14)
+		check("add" in h_bin_fn, f"source-less .bin.doir function hover showed {h_bin_fn!r}", "binary hover should synthesize function declaration prototype")
+		check(client.close() == 0, "the server did not exit cleanly", "exit after shutdown should return 0")
+
+		# 7. LSP launched with --module-root uses mirrored .bin.doir cache cleanly across cold and warm hovers.
+		cache_dir = root / "mod_cache"
+		cached = Client(server, ["utf-8"], extra_args=["--module-root", str(cache_dir)])
+		check(open_document(cached, app_uri, app_text) == [], "cached app.doir reported diagnostics", "clean parse")
+		h_cold = cached.request("textDocument/hover", {"textDocument": {"uri": app_uri}, "position": {"line": 4, "character": 22}})
+		check(h_cold and "value: `10`" in h_cold["contents"]["value"], f"cold --module-root hover showed {h_cold}", "cold hover should evaluate math_lib.doir")
+		h_warm = cached.request("textDocument/hover", {"textDocument": {"uri": app_uri}, "position": {"line": 4, "character": 22}})
+		check(h_warm and "value: `10`" in h_warm["contents"]["value"], f"warm --module-root hover showed {h_warm}", "warm hover should read mirrored .bin.doir cache cleanly")
+		check(cached.close() == 0, "cached LSP server did not exit cleanly", "exit after shutdown should return 0")
+
+
 def test_errors(server):
 	"""Unknown requests and malformed messages get JSON-RPC errors; exiting without shutdown exits 1."""
 	client = Client(server, [])
@@ -350,7 +456,7 @@ def test_errors(server):
 def main():
 	"""Runs every check; returns 0 if all pass."""
 	server = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "bin" / ("doir.exe" if sys.platform == "win32" else "doir")
-	tests = [test_encodings_and_diagnostics, test_incremental_edits, test_features, test_comptime, test_errors]
+	tests = [test_encodings_and_diagnostics, test_incremental_edits, test_features, test_comptime, test_cross_file_modules, test_errors]
 	for test in tests:
 		try:
 			test(server)

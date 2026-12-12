@@ -473,6 +473,7 @@ private bool handle(ref doir.lsp.session.Session session, const(char)[] message)
 ///   input = Input `input`.
 ///   output = Input `output`.
 ///   prelude = Where `standard.doir` and `reference/` are, so hover can build a document; null builds nothing.
+///   moduleRoot = Optional root directory for mirrored `.bin.doir` cache lookup; null disables cache writes.
 ///
 /// Returns: Result of the operation.
 ///
@@ -486,7 +487,7 @@ private bool handle(ref doir.lsp.session.Session session, const(char)[] message)
 /// assert(fp.io.close(output.reading));
 /// assert(fp.io.close(output.writing));
 /// ---
-int run(fp.io.Descriptor input, fp.io.Descriptor output, const(char)[] prelude = null) {
+int run(fp.io.Descriptor input, fp.io.Descriptor output, const(char)[] prelude = null, const(char)[] moduleRoot = null) {
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
 	auto engine = doir.query.create(store);
@@ -502,8 +503,10 @@ int run(fp.io.Descriptor input, fp.io.Descriptor output, const(char)[] prelude =
 	scope(exit) doir.lsp.semantics.free(workspace);
 	auto session = doir.lsp.session.Session(&engine, &strings, output);
 	session.prelude = prelude;
+	session.moduleRoot = moduleRoot;
 	session.workspace = &workspace;
 	scope(exit) {
+		doir.lsp.session.freeImported(session);
 		foreach (ref opened; fp.dynarray.slice(session.opened)) fp.string.free(opened.uri);
 		fp.dynarray.free(session.opened);
 	}

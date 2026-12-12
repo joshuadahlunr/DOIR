@@ -125,15 +125,16 @@ private void reportContradiction(ref doir.core.evaluation.Evaluation evaluation,
 	cast(void) doir.core.evaluation.report(evaluation, caseItem, diagnose.Kind.error, fp.string.slice(message), contradictionHint, related[0 .. applied == ecrs.registry.invalidEntity ? 1 : 2]); // a refusal sets `refused`
 }
 
-// Reports at `c` that it modifies `target`, a type of a level below its own, frozen before it runs (M-Freeze).
-private void reportFrozen(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId caseItem, ecrs.registry.EntityId target) {
+// Reports at `c` that it modifies `target`, a type of a lower level or frozen imported file (M-Freeze, I-Import).
+private void reportFrozen(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId caseItem, ecrs.registry.EntityId target, bool imported = false) {
 	fp.string.String message;
 	scope(exit) fp.string.free(message);
-	if (!fp.string.concatenate(message, "M-Freeze: this modifies ") || !describe(evaluation, target, message) || !fp.string.concatenate(message, ", a type of a lower level, which is frozen before this level runs")) {
+	const reason = imported ? ", a type of an imported file, which arrives frozen (I-Import)" : ", a type of a lower level, which is frozen before this level runs";
+	if (!fp.string.concatenate(message, "M-Freeze: this modifies ") || !describe(evaluation, target, message) || !fp.string.concatenate(message, reason)) {
 		evaluation.refused = true;
 		return;
 	}
-	immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([target], "the type is declared here, in a lower level")];
+	immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([target], imported ? "the type is declared here, in an imported file" : "the type is declared here, in a lower level")];
 	cast(void) doir.core.evaluation.report(evaluation, caseItem, diagnose.Kind.error, fp.string.slice(message), frozenHint, related[]); // a refusal sets `refused`
 }
 
@@ -172,9 +173,15 @@ bool apply(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityI
 		if (alias_ is null) break;
 		target = alias_.target;
 	}
-	immutable own = levelIndex(evaluation, caseItem), targets = levelIndex(evaluation, target);
+	immutable ownRoot = rootOf(*store, caseItem), targetRoot = rootOf(*store, target);
+	immutable own = ownRoot == ecrs.registry.invalidEntity ? fp.pointer.notFound : doir.core.evaluation.levelOf(evaluation, ownRoot);
+	immutable targets = targetRoot == ecrs.registry.invalidEntity ? fp.pointer.notFound : doir.core.evaluation.levelOf(evaluation, targetRoot);
 	if (own != fp.pointer.notFound && targets != fp.pointer.notFound && targets > own) {
-		reportFrozen(evaluation, caseItem, target);
+		reportFrozen(evaluation, caseItem, target, false);
+		return false;
+	}
+	if (targetRoot != ecrs.registry.invalidEntity && targetRoot != ownRoot && ecrs.context.hasComponent!(doir.core.components.effects.FrozenRoot)(*store, targetRoot)) {
+		reportFrozen(evaluation, caseItem, target, true);
 		return false;
 	}
 	immutable existing = doir.core.types.flagsAt(evaluation, target, doir.core.positions.end);
@@ -225,6 +232,11 @@ bool apply(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityI
 /// ---
 bool freeze(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId root) {
 	auto store = evaluation.store;
+	if (!ecrs.context.setComponent!(doir.core.components.effects.FrozenRoot)(*store, root, doir.core.components.effects.FrozenRoot.init)
+		|| !doir.core.evaluation.wrote!(doir.core.components.effects.FrozenRoot)(evaluation, root)) {
+		evaluation.refused = true;
+		return false;
+	}
 	immutable id = ecrs.registry.componentId!(doir.core.components.effects.FlagsLog)();
 	auto storage = id == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, id);
 	if (storage is null) return true;

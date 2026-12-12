@@ -454,6 +454,8 @@ bool freezeLevel(ref doir.query.QueryEngine engine, ecrs.registry.EntityId root)
 			if (auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*engine.store, entity))
 				grew = grew && fp.dynarray.concatenate(pending, fp.dynarray.slice(inputs.related));
 	}
+	if (grew && !ecrs.context.setComponent!(doir.core.components.effects.FrozenRoot)(*engine.store, root, doir.core.components.effects.FrozenRoot.init))
+		grew = false;
 	if (!grew) doir.query.fail(engine);
 	return grew;
 }

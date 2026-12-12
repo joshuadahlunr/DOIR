@@ -174,6 +174,8 @@ Shape shapeOf(ref const ecrs.context.Context store, ecrs.registry.EntityId typeE
 /// assert(flagsAt(evaluation, ecrs.context.addEntity(store), doir.core.positions.end) == 0);
 /// ---
 uint flagsAt(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, doir.core.positions.Position at) {
+	if (const frozen = ecrs.context.findComponent!(doir.core.components.effects.FrozenFlags)(*evaluation.store, entity))
+		return frozen.flags;
 	const parsed = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*evaluation.store, entity);
 	uint flags = parsed is null ? 0 : parsed.flags;
 	if (evaluation.positions !is null) {

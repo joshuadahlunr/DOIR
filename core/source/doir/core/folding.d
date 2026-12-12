@@ -224,7 +224,7 @@ private HookLookup hookOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.r
 
 // Whether `callee` is a bodyless `compiler` builtin that `Evaluation.builtinHook` folds (H-Boot, P-Full).
 private bool isHookedBuiltin(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee) {
-	if (evaluation.builtinHook is null || ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, callee)) return false;
+	if (evaluation.builtinHook is null || doir.core.evaluation.hasBody(*evaluation.store, callee)) return false;
 	char[128] buffer;
 	return doir.core.profile.builtinPath(evaluation, callee, buffer).length != 0;
 }
@@ -289,7 +289,10 @@ private Folding foldCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 				return Folding.failed;
 			}
 		}
-	return dispatch(evaluation, site, declaration, callee, fp.dynarray.slice(values), fp.dynarray.slice(sources), depth, result);
+	immutable outcome = dispatch(evaluation, site, declaration, callee, fp.dynarray.slice(values), fp.dynarray.slice(sources), depth, result);
+	if (outcome == Folding.folded && fp.string.startsWith(stdName, "os."))
+		doir.core.evaluation.recordTargetSensitivity(evaluation, doir.core.evaluation.TargetSensitivity.osNamespace, site);
+	return outcome;
 }
 
 // Runs the call `declaration` holds of `callee` on `values`: a host hook, a builtin, or an inlined body.
@@ -329,7 +332,8 @@ private Folding dispatch(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	if (inlined != Folding.pending || depth != 0 || evaluation.comptimeHook is null) return inlined;
 	if (evaluation.loweringRuntime && (calleeFlags(evaluation, declaration) & doir.core.components.ast.Flags.Inline) != 0)
 		return inlined;
-	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, callee)) return inlined;
+	if (!doir.core.evaluation.hasBody(*evaluation.store, callee)) return inlined;
+	if (!doir.core.evaluation.ensureBodyHydrated(evaluation, callee)) return Folding.failed;
 	final switch (evaluation.comptimeHook(&evaluation, site, declaration, callee, values.ptr, values.length, &result)) {
 		case doir.core.host.HookResult.done: return Folding.folded;
 		case doir.core.host.HookResult.failed: return Folding.failed;
@@ -483,6 +487,8 @@ private Folding runDeclarations(ref doir.core.evaluation.Evaluation evaluation, 
 // bounded: `IL-Chain`, the depth it asserts
 private Folding inline(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId callEntity, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)[] values, const(ecrs.registry.EntityId)[] sources, size_t depth, ref doir.core.components.semantics.Comptime result) {
 	auto store = evaluation.store;
+	if (!doir.core.evaluation.hasBody(*store, callee)) return Folding.pending;
+	if (!doir.core.evaluation.ensureBodyHydrated(evaluation, callee)) return Folding.failed;
 	auto body_ = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, callee);
 	if (body_ is null) return Folding.pending;
 	if (depth > evaluation.chainLimit) {

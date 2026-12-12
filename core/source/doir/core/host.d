@@ -12,6 +12,7 @@ module doir.core.host;
 
 static import diagnose;
 static import doir.core.components.ast;
+static import doir.core.components.effects;
 static import doir.core.components.semantics;
 static import doir.core.components.source;
 static import doir.core.components.types;
@@ -20,6 +21,7 @@ static import doir.core.evaluation;
 static import doir.core.host_memory;
 static import doir.core.host_names;
 static import doir.core.host_reflection;
+static import doir.core.imports;
 static import doir.core.limits;
 static import doir.core.modifiers;
 static import doir.core.positions;
@@ -73,7 +75,8 @@ struct HostServices {
 /// Returns: The computed result.
 /// Examples:
 /// ---
-/// assert(find(table, "import", doir.core.host_names.hostRevision) is null, "the core reads no imports yet (roadmap.md Phase 7)");
+/// assert(find(table, "import", doir.core.host_names.hostRevision) !is null);
+/// assert(find(table, "missing_hook_name", doir.core.host_names.hostRevision) is null);
 /// ---
 Hook find(ref const HostServices services, const(char)[] name, uint revision) {
 	if (revision != services.revision) return null;
@@ -229,6 +232,34 @@ private extern(C) HookResult modifyHook(uint flag)(void* host, ecrs.registry.Ent
 /// What a type query of `meta.types` asks.
 private enum Query : ubyte { size, alignment, stride, isType, isPointer, isArray, hasFields, isUnion, isPacked, pointee, length, fieldCount, isInteger, isFloat, isSigned, isUnsigned }
 
+// Whether `typeEntity`'s size or alignment depends on the target's pointer width (pointers, `pointer_sized`, `pointer_difference`, or aggregates/arrays containing them).
+// bounded: `doir.core.limits.maxNesting`, the maximum type nesting depth
+private bool dependsOnPointerWidth(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity, size_t depth) {
+	if (depth > doir.core.limits.maxNesting || typeEntity == ecrs.registry.invalidEntity) return false;
+	auto store = evaluation.store;
+	immutable target = doir.core.types.through(*store, typeEntity);
+	if (const pointer = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*store, target)) {
+		if (pointer.length == 0) return true;
+		return dependsOnPointerWidth(evaluation, pointer.pointee, depth + 1);
+	}
+	if (evaluation.strings !is null) {
+		if (const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, target)) {
+			const spelled = doir.core.strings.text(*evaluation.strings, named.value);
+			if (spelled == "pointer_sized" || spelled == "pointer_difference" || spelled == "byte_pointer")
+				return true;
+		}
+	}
+	if (doir.core.types.shapeOf(*store, target) == doir.core.types.Shape.aggregate) {
+		fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
+		scope(exit) fp.dynarray.free(fields);
+		if (doir.core.types.fieldsOf(evaluation, target, fields))
+			foreach (field; fp.dynarray.slice(fields))
+				if (const fieldType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, field))
+					if (dependsOnPointerWidth(evaluation, fieldType.type, depth + 1)) return true;
+	}
+	return false;
+}
+
 // Answers `query` about the argument, read at `site` (M-Lexical).
 private HookResult ask(void* host, ecrs.registry.EntityId site, const(doir.core.components.semantics.Comptime)[] given, Query query, doir.core.components.semantics.Comptime* result) {
 	auto evaluation = &evaluationOf(host);
@@ -249,6 +280,8 @@ private HookResult ask(void* host, ecrs.registry.EntityId site, const(doir.core.
 		case Query.size, Query.alignment, Query.stride:
 			auto layout = doir.core.types.layoutOf(*evaluation, typeEntity, at);
 			if (layout.isNull) return HookResult.failed;
+			if (dependsOnPointerWidth(*evaluation, typeEntity, 0))
+				doir.core.evaluation.recordTargetSensitivity(*evaluation, doir.core.evaluation.TargetSensitivity.pointerWidth, site);
 			return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], query == Query.size ? layout.get.size : query == Query.alignment ? layout.get.alignment : doir.core.types.stride(layout.get), doir.core.components.semantics.ComptimeKind.integer));
 		case Query.isType: assert(false, "answered above");
 		case Query.isPointer: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], pointer !is null && pointer.length == 0, doir.core.components.semantics.ComptimeKind.integer));
@@ -296,6 +329,8 @@ private extern(C) HookResult fieldOffset(void* host, ecrs.registry.EntityId site
 	if (typeEntity == ecrs.registry.invalidEntity || given.length != 2 || given[1].kind != doir.core.components.semantics.ComptimeKind.entity) return typeEntity == ecrs.registry.invalidEntity ? HookResult.failed : HookResult.pending;
 	immutable offset = doir.core.types.fieldOffsetOf(*evaluation, typeEntity, given[1].entity, positionOf(*evaluation, site));
 	if (offset.isNull) return evaluation.refused ? HookResult.failed : HookResult.pending;
+	if (dependsOnPointerWidth(*evaluation, typeEntity, 0))
+		doir.core.evaluation.recordTargetSensitivity(*evaluation, doir.core.evaluation.TargetSensitivity.pointerWidth, site);
 	return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], offset.get, doir.core.components.semantics.ComptimeKind.integer));
 }
 
@@ -442,7 +477,7 @@ HookResult loadFromLibrary(ref doir.core.evaluation.Evaluation evaluation, ecrs.
 		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Load: only a function prototype can be loaded from a library", "pass a bodyless function declaration");
 		return HookResult.failed;
 	}
-	if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, fnEntity)) {
+	if (doir.core.evaluation.hasBody(*store, fnEntity)) {
 		immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([fnEntity], "this function defines a body here")];
 		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Load: cannot bind a function that already has a body to a library", "declare a bodyless prototype before calling `load_from_library`", related[]);
 		return HookResult.failed;
@@ -754,7 +789,9 @@ private ecrs.registry.EntityId symbolOwnerOf(ref doir.core.evaluation.Evaluation
 private bool isFrozenLowerLevel(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target) {
 	immutable siteRoot = doir.core.modifiers.rootOf(*evaluation.store, site);
 	immutable targetRoot = doir.core.modifiers.rootOf(*evaluation.store, target);
-	if (siteRoot == ecrs.registry.invalidEntity || targetRoot == ecrs.registry.invalidEntity || siteRoot == targetRoot) return false;
+	if (targetRoot == ecrs.registry.invalidEntity || siteRoot == targetRoot) return false;
+	if (ecrs.context.hasComponent!(doir.core.components.effects.FrozenRoot)(*evaluation.store, targetRoot)) return true;
+	if (siteRoot == ecrs.registry.invalidEntity) return false;
 	immutable siteLevel = doir.core.evaluation.levelOf(evaluation, siteRoot);
 	immutable targetLevel = doir.core.evaluation.levelOf(evaluation, targetRoot);
 	return siteLevel != fp.pointer.notFound && targetLevel != fp.pointer.notFound && targetLevel > siteLevel;
@@ -878,6 +915,7 @@ private extern(C) HookResult primitiveHook(doir.core.primitives.Operation operat
 
 /// The core's table: the hooks over the store and its types and the machine primitives' comptime bodies (`C-Interpret`), at the revision of `reference/host.doir` it implements.
 static immutable Entry[] entries = [
+	Entry("import", &doir.core.imports.importHook),
 	Entry("load_library", &loadLibraryHook),
 	Entry("meta.entity_of", &identity), Entry("meta.from_entity", &fromEntityHook), Entry("meta.type_of", &typeOfHook),
 	Entry("meta.name_of", &doir.core.host_reflection.nameOfHook),

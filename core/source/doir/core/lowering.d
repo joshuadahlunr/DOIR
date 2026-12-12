@@ -208,6 +208,8 @@ Lowered lowerFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.regis
 	auto store = evaluation.store;
 	if (!doir.core.evaluation.read(evaluation, reads, routine)) return Lowered.failed;
 	doir.core.types.demand(evaluation, routine);
+	if (!doir.core.evaluation.ensureBodyHydrated(evaluation, routine))
+		return Lowered.failed;
 	immutable functionType = functionTypeOf(evaluation, routine);
 	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, routine) || functionType == ecrs.registry.invalidEntity)
 		return failLowering(evaluation, routine, "L-Lower: cannot lower a declaration that is not a defined function", "pass a function declaration with a body");
@@ -1071,7 +1073,7 @@ private Lowered lowerTargetCall(ref State state, ecrs.registry.EntityId line, ec
 				return inlineUserCall(state, line, targetDef, given, depth, mode);
 			return emitDirectUserCall(state, line, targetDef, given);
 		}
-		if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, callee)) {
+		if (!doir.core.evaluation.hasBody(*store, callee)) {
 			doir.core.evaluation.pending(*evaluation, line, "the host target gives this callee no body to lower it with yet");
 			return Lowered.pending;
 		}
@@ -1081,7 +1083,7 @@ private Lowered lowerTargetCall(ref State state, ecrs.registry.EntityId line, ec
 		return emitDirectUserCall(state, line, callee, given);
 	if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, callee) && isMachineEmitterBody(*evaluation, callee, state.targetHost))
 		return emitFlatPrimitive(state, line, callee, path, given);
-	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, callee)) {
+	if (!doir.core.evaluation.hasBody(*store, callee)) {
 		doir.core.evaluation.pending(*evaluation, line, "core lowering cannot lower a call to an external prototype without a body");
 		return Lowered.pending;
 	}
@@ -1113,7 +1115,7 @@ private Lowered lowerCallOrFold(ref State state, ecrs.registry.EntityId line, ec
 	if (fp.string.startsWith(path, "os.")) return emitFlatCall(state, line, callee, given);
 	if (path.length != 0 && doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null)
 		return emitFlatCall(state, line, callee, given);
-	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, callee)) {
+	if (!doir.core.evaluation.hasBody(*store, callee)) {
 		doir.core.evaluation.pending(*evaluation, line, "core lowering cannot lower a call to an external prototype without a body");
 		return Lowered.pending;
 	}
@@ -1438,6 +1440,8 @@ private bool shouldInlineCallee(ref State state, ecrs.registry.EntityId callee, 
 
 // bounded: `maxDepth`, through `lowerBlockEntries`
 private Lowered inlineUserCall(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(Binding)[] given, size_t depth, RegionMode mode) {
+	if (!doir.core.evaluation.ensureBodyHydrated(*state.evaluation, callee))
+		return Lowered.failed;
 	immutable fnType = functionTypeOf(*state.evaluation, callee);
 	immutable mark = fp.dynarray.size(state.bindings);
 	immutable bound = bindInlineParameters(state, line, fnType, given);

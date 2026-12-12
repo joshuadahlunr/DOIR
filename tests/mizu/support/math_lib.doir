@@ -1,0 +1,28 @@
+// Reusable multi-file math library imported by both Mizu and native x86-64 tests (`I-Import`, `I-Export`, `I-ExportNS`).
+private_bump : (v: std.numbers.u64) -> std.numbers.u64 = {
+	two_c : std.numbers.u64 = 2
+	two : std.numbers.u64 = std.comptime_to_runtime(two_c)
+	out : std.numbers.u64 = std.integer.add(v, two)
+	_ : _ = std.return(out)
+}
+
+export factor : std.numbers.u64 = 3
+
+export pair : type = {
+	first : std.numbers.u64
+	second : std.numbers.u64
+}
+
+export scale_and_bump : (x: std.numbers.u64) -> std.numbers.u64 = {
+	factor_rt : std.numbers.u64 = std.comptime_to_runtime(factor)
+	scaled : std.numbers.u64 = std.integer.multiply(x, factor_rt)
+	bumped : std.numbers.u64 = private_bump(scaled)
+	_ : _ = std.return(bumped)
+}
+
+export math_ns : namespace = {
+	sum_two : (a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64 = {
+		total : std.numbers.u64 = std.integer.add(a, b)
+		_ : _ = std.return(total)
+	}
+}

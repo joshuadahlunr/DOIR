@@ -1,10 +1,15 @@
 /// What the language server's features ask of the store (`roadmap.md` Phase 3): the declarations at a position, found through each block's `SourceSpan`s, and what a name read there resolves to.
 module doir.lsp.store;
 
+static import doir.build;
+static import doir.components.source;
 static import doir.core.components.ast;
 static import doir.core.components.source;
+static import doir.core.imports;
+static import doir.core.modules;
 static import doir.core.strings;
 static import doir.core.syntax.lexer;
+static import doir.lsp.semantics;
 static import doir.lsp.session;
 static import doir.names;
 static import doir.source;
@@ -12,6 +17,7 @@ static import ecrs.context;
 static import ecrs.registry;
 static import fp.algorithms;
 static import fp.dynarray;
+static import fp.io;
 static import fp.pointer;
 static import fp.rope;
 static import fp.string;
@@ -21,16 +27,19 @@ static import fp.string;
 
 // --- the tree ----------------------------------------------------------------
 
-/// A declaration found in the tree, with its absolute span; `entity` is `ecrs.registry.invalidEntity` when none was.
+/// A declaration found in the tree, with its absolute span and owning `SourceFile`; `entity` is `ecrs.registry.invalidEntity` when none was.
 package(doir) struct Found {
 	ecrs.registry.EntityId entity; ///
 	size_t start, end; ///
+	ecrs.registry.EntityId file = ecrs.registry.invalidEntity; /// Owning `SourceFile` entity in `Session.engine`, or `invalidEntity` when `binaryOnly` is true.
+	bool binaryOnly = false; /// True when `entity` was loaded from a source-less `.bin.doir` Tier 1 interface.
 }
 
 /// The children of block `entity`, or none if it is not a block.
 ///
 /// Examples:
 /// ---
+/// static import doir.source;
 /// doir.lsp.session.Fixture fixture;
 /// assert(doir.lsp.session.open(fixture, "x : T = 1\ny : T = 2\n"));
 /// scope(exit) doir.lsp.session.free(fixture);
@@ -45,6 +54,7 @@ package(doir) const(ecrs.registry.EntityId)[] childrenOf(ref doir.lsp.session.Se
 ///
 /// Examples:
 /// ---
+/// static import doir.source;
 /// doir.lsp.session.Fixture fixture;
 /// assert(doir.lsp.session.open(fixture, "x : T = 1\ny : T = 2\n"));
 /// scope(exit) doir.lsp.session.free(fixture);
@@ -59,6 +69,7 @@ package(doir) size_t childrenBefore(ref doir.lsp.session.Session session, const(
 ///
 /// Examples:
 /// ---
+/// static import doir.source;
 /// doir.lsp.session.Fixture fixture;
 /// assert(doir.lsp.session.open(fixture, "x : T = 1\ny : T = 2\n"));
 /// scope(exit) doir.lsp.session.free(fixture);
@@ -115,6 +126,7 @@ package(doir) EnclosingChain enclosingAt(ref doir.lsp.session.Session session, e
 ///
 /// Examples:
 /// ---
+/// static import doir.source;
 /// doir.lsp.session.Fixture fixture;
 /// assert(doir.lsp.session.open(fixture, "n : namespace = {}\n"));
 /// scope(exit) doir.lsp.session.free(fixture);
@@ -136,15 +148,200 @@ package(doir) long symbolKind(ref doir.lsp.session.Session session, ecrs.registr
 
 // --- names -------------------------------------------------------------------
 
-// The entry of `block`, starting at `base`, named `id`, or a null `Found`.
-private Found entryNamed(ref doir.lsp.session.Session session, ecrs.registry.EntityId block, size_t base, doir.core.strings.StringId id) {
+// The entry of `block`, starting at `base` in `file`, named `id`, or a null `Found`.
+private Found entryNamed(ref doir.lsp.session.Session session, ecrs.registry.EntityId file, ecrs.registry.EntityId block, size_t base, doir.core.strings.StringId id) {
 	immutable child = doir.names.entryNamed(*session.engine, block, id);
 	if (child == ecrs.registry.invalidEntity) return Found(ecrs.registry.invalidEntity);
 	immutable span = ecrs.context.getComponent!(doir.core.components.source.SourceSpan)(*session.engine.store, child);
-	return Found(child, base + span.offset, base + span.offset + span.length);
+	return Found(child, base + span.offset, base + span.offset + span.length, file, false);
 }
 
-/// The declaration named `name` that a read at byte `at` of `file` finds: the first segment looked up outward through the enclosing blocks, the rest through each found block's own entries.
+private enum size_t maxImportDepth = 16;
+
+// Whether `entry` is visible to importers (`I-Export`, `I-ExportNS`): exported directly, or a namespace containing an exported entry.
+// bounded: `maxImportDepth`
+private bool isExportedForLsp(ref const ecrs.context.Context store, ecrs.registry.EntityId entry, size_t depth = 0) {
+	if (depth >= maxImportDepth) return false;
+	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(store, entry);
+	if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Export)) return true;
+	if (flags is null || (flags.flags & doir.core.components.ast.Flags.Namespace) == 0) return false;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(store, entry);
+	if (block is null) return false;
+	foreach (child; fp.dynarray.slice(block.related))
+		if (isExportedForLsp(store, child, depth + 1)) return true;
+	return false;
+}
+
+// Finds string literal bytes bound to `nameId` in `block` or any enclosing block of `file`.
+private const(char)[] findImportPathLiteral(ref doir.lsp.session.Session session, ecrs.registry.EntityId block, doir.core.strings.StringId nameId) {
+	auto store = session.engine.store;
+	ecrs.registry.EntityId cursor = block;
+	foreach (climb; 0 .. maxImportDepth * 2) {
+		if (cursor == ecrs.registry.invalidEntity) break;
+		immutable declaration = doir.names.entryNamed(*session.engine, cursor, nameId);
+		if (declaration != ecrs.registry.invalidEntity) {
+			if (const constant = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*store, declaration))
+				if (constant.kind == doir.core.components.ast.ConstantVal.Kind.bytes)
+					return doir.core.strings.text(*session.strings, constant.bytesValue);
+		}
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, cursor);
+		if (parent is null) break;
+		cursor = parent.parent;
+	}
+	return null;
+}
+
+// Returns an open or background-loaded `SourceFile` entity for canonical `.doir` path `canonical` (preferring live open buffers).
+private ecrs.registry.EntityId ensureSourceFileForPath(ref doir.lsp.session.Session session, const(char)[] canonical) {
+	if (auto opened = doir.lsp.session.findOpenByPath(session, canonical))
+		return opened.file;
+	const readOpt = fp.io.readFile(canonical);
+	if (readOpt.isNull) return ecrs.registry.invalidEntity;
+	auto textOwned = cast(fp.string.String) readOpt.get;
+	scope(exit) fp.string.free(textOwned);
+	const textSlice = fp.string.slice(textOwned);
+	immutable textHash = doir.core.modules.hashText(textSlice);
+
+	foreach (ref item; fp.dynarray.slice(session.imported)) {
+		if (fp.string.slice(item.path) != canonical) continue;
+		if (item.textHash != textHash) {
+			if (doir.source.commit(*session.engine, *session.strings, item.file, textSlice) == fp.pointer.allocationRefused) {
+				session.refused = true;
+				return ecrs.registry.invalidEntity;
+			}
+			item.textHash = textHash;
+		}
+		return item.file;
+	}
+
+	immutable file = doir.source.addFile(*session.engine, *session.strings, canonical);
+	if (file == ecrs.registry.invalidEntity || doir.source.commit(*session.engine, *session.strings, file, textSlice) == fp.pointer.allocationRefused) {
+		session.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	const pathCopy = fp.string.clone(canonical);
+	const uriCopy = fp.string.startsWith(canonical, "/") ? fp.string.joined("file://", canonical) : fp.string.joined("file:///", canonical);
+	if (pathCopy.isNull || uriCopy.isNull) {
+		if (!pathCopy.isNull) fp.string.free(cast(fp.string.String) pathCopy.get);
+		if (!uriCopy.isNull) fp.string.free(cast(fp.string.String) uriCopy.get);
+		session.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	auto pathOwned = cast(fp.string.String) pathCopy.get;
+	auto uriOwned = cast(fp.string.String) uriCopy.get;
+	if (!fp.dynarray.pushBack(session.imported, doir.lsp.session.ImportedFile(pathOwned, uriOwned, file, textHash))) {
+		fp.string.free(pathOwned);
+		fp.string.free(uriOwned);
+		session.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	return file;
+}
+
+// Loads Tier 1 of a `.bin.doir` file into `session.workspace` (cached in `session.binaries`), returning its root entity or `invalidEntity`.
+private ecrs.registry.EntityId ensureBinaryModule(ref doir.lsp.session.Session session, const(char)[] canonical) @trusted {
+	if (session.workspace is null || session.prelude is null) return ecrs.registry.invalidEntity;
+	const readOpt = fp.io.readFile(canonical);
+	if (readOpt.isNull) return ecrs.registry.invalidEntity;
+	auto rawOwned = cast(fp.string.String) readOpt.get;
+	scope(exit) fp.string.free(rawOwned);
+	const rawBytes = cast(const(ubyte)[]) fp.string.slice(rawOwned);
+	immutable rawHash = doir.core.modules.hashBytes(rawBytes);
+
+	foreach (ref item; fp.dynarray.slice(session.binaries))
+		if (fp.string.slice(item.path) == canonical && item.rawHash == rawHash)
+			return item.root;
+
+	if (!doir.lsp.semantics.ensureSharedBase(*session.workspace, *session.engine, *session.strings, doir.build.Prelude(session.prelude, session.moduleRoot))) {
+		session.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	if (session.workspace.base.unreadable || session.workspace.base.tower.failed) return ecrs.registry.invalidEntity;
+	auto evaluation = &session.workspace.base.semantics.evaluation;
+	immutable loadedRoot = doir.core.modules.loadModuleInterface(*evaluation, ecrs.registry.invalidEntity, rawBytes, canonical, 0, doir.core.modules.TargetCheck.ignore);
+	if (loadedRoot == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+
+	const pathCopy = fp.string.clone(canonical);
+	if (pathCopy.isNull) {
+		session.refused = true;
+		return loadedRoot;
+	}
+	auto pathOwned = cast(fp.string.String) pathCopy.get;
+	if (!fp.dynarray.pushBack(session.binaries, doir.lsp.session.LoadedBinary(pathOwned, loadedRoot, rawHash))) {
+		fp.string.free(pathOwned);
+		session.refused = true;
+	}
+	return loadedRoot;
+}
+
+// Finds direct child named `name` inside a binary `.bin.doir` block entity (unwrapping `Alias` proxies).
+private Found entryInBinaryBlock(ref doir.lsp.session.Session session, ecrs.registry.EntityId block, const(char)[] name) {
+	auto store = session.engine.store;
+	ecrs.registry.EntityId targetBlock = block;
+	if (const alias_ = ecrs.context.findComponent!(doir.core.components.ast.Alias)(*store, targetBlock))
+		if (alias_.target != ecrs.registry.invalidEntity) targetBlock = alias_.target;
+	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, targetBlock);
+	if (entries is null) return Found(ecrs.registry.invalidEntity);
+	foreach (child; fp.dynarray.slice(entries.related)) {
+		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, child);
+		if (named is null || doir.core.strings.text(*session.strings, named.value) != name) continue;
+		return Found(child, 0, 0, ecrs.registry.invalidEntity, true);
+	}
+	return Found(ecrs.registry.invalidEntity);
+}
+
+// Searches `std.import(...)` calls inside `block` of `file` for an exported member named `segmentName`.
+// bounded: `maxImportDepth`
+private Found resolveViaImports(ref doir.lsp.session.Session session, ecrs.registry.EntityId file, ecrs.registry.EntityId block, const(char)[] segmentName, size_t depth) {
+	if (depth >= maxImportDepth || file == ecrs.registry.invalidEntity) return Found(ecrs.registry.invalidEntity);
+	auto store = session.engine.store;
+	const source = ecrs.context.findComponent!(doir.components.source.SourceFile)(*store, file);
+	const baseFile = source is null ? "" : doir.core.strings.text(*session.strings, source.path);
+	foreach (child; childrenOf(session, block)) {
+		const call = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(*store, child);
+		if (call is null || doir.core.strings.text(*session.strings, call.name) != "std.import") continue;
+		const inputs = ecrs.context.findComponent!(doir.core.components.ast.LookupFunctionInputs)(*store, child);
+		if (inputs is null || fp.dynarray.size(inputs.names) != 1) continue;
+		const rawPath = findImportPathLiteral(session, block, inputs.names[0]);
+		if (rawPath.length == 0) continue;
+		const normOpt = doir.core.imports.normalizePath(baseFile, rawPath);
+		if (normOpt.isNull) continue;
+		auto normOwned = cast(fp.string.String) normOpt.get;
+		scope(exit) fp.string.free(normOwned);
+		const canonical = fp.string.slice(normOwned);
+		if (doir.core.modules.isBinaryModulePath(canonical)) {
+			immutable binRoot = ensureBinaryModule(session, canonical);
+			if (binRoot == ecrs.registry.invalidEntity) continue;
+			immutable hit = entryInBinaryBlock(session, binRoot, segmentName);
+			if (hit.entity != ecrs.registry.invalidEntity) return hit;
+			continue;
+		}
+		immutable targetFile = ensureSourceFileForPath(session, canonical);
+		if (targetFile == ecrs.registry.invalidEntity) continue;
+		immutable targetRoot = doir.source.rootOf(*session.engine, targetFile);
+		immutable wantedId = doir.core.strings.find(*session.strings, segmentName);
+		if (wantedId != doir.core.strings.unnamed) {
+			immutable hit = entryNamed(session, targetFile, targetRoot, 0, wantedId);
+			if (hit.entity != ecrs.registry.invalidEntity && isExportedForLsp(*store, hit.entity))
+				return hit;
+		}
+		// Check exported namespaces inside `targetRoot` that themselves re-export via `std.import`.
+		immutable nested = resolveViaExportedReexports(session, targetFile, targetRoot, segmentName, depth + 1);
+		if (nested.entity != ecrs.registry.invalidEntity) return nested;
+	}
+	return Found(ecrs.registry.invalidEntity);
+}
+
+// bounded: `maxImportDepth`
+private Found resolveViaExportedReexports(ref doir.lsp.session.Session session, ecrs.registry.EntityId targetFile, ecrs.registry.EntityId targetRoot, const(char)[] segmentName, size_t depth) {
+	if (depth >= maxImportDepth) return Found(ecrs.registry.invalidEntity);
+	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*session.engine.store, targetRoot);
+	if (flags is null || (flags.flags & doir.core.components.ast.Flags.Export) == 0)
+		return Found(ecrs.registry.invalidEntity);
+	return resolveViaImports(session, targetFile, targetRoot, segmentName, depth + 1);
+}
+
+/// The declaration named `name` that a read at byte `at` of `file` finds: the first segment looked up outward through the enclosing blocks (including `std.import` targets with open-document shadowing), the rest through each found block's own entries and imports.
 /// A null `Found` if none is.
 ///
 /// Examples:
@@ -160,17 +357,33 @@ package(doir) Found resolve(ref doir.lsp.session.Session session, ecrs.registry.
 	auto chain = enc.chain;
 	size_t dot = fp.string.find(name, '.');
 	if (dot == fp.pointer.notFound) dot = name.length;
-	immutable first = doir.core.strings.find(*session.strings, name[0 .. dot]);
-	if (first == doir.core.strings.unnamed) return Found(ecrs.registry.invalidEntity);
+	const firstSegment = name[0 .. dot];
+	immutable first = doir.core.strings.find(*session.strings, firstSegment);
 	Found found = Found(ecrs.registry.invalidEntity);
-	for (size_t level = fp.dynarray.size(chain) + 1; level-- > 0 && found.entity == ecrs.registry.invalidEntity;)
-		found = level == 0 ? entryNamed(session, doir.source.rootOf(*session.engine, file), 0, first) : entryNamed(session, chain[level - 1].entity, chain[level - 1].start, first);
+	immutable root = doir.source.rootOf(*session.engine, file);
+	for (size_t level = fp.dynarray.size(chain) + 1; level-- > 0 && found.entity == ecrs.registry.invalidEntity;) {
+		immutable scopeBlock = level == 0 ? root : chain[level - 1].entity;
+		immutable scopeStart = level == 0 ? 0 : chain[level - 1].start;
+		if (first != doir.core.strings.unnamed)
+			found = entryNamed(session, file, scopeBlock, scopeStart, first);
+		if (found.entity == ecrs.registry.invalidEntity)
+			found = resolveViaImports(session, file, scopeBlock, firstSegment, 0);
+	}
 	while (found.entity != ecrs.registry.invalidEntity && dot < name.length) {
 		name = name[dot + 1 .. $];
 		dot = fp.string.find(name, '.');
 		if (dot == fp.pointer.notFound) dot = name.length;
-		immutable next = doir.core.strings.find(*session.strings, name[0 .. dot]);
-		found = next == doir.core.strings.unnamed ? Found(ecrs.registry.invalidEntity) : entryNamed(session, found.entity, found.start, next);
+		const nextSegment = name[0 .. dot];
+		if (found.binaryOnly) {
+			found = entryInBinaryBlock(session, found.entity, nextSegment);
+			continue;
+		}
+		immutable currentFile = found.file == ecrs.registry.invalidEntity ? file : found.file;
+		immutable next = doir.core.strings.find(*session.strings, nextSegment);
+		Found child = next == doir.core.strings.unnamed ? Found(ecrs.registry.invalidEntity) : entryNamed(session, currentFile, found.entity, found.start, next);
+		if (child.entity == ecrs.registry.invalidEntity)
+			child = resolveViaImports(session, currentFile, found.entity, nextSegment, 1);
+		found = child;
 	}
 	return found;
 }
@@ -185,6 +398,7 @@ package(doir) struct IdentifierMatch {
 
 /// Examples:
 /// ---
+/// static import doir.source;
 /// static import fp.string;
 /// doir.lsp.session.Fixture fixture;
 /// assert(doir.lsp.session.open(fixture, "y : T = n.x\n"));
@@ -271,8 +485,9 @@ package(doir) ecrs.registry.EntityId functionTypeOf(ref doir.lsp.session.Session
 			if (isFunctionType(*store, targetType.type)) return targetType.type;
 		if (isFunctionType(*store, found.entity)) return found.entity;
 		auto named = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, found.entity);
-		if (step == 1 || named is null) break;
-		found = resolve(session, file, found.start, doir.core.strings.text(*session.strings, named.name));
+		if (step == 1 || named is null || found.binaryOnly) break;
+		immutable lookupFile = found.file == ecrs.registry.invalidEntity ? file : found.file;
+		found = resolve(session, lookupFile, found.start, doir.core.strings.text(*session.strings, named.name));
 		if (found.entity == ecrs.registry.invalidEntity) break;
 	}
 	return ecrs.registry.invalidEntity;

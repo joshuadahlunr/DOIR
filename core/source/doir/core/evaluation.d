@@ -20,6 +20,7 @@ module doir.core.evaluation;
 
 static import diagnose;
 static import doir.core.components.ast;
+static import doir.core.components.semantics;
 static import doir.core.components.source;
 static import doir.core.diagnostics;
 static import doir.core.host;
@@ -143,6 +144,39 @@ alias CreateHook = ecrs.registry.EntityId function(void* context, ecrs.registry.
 /// Resolves a formal type parameter to its bound type while lowering folds a specialized body (`C-Specialize`); returns `type` unchanged if unbound.
 alias TypeHook = ecrs.registry.EntityId function(void* context, ecrs.registry.EntityId type) @nogc nothrow;
 
+/// Loads, evaluates, and freezes the imported file at `resolvedPath` for `level` when the caller supplies its own module loader/cache; returns `invalidEntity` on failure or refusal.
+alias ImportHook = ecrs.registry.EntityId function(void* context, ecrs.registry.EntityId site, const(char)[] resolvedPath, size_t level) @nogc nothrow;
+
+/// Hydrates a `LazyBody` function entity from its loaded `.bin.doir` Tier 2 storage on demand; returns false on error or refusal.
+alias HydrateBodyHook = bool function(ref Evaluation evaluation, ecrs.registry.EntityId entity) @nogc nothrow;
+
+/// Releases the opaque loaded `.bin.doir` module registry owned by an `Evaluation`.
+alias FreeModulesHook = void function(void* registry) @nogc nothrow;
+
+/// Target-specific comptime reads observed while evaluating a module, deciding whether its `.bin.doir` is portable across all backends (`none`) or target-fingerprinted.
+enum TargetSensitivity : uint {
+	none = 0, /// No target-specific comptime reads observed; reusable across all backends.
+	machineNamespace = 1 << 0, /// Read a declaration inside `machine.*`.
+	osNamespace = 1 << 1, /// Folded a comptime call inside `std.os.*`.
+	pointerWidth = 1 << 2, /// Queried a pointer or pointer-sized layout or optional numeric availability at comptime.
+	commandLineDefine = 1 << 3, /// Read a `-D` command-line define.
+	dependencyTargetSpecific = 1 << 4, /// Imported a non-portable `.bin.doir` module.
+}
+
+/// A finished imported module cached per `(path, level)` (`I-Import`, `L-Tower`).
+struct ImportedModule {
+	mixin ecrs.relation.Relates!"root";
+	size_t level = 0; /// Level index into which this file was imported.
+	fp.string.String path; /// Canonical resolved path; owned.
+}
+
+/// An import currently in progress on the evaluation stack, for `Q-Cycle` detection across files.
+struct ActiveImport {
+	mixin ecrs.relation.Relates!"site";
+	size_t level = 0; /// Level index into which this import is running.
+	fp.string.String path; /// Canonical resolved path; owned.
+}
+
 /// A file the evaluation reads: the root block it was parsed under, its path and its text.
 struct File {
 	mixin ecrs.relation.Relates!"root";
@@ -152,6 +186,9 @@ struct File {
 
 /// How an evaluation reads a file a paste names (`I-Paste`): its text as an owned fp string, or null if it cannot be read.
 alias ReadFile = std.typecons.Nullable!(fp.string.String) function(const(char)[] path) @nogc nothrow;
+
+/// Stateful file reader override (e.g. LSP open-document shadowing) invoked before `readFile`; returns empty `Nullable` if unreadable.
+alias ReadFileHook = std.typecons.Nullable!(fp.string.String) function(void* context, const(char)[] path) @nogc nothrow;
 
 /// A memoized aggregate layout in bits for an entity read at `doir.core.positions.end`.
 struct CachedLayout {
@@ -178,6 +215,8 @@ struct Evaluation {
 	fp.dynarray.DynamicArray!CachedLayout layouts; /// Memoized aggregate layouts at `doir.core.positions.end`, indexed by `EntityId`.
 	fp.dynarray.DynamicArray!(doir.core.diagnostics.Diagnostic) diagnostics; /// What the evaluation reported, in the order it found it; owned.
 	fp.dynarray.DynamicArray!File files; /// The files evaluated, each root with its path and text; owned, `addFile` adds one.
+	fp.dynarray.DynamicArray!ImportedModule imports; /// Finished imported modules cached once per `(path, level)` (`I-Import`, `L-Tower`); owned.
+	fp.dynarray.DynamicArray!ActiveImport importing; /// Active imports currently being evaluated, for cross-file `Q-Cycle` detection; owned.
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) levels; /// The roots of the build's levels, the program's first and the builtin block's last (`R-Unqual`, `L-Tower`); owned, `addLevel` adds one.
 	fp.dynarray.DynamicArray!ulong below; /// Which levels each level sees beneath it, a bit per level index (`setBelow`); owned, and empty while every level sees all those after it.
 	ReadFile readFile = &fp.io.readFile; /// How a paste reads its file.
@@ -200,6 +239,8 @@ struct Evaluation {
 	void* hookContext = null; /// What `demandHook` and `createHook` work on, borrowed.
 	TypeHook typeHook = null; /// Resolves a formal type parameter during specialized folding, or null.
 	void* typeContext = null; /// What `typeHook` works on, borrowed.
+	ImportHook importHook = null; /// Optional loader/cache hook for `std.import`, or null to load and evaluate files directly in the core.
+	void* importContext = null; /// Borrowed context forwarded to `importHook`, or null.
 	ecrs.registry.EntityId logOwner = ecrs.registry.invalidEntity; /// The owner of the effect-log entries written, in place of the declaration that writes them, or `invalidEntity`.
 	bool disableLoweringProvenance = false; /// When true (`compiler.disable_lowering_provenance()`), lowering skips `LoweredFrom` components and releases detached lowered IR after encoding.
 	fp.dynarray.DynamicArray!NamedAttributeId namedAttributeIds; /// Unique ids assigned by `std.attributes.id_of_name`; owned.
@@ -208,6 +249,39 @@ struct Evaluation {
 	doir.core.std.memory.ComptimeMemory comptimeMemory; /// Checked comptime memory shared across folding and comptime host execution; owned.
 	doir.core.std.memory.ComptimeMemory* activeComptimeMemory = null; /// Borrowed override when a comptime runner supplies a scoped `ComptimeMemory`, or null to use `comptimeMemory`.
 	bool loweringRuntime = false; /// True while lowering runtime code, so `std.is_comptime_evaluation` returns false (`C-Stage`).
+	void* loadedModules = null; /// Opaque registry of loaded `.bin.doir` modules backing `LazyBody` hydration; owned via `freeLoadedModules`.
+	FreeModulesHook freeLoadedModules = null; /// Destructor releasing `loadedModules` on `free`.
+	HydrateBodyHook hydrateBodyHook = null; /// Demand hydrator invoked by `ensureBodyHydrated` for `LazyBody` entities.
+	size_t hydratedBodiesCount = 0; /// Count of Tier 2 bodies hydrated during this evaluation (for instrumentation/tests).
+	size_t hydratedModulesCount = 0; /// Count of `.bin.doir` modules loaded into this evaluation.
+	uint targetSensitivity = TargetSensitivity.none; /// Bitmask of `TargetSensitivity` reads observed while evaluating the current module.
+	ecrs.registry.EntityId sensitivitySite = ecrs.registry.invalidEntity; /// First entity where a target-specific comptime read was observed, for `--strict-portable` diagnostics.
+	ulong targetFingerprint = 0; /// Deterministic 64-bit hash of the active target's machine/OS/defines configuration.
+	ReadFileHook readFileHook = null; /// Optional stateful file reader invoked before `readFile` (e.g. LSP open-document shadowing).
+	void* readFileContext = null; /// Borrowed context passed to `readFileHook`, or null.
+}
+
+/// Reads `path` through `evaluation.readFileHook` when installed, falling back to `evaluation.readFile`.
+///
+/// Params:
+///   evaluation = Evaluation providing file reading hooks.
+///   path = File path to read.
+///
+/// Returns: Owned file contents string, or empty `Nullable` if unreadable.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// assert(readSourceFile(evaluation, "nonexistent_for_doctest.doir").isNull);
+/// ---
+std.typecons.Nullable!(fp.string.String) readSourceFile(ref const Evaluation evaluation, const(char)[] path) @trusted {
+	if (evaluation.readFileHook !is null)
+		return evaluation.readFileHook(cast(void*) evaluation.readFileContext, path);
+	return evaluation.readFile(path);
 }
 
 /// Frees what `evaluation` owns, its diagnostics included.
@@ -224,7 +298,14 @@ struct Evaluation {
 /// assert(evaluation.states.isNull);
 /// ---
 void free(ref Evaluation evaluation) {
+	if (evaluation.loadedModules !is null && evaluation.freeLoadedModules !is null)
+		evaluation.freeLoadedModules(evaluation.loadedModules);
+	evaluation.loadedModules = null;
+	evaluation.freeLoadedModules = null;
+	evaluation.hydrateBodyHook = null;
 	fp.dynarray.free(evaluation.files);
+	fp.dynarray.free(evaluation.imports);
+	fp.dynarray.free(evaluation.importing);
 	fp.dynarray.free(evaluation.levels);
 	fp.dynarray.free(evaluation.below);
 	fp.dynarray.free(evaluation.stack);
@@ -234,6 +315,117 @@ void free(ref Evaluation evaluation) {
 	fp.dynarray.free(evaluation.namedAttributeIds);
 	fp.dynarray.free(evaluation.inlinedCalls);
 	doir.core.std.memory.free(evaluation.comptimeMemory);
+}
+
+/// Records that evaluating `site` depended on target-specific comptime state (`TargetSensitivity`).
+///
+/// Params:
+///   evaluation = Active evaluation state.
+///   bits = One or more `TargetSensitivity` bit flags.
+///   site = Entity where the target-specific read occurred.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// immutable site = ecrs.context.addEntity(store);
+/// recordTargetSensitivity(evaluation, TargetSensitivity.machineNamespace, site);
+/// assert(evaluation.targetSensitivity == TargetSensitivity.machineNamespace);
+/// assert(evaluation.sensitivitySite == site);
+/// ---
+void recordTargetSensitivity(ref Evaluation evaluation, uint bits, ecrs.registry.EntityId site) {
+	if (bits == TargetSensitivity.none) return;
+	if (evaluation.sensitivitySite == ecrs.registry.invalidEntity && site != ecrs.registry.invalidEntity)
+		evaluation.sensitivitySite = site;
+	evaluation.targetSensitivity |= bits;
+}
+
+/// Returns whether `entity` is a defined function with either an already-loaded `Block` or a lazy `.bin.doir` Tier 2 body.
+///
+/// Params:
+///   store = Entity store.
+///   entity = Candidate function entity.
+///
+/// Returns: True if `entity` owns a `Block` or `LazyBody`.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.semantics;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// immutable entity = ecrs.context.addEntity(store);
+/// assert(!hasBody(store, entity));
+/// cast(void) ecrs.context.addComponent!(doir.core.components.semantics.LazyBody)(store, entity);
+/// assert(hasBody(store, entity));
+/// ---
+bool hasBody(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	return ecrs.context.hasComponent!(doir.core.components.ast.Block)(store, entity)
+		|| ecrs.context.hasComponent!(doir.core.components.semantics.LazyBody)(store, entity);
+}
+
+/// Ensures that `entity`'s Tier 2 body is spliced into `evaluation.store` if it carries `LazyBody`.
+/// Returns immediately with `true` when `entity` is not lazy.
+///
+/// Params:
+///   evaluation = Active evaluation state.
+///   entity = Function entity whose body is about to be inspected, folded, or lowered.
+///
+/// Returns: True if the body is available (or `entity` was not lazy), false if hydration failed.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// assert(ensureBodyHydrated(evaluation, ecrs.context.addEntity(store)));
+/// ---
+bool ensureBodyHydrated(ref Evaluation evaluation, ecrs.registry.EntityId entity) {
+	if (entity == ecrs.registry.invalidEntity || evaluation.store is null) return true;
+	if (!ecrs.context.hasComponent!(doir.core.components.semantics.LazyBody)(*evaluation.store, entity)) return true;
+	if (evaluation.hydrateBodyHook is null) return false;
+	return evaluation.hydrateBodyHook(evaluation, entity);
+}
+
+/// Marks `entity` as already answered for `Question.value` and `Question.resolution` (used after splicing pre-evaluated `.bin.doir` entities).
+/// Returns false on allocation refusal, setting `evaluation.refused`.
+///
+/// Params:
+///   evaluation = Active evaluation state.
+///   entity = Pre-evaluated entity id.
+///
+/// Returns: True on success, false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// immutable entity = ecrs.context.addEntity(store);
+/// assert(markAnswered(evaluation, entity));
+/// assert(stateOf(evaluation, entity, Question.value) == State.answered);
+/// ---
+bool markAnswered(ref Evaluation evaluation, ecrs.registry.EntityId entity) {
+	immutable needed = cast(size_t) entity * questionCount + questionCount;
+	immutable previous = fp.dynarray.size(evaluation.states);
+	if (needed > previous) {
+		if (fp.dynarray.growToSize(evaluation.states, needed) is null) {
+			evaluation.refused = true;
+			return false;
+		}
+		fp.dynarray.slice(evaluation.states)[previous .. needed] = State.unasked;
+	}
+	immutable base = cast(size_t) entity * questionCount;
+	evaluation.states[base + Question.value] = State.answered;
+	evaluation.states[base + Question.resolution] = State.answered;
+	return true;
 }
 
 /// Returns the cached `StringId` of `"self"` in `evaluation.strings`, or `doir.core.strings.unnamed` if not interned.
@@ -386,6 +578,8 @@ bool addLevel(ref Evaluation evaluation, ecrs.registry.EntityId root) {
 size_t levelOf(ref const Evaluation evaluation, ecrs.registry.EntityId root) {
 	foreach (i, level; fp.dynarray.slice(evaluation.levels))
 		if (level == root) return i;
+	foreach (ref imported; fp.dynarray.slice(evaluation.imports))
+		if (imported.root == root) return imported.level;
 	return fp.pointer.notFound;
 }
 

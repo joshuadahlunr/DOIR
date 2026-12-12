@@ -82,6 +82,52 @@ private const(ulong)[] digitsOf(ref const Positions positions, Position position
 	return bc.interner.items(positions.keys, position.value - 1);
 }
 
+/// Returns the interned digit sequence of `position` (empty for `root`), for serialization across stores.
+/// `position` must not be `end` or `refused`.
+///
+/// Params:
+///   positions = The lexical position table.
+///   position = A valid non-sentinel position.
+///
+/// Returns: The order key's digit slice.
+///
+/// Examples:
+/// ---
+/// Positions positions;
+/// scope(exit) free(positions);
+/// assert(digits(positions, root).length == 0);
+/// immutable firstPos = between(positions, root, end, end);
+/// assert(digits(positions, firstPos).length > 0);
+/// ---
+const(ulong)[] digits(ref const Positions positions, Position position) {
+	assert(position != refused, "refused position has no digits");
+	return digitsOf(positions, position);
+}
+
+/// Interns a raw digit sequence back into `positions`, returning `root` for an empty sequence or `refused` on allocation refusal.
+///
+/// Params:
+///   positions = Target lexical position table.
+///   keyDigits = Digit sequence previously obtained from `digits`.
+///
+/// Returns: Interned `Position`, or `refused` on allocation failure.
+///
+/// Examples:
+/// ---
+/// Positions source, target;
+/// scope(exit) free(source);
+/// scope(exit) free(target);
+/// immutable first = between(source, root, end, end);
+/// immutable second = between(source, root, first, end);
+/// immutable mappedFirst = internDigits(target, digits(source, first));
+/// immutable mappedSecond = internDigits(target, digits(source, second));
+/// assert(precedes(target, mappedFirst, mappedSecond));
+/// ---
+Position internDigits(ref Positions positions, const(ulong)[] keyDigits) {
+	if (keyDigits.length == 0) return root;
+	return intern(positions, keyDigits);
+}
+
 /// Orders `a` and `b`: negative if `a` comes first, zero if they are the same position, positive otherwise.
 /// `end` comes after every other position.
 ///

@@ -29,6 +29,7 @@ static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
 static import doir.core.locations;
+static import doir.core.modules;
 static import doir.core.paste;
 static import doir.core.profile;
 static import doir.core.regalloc;
@@ -37,6 +38,7 @@ static import doir.core.types;
 static import doir.emission;
 static import doir.emit;
 static import doir.lowering;
+static import doir.module_cache;
 static import doir.query;
 static import doir.semantics;
 static import doir.source;
@@ -52,7 +54,10 @@ static import fp.rope;
 static import fp.string;
 static import std.typecons;
 
-version(unittest) static import fp.testing;
+version(unittest) {
+	static import fp.io.directory;
+	static import fp.testing;
+}
 
 @nogc nothrow:
 
@@ -63,7 +68,7 @@ enum builtinText = import("compiler.doir");
 enum builtinFile = "reference/compiler.doir";
 
 /// The rule tags whose every case a build decides, for `tests/conformance.py --profile full`; a reject case for any other tag that it passes is pending.
-static immutable string[17] decidedTags = ["O-Section", "O-Bits", "O-Fixup", "O-Reloc", "O-Artifact", "O-Format", "L-Scan", "L-Lower", "L-Tower", "L-Sema", "L-Bind", "L-Mono", "T-Value", "OS-Target", "T-Sig", "T-Optional", "IL-Steps"];
+static immutable string[24] decidedTags = ["O-Section", "O-Bits", "O-Fixup", "O-Reloc", "O-Artifact", "O-Format", "L-Scan", "L-Lower", "L-Tower", "L-Sema", "L-Bind", "L-Mono", "T-Value", "OS-Target", "T-Sig", "T-Optional", "IL-Steps", "I-Import", "I-Export", "I-ExportPath", "I-ExportNS", "R-Merge", "M-Freeze", "Q-Cycle"];
 
 /// The default backend a build with no target gets (`T-Value`): Mizu with the freestanding operating system and Mizu's portable binary, as `reference/backends.doir` pairs them, read as if it were `reference/default_backend.doir`.
 enum defaultBackendText = "// The default backend (T-Value): Mizu, freestanding, writing Mizu's portable binary.\n"
@@ -72,9 +77,11 @@ enum defaultBackendText = "// The default backend (T-Value): Mizu, freestanding,
 	~ "format_path : compiler.byte_pointer = \"../formats/format.mizu.doir\"\noutput_path : compiler.byte_pointer = \"program.mizu\"\n"
 	~ "table_hash : alias = instructions.table_hash\nformat_version : alias = instructions.format_version\n_ : compiler.pointer_sized = compiler.paste_file(format_path)\n";
 
-/// Where a build finds the files every build has beside the builtin block: `standard.doir` and `reference/`.
+/// Where a build finds the files every build has beside the builtin block: `standard.doir` and `reference/`, plus optional `--module-root` cache settings.
 struct Prelude {
 	const(char)[] directory; /// The directory holding them, empty for the working directory, borrowed.
+	const(char)[] moduleRoot; /// Optional `--module-root` directory for mirrored `.bin.doir` caches (empty = disabled, zero disk writes), borrowed.
+	const(char)[] projectRoot; /// Optional base directory for computing relative mirrored cache paths, borrowed.
 }
 
 /// What the file a build is opened for is in it (`L-Tower`).
@@ -110,6 +117,12 @@ struct Build {
 	doir.lowering.Lowering* active; /// The lowering the builtins work on, a comptime run's while one compiles, or null for `lowering`.
 	doir.comptime.Host comptime; /// Runs the comptime calls the core cannot fold on Mizu (`roadmap.md` Phase 7d); set its `timeout` after `open`.
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) committedFiles; /// `SourceFile` entities committed through `doir.source` for this build; owned.
+	doir.module_cache.ModuleCache moduleCache; /// Optional on-disk `.bin.doir` cache when `Prelude.moduleRoot` is non-empty; owned.
+	doir.module_cache.CacheBridge cacheBridge; /// Bridges `Evaluation.importHook` to `moduleCache` and `semantics.evaluation`.
+	fp.string.String standardPath; /// Path of `std/standard.doir`, kept when caching `std`; owned.
+	fp.string.String standardText; /// Primary text of `std/standard.doir`, kept when caching `std`; owned.
+	fp.dynarray.DynamicArray!ubyte cachedStdBytes; /// Warm `_std/standard.bin.doir` payload loaded when `standardFromCache` is true; owned.
+	bool standardFromCache; /// True when `std` skipped parsing and will splice Tier 1 from `cachedStdBytes`.
 	ecrs.registry.EntityId subject = ecrs.registry.invalidEntity; /// The root of the file the build is for.
 	ecrs.registry.EntityId topSlot = ecrs.registry.invalidEntity; /// Reserved level-0 slot for `openSharedBase`.
 	bool unreadable; /// Whether a file every build has could not be read, which is reported.
@@ -254,12 +267,20 @@ bool openSharedBase(ref Build build, ref doir.query.QueryEngine engine, ref doir
 	scope(exit) engine.diagnostics = savedDiagnostics;
 	auto levels = fp.dynarray.slice(evaluation.levels);
 	foreach_reverse (i, root; levels) {
-		if (i == 0 || doir.core.evaluation.fileOf(*evaluation, root) is null) continue;
+		if (i == 0) continue;
+		if (build.standardFromCache && root == standardRoot(build)) {
+			if (!loadCachedStandard(build, i)) evaluation.refused = true;
+			continue;
+		}
+		if (doir.core.evaluation.fileOf(*evaluation, root) is null) continue;
 		cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, false))(*evaluation, root);
 	}
+	levels = fp.dynarray.slice(evaluation.levels);
 	foreach_reverse (i, root; levels) {
 		if (i == 0 || doir.semantics.isFrozen(build.semantics, i)) continue;
 		if (!doir.semantics.freezeLevel(build.semantics, i)) evaluation.refused = true;
+		if (!build.standardFromCache && root == standardRoot(build) && doir.module_cache.isEnabled(build.moduleCache) && !reportedError(build))
+			cast(void) doir.module_cache.saveStandardCache(build.moduleCache, *evaluation, root, fp.string.slice(build.standardPath), fp.string.slice(build.standardText));
 	}
 	return !evaluation.refused && !engine.refused;
 }
@@ -327,6 +348,10 @@ void free(ref Build build) {
 	doir.lowering.free(build.lowering);
 	doir.emission.free(build.emission);
 	doir.semantics.free(build.semantics);
+	doir.module_cache.free(build.moduleCache);
+	fp.string.free(build.standardPath);
+	fp.string.free(build.standardText);
+	fp.dynarray.free(build.cachedStdBytes);
 	fp.dynarray.free(build.committedFiles);
 	if (build.owned) {
 		if (build.engine.store !is null) doir.query.free(build.engine);
@@ -370,14 +395,24 @@ Outcome evaluate(ref Build build) {
 	assert(subject != fp.pointer.notFound, "the file the build is for is a level");
 	// The other levels first, the lowest first; what they leave pending is not this build's, which demands what it reads of them as it goes.
 	foreach_reverse (i, root; levels) {
-		if (i == subject || doir.core.evaluation.fileOf(*evaluation, root) is null) continue; // a namespace level is evaluated with its file
+		if (i == subject) continue;
+		if (build.standardFromCache && root == standardRoot(build)) {
+			if (!loadCachedStandard(build, i)) evaluation.refused = true;
+			continue;
+		}
+		if (doir.core.evaluation.fileOf(*evaluation, root) is null) continue; // a namespace level is evaluated with its file
 		cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, false))(*evaluation, root); // `refused` says if it failed
 	}
+	levels = fp.dynarray.slice(evaluation.levels);
 	foreach_reverse (i, root; levels) {
 		if (i == subject || doir.semantics.isFrozen(build.semantics, i)) continue;
 		if (!doir.semantics.freezeLevel(build.semantics, i)) evaluation.refused = true;
+		if (!build.standardFromCache && root == standardRoot(build) && doir.module_cache.isEnabled(build.moduleCache) && !reportedError(build))
+			cast(void) doir.module_cache.saveStandardCache(build.moduleCache, *evaluation, root, fp.string.slice(build.standardPath), fp.string.slice(build.standardText));
 	}
 	evaluation.pendingAt = ecrs.registry.invalidEntity;
+	evaluation.targetSensitivity = doir.core.evaluation.TargetSensitivity.none;
+	evaluation.sensitivitySite = ecrs.registry.invalidEntity;
 	cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, true))(*evaluation, build.subject); // `refused` says if it failed
 	checkFormatImports(build);
 	immutable lowers = evaluation.program != ecrs.registry.invalidEntity && fp.dynarray.size(build.tower.levels) > build.tower.host;
@@ -689,8 +724,8 @@ private bool commitPending(ref Build build, PendingFile[] pending, ecrs.registry
 	return true;
 }
 
-// Shared setup for `open`, `openCommitted`, and `openSharedBase`; false on refusal.
-private bool setupBuild(ref Build build, const Prelude prelude, const(char)[] path, const(char)[] text, ecrs.registry.EntityId subjectFile, Role role, const(char[])[] defines, bool sharedBase) {
+// Attaches semantic/emission/comptime hooks and optional module cache to `build`; false on refusal.
+private bool configureBuildHooks(ref Build build, const Prelude prelude, size_t programBytes) {
 	auto engine = build.activeEngine;
 	if (!doir.semantics.attach(build.semantics, *engine, null)) return false;
 	build.semantics.emitContext = &build.emit;
@@ -699,7 +734,71 @@ private bool setupBuild(ref Build build, const Prelude prelude, const(char)[] pa
 	build.semantics.evaluation.builtinHook = &foldBuiltin;
 	build.semantics.evaluation.builtinContext = &build;
 	build.semantics.evaluation.comptimeHook = &runComptime;
-	build.comptime.programBytes = text.length;
+	build.comptime.programBytes = programBytes;
+	if (prelude.moduleRoot.length > 0) {
+		if (!doir.module_cache.configure(build.moduleCache, prelude.moduleRoot, prelude.projectRoot)) return false;
+		build.cacheBridge = doir.module_cache.CacheBridge(&build.moduleCache, &build.semantics.evaluation);
+		doir.module_cache.attachBridge(build.cacheBridge);
+	}
+	return true;
+}
+
+private enum standardStubText = "std : namespace = {\n\texport level : compiler.level = compiler.levels.this_file()\n}\n";
+
+private enum StandardLoad : ubyte { failed, queued, deferred }
+
+// Resolves `standard.doir` either from warm `_std/standard.bin.doir` cache (seeding a 3-line `std.level` stub for tower scanning) or by committing `stdOwnedText`; false on refusal.
+private bool resolveDeferredStandard(ref Build build, ref fp.string.String stdOwnedText, ref ecrs.registry.EntityId standardRoot) {
+	if (doir.module_cache.checkStandardCache(build.moduleCache, fp.string.slice(build.standardPath), fp.string.slice(stdOwnedText), build.semantics.evaluation.readFile, build.cachedStdBytes)) {
+		PendingFile[1] stdStub = [PendingFile(fp.string.String.init, fp.string.String.init, fp.string.slice(build.standardPath), standardStubText)];
+		ecrs.registry.EntityId[1] stubRoots;
+		if (!commitPending(build, stdStub[], stubRoots[])) return false;
+		standardRoot = stubRoots[0];
+		build.standardFromCache = true;
+		return true;
+	}
+	build.standardText = stdOwnedText;
+	stdOwnedText = fp.string.String.init;
+	PendingFile[1] stdPending = [PendingFile(fp.string.String.init, fp.string.String.init, fp.string.slice(build.standardPath), fp.string.slice(build.standardText))];
+	ecrs.registry.EntityId[1] stdRoots;
+	if (!commitPending(build, stdPending[], stdRoots[])) return false;
+	standardRoot = stdRoots[0];
+	return true;
+}
+
+// Queues `std/standard.doir`, deferring parse when the module cache can probe `_std/standard.bin.doir`.
+private StandardLoad queueOrDeferStandard(ref Build build, const Prelude prelude, ref PendingFile[4] pending, ref size_t pendingCount, ref size_t standardSlot, ref fp.string.String stdOwnedText) {
+	auto standard = fp.string.joined(prelude.directory, "std/standard.doir").get(fp.string.String.init);
+	if (standard.isNull) return StandardLoad.failed;
+	if (doir.module_cache.isEnabled(build.moduleCache)) {
+		const readStd = build.semantics.evaluation.readFile(fp.string.slice(standard));
+		if (!readStd.isNull) {
+			stdOwnedText = cast(fp.string.String) readStd.get;
+			build.standardPath = standard;
+			return StandardLoad.deferred;
+		}
+	}
+	immutable queuedStandard = queueReadFile(build, pending, pendingCount, standard);
+	if (queuedStandard.isNull) return StandardLoad.failed;
+	standardSlot = queuedStandard.get;
+	return StandardLoad.queued;
+}
+
+// Attaches an already-committed subject file to `build.semantics.evaluation` and runs its pastes; false on refusal.
+private bool attachCommittedSubject(ref Build build, ecrs.registry.EntityId subjectFile, const(char)[] path, const(char)[] text) {
+	build.subject = doir.source.rootOf(*build.activeEngine, subjectFile);
+	auto ownedSubject = fp.string.clone(text);
+	if ((ownedSubject.isNull && text.length != 0) || !fp.dynarray.pushBack(build.committedFiles, subjectFile)
+		|| !doir.core.evaluation.addFile(build.semantics.evaluation, build.subject, path, ownedSubject.isNull ? fp.string.String.init : ownedSubject.get)) {
+		if (!ownedSubject.isNull) fp.string.free(ownedSubject.get);
+		return false;
+	}
+	return doir.core.paste.pasteFiles(build.semantics.evaluation, build.subject);
+}
+
+// Shared setup for `open`, `openCommitted`, and `openSharedBase`; false on refusal.
+private bool setupBuild(ref Build build, const Prelude prelude, const(char)[] path, const(char)[] text, ecrs.registry.EntityId subjectFile, Role role, const(char[])[] defines, bool sharedBase) {
+	if (!configureBuildHooks(build, prelude, text.length)) return false;
 
 	PendingFile[4] pending;
 	size_t pendingCount = 0;
@@ -717,37 +816,69 @@ private bool setupBuild(ref Build build, const Prelude prelude, const(char)[] pa
 		if (queued.isNull) return false;
 		backendsSlot = queued.get;
 	}
-	auto standard = fp.string.joined(prelude.directory, "std/standard.doir").get(fp.string.String.init);
-	if (standard.isNull) return false;
-	immutable queuedStandard = queueReadFile(build, pending, pendingCount, standard);
-	if (queuedStandard.isNull) return false;
-	standardSlot = queuedStandard.get;
+	fp.string.String stdOwnedText;
+	scope(exit) fp.string.free(stdOwnedText);
+	immutable standardLoad = queueOrDeferStandard(build, prelude, pending, pendingCount, standardSlot, stdOwnedText);
+	if (standardLoad == StandardLoad.failed) return false;
 
 	ecrs.registry.EntityId[4] roots;
 	if (!commitPending(build, pending[0 .. pendingCount], roots[0 .. pendingCount])) return false;
 	immutable builtin = roots[0];
 	if (subjectSlot != fp.pointer.notFound) build.subject = roots[subjectSlot];
-	else if (subjectFile != ecrs.registry.invalidEntity) {
-		build.subject = doir.source.rootOf(*engine, subjectFile);
-		auto ownedSubject = fp.string.clone(text);
-		if ((ownedSubject.isNull && text.length != 0) || !fp.dynarray.pushBack(build.committedFiles, subjectFile)
-			|| !doir.core.evaluation.addFile(build.semantics.evaluation, build.subject, path, ownedSubject.isNull ? fp.string.String.init : ownedSubject.get)) {
-			if (!ownedSubject.isNull) fp.string.free(ownedSubject.get);
-			return false;
-		}
-		if (!doir.core.paste.pasteFiles(build.semantics.evaluation, build.subject)) return false;
-	}
+	else if (subjectFile != ecrs.registry.invalidEntity && !attachCommittedSubject(build, subjectFile, path, text)) return false;
 	if (!sharedBase && role == Role.program) build.semantics.evaluation.program = build.subject; // only a program's root runs (L-Entry)
 	if (defines.length && !addDefines(build, builtin, defines)) return false;
 	if (build.unreadable || hasSyntaxErrors(build)) return true;
 
+	immutable backendsRoot = backendsSlot == fp.pointer.notFound ? ecrs.registry.invalidEntity : roots[backendsSlot];
+	immutable fingerprint = computeTargetFingerprint(build, backendsRoot, defines);
+	build.moduleCache.targetFingerprint = fingerprint;
+	build.semantics.evaluation.targetFingerprint = fingerprint;
+
+	ecrs.registry.EntityId standardRoot = standardSlot == fp.pointer.notFound ? ecrs.registry.invalidEntity : roots[standardSlot];
+	if (standardLoad == StandardLoad.deferred && !resolveDeferredStandard(build, stdOwnedText, standardRoot)) return false;
+	if (hasSyntaxErrors(build)) return true;
+
 	ecrs.registry.EntityId[3] files;
 	size_t fileCount = 0;
 	if (!sharedBase) files[fileCount++] = build.subject;
-	if (backendsSlot != fp.pointer.notFound) files[fileCount++] = roots[backendsSlot];
-	immutable standardRoot = standardSlot == fp.pointer.notFound ? ecrs.registry.invalidEntity : roots[standardSlot];
+	if (backendsRoot != ecrs.registry.invalidEntity) files[fileCount++] = backendsRoot;
 	if (standardRoot != ecrs.registry.invalidEntity) files[fileCount++] = standardRoot;
 	return finishSetupTower(build, prelude, builtin, files[0 .. fileCount], standardRoot, sharedBase);
+}
+
+// Computes a deterministic target fingerprint from the builtin block, backends files (with pasted machine/OS/format sources), and `-D` defines.
+private ulong computeTargetFingerprint(ref const Build build, ecrs.registry.EntityId backendsRoot, const(char[])[] defines) {
+	ulong hash = doir.core.modules.hashText(builtinText);
+	if (backendsRoot != ecrs.registry.invalidEntity) {
+		foreach (ref file; fp.dynarray.slice(build.semantics.evaluation.files)) {
+			if (file.root == build.subject) continue;
+			hash = hashCombine(hash, doir.core.modules.hashText(fp.string.slice(file.path)));
+			hash = hashCombine(hash, doir.core.modules.hashText(fp.string.slice(file.text)));
+		}
+	} else {
+		hash = hashCombine(hash, doir.core.modules.hashText(defaultBackendText));
+	}
+	foreach (defineLine; defines)
+		hash = hashCombine(hash, doir.core.modules.hashText(defineLine));
+	return hash == 0 ? 1UL : hash;
+}
+
+private ulong hashCombine(ulong seed, ulong value) {
+	return (seed ^ (value + 0x9e3779b97f4a7c15UL + (seed << 6) + (seed >> 2)));
+}
+
+// Splices warm cached `_std/standard.bin.doir` Tier 1 onto `evalLevelIndex` without parsing or evaluating `standard.doir`.
+private bool loadCachedStandard(ref Build build, size_t evalLevelIndex) {
+	auto evaluation = &build.semantics.evaluation;
+	immutable loaded = doir.core.modules.loadModuleInterface(*evaluation, ecrs.registry.invalidEntity, fp.dynarray.slice(build.cachedStdBytes), fp.string.slice(build.standardPath), evalLevelIndex);
+	if (loaded == ecrs.registry.invalidEntity) return false;
+	evaluation.levels[evalLevelIndex] = loaded;
+	if (build.tower.standard < fp.dynarray.size(build.tower.levels))
+		build.tower.levels[build.tower.standard].root = loaded;
+	if (!doir.semantics.freezeLevel(build.semantics, evalLevelIndex)) return false;
+	++build.moduleCache.stdCacheHits;
+	return true;
 }
 
 // Scans and finishes the tower, adding the default backend if needed, binds its sites, and adds evaluation levels; false on refusal.
@@ -2189,4 +2320,130 @@ version(unittest) {
 	assert(fp.string.contains(cast(const(char)[]) dynBytes, "/lib64/ld-linux-x86-64.so.2"), "dynamic ELF64 embeds interpreter path");
 	assert(fp.string.contains(cast(const(char)[]) dynBytes, "libc.so.6"), "dynamic ELF64 records libc.so.6 DT_NEEDED");
 	assert(fp.string.contains(cast(const(char)[]) dynBytes, "exit"), "dynamic ELF64 records imported exit symbol");
+}
+
+@system unittest { // Phase 11 Slice 4: --module-root mirrored cache, warm std cache hit, and early cutoff on private body edits
+	enum baseDir = "bin/phase11_slice4_test";
+	enum cacheDir = "bin/phase11_slice4_test/cache";
+	enum srcDir = "bin/phase11_slice4_test/src";
+	cast(void) fp.io.directory.createDirectory(baseDir);
+	cast(void) fp.io.directory.createDirectory(srcDir);
+	enum leafPath = srcDir ~ "/leaf.doir";
+	enum midPath = srcDir ~ "/mid.doir";
+	enum appPath = srcDir ~ "/app.doir";
+	cast(void) fp.io.removeFile(cacheDir ~ "/_std/standard.bin.doir");
+	cast(void) fp.io.removeFile(cacheDir ~ "/leaf.bin.doir");
+	cast(void) fp.io.removeFile(cacheDir ~ "/mid.bin.doir");
+	scope(exit) {
+		cast(void) fp.io.removeFile(leafPath);
+		cast(void) fp.io.removeFile(midPath);
+		cast(void) fp.io.removeFile(appPath);
+		cast(void) fp.io.removeFile(cacheDir ~ "/_std/standard.bin.doir");
+		cast(void) fp.io.removeFile(cacheDir ~ "/leaf.bin.doir");
+		cast(void) fp.io.removeFile(cacheDir ~ "/mid.bin.doir");
+	}
+
+	enum leafV1 = "export tag : std.numbers.u64 = 7\n"
+		~ "export compute : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
+		~ "\tc : std.numbers.u64 = 10\n"
+		~ "\tr : std.numbers.u64 = std.integer.add(x, c)\n"
+		~ "\t_ : _ = std.return(r)\n"
+		~ "}\n";
+	enum leafV2BodyOnly = "export tag : std.numbers.u64 = 7\n"
+		~ "export compute : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
+		~ "\t// body edit only: exported interface stays identical\n"
+		~ "\tc : std.numbers.u64 = 25\n"
+		~ "\tr : std.numbers.u64 = std.integer.add(x, c)\n"
+		~ "\t_ : _ = std.return(r)\n"
+		~ "}\n";
+	enum leafV3Interface = "export tag : std.numbers.u64 = 9\n"
+		~ "export compute : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
+		~ "\tc : std.numbers.u64 = 25\n"
+		~ "\tr : std.numbers.u64 = std.integer.add(x, c)\n"
+		~ "\t_ : _ = std.return(r)\n"
+		~ "}\n";
+	enum midSrc = "leaf : namespace = {\n\tp : std.c_string = \"leaf.doir\"\n\t_ : _ = std.import(p)\n}\n"
+		~ "export combine : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
+		~ "\ta : std.numbers.u64 = leaf.compute(x)\n"
+		~ "\tr : std.numbers.u64 = std.integer.add(a, leaf.tag)\n"
+		~ "\t_ : _ = std.return(r)\n"
+		~ "}\n";
+	enum appSrc = "mid : namespace = {\n\tp : std.c_string = \"mid.doir\"\n\t_ : _ = std.import(p)\n}\n"
+		~ "in_val : std.numbers.u64 = 3\n"
+		~ "export answer : std.numbers.u64 = mid.combine(in_val)\n";
+
+	assert(fp.io.writeFile(leafPath, leafV1), "writes leaf v1");
+	assert(fp.io.writeFile(midPath, midSrc), "writes mid");
+	assert(fp.io.writeFile(appPath, appSrc), "writes app");
+
+	// 1. Omitted moduleRoot performs zero cache writes.
+	{
+		Build plain;
+		scope(exit) free(plain);
+		assert(open(plain, Prelude.init, appPath, appSrc, Role.library), "opens plain build");
+		assert(evaluate(plain) == Outcome.built, "evaluates plain build");
+		const noCache = fp.io.readFile(cacheDir ~ "/leaf.bin.doir");
+		assert(noCache.isNull, "no cache written without moduleRoot");
+	}
+
+	immutable cachedPrelude = Prelude("", cacheDir, srcDir);
+
+	// 2. Cold build populates `_std/standard.bin.doir`, `leaf.bin.doir`, and `mid.bin.doir`.
+	{
+		Build cold;
+		scope(exit) free(cold);
+		assert(open(cold, cachedPrelude, appPath, appSrc, Role.library), "opens cold cached build");
+		assert(evaluate(cold) == Outcome.built, "evaluates cold cached build");
+		assert(cold.moduleCache.stdCacheMisses == 1, "cold build misses std cache once");
+		assert(cold.moduleCache.stdCacheHits == 0, "cold build has 0 std cache hits");
+		assert(cold.moduleCache.cacheMisses == 2, "cold build compiles both leaf and mid");
+		assert(cold.moduleCache.cacheHits == 0, "cold build has 0 module cache hits");
+	}
+
+	// 3. Warm build hits `_std/standard.bin.doir` and both cached modules without recompiling.
+	{
+		Build warm;
+		scope(exit) free(warm);
+		assert(open(warm, cachedPrelude, appPath, appSrc, Role.library), "opens warm cached build");
+		assert(evaluate(warm) == Outcome.built, "evaluates warm cached build");
+		assert(warm.moduleCache.stdCacheHits == 1, "warm build hits std cache");
+		assert(warm.moduleCache.stdCacheMisses == 0, "warm build does not recompile std");
+		assert(warm.moduleCache.cacheHits == 2, "warm build hits both leaf and mid");
+		assert(warm.moduleCache.cacheMisses == 0, "warm build has 0 module cache misses");
+		const answerEnt = ecrs.context.getComponent!(doir.core.components.ast.Block)(warm.store, warm.subject).related[2];
+		const foldedValue = doir.core.folding.valueOf(warm.semantics.evaluation, answerEnt);
+		assert(!foldedValue.isNull, "warm build folded answer");
+		assert(foldedValue.get.bits == 20, "warm build folds 3 + 10 + 7 == 20");
+	}
+
+	// 4. Early cutoff: private body edit in leaf recompiles only leaf, reusing mid's cached `.bin.doir`!
+	assert(fp.io.writeFile(leafPath, leafV2BodyOnly), "writes leaf v2 body edit");
+	{
+		Build cutoff;
+		scope(exit) free(cutoff);
+		assert(open(cutoff, cachedPrelude, appPath, appSrc, Role.library), "opens early-cutoff build");
+		assert(evaluate(cutoff) == Outcome.built, "evaluates early-cutoff build");
+		assert(cutoff.moduleCache.stdCacheHits == 1, "early-cutoff build still hits std cache");
+		assert(cutoff.moduleCache.cacheMisses == 1, "early-cutoff recompiles only leaf");
+		assert(cutoff.moduleCache.cacheHits == 1, "early-cutoff reuses mid from cache without recompiling");
+		const answerEnt = ecrs.context.getComponent!(doir.core.components.ast.Block)(cutoff.store, cutoff.subject).related[2];
+		const foldedValue = doir.core.folding.valueOf(cutoff.semantics.evaluation, answerEnt);
+		assert(!foldedValue.isNull, "early-cutoff build folded answer");
+		assert(foldedValue.get.bits == 35, "early-cutoff build folds updated body 3 + 25 + 7 == 35");
+	}
+
+	// 5. Exported interface edit in leaf invalidates both leaf and downstream mid.
+	assert(fp.io.writeFile(leafPath, leafV3Interface), "writes leaf v3 interface edit");
+	{
+		Build invalid;
+		scope(exit) free(invalid);
+		assert(open(invalid, cachedPrelude, appPath, appSrc, Role.library), "opens interface-change build");
+		assert(evaluate(invalid) == Outcome.built, "evaluates interface-change build");
+		assert(invalid.moduleCache.cacheMisses == 2, "exported constant change invalidates both leaf and mid");
+		assert(invalid.moduleCache.cacheHits == 0, "downstream mid misses cache when leaf interfaceHash changes");
+		const answerEnt = ecrs.context.getComponent!(doir.core.components.ast.Block)(invalid.store, invalid.subject).related[2];
+		const foldedValue = doir.core.folding.valueOf(invalid.semantics.evaluation, answerEnt);
+		assert(!foldedValue.isNull, "interface-change build folded answer");
+		assert(foldedValue.get.bits == 37, "interface-change build folds 3 + 25 + 9 == 37");
+	}
 }

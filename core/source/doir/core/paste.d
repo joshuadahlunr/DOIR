@@ -152,7 +152,7 @@ private ecrs.registry.EntityId pasteOne(ref doir.core.evaluation.Evaluation eval
 		return ecrs.registry.invalidEntity;
 	}
 	scope(exit) fp.string.free(full);
-	auto text = evaluation.readFile(fp.string.slice(full));
+	auto text = doir.core.evaluation.readSourceFile(evaluation, fp.string.slice(full));
 	if (text.isNull) {
 		cast(void) doir.core.evaluation.report(evaluation, paste, diagnose.Kind.error, "I-Paste: the file this paste names cannot be read", readHint); // a refusal sets `refused`
 		return ecrs.registry.invalidEntity;

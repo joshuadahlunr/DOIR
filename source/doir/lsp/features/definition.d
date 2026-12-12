@@ -28,11 +28,17 @@ package(doir) void definition(ref doir.lsp.session.Session session, bc.json.Valu
 	immutable found = doir.lsp.store.declarationAt(session, opened.file, doir.lsp.session.offsetAt(session, parameters["position"], text)).declaration;
 	bc.json.Document doc;
 	auto response = doir.lsp.session.response(doc, id);
-	if (found.entity == ecrs.registry.invalidEntity) bc.json.set(response, "result", null);
+	if (found.entity == ecrs.registry.invalidEntity || found.binaryOnly) bc.json.set(response, "result", null);
 	else {
-		auto location = bc.json.setObject(response, "result");
-		bc.json.set(location, "uri", fp.string.slice(opened.uri));
-		doir.lsp.session.range(session, bc.json.setObject(location, "range"), text, found.start, found.end);
+		immutable targetFile = found.file == ecrs.registry.invalidEntity ? opened.file : found.file;
+		const targetUri = doir.lsp.session.uriOf(session, targetFile);
+		if (targetUri.length == 0) bc.json.set(response, "result", null);
+		else {
+			const targetText = doir.source.textOf(*session.engine, targetFile);
+			auto location = bc.json.setObject(response, "result");
+			bc.json.set(location, "uri", targetUri);
+			doir.lsp.session.range(session, bc.json.setObject(location, "range"), targetText, found.start, found.end);
+		}
 	}
 	doir.lsp.session.send(session, doc);
 }

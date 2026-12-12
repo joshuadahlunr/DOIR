@@ -1000,6 +1000,8 @@ doir.lowering.Lowered emitProgram(ref doir.query.QueryEngine engine, ref EmitSta
 /// assert(runZeroArgBody(state, evaluation, empty, empty, empty) == doir.lowering.Lowered.failed);
 /// ---
 doir.lowering.Lowered runZeroArgBody(ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId bodyEntity, ecrs.registry.EntityId target) {
+	if (!doir.core.evaluation.ensureBodyHydrated(evaluation, bodyEntity))
+		return doir.lowering.Lowered.failed;
 	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, bodyEntity))
 		return failEmit(evaluation, site, "L-Lower: emitter body has no block to run", "give the target hook a body");
 	BodyRunner runner;
@@ -1532,6 +1534,8 @@ private doir.lowering.Lowered emitPrimitiveStatement(ref ActiveFunction active, 
 		}
 	}
 	immutable bodyEntity = path.length != 0 ? findTargetStd(evaluation, active.key.target, path) : callee;
+	if (bodyEntity != ecrs.registry.invalidEntity && !doir.core.evaluation.ensureBodyHydrated(evaluation, bodyEntity))
+		return doir.lowering.Lowered.failed;
 	if (bodyEntity == ecrs.registry.invalidEntity || !ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, bodyEntity)) {
 		doir.core.evaluation.pending(evaluation, sourceSite(evaluation, statement), "the host target gives this callee no body to lower it with yet");
 		return doir.lowering.Lowered.pending;
@@ -1910,7 +1914,7 @@ private doir.lowering.Lowered executeMachineCall(ref BodyRunner runner, ecrs.reg
 	auto store = evaluation.store;
 	char[128] builtinBuf;
 	const builtin = doir.core.profile.builtinPath(*evaluation, callee, builtinBuf);
-	immutable shouldFold = builtin.length != 0 || !ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, callee)
+	immutable shouldFold = builtin.length != 0 || !doir.core.evaluation.hasBody(*store, callee)
 		|| (doir.core.folding.calleeFlags(*evaluation, line) & doir.core.components.ast.Flags.NeverComptime) == 0;
 	if (shouldFold) {
 		doir.core.components.semantics.Comptime foldedValue;
@@ -1930,7 +1934,8 @@ private doir.lowering.Lowered executeMachineCall(ref BodyRunner runner, ecrs.reg
 			case doir.core.folding.Folding.notACall, doir.core.folding.Folding.failed:
 				return doir.lowering.Lowered.failed;
 			case doir.core.folding.Folding.pending:
-				if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, callee)) return doir.lowering.Lowered.pending;
+				if (!doir.core.evaluation.hasBody(*store, callee)) return doir.lowering.Lowered.pending;
+				if (!doir.core.evaluation.ensureBodyHydrated(*evaluation, callee)) return doir.lowering.Lowered.failed;
 				evaluation.pendingAt = ecrs.registry.invalidEntity;
 				break;
 		}

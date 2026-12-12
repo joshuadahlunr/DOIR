@@ -19,6 +19,7 @@ static import doir.core.components.semantics;
 static import doir.core.components.source;
 static import doir.core.evaluation;
 static import doir.core.folding;
+static import doir.core.imports;
 static import doir.core.limits;
 static import doir.core.locations;
 static import doir.core.positions;
@@ -74,6 +75,7 @@ static immutable string[7] modifierNamesOf = ["always_comptime", "never_comptime
 /// Returns: False if an allocation was refused.
 /// Examples:
 /// ---
+/// static import doir.build;
 /// static import doir.core.components.ast;
 /// static import fp.string;
 /// fp.string.String names;
@@ -91,6 +93,44 @@ bool appendModifiers(uint flags, ref fp.string.String out_) {
 	return !first || fp.string.append(out_, "none");
 }
 
+/// Ensures `workspace`'s shared semantic base (`compiler.doir`, default backends, `std`) is opened once on `engine`.
+///
+/// Params:
+///   workspace = Shared semantic workspace.
+///   engine = Session query engine.
+///   strings = Session interned string table.
+///   prelude = Prelude directory and optional `--module-root`.
+///
+/// Returns: True if the shared base is ready (even when prelude files are missing), false on allocation refusal.
+/// Examples:
+/// ---
+/// static import doir.build;
+/// static import doir.core.strings;
+/// static import doir.query;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// engine.strings = &strings;
+/// Workspace workspace;
+/// scope(exit) free(workspace);
+/// assert(ensureSharedBase(workspace, engine, strings, doir.build.Prelude.init));
+/// ---
+bool ensureSharedBase(ref Workspace workspace, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const doir.build.Prelude prelude) {
+	if (workspace.opened) return true;
+	if (!doir.build.openSharedBase(workspace.base, engine, strings, prelude)) {
+		doir.build.free(workspace.base);
+		workspace.base = doir.build.Build.init;
+		return false;
+	}
+	workspace.opened = true;
+	return true;
+}
+
+// wrapper: single-file shorthand over `describeCrossFile`
 /// Builds `text` as the program at `path`, with `standard.doir` and `reference/` from `prelude`, and appends to `out_` what the build says of the declaration starting at byte `start`: its type, a type's modifiers at the line holding byte `at`, and its comptime value.
 /// Appends nothing if the build cannot find the declaration.
 ///
@@ -101,23 +141,93 @@ bool appendModifiers(uint flags, ref fp.string.String out_) {
 ///   start = Where the declaration starts.
 ///   at = The byte hovered, whose line's comptime state a type's modifiers are read at.
 ///   out_ = Where the Markdown goes.
+///   readHook = Optional stateful file reader hook (e.g. open-document shadowing).
+///   readContext = Borrowed context forwarded to `readHook`.
 ///
 /// Returns: False if an allocation was refused.
 /// Examples:
 /// ---
+/// static import doir.build;
 /// static import fp.string;
 /// fp.string.String described;
 /// scope(exit) fp.string.free(described);
 /// assert(describe(doir.build.Prelude.init, "t.doir", "x : T = 1\n", 0, 0, described));
 /// ---
-bool describe(const doir.build.Prelude prelude, const(char)[] path, const(char)[] text, size_t start, size_t at, ref fp.string.String out_) {
+bool describe(const doir.build.Prelude prelude, const(char)[] path, const(char)[] text, size_t start, size_t at, ref fp.string.String out_, doir.core.evaluation.ReadFileHook readHook = null, void* readContext = null) {
+	return describeCrossFile(prelude, path, text, path, start, at, out_, readHook, readContext);
+}
+
+/// Builds `importerText` at `importerPath` (with optional `readHook` open-document shadowing) and appends to `out_` what the compiler says of the declaration at byte `targetStart` in `targetPath` (or named `targetSymbol` when loaded from a span-free `.bin.doir` cache).
+///
+/// Params:
+///   prelude = Where `standard.doir`, `reference/`, and optional `--module-root` are.
+///   importerPath = Path of the document where hover was invoked.
+///   importerText = Live text of `importerPath`.
+///   targetPath = Path of the file declaring the hovered symbol.
+///   targetStart = Starting byte offset of the target declaration inside `targetPath`.
+///   at = Hovered byte offset inside `importerPath` (for position-sensitive modifier reads).
+///   out_ = Markdown output buffer.
+///   readHook = Optional stateful file reader hook for open-document shadowing.
+///   readContext = Borrowed context forwarded to `readHook`.
+///   targetSymbol = Optional dotted symbol path inside `targetPath` used when `targetPath` was loaded from a span-free `.bin.doir` cache.
+///
+/// Returns: False if an allocation was refused.
+/// Examples:
+/// ---
+/// static import doir.build;
+/// static import fp.string;
+/// fp.string.String described;
+/// scope(exit) fp.string.free(described);
+/// assert(describeCrossFile(doir.build.Prelude.init, "t.doir", "x : T = 1\n", "t.doir", 0, 0, described));
+/// ---
+bool describeCrossFile(const doir.build.Prelude prelude, const(char)[] importerPath, const(char)[] importerText, const(char)[] targetPath, size_t targetStart, size_t at, ref fp.string.String out_, doir.core.evaluation.ReadFileHook readHook = null, void* readContext = null, const(char)[] targetSymbol = null) {
 	doir.build.Build build;
 	scope(exit) doir.build.free(build);
-	if (!doir.build.open(build, prelude, path, text, doir.build.Role.program)) return false;
+	if (!doir.build.open(build, prelude, importerPath, importerText, doir.build.Role.program)) return false;
+	build.semantics.evaluation.readFileHook = readHook;
+	build.semantics.evaluation.readFileContext = readContext;
 	if (doir.build.evaluate(build) == doir.build.Outcome.refused) return false;
-	immutable declaration = startingAt(build.store, build.subject, build.subject, start);
+	immutable targetRoot = findEvaluatedRoot(build, importerPath, targetPath);
+	if (targetRoot == ecrs.registry.invalidEntity) return true;
+	auto declaration = startingAt(build.store, targetRoot, targetRoot, targetStart);
+	if (declaration == ecrs.registry.invalidEntity && targetSymbol.length > 0)
+		declaration = findByDottedPath(build.store, build.strings, targetRoot, targetSymbol);
 	if (declaration == ecrs.registry.invalidEntity) return true;
-	return appendFromEvaluation(build.semantics.evaluation, build.store, build.strings, build.subject, declaration, at, out_);
+	immutable modRoot = targetRoot == build.subject ? build.subject : targetRoot;
+	immutable modAt = targetRoot == build.subject ? at : targetStart;
+	return appendFromEvaluation(build.semantics.evaluation, build.store, build.strings, modRoot, declaration, modAt, out_);
+}
+
+/// Appends evaluated type, modifiers, and folded comptime value for a loaded `.bin.doir` Tier 1 `entity` inside `workspace`.
+///
+/// Params:
+///   workspace = Shared semantic workspace holding the loaded `.bin.doir` module.
+///   store = Context owning `entity`.
+///   strings = Interned string table for `store`.
+///   entity = Loaded `.bin.doir` declaration entity.
+///   out_ = Markdown output buffer.
+///
+/// Returns: False on allocation refusal.
+/// Examples:
+/// ---
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// static import fp.string;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// Workspace workspace;
+/// fp.string.String out_;
+/// scope(exit) fp.string.free(out_);
+/// assert(describeBinaryEntity(workspace, store, strings, ecrs.registry.invalidEntity, out_));
+/// ---
+bool describeBinaryEntity(ref Workspace workspace, ref ecrs.context.Context store, ref const doir.core.strings.Strings strings, ecrs.registry.EntityId entity, ref fp.string.String out_) {
+	if (!workspace.opened || entity == ecrs.registry.invalidEntity) return true;
+	immutable unwrapped = doir.core.types.through(store, entity);
+	const target = ecrs.context.hasComponent!(doir.core.components.ast.TypeOf)(store, entity) ? entity : unwrapped;
+	return appendFromEvaluation(workspace.base.semantics.evaluation, store, strings, ecrs.registry.invalidEntity, target, 0, out_);
 }
 
 /// Evaluates `file` incrementally inside `engine`'s shared store through `workspace` and appends to `out_` what the compiler says of `declaration` at byte `at`: its type, a type's modifiers at that line, and its comptime value (`roadmap.md` Phase 7b, 7e).
@@ -133,10 +243,13 @@ bool describe(const doir.build.Prelude prelude, const(char)[] path, const(char)[
 ///   start = Where `declaration` starts in `file`, used only on standalone fallback.
 ///   at = The byte hovered, whose line's comptime state a type's modifiers are read at.
 ///   out_ = Where the Markdown goes.
+///   readHook = Optional stateful file reader hook for open-document shadowing.
+///   readContext = Borrowed context forwarded to `readHook`.
 ///
 /// Returns: False if an allocation was refused.
 /// Examples:
 /// ---
+/// static import doir.build;
 /// static import doir.core.components.ast;
 /// static import doir.core.strings;
 /// static import doir.query;
@@ -160,7 +273,7 @@ bool describe(const doir.build.Prelude prelude, const(char)[] path, const(char)[
 /// assert(describeIn(workspace, engine, strings, doir.build.Prelude.init, file, decl, 0, 0, described));
 /// assert(fp.string.contains(fp.string.slice(described), "value: `5`"));
 /// ---
-bool describeIn(ref Workspace workspace, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const doir.build.Prelude prelude, ecrs.registry.EntityId file, ecrs.registry.EntityId declaration, size_t start, size_t at, ref fp.string.String out_) {
+bool describeIn(ref Workspace workspace, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const doir.build.Prelude prelude, ecrs.registry.EntityId file, ecrs.registry.EntityId declaration, size_t start, size_t at, ref fp.string.String out_, doir.core.evaluation.ReadFileHook readHook = null, void* readContext = null) {
 	immutable root = doir.source.rootOf(engine, file);
 	if (root == ecrs.registry.invalidEntity) return true;
 	const text = doir.source.textOf(engine, file);
@@ -170,16 +283,9 @@ bool describeIn(ref Workspace workspace, ref doir.query.QueryEngine engine, ref 
 		scope(exit) if (!whole.isNull) fp.string.free(whole.get);
 		const source = ecrs.context.findComponent!(doir.components.source.SourceFile)(*engine.store, file);
 		const path = source is null ? "document.doir" : doir.core.strings.text(strings, source.path);
-		return describe(prelude, path, whole.isNull ? null : fp.string.slice(whole.get), start, at, out_);
+		return describe(prelude, path, whole.isNull ? null : fp.string.slice(whole.get), start, at, out_, readHook, readContext);
 	}
-	if (!workspace.opened) {
-		if (!doir.build.openSharedBase(workspace.base, engine, strings, prelude)) {
-			doir.build.free(workspace.base);
-			workspace.base = doir.build.Build.init;
-			return false;
-		}
-		workspace.opened = true;
-	}
+	if (!ensureSharedBase(workspace, engine, strings, prelude)) return false;
 	if (workspace.base.unreadable || workspace.base.tower.failed) return true;
 	workspace.base.comptime.programBytes = fp.rope.size(text);
 	if (!doir.build.evaluateDocument(workspace.base, root)) return false;
@@ -188,6 +294,56 @@ bool describeIn(ref Workspace workspace, ref doir.query.QueryEngine engine, ref 
 
 
 // --- helpers -----------------------------------------------------------------
+
+private bool pathMatchesNormalized(const(char)[] rawPath, const(char)[] targetPath, const(char)[] wanted) {
+	if (rawPath == wanted || rawPath == targetPath) return true;
+	const fileNormOpt = doir.core.imports.normalizePath("", rawPath);
+	if (fileNormOpt.isNull) return false;
+	auto fileNorm = cast(fp.string.String) fileNormOpt.get;
+	immutable matches = fp.string.slice(fileNorm) == wanted;
+	fp.string.free(fileNorm);
+	return matches;
+}
+
+private ecrs.registry.EntityId findEvaluatedRoot(ref const doir.build.Build build, const(char)[] importerPath, const(char)[] targetPath) {
+	if (targetPath.length == 0 || targetPath == importerPath) return build.subject;
+	const normOpt = doir.core.imports.normalizePath("", targetPath);
+	if (normOpt.isNull) return ecrs.registry.invalidEntity;
+	auto normalized = cast(fp.string.String) normOpt.get;
+	scope(exit) fp.string.free(normalized);
+	const wanted = fp.string.slice(normalized);
+	foreach (ref file; fp.dynarray.slice(build.semantics.evaluation.files))
+		if (pathMatchesNormalized(fp.string.slice(file.path), targetPath, wanted)) return file.root;
+	foreach (ref imported; fp.dynarray.slice(build.semantics.evaluation.imports))
+		if (pathMatchesNormalized(fp.string.slice(imported.path), targetPath, wanted)) return imported.root;
+	return ecrs.registry.invalidEntity;
+}
+
+// Walks `Block` children from `root` along a dotted `symbolPath` (used for span-free cached `.bin.doir` roots).
+private ecrs.registry.EntityId findByDottedPath(ref const ecrs.context.Context store, ref const doir.core.strings.Strings strings, ecrs.registry.EntityId root, const(char)[] symbolPath) {
+	ecrs.registry.EntityId current = root;
+	const(char)[] rest = symbolPath;
+	while (rest.length > 0 && current != ecrs.registry.invalidEntity) {
+		immutable dot = fp.string.find(rest, '.');
+		const segment = dot == fp.pointer.notFound ? rest : rest[0 .. dot];
+		rest = dot == fp.pointer.notFound ? null : rest[dot + 1 .. $];
+		ecrs.registry.EntityId blockEntity = current;
+		if (const alias_ = ecrs.context.findComponent!(doir.core.components.ast.Alias)(store, blockEntity))
+			if (alias_.target != ecrs.registry.invalidEntity) blockEntity = alias_.target;
+		const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(store, blockEntity);
+		if (block is null) return ecrs.registry.invalidEntity;
+		ecrs.registry.EntityId matched = ecrs.registry.invalidEntity;
+		foreach (child; fp.dynarray.slice(block.related)) {
+			const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(store, child);
+			if (named !is null && doir.core.strings.text(strings, named.value) == segment) {
+				matched = child;
+				break;
+			}
+		}
+		current = matched;
+	}
+	return current;
+}
 
 // Appends evaluated type, modifiers at `at`, and comptime integer value of `declaration` to `out_`; false on refusal.
 private bool appendFromEvaluation(ref doir.core.evaluation.Evaluation evaluation, ref ecrs.context.Context store, ref const doir.core.strings.Strings strings, ecrs.registry.EntityId root, ecrs.registry.EntityId declaration, size_t at, ref fp.string.String out_) {
@@ -198,7 +354,8 @@ private bool appendFromEvaluation(ref doir.core.evaluation.Evaluation evaluation
 	// A binding of `type` stands for the type it names, whose modifiers are those set above the hovered line.
 	immutable named = doir.core.types.through(store, declaration);
 	if (type == doir.core.resolution.builtinNamed(evaluation, "type") && doir.core.types.shapeOf(store, named) != doir.core.types.Shape.none) {
-		immutable flags = doir.core.types.flagsAt(evaluation, named, positionAt(store, root, at));
+		immutable pos = root == ecrs.registry.invalidEntity ? doir.core.positions.end : positionAt(store, root, at);
+		immutable flags = doir.core.types.flagsAt(evaluation, named, pos);
 		if (!fp.string.append(out_, "\n\nmodifiers here: ") || !appendModifiers(flags, out_)) return false;
 	}
 	const folded = doir.core.folding.valueOf(evaluation, declaration);
@@ -222,7 +379,7 @@ private bool needsStandaloneBuild(ref const ecrs.context.Context store, ref cons
 		const call = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(store, entity);
 		if (call is null) continue;
 		const callee = doir.core.strings.text(strings, call.name);
-		if (callee == "compiler.paste_file" || fp.string.startsWith(callee, "compiler.levels.")) return true;
+		if (callee == "compiler.paste_file" || callee == "std.import" || fp.string.startsWith(callee, "compiler.levels.")) return true;
 	}
 	return false;
 }

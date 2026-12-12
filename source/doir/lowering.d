@@ -1274,7 +1274,10 @@ private Lowered failed(ref doir.core.evaluation.Evaluation evaluation, ecrs.regi
 // The body a call of `callee` inlines on the host: its own, or the backend's definition of a std prototype; invalid if neither has one.
 private ecrs.registry.EntityId definitionOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee, ecrs.registry.EntityId host) {
 	auto store = evaluation.store;
-	if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, callee)) return callee;
+	if (doir.core.evaluation.hasBody(*store, callee)) {
+		if (!doir.core.evaluation.ensureBodyHydrated(evaluation, callee)) return ecrs.registry.invalidEntity;
+		return callee;
+	}
 	char[256] buffer;
 	const path = doir.core.folding.stdPath(evaluation, callee, buffer);
 	if (path.length == 0) return ecrs.registry.invalidEntity;

@@ -242,6 +242,9 @@ void unfreeze(ref Semantics semantics, ecrs.registry.EntityId root) {
 		if (reached == before) break;
 	}
 	semantics.frozen &= ~reached;
+	foreach (levelIndex; 0 .. count)
+		if ((reached & (1UL << levelIndex)) != 0)
+			cast(void) ecrs.context.removeComponent!(doir.core.components.effects.FrozenRoot)(*semantics.engine.store, semantics.evaluation.levels[levelIndex]);
 	assert(!isFrozen(semantics, edited), "the edited level stays frozen");
 }
 

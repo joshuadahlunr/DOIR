@@ -1,0 +1,27 @@
+// Multi-file `std.import` execution on Mizu (`I-Import`, `I-Export`, `I-ExportNS`, `R-Order`): uses an exported constant before the import line, calls an exported function that invokes a private helper, queries an exported struct type, and calls into an exported namespace.
+// expect: u64 = 17
+// expect: u64 = 42
+// expect: u64 = 128
+// expect: u64 = 3
+five_c : std.numbers.u64 = 5
+five : std.numbers.u64 = std.comptime_to_runtime(five_c)
+seventeen : std.numbers.u64 = scale_and_bump(five)
+_ : _ = mizu.debug_print(seventeen)
+
+twenty_five_c : std.numbers.u64 = 25
+twenty_five : std.numbers.u64 = std.comptime_to_runtime(twenty_five_c)
+forty_two : std.numbers.u64 = math_ns.sum_two(seventeen, twenty_five)
+_ : _ = mizu.debug_print(forty_two)
+
+pair_bits_c : std.pointer_sized = std.types.size_bits(pair)
+pair_bits_u64_c : std.numbers.u64 = std.numbers.widen(pair_bits_c)
+pair_bits : std.numbers.u64 = std.comptime_to_runtime(pair_bits_u64_c)
+_ : _ = mizu.debug_print(pair_bits)
+
+factor_rt : std.numbers.u64 = std.comptime_to_runtime(factor)
+_ : _ = mizu.debug_print(factor_rt)
+
+lib_path : std.c_string = "support/math_lib.doir"
+_ : _ = std.import(lib_path)
+
+_ : _ = std.halt()

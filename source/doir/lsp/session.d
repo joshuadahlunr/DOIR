@@ -3,6 +3,8 @@ module doir.lsp.session;
 
 static import bc.json;
 static import bc.jsonrpc;
+static import doir.components.source;
+static import doir.core.imports;
 static import doir.core.strings;
 static import doir.format;
 static import doir.lsp.positions;
@@ -15,6 +17,7 @@ static import fp.dynarray;
 static import fp.io;
 static import fp.rope;
 static import fp.string;
+static import std.typecons;
 
 @nogc nothrow:
 
@@ -30,6 +33,21 @@ package(doir) struct Opened {
 	bool stale; /// Changed since its diagnostics were last published.
 }
 
+/// A background imported `.doir` file loaded from disk into the server's store for cross-file navigation.
+package(doir) struct ImportedFile {
+	fp.string.String path; /// Normalized canonical file path; owned.
+	fp.string.String uri; /// Synthesized `file://` URI for LSP locations; owned.
+	ecrs.registry.EntityId file = ecrs.registry.invalidEntity; /// `SourceFile` entity in `Session.engine`.
+	ulong textHash = 0; /// Content hash last committed from disk so edits on disk refresh automatically.
+}
+
+/// A source-less `.bin.doir` Tier 1 interface cached in the session for cross-file hover.
+package(doir) struct LoadedBinary {
+	fp.string.String path; /// Normalized canonical `.bin.doir` path; owned.
+	ecrs.registry.EntityId root = ecrs.registry.invalidEntity; /// Loaded Tier 1 module root entity in `Session.workspace`.
+	ulong rawHash = 0; /// Byte hash of the `.bin.doir` file when loaded.
+}
+
 /// The server's state between messages.
 package(doir) struct Session {
 	doir.query.QueryEngine* engine; ///
@@ -38,10 +56,13 @@ package(doir) struct Session {
 	doir.lsp.positions.Encoding encoding = doir.lsp.positions.Encoding.utf16; ///
 	doir.lsp.positions.LineCache lines; /// Reset before each message, since an edit may free the text it describes.
 	fp.dynarray.DynamicArray!Opened opened; /// An fp dynarray.
+	fp.dynarray.DynamicArray!ImportedFile imported; /// Background imported `.doir` files read from disk; owned.
+	fp.dynarray.DynamicArray!LoadedBinary binaries; /// Source-less `.bin.doir` Tier 1 roots loaded on demand; owned.
 	bool initialized; /// True after `initialize` has been handled.
 	bool shutdown; /// True after `shutdown` has been handled.
 	doir.format.Options format; /// From the client's `doir.format` settings.
 	const(char)[] prelude; /// Where `standard.doir` and `reference/` are, for the builds hover makes (`doir.lsp.semantics`), borrowed; null for none.
+	const(char)[] moduleRoot; /// Optional `--module-root` directory for mirrored `.bin.doir` caches, borrowed; null for none.
 	doir.lsp.semantics.Workspace* workspace; /// Shared incremental semantic workspace over `engine`, borrowed; null for standalone builds.
 	/// A lookup for the current message met a refused allocation, so its result may be incomplete; `send` answers an internal error instead.
 	/// Cleared before each message with the engine's `refused`.
@@ -160,6 +181,104 @@ package(doir) void respondError(ref Session session, bc.json.Value id, long code
 
 // --- documents ---------------------------------------------------------------
 
+/// Releases background imported `.doir` files and loaded `.bin.doir` records owned by `session`.
+///
+/// Params:
+///   session = LSP session being torn down.
+///
+/// Examples:
+/// ---
+/// Session session;
+/// freeImported(session);
+/// assert(session.imported.isNull);
+/// ---
+package(doir) void freeImported(ref Session session) {
+	foreach (ref item; fp.dynarray.slice(session.imported)) {
+		fp.string.free(item.path);
+		fp.string.free(item.uri);
+	}
+	fp.dynarray.free(session.imported);
+	foreach (ref item; fp.dynarray.slice(session.binaries))
+		fp.string.free(item.path);
+	fp.dynarray.free(session.binaries);
+}
+
+/// Finds an open document whose normalized `SourceFile.path` matches `path`, or null if not currently open.
+///
+/// Examples:
+/// ---
+/// Fixture fixture;
+/// assert(open(fixture, ""));
+/// scope(exit) free(fixture);
+/// assert(findOpenByPath(fixture.session, "/t.doir") !is null);
+/// assert(findOpenByPath(fixture.session, "/missing.doir") is null);
+/// ---
+package(doir) Opened* findOpenByPath(ref Session session, const(char)[] path) {
+	const normOpt = doir.core.imports.normalizePath("", path);
+	if (normOpt.isNull) return null;
+	auto normalized = cast(fp.string.String) normOpt.get;
+	scope(exit) fp.string.free(normalized);
+	const wanted = fp.string.slice(normalized);
+	foreach (ref item; fp.dynarray.slice(session.opened)) {
+		if (!item.open) continue;
+		const source = ecrs.context.findComponent!(doir.components.source.SourceFile)(*session.engine.store, item.file);
+		if (source is null) continue;
+		const rawPath = doir.core.strings.text(*session.strings, source.path);
+		if (rawPath == wanted || rawPath == path) return &item;
+		const itemNormOpt = doir.core.imports.normalizePath("", rawPath);
+		if (itemNormOpt.isNull) continue;
+		auto itemNorm = cast(fp.string.String) itemNormOpt.get;
+		immutable matches = fp.string.slice(itemNorm) == wanted;
+		fp.string.free(itemNorm);
+		if (matches) return &item;
+	}
+	return null;
+}
+
+/// Returns the LSP URI for `file`, whether opened by the client or loaded as a background imported file; empty if unknown.
+///
+/// Examples:
+/// ---
+/// Fixture fixture;
+/// assert(open(fixture, ""));
+/// scope(exit) free(fixture);
+/// assert(uriOf(fixture.session, fixture.session.opened[0].file) == "file:///t.doir");
+/// ---
+package(doir) const(char)[] uriOf(ref const Session session, ecrs.registry.EntityId file) {
+	foreach (ref item; fp.dynarray.slice(session.opened))
+		if (item.file == file) return fp.string.slice(item.uri);
+	foreach (ref item; fp.dynarray.slice(session.imported))
+		if (item.file == file) return fp.string.slice(item.uri);
+	return null;
+}
+
+/// `doir.core.evaluation.ReadFileHook` callback implementing open-document shadowing: serves live unsaved ropes from `Session.opened` before falling back to disk.
+///
+/// Examples:
+/// ---
+/// static import fp.string;
+/// Fixture fixture;
+/// assert(open(fixture, "x : std.u8 = 7\n"));
+/// scope(exit) free(fixture);
+/// auto live = readShadowedFile(&fixture.session, "/t.doir");
+/// assert(!live.isNull);
+/// scope(exit) fp.string.free(live.get);
+/// assert(fp.string.slice(live.get) == "x : std.u8 = 7\n");
+/// ---
+package(doir) std.typecons.Nullable!(fp.string.String) readShadowedFile(void* context, const(char)[] path) @trusted {
+	auto session = cast(Session*) context;
+	if (session !is null && session.engine !is null) {
+		if (auto opened = findOpenByPath(*session, path)) {
+			const rope = doir.source.textOf(*session.engine, opened.file);
+			immutable total = fp.rope.size(rope);
+			if (total == 0) return typeof(return)(fp.string.String.init);
+			const flat = fp.rope.text(rope, 0, total);
+			return flat.isNull ? typeof(return).init : typeof(return)(cast(fp.string.String) flat.get);
+		}
+	}
+	return fp.io.readFile(path);
+}
+
 /// The document the client knows as `uri`, open or closed, or null if it never opened one.
 ///
 /// Examples:
@@ -176,6 +295,27 @@ package(doir) Opened* find(ref Session session, const(char)[] uri) {
 	return null;
 }
 
+/// Decodes the JSON URI value `uriValue` and looks up the matching opened document in `session`, setting `session.refused` on OOM.
+///
+/// Examples:
+/// ---
+/// Fixture fixture;
+/// assert(open(fixture, ""));
+/// scope(exit) free(fixture);
+/// assert(parse(fixture, `{"textDocument":{"uri":"file:///t.doir"}}`));
+/// assert(findJsonUri(fixture.session, parameters(fixture)["textDocument"]["uri"]) !is null);
+/// ---
+package(doir) Opened* findJsonUri(ref Session session, bc.json.Value uriValue) {
+	const decoded = bc.json.decode(uriValue);
+	if (decoded.isNull) {
+		if (bc.json.exists(uriValue)) session.refused = true;
+		return null;
+	}
+	auto uri = decoded.get;
+	scope(exit) fp.string.free(uri);
+	return find(session, fp.string.slice(uri));
+}
+
 /// The open document a request's `parameters.textDocument.uri` names, or null after answering the request with an error.
 ///
 /// Examples:
@@ -189,19 +329,6 @@ package(doir) Opened* find(ref Session session, const(char)[] uri) {
 /// assert(documentOf(fixture.session, parameters(fixture), id(fixture)) is null);
 /// assert(responds(fixture, `"code":-32602`));
 /// ---
-/// Decodes the JSON URI value `uriValue` and looks up the matching opened document in `session`, setting `session.refused` on OOM.
-package(doir) Opened* findJsonUri(ref Session session, bc.json.Value uriValue) {
-	const decoded = bc.json.decode(uriValue);
-	if (decoded.isNull) {
-		if (bc.json.exists(uriValue)) session.refused = true;
-		return null;
-	}
-	auto uri = decoded.get;
-	scope(exit) fp.string.free(uri);
-	return find(session, fp.string.slice(uri));
-}
-
-/// Looks up the open document named by `params["textDocument"]["uri"]`, answering `id` with `-32602` or `-32603` if absent or refused.
 package(doir) Opened* documentOf(ref Session session, bc.json.Value parameters, bc.json.Value id) {
 	auto opened = findJsonUri(session, parameters["textDocument"]["uri"]);
 	if (opened !is null && opened.open) return opened;
@@ -214,6 +341,7 @@ package(doir) Opened* documentOf(ref Session session, bc.json.Value parameters, 
 ///
 /// Examples:
 /// ---
+/// static import doir.source;
 /// Fixture fixture;
 /// assert(open(fixture, "x : T = 1\ny : T = 2\n"));
 /// scope(exit) free(fixture);
@@ -234,6 +362,7 @@ package(doir) size_t offsetAt(ref Session session, bc.json.Value pos, const fp.r
 /// Examples:
 /// ---
 /// static import bc.json;
+/// static import doir.source;
 /// Fixture fixture;
 /// assert(open(fixture, "x : T = 1\ny\n"));
 /// scope(exit) free(fixture);
@@ -253,6 +382,7 @@ package(doir) void position(ref Session session, bc.json.Value into, const fp.ro
 /// Examples:
 /// ---
 /// static import bc.json;
+/// static import doir.source;
 /// Fixture fixture;
 /// assert(open(fixture, "x : T = 1\n"));
 /// scope(exit) free(fixture);
@@ -404,6 +534,7 @@ version (unittest) {
 	/// free(fixture);
 	/// ---
 	package(doir) void free(ref Fixture fixture) @trusted {
+		freeImported(fixture.session);
 		foreach (ref opened; fp.dynarray.slice(fixture.session.opened)) fp.string.free(opened.uri);
 		fp.dynarray.free(fixture.session.opened);
 		bc.json.free(fixture.request);

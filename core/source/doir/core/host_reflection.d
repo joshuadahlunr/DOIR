@@ -12,6 +12,7 @@ static import doir.core.evaluation;
 static import doir.core.host;
 static import doir.core.locations;
 static import doir.core.logs;
+static import doir.core.modifiers;
 static import doir.core.positions;
 static import doir.core.resolution;
 static import doir.core.std.numbers;
@@ -98,20 +99,24 @@ package(doir.core) extern(C) doir.core.host.HookResult isComptimeEvaluationHook(
 }
 
 /// Package-internal `HostServices` hook `integerAvailableHook`.
-package(doir.core) extern(C) doir.core.host.HookResult integerAvailableHook(void*, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+package(doir.core) extern(C) doir.core.host.HookResult integerAvailableHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
 	const given = argumentsOf(arguments, count);
 	if (given.length != 2 || given[0].kind != doir.core.components.semantics.ComptimeKind.integer || given[1].kind != doir.core.components.semantics.ComptimeKind.integer)
 		return doir.core.host.HookResult.pending;
+	if (host !is null)
+		doir.core.evaluation.recordTargetSensitivity(evaluationOf(host), doir.core.evaluation.TargetSensitivity.pointerWidth, site);
 	immutable signedness = given[1].bits != 0 ? doir.core.std.numbers.Signedness.signed : doir.core.std.numbers.Signedness.unsigned;
 	immutable available = doir.core.std.numbers.integerAvailable(given[0].bits, signedness);
 	return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], available ? 1 : 0, doir.core.components.semantics.ComptimeKind.integer));
 }
 
 /// Package-internal `HostServices` hook `floatAvailableHook`.
-package(doir.core) extern(C) doir.core.host.HookResult floatAvailableHook(void*, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+package(doir.core) extern(C) doir.core.host.HookResult floatAvailableHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
 	const given = argumentsOf(arguments, count);
 	if (given.length != 1 || given[0].kind != doir.core.components.semantics.ComptimeKind.integer)
 		return doir.core.host.HookResult.pending;
+	if (host !is null)
+		doir.core.evaluation.recordTargetSensitivity(evaluationOf(host), doir.core.evaluation.TargetSensitivity.pointerWidth, site);
 	immutable available = doir.core.std.numbers.floatAvailable(given[0].bits);
 	return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], available ? 1 : 0, doir.core.components.semantics.ComptimeKind.integer));
 }
@@ -752,8 +757,24 @@ package(doir.core) extern(C) doir.core.host.HookResult idOfNameHook(void* host, 
 	return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], fresh, doir.core.components.semantics.ComptimeKind.integer));
 }
 
+private bool isFrozenAttributeTarget(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target) {
+	immutable siteRoot = doir.core.modifiers.rootOf(*evaluation.store, site);
+	immutable targetRoot = doir.core.modifiers.rootOf(*evaluation.store, target);
+	if (targetRoot == ecrs.registry.invalidEntity || siteRoot == targetRoot) return false;
+	if (ecrs.context.hasComponent!(doir.core.components.effects.FrozenRoot)(*evaluation.store, targetRoot)) return true;
+	if (siteRoot == ecrs.registry.invalidEntity) return false;
+	immutable siteLevel = doir.core.evaluation.levelOf(evaluation, siteRoot);
+	immutable targetLevel = doir.core.evaluation.levelOf(evaluation, targetRoot);
+	return siteLevel != fp.pointer.notFound && targetLevel != fp.pointer.notFound && targetLevel > siteLevel;
+}
+
 private bool appendAttribute(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target, ecrs.registry.EntityId attrType, ecrs.registry.EntityId valueEntity) {
 	auto store = evaluation.store;
+	if (isFrozenAttributeTarget(evaluation, site, target)) {
+		immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([target], "declared in a frozen level or imported file here")];
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-Freeze: cannot attach an attribute to a frozen declaration (I-Import)", "attach attributes inside the level or file that declares the entity", related[]);
+		return false;
+	}
 	auto log = ecrs.context.findForWriting!(doir.core.components.effects.AttributesLog)(*store, target);
 	if (log is null) log = ecrs.context.addComponent!(doir.core.components.effects.AttributesLog)(*store, target);
 	if (log is null) {
@@ -788,7 +809,7 @@ package(doir.core) extern(C) doir.core.host.HookResult attributesHasHook(void* h
 	const log = ecrs.context.findComponent!(doir.core.components.effects.AttributesLog)(*evaluation.store, target);
 	bool found = false;
 	if (log !is null) {
-		immutable at = positionOf(*evaluation, site);
+		immutable at = isFrozenAttributeTarget(*evaluation, site, target) ? doir.core.positions.end : positionOf(*evaluation, site);
 		foreach (ref entry; fp.dynarray.slice(log.entries)) {
 			if (entryVisibleAt(*evaluation, entry.at, at) && entry.effect.related[0] == attrType)
 				found = true;
@@ -860,7 +881,7 @@ package(doir.core) extern(C) doir.core.host.HookResult attributesGetHook(void* h
 	ecrs.registry.EntityId stored = ecrs.registry.invalidEntity;
 	bool found = false;
 	if (log !is null) {
-		immutable at = positionOf(*evaluation, site);
+		immutable at = isFrozenAttributeTarget(*evaluation, site, target) ? doir.core.positions.end : positionOf(*evaluation, site);
 		foreach (ref entry; fp.dynarray.slice(log.entries)) {
 			if (entryVisibleAt(*evaluation, entry.at, at) && entry.effect.related[0] == attrType) {
 				found = true;

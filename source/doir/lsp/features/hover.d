@@ -12,6 +12,7 @@ static import doir.lsp.positions;
 static import doir.lsp.semantics;
 static import doir.lsp.session;
 static import doir.lsp.store;
+static import doir.printer;
 static import doir.source;
 static import ecrs.context;
 static import ecrs.registry;
@@ -97,17 +98,65 @@ private bool appendHeader(ref doir.lsp.session.Session session, const fp.rope.Ro
 	return fp.string.append(out_, header, cut ? " { … }" : "");
 }
 
-// Appends what the shared semantic workspace (or a standalone build) says of `found` in `file` at byte `at`; nothing without a prelude; false on refusal.
+// Builds the dotted symbol path of `entity` inside its declaring file (e.g. `math_ns.sum_two`).
+private bool relativeSymbolPath(ref const ecrs.context.Context store, ref const doir.core.strings.Strings strings, ecrs.registry.EntityId entity, ref fp.string.String out_) {
+	fp.dynarray.DynamicArray!(const(char)[]) segments;
+	scope(exit) fp.dynarray.free(segments);
+	ecrs.registry.EntityId cursor = entity;
+	foreach (step; 0 .. 64) {
+		if (cursor == ecrs.registry.invalidEntity || ecrs.context.hasComponent!(doir.components.source.InFile)(store, cursor)) break;
+		if (const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(store, cursor))
+			if (!fp.dynarray.pushBack(segments, doir.core.strings.text(strings, named.value))) return false;
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(store, cursor);
+		if (parent is null) break;
+		cursor = parent.parent;
+	}
+	immutable count = fp.dynarray.size(segments);
+	for (size_t i = count; i-- > 0;) {
+		if (i + 1 < count && !fp.string.append(out_, '.')) return false;
+		if (!fp.string.concatenate(out_, segments[i])) return false;
+	}
+	return true;
+}
+
+// Appends evaluated semantics for `found` (binary Tier 1, cross-file shadowed, or shared workspace); false on refusal.
 private bool appendSemantics(ref doir.lsp.session.Session session, ecrs.registry.EntityId file, const fp.rope.Rope text, doir.lsp.store.Found found, size_t at, ref fp.string.String out_) {
 	if (session.prelude is null) return true;
+	if (found.binaryOnly) {
+		if (session.workspace is null) return true;
+		return doir.lsp.semantics.describeBinaryEntity(*session.workspace, *session.engine.store, *session.strings, found.entity, out_);
+	}
+	const prelude = doir.build.Prelude(session.prelude, session.moduleRoot);
+	immutable targetFile = found.file == ecrs.registry.invalidEntity ? file : found.file;
+	if (targetFile != file) {
+		auto whole = fp.rope.text(text, 0, fp.rope.size(text));
+		if (whole.isNull && fp.rope.size(text) != 0) return false;
+		scope(exit) if (!whole.isNull) fp.string.free(whole.get);
+		fp.string.String symbolPath;
+		scope(exit) fp.string.free(symbolPath);
+		if (!relativeSymbolPath(*session.engine.store, *session.strings, found.entity, symbolPath)) return false;
+		const importerSrc = ecrs.context.findComponent!(doir.components.source.SourceFile)(*session.engine.store, file);
+		const targetSrc = ecrs.context.findComponent!(doir.components.source.SourceFile)(*session.engine.store, targetFile);
+		const importerPath = importerSrc is null ? "document.doir" : doir.core.strings.text(*session.strings, importerSrc.path);
+		const targetPath = targetSrc is null ? importerPath : doir.core.strings.text(*session.strings, targetSrc.path);
+		return doir.lsp.semantics.describeCrossFile(prelude, importerPath, whole.isNull ? null : fp.string.slice(whole.get), targetPath, found.start, at, out_, &doir.lsp.session.readShadowedFile, &session, fp.string.slice(symbolPath));
+	}
 	if (session.workspace !is null)
-		return doir.lsp.semantics.describeIn(*session.workspace, *session.engine, *session.strings, doir.build.Prelude(session.prelude), file, found.entity, found.start, at, out_);
+		return doir.lsp.semantics.describeIn(*session.workspace, *session.engine, *session.strings, prelude, file, found.entity, found.start, at, out_, &doir.lsp.session.readShadowedFile, &session);
 	auto whole = fp.rope.text(text, 0, fp.rope.size(text));
 	if (whole.isNull) return false;
 	scope(exit) fp.string.free(whole.get);
 	const source = ecrs.context.findComponent!(doir.components.source.SourceFile)(*session.engine.store, file);
 	const path = source is null ? "document.doir" : doir.core.strings.text(*session.strings, source.path);
-	return doir.lsp.semantics.describe(doir.build.Prelude(session.prelude), path, fp.string.slice(whole.get), found.start, at, out_);
+	return doir.lsp.semantics.describe(prelude, path, fp.string.slice(whole.get), found.start, at, out_, &doir.lsp.session.readShadowedFile, &session);
+}
+
+private bool appendBinaryHeader(ref doir.lsp.session.Session session, ecrs.registry.EntityId entity, ref fp.string.String out_) {
+	const printed = doir.printer.printDeclaration(*session.engine.store, *session.strings, entity);
+	if (printed.isNull) return false;
+	auto owned = cast(fp.string.String) printed.get;
+	scope(exit) fp.string.free(owned);
+	return fp.string.concatenate(out_, fp.string.slice(owned));
 }
 
 /// Answers a `textDocument/hover` request with the header and documentation of what the identifier at its position resolves to, as Markdown, or null.
@@ -132,9 +181,19 @@ package(doir) void hover(ref doir.lsp.session.Session session, bc.json.Value par
 	scope(exit) fp.string.free(markdown);
 	fp.string.String documentation;
 	scope(exit) fp.string.free(documentation);
-	if (!fp.string.append(markdown, "```doir\n") || !appendHeader(session, text, found, markdown) || !fp.string.append(markdown, "\n```") || !appendDocumentation(text, found, documentation)
-		|| !fp.string.append(markdown, fp.string.size(documentation) ? "\n\n" : "", fp.string.slice(documentation)) || !appendSemantics(session, opened.file, text, found, named.start, markdown))
-		return doir.lsp.session.respondError(session, id, -32_603, "out of memory describing the declaration");
+	bool ok;
+	if (found.binaryOnly) {
+		ok = fp.string.append(markdown, "```doir\n") && appendBinaryHeader(session, found.entity, markdown) && fp.string.append(markdown, "\n```")
+			&& appendSemantics(session, opened.file, text, found, named.start, markdown);
+	} else {
+		immutable targetFile = found.file == ecrs.registry.invalidEntity ? opened.file : found.file;
+		const targetText = doir.source.textOf(*session.engine, targetFile);
+		ok = fp.string.append(markdown, "```doir\n") && appendHeader(session, targetText, found, markdown) && fp.string.append(markdown, "\n```")
+			&& appendDocumentation(targetText, found, documentation)
+			&& fp.string.append(markdown, fp.string.size(documentation) ? "\n\n" : "", fp.string.slice(documentation))
+			&& appendSemantics(session, opened.file, text, found, named.start, markdown);
+	}
+	if (!ok) return doir.lsp.session.respondError(session, id, -32_603, "out of memory describing the declaration");
 	bc.json.Document doc;
 	auto result = bc.json.setObject(doir.lsp.session.response(doc, id), "result");
 	auto contents = bc.json.setObject(result, "contents");

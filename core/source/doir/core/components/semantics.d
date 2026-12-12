@@ -35,6 +35,24 @@ struct Pasted {
 	mixin ecrs.relation.Relates!"root";
 }
 
+/// Attaches the finished imported module root and its export-filtered projection block to a `std.import` declaration (`I-Import`, `I-Export`).
+struct ImportedView {
+	mixin ecrs.relation.Relates!("importedRoot", "viewRoot");
+}
+
+/// Marks a synthetic alias or proxy namespace inside an `ImportedView.viewRoot`, pointing back to the original declaration in the imported module (`I-ExportPath`, `I-ExportNS`).
+struct ImportProxy {
+	mixin ecrs.relation.Relates!"source";
+	bool fromExportedNamespace = false; /// True when visibility came from an enclosing `export namespace` (`I-ExportNS`).
+}
+
+/// Marks a function loaded from a `.bin.doir` module whose Tier 2 body has not yet been spliced into the store.
+/// Demand-hydrating this function attaches its `Block` and removes `LazyBody`.
+struct LazyBody {
+	uint moduleIndex = 0; /// Index into the evaluation's loaded module table.
+	uint bodySlot = 0; /// Index into the loaded module's Tier 2 body table.
+}
+
 /// Marks an entity evaluation made for `declaration`, such as a former's result, so it belongs to that declaration's level (`L-Tower`) and a diagnostic about it is located there.
 struct MadeFor {
 	mixin ecrs.relation.Relates!"declaration";
@@ -81,6 +99,8 @@ struct PackValue {
 	static assert(ecrs.registry.hasRemapEntities!NameIndex, "NameIndex must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!PastedFrom, "PastedFrom must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!Pasted, "Pasted must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!ImportedView, "ImportedView must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!ImportProxy, "ImportProxy must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!MadeFor, "MadeFor must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!Comptime, "Comptime must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!PackItem, "PackItem must have remapEntities");
