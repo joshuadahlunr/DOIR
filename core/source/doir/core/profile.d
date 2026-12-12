@@ -41,7 +41,7 @@ enum Profile : ubyte {
 }
 
 /// The builtins that build a tower, below `compiler`.
-static immutable string[6] towerBuiltins = ["levels.make", "levels.lower_to", "levels.check", "levels.bind_pass", "levels.set_host", "levels.bundle"];
+static immutable string[7] towerBuiltins = ["levels.make", "levels.lower_to", "levels.check", "levels.bind_pass", "levels.set_host", "levels.bundle", "jit_backend"];
 
 /// The output builtins and the namespaces of them, below `compiler` (`O-Section`, `O-Bits`, `O-Fixup`, `O-Artifact`, `O-Format`).
 static immutable string[13] outputBuiltins = ["emit_artifact", "emit", "emit_bytes", "emit_bits", "reserve", "position", "patch", "relocate", "sections.", "relocations.", "symbols.", "artifacts.", "assembler.bit_order"];

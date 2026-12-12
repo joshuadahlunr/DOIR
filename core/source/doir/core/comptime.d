@@ -1,6 +1,6 @@
-/// Unified backend-independent comptime runner (`roadmap.md` Phase 10, `C-Interpret`, `H-Hook`, `H-Det`).
-/// Drives `doir.core.jit.Jit` in `LowerMode.comptime` over whichever `JitBackendPlugin` plugins the caller registers (typically `x64` native JIT first and `mizu` portable VM as fallback or differential twin via `--comptime-host=jit|mizu`).
-/// Keeps `doir-core` free of built-in JIT backends while sharing one comptime execution engine across `bin/doir-core`, `bin/doir`, and embedders.
+/// Unified backend-independent comptime runner (`roadmap.md` Phase 10 & Phase 12, `C-Interpret`, `H-Hook`, `H-Det`).
+/// Drives `doir.core.jit.Jit` in `LowerMode.comptime` on baked-in portable Mizu by default (or an optional DOIR-backend `NativeEngine` supplied by full `DOIR` via `ComptimeRunner.nativeEngine`, with `--comptime-host=jit|mizu|auto` selection).
+/// Shares one comptime execution, memory-checking, trap-reporting, and `HostServices` bridge across `bin/doir-core`, `bin/doir`, and embedders.
 ///
 /// Examples:
 /// ---
@@ -42,11 +42,11 @@ static import fp.string;
 
 // --- public types and constants ----------------------------------------------
 
-/// Selector choosing which registered JIT backend plugin runs comptime functions (`--comptime-host=jit|mizu`, `H-Det`).
+/// Selector choosing which execution engine runs comptime functions (`--comptime-host=jit|mizu|auto`, `H-Det`).
 enum ComptimeHost : ubyte {
-	auto_, /// Pick the highest-priority supported registered plugin (native `x64` on x86-64, else `mizu`).
-	jit, /// Pin comptime execution to the native `x64` JIT plugin.
-	mizu, /// Pin comptime execution to the portable `mizu` VM plugin.
+	auto_, /// Use the native DOIR-backend engine when attached, otherwise baked-in portable Mizu.
+	jit, /// Pin comptime execution to the native DOIR-backend JIT engine.
+	mizu, /// Pin comptime execution to the baked-in portable Mizu VM.
 }
 
 /// How `evaluate` handles compile-time lowering or backend compilation failures.
@@ -55,9 +55,10 @@ enum FailurePolicy : ubyte {
 	reportErrors, /// Keep diagnostics and return `HookResult.failed` (used for `compiler_impl.write_object`).
 }
 
-/// Reusable comptime runner settings, registered plugins, and counters for one evaluation or build.
+/// Reusable comptime runner settings, optional native engine override, and counters for one evaluation or build.
 struct ComptimeRunner {
-	fp.dynarray.DynamicArray!(const(doir.core.jit.JitBackendPlugin)*) backends; /// Registered JIT backend plugins in priority order; owned.
+	const(doir.core.jit.NativeEngine)* nativeEngine = null; /// Optional native DOIR-backend engine override (supplied by full `DOIR`); null uses baked-in Mizu.
+	void* nativeContext = null; /// Optional opaque caller context forwarded to `nativeEngine.createRuntime`.
 	doir.core.std.memory.ComptimeMemory* memoryOverride = null; /// Optional custom `ComptimeMemory` override, or null to use `evaluation.comptimeMemory`.
 	doir.core.std.os.OsTable* osTableOverride = null; /// Optional custom `OsTable` override, or null to build a comptime OS table automatically.
 	double timeout = 0; /// Seconds one evaluation may run, or `0` to guess from `programBytes` (`guessTimeout`).
@@ -65,6 +66,12 @@ struct ComptimeRunner {
 	size_t nesting = 0; /// Active nested comptime compilations in flight.
 	size_t runs = 0; /// Total comptime executions completed.
 	ComptimeHost host = ComptimeHost.auto_; /// Active backend preference (`auto_`, `jit`, or `mizu`).
+	doir.core.jit.Jit cachedJit; /// Persistent JIT instance reused across top-level (`nesting == 0`) comptime calls; owned.
+	doir.core.evaluation.Evaluation* cachedEvaluation = null; /// Evaluation `cachedJit` was created against.
+	const(doir.core.jit.NativeEngine)* cachedNativeEngine = null; /// Native engine active when `cachedJit` was created.
+	void* cachedNativeContext = null; /// Native context active when `cachedJit` was created.
+	ComptimeHost cachedHost = ComptimeHost.auto_; /// Host mode active when `cachedJit` was created.
+	bool hasCachedJit = false; /// Whether `cachedJit` is currently live and ready for reuse.
 }
 
 /// Maximum nested comptime evaluations compiled inside one another before staying pending.
@@ -79,7 +86,7 @@ enum timeoutHint = "if it does finish, give it longer with `--comptime-timeout <
 
 // --- public API --------------------------------------------------------------
 
-/// Frees backend plugin storage owned by `runner` and resets it to empty.
+/// Resets `runner` to its empty initial state.
 ///
 /// Params:
 ///   runner = Comptime runner to release.
@@ -91,30 +98,8 @@ enum timeoutHint = "if it does finish, give it longer with `--comptime-timeout <
 /// assert(runner.runs == 0);
 /// ---
 void free(ref ComptimeRunner runner) {
-	fp.dynarray.free(runner.backends);
+	if (runner.hasCachedJit) doir.core.jit.free(runner.cachedJit);
 	runner = ComptimeRunner.init;
-}
-
-/// Registers a `JitBackendPlugin` with `runner` in priority order (ignoring duplicate names).
-///
-/// Params:
-///   runner = Comptime runner.
-///   plugin = Valid backend plugin vtable pointer (must outlive `runner`).
-///
-/// Returns: `true` if registered (or already present), `false` if invalid or allocation refused.
-///
-/// Examples:
-/// ---
-/// ComptimeRunner runner;
-/// scope(exit) free(runner);
-/// assert(!registerBackend(runner, null));
-/// ---
-bool registerBackend(ref ComptimeRunner runner, const(doir.core.jit.JitBackendPlugin)* plugin) {
-	if (!doir.core.jit.isValidPlugin(plugin)) return false;
-	const candidateName = doir.core.jit.pluginName(plugin);
-	foreach (existing; fp.dynarray.slice(runner.backends))
-		if (doir.core.jit.pluginName(existing) == candidateName) return true;
-	return fp.dynarray.pushBack(runner.backends, plugin);
 }
 
 /// Computes the default wall-clock timeout in seconds for a program of `programBytes` bytes: five seconds plus one per whole 64 KiB (`IL-Steps`).
@@ -231,8 +216,8 @@ doir.core.host.HookResult evaluate(
 		return pending(evaluation, call, "the comptime host hands back only void, a number of at most 64 bits, a pointer, a string, or an entity/type");
 	if (runner.nesting >= maxNesting)
 		return pending(evaluation, call, "comptime calls are compiled inside one another deeper than the comptime host goes");
-	if (fp.dynarray.size(runner.backends) == 0)
-		return pending(evaluation, call, "no JIT backend plugin is registered on the comptime host");
+	if (runner.host == ComptimeHost.jit && runner.nativeEngine is null)
+		return pending(evaluation, call, "native JIT comptime execution was requested, but no native JIT engine is available on this host");
 
 	CallArguments split;
 	if (!splitCallArguments(evaluation, call, routine, values, split))
@@ -300,6 +285,26 @@ private extern(C) doir.core.host.HookResult coreComptimeHook(
 	return evaluate(*runner, *evaluation, call, prototype, given, *result);
 }
 
+private doir.core.jit.Jit* prepareCachedJit(ref ComptimeRunner runner, ref doir.core.evaluation.Evaluation evaluation) @trusted {
+	if (runner.hasCachedJit
+		&& runner.cachedEvaluation is &evaluation
+		&& runner.cachedHost == runner.host
+		&& runner.cachedNativeEngine is runner.nativeEngine
+		&& runner.cachedNativeContext is runner.nativeContext)
+		return &runner.cachedJit;
+	if (runner.hasCachedJit) doir.core.jit.free(runner.cachedJit);
+	runner.cachedJit = doir.core.jit.create(evaluation);
+	runner.cachedJit.attachComponents = false;
+	if (runner.host != ComptimeHost.mizu && runner.nativeEngine !is null)
+		cast(void) doir.core.jit.setNativeEngine(runner.cachedJit, runner.nativeEngine, runner.nativeContext);
+	runner.cachedEvaluation = &evaluation;
+	runner.cachedHost = runner.host;
+	runner.cachedNativeEngine = runner.nativeEngine;
+	runner.cachedNativeContext = runner.nativeContext;
+	runner.hasCachedJit = true;
+	return &runner.cachedJit;
+}
+
 private doir.core.host.HookResult executeInJit(
 	ref ComptimeRunner runner,
 	ref doir.core.evaluation.Evaluation evaluation,
@@ -326,13 +331,20 @@ private doir.core.host.HookResult executeInJit(
 	immutable seconds = runner.timeout > 0 ? runner.timeout : guessTimeout(runner.programBytes);
 	immutable deadlineNs = bc.thread.monotonicNanoseconds() + cast(ulong) (seconds * 1e9);
 
-	auto jit = doir.core.jit.create(evaluation);
-	jit.attachComponents = false;
-	scope(exit) doir.core.jit.free(jit);
-	foreach (plugin; fp.dynarray.slice(runner.backends))
-		if (!doir.core.jit.registerBackend(jit, plugin)) return refused(evaluation);
-	if (runner.host == ComptimeHost.jit) cast(void) doir.core.jit.selectBackend(jit, "x64");
-	else if (runner.host == ComptimeHost.mizu) cast(void) doir.core.jit.selectBackend(jit, "mizu");
+	doir.core.jit.Jit localJit;
+	bool ownLocalJit = false;
+	doir.core.jit.Jit* activeJit = null;
+	if (runner.nesting == 0) {
+		activeJit = prepareCachedJit(runner, evaluation);
+	} else {
+		localJit = doir.core.jit.create(evaluation);
+		localJit.attachComponents = false;
+		if (runner.host != ComptimeHost.mizu && runner.nativeEngine !is null)
+			cast(void) doir.core.jit.setNativeEngine(localJit, runner.nativeEngine, runner.nativeContext);
+		ownLocalJit = true;
+		activeJit = &localJit;
+	}
+	scope(exit) if (ownLocalJit) doir.core.jit.free(localJit);
 
 	doir.core.jit.JitComptimeConfig config;
 	config.comptimeMode = true;
@@ -341,14 +353,14 @@ private doir.core.host.HookResult executeInJit(
 	config.osTable = activeOsTable;
 	config.statementCallback = &dispatchStatementHook;
 	config.statementContext = &session;
-	doir.core.jit.setComptimeConfig(jit, config);
+	doir.core.jit.setComptimeConfig(*activeJit, config);
 
 	immutable reported = fp.dynarray.size(evaluation.diagnostics);
 	ulong rawResult;
 	rawResult = 0;
 	++runner.nesting;
 	immutable ran = doir.core.jit.callSpecialized(
-		jit,
+		*activeJit,
 		routine,
 		split.specKeys[0 .. split.specCount],
 		split.runtimeArgs[0 .. split.runtimeArgCount],
@@ -358,7 +370,7 @@ private doir.core.host.HookResult executeInJit(
 	);
 	--runner.nesting;
 
-	return finishExecution(runner, evaluation, jit, session, activeMemory, call, returnKind, rawResult, ran, reported, seconds, policy, result);
+	return finishExecution(runner, evaluation, *activeJit, session, activeMemory, call, returnKind, rawResult, ran, reported, seconds, policy, result);
 }
 
 private doir.core.host.HookResult finishExecution(
@@ -572,20 +584,27 @@ private bool bindDeducedParams(
 private bool mustSpecializeTopParam(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId paramType) {
 	if (paramType == ecrs.registry.invalidEntity) return false;
 	if (doir.core.types.shapeOf(*evaluation.store, paramType) == doir.core.types.Shape.function_) return true;
+	if (paramType != doir.core.resolution.builtinNamed(evaluation, "type") && isEntityType(evaluation, paramType))
+		return false;
 	return (doir.core.types.flagsAt(evaluation, paramType, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0;
 }
 
 private ReturnKind returnKindOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId routine) {
-	ecrs.registry.EntityId type = declaredTypeOf(evaluation, call);
-	if (type == ecrs.registry.invalidEntity) {
-		immutable routineType = declaredTypeOf(evaluation, routine);
-		if (routineType != ecrs.registry.invalidEntity) {
-			const returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*evaluation.store, routineType);
-			if (returned !is null) type = doir.core.types.through(*evaluation.store, returned.type);
-		}
+	ecrs.registry.EntityId type = ecrs.registry.invalidEntity;
+	immutable voidType = doir.core.resolution.builtinNamed(evaluation, "void");
+	immutable routineType = declaredTypeOf(evaluation, routine);
+	if (routineType != ecrs.registry.invalidEntity && doir.core.types.shapeOf(*evaluation.store, routineType) == doir.core.types.Shape.function_) {
+		const returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*evaluation.store, routineType);
+		type = returned is null ? voidType : doir.core.types.through(*evaluation.store, returned.type);
+	}
+	immutable concreteRoutineReturn = type != ecrs.registry.invalidEntity
+		&& (type == voidType || isEntityType(evaluation, type) || doir.core.types.shapeOf(*evaluation.store, type) != doir.core.types.Shape.none);
+	if (!concreteRoutineReturn) {
+		immutable callType = declaredTypeOf(evaluation, call);
+		if (callType != ecrs.registry.invalidEntity) type = callType;
 	}
 	if (type == ecrs.registry.invalidEntity) return ReturnKind.init;
-	if (type == doir.core.resolution.builtinNamed(evaluation, "void"))
+	if (type == voidType)
 		return ReturnKind(type, ReturnCategory.void_, doir.core.regalloc.RegisterClass.general);
 	if (isEntityType(evaluation, type))
 		return ReturnKind(type, ReturnCategory.entity, doir.core.regalloc.RegisterClass.general);
@@ -647,9 +666,11 @@ private bool isEntityType(ref doir.core.evaluation.Evaluation evaluation, ecrs.r
 	if (type == ecrs.registry.invalidEntity) return false;
 	char[128] builtinBuffer;
 	char[256] stdBuffer;
+	const stdName = doir.core.folding.stdPath(evaluation, type, stdBuffer);
 	return type == doir.core.resolution.builtinNamed(evaluation, "type")
 		|| doir.core.profile.builtinPath(evaluation, type, builtinBuffer) == "entity"
-		|| doir.core.folding.stdPath(evaluation, type, stdBuffer) == "meta.entity";
+		|| stdName == "meta.entity"
+		|| stdName == "meta.source_location.location";
 }
 
 private bool isBytePointerType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type) {
@@ -749,51 +770,47 @@ version(unittest) {
 		bool sawComptimeMode = false;
 	}
 
-	private extern(C) bool comptimeMockSupported() { return true; }
-
-	private extern(C) void* comptimeMockCreate(doir.core.jit.JitHostApi*) @trusted {
+	private void* comptimeMockCreate(void*, doir.core.jit.JitHost*) @trusted {
 		auto state = cast(MockComptimeState*) fp.pointer.allocator(null, MockComptimeState.sizeof);
 		if (state !is null) *state = MockComptimeState.init;
 		return state;
 	}
 
-	private extern(C) void comptimeMockDestroy(void* raw) @trusted {
+	private void comptimeMockDestroy(void* raw) @trusted {
 		if (raw !is null) cast(void) fp.pointer.allocator(raw, 0);
 	}
 
-	private extern(C) size_t comptimeMockAllocSlot(void*) { return 0; }
+	private size_t comptimeMockAllocSlot(void*) { return 0; }
 
-	private extern(C) bool comptimeMockCompile(void*, size_t, doir.core.evaluation.Evaluation*, const(doir.core.lowering.LoweredFunction)*, const(doir.core.regalloc.AllocationResult)*, const(doir.core.regalloc.RegisterProfile)*, doir.core.jit.JitCompiledSlot* output) @trusted {
+	private bool comptimeMockCompile(void*, size_t, ref doir.core.evaluation.Evaluation, ref const doir.core.lowering.LoweredFunction, const(doir.core.regalloc.AllocationResult)*, const(doir.core.regalloc.RegisterProfile)*, ref doir.core.jit.JitCompiledSlot output) @trusted {
 		output.entry = null;
 		output.codeSize = 4;
 		output.isNativeEntry = false;
 		return true;
 	}
 
-	private extern(C) bool comptimeMockCall(void* raw, size_t, const(ulong)* arguments, const(doir.core.regalloc.RegisterClass)*, size_t argCount, doir.core.regalloc.RegisterClass, ulong* result) @trusted {
+	private bool comptimeMockCall(void* raw, size_t, const(ulong)[] arguments, const(doir.core.regalloc.RegisterClass)[], doir.core.regalloc.RegisterClass, ref ulong result) @trusted {
 		auto state = cast(MockComptimeState*) raw;
-		if (argCount >= 1 && arguments[0] == 999) {
+		if (arguments.length >= 1 && arguments[0] == 999) {
 			state.forcedTrap = doir.core.jit.TrapCode.timeout;
 			return false;
 		}
-		*result = argCount >= 1 ? arguments[0] * 3 : 0;
+		result = arguments.length >= 1 ? arguments[0] * 3 : 0;
 		return true;
 	}
 
-	private extern(C) void comptimeMockConfigure(void* raw, doir.core.jit.JitComptimeConfig* config) @trusted {
+	private void comptimeMockConfigure(void* raw, ref doir.core.jit.JitComptimeConfig config) @trusted {
 		auto state = cast(MockComptimeState*) raw;
-		state.sawComptimeMode = config !is null && config.comptimeMode;
+		state.sawComptimeMode = config.comptimeMode;
 	}
 
-	private extern(C) doir.core.jit.TrapCode comptimeMockLastTrap(const(void)* raw) @trusted {
+	private doir.core.jit.TrapCode comptimeMockLastTrap(const(void)* raw) @trusted {
 		const state = cast(const(MockComptimeState)*) raw;
 		return state is null ? doir.core.jit.TrapCode.none : state.forcedTrap;
 	}
 
-	private static immutable doir.core.jit.JitBackendPlugin mockComptimePlugin = doir.core.jit.JitBackendPlugin(
-		doir.core.jit.jitBackendAbiVersion,
-		"mizu",
-		&comptimeMockSupported,
+	private static immutable doir.core.jit.NativeEngine mockComptimeEngine = doir.core.jit.NativeEngine(
+		"mock",
 		null,
 		&comptimeMockCreate,
 		&comptimeMockDestroy,
@@ -808,7 +825,7 @@ version(unittest) {
 	);
 }
 
-@system unittest { // ComptimeRunner drives registered JitBackendPlugin through installComptimeHook and maps traps cleanly
+@system unittest { // ComptimeRunner drives NativeEngine overrides through installComptimeHook and maps traps cleanly
 	enum testBuiltin = "type : type = {}\nblock : type = {}\nvoid : type = {}\ndeduced_type : type = {}\npack : type = {}\nalias : type = {}\nnamespace : type = {}\n_ : type = {}\n"
 		~ "compiler : namespace = {\n"
 		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
@@ -846,8 +863,8 @@ version(unittest) {
 
 	ComptimeRunner runner;
 	scope(exit) free(runner);
-	assert(registerBackend(runner, &mockComptimePlugin), "registers mock plugin");
-	runner.host = ComptimeHost.mizu;
+	runner.nativeEngine = &mockComptimeEngine;
+	runner.host = ComptimeHost.jit;
 	installComptimeHook(evaluation, runner);
 
 	foreach_reverse (level; fp.dynarray.slice(evaluation.levels))

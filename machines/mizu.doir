@@ -59,8 +59,9 @@ export machine : namespace = {
 	// Mizu stores every word least significant byte first, and its opcodes' fields are whole words, so its bits fill bytes least significant first too (`O-Bits`).
 	_ : compiler.pointer_sized = compiler.assembler.bit_order(compiler.assembler.least_significant_first)
 
-	// The passes of the edges onto and out of Mizu (`L-Lower`): those `doir.lowering` provides, run in this order.
-	schedule : compiler.byte_pointer = "sequential(inline_functions, assign_registers, materialize_immediates, materialize_labels, lower_functions)"
+	// The passes of the edges onto and out of Mizu (`L-Lower`): `std_schedule` lowers standard DOIR onto Mizu and `schedule` emits, places, and writes the target image.
+	std_schedule : compiler.byte_pointer = "inline_functions"
+	schedule : compiler.byte_pointer = "sequential(assign_registers, materialize_immediates, materialize_labels, lower_functions, place_sections, write_object)"
 
 	// Closes the register classes; the return and yield registers are named per type, not per class.
 	_ : compiler.assembler.register = compiler.assembler.begin_register_allocation()
@@ -925,6 +926,16 @@ export std : namespace = {
 			between_floats : compiler.pointer_sized = mizu.by_sign(to_float, float_to_integer, float_to_float)
 			id : compiler.pointer_sized = mizu.by_sign(from_float, integer_to_float, between_floats)
 			_ : compiler.pointer_sized = mizu.emit_opcode(id, out, from, machine.x0)
+			%32 : compiler.pointer_sized = 32
+			out_is_32 : machine.u1 = std.integer.is_equal(out_bits, %32)
+			out_is_f32 : machine.u1 = std.logical_and(to_float, out_is_32)
+			clear_hi : block = {
+				mask32 : compiler.pointer_sized = 4294967295
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, mask32)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_and, out, out, machine.t16)
+			}
+			keep_hi : block = {}
+			_ : void = std.if(out_is_f32, clear_hi, keep_hi)
 		}
 	}
 	square_root : (T: deduced type, v: T) -> T = {

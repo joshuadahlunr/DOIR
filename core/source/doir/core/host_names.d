@@ -11,7 +11,7 @@ module doir.core.host_names;
 @nogc nothrow:
 
 /// The revision of `reference/host.doir` these names are.
-enum uint hostRevision = 6;
+enum uint hostRevision = 7;
 
 /// Every entry's name, in `reference/host.doir`'s order.
 static immutable string[] hookNames = [
@@ -81,6 +81,22 @@ static immutable string[] hookNames = [
 	"meta.source_location.start_column",
 	"meta.source_location.end_line",
 	"meta.source_location.end_column",
+	"meta.ir.is_call",
+	"meta.ir.callee",
+	"meta.ir.has_body",
+	"meta.ir.is_block",
+	"meta.ir.parent",
+	"meta.ir.statement_count",
+	"meta.ir.statement",
+	"meta.ir.is_constant",
+	"meta.ir.constant_integer",
+	"meta.ir.replace_callee",
+	"meta.ir.replace_argument",
+	"meta.ir.replace_uses",
+	"meta.ir.create_constant",
+	"meta.ir.create_call",
+	"meta.ir.append_argument",
+	"meta.ir.remove_statement",
 	"functions.address",
 	"functions.bind_arguments",
 	"numbers.integer_available",

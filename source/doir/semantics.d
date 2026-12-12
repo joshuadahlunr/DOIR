@@ -349,6 +349,11 @@ private Evaluated evaluateOwned(ref Semantics semantics, ecrs.registry.EntityId 
 	version(unittest) ++runs;
 	auto evaluation = &semantics.evaluation;
 	auto engine = semantics.engine;
+	// A pre-evaluated declaration from a frozen `.bin.doir` module or IR synthesis (`markAnswered`) is already final; never re-run side-effecting builtins on it.
+	if (doir.core.evaluation.stateOf(*evaluation, declaration, doir.core.evaluation.Question.value) == doir.core.evaluation.State.answered) {
+		cast(void) doir.query.read(*engine, declaration);
+		return Evaluated([ecrs.registry.invalidEntity], Outcome.answered);
+	}
 	// A memo of layouts made before an edit may be stale; the evaluations that made it re-run as the edit reaches them.
 	if (semantics.revision != engine.revision) {
 		fp.dynarray.free(evaluation.layouts);

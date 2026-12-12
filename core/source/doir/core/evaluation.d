@@ -254,6 +254,9 @@ struct Evaluation {
 	HydrateBodyHook hydrateBodyHook = null; /// Demand hydrator invoked by `ensureBodyHydrated` for `LazyBody` entities.
 	size_t hydratedBodiesCount = 0; /// Count of Tier 2 bodies hydrated during this evaluation (for instrumentation/tests).
 	size_t hydratedModulesCount = 0; /// Count of `.bin.doir` modules loaded into this evaluation.
+	size_t storeMutations = 0; /// Count of store mutations made by IR-rewriting hooks (`std.meta.ir.*`), used by `until_stable`.
+	ecrs.registry.EntityId rewriteRoot = ecrs.registry.invalidEntity; /// Active level root permitted to be rewritten during an `L-Lower` pass, or `invalidEntity` outside lowering.
+	bool readOnlyIr = false; /// When true (during `L-Sema` checks), all `std.meta.ir.*` mutations are rejected with `M-Freeze`.
 	uint targetSensitivity = TargetSensitivity.none; /// Bitmask of `TargetSensitivity` reads observed while evaluating the current module.
 	ecrs.registry.EntityId sensitivitySite = ecrs.registry.invalidEntity; /// First entity where a target-specific comptime read was observed, for `--strict-portable` diagnostics.
 	ulong targetFingerprint = 0; /// Deterministic 64-bit hash of the active target's machine/OS/defines configuration.

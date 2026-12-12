@@ -976,7 +976,8 @@ private Lowered lowerToRuntime(ref State state, ecrs.registry.EntityId line, ecr
 }
 
 private bool isEffectfulHook(const(char)[] path) {
-	return path == "diagnostics.assert"
+	return fp.string.startsWith(path, "meta.ir.")
+		|| path == "diagnostics.assert"
 		|| path == "diagnostics.info" || path == "diagnostics.warning" || path == "diagnostics.error"
 		|| path == "attributes.mark" || path == "attributes.set" || path == "meta.types.set_attribute_id"
 		|| path == "meta.types.always_comptime" || path == "meta.types.never_comptime"
@@ -987,6 +988,7 @@ private bool isEffectfulHook(const(char)[] path) {
 
 private bool isPerExecutionPrimitive(const(char)[] path, LowerMode mode) {
 	if (fp.string.startsWith(path, "stack.") || fp.string.startsWith(path, "os.")) return true;
+	if (mode == LowerMode.comptime && (fp.string.startsWith(path, "meta.ir.") || fp.string.startsWith(path, "diagnostics.") || fp.string.startsWith(path, "meta.source_location."))) return true;
 	return mode == LowerMode.runtime && fp.string.startsWith(path, "pointers.") && path != "pointers.read_only";
 }
 
@@ -1006,10 +1008,18 @@ private ecrs.registry.EntityId findTargetPath(ref doir.core.evaluation.Evaluatio
 	if (block == ecrs.registry.invalidEntity || segments.length == 0 || evaluation.strings is null) return ecrs.registry.invalidEntity;
 	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, block);
 	if (entries is null) return ecrs.registry.invalidEntity;
+	immutable leaf = segments.length == 1;
 	foreach (entry; fp.dynarray.slice(entries.related)) {
 		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, entry);
-		if (named is null || doir.core.strings.text(*evaluation.strings, named.value) != segments[0] || !ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, entry)) continue;
-		immutable found = segments.length == 1 ? entry : findTargetPath(evaluation, entry, segments[1 .. $]);
+		immutable hasEntries = leaf
+			? doir.core.evaluation.hasBody(*evaluation.store, entry)
+			: ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, entry);
+		if (named is null || doir.core.strings.text(*evaluation.strings, named.value) != segments[0] || !hasEntries) continue;
+		if (leaf) {
+			if (!doir.core.evaluation.ensureBodyHydrated(evaluation, entry)) return ecrs.registry.invalidEntity;
+			return entry;
+		}
+		immutable found = findTargetPath(evaluation, entry, segments[1 .. $]);
 		if (found != ecrs.registry.invalidEntity) return found;
 	}
 	return ecrs.registry.invalidEntity;
@@ -1041,9 +1051,12 @@ private bool isEmitterBuiltin(const(char)[] builtin) {
 // bounded: `depth <= 4`
 private bool isMachineEmitterBody(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block, ecrs.registry.EntityId targetHost, size_t depth = 0) {
 	if (depth > 4 || !withinRoot(*evaluation.store, block, targetHost)) return false;
-	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, block);
-	if (entries is null) return false;
-	foreach (entry; fp.dynarray.slice(entries.related)) {
+	if (!doir.core.evaluation.ensureBodyHydrated(evaluation, block)) return false;
+	const initial = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, block);
+	if (initial is null) return false;
+	immutable count = fp.dynarray.size(initial.related);
+	foreach (i; 0 .. count) {
+		immutable entry = ecrs.context.getComponent!(doir.core.components.ast.Block)(*evaluation.store, block).related[i];
 		if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, entry)) {
 			if (isMachineEmitterBody(evaluation, entry, targetHost, depth + 1)) return true;
 			continue;
@@ -1054,7 +1067,7 @@ private bool isMachineEmitterBody(ref doir.core.evaluation.Evaluation evaluation
 		char[128] builtinBuf;
 		if (isEmitterBuiltin(doir.core.profile.builtinPath(evaluation, called, builtinBuf))) return true;
 		char[256] stdBuf;
-		if (doir.core.folding.stdPath(evaluation, called, stdBuf).length == 0 && ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, called))
+		if (doir.core.folding.stdPath(evaluation, called, stdBuf).length == 0 && doir.core.evaluation.hasBody(*evaluation.store, called))
 			if (isMachineEmitterBody(evaluation, called, targetHost, depth + 1)) return true;
 	}
 	return false;
@@ -1081,7 +1094,7 @@ private Lowered lowerTargetCall(ref State state, ecrs.registry.EntityId line, ec
 	}
 	if (ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*store, callee))
 		return emitDirectUserCall(state, line, callee, given);
-	if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, callee) && isMachineEmitterBody(*evaluation, callee, state.targetHost))
+	if (doir.core.evaluation.hasBody(*store, callee) && isMachineEmitterBody(*evaluation, callee, state.targetHost))
 		return emitFlatPrimitive(state, line, callee, path, given);
 	if (!doir.core.evaluation.hasBody(*store, callee)) {
 		doir.core.evaluation.pending(*evaluation, line, "core lowering cannot lower a call to an external prototype without a body");

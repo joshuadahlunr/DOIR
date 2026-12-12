@@ -5,7 +5,7 @@ Phased construction plan for two libraries.
 It is what a program links to get DOIR scripting.
 **DOIR** (this directory) is the full compiler built on it: queries, incremental edits, the language server, the tower of levels, backends written in DOIR, several targets per build, and output to files (`P-Full`).
 Phases 1–3 built DOIR's front end.
-The core's phases (4, 5, 8, 10, 11 and 12) are interleaved with DOIR's (6, 7, 9, 11 and 13–18), each placed where the first phase that needs it can use it: Phase 5's semantics come before DOIR's emission and comptime (Phases 6 and 7), and the native backend, native `std`, the module system, and embedding (Phases 8, 10, 11 and 12) wait until Phase 7 has made the host ABI callable, which the graphics backend (Phase 15) and its chapter wait on.
+The core's phases (4, 5, 8, 10, 11, 13 and 18) are interleaved with DOIR's (6, 7, 9, 11, 12 and 14–20), each placed where the first phase that needs it can use it: Phase 5's semantics come before DOIR's emission and comptime (Phases 6 and 7), and the native backend, native `std`, the module system, user-defined passes, and embedding (Phases 8, 10, 11, 12 and 13) wait until Phase 7 has made the host ABI callable, which the graphics backend (Phase 16) and its chapter wait on.
 
 Architectural reference: [rust-lang/rust](https://github.com/rust-lang/rust) (`compiler/`; see `rustc-architecture.md`).  
 Data-structure reference: Dahl & Harris, *An Argument for the Practicality of Entity Component Systems as the Primary Data Structure for an Interpreter or Compiler*, Onward!
@@ -356,7 +356,7 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
   - The `compiler` names a backend needs before level 1 can run (`H-Boot`): `compiler.signed_base_type`, `float_base_type`, `comptime_base_type`, the modifiers `never_comptime` and `always_inline`, the encoder helpers `shift_right` and `truncate_to_byte`, `indicate_return`, `return`, `block_result`, the `compiler.level` type and `levels.make`, `this_file`, `lower_to`, `check`, `set_host` and `builtin`, and `compiler.paste_file`, which the backends file pastes `machine.doir` in with (`I-Paste`).
     These are what the Mizu port and its backends file call; each system in the port's `run_schedule` calls becomes a `compiler.levels.check` on the target whose entities it analyses (`L-Sema`), and its `override_fallback_schedule` becomes the passes of the Mizu edges, onto `builtin` and from `std`, which both run the legacy schedule as it stands.
   - The tower scan (`L-Scan`, `L-Tower`): before ascent, read every `make`, `this_file` and `lower_to` call, resolve their arguments by name across the build's files, add the implicit edges (`L-Lower`), reject cycles, and rank the levels.
-    This phase needs only the conventional tower, one target under `std` and the program; Phase 13 exercises the rest.
+    This phase needs only the conventional tower, one target under `std` and the program; Phase 14 exercises the rest.
   - The `HostServices` table and the comptime bodies of the machine primitives are the core's (Phase 5, `C-Interpret`); this phase points DOIR's comptime at them.
   - The `std.meta.*` prototypes of `standard.doir` bound to that table (`H-Boot`), so comptime code stops reaching into `compiler`.
   - Mizu as the comptime host, its hook instructions dispatching through the core's `HostServices` (`H-Hook`); the JIT joins it as the second host in Phase 10, sharing every hook's implementation, and `H-Det` compares them.
@@ -377,12 +377,12 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
     A pass that iterates to a fixed point, such as folding and dead-code removal feeding each other, is `ecrs.schedules.untilStable` over them, watching the components they rewrite; a mutable access counts as a change, so such passes read through a `const` context.
     Reuse across edits is `doir.schedules.whenChangedAt`: an edge's pipeline, and each unit emission is split into, runs only when a query entity it lowers from changed since it last ran, with early cutoff, as rustc reuses codegen units.
     Never `ecrs.schedules.whenChanged` for this: it watches a component type's generation store-wide, so any edit anywhere re-runs everything.
-    Ascent stays demand-driven: checks are queries per entity (`L-Sema`) and comptime is `evaluate_comptime`, and schedules only drive them (`doir.schedules.demanding`), so Phase 17 compares queries against scheduled passes rather than schedules against schedules (H2, H3).
+    Ascent stays demand-driven: checks are queries per entity (`L-Sema`) and comptime is `evaluate_comptime`, and schedules only drive them (`doir.schedules.demanding`), so Phase 19 compares queries against scheduled passes rather than schedules against schedules (H2, H3).
   - Commits of a build's files.
     From here a build has several files (the Mizu port, `standard.doir`, the program), and `bin/doir` commits each as `sequential(committing, checking)`.
     Skimming reads only a file's text, so the commit splits into a skim of every file at once, `ecrs.schedules.parallel` over the files, then each file's matching and store writes in turn; the writes stay serial because a commit changes the store's structure outside the engine's exclusive section.
   - The `L-Erase` read barrier as a dependency-graph check (`rustc-architecture.md` D6): a query below level n for target τ that records a read of an entity whose `Lowered` relation holds τ is reported as a compiler bug.
-    Phase 16 extends it to the full `T-Legal` verifier.
+    Phase 17 extends it to the full `T-Legal` verifier.
   - The comptime-aware LSP features Phase 3 deferred: hover with deduced types, and references and rename over the `std.meta` entity queries.
     Hover at a position reads the comptime state at that position (`L-Freeze`).
 - **Where it stands (2026-12-10):** 7a, the tower, done; 7b, the incremental bridge, done (freezing each level inside `doir.build` waits for Phase 9's query-owned emission); 7c, the Mizu backend, rebuilt rather than ported, done to the extent below; 7d, Mizu as the comptime host, done (including `HostServices` hook callbacks via `doir.comptime_hooks`, with a time limit in place of a step count); 7e, the comptime-aware LSP, done within one document over the server's shared incremental store.
@@ -392,7 +392,7 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
   A build with no target gets the default backend, the prototype machine freestanding with the flat format, read as `reference/default_backend.doir` (`T-Value`).
   The scan binds each tower call's callee and arguments as it resolved them, so a backends file names `std.level` though `std` is above it, and the levels are added to DOIRcore highest-ranked first, each seeing only the levels beneath it (`Evaluation.setBelow`).
   The levels are evaluated the lowest first and the file the build is for last; what another file leaves pending is not the build's.
-  `tests/conformance.py --checker "bin/doir --corpus --build" --profile full` decides 38 of the full profile's 48 cases (36 of 46 before 7d), every one as the corpus says, and leaves 10 pending: bundles (Phase 13), a C library's `load_library` and the bridges (Phases 9 and 13), `T-Live` and a bound function's body, which wait for a comptime host.
+  `tests/conformance.py --checker "bin/doir --corpus --build" --profile full` decides 38 of the full profile's 48 cases (36 of 46 before 7d), every one as the corpus says, and leaves 10 pending: bundles (Phase 14), a C library's `load_library` and the bridges (Phases 9 and 14), `T-Live` and a bound function's body, which wait for a comptime host.
   7b so far: `doir.semantics.Evaluate` runs DOIRcore on one declaration per query over the engine's store, with a state of its own; the core's read log becomes its `Reads`, every component the core writes its `Outputs` (`Evaluation.writes`), each effect-log entry is owned by it (`Evaluation.logOwner`), the entities the core makes are the query's (`Evaluation.createHook`), the core's demand of another declaration is that declaration's query (`Evaluation.demandHook`), and the core's diagnostics are the query's; `typeOf` and `comptimeValue` are `type_of` and `evaluate_comptime`.
   A seeded test edits a library and a program and checks every answer and diagnostic against a cold build, and an edit of a machine constant re-runs only the evaluations that read it; a commit that changes a block's entries now drops its name index.
   `doir.semantics.freezeLevel` is `freeze_level`: an input commit that starts a revision and folds a level's logs (`doir.effects.freezeLevel`), marking an entity changed only where a folded value differs, and `unfreeze` clears the flag of an edited level and of every level that sees it.
@@ -526,15 +526,40 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
   `doir.module_cache` wires opt-in `--module-root <dir>` mirrored `.bin.doir` caching (`<dir>/<relpath>.bin.doir`, `_std/standard.bin.doir`, `_external/<hash>-<stem>.bin.doir`) with header-only staleness checks, early cutoff on dependency `interfaceHash`, and zero disk writes when omitted; `doir.modules` and `doir.printer` add `doir module [-o out.bin.doir] [--strict-portable] [--bundle-deps]` unified library bundling and `doir module --humanize [--interface-only]` `.bin.doir`-to-`.doir` rendering.
   Cross-file LSP (`doir.lsp.{session,semantics,store}` and `doir.lsp.features.{definition,typedefinition,hover,highlights,references}`) adds `std.import` navigation, multi-file references/rename, live open-document shadowing (`Evaluation.readFileHook`), source-less `.bin.doir` hover, and `--module-root` warm cache support, verified across `tests/lsp_test.py`, `tests/native_run.py`, `tests/mizu_run.py`, `tests/conformance.py`, and full-stack `tools/test_all.py --wasi`.
 
-### Phase 12: Embedding
-- **Goal:** The core is something another program links and calls.
+### Phase 12: User-Defined Passes, Level Checks, and Declared Pipelines (`L-Bind`, `L-Sema`, `L-Lower`)
+- **Goal:** Eliminate all hardcoded pass pipelines so every level declares its own checks (`compiler.levels.check`) and every lowering edge declares its own pass schedule (`compiler.levels.lower_to`), with user-defined DOIR functions bound via `compiler.levels.bind_pass` executing as first-class checks and passes alongside compiler-provided ones.
 - **Deliverables:**
-  - A C ABI over the JIT API (`extern(C)`), with a header, and a sample host program that loads a script, calls a function by name and passes values both ways.
-  - An arm64 encoder, so the core runs natively on both machines Phase 13's universal binaries target.
-  - A start-up and JIT budget, set from Phase 8's measurements, checked in CI.
-- **Verification:** The sample host runs on Linux and Windows, x86-64 and arm64, and in wasm32-wasi over Mizu; a script compiled and called through the C ABI gives the same results as the same file run by `bin/doir`.
+  - **Unified Pass & Check Registry (`doir.passes`) + Schedule AST:**
+    - Parses and executes real schedule expressions (`sequential(...)`, `parallel(...)`, `depth_first(...)` / `depthFirst(...)`, `breadth_first(...)` / `breadthFirst(...)`, `until_stable(...)`, bare pass names, and `""` pass-through) with zero hardcoded fallback schedules or boolean pass flags.
+    - Every compiler-provided pass (`inline_functions`, `assign_registers`, `materialize_immediates`, `materialize_labels`, `lower_functions`, `place_sections`, `write_object`) and check (`nameReuse`, `functionArity`, `typeCheck`, etc.) registers in the same registry as `compiler.levels.bind_pass` functions.
+    - Descent walks every declared edge along the tower path top-down (`program -> ... -> std -> target -> builtin`), retiring each level along the way (`L-Erase`).
+  - **Bound Checks (`L-Sema`) & Bound Passes (`L-Bind`):**
+    - Unified signature `(entity: compiler.entity) -> void` or `(entity: compiler.entity) -> <integer>` (covering both `std.meta.entity` above `std` and `compiler.entity` below `std`).
+    - Enforces `L-Bind` freezing visibility (`LevelOf(f) ∈ Below(T)` for a check on `T`; `LevelOf(f) ∈ {T} ∪ Below(T)` for a pass on `F -> T`).
+    - Executes bound checks and passes through the comptime JIT (`doir.core.comptime`, x86-64 native JIT with Mizu `H-Det` twin); `L-Sema` checks run as memoized per-entity queries (`CheckEntity`) during level ascent, and `until_stable` iterates while a pass mutates the store or returns nonzero (with a bounded iteration cap).
+  - **Store Inspection & IR Rewriting Hooks (`std.meta.ir` + floor hooks):**
+    - Inspection: `is_call`, `callee`, `has_body`, `is_block`, `parent`, `statement_count`, `statement`, `is_constant`, `constant_integer`.
+    - Rewriting: `replace_callee`, `replace_argument`, `replace_uses`, `create_constant`, `insert_call`, `remove_statement` (plus `compiler` floor entity/diagnostic hooks for passes below `std`), respecting `L-Erase` and store mutation tracking for `until_stable`.
+  - **Declared Schedules on All Existing Backends:**
+    - Split `std.level -> target` (`inline_functions`) and `target -> builtin` (`sequential(assign_registers, materialize_immediates, materialize_labels, lower_functions, place_sections, write_object)`) cleanly across `reference/backends.doir`, `machines/{mizu,x86_64}.doir`, `tests/native/backends.*.doir`, and the default backend — with zero implicit or hardcoded emission steps.
+- **Verification:** A user-defined `L-Sema` check (e.g. forbidding recursion or forbidden callees) rejects violating programs with an annotated diagnostic and memoizes per entity on incremental edits; a custom level above `std` with a `bind_pass` lowering pass rewrites high-level calls into `std` IR via `std.meta.ir` and compiles & executes natively on Linux x86-64 ELF and Mizu; `until_stable` converges a multi-step rewrite; `H-Det` parity holds between `x64` JIT and `mizu`; removing `write_object` from an edge writes no object; all existing conformance, native, Mizu, LSP, and simulation suites stay green.
+- **Status:** Done.
+  - **Declared Pipelines, Checks, and User Passes:** `doir.passes`, `doir.schedules`, `doir.tower`, and `doir.core.host_ir` eliminate hardcoded pass pipelines and register compiler checks (`nameReuse`, `functionArity`, `typeCheck`, etc.), compiler passes (`inline_functions`, `assign_registers`, `materialize_immediates`, `materialize_labels`, `lower_functions`, `place_sections`, `write_object`, `jit_load_memory`), and user `compiler.levels.bind_pass` functions in one unified registry driven by declared `compiler.levels.check` / `compiler.levels.lower_to` schedules (`sequential`, `parallel`, `depth_first`, `breadth_first`, `until_stable`, `""`), enforcing `L-Bind` visibility and `M-Freeze` read-only checks with memoized `CheckEntity` queries.
+  - **Plugin-Free DOIR-Backend Native JIT & Baked-In Portable Mizu:** `DOIRcore` bakes portable Mizu directly into `doir.core.mizu_jit` (with full WebAssembly `return_call_indirect` tail-call elimination in `mizu` + `doir.core.mizu_jit`) and exposes an in-process `doir.core.jit.NativeEngine` hook, retiring the dynamic JIT plugin system, `DOIR/core/backends/` (~5,200 lines), and `DOIR/source/doir/jit_fallback.d` (1,030 lines).
+  - Full `DOIR` drives native x86-64 comptime JIT directly through the real DOIR backend stack (`machines/x86_64.doir` + `os/os.comptime.doir` + `formats/format.jit.doir` + `reference/backends.comptime_x64.doir` + `doir.emit.emitStandaloneFunction` + `doir.jit_loader` + `doir.jit_native`), cached in process memory and `_backends/*.bin.doir` with persistent per-revision `Jit` slot reuse and full comptime safety (`ComptimeMemory`, `IL-Steps` deadline polling, W^X trap unwinding, `N-Undefined`/`N-Overflow`/`DG-Assert`/`HostServices`/`std.os.*`).
+  - `compiler.jit_backend(level)` overrides which DOIR level compiles comptime JIT code (selecting baked-in Mizu or any custom native DOIR backend), and `doir run <program.doir | program.mizu>` executes compiled Mizu binaries in-process regardless of host architecture (`doir.mizu_runner`, verified by `tests/mizu_run.py`).
+  - Verified across all 8 workspace packages (`tools/test_all.py --wasi`, including both WASI single-threaded and threaded suites), `tests/hdet_diff.py` bit-for-bit parity between DOIR-backend native JIT and baked-in Mizu, `tests/mizu_run.py`, `tests/native_run.py`, `tests/lsp_test.py`, and `tests/conformance.py`.
 
-### Phase 13: Multi-Target Builds and Target Bridges
+### Phase 13: Embedding
+- **Goal:** The core is something another program links and calls on x86-64 and `wasm32-wasi`.
+- **Deliverables:**
+  - A C ABI over the JIT API (`extern(C)`, `doir.core.capi`) with a standalone C99 header (`include/doir_core.h`), static (`libdoir_core.a` / `.lib`) and shared (`libdoir_core.so` / `.dylib` / `.dll`) library targets bundling baked-in portable Mizu (and an optional `NativeEngine` hook for full `DOIR`'s native DOIR-backend JIT), prelude / `standard.bin.doir` / VFS `read_file` loading, typed `doir_value_t` calls, direct native `doir_address_of`, host C callback registration across all backends, optional `std.os` sandboxing/timeout, structured `doir_trap_t`, and formatted Ariadne diagnostics.
+  - A portable C99 sample host program (`examples/embed_host.c`) that loads a script, calls functions by name passing values both ways, invokes host C callbacks, and uses direct native function pointers when available.
+  - A start-up and JIT budget (cold prelude, warm `.bin.doir`, per-function JIT compile time, and call latency), stored with CI headroom in `core/tests/jit_budget.json` and enforced by `core/tests/jit_budget.py` in `tools/test_all.py` and CI.
+- **Verification:** The sample host runs on Linux and Windows x86-64 (static and shared) and in `wasm32-wasi` over Mizu; a script compiled and called through the C ABI gives the same results as the same file run by `bin/doir`; the start-up and JIT budget check passes in CI.
+  (ARM64 native JIT, macOS universal Mach-O, WebAssembly, and C backends are scheduled in Phase 18 so Phases 12–17 keep focus on the full x86-64 compiler.)
+
+### Phase 14: Multi-Target Builds and Target Bridges
 - **Goal:** Retargeting via machine signatures (`T-Sig`) and heterogeneity inside a single build: a build names a set of targets (`T-Value`), and one program can call code lowered for more than one of them.
   Chapter 7 cannot run without this.
 - **Deliverables:**
@@ -548,7 +573,7 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
   - Per-target lookup (`R-Unqual`, `I-Extern`): under target τ, looking down from a level sees only the levels below it whose way down reaches τ or no target at all, so `std` prototypes bind to τ's definitions.
   - Per-target comptime: `evaluate_comptime` (the spec's `cmp`) is keyed by ⟨entity, position, target⟩ inside a level and ⟨entity, target⟩ once it is frozen, for every level that reads a machine signature (`T-Split`).
     Sharing comes from dependencies, not early cutoff: an evaluation whose recorded dependencies include no machine-level entity cannot depend on the target, so its memo answers every target's key and it runs once.
-    An answer that reads a machine entity (a resolved `std.u8`) runs per target, so how much of a shared level is evaluated once is measured (Phase 17), not assumed.
+    An answer that reads a machine entity (a resolved `std.u8`) runs per target, so how much of a shared level is evaluated once is measured (Phase 19), not assumed.
   - The bridge hooks inspect a call's arguments through `compiler.argument_count` and `compiler.argument`.
     They are floor names (`H-Boot`): a backend cannot name `std.meta` (`L-Mono`), so code below `std` needs them in `compiler`.
   - Targets, not device classes.
@@ -563,25 +588,23 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
     Enforcing that barrier in descent is built here, as internal state tokens that carry effect order as a data edge through effectful calls (`ir-design.md` §2); they are a compiler IR, not surface syntax, so the spec needs no new rule.
     A dot product whose vectors are built on one target and multiplied on another is a cross-target ordering problem, and without this the class in Chapter 7 cannot state what its program does.
   - Shared backend code (`T-Device`): two targets share encoder code by both lowering onto a level that holds it; a level is live only for the targets below it (`T-Live`).
-  - Descent passes belong to edges (`L-Lower`); there is no build-wide fallback schedule.
-    Mizu's schedule is split here into `std`'s edge onto Mizu and Mizu's edge onto `builtin`, which a second target makes worth doing, and the analyses in it that check rather than rewrite become `check`s (`L-Sema`); within each, nothing in this phase reorders it.
   - `format.pe.doir`, so x86 pairs with Windows as well as Linux.
   - Bundles (`O-Bundle`): `compiler.levels.bundle` makes several targets alternatives, each the host of its own slice, and the bundle level's `compiler_impl.write_bundle` joins their thin artifacts through `compiler.artifacts`.
     Slices cooperate with no one: a call from one to code live only on another is rejected, naming both.
-    The bundle this is for is a macOS universal binary, an x86_64 and an arm64 Mach-O in one file; `os.macos.doir`, `format.macho.doir`, `format.universal.doir` and an arm64 machine come with it, after the x86 backend.
+    Phase 14 verifies `O-Bundle` over x86-64 / Mizu slices; macOS `os.macos.doir`, `format.macho.doir`, `format.universal.doir`, and `machines/arm64.doir` follow in Phase 18.
 - **Verification:** One source file declares functions live for two different targets and compiles in a single build to both, and the build reports how many of the shared levels' comptime queries were evaluated once and how many per target.
   A declaration restricted to a target the build does not name is reported dead.
   A call across a pair with no declared bridge is rejected with a diagnostic naming both targets.
   A build naming one target produces output identical to the same build under the previous single-target rule.
-  The universal build is accepted by `lipo -info` as `x86_64 arm64`, and `lipo -thin` gives back each slice byte for byte as that target's thin build.
+  A multi-slice bundle rejects cross-slice calls and produces each thin slice byte for byte equal to its single-target build.
 
-### Phase 14: Standard Library (`std`) Integration
+### Phase 15: Standard Library (`std`) Integration
 - **Goal:** Self-contained `standard.doir` compiled over multiple machine targets.
   DOIR compiles `standard.doir` from source over its DOIR-source backends, and the core's native `std` (Phase 10) is the reference their results are checked against.
 - **Reference:** `standard.doir`; port `test_standard.doir` from `tree/D` (not yet in this repository).
 - **Deliverables:**
   - A second CPU backend: a 32-bit variant of the Mizu backend, which provides `machine.u32` as its pointer width and lacks `machine.u64`.
-  - `standard.doir` compiled in one build over the Mizu target and that variant's (Phase 13), with an optional name (`T-Optional`) one provides and the other lacks, used behind `std.numbers.integer_available` so `C-Splice` drops it where it is absent.
+  - `standard.doir` compiled in one build over the Mizu target and that variant's (Phase 14), with an optional name (`T-Optional`) one provides and the other lacks, used behind `std.numbers.integer_available` so `C-Splice` drops it where it is absent.
   - Every `std` prototype that is not a host hook bound to a body on both backends (`I-Extern`), checked against `reference/machine.doir`: the backend's own, or the software body `standard.emulated.doir` gives `std`, which the lowest-ranked definition replaces.
     The 32-bit variant defines only the primitives of `reference/machine.doir`'s first `std` block, so the emulation is what it runs.
     It also declares `machine.f32` but defines nothing in `std.float` (`N-Kind`), so its binary32 arithmetic is the software floats, whose steps `tests/software_float.py` already checks.
@@ -591,20 +614,20 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
 - **Verification:** `test_standard.doir` compiles and passes verification without errors on both targets, and gives the same results on the variant, which emulates, as on Mizu, which does not: bit for bit for floats, NaN payloads aside.
   A program over `std.os` prints, reads back a file it wrote and joins a thread on the native target, gets `errors.unsupported` on freestanding Mizu, and reads the build machine's page size at comptime on both.
 
-### Phase 15: Graphics Target Backend (Chapter 6)
+### Phase 16: Graphics Target Backend (Chapter 6)
 - **Goal:** Prove that a target is ordinary library code and that the same source runs on two targets.
-  Chapter 6 is due before Chapter 4, so this phase starts as soon as Phase 7 makes the host ABI callable, and runs in parallel with Phase 14.
+  Chapter 6 is due before Chapter 4, so this phase starts as soon as Phase 7 makes the host ABI callable, and runs in parallel with Phase 15.
 - **Deliverables:**
   - A backend for the graphics API written against `HostServices` (`H-Hook`, `H-Services`), with its own register classes, made a target and lowered onto `builtin` by its own descent passes (`L-Lower`).
   - A port of that level to a second target for the web, with the concessions the port required recorded as a list.
   - The handle discipline that keeps entity ids out of host memory (`MEM-Escape`, `E-Remap`), tested by renumbering between levels while the backend holds handles.
     The table itself is Phase 7's (`H-ABI`).
 - **Verification:** The same source compiled in two single-target builds, one per target, gives identical answers for every comptime query that reads no machine signature, and answers that read one differ only as the two signatures do (`H-Target`).
-  Once Phase 13 exists the same check runs in one build over both (`T-Split`).
+  Once Phase 14 exists the same check runs in one build over both (`T-Split`).
   `H-Det` is a claim about comptime hosts, not targets, and needs a second host to test (Deferred).
   The backend's pass count and lines of code are recorded, because they are the numbers Chapter 4 cites.
 
-### Phase 16: Verifier and Conformance Corpus (Chapter 4)
+### Phase 17: Verifier and Conformance Corpus (Chapter 4)
 - **Goal:** Make level legality a checkable property and every rule tag testable.
 - **Deliverables:**
   - A legality verifier after each lowering for each target (`T-Legal`), extending Phase 7's read barrier: every entity read below the level just lowered for target τ satisfies that level's signature for τ, and nothing whose `Lowered` relation holds τ is still read.
@@ -614,34 +637,40 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
 - **Verification:** Every tag in Part II has a corpus entry naming it, and every tag a program can violate has both an accepted and a rejected one.
   A lowering that leaves an entity readable below its level is caught by the verifier rather than by a crash in emission.
 
-### Phase 17: Measurement (Chapter 4)
-- **Goal:** Turn the design claims into numbers.
+### Phase 18: Additional Backends (ARM64, WebAssembly, and C)
+- **Goal:** Extend both `DOIRcore` and the full `DOIR` compiler beyond x86-64 and Mizu to ARM64, WebAssembly, and portable C output so Chapter 4's measurements cover all target architectures and formats.
+- **Deliverables:**
+  - **ARM64 JIT & Native Backend:**
+    - Apple Silicon macOS `MAP_JIT` and `pthread_jit_write_protect_np` W^X executable memory support in `libfp`.
+    - `doir-core:arm64` native JIT backend plugin (`JitBackendPlugin` v2+ parity with `x64`: AAPCS64 Linux/Windows/macOS, W^X GOT lazy stubs, `TrapUnwindFrame`, cooperative `IL-Steps` deadline polling, checked comptime memory, `std.os`, `HostServices`, and host C callbacks).
+    - DOIR-source `machines/arm64.doir`, `os/os.macos.doir`, `formats/format.macho.doir`, and `formats/format.universal.doir` producing macOS universal `x86_64` + `arm64` Mach-O bundles over Phase 14's `O-Bundle`.
+  - **WebAssembly Backend:**
+    - DOIR-source `machines/wasm.doir` and `formats/format.wasm.doir` lowering DOIR programs (including `std.os` over WASI) to standalone `.wasm` modules.
+  - **Portable C Backend:**
+    - DOIR-source `machines/c.doir` and `formats/format.c.doir` lowering DOIR programs to portable C99 source compilable with `cc`, `clang`, or `gcc`.
+- **Verification:** `doir-core`'s C sample host builds and executes natively on Linux, macOS, and Windows ARM64 with results matching `bin/doir`; the universal Mach-O bundle is accepted by `lipo -info` as `x86_64 arm64` and `lipo -thin` returns each slice byte for byte equal to its thin build; the WebAssembly backend runs the test suite on Node/wasmtime and the C backend compiles cleanly with `cc`/`clang` and matches x86-64 and Mizu outputs.
+
+### Phase 19: Measurement (Chapter 4)
+- **Goal:** Turn the design claims into numbers across x86-64, Mizu, ARM64, WebAssembly, and C backends.
 - **Deliverables:**
   - The control is the legacy waterfall compiler (`tree/D`), not a new implementation: it compiles the same language through a fixed pass schedule (the one `reference/machine.doir` transcribes), so it differs from this compiler in architecture and in the legacy divergences spec Part III records (`AT-Set`, `C-Valid`).
     Deliverable: the corpus programs both compilers accept and whose result no recorded divergence changes, with their outputs checked equal, and the list of programs left out and why.
-  - A second control, the core (Phases 4, 5, 8, 10, 11 and 12): a waterfall like the legacy one, on this code base and the same semantics, so architecture is the only difference between it and this compiler.
+  - A second control, the core (Phases 4, 5, 8, 10, 11, 13 and 18): a waterfall like the legacy one, on this code base and the same semantics, so architecture is the only difference between it and this compiler.
   - Wall-clock compile time and peak memory against both controls.
   - Pass count and lines of code per pass, for the query-driven systems written over the store and for the legacy scheduled passes they replace.
-  - Output size and quality against the control.
+  - Output size and quality against the control (including Phase 18's ARM64, WebAssembly, and C backends).
   - Incremental-edit re-run counts: queries re-run after a single declaration change, with and without early cutoff.
     The control has no incremental mode, so its number is a full rebuild.
-  - Per-target sharing (`T-Split`): for each multi-target build of Phase 13, the comptime queries of the shared levels evaluated once versus once per target.
+  - Per-target sharing (`T-Split`): for each multi-target build of Phase 14 and Phase 18, the comptime queries of the shared levels evaluated once versus once per target.
 - **Verification:** These numbers decide H2 (demand-driven compile-time folding replaces scheduled passes, so it reduces their number without raising total compile time; the control also folds, but inside its fixed schedule) and H3 (query-driven passes are shorter than the scheduled legacy passes they replace).
   Neither is claimed before the measurement exists.
 
-### Phase 18: Heterogeneous Teaching Language and the Classroom Study (Chapter 7)
+### Phase 20: Heterogeneous Teaching Language and the Classroom Study (Chapter 7)
 - **Goal:** A ChocoPy-level front end over DOIR in which a function can be marked a kernel, plus the instruments for the Spring 2028 class.
 - **Deliverables:**
   - A ChocoPy-level front end written as a standalone translator that emits DOIR source, which the build imports like any other file.
     `language` blocks stay unimplemented (`I-Language`, Phase 2).
-  - Kernel marking lowered to Phase 15's graphics target level — SPIR-V or slang — using Phase 13's target sets and bridges.
-  - Bound checks and passes (`L-Bind`): `compiler.levels.bind_pass(f, name)` binds `name` to the function `f` the way the compiler binds the checks and passes it provides, so `compiler.levels.check` (`L-Sema`) and the passes of `compiler.levels.lower_to` (`L-Lower`) name it like any builtin one.
-    The teaching language's checks and its kernel lowering are the first checks and passes written outside the compiler.
-    A bound function is comptime of a level that is already frozen: for a check on T, a level below T; for an edge F → T, T or a level below it.
-    It is a floor name (`H-Boot`) because a backend that lowers `std` onto itself cannot name `std.meta` (`L-Mono`).
-    It is scheduled this late because it needs Phase 7's entity hooks and Phase 13's explicit edges, and because Phase 17 counts the compiler-provided passes alone.
-    Binding one marks it to be compiled by the core for the machine the compiler runs on and called directly (Phase 8).
-    Its signature as a check and as a pass is fixed here, from what the teaching language's checks and kernel lowering need.
+  - Kernel marking lowered to Phase 16's graphics target level — SPIR-V or slang — using Phase 12's `L-Bind` checks/passes and Phase 14's target sets and bridges.
   - The timed backend task (one compiler lowering to two targets in a single build, with a call across them), its rubric, and the matching task in an established infrastructure to serve as the control.
   - A replacement for the byte-emission layer Chapter 5 identified as the principal usability risk: a typed rule DSL for instruction selection in the manner of ISLE, so emitting bytes is not the part students have to learn.
   - Machine-checked verification of the DSL's rules in the manner of Crocus and Alive2, limited to the rule sets small enough to state as SMT obligations.

@@ -20,11 +20,14 @@
 		},
 		"libfp": {
 			"repository": "git+https://github.com/doir-lang/libfp.git",
-			"version": "b95ee8f2b8a441df3a42c5e525565dcc4c9bbdf8"
+			"version": "c3d48e475ba8df81113eaeb455170a47085e1909"
 		},
 		"libdiagnose": {
 			"repository": "git+https://github.com/doir-lang/libdiagnose.git",
-			"version": "b2c5f42824d361e570db30e4cea04a71732c4b23"
+			"version": "87eeca6d6acb25b041b3c6cd8a00fe4516cf5592"
+		},
+		"mizu": {
+			"path": "../mizu"
 		}
 	},
 	"buildTypes": {
@@ -76,20 +79,11 @@
 			"name": "check",
 			"targetType": "executable",
 			"mainSourceFile": "tests/check.d",
-			"dependencies": {
-				"mizu": {
-					"path": "../mizu"
-				}
-			},
 			"sourcePaths": [
-				"source",
-				"backends/x64/source",
-				"backends/mizu/source"
+				"source"
 			],
 			"importPaths": [
 				"source",
-				"backends/x64/source",
-				"backends/mizu/source",
 				"tests"
 			],
 			"targetPath": "bin",
@@ -113,20 +107,11 @@
 			"name": "std-suite",
 			"targetType": "executable",
 			"mainSourceFile": "tests/std_suite.d",
-			"dependencies": {
-				"mizu": {
-					"path": "../mizu"
-				}
-			},
 			"sourcePaths": [
-				"source",
-				"backends/x64/source",
-				"backends/mizu/source"
+				"source"
 			],
 			"importPaths": [
 				"source",
-				"backends/x64/source",
-				"backends/mizu/source",
 				"tests"
 			],
 			"targetPath": "bin",
@@ -135,148 +120,5 @@
 	],
 	"subConfigurations": {
 		"bc-threads": "library"
-	},
-	"subPackages": [
-		{
-			"name": "x64",
-			"description": "Native x86-64 JIT backend plugin (W^X GOT lazy stubs) for DOIRcore",
-			"license": "MIT",
-			"targetType": "sourceLibrary",
-			"sourcePaths": [
-				"backends/x64/source"
-			],
-			"importPaths": [
-				"backends/x64/source"
-			],
-			"dependencies": {
-				"doir-core": "*"
-			},
-			"dflags-ldc": [
-				"-betterC",
-				"-checkaction=C"
-			],
-			"buildTypes": {
-				"debug": {
-					"buildOptions": [
-						"debugMode",
-						"debugInfo",
-						"optimize"
-					]
-				},
-				"unittest": {
-					"buildOptions": [
-						"unittests",
-						"debugMode",
-						"debugInfo",
-						"optimize"
-					]
-				}
-			},
-			"configurations": [
-				{
-					"name": "library",
-					"targetType": "sourceLibrary"
-				},
-				{
-					"name": "dynamic",
-					"targetType": "dynamicLibrary",
-					"versions": [
-						"DoirJitDynamicPlugin"
-					],
-					"dflags-ldc": [
-						"-relocation-model=pic"
-					],
-					"targetPath": "bin",
-					"targetName": "doir-jit-x64"
-				},
-				{
-					"name": "unittest",
-					"targetType": "executable",
-					"mainSourceFile": "backends/x64/tests/runner.d",
-					"sourcePaths": [
-						"backends/x64/source",
-						"backends/x64/tests"
-					],
-					"importPaths": [
-						"backends/x64/source",
-						"backends/x64/tests"
-					],
-					"targetPath": "bin",
-					"targetName": "doir-core-x64-tests"
-				}
-			]
-		},
-		{
-			"name": "mizu",
-			"description": "Portable in-process Mizu bytecode JIT backend plugin for DOIRcore (native and wasm32-wasi)",
-			"license": "MIT",
-			"targetType": "sourceLibrary",
-			"sourcePaths": [
-				"backends/mizu/source"
-			],
-			"importPaths": [
-				"backends/mizu/source"
-			],
-			"dependencies": {
-				"doir-core": "*",
-				"mizu": {
-					"path": "../mizu"
-				}
-			},
-			"dflags-ldc": [
-				"-betterC",
-				"-checkaction=C"
-			],
-			"buildTypes": {
-				"debug": {
-					"buildOptions": [
-						"debugMode",
-						"debugInfo",
-						"optimize"
-					]
-				},
-				"unittest": {
-					"buildOptions": [
-						"unittests",
-						"debugMode",
-						"debugInfo",
-						"optimize"
-					]
-				}
-			},
-			"configurations": [
-				{
-					"name": "library",
-					"targetType": "sourceLibrary"
-				},
-				{
-					"name": "dynamic",
-					"targetType": "dynamicLibrary",
-					"versions": [
-						"DoirJitDynamicPlugin"
-					],
-					"dflags-ldc": [
-						"-relocation-model=pic"
-					],
-					"targetPath": "bin",
-					"targetName": "doir-jit-mizu"
-				},
-				{
-					"name": "unittest",
-					"targetType": "executable",
-					"mainSourceFile": "backends/mizu/tests/runner.d",
-					"sourcePaths": [
-						"backends/mizu/source",
-						"backends/mizu/tests"
-					],
-					"importPaths": [
-						"backends/mizu/source",
-						"backends/mizu/tests"
-					],
-					"targetPath": "bin",
-					"targetName": "doir-core-mizu-tests"
-				}
-			]
-		}
-	]
+	}
 }

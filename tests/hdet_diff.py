@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Differential determinism check comparing `--comptime-host=jit` and `--comptime-host=mizu` (`roadmap.md` Phase 10, `H-Det`).
 
-Compares native `x64` JIT comptime execution against portable `mizu` VM comptime execution across:
-- `core/bin/doir-core` on the core conformance corpus (per-file status and diagnostics);
-- `bin/doir --corpus --build` on both the `core` and `full` conformance corpora (per-file status and diagnostics);
+Compares native `x64` DOIR-backend JIT comptime execution against baked-in portable `mizu` VM comptime execution across:
+- `bin/doir --corpus --build` on both the `full` and `core` conformance corpora (`--comptime-host=jit` vs `--comptime-host=mizu`, per-file status and diagnostics);
+- `core/bin/doir-core` on the `core` conformance corpus (`--comptime-host=auto` vs `--comptime-host=mizu`);
 - `tests/native/` ELF, Intel HEX, flat, and `O-Format` builds and `tests/mizu/` builds (exit codes, diagnostics, and byte-for-byte identical output artifacts).
 
 Usage:
@@ -36,8 +36,8 @@ NATIVE_PROGRAMS = (
 
 
 def has_native_x64():
-	"""Whether this host supports the native `x64` JIT comptime backend."""
-	return platform.machine() in ("x86_64", "AMD64")
+	"""Whether this host supports the native System V `x64` DOIR-backend JIT comptime engine."""
+	return platform.machine() in ("x86_64", "AMD64") and os.name != "nt"
 
 
 def corpus_arguments(profile):
@@ -57,11 +57,11 @@ def corpus_arguments(profile):
 	return ["-g", str(ROOT / "doir.peg")] + files + ["-p"] + programs
 
 
-def compare_corpus(label, base_command, profile):
-	"""Runs `base_command` on both `jit` and `mizu` in parallel over `profile` and returns any per-file status or diagnostic mismatches."""
+def compare_commands(label, jit_command, mizu_command, profile):
+	"""Runs `jit_command` and `mizu_command` in parallel over `profile` and returns any per-file status or diagnostic mismatches."""
 	arguments = corpus_arguments(profile)
-	jit_proc = subprocess.Popen(base_command + ["--comptime-host=jit"] + arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-	mizu_proc = subprocess.Popen(base_command + ["--comptime-host=mizu"] + arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+	jit_proc = subprocess.Popen(jit_command + arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+	mizu_proc = subprocess.Popen(mizu_command + arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 	jit_stdout, jit_stderr = jit_proc.communicate(timeout=600)
 	mizu_stdout, mizu_stderr = mizu_proc.communicate(timeout=600)
 	jit_reports = conformance.results(jit_stdout)
@@ -135,12 +135,12 @@ def main():
 
 	all_problems = []
 	corpus_checks = [
-		("doir-core (core)", [str(DOIR_CORE)], "core"),
-		("doir --corpus --build (full)", [str(DOIR), "--corpus", "--build"], "full"),
-		("doir --corpus --build (core)", [str(DOIR), "--corpus", "--build"], "core"),
+		("doir --corpus --build (full)", [str(DOIR), "--corpus", "--build", "--comptime-host=jit"], [str(DOIR), "--corpus", "--build", "--comptime-host=mizu"], "full"),
+		("doir --corpus --build (core)", [str(DOIR), "--corpus", "--build", "--comptime-host=jit"], [str(DOIR), "--corpus", "--build", "--comptime-host=mizu"], "core"),
+		("doir-core (core)", [str(DOIR_CORE), "--comptime-host=auto"], [str(DOIR_CORE), "--comptime-host=mizu"], "core"),
 	]
-	for label, command, profile in corpus_checks:
-		all_problems.extend(compare_corpus(label, command, profile))
+	for label, jit_cmd, mizu_cmd, profile in corpus_checks:
+		all_problems.extend(compare_commands(label, jit_cmd, mizu_cmd, profile))
 
 	build_targets = [ROOT / "tests" / "native" / name for name in NATIVE_PROGRAMS]
 	build_targets.extend(sorted((ROOT / "tests" / "mizu").glob("*.doir")))

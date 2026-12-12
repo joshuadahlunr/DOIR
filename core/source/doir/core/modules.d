@@ -137,6 +137,7 @@ struct WriteOptions {
 	const(ecrs.registry.EntityId)[] extraRoots; /// Additional submodule roots merged into this module (unified library mode).
 	bool unified = false; /// Mark header with `ModuleFlag.unified`.
 	bool includeAll = false; /// Include all top-level declarations in Tier 1 (e.g. `standard.doir` level cache).
+	bool eagerBodies = false; /// Inline function bodies directly into Tier 1 (avoids per-function Tier 2 hydration for backend caches).
 	bool overrideSensitivity = false; /// When true, use `targetSensitivity` below instead of `evaluation.targetSensitivity`.
 	uint targetSensitivity = 0; /// Explicit `TargetSensitivity` mask when `overrideSensitivity` is true.
 	ulong targetFingerprint = 0; /// Explicit target fingerprint (falls back to `evaluation.targetFingerprint`).
@@ -405,6 +406,7 @@ private struct WriterState {
 	fp.dynarray.DynamicArray!LazyFuncEntry lazyFuncs;
 	fp.dynarray.DynamicArray!PendingSlot slots;
 	bool includeAll = false;
+	bool eagerBodies = false;
 }
 
 private void freeWriterState(ref WriterState state) {
@@ -462,6 +464,7 @@ std.typecons.Nullable!SerializedModule writeModule(ref doir.core.evaluation.Eval
 	state.primaryRoot = root;
 	state.extraRoots = options.extraRoots;
 	state.includeAll = options.includeAll;
+	state.eagerBodies = options.eagerBodies;
 	scope(exit) freeWriterState(state);
 
 	foreach (index, dep; options.dependencies)
@@ -586,6 +589,14 @@ private bool enqueueTier1(ref WriterState state, ecrs.registry.EntityId entity) 
 	return fp.dynarray.pushBack(state.tier1Entities, entity);
 }
 
+private bool isTowerCall(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
+	if (evaluation.strings is null) return false;
+	const call = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(*evaluation.store, entity);
+	if (call is null) return false;
+	const text = doir.core.strings.text(*evaluation.strings, call.name);
+	return fp.string.startsWith(text, "compiler.levels.") || text == "compiler.jit_backend";
+}
+
 private bool collectFilteredBlockChildren(ref const WriterState state, ecrs.registry.EntityId blockEntity, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) outChildren) {
 	auto store = state.evaluation.store;
 	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, blockEntity);
@@ -602,7 +613,11 @@ private bool collectFilteredBlockChildren(ref const WriterState state, ecrs.regi
 			continue;
 		}
 		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, entry);
-		if (named is null) continue;
+		if (named is null) {
+			if (state.includeAll && isTowerCall(*state.evaluation, entry))
+				if (!fp.dynarray.pushBack(outChildren, entry)) return false;
+			continue;
+		}
 		immutable flags = doir.core.types.flagsAt(*state.evaluation, entry, doir.core.positions.end);
 		immutable isSpace = (flags & doir.core.components.ast.Flags.Namespace) != 0;
 		immutable exported = state.includeAll || inherited || (flags & doir.core.components.ast.Flags.Export) != 0;
@@ -625,10 +640,10 @@ private bool collectTier1Entities(ref WriterState state) {
 			if (!collectFilteredBlockChildren(state, entity, filtered)) return false;
 			foreach (child; fp.dynarray.slice(filtered))
 				if (!enqueueTier1(state, child)) return false;
-		} else if (isAggregateType(*store, entity)) {
+		} else if (isAggregateType(*store, entity) || (state.eagerBodies && ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, entity))) {
 			if (const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, entity))
-				foreach (field; fp.dynarray.slice(block.related))
-					if (!enqueueTier1(state, field)) return false;
+				foreach (child; fp.dynarray.slice(block.related))
+					if (!enqueueTier1(state, child)) return false;
 		} else if (isDefinedFunction(*store, entity)) {
 			immutable slotIndex = cast(uint) fp.dynarray.size(state.slots);
 			PendingSlot slot;
@@ -651,6 +666,10 @@ private bool enqueueTier1References(ref WriterState state, ecrs.registry.EntityI
 		if (!enqueueTier1(state, typeOf.type)) return false;
 	if (const alias_ = ecrs.context.findComponent!(doir.core.components.ast.Alias)(*store, entity))
 		if (!enqueueTier1(state, alias_.target)) return false;
+	if (state.eagerBodies) {
+		if (const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, entity))
+			if (!enqueueTier1(state, call.callee)) return false;
+	}
 	if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, entity))
 		foreach (item; fp.dynarray.slice(inputs.related))
 			if (!enqueueTier1(state, item)) return false;
@@ -697,7 +716,9 @@ private bool stageTier1Entities(ref WriterState state, ref ecrs.context.Context 
 	foreach (index, entity; entities) {
 		immutable staged = localStaged[index];
 		immutable isRootOrNs = entity == state.primaryRoot || isNamespaceBlock(*state.evaluation, entity);
-		immutable copyMode = isAggregateType(*store, entity) ? doir.core.modules_codec.CopyMode.withBlockNoSpans : doir.core.modules_codec.CopyMode.withoutBlockNoSpans;
+		immutable inlineBlock = isAggregateType(*store, entity)
+			|| (state.eagerBodies && !isRootOrNs && ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, entity));
+		immutable copyMode = inlineBlock ? doir.core.modules_codec.CopyMode.withBlockNoSpans : doir.core.modules_codec.CopyMode.withoutBlockNoSpans;
 		if (!doir.core.modules_codec.copyPersistentComponents(*store, map, tables, entity, staged, copyMode))
 			return false;
 		if (isRootOrNs) {

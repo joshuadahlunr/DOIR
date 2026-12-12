@@ -24,6 +24,6 @@ mizu_backend : namespace = {
 export targets : namespace = {
 	export mizu : compiler.level = compiler.levels.make(mizu_backend)
 	_ : compiler.level = compiler.levels.lower_to(mizu, compiler.levels.builtin, mizu_backend.machine.schedule)
-	_ : compiler.level = compiler.levels.lower_to(std.level, mizu, mizu_backend.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, mizu, mizu_backend.machine.std_schedule)
 	_ : compiler.level = compiler.levels.set_host(mizu)
 }

@@ -28,6 +28,7 @@ static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
+static import doir.core.limits;
 static import doir.core.locations;
 static import doir.core.modules;
 static import doir.core.paste;
@@ -37,8 +38,10 @@ static import doir.core.strings;
 static import doir.core.types;
 static import doir.emission;
 static import doir.emit;
+static import doir.jit_loader;
 static import doir.lowering;
 static import doir.module_cache;
+static import doir.passes;
 static import doir.query;
 static import doir.semantics;
 static import doir.source;
@@ -75,7 +78,10 @@ enum defaultBackendText = "// The default backend (T-Value): Mizu, freestanding,
 	~ "machine_path : compiler.byte_pointer = \"../machines/mizu.doir\"\n_ : compiler.pointer_sized = compiler.paste_file(machine_path)\n"
 	~ "os_path : compiler.byte_pointer = \"../os/os.freestanding.doir\"\n_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
 	~ "format_path : compiler.byte_pointer = \"../formats/format.mizu.doir\"\noutput_path : compiler.byte_pointer = \"program.mizu\"\n"
-	~ "table_hash : alias = instructions.table_hash\nformat_version : alias = instructions.format_version\n_ : compiler.pointer_sized = compiler.paste_file(format_path)\n";
+	~ "table_hash : alias = instructions.table_hash\nformat_version : alias = instructions.format_version\n_ : compiler.pointer_sized = compiler.paste_file(format_path)\n"
+	~ "default_target : compiler.level = compiler.levels.this_file()\n"
+	~ "_ : compiler.level = compiler.levels.lower_to(default_target, compiler.levels.builtin, machine.schedule)\n"
+	~ "_ : compiler.level = compiler.levels.lower_to(std.level, default_target, machine.std_schedule)\n";
 
 /// Where a build finds the files every build has beside the builtin block: `standard.doir` and `reference/`, plus optional `--module-root` cache settings.
 struct Prelude {
@@ -112,17 +118,30 @@ struct Build {
 	doir.semantics.Semantics semantics; /// The core's evaluation under the full profile, which the engine's `Evaluate` queries run; owned.
 	doir.emission.Emission emission; /// What their comptime emitted; owned.
 	doir.tower.Tower tower; /// Their tower; owned.
+	doir.passes.PassRegistry passes; /// Unified compiler pass, built-in check, and `bind_pass` registry; owned.
+	bool passesReady; /// True once `passes` has been populated for this build.
 	doir.emit.EmitState emit; /// Per-function query-owned lowering, regalloc, and emission state; owned.
+	doir.jit_loader.LoadedImage jitImage; /// In-memory W^X native image populated when a schedule runs `jit_load_memory`; owned.
+	doir.jit_loader.HostSymbolResolver jitResolver = null; /// Optional host symbol resolver forwarded to `jit_load_memory`.
+	void* jitResolverContext = null; /// Opaque context forwarded to `jitResolver`.
 	doir.lowering.Lowering lowering; /// Legacy lowering state kept for comptime runs until Slice 6; owned.
 	doir.lowering.Lowering* active; /// The lowering the builtins work on, a comptime run's while one compiles, or null for `lowering`.
 	doir.comptime.Host comptime; /// Runs the comptime calls the core cannot fold on Mizu (`roadmap.md` Phase 7d); set its `timeout` after `open`.
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) committedFiles; /// `SourceFile` entities committed through `doir.source` for this build; owned.
 	doir.module_cache.ModuleCache moduleCache; /// Optional on-disk `.bin.doir` cache when `Prelude.moduleRoot` is non-empty; owned.
 	doir.module_cache.CacheBridge cacheBridge; /// Bridges `Evaluation.importHook` to `moduleCache` and `semantics.evaluation`.
+	fp.string.String preludeDirOwned; /// Owned copy of `Prelude.directory` borrowed by `comptime.preludeDir`.
 	fp.string.String standardPath; /// Path of `std/standard.doir`, kept when caching `std`; owned.
 	fp.string.String standardText; /// Primary text of `std/standard.doir`, kept when caching `std`; owned.
 	fp.dynarray.DynamicArray!ubyte cachedStdBytes; /// Warm `_std/standard.bin.doir` payload loaded when `standardFromCache` is true; owned.
 	bool standardFromCache; /// True when `std` skipped parsing and will splice Tier 1 from `cachedStdBytes`.
+	fp.string.String backendsPathOwned; /// Path of the build's backends file, kept when caching `_backends/*.bin.doir`; owned.
+	fp.string.String backendsTextOwned; /// Primary text of the build's backends file, kept when caching `_backends/*.bin.doir`; owned.
+	fp.dynarray.DynamicArray!ubyte cachedBackendBytes; /// Warm `_backends/<hash>-<stem>.bin.doir` payload when `backendsFromCache` is true; owned.
+	doir.module_cache.BackendCacheMeta cachedBackendMeta; /// Replayed emission/profile metadata when `backendsFromCache` is true; owned.
+	ecrs.registry.EntityId backendsRoot = ecrs.registry.invalidEntity; /// Root entity of the build's backends file, or invalidEntity.
+	ulong builtinDefinesHash = 0; /// Deterministic hash of `compiler.doir` and active `-D` defines.
+	bool backendsFromCache; /// True when the backends file skipped parsing and spliced Tier 1 from `cachedBackendBytes`.
 	ecrs.registry.EntityId subject = ecrs.registry.invalidEntity; /// The root of the file the build is for.
 	ecrs.registry.EntityId topSlot = ecrs.registry.invalidEntity; /// Reserved level-0 slot for `openSharedBase`.
 	bool unreadable; /// Whether a file every build has could not be read, which is reported.
@@ -265,23 +284,7 @@ bool openSharedBase(ref Build build, ref doir.query.QueryEngine engine, ref doir
 	savedDiagnostics = engine.diagnostics;
 	engine.diagnostics = null;
 	scope(exit) engine.diagnostics = savedDiagnostics;
-	auto levels = fp.dynarray.slice(evaluation.levels);
-	foreach_reverse (i, root; levels) {
-		if (i == 0) continue;
-		if (build.standardFromCache && root == standardRoot(build)) {
-			if (!loadCachedStandard(build, i)) evaluation.refused = true;
-			continue;
-		}
-		if (doir.core.evaluation.fileOf(*evaluation, root) is null) continue;
-		cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, false))(*evaluation, root);
-	}
-	levels = fp.dynarray.slice(evaluation.levels);
-	foreach_reverse (i, root; levels) {
-		if (i == 0 || doir.semantics.isFrozen(build.semantics, i)) continue;
-		if (!doir.semantics.freezeLevel(build.semantics, i)) evaluation.refused = true;
-		if (!build.standardFromCache && root == standardRoot(build) && doir.module_cache.isEnabled(build.moduleCache) && !reportedError(build))
-			cast(void) doir.module_cache.saveStandardCache(build.moduleCache, *evaluation, root, fp.string.slice(build.standardPath), fp.string.slice(build.standardText));
-	}
+	evaluateAndFreezeLowerLevels(build, 0, false);
 	return !evaluation.refused && !engine.refused;
 }
 
@@ -321,6 +324,10 @@ bool evaluateDocument(ref Build build, ecrs.registry.EntityId root) {
 	auto evaluation = &build.semantics.evaluation;
 	if (build.unreadable || build.tower.failed) return true;
 	auto engine = build.activeEngine;
+	if (build.comptime.cachedRevision != engine.revision) {
+		doir.comptime.invalidate(build.comptime);
+		build.comptime.cachedRevision = engine.revision;
+	}
 	diagnose.Manager* savedDiagnostics;
 	savedDiagnostics = engine.diagnostics;
 	engine.diagnostics = null;
@@ -343,15 +350,24 @@ bool evaluateDocument(ref Build build, ecrs.registry.EntityId root) {
 /// assert(build.semantics.evaluation.files.isNull);
 /// ---
 void free(ref Build build) {
+	doir.comptime.free(build.comptime);
+	doir.passes.free(build.passes);
+	build.passesReady = false;
+	doir.jit_loader.free(build.jitImage);
 	doir.tower.free(build.tower);
 	doir.emit.free(build.emit);
 	doir.lowering.free(build.lowering);
 	doir.emission.free(build.emission);
 	doir.semantics.free(build.semantics);
 	doir.module_cache.free(build.moduleCache);
+	doir.module_cache.free(build.cachedBackendMeta);
+	fp.string.free(build.preludeDirOwned);
 	fp.string.free(build.standardPath);
 	fp.string.free(build.standardText);
 	fp.dynarray.free(build.cachedStdBytes);
+	fp.string.free(build.backendsPathOwned);
+	fp.string.free(build.backendsTextOwned);
+	fp.dynarray.free(build.cachedBackendBytes);
 	fp.dynarray.free(build.committedFiles);
 	if (build.owned) {
 		if (build.engine.store !is null) doir.query.free(build.engine);
@@ -383,6 +399,10 @@ Outcome evaluate(ref Build build) {
 	assert(build.subject != ecrs.registry.invalidEntity, "evaluating a build that is not open");
 
 	auto engine = build.activeEngine;
+	if (build.comptime.cachedRevision != engine.revision) {
+		doir.comptime.invalidate(build.comptime);
+		build.comptime.cachedRevision = engine.revision;
+	}
 	diagnose.Manager* savedDiagnostics;
 	savedDiagnostics = engine.diagnostics;
 	engine.diagnostics = null;
@@ -390,30 +410,15 @@ Outcome evaluate(ref Build build) {
 	auto evaluation = &build.semantics.evaluation;
 	if (evaluation.refused) return Outcome.refused;
 	if (build.unreadable || build.tower.failed || hasSyntaxErrors(build)) return Outcome.failed;
-	auto levels = fp.dynarray.slice(evaluation.levels);
 	immutable subject = doir.core.evaluation.levelOf(*evaluation, build.subject);
 	assert(subject != fp.pointer.notFound, "the file the build is for is a level");
-	// The other levels first, the lowest first; what they leave pending is not this build's, which demands what it reads of them as it goes.
-	foreach_reverse (i, root; levels) {
-		if (i == subject) continue;
-		if (build.standardFromCache && root == standardRoot(build)) {
-			if (!loadCachedStandard(build, i)) evaluation.refused = true;
-			continue;
-		}
-		if (doir.core.evaluation.fileOf(*evaluation, root) is null) continue; // a namespace level is evaluated with its file
-		cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, false))(*evaluation, root); // `refused` says if it failed
-	}
-	levels = fp.dynarray.slice(evaluation.levels);
-	foreach_reverse (i, root; levels) {
-		if (i == subject || doir.semantics.isFrozen(build.semantics, i)) continue;
-		if (!doir.semantics.freezeLevel(build.semantics, i)) evaluation.refused = true;
-		if (!build.standardFromCache && root == standardRoot(build) && doir.module_cache.isEnabled(build.moduleCache) && !reportedError(build))
-			cast(void) doir.module_cache.saveStandardCache(build.moduleCache, *evaluation, root, fp.string.slice(build.standardPath), fp.string.slice(build.standardText));
-	}
+	evaluateAndFreezeLowerLevels(build, subject, true);
 	evaluation.pendingAt = ecrs.registry.invalidEntity;
 	evaluation.targetSensitivity = doir.core.evaluation.TargetSensitivity.none;
 	evaluation.sensitivitySite = ecrs.registry.invalidEntity;
 	cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, true))(*evaluation, build.subject); // `refused` says if it failed
+	if (!evaluation.refused && !reportedError(build))
+		if (!runChecksForEvaluated(build, true)) evaluation.refused = true;
 	checkFormatImports(build);
 	immutable lowers = evaluation.program != ecrs.registry.invalidEntity && fp.dynarray.size(build.tower.levels) > build.tower.host;
 	if (lowers && !evaluation.refused && evaluation.pendingAt == ecrs.registry.invalidEntity && !reportedError(build))
@@ -424,6 +429,54 @@ Outcome evaluate(ref Build build) {
 	foreach (ref diagnostic; fp.dynarray.slice(evaluation.diagnostics))
 		if (diagnostic.kind == diagnose.Kind.error) return Outcome.failed;
 	return evaluation.pendingAt == ecrs.registry.invalidEntity ? Outcome.built : Outcome.pending;
+}
+
+version(unittest) package(doir) __gshared size_t checkEntityRuns = 0; /// Count of `CheckEntity.compute` executions for incremental memoization tests.
+
+/// Memoized per-entity `L-Sema` check query (`compiler.levels.check(level, name)`): records reads on the check site, the entity, and its body subtree so incremental edits re-check only affected declarations.
+struct CheckEntity {
+	alias Key = ecrs.relation.Relation!2; /// `[checkSite, entity]`.
+	alias Value = bool; /// True if `entity` passed the check without reporting errors.
+
+	/// Runs the registered check named by `key.related[0]` on `key.related[1]`.
+	///
+	/// Params:
+	///   engine = Build query engine.
+	///   key = Check site entity and target entity to check.
+	///
+	/// Returns: True when the check passed without errors.
+	/// Examples:
+	/// ---
+	/// static import doir.query;
+	/// static assert(doir.query.isQuery!CheckEntity);
+	/// ---
+	static Value compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
+		version(unittest) ++checkEntityRuns;
+		immutable checkSite = key.related[0];
+		immutable entity = key.related[1];
+		if (!doir.query.read(engine, checkSite)) return false;
+		auto evaluation = &(cast(doir.semantics.Semantics*) engine.semantics).evaluation;
+		auto build = cast(Build*) evaluation.builtinContext;
+		if (build is null || !recordCheckSubtreeReads(*build, engine, entity, 0)) return false;
+		const named = findTowerCheck(*build, checkSite);
+		if (named is null) return true;
+		if (!ensurePassRegistry(*build)) {
+			doir.query.fail(engine);
+			return false;
+		}
+		const name = doir.core.strings.text(*build.activeStrings, named.name);
+		const entry = doir.passes.find(build.passes, name);
+		if (entry is null) return false;
+		immutable before = fp.dynarray.size(evaluation.diagnostics);
+		immutable passed = doir.passes.runCheckEntity(engine, *evaluation, build.comptime, *entry, checkSite, entity);
+		transferCheckDiagnostics(engine, *evaluation, before);
+		if (evaluation.refused) {
+			evaluation.refused = false;
+			doir.query.fail(engine);
+			return false;
+		}
+		return passed;
+	}
 }
 
 /// The program's lowering onto the host target, as the query that owns what it retires (`L-Lower`, `L-Erase`): it runs the passes of the host's edge onto builtin (`doir.lowering.lower`), then retires each of the program's declarations for the target.
@@ -450,11 +503,7 @@ struct LowerProgram {
 	static Value compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
 		auto evaluation = &(cast(doir.semantics.Semantics*) engine.semantics).evaluation;
 		auto build = cast(Build*) evaluation.builtinContext;
-		// An implicit edge, as the default backend's, has no list, so it runs every pass lowering provides, in order.
-		const edge = hostEdge(*build);
-		const passes = edge is null ? "sequential(inline_functions, assign_registers, materialize_immediates, materialize_labels, lower_functions)" : passesOf(*build, *edge);
-		immutable site = edge is null ? key.related[1] : edge.site;
-		immutable lowered = doir.emit.emitProgram(engine, build.emit, build.emission, key.related[0], key.related[1], 0, passes, site);
+		immutable lowered = runDescentPipeline(*build, engine, key.related[0], key.related[1]);
 		if (lowered != doir.lowering.Lowered.done || build.emit.runtimeLines == 0) return lowered;
 		if (!retireAll(engine, key.related[0], key.related[1])) return doir.lowering.Lowered.failed;
 		return readBarrier(*build, key.related[0]) ? lowered : doir.lowering.Lowered.failed;
@@ -639,6 +688,8 @@ bool report(ref const Build build, ref diagnose.Manager manager) {
 std.typecons.Nullable!(diagnose.Location) locate(ref const Build build, ecrs.registry.EntityId entity) {
 	if (entity == ecrs.registry.invalidEntity || build.activeEngine is null) return typeof(return).init;
 	auto store = build.activeEngine.store;
+	if (const annotated = ecrs.context.findComponent!(doir.core.components.source.SourceAnnotation)(*store, entity))
+		return typeof(return)(diagnose.Location(annotated.location));
 	auto found = doir.core.locations.rootRange(*store, entity);
 	if (found.isNull) return typeof(return).init;
 	auto file = doir.core.evaluation.fileOf(build.semantics.evaluation, found.get.root);
@@ -735,10 +786,18 @@ private bool configureBuildHooks(ref Build build, const Prelude prelude, size_t 
 	build.semantics.evaluation.builtinContext = &build;
 	build.semantics.evaluation.comptimeHook = &runComptime;
 	build.comptime.programBytes = programBytes;
+	if (prelude.directory.length > 0) {
+		const clonedDir = fp.string.clone(prelude.directory);
+		if (clonedDir.isNull) return false;
+		fp.string.free(build.preludeDirOwned);
+		build.preludeDirOwned = cast() clonedDir.get;
+		build.comptime.preludeDir = fp.string.slice(build.preludeDirOwned);
+	}
 	if (prelude.moduleRoot.length > 0) {
 		if (!doir.module_cache.configure(build.moduleCache, prelude.moduleRoot, prelude.projectRoot)) return false;
 		build.cacheBridge = doir.module_cache.CacheBridge(&build.moduleCache, &build.semantics.evaluation);
 		doir.module_cache.attachBridge(build.cacheBridge);
+		build.comptime.moduleCache = &build.moduleCache;
 	}
 	return true;
 }
@@ -796,6 +855,103 @@ private bool attachCommittedSubject(ref Build build, ecrs.registry.EntityId subj
 	return doir.core.paste.pasteFiles(build.semantics.evaluation, build.subject);
 }
 
+// Queues the backends file, deferring parse when the module cache can probe `_backends/<hash>-<stem>.bin.doir`.
+private StandardLoad queueOrDeferBackends(ref Build build, const Prelude prelude, const(char)[] path, const(char)[] text, bool sharedBase, ref PendingFile[4] pending, ref size_t pendingCount, ref size_t backendsSlot, ref fp.string.String backendsOwnedText) {
+	auto backends = sharedBase ? fp.string.joined(prelude.directory, "reference/backends.doir").get(fp.string.String.init) : backendsPath(prelude, path, text);
+	if (backends.isNull) return StandardLoad.failed;
+	if (doir.module_cache.isEnabled(build.moduleCache)) {
+		const readBackends = build.semantics.evaluation.readFile(fp.string.slice(backends));
+		if (!readBackends.isNull) {
+			backendsOwnedText = cast(fp.string.String) readBackends.get;
+			build.backendsPathOwned = backends;
+			return StandardLoad.deferred;
+		}
+	}
+	immutable queued = queueReadFile(build, pending, pendingCount, backends);
+	if (queued.isNull) return StandardLoad.failed;
+	backendsSlot = queued.get;
+	return StandardLoad.queued;
+}
+
+// Commits the deferred backends text on a cache miss (or cache splice fallback); false on refusal.
+private bool commitDeferredBackendsSource(ref Build build, ref fp.string.String backendsOwnedText, ref ecrs.registry.EntityId backendsRoot) {
+	build.backendsTextOwned = backendsOwnedText;
+	backendsOwnedText = fp.string.String.init;
+	PendingFile[1] pendingBackends = [PendingFile(fp.string.String.init, fp.string.String.init, fp.string.slice(build.backendsPathOwned), fp.string.slice(build.backendsTextOwned))];
+	ecrs.registry.EntityId[1] backendRoots;
+	if (!commitPending(build, pendingBackends[], backendRoots[])) return false;
+	backendsRoot = backendRoots[0];
+	build.backendsRoot = backendsRoot;
+	return true;
+}
+
+// Replays cached backend emission settings (`bitOrder` and section definitions) into `build.emission`; false on refusal.
+private bool replayBackendEmission(ref Build build) {
+	build.emission.bitOrder = build.cachedBackendMeta.bitOrder;
+	foreach (ref item; fp.dynarray.slice(build.cachedBackendMeta.sections)) {
+		const copiedName = fp.string.clone(fp.string.slice(item.name));
+		if (copiedName.isNull && fp.string.size(item.name) > 0) return false;
+		doir.emission.Section section;
+		section.name = copiedName.isNull ? fp.string.String.init : cast(fp.string.String) copiedName.get;
+		section.flags = item.flags;
+		section.alignment = item.alignment;
+		section.fixedAddress = item.fixedAddress;
+		section.hasFixedAddress = item.hasFixedAddress;
+		if (!fp.dynarray.pushBack(build.emission.sections, section)) {
+			fp.string.free(section.name);
+			return false;
+		}
+	}
+	return true;
+}
+
+// Replays cached backend register ranges into `build.emit` after the tower and spliced backend root exist; false on refusal.
+private bool replayBackendProfiles(ref Build build) {
+	foreach (ref profile; fp.dynarray.slice(build.cachedBackendMeta.profiles)) {
+		const targetName = fp.string.slice(profile.targetName);
+		immutable targetRoot = targetName.length == 0
+			? build.backendsRoot : directChildNamed(build, build.backendsRoot, targetName);
+		if (targetRoot == ecrs.registry.invalidEntity) continue;
+		foreach (ref range; fp.dynarray.slice(profile.ranges))
+			if (!doir.emit.addRegisterRange(build.emit, targetRoot, range.kind, range.first, range.last))
+				return false;
+	}
+	return true;
+}
+
+// Resolves deferred backends and `standard.doir` (probing `_backends/*.bin.doir` and `_std/standard.bin.doir` caches first); false on refusal.
+private bool resolveDeferredBackendsAndStd(ref Build build, ecrs.registry.EntityId builtin, const(char[])[] defines, StandardLoad backendsLoad, StandardLoad standardLoad, ref fp.string.String backendsOwnedText, ref fp.string.String stdOwnedText, ref ecrs.registry.EntityId backendsRoot, ref ecrs.registry.EntityId standardRoot) {
+	build.builtinDefinesHash = computeBuiltinDefinesHash(defines);
+	bool backendCacheHit = false;
+	if (backendsLoad == StandardLoad.deferred) {
+		backendCacheHit = doir.module_cache.checkBackendCache(build.moduleCache, fp.string.slice(build.backendsPathOwned), fp.string.slice(backendsOwnedText), build.builtinDefinesHash, build.semantics.evaluation.readFile, build.cachedBackendBytes, build.cachedBackendMeta);
+	}
+	if (backendCacheHit) {
+		build.moduleCache.targetFingerprint = build.cachedBackendMeta.targetFingerprint;
+		build.semantics.evaluation.targetFingerprint = build.cachedBackendMeta.targetFingerprint;
+		if (standardLoad == StandardLoad.deferred && !resolveDeferredStandard(build, stdOwnedText, standardRoot)) return false;
+		auto evaluation = &build.semantics.evaluation;
+		if (standardRoot != ecrs.registry.invalidEntity && !doir.core.evaluation.addLevel(*evaluation, standardRoot)) return false;
+		if (!doir.core.evaluation.addLevel(*evaluation, builtin)) return false;
+		immutable loaded = doir.core.modules.loadModuleInterface(*evaluation, ecrs.registry.invalidEntity, fp.dynarray.slice(build.cachedBackendBytes), fp.string.slice(build.backendsPathOwned), 0, doir.core.modules.TargetCheck.ignore);
+		fp.dynarray.clear(evaluation.levels);
+		if (loaded != ecrs.registry.invalidEntity) {
+			backendsRoot = loaded;
+			build.backendsRoot = loaded;
+			build.backendsFromCache = true;
+			++build.moduleCache.backendCacheHits;
+			return replayBackendEmission(build);
+		}
+	}
+	if (backendsLoad == StandardLoad.deferred && !commitDeferredBackendsSource(build, backendsOwnedText, backendsRoot)) return false;
+	if (hasSyntaxErrors(build)) return true;
+	immutable fingerprint = computeTargetFingerprint(build, backendsRoot, defines);
+	build.moduleCache.targetFingerprint = fingerprint;
+	build.semantics.evaluation.targetFingerprint = fingerprint;
+	if (standardLoad == StandardLoad.deferred && !resolveDeferredStandard(build, stdOwnedText, standardRoot)) return false;
+	return true;
+}
+
 // Shared setup for `open`, `openCommitted`, and `openSharedBase`; false on refusal.
 private bool setupBuild(ref Build build, const Prelude prelude, const(char)[] path, const(char)[] text, ecrs.registry.EntityId subjectFile, Role role, const(char[])[] defines, bool sharedBase) {
 	if (!configureBuildHooks(build, prelude, text.length)) return false;
@@ -809,12 +965,12 @@ private bool setupBuild(ref Build build, const Prelude prelude, const(char)[] pa
 		subjectSlot = pendingCount++;
 		pending[subjectSlot] = PendingFile(fp.string.String.init, fp.string.String.init, path, text);
 	}
+	fp.string.String backendsOwnedText;
+	scope(exit) fp.string.free(backendsOwnedText);
+	StandardLoad backendsLoad = StandardLoad.queued;
 	if (sharedBase || role != Role.backends) {
-		auto backends = sharedBase ? fp.string.joined(prelude.directory, "reference/backends.doir").get(fp.string.String.init) : backendsPath(prelude, path, text);
-		if (backends.isNull) return false;
-		immutable queued = queueReadFile(build, pending, pendingCount, backends);
-		if (queued.isNull) return false;
-		backendsSlot = queued.get;
+		backendsLoad = queueOrDeferBackends(build, prelude, path, text, sharedBase, pending, pendingCount, backendsSlot, backendsOwnedText);
+		if (backendsLoad == StandardLoad.failed) return false;
 	}
 	fp.string.String stdOwnedText;
 	scope(exit) fp.string.free(stdOwnedText);
@@ -830,13 +986,11 @@ private bool setupBuild(ref Build build, const Prelude prelude, const(char)[] pa
 	if (defines.length && !addDefines(build, builtin, defines)) return false;
 	if (build.unreadable || hasSyntaxErrors(build)) return true;
 
-	immutable backendsRoot = backendsSlot == fp.pointer.notFound ? ecrs.registry.invalidEntity : roots[backendsSlot];
-	immutable fingerprint = computeTargetFingerprint(build, backendsRoot, defines);
-	build.moduleCache.targetFingerprint = fingerprint;
-	build.semantics.evaluation.targetFingerprint = fingerprint;
-
+	ecrs.registry.EntityId backendsRoot = backendsSlot == fp.pointer.notFound ? ecrs.registry.invalidEntity : roots[backendsSlot];
+	build.backendsRoot = backendsRoot;
 	ecrs.registry.EntityId standardRoot = standardSlot == fp.pointer.notFound ? ecrs.registry.invalidEntity : roots[standardSlot];
-	if (standardLoad == StandardLoad.deferred && !resolveDeferredStandard(build, stdOwnedText, standardRoot)) return false;
+	if (!resolveDeferredBackendsAndStd(build, builtin, defines, backendsLoad, standardLoad, backendsOwnedText, stdOwnedText, backendsRoot, standardRoot))
+		return false;
 	if (hasSyntaxErrors(build)) return true;
 
 	ecrs.registry.EntityId[3] files;
@@ -844,7 +998,16 @@ private bool setupBuild(ref Build build, const Prelude prelude, const(char)[] pa
 	if (!sharedBase) files[fileCount++] = build.subject;
 	if (backendsRoot != ecrs.registry.invalidEntity) files[fileCount++] = backendsRoot;
 	if (standardRoot != ecrs.registry.invalidEntity) files[fileCount++] = standardRoot;
-	return finishSetupTower(build, prelude, builtin, files[0 .. fileCount], standardRoot, sharedBase);
+	if (!finishSetupTower(build, prelude, builtin, files[0 .. fileCount], standardRoot, sharedBase)) return false;
+	if (build.backendsFromCache && !build.tower.failed && !replayBackendProfiles(build)) return false;
+	return true;
+}
+
+private ulong computeBuiltinDefinesHash(const(char[])[] defines) {
+	ulong hash = doir.core.modules.hashText(builtinText);
+	foreach (defineLine; defines)
+		hash = hashCombine(hash, doir.core.modules.hashText(defineLine));
+	return hash == 0 ? 1UL : hash;
 }
 
 // Computes a deterministic target fingerprint from the builtin block, backends files (with pasted machine/OS/format sources), and `-D` defines.
@@ -890,10 +1053,12 @@ private bool finishSetupTower(ref Build build, const Prelude prelude, ecrs.regis
 		scope(exit) fp.string.free(defaultPath.get);
 		PendingFile[1] fallback = [PendingFile(fp.string.String.init, fp.string.String.init, fp.string.slice(defaultPath.get), defaultBackendText)];
 		ecrs.registry.EntityId[1] root;
-		if (!commitPending(build, fallback[], root[]) || !doir.tower.addDefaultBackend(build.tower, root[0])) return false;
+		if (!commitPending(build, fallback[], root[]) || !doir.tower.addDefaultBackendWithEdges(build.tower, build.semantics.evaluation, files, root[0])) return false;
 	}
 	build.tower.standard = standardRoot == ecrs.registry.invalidEntity ? fp.pointer.notFound : doir.tower.levelOfRoot(build.tower, standardRoot);
 	if (!build.tower.failed && !doir.tower.finishTower(build.tower, build.semantics.evaluation)) return false;
+	if (!build.tower.failed && build.tower.jitBackend != fp.pointer.notFound)
+		build.comptime.jitBackendRoot = build.tower.levels[build.tower.jitBackend].root;
 	return build.tower.failed || (doir.tower.bindSites(build.tower, *build.activeEngine.store) && addLevels(build, sharedBase));
 }
 
@@ -928,6 +1093,33 @@ private fp.string.String backendsPath(const Prelude prelude, const(char)[] path,
 	return fp.string.String.init;
 }
 
+// Evaluates, checks, freezes, and caches every level below `skipIndex` (lowest first).
+private void evaluateAndFreezeLowerLevels(ref Build build, size_t skipIndex, bool runChecks) {
+	auto evaluation = &build.semantics.evaluation;
+	auto levels = fp.dynarray.slice(evaluation.levels);
+	foreach_reverse (i, root; levels) {
+		if (i == skipIndex) continue;
+		if (build.backendsFromCache && root == build.backendsRoot) continue;
+		if (build.standardFromCache && root == standardRoot(build)) {
+			if (!loadCachedStandard(build, i)) evaluation.refused = true;
+			continue;
+		}
+		if (doir.core.evaluation.fileOf(*evaluation, root) is null) continue;
+		cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, false))(*evaluation, root);
+	}
+	levels = fp.dynarray.slice(evaluation.levels);
+	if (runChecks && !evaluation.refused && !reportedError(build))
+		if (!runChecksForEvaluated(build, false)) evaluation.refused = true;
+	foreach_reverse (i, root; levels) {
+		if (i == skipIndex || doir.semantics.isFrozen(build.semantics, i)) continue;
+		if (!doir.semantics.freezeLevel(build.semantics, i)) evaluation.refused = true;
+		if (!build.backendsFromCache && root == build.backendsRoot && doir.module_cache.isEnabled(build.moduleCache) && !reportedError(build))
+			cast(void) doir.module_cache.saveBackendCache(build.moduleCache, *evaluation, build.emission, build.emit, root, fp.string.slice(build.backendsPathOwned), fp.string.slice(build.backendsTextOwned), build.builtinDefinesHash);
+		if (!build.standardFromCache && root == standardRoot(build) && doir.module_cache.isEnabled(build.moduleCache) && !reportedError(build))
+			cast(void) doir.module_cache.saveStandardCache(build.moduleCache, *evaluation, root, fp.string.slice(build.standardPath), fp.string.slice(build.standardText));
+	}
+}
+
 // Demands `declaration`'s evaluation; one the build is for that is left pending makes the build pending, at the call that is (C-Order).
 private bool demand(ref Build build, ecrs.registry.EntityId declaration, bool counts) {
 	const evaluated = doir.query.query!(doir.semantics.Evaluate)(*build.activeEngine, doir.semantics.Evaluate.Key([declaration]));
@@ -946,19 +1138,62 @@ private ecrs.registry.EntityId standardRoot(ref const Build build) {
 	return build.tower.levels[build.tower.standard].root;
 }
 
-// The host target's edge onto builtin, whose pass list lowering runs; null if it has none written.
-private const(doir.tower.Edge)* hostEdge(ref const Build build) {
-	foreach (ref edge; fp.dynarray.slice(build.tower.edges))
-		if (edge.explicit && edge.from == build.tower.host && edge.to == 0) return &edge;
-	return null;
-}
-
 // The text of an edge's pass list, a string literal its `passes` declaration is bound to; empty if it is none.
 private const(char)[] passesOf(ref Build build, ref const doir.tower.Edge edge) {
 	if (edge.passes == ecrs.registry.invalidEntity) return null;
 	const value = doir.core.folding.valueOf(build.semantics.evaluation, edge.passes);
 	if (value.isNull || value.get.kind != doir.core.components.semantics.ComptimeKind.bytes) return null;
 	return doir.core.strings.text(*build.activeStrings, doir.core.strings.StringId(cast(uint) value.get.bits));
+}
+
+// Walks every declared lowering edge from `program` down through `target` onto `builtin` (`L-Lower`), executing each edge's schedule through `doir.passes.runSchedule`.
+private doir.lowering.Lowered runDescentPipeline(ref Build build, ref doir.query.QueryEngine engine, ecrs.registry.EntityId program, ecrs.registry.EntityId target) {
+	auto evaluation = &build.semantics.evaluation;
+	if (!ensurePassRegistry(build)) {
+		evaluation.refused = true;
+		return doir.lowering.Lowered.failed;
+	}
+	immutable programLevel = doir.tower.levelOfRoot(build.tower, program);
+	immutable targetLevel = doir.tower.levelOfRoot(build.tower, target);
+	if (programLevel == fp.pointer.notFound || targetLevel == fp.pointer.notFound) return doir.lowering.Lowered.done;
+	fp.dynarray.DynamicArray!size_t pathEdges;
+	scope(exit) fp.dynarray.free(pathEdges);
+	if (!doir.tower.descentPath(build.tower, programLevel, targetLevel, pathEdges)) {
+		evaluation.refused = true;
+		return doir.lowering.Lowered.failed;
+	}
+	doir.emit.EmitPipeline pipeline;
+	pipeline.state = &build.emit;
+	pipeline.emission = &build.emission;
+	pipeline.jitImage = &build.jitImage;
+	pipeline.jitResolver = build.jitResolver;
+	pipeline.jitResolverContext = build.jitResolverContext;
+	scope(exit) doir.emit.free(pipeline);
+	doir.passes.PassContext context;
+	context.engine = &engine;
+	context.evaluation = evaluation;
+	context.tower = &build.tower;
+	context.comptime = &build.comptime;
+	context.driver = &pipeline;
+	context.program = program;
+	context.target = target;
+	context.activeRoot = program;
+	context.targetIndex = 0;
+	const edges = fp.dynarray.slice(build.tower.edges);
+	foreach (edgeIndex; fp.dynarray.slice(pathEdges)) {
+		const edge = &edges[edgeIndex];
+		if (!edge.explicit) continue;
+		const schedule = passesOf(build, *edge);
+		context.edgeSite = edge.site != ecrs.registry.invalidEntity ? edge.site : target;
+		context.fromLevel = edge.from;
+		context.toLevel = edge.to;
+		bool changed;
+		changed = false;
+		immutable outcome = doir.passes.runSchedule(build.passes, context, schedule, changed);
+		if (outcome == doir.passes.PassOutcome.pending) return doir.lowering.Lowered.pending;
+		if (outcome == doir.passes.PassOutcome.failed) return doir.lowering.Lowered.failed;
+	}
+	return doir.lowering.Lowered.done;
 }
 
 // Retires every declaration in the program, through its blocks and bodies, for `target` (L-Erase); false on refusal.
@@ -1016,6 +1251,8 @@ private bool ownsQuery(ref const Build build, ecrs.registry.EntityId owner) {
 	auto store = build.activeEngine.store;
 	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!(doir.semantics.Evaluate))(*store, owner))
 		return doir.core.evaluation.levelOf(build.semantics.evaluation, fileRootOf(build, key.key.related[0])) != fp.pointer.notFound;
+	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!CheckEntity)(*store, owner))
+		return doir.core.evaluation.levelOf(build.semantics.evaluation, fileRootOf(build, key.key.related[1])) != fp.pointer.notFound;
 	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!LowerProgram)(*store, owner))
 		return key.key.related[0] == build.subject;
 	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!(doir.emit.LowerFunction))(*store, owner))
@@ -1152,6 +1389,126 @@ private size_t towerLevelOf(ref const Build build, ecrs.registry.EntityId entity
 	return fp.pointer.notFound;
 }
 
+// Populates `build.passes` once with compiler checks and tower `bind_pass` functions; false on allocation refusal.
+private bool ensurePassRegistry(ref Build build) {
+	if (build.passesReady) return true;
+	if (!doir.passes.registerBuiltinChecks(build.passes)
+		|| !doir.emit.registerCompilerPasses(build.passes)
+		|| !doir.passes.registerBoundPasses(build.passes, build.tower, *build.activeStrings))
+		return false;
+	build.passesReady = true;
+	return true;
+}
+
+private const(doir.tower.Named)* findTowerCheck(ref const Build build, ecrs.registry.EntityId checkSite) {
+	foreach (ref item; fp.dynarray.slice(build.tower.checks))
+		if (item.site == checkSite) return &item;
+	return null;
+}
+
+// bounded: `doir.core.limits.maxNesting`, the maximum block nesting depth
+private bool recordCheckSubtreeReads(ref const Build build, ref doir.query.QueryEngine engine, ecrs.registry.EntityId entity, size_t depth) {
+	if (!doir.query.read(engine, entity)) return false;
+	if (depth >= doir.core.limits.maxNesting) return true;
+	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*engine.store, entity);
+	if (entries is null) return true;
+	foreach (child; fp.dynarray.slice(entries.related)) {
+		if (doir.tower.levelOfRoot(build.tower, child) != fp.pointer.notFound) continue;
+		if (!recordCheckSubtreeReads(build, engine, child, depth + 1)) return false;
+	}
+	return true;
+}
+
+// Moves diagnostics reported during `CheckEntity` into query-owned `QueryDiagnostics` so cache hits replay them.
+private void transferCheckDiagnostics(ref doir.query.QueryEngine engine, ref doir.core.evaluation.Evaluation evaluation, size_t before) {
+	auto items = fp.dynarray.slice(evaluation.diagnostics);
+	foreach (ref diagnostic; items[before .. $]) {
+		doir.core.diagnostics.Related[8] related;
+		size_t count = 0;
+		foreach (ref annotation; fp.dynarray.slice(diagnostic.annotations))
+			if (count < related.length) related[count++] = doir.core.diagnostics.Related([annotation.target], fp.string.slice(annotation.message));
+		cast(void) doir.query.report(engine, diagnostic.subject, diagnostic.kind, fp.string.slice(diagnostic.message), fp.string.slice(diagnostic.hint), related[0 .. count]);
+		doir.core.diagnostics.free(diagnostic);
+	}
+	cast(void) fp.dynarray.resize(evaluation.diagnostics, before);
+}
+
+// Runs `L-Sema` checks for either non-subject levels (`forSubject == false`) or `subject` and its nested levels (`forSubject == true`), lowest rank first.
+private bool runChecksForEvaluated(ref Build build, bool forSubject) {
+	if (fp.dynarray.size(build.tower.checks) == 0) return true;
+	const levels = fp.dynarray.slice(build.tower.levels);
+	size_t[doir.core.evaluation.maxTowerLevels] order;
+	size_t count = 0;
+	foreach (index; 1 .. levels.length) {
+		immutable belongsToSubject = levels[index].root == build.subject || fileRootOf(build, levels[index].root) == build.subject;
+		if (belongsToSubject != forSubject) continue;
+		order[count++] = index;
+	}
+	foreach (i; 1 .. count)
+		for (size_t j = i; j > 0 && levels[order[j - 1]].rank > levels[order[j]].rank; --j) {
+			immutable swap = order[j];
+			order[j] = order[j - 1];
+			order[j - 1] = swap;
+		}
+	foreach (towerLevel; order[0 .. count])
+		if (!runLevelChecks(build, towerLevel)) return false;
+	return true;
+}
+
+// Runs every `compiler.levels.check` attached to `towerLevel` as memoized `CheckEntity` queries; false on refusal.
+private bool runLevelChecks(ref Build build, size_t towerLevel) {
+	bool hasCheck = false;
+	foreach (ref item; fp.dynarray.slice(build.tower.checks))
+		if (item.level == towerLevel) {
+			hasCheck = true;
+			break;
+		}
+	if (!hasCheck) return true;
+	if (!ensurePassRegistry(build)) return false;
+	immutable levelRoot = build.tower.levels[towerLevel].root;
+	foreach (ref item; fp.dynarray.slice(build.tower.checks)) {
+		if (item.level != towerLevel) continue;
+		const name = doir.core.strings.text(*build.activeStrings, item.name);
+		const entry = doir.passes.find(build.passes, name);
+		if (entry is null) {
+			auto message = fp.string.joined("L-Sema: unknown check `", name, "` attached to level");
+			if (message.isNull) return false;
+			scope(exit) fp.string.free(message.get);
+			if (!doir.core.evaluation.report(build.semantics.evaluation, item.site, diagnose.Kind.error, fp.string.slice(message.get), "name a compiler-provided check or bind a check function with `compiler.levels.bind_pass`"))
+				return false;
+			continue;
+		}
+		if (!doir.passes.visibleForCheck(build.tower, *entry, towerLevel)) {
+			immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([entry.site], "bound here, not in a level beneath the checked level")];
+			if (!doir.core.evaluation.report(build.semantics.evaluation, item.site, diagnose.Kind.error, "L-Bind: check function is not declared in a level beneath the level it checks", "declare and bind the check function in a lower level", related[]))
+				return false;
+			continue;
+		}
+		if (!demandCheckBlock(build, item.site, levelRoot, 0)) return false;
+	}
+	return true;
+}
+
+// bounded: `doir.core.limits.maxNesting`, the maximum block nesting depth
+private bool demandCheckBlock(ref Build build, ecrs.registry.EntityId checkSite, ecrs.registry.EntityId block, size_t depth) {
+	if (depth > doir.core.limits.maxNesting) return true;
+	if (!doir.core.evaluation.ensureBodyHydrated(build.semantics.evaluation, block)) return false;
+	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*build.activeEngine.store, block);
+	if (entries is null) return true;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) snapshot;
+	scope(exit) fp.dynarray.free(snapshot);
+	foreach (child; fp.dynarray.slice(entries.related))
+		if (!fp.dynarray.pushBack(snapshot, child)) return false;
+	foreach (entity; fp.dynarray.slice(snapshot)) {
+		if (doir.tower.levelOfRoot(build.tower, entity) != fp.pointer.notFound) continue;
+		if (doir.query.query!CheckEntity(*build.activeEngine, CheckEntity.Key([checkSite, entity])) is null)
+			return false;
+		if (doir.core.evaluation.hasBody(*build.activeEngine.store, entity))
+			if (!demandCheckBlock(build, checkSite, entity, depth + 1)) return false;
+	}
+	return true;
+}
+
 // Rejects any target whose format sets `object.dynamic_imports = 0` when a `load_from_library` binding belongs to or lowers onto it (`O-Format`).
 private void checkFormatImports(ref Build build) {
 	auto store = build.activeEngine.store;
@@ -1193,6 +1550,7 @@ private extern(C) doir.core.host.HookResult foldBuiltin(void* host, ecrs.registr
 	const path = doir.core.profile.builtinPath(*evaluation, prototype, buffer);
 	auto given = arguments[0 .. count];
 	if (fp.string.startsWith(path, "levels.")) return doir.tower.fold(build.tower, *evaluation, call, path["levels.".length .. $], given, result);
+	if (path == "jit_backend") return doir.tower.fold(build.tower, *evaluation, call, path, given, result);
 	if (path == "load_library") return doir.core.host.loadLibrary(*evaluation, site, given, *result);
 	if (path == "load_from_library") return doir.core.host.loadFromLibrary(*evaluation, site, given, *result);
 	if (path == "set_symbol_name") return doir.core.host.setSymbolName(*evaluation, site, given, *result);
@@ -1996,7 +2354,7 @@ version(unittest) {
 		~ "export targets : namespace = {\n"
 		~ "\texport mizu : compiler.level = compiler.levels.make(mizu_inspect)\n"
 		~ "\t_ : compiler.level = compiler.levels.lower_to(mizu, compiler.levels.builtin, mizu_inspect.machine.schedule)\n"
-		~ "\t_ : compiler.level = compiler.levels.lower_to(std.level, mizu, mizu_inspect.machine.schedule)\n}\n";
+		~ "\t_ : compiler.level = compiler.levels.lower_to(std.level, mizu, mizu_inspect.machine.std_schedule)\n}\n";
 
 	assert(fp.io.writeFile("bin/slice5_backends.doir", writerBackends), "writes temp backends");
 	scope(exit) cast(void) fp.io.removeFile("bin/slice5_backends.doir");
@@ -2086,9 +2444,10 @@ version(unittest) {
 		~ "}\n"
 		~ "export targets : namespace = {\n"
 		~ "\texport flat : compiler.level = compiler.levels.make(abstract_target)\n"
-		~ "\tsched : compiler.byte_pointer = \"sequential(inline_functions, assign_registers, materialize_immediates, materialize_labels, lower_functions)\"\n"
+		~ "\tstd_sched : compiler.byte_pointer = \"inline_functions\"\n"
+		~ "\tsched : compiler.byte_pointer = \"sequential(assign_registers, materialize_immediates, materialize_labels, lower_functions, place_sections, write_object)\"\n"
 		~ "\t_ : compiler.level = compiler.levels.lower_to(flat, compiler.levels.builtin, sched)\n"
-		~ "\t_ : compiler.level = compiler.levels.lower_to(std.level, flat, sched)\n}\n";
+		~ "\t_ : compiler.level = compiler.levels.lower_to(std.level, flat, std_sched)\n}\n";
 
 	assert(fp.io.writeFile("bin/slice6_backends.doir", nonMizuBackends), "writes non-Mizu backends");
 	scope(exit) cast(void) fp.io.removeFile("bin/slice6_backends.doir");
@@ -2128,7 +2487,7 @@ version(unittest) {
 		~ "export targets : namespace = {\n"
 		~ "\texport x64 : compiler.level = compiler.levels.make(x64_flat)\n"
 		~ "\t_ : compiler.level = compiler.levels.lower_to(x64, compiler.levels.builtin, x64_flat.machine.schedule)\n"
-		~ "\t_ : compiler.level = compiler.levels.lower_to(std.level, x64, x64_flat.machine.schedule)\n}\n";
+		~ "\t_ : compiler.level = compiler.levels.lower_to(std.level, x64, x64_flat.machine.std_schedule)\n}\n";
 
 	private ulong buildAndRunX64(const(char)[] sourceBody) {
 		assert(fp.io.writeFile("bin/slice7_x64_backends.doir", x64FlatBackends), "writes x64 flat backends");
@@ -2275,7 +2634,7 @@ version(unittest) {
 		~ "export targets : namespace = {\n"
 		~ "\texport hex : compiler.level = compiler.levels.make(x64_hex)\n"
 		~ "\t_ : compiler.level = compiler.levels.lower_to(hex, compiler.levels.builtin, x64_hex.machine.schedule)\n"
-		~ "\t_ : compiler.level = compiler.levels.lower_to(std.level, hex, x64_hex.machine.schedule)\n}\n";
+		~ "\t_ : compiler.level = compiler.levels.lower_to(std.level, hex, x64_hex.machine.std_schedule)\n}\n";
 	assert(fp.io.writeFile("bin/slice8_hex_backends.doir", hexBackends), "writes hex backends");
 	scope(exit) cast(void) fp.io.removeFile("bin/slice8_hex_backends.doir");
 	Build build;
@@ -2331,7 +2690,13 @@ version(unittest) {
 	enum leafPath = srcDir ~ "/leaf.doir";
 	enum midPath = srcDir ~ "/mid.doir";
 	enum appPath = srcDir ~ "/app.doir";
+	const refBackendCache = doir.module_cache.backendCachePath(cacheDir, "reference/backends.doir").get;
+	scope(exit) fp.string.free(refBackendCache);
+	const refBackendMeta = fp.string.joined(fp.string.slice(refBackendCache), ".meta").get;
+	scope(exit) fp.string.free(refBackendMeta);
 	cast(void) fp.io.removeFile(cacheDir ~ "/_std/standard.bin.doir");
+	cast(void) fp.io.removeFile(fp.string.slice(refBackendCache));
+	cast(void) fp.io.removeFile(fp.string.slice(refBackendMeta));
 	cast(void) fp.io.removeFile(cacheDir ~ "/leaf.bin.doir");
 	cast(void) fp.io.removeFile(cacheDir ~ "/mid.bin.doir");
 	scope(exit) {
@@ -2339,6 +2704,8 @@ version(unittest) {
 		cast(void) fp.io.removeFile(midPath);
 		cast(void) fp.io.removeFile(appPath);
 		cast(void) fp.io.removeFile(cacheDir ~ "/_std/standard.bin.doir");
+		cast(void) fp.io.removeFile(fp.string.slice(refBackendCache));
+		cast(void) fp.io.removeFile(fp.string.slice(refBackendMeta));
 		cast(void) fp.io.removeFile(cacheDir ~ "/leaf.bin.doir");
 		cast(void) fp.io.removeFile(cacheDir ~ "/mid.bin.doir");
 	}
@@ -2445,5 +2812,506 @@ version(unittest) {
 		const foldedValue = doir.core.folding.valueOf(invalid.semantics.evaluation, answerEnt);
 		assert(!foldedValue.isNull, "interface-change build folded answer");
 		assert(foldedValue.get.bits == 37, "interface-change build folds 3 + 25 + 9 == 37");
+	}
+}
+
+@system unittest { // Phase 12 Slice 3: user bind_pass L-Sema checks, read-only M-Freeze enforcement, L-Bind visibility, and incremental CheckEntity memoization
+	enum rulesPrefix = "rules : namespace = {\n"
+		~ "\tsecret : () -> std.numbers.u64 = {\n\t\tv : std.numbers.u64 = 1\n\t\t_ : _ = std.return(v)\n\t}\n"
+		~ "\tforbid_secret : (entity: std.meta.entity) -> void = {\n"
+		~ "\t\tis_c : std.u1 = std.meta.ir.is_call(entity)\n"
+		~ "\t\tcheck_target : block = {\n"
+		~ "\t\t\tcallee : std.meta.entity = std.meta.ir.callee(entity)\n"
+		~ "\t\t\tbanned : std.meta.entity = std.meta.entity_of(secret)\n"
+		~ "\t\t\tmatched : std.u1 = std.integer.is_equal(callee, banned)\n"
+		~ "\t\t\tfail_branch : block = {\n"
+		~ "\t\t\t\tloc : std.meta.source_location.location = std.meta.source_location.get(entity)\n"
+		~ "\t\t\t\tmsg : std.c_string = \"L-Sema: calls to rules.secret are forbidden\"\n"
+		~ "\t\t\t\thelp : std.c_string = \"remove the call to rules.secret\"\n"
+		~ "\t\t\t\t_ : void = std.diagnostics.error(msg, help, loc)\n"
+		~ "\t\t\t\t_ : _ = std.block_result(std.nothing)\n"
+		~ "\t\t\t}\n"
+			~ "\t\t\tok_branch : block = { _ : _ = std.block_result(std.nothing) ; }\n"
+		~ "\t\t\t_ : void = std.if(matched, fail_branch, ok_branch)\n"
+		~ "\t\t\t_ : _ = std.block_result(std.nothing)\n"
+		~ "\t\t}\n"
+		~ "\t\tskip_branch : block = { _ : _ = std.block_result(std.nothing) ; }\n"
+		~ "\t\t_ : void = std.if(is_c, check_target, skip_branch)\n"
+		~ "\t\t_ : _ = std.return(std.nothing)\n"
+		~ "\t}\n"
+		~ "\tcheck_name : compiler.byte_pointer = \"forbid_secret\"\n"
+		~ "\t_ : (entity: std.meta.entity) -> void = compiler.levels.bind_pass(forbid_secret, check_name)\n"
+		~ "}\n"
+		~ "rules_level : compiler.level = compiler.levels.make(rules)\n"
+		~ "prog_level : compiler.level = compiler.levels.this_file()\n"
+		~ "empty_sched : compiler.byte_pointer = \"\"\n"
+		~ "_ : compiler.level = compiler.levels.lower_to(prog_level, rules_level, empty_sched)\n"
+		~ "_ : compiler.level = compiler.levels.lower_to(rules_level, std.level, empty_sched)\n"
+		~ "_ : compiler.level = compiler.levels.check(prog_level, rules.check_name)\n";
+
+	// 1. User L-Sema check rejects a forbidden call inside a program function.
+	{
+		Build bad;
+		scope(exit) free(bad);
+		assert(open(bad, Prelude.init, "bad_check.doir", rulesPrefix
+			~ "caller : () -> std.numbers.u64 = {\n\tx : std.numbers.u64 = rules.secret()\n\t_ : _ = std.return(x)\n}\n"), "opens failing L-Sema test");
+		assert(evaluate(bad) == Outcome.failed, "user bind_pass check rejects forbidden call");
+		bool foundDiagnostic = false;
+		foreach (ref diagnostic; fp.dynarray.slice(bad.semantics.evaluation.diagnostics))
+			if (fp.string.contains(fp.string.slice(diagnostic.message), "rules.secret are forbidden")) foundDiagnostic = true;
+		assert(foundDiagnostic, "reported custom std.diagnostics.error from user check");
+	}
+
+	// 2. Clean program passes the same user check.
+	{
+		Build good;
+		scope(exit) free(good);
+		assert(open(good, Prelude.init, "good_check.doir", rulesPrefix
+			~ "foo : () -> std.numbers.u64 = {\n\tx : std.numbers.u64 = 7\n\t_ : _ = std.return(x)\n}\n"), "opens passing L-Sema test");
+		assert(evaluate(good) == Outcome.built, "clean program passes user bind_pass check");
+	}
+
+	// 3. Attempting IR mutation inside an L-Sema check fails with M-Freeze.
+	{
+		enum mutatingCheck = "mut_rules : namespace = {\n"
+			~ "\ttarget_fn : () -> std.numbers.u64 = {\n\t\tv : std.numbers.u64 = 1\n\t\t_ : _ = std.return(v)\n\t}\n"
+			~ "\tbad_mut : (entity: std.meta.entity) -> void = {\n"
+			~ "\t\tis_c : std.u1 = std.meta.ir.is_call(entity)\n"
+			~ "\t\ttry_mut : block = {\n"
+			~ "\t\t\trepl : std.meta.entity = std.meta.entity_of(target_fn)\n"
+			~ "\t\t\t_ : std.meta.entity = std.meta.ir.replace_callee(entity, repl)\n"
+			~ "\t\t\t_ : _ = std.block_result(std.nothing)\n"
+			~ "\t\t}\n"
+			~ "\t\tskip : block = { _ : _ = std.block_result(std.nothing) ; }\n"
+			~ "\t\t_ : void = std.if(is_c, try_mut, skip)\n"
+			~ "\t\t_ : _ = std.return(std.nothing)\n"
+			~ "\t}\n"
+			~ "\tname : compiler.byte_pointer = \"bad_mut\"\n"
+			~ "\t_ : (entity: std.meta.entity) -> void = compiler.levels.bind_pass(bad_mut, name)\n"
+			~ "}\n"
+			~ "mut_level : compiler.level = compiler.levels.make(mut_rules)\n"
+			~ "p_level : compiler.level = compiler.levels.this_file()\n"
+			~ "es : compiler.byte_pointer = \"\"\n"
+			~ "_ : compiler.level = compiler.levels.lower_to(p_level, mut_level, es)\n"
+			~ "_ : compiler.level = compiler.levels.lower_to(mut_level, std.level, es)\n"
+			~ "_ : compiler.level = compiler.levels.check(p_level, mut_rules.name)\n"
+			~ "caller : () -> std.numbers.u64 = {\n\tx : std.numbers.u64 = mut_rules.target_fn()\n\t_ : _ = std.return(x)\n}\n";
+		Build frozen;
+		scope(exit) free(frozen);
+		assert(open(frozen, Prelude.init, "frozen_check.doir", mutatingCheck), "opens M-Freeze check test");
+		assert(evaluate(frozen) == Outcome.failed, "mutating IR inside L-Sema check fails");
+		bool foundFreeze = false;
+		foreach (ref diagnostic; fp.dynarray.slice(frozen.semantics.evaluation.diagnostics))
+			if (fp.string.contains(fp.string.slice(diagnostic.message), "M-Freeze:")) foundFreeze = true;
+		assert(foundFreeze, "reports M-Freeze when L-Sema check tries to mutate IR");
+	}
+
+	// 4. Incremental CheckEntity memoization: editing foo re-runs CheckEntity for foo only, never untouched bar.
+	{
+		auto store = ecrs.context.create();
+		scope(exit) ecrs.context.free(store);
+		auto engine = doir.query.create(store);
+		scope(exit) doir.query.free(engine);
+		doir.core.strings.Strings strings;
+		scope(exit) doir.core.strings.free(strings);
+		engine.strings = &strings;
+		immutable file = doir.source.addFile(engine, strings, "inc_check.doir");
+		enum v1 = rulesPrefix
+			~ "foo : () -> std.numbers.u64 = {\n\tx : std.numbers.u64 = 1\n\t_ : _ = std.return(x)\n}\n"
+			~ "bar : () -> std.numbers.u64 = {\n\ty : std.numbers.u64 = 2\n\t_ : _ = std.return(y)\n}\n";
+		enum v2 = rulesPrefix
+			~ "foo : () -> std.numbers.u64 = {\n\tx : std.numbers.u64 = 9\n\t_ : _ = std.return(x)\n}\n"
+			~ "bar : () -> std.numbers.u64 = {\n\ty : std.numbers.u64 = 2\n\t_ : _ = std.return(y)\n}\n";
+		assert(doir.source.commit(engine, strings, file, v1) == 0, "commits check v1");
+		Build inc;
+		scope(exit) free(inc);
+		assert(openCommitted(inc, engine, strings, Prelude.init, file), "opens incremental check build");
+		assert(evaluate(inc) == Outcome.built, "initial checked build succeeds");
+		immutable checkSite = inc.tower.checks[0].site;
+		immutable root = doir.source.rootOf(engine, file);
+		const topEntries = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(store, root).related);
+		immutable fooEntity = topEntries[$ - 2];
+		immutable barEntity = topEntries[$ - 1];
+
+		checkEntityRuns = 0;
+		const fooCached = doir.query.query!CheckEntity(engine, CheckEntity.Key([checkSite, fooEntity]));
+		const barCached = doir.query.query!CheckEntity(engine, CheckEntity.Key([checkSite, barEntity]));
+		assert(fooCached !is null, "foo check returned a value");
+		assert(*fooCached, "foo check passed");
+		assert(barCached !is null, "bar check returned a value");
+		assert(*barCached, "bar check passed");
+		assert(checkEntityRuns == 0, "both foo and bar hit memoized CheckEntity");
+
+		assert(doir.source.commit(engine, strings, file, v2) == 0, "commits edit to foo body only");
+		const fooAfter = doir.query.query!CheckEntity(engine, CheckEntity.Key([checkSite, fooEntity]));
+		const barAfter = doir.query.query!CheckEntity(engine, CheckEntity.Key([checkSite, barEntity]));
+		assert(fooAfter !is null, "foo re-check returned a value");
+		assert(*fooAfter, "foo re-checked cleanly");
+		assert(barAfter !is null, "bar re-check returned a value");
+		assert(*barAfter, "bar stayed valid");
+		assert(checkEntityRuns == 1, "editing foo re-ran CheckEntity for foo only and zero times for untouched bar");
+	}
+}
+
+@system unittest { // Phase 12 Slice 4: custom DSL level lowered via bind_pass + std.meta.ir.* onto Mizu and x86-64 native, until_stable convergence, and zero implicit write_object
+	static import mizu.opcode;
+	static import mizu.portable_format;
+	enum dslHeader = "dsl : namespace = {\n"
+		~ "\tadd_ten : (x: std.numbers.u64) -> std.numbers.u64\n"
+		~ "\tadd_twenty : (x: std.numbers.u64) -> std.numbers.u64\n"
+		~ "\tlower_step : (entity: std.meta.entity) -> void = {\n"
+		~ "\t\tis_c : std.u1 = std.meta.ir.is_call(entity)\n"
+		~ "\t\tcheck_call : block = {\n"
+		~ "\t\t\tcallee : std.meta.entity = std.meta.ir.callee(entity)\n"
+		~ "\t\t\ttarget20 : std.meta.entity = std.meta.entity_of(add_twenty)\n"
+		~ "\t\t\tis20 : std.u1 = std.integer.is_equal(callee, target20)\n"
+		~ "\t\t\tstep20 : block = {\n"
+		~ "\t\t\t\tblk : std.meta.entity = std.meta.ir.parent(entity)\n"
+		~ "\t\t\t\tu64_t : std.meta.entity = std.meta.entity_of(std.numbers.u64)\n"
+		~ "\t\t\t\ta10 : std.meta.entity = std.meta.entity_of(add_ten)\n"
+		~ "\t\t\t\tzero_idx : std.numbers.u64 = 0\n"
+		~ "\t\t\t\torig_arg : std.meta.entity = std.meta.argument(entity, zero_idx)\n"
+		~ "\t\t\t\tinner : std.meta.entity = std.meta.ir.create_call(blk, entity, u64_t, a10)\n"
+		~ "\t\t\t\t_ : std.meta.entity = std.meta.ir.append_argument(inner, orig_arg)\n"
+		~ "\t\t\t\t_ : std.meta.entity = std.meta.ir.replace_callee(entity, a10)\n"
+		~ "\t\t\t\t_ : std.meta.entity = std.meta.ir.replace_argument(entity, zero_idx, inner)\n"
+		~ "\t\t\t\t_ : _ = std.block_result(std.nothing)\n"
+		~ "\t\t\t}\n"
+		~ "\t\t\tcheck10 : block = {\n"
+		~ "\t\t\t\ttarget10 : std.meta.entity = std.meta.entity_of(add_ten)\n"
+		~ "\t\t\t\tis10 : std.u1 = std.integer.is_equal(callee, target10)\n"
+		~ "\t\t\t\tstep10 : block = {\n"
+		~ "\t\t\t\t\tblk : std.meta.entity = std.meta.ir.parent(entity)\n"
+		~ "\t\t\t\t\tu64_t : std.meta.entity = std.meta.entity_of(std.numbers.u64)\n"
+		~ "\t\t\t\t\tten_val : std.numbers.u64 = 10\n"
+		~ "\t\t\t\t\tten_c : std.meta.entity = std.meta.ir.create_constant(blk, entity, u64_t, ten_val)\n"
+		~ "\t\t\t\t\tc2r : std.meta.entity = std.meta.entity_of(std.comptime_to_runtime)\n"
+		~ "\t\t\t\t\tten_rt : std.meta.entity = std.meta.ir.create_call(blk, entity, u64_t, c2r)\n"
+		~ "\t\t\t\t\t_ : std.meta.entity = std.meta.ir.append_argument(ten_rt, ten_c)\n"
+		~ "\t\t\t\t\tstd_add : std.meta.entity = std.meta.entity_of(std.integer.add)\n"
+		~ "\t\t\t\t\t_ : std.meta.entity = std.meta.ir.replace_callee(entity, std_add)\n"
+		~ "\t\t\t\t\t_ : std.meta.entity = std.meta.ir.append_argument(entity, ten_rt)\n"
+		~ "\t\t\t\t\t_ : _ = std.block_result(std.nothing)\n"
+		~ "\t\t\t\t}\n"
+		~ "\t\t\t\tskip10 : block = { _ : _ = std.block_result(std.nothing) ; }\n"
+		~ "\t\t\t\t_ : void = std.if(is10, step10, skip10)\n"
+		~ "\t\t\t\t_ : _ = std.block_result(std.nothing)\n"
+		~ "\t\t\t}\n"
+		~ "\t\t\t_ : void = std.if(is20, step20, check10)\n"
+		~ "\t\t\t_ : _ = std.block_result(std.nothing)\n"
+		~ "\t\t}\n"
+		~ "\t\tskip_all : block = { _ : _ = std.block_result(std.nothing) ; }\n"
+		~ "\t\t_ : void = std.if(is_c, check_call, skip_all)\n"
+		~ "\t\t_ : _ = std.return(std.nothing)\n"
+		~ "\t}\n"
+		~ "\tpass_name : compiler.byte_pointer = \"lower_dsl\"\n"
+		~ "\t_ : (entity: std.meta.entity) -> void = compiler.levels.bind_pass(lower_step, pass_name)\n"
+		~ "\tsched : compiler.byte_pointer = \"until_stable(depth_first(lower_dsl))\"\n"
+		~ "}\n"
+		~ "dsl_level : compiler.level = compiler.levels.make(dsl)\n"
+		~ "prog_level : compiler.level = compiler.levels.this_file()\n"
+		~ "empty_sched : compiler.byte_pointer = \"\"\n"
+		~ "_ : compiler.level = compiler.levels.lower_to(prog_level, dsl_level, dsl.sched)\n"
+		~ "_ : compiler.level = compiler.levels.lower_to(dsl_level, std.level, empty_sched)\n";
+
+	// 1. Custom DSL two-step until_stable lowering compiles and executes on Mizu (22 + 20 = 42).
+	{
+		Build mizuBuild;
+		scope(exit) free(mizuBuild);
+		assert(open(mizuBuild, Prelude.init, "dsl_mizu.doir", dslHeader
+			~ "seed_c : std.numbers.u64 = 22\nseed : std.numbers.u64 = std.comptime_to_runtime(seed_c)\n"
+			~ "ans : std.numbers.u64 = dsl.add_twenty(seed)\n"
+			~ "r1 : compiler.assembler.register = 1\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, ans, r1)\n"
+			~ "_ : _ = std.halt()\n"), "opens Mizu DSL program");
+		assert(evaluate(mizuBuild) == Outcome.built, "lowers and builds DSL program on Mizu");
+		assert(artifactsOf(mizuBuild).length == 1, "emits one Mizu artifact");
+		const bytes = doir.emission.contents(mizuBuild.emission.sections[artifactsOf(mizuBuild)[0].section]);
+		auto loaded = mizu.portable_format.fromPortable(bytes);
+		assert(!loaded.isNull, "Mizu binary loads cleanly");
+		scope(exit) fp.dynarray.free(loaded.get.program);
+		auto program = fp.dynarray.slice(loaded.get.program);
+		mizu.opcode.setupEnvironment(loaded.get.environment, program);
+		cast(void) mizu.opcode.startFromEnvironment(program, loaded.get.environment);
+		assert(loaded.get.environment.memory[1] == 42, "Mizu executes lowered dsl.add_twenty(22) == 42");
+	}
+
+	// 2. Same DSL lowers and executes natively on x86-64 (22 + 20 = 42).
+	{
+		immutable nativeResult = buildAndRunX64(dslHeader
+			~ "seed_c : std.numbers.u64 = 22\nseed : std.numbers.u64 = std.comptime_to_runtime(seed_c)\n"
+			~ "ans : std.numbers.u64 = dsl.add_twenty(seed)\n"
+			~ "_ : std.numbers.u64 = std.return(ans)\n");
+		version(Posix) version(X86_64) {
+			static if (fp.pointer.executableMemorySupported)
+				assert(nativeResult == 42, "native x86-64 executes lowered dsl.add_twenty(22) == 42");
+		}
+	}
+
+	// 3. Omitting `write_object` from a target schedule emits zero artifacts (zero implicit compiler steps).
+	{
+		enum noWriteBackends = "mizu_nowrite : namespace = {\n"
+			~ "\tmachine_path : compiler.byte_pointer = \"../machines/mizu.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(machine_path)\n"
+			~ "\tos_path : compiler.byte_pointer = \"../os/os.freestanding.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
+			~ "\tformat_path : compiler.byte_pointer = \"../formats/format.mizu.doir\"\n\toutput_path : compiler.byte_pointer = \"never.mizu\"\n"
+			~ "\ttable_hash : alias = instructions.table_hash\n\tformat_version : alias = instructions.format_version\n"
+			~ "\t_ : compiler.pointer_sized = compiler.paste_file(format_path)\n"
+			~ "}\n"
+			~ "export targets : namespace = {\n"
+			~ "\texport mizu : compiler.level = compiler.levels.make(mizu_nowrite)\n"
+			~ "\tno_write_sched : compiler.byte_pointer = \"sequential(assign_registers, materialize_immediates, materialize_labels, lower_functions, place_sections)\"\n"
+			~ "\t_ : compiler.level = compiler.levels.lower_to(mizu, compiler.levels.builtin, no_write_sched)\n"
+			~ "\t_ : compiler.level = compiler.levels.lower_to(std.level, mizu, mizu_nowrite.machine.std_schedule)\n"
+			~ "}\n";
+		assert(fp.io.writeFile("bin/slice4_nowrite_backends.doir", noWriteBackends), "writes no-write backends");
+		scope(exit) cast(void) fp.io.removeFile("bin/slice4_nowrite_backends.doir");
+		Build noWrite;
+		scope(exit) free(noWrite);
+		assert(open(noWrite, Prelude.init, "slice4_nowrite.doir", "// backends: bin/slice4_nowrite_backends.doir\n"
+			~ "a : std.numbers.u64 = 1\nb : std.numbers.u64 = std.comptime_to_runtime(a)\n_ : _ = std.halt()\n"), "opens no-write program");
+		assert(evaluate(noWrite) == Outcome.built, "schedule omitting write_object builds cleanly");
+		assert(artifactsOf(noWrite).length == 0, "omitting write_object emits zero artifacts");
+	}
+}
+
+version(unittest) {
+	private extern(C) ulong testJitHostBonus(ulong input) @nogc nothrow {
+		return input + 100;
+	}
+
+	private void* testJitHostResolver(void*, const(char)[], const(char)[] symbolName) @nogc nothrow {
+		if (symbolName == "host_bonus") return cast(void*) &testJitHostBonus;
+		return null;
+	}
+}
+
+@system unittest { // Phase 12 Slice 5: backend .bin.doir caching (cold vs warm byte-for-byte ELF64 parity) and full-path native in-memory JIT via format.jit.doir + jit_load_memory
+	// 1. Backend .bin.doir caching on x86-64 Linux ELF64 produces byte-for-byte identical binaries on warm hit.
+	{
+		enum cacheRoot = "bin/phase12_slice5_cache";
+		cast(void) fp.io.directory.createDirectory(cacheRoot);
+		const stdCache = doir.module_cache.standardCachePath(cacheRoot).get;
+		scope(exit) fp.string.free(stdCache);
+		const backendCache = doir.module_cache.backendCachePath(cacheRoot, "tests/native/backends.linux_elf.doir").get;
+		scope(exit) fp.string.free(backendCache);
+		const backendMeta = fp.string.joined(fp.string.slice(backendCache), ".meta").get;
+		scope(exit) fp.string.free(backendMeta);
+		cast(void) fp.io.removeFile(fp.string.slice(stdCache));
+		cast(void) fp.io.removeFile(fp.string.slice(backendCache));
+		cast(void) fp.io.removeFile(fp.string.slice(backendMeta));
+		scope(exit) {
+			cast(void) fp.io.removeFile(fp.string.slice(stdCache));
+			cast(void) fp.io.removeFile(fp.string.slice(backendCache));
+			cast(void) fp.io.removeFile(fp.string.slice(backendMeta));
+		}
+
+		enum elfSource = "// backends: backends.linux_elf.doir\n"
+			~ "code_c : std.u8 = 11\ncode : std.u8 = std.comptime_to_runtime(code_c)\n_ : void = std.os.process.exit(code)\n";
+		immutable cachedPrelude = Prelude("", cacheRoot, "");
+
+		fp.dynarray.DynamicArray!ubyte coldElf;
+		scope(exit) fp.dynarray.free(coldElf);
+		{
+			Build cold;
+			scope(exit) free(cold);
+			assert(open(cold, cachedPrelude, "tests/native/slice5_cache_cold.doir", elfSource), "opens cold ELF build");
+			assert(evaluate(cold) == Outcome.built, "cold ELF build succeeds");
+			assert(cold.moduleCache.backendCacheMisses == 1, "cold build populates _backends/*.bin.doir");
+			assert(cold.moduleCache.backendCacheHits == 0, "cold build has 0 backend cache hits");
+			assert(cold.moduleCache.stdCacheMisses == 1, "cold build populates _std/standard.bin.doir");
+			assert(artifactsOf(cold).length == 1, "cold build emits one ELF artifact");
+			assert(fp.dynarray.concatenate(coldElf, doir.emission.contents(cold.emission.sections[artifactsOf(cold)[0].section])), "copies cold ELF bytes");
+		}
+		{
+			Build warm;
+			scope(exit) free(warm);
+			assert(open(warm, cachedPrelude, "tests/native/slice5_cache_warm.doir", elfSource), "opens warm ELF build");
+			assert(evaluate(warm) == Outcome.built, "warm ELF build succeeds");
+			assert(warm.moduleCache.backendCacheHits == 1, "warm build hits _backends/*.bin.doir");
+			assert(warm.moduleCache.backendCacheMisses == 0, "warm build has 0 backend misses");
+			assert(warm.moduleCache.stdCacheHits == 1, "warm build hits _std/standard.bin.doir");
+			assert(warm.moduleCache.stdCacheMisses == 0, "warm build has 0 std misses");
+			assert(artifactsOf(warm).length == 1, "warm build emits one ELF artifact");
+			const warmElf = doir.emission.contents(warm.emission.sections[artifactsOf(warm)[0].section]);
+			assert(warmElf == fp.dynarray.slice(coldElf), "warm cached backend produces byte-for-byte identical ELF64");
+		}
+	}
+
+	// 2. Full-path native in-memory JIT via machines/x86_64.doir + formats/format.jit.doir + jit_load_memory.
+	version(Posix) version(X86_64) {
+		static if (fp.pointer.executableMemorySupported) {
+			enum jitBackends = "x64_jit : namespace = {\n"
+				~ "\tmachine_path : compiler.byte_pointer = \"../machines/x86_64.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(machine_path)\n"
+				~ "\tos_path : compiler.byte_pointer = \"../os/os.freestanding.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
+				~ "\tformat_path : compiler.byte_pointer = \"../formats/format.jit.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(format_path)\n"
+				~ "\texport host_api : namespace = {\n"
+				~ "\t\thost_lib_name : compiler.byte_pointer = \"doir-host\"\n"
+				~ "\t\thost_lib : compiler.library = compiler.load_library(host_lib_name)\n"
+				~ "\t\tbonus_t : type = (x: machine.u64) -> machine.u64\n"
+				~ "\t\t_ : type = compiler.never_comptime(bonus_t)\n"
+				~ "\t\texport host_bonus : bonus_t\n"
+				~ "\t\tbonus_sym : compiler.byte_pointer = \"host_bonus\"\n"
+				~ "\t\t_ : _ = compiler.set_symbol_name(host_bonus, bonus_sym)\n"
+				~ "\t\t_ : _ = compiler.load_from_library(host_lib, host_bonus)\n"
+				~ "\t}\n"
+				~ "}\n"
+				~ "export targets : namespace = {\n"
+				~ "\texport jit : compiler.level = compiler.levels.make(x64_jit)\n"
+				~ "\t_ : compiler.level = compiler.levels.lower_to(jit, compiler.levels.builtin, x64_jit.object.jit_schedule)\n"
+				~ "\t_ : compiler.level = compiler.levels.lower_to(std.level, jit, x64_jit.machine.std_schedule)\n"
+				~ "}\n";
+			assert(fp.io.writeFile("bin/slice5_jit_backends.doir", jitBackends), "writes JIT backends");
+			scope(exit) cast(void) fp.io.removeFile("bin/slice5_jit_backends.doir");
+
+			enum jitProgram = "// backends: bin/slice5_jit_backends.doir\n"
+				~ "dsl : namespace = {\n"
+				~ "\tadd_five : (x: std.numbers.u64) -> std.numbers.u64\n"
+				~ "\tlower_five : (entity: std.meta.entity) -> void = {\n"
+				~ "\t\tis_c : std.u1 = std.meta.ir.is_call(entity)\n"
+				~ "\t\tdo_call : block = {\n"
+				~ "\t\t\tcallee : std.meta.entity = std.meta.ir.callee(entity)\n"
+				~ "\t\t\ttarget : std.meta.entity = std.meta.entity_of(add_five)\n"
+				~ "\t\t\tmatched : std.u1 = std.integer.is_equal(callee, target)\n"
+				~ "\t\t\trewrite : block = {\n"
+				~ "\t\t\t\tblk : std.meta.entity = std.meta.ir.parent(entity)\n"
+				~ "\t\t\t\tu64_t : std.meta.entity = std.meta.entity_of(std.numbers.u64)\n"
+				~ "\t\t\t\tfive_val : std.numbers.u64 = 5\n"
+				~ "\t\t\t\tfive_c : std.meta.entity = std.meta.ir.create_constant(blk, entity, u64_t, five_val)\n"
+				~ "\t\t\t\tc2r : std.meta.entity = std.meta.entity_of(std.comptime_to_runtime)\n"
+				~ "\t\t\t\tfive_rt : std.meta.entity = std.meta.ir.create_call(blk, entity, u64_t, c2r)\n"
+				~ "\t\t\t\t_ : std.meta.entity = std.meta.ir.append_argument(five_rt, five_c)\n"
+				~ "\t\t\t\tstd_add : std.meta.entity = std.meta.entity_of(std.integer.add)\n"
+				~ "\t\t\t\t_ : std.meta.entity = std.meta.ir.replace_callee(entity, std_add)\n"
+				~ "\t\t\t\t_ : std.meta.entity = std.meta.ir.append_argument(entity, five_rt)\n"
+				~ "\t\t\t\t_ : _ = std.block_result(std.nothing)\n"
+				~ "\t\t\t}\n"
+				~ "\t\t\tskip_r : block = { _ : _ = std.block_result(std.nothing) ; }\n"
+				~ "\t\t\t_ : void = std.if(matched, rewrite, skip_r)\n"
+				~ "\t\t\t_ : _ = std.block_result(std.nothing)\n"
+				~ "\t\t}\n"
+				~ "\t\tskip_c : block = { _ : _ = std.block_result(std.nothing) ; }\n"
+				~ "\t\t_ : void = std.if(is_c, do_call, skip_c)\n"
+				~ "\t\t_ : _ = std.return(std.nothing)\n"
+				~ "\t}\n"
+				~ "\tpass_name : compiler.byte_pointer = \"lower_five\"\n"
+				~ "\t_ : (entity: std.meta.entity) -> void = compiler.levels.bind_pass(lower_five, pass_name)\n"
+				~ "\tsched : compiler.byte_pointer = \"depth_first(lower_five)\"\n"
+				~ "}\n"
+				~ "dsl_level : compiler.level = compiler.levels.make(dsl)\n"
+				~ "prog_level : compiler.level = compiler.levels.this_file()\n"
+				~ "empty_sched : compiler.byte_pointer = \"\"\n"
+				~ "_ : compiler.level = compiler.levels.lower_to(prog_level, dsl_level, dsl.sched)\n"
+				~ "_ : compiler.level = compiler.levels.lower_to(dsl_level, std.level, empty_sched)\n"
+				~ "fact : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
+				~ "\tc1 : std.numbers.u64 = 1\n\tr1 : std.numbers.u64 = std.comptime_to_runtime(c1)\n"
+				~ "\tcond : std.u1 = std.integer.is_less_equal(n, r1)\n"
+				~ "\tbase : block = { _ : _ = std.block_result(r1) ; }\n"
+				~ "\trec : block = {\n"
+				~ "\t\tprev : std.numbers.u64 = std.integer.subtract(n, r1)\n"
+				~ "\t\tsub : std.numbers.u64 = fact(prev)\n"
+				~ "\t\tprod : std.numbers.u64 = std.integer.multiply(n, sub)\n"
+				~ "\t\t_ : _ = std.block_result(prod)\n"
+				~ "\t}\n"
+				~ "\tout : std.numbers.u64 = std.if(cond, base, rec)\n"
+				~ "\t_ : _ = std.return(out)\n"
+				~ "}\n"
+				~ "msg : std.c_string = \"A\"\n"
+				~ "ro_msg : std.c_string = std.static.allocate_read_only(msg)\n"
+				~ "u64_ptr : type = std.types.pointer(std.numbers.u64)\n"
+				~ "bss_slot : u64_ptr = std.static.allocate(std.numbers.u64)\n"
+				~ "five_c : std.numbers.u64 = 5\nfive : std.numbers.u64 = std.comptime_to_runtime(five_c)\n"
+				~ "f5 : std.numbers.u64 = fact(five)\n"
+				~ "f5_plus : std.numbers.u64 = dsl.add_five(f5)\n"
+				~ "ro_p : std.c_string = std.comptime_to_runtime(ro_msg)\n"
+				~ "ch : std.numbers.u8 = std.pointers.load(ro_p)\n"
+				~ "ch64 : std.numbers.u64 = std.numbers.widen(ch)\n"
+				~ "bss_p : u64_ptr = std.comptime_to_runtime(bss_slot)\n"
+				~ "_ : std.numbers.u64 = std.pointers.store(bss_p, ch64)\n"
+				~ "stored : std.numbers.u64 = std.pointers.load(bss_p)\n"
+				~ "sum1 : std.numbers.u64 = std.integer.add(f5_plus, stored)\n"
+				~ "f1_c : std.numbers.f64 = 9.0\nf1 : std.numbers.f64 = std.comptime_to_runtime(f1_c)\n"
+				~ "root_f : std.numbers.f64 = std.square_root(f1)\n"
+				~ "root_u : std.numbers.u64 = std.numbers.float_convert(root_f)\n"
+				~ "sum2 : std.numbers.u64 = std.integer.add(sum1, root_u)\n"
+				~ "final_val : std.numbers.u64 = host_api.host_bonus(sum2)\n"
+				~ "_ : std.numbers.u64 = std.return(final_val)\n";
+
+			Build jitBuild;
+			scope(exit) free(jitBuild);
+			jitBuild.jitResolver = &testJitHostResolver;
+			assert(open(jitBuild, Prelude.init, "slice5_jit_prog.doir", jitProgram), "opens full-path native JIT program");
+			assert(evaluate(jitBuild) == Outcome.built, "full-path native JIT build succeeds");
+			assert(artifactsOf(jitBuild).length == 0, "jit_load_memory emits zero disk artifacts");
+			assert(jitBuild.jitImage.ok, "LoadedImage is W^X sealed and ready");
+			assert(jitBuild.jitImage.entryAddress !is null, "entry symbol mapped");
+			alias EntryFn = extern(C) ulong function() @nogc nothrow;
+			auto entryFn = cast(EntryFn) jitBuild.jitImage.entryAddress;
+			// fact(5)=120 + dsl.add_five=5 + 'A'=65 (rodata->bss) + sqrt(9.0)=3 + host_bonus=100 => 293
+			assert(entryFn() == 293, "full-path x86_64.doir + format.jit.doir + jit_load_memory executes in-process == 293");
+		}
+	}
+}
+
+@system unittest { // Phase 12 Option B: compiler.jit_backend(level) overrides (Mizu + custom native x86-64 comptime level) and fib(20) == 6765 parity across jit and mizu
+	enum fibProgram = "fib : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
+		~ "\tc2 : std.numbers.u64 = 2\n\tr2 : std.numbers.u64 = std.comptime_to_runtime(c2)\n"
+		~ "\tc1 : std.numbers.u64 = 1\n\tr1 : std.numbers.u64 = std.comptime_to_runtime(c1)\n"
+		~ "\tbase_cond : std.u1 = std.integer.is_less(n, r2)\n"
+		~ "\tbase_blk : block = { _ : _ = std.block_result(n) ; }\n"
+		~ "\trec_blk : block = {\n"
+		~ "\t\ta : std.numbers.u64 = std.integer.subtract(n, r1)\n"
+		~ "\t\tb : std.numbers.u64 = std.integer.subtract(n, r2)\n"
+		~ "\t\tfa : std.numbers.u64 = fib(a)\n"
+		~ "\t\tfb : std.numbers.u64 = fib(b)\n"
+		~ "\t\ts : std.numbers.u64 = std.integer.add(fa, fb)\n"
+		~ "\t\t_ : _ = std.block_result(s)\n"
+		~ "\t}\n"
+		~ "\tans : std.numbers.u64 = std.if(base_cond, base_blk, rec_blk)\n"
+		~ "\t_ : _ = std.return(ans)\n"
+		~ "}\n"
+		~ "n20 : std.numbers.u64 = 20\n"
+		~ "fib20 : std.numbers.u64 = fib(n20)\n";
+
+	// 1. Parity between ComptimeHost.jit (full-path DOIR-backend native JIT) and ComptimeHost.mizu (baked-in Mizu).
+	static immutable doir.comptime.ComptimeHost[2] hostModes = [doir.comptime.ComptimeHost.jit, doir.comptime.ComptimeHost.mizu];
+	foreach (hostMode; hostModes) {
+		Build build;
+		scope(exit) free(build);
+		build.comptime.host = hostMode;
+		assert(open(build, Prelude.init, "fib20_parity.doir", fibProgram), "opens fib(20) parity program");
+		assert(evaluate(build) == Outcome.built, "evaluates fib(20) cleanly");
+		const folded = doir.core.folding.valueOf(build.semantics.evaluation, entry(build, 2));
+		assert(!folded.isNull, "fib20 folds to a comptime value");
+		assert(folded.get.bits == 6765, "fib(20) == 6765 on both jit and mizu");
+	}
+
+	// 2. `compiler.jit_backend(targets.mizu)` redirects default comptime onto baked-in Mizu (nativeEngine stays null).
+	{
+		enum mizuOverride = "// backends: reference/backends.doir\n"
+			~ "_ : compiler.level = compiler.jit_backend(targets.mizu)\n"
+			~ fibProgram;
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "jit_backend_mizu.doir", mizuOverride), "opens compiler.jit_backend(mizu) program");
+		assert(evaluate(build) == Outcome.built, "evaluates with compiler.jit_backend(mizu)");
+		assert(build.comptime.runner.nativeEngine is null, "compiler.jit_backend(mizu) forces baked-in Mizu without native engine");
+		const folded = doir.core.folding.valueOf(build.semantics.evaluation, entry(build, 3));
+		assert(!folded.isNull, "fib20 folds under compiler.jit_backend(mizu)");
+		assert(folded.get.bits == 6765, "fib(20) == 6765 under compiler.jit_backend(mizu)");
+	}
+
+	// 3. `compiler.jit_backend(targets.comptime_x64)` compiles comptime natively through an explicit DOIR backend level.
+	version(Posix) version(X86_64) {
+		static if (fp.pointer.executableMemorySupported) {
+			enum x64Override = "// backends: reference/backends.comptime_x64.doir\n" ~ fibProgram;
+			Build build;
+			scope(exit) free(build);
+			assert(open(build, Prelude.init, "jit_backend_x64.doir", x64Override), "opens compiler.jit_backend(comptime_x64) program");
+			assert(evaluate(build) == Outcome.built, "evaluates with explicit compiler.jit_backend(comptime_x64)");
+			assert(build.comptime.runner.nativeEngine !is null, "compiler.jit_backend(comptime_x64) engages full-path native engine");
+			assert(build.comptime.jitBackendRoot != ecrs.registry.invalidEntity, "tower recorded jitBackendRoot");
+			const folded = doir.core.folding.valueOf(build.semantics.evaluation, entry(build, 2));
+			assert(!folded.isNull, "fib20 folds under explicit compiler.jit_backend(comptime_x64)");
+			assert(folded.get.bits == 6765, "fib(20) == 6765 under explicit compiler.jit_backend(comptime_x64)");
+		}
 	}
 }

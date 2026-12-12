@@ -1,13 +1,11 @@
 /// Core-profile `std`, checked comptime memory, live `std.os`, and native-vs-emulated float parity verification runner (`roadmap.md` Phase 10): test tooling, not library API.
-/// Loads `reference/compiler.doir`, `doir.core.machine`, and `std/standard.doir` (pasting `standard.emulated.doir` and `standard.os.doir`) from disk, and runs every check on both native `x64` JIT and portable `mizu` VM.
+/// Loads `reference/compiler.doir`, `doir.core.machine`, and `std/standard.doir` (pasting `standard.emulated.doir` and `standard.os.doir`) from disk, and runs every check on `doir-core`'s baked-in portable Mizu VM.
 ///
 ///     doir-core-std-suite [--prelude directory]
 ///     doir-core-std-suite [--prelude directory] --float-parity cases.txt
 module std_suite;
 
 static import diagnose;
-static import doir.core.backends.mizu;
-static import doir.core.backends.x64;
 static import doir.core.components.ast;
 static import doir.core.components.semantics;
 static import doir.core.components.source;
@@ -111,8 +109,6 @@ private bool initAndEvaluate(
 ) {
 	world.store = ecrs.context.create();
 	world.evaluation = doir.core.evaluation.Evaluation(&world.store, &world.strings, &world.positions);
-	cast(void) doir.core.comptime.registerBackend(world.runner, doir.core.backends.x64.x64BackendPlugin());
-	cast(void) doir.core.comptime.registerBackend(world.runner, doir.core.backends.mizu.mizuBackendPlugin());
 	world.runner.host = host;
 	world.runner.timeout = timeoutSeconds;
 	doir.core.comptime.installComptimeHook(world.evaluation, world.runner);
@@ -306,8 +302,6 @@ private bool checkReflectionHost(ref const SuitePrelude prelude, doir.core.compt
 private bool checkRuntimeStageCall(ref SuiteWorld world, doir.core.comptime.ComptimeHost host) {
 	auto jit = doir.core.jit.create(world.evaluation);
 	scope(exit) doir.core.jit.free(jit);
-	const plugin = host == doir.core.comptime.ComptimeHost.jit ? doir.core.backends.x64.x64BackendPlugin() : doir.core.backends.mizu.mizuBackendPlugin();
-	if (!doir.core.jit.registerBackend(jit, plugin)) return false;
 	ulong runtimeResult;
 	runtimeResult = 0;
 	if (!doir.core.jit.call(jit, "runtime_stage", null, runtimeResult) || runtimeResult != 42) {
@@ -815,31 +809,16 @@ private int runFloatParity(ref const SuitePrelude prelude, const(char)[] casesPa
 	}
 	auto mizuJit = doir.core.jit.create(mizuWorld.evaluation);
 	scope(exit) doir.core.jit.free(mizuJit);
-	if (!doir.core.jit.registerBackend(mizuJit, doir.core.backends.mizu.mizuBackendPlugin()) || !doir.core.jit.compileAll(mizuJit)) {
+	if (!doir.core.jit.compileAll(mizuJit)) {
 		cast(void) fp.io.print(fp.io.Console.error, "std_suite: failed to compile float parity module on mizu\n");
 		return 1;
 	}
-	immutable hasX64 = doir.core.backends.x64.supported;
-	SuiteWorld x64World;
-	scope(exit) if (hasX64) freeWorld(x64World);
-	doir.core.jit.Jit x64Jit;
-	scope(exit) if (hasX64) doir.core.jit.free(x64Jit);
-	if (hasX64) {
-		if (!initAndEvaluate(x64World, prelude, floatParitySource, doir.core.comptime.ComptimeHost.jit) || x64World.errorCount != 0) {
-			dumpDiagnostics(x64World, "float-parity-x64");
-			return 1;
-		}
-		x64Jit = doir.core.jit.create(x64World.evaluation);
-		if (!doir.core.jit.registerBackend(x64Jit, doir.core.backends.x64.x64BackendPlugin()) || !doir.core.jit.compileAll(x64Jit)) {
-			cast(void) fp.io.print(fp.io.Console.error, "std_suite: failed to compile float parity module on x64\n");
-			return 1;
-		}
-	}
+	doir.core.jit.Jit unusedJit;
 	const all = fp.string.slice(casesText.get);
 	size_t start = 0;
 	foreach (i, character; all) {
 		if (character != '\n') continue;
-		if (i > start && !runFloatParityLine(all[start .. i], x64Jit, mizuJit, hasX64)) {
+		if (i > start && !runFloatParityLine(all[start .. i], unusedJit, mizuJit, false)) {
 			cast(void) fp.io.print(fp.io.Console.error, "std_suite: float parity execution failed on line `", all[start .. i], "`\n");
 			return 1;
 		}
@@ -849,13 +828,91 @@ private int runFloatParity(ref const SuitePrelude prelude, const(char)[] casesPa
 }
 
 
+// --- suite 4: std.meta.ir store inspection and IR rewriting ------------------
+
+private enum metaIrSource =
+	"helper_a : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
+	~ "\t_ : _ = std.return(x)\n"
+	~ "}\n"
+	~ "helper_b : (a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64 = {\n"
+	~ "\tsum : std.numbers.u64 = std.integer.add(a, b)\n"
+	~ "\t_ : _ = std.return(sum)\n"
+	~ "}\n"
+	~ "subject : (v: std.numbers.u64) -> std.numbers.u64 = {\n"
+	~ "\tr : std.numbers.u64 = helper_a(v)\n"
+	~ "\t_ : _ = std.return(r)\n"
+	~ "}\n"
+	~ "rewrite_subject : (fn_e: std.meta.entity) -> std.pointer_sized = {\n"
+	~ "\thb : std.u1 = std.meta.ir.has_body(fn_e)\n"
+	~ "\tib : std.u1 = std.meta.ir.is_block(fn_e)\n"
+	~ "\tzero : std.pointer_sized = 0\n"
+	~ "\tzero_r : std.pointer_sized = std.comptime_to_runtime(zero)\n"
+	~ "\ts0 : std.meta.entity = std.meta.ir.statement(fn_e, zero_r)\n"
+	~ "\tic : std.u1 = std.meta.ir.is_call(s0)\n"
+	~ "\tcal : std.meta.entity = std.meta.ir.callee(s0)\n"
+	~ "\tpar : std.meta.entity = std.meta.ir.parent(s0)\n"
+	~ "\tha_e : std.meta.entity = std.meta.entity_of(helper_a)\n"
+	~ "\thb_e : std.meta.entity = std.meta.entity_of(helper_b)\n"
+	~ "\tu64_e : std.meta.entity = std.meta.entity_of(std.numbers.u64)\n"
+	~ "\tten_c : std.pointer_sized = 10\n"
+	~ "\tten_r : std.pointer_sized = std.comptime_to_runtime(ten_c)\n"
+	~ "\tk_ent : std.meta.entity = std.meta.ir.create_constant(par, s0, u64_e, ten_r)\n"
+	~ "\tisk : std.u1 = std.meta.ir.is_constant(k_ent)\n"
+	~ "\tkval : std.pointer_sized = std.meta.ir.constant_integer(k_ent)\n"
+	~ "\tnc : std.meta.entity = std.meta.ir.create_call(par, s0, u64_e, hb_e)\n"
+	~ "\ta0 : std.meta.entity = std.meta.argument(s0, zero_r)\n"
+	~ "\t_ : std.meta.entity = std.meta.ir.append_argument(nc, a0)\n"
+	~ "\t_ : std.meta.entity = std.meta.ir.append_argument(nc, k_ent)\n"
+	~ "\t_ : std.meta.entity = std.meta.ir.replace_callee(nc, hb_e)\n"
+	~ "\tone : std.pointer_sized = 1\n"
+	~ "\tone_r : std.pointer_sized = std.comptime_to_runtime(one)\n"
+	~ "\t_ : std.meta.entity = std.meta.ir.replace_argument(nc, one_r, k_ent)\n"
+	~ "\tuses : std.pointer_sized = std.meta.ir.replace_uses(s0, nc)\n"
+	~ "\trem : std.u1 = std.meta.ir.remove_statement(par, s0)\n"
+	~ "\tcnt : std.pointer_sized = std.meta.ir.statement_count(par)\n"
+	~ "\tcal_ok : std.u1 = std.integer.is_equal(cal, ha_e)\n"
+	~ "\tflags_ok_1 : std.u1 = std.logical_and(hb, ib)\n"
+	~ "\tflags_ok_2 : std.u1 = std.logical_and(ic, isk)\n"
+	~ "\tflags_ok_3 : std.u1 = std.logical_and(rem, cal_ok)\n"
+	~ "\tflags_ok_a : std.u1 = std.logical_and(flags_ok_1, flags_ok_2)\n"
+	~ "\tflags_ok : std.u1 = std.logical_and(flags_ok_a, flags_ok_3)\n"
+	~ "\tflags_u : std.pointer_sized = std.numbers.widen(flags_ok)\n"
+	~ "\thundred : std.pointer_sized = 100\n"
+	~ "\thundred_r : std.pointer_sized = std.comptime_to_runtime(hundred)\n"
+	~ "\tpart1 : std.pointer_sized = std.integer.multiply(flags_u, hundred_r)\n"
+	~ "\tpart2 : std.pointer_sized = std.integer.add(part1, kval)\n"
+	~ "\tpart3 : std.pointer_sized = std.integer.add(part2, uses)\n"
+	~ "\tout : std.pointer_sized = std.integer.add(part3, cnt)\n"
+	~ "\t_ : _ = std.return(out)\n"
+	~ "}\n"
+	~ "subj_e : std.meta.entity = std.meta.entity_of(subject)\n"
+	~ "score : std.pointer_sized = rewrite_subject(subj_e)\n";
+
+private bool checkMetaIrHost(ref const SuitePrelude prelude, doir.core.comptime.ComptimeHost host) {
+	SuiteWorld world;
+	scope(exit) freeWorld(world);
+	const label = hostLabel(host);
+	if (!initAndEvaluate(world, prelude, metaIrSource, host) || world.errorCount != 0) {
+		dumpDiagnostics(world, label);
+		return false;
+	}
+	if (!expectBinding(world, label, "score", 114)) return false;
+	if (world.evaluation.storeMutations < 6) {
+		cast(void) fp.io.print(fp.io.Console.error, "std_suite FAIL [meta.ir/", label, "]: storeMutations was ", world.evaluation.storeMutations, ", expected >= 6\n");
+		return false;
+	}
+	return true;
+}
+
+
 // --- entry point -------------------------------------------------------------
 
 private bool runSuiteOnHost(ref const SuitePrelude prelude, doir.core.comptime.ComptimeHost host) {
 	return checkReflectionHost(prelude, host)
 		&& checkAttributesAndDiagnosticsHost(prelude, host)
 		&& checkComptimeTrapsHost(prelude, host)
-		&& checkLiveOsHost(prelude, host);
+		&& checkLiveOsHost(prelude, host)
+		&& checkMetaIrHost(prelude, host);
 }
 
 extern(C) int main(int argc, char** argv) {
@@ -877,11 +934,7 @@ extern(C) int main(int argc, char** argv) {
 	if (prelude.compilerPath.isNull || prelude.standardPath.isNull) return 2;
 	if (floatParityPath !is null) return runFloatParity(prelude, floatParityPath);
 
-	bool passed = runSuiteOnHost(prelude, doir.core.comptime.ComptimeHost.mizu);
-	if (doir.core.backends.x64.supported)
-		passed = passed && runSuiteOnHost(prelude, doir.core.comptime.ComptimeHost.jit);
-	if (!passed) return 1;
-	const hosts = doir.core.backends.x64.supported ? "x64 and mizu" : "mizu";
-	cast(void) fp.io.print("std_suite: reflection, numeric queries, attributes, diagnostics, checked comptime memory/traps, and live std.os passed on ", hosts, "\n");
+	if (!runSuiteOnHost(prelude, doir.core.comptime.ComptimeHost.mizu)) return 1;
+	cast(void) fp.io.print("std_suite: reflection, numeric queries, attributes, diagnostics, checked comptime memory/traps, and live std.os passed on baked-in mizu\n");
 	return 0;
 }

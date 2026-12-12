@@ -19,11 +19,14 @@ DOIR = ROOT / "bin" / ("doir.exe" if os.name == "nt" else "doir")
 
 
 def runner():
-	"""The MizuRunner executable to run binaries with, or None."""
+	"""The command prefix executing a `.mizu` binary: `$MIZU_RUNNER`, `mizu` on `PATH`, or the embedded `bin/doir run` VM."""
 	named = os.environ.get("MIZU_RUNNER")
 	if named:
-		return named
-	return shutil.which("mizu")
+		return [named]
+	found = shutil.which("mizu")
+	if found:
+		return [found]
+	return [str(DOIR), "run"]
 
 
 def expected_lines(path):
@@ -40,7 +43,7 @@ def check(path, mizu):
 		binaries = sorted(pathlib.Path(directory).glob("*.mizu"))
 		if len(binaries) != 1:
 			return [f"{path}: the build wrote {len(binaries)} Mizu binaries, not one; check the program calls `compiler_impl.write_object()` once"]
-		ran = subprocess.run([mizu, str(binaries[0])], capture_output=True, text=True, timeout=60)
+		ran = subprocess.run(mizu + [str(binaries[0])], capture_output=True, text=True, timeout=60)
 		if ran.returncode != 0:
 			return [f"{path}: Mizu exited {ran.returncode}; check the runner's Mizu matches DOIR/mizu, which `bin/gen-mizu` read", ran.stderr.strip()]
 		printed = ran.stdout.splitlines()

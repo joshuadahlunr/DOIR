@@ -12,5 +12,5 @@ x64_freestanding_hex : namespace = {
 export targets : namespace = {
 	export hex : compiler.level = compiler.levels.make(x64_freestanding_hex)
 	_ : compiler.level = compiler.levels.lower_to(hex, compiler.levels.builtin, x64_freestanding_hex.machine.schedule)
-	_ : compiler.level = compiler.levels.lower_to(std.level, hex, x64_freestanding_hex.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, hex, x64_freestanding_hex.machine.std_schedule)
 }

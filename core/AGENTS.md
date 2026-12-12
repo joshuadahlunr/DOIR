@@ -2,7 +2,7 @@
 
 DOIRcore (`doir-core`, modules `doir.core.*`) is the embeddable DOIR compiler: the builders, a one-shot parser, the semantics run once in lexical order, a native JIT for the machine it runs on, and `std` built in as native code.
 It is the core profile of `../doir.spec.md` (`P-Core`, `T-Intrinsic`, `L-Embed`); DOIR, the directory above, is the full profile built on it (`P-Full`).
-`../roadmap.md` Phases 4, 5, 8, 10, 11 and 12 are its build plan, and `../doir.spec.md` is normative for it as for DOIR.
+`../roadmap.md` Phases 4, 5, 8, 10, 11, 13 and 18 are its build plan, and `../doir.spec.md` is normative for it as for DOIR.
 Read `STYLE.md` before writing or reviewing code.
 
 ## Commands
@@ -33,9 +33,9 @@ Read `STYLE.md` before writing or reviewing code.
 - **Nothing above it.**
   No `doir.core` module imports another `doir` module (`tools/lint.py` reports one as `LAYER-Import`), and there is no `doir/package.d`, since the root package `doir` is shared with DOIR.
   The incremental commit, the query engine, the printer and formatter, and the language server belong to DOIR.
-- **Speed over code quality.**
-  A JIT pays for every structure it builds and every pass it runs: prefer one pass over the store to several, and leave optimization to DOIR's descent.
-  Only the machine the core runs on is a target (`T-Intrinsic`), with Mizu as the portable fallback and the second comptime host (`H-Det`).
+- **Baked-in Mizu, native JIT via DOIR backends.**
+  `DOIRcore` ships with `doir.core.mizu_jit` baked directly into `doir.core.jit` so every architecture (x86-64, ARM64, Windows, macOS, Linux, and `wasm32-wasi`) runs comptime and embedder JIT code with zero plugin setup.
+  Full `DOIR` attaches its DOIR-backend native JIT (`doir.jit_native`, driven by `machines/x86_64.doir` + `os/os.comptime.doir` + `formats/format.jit.doir` or `compiler.jit_backend(level)`) through `doir.core.jit.NativeEngine` while keeping Mizu as the portable fallback and differential twin (`H-Det`).
 - **The core profile.**
   A call the core profile rejects is reported as `P-Core`, annotated at the call, with a hint saying the program needs the full compiler.
   DOIR evaluates with `Evaluation.profile` set to `Profile.full`, which rejects nothing, and folds the bodyless `compiler` builtins the core does not through `Evaluation.builtinHook`; the core never implements those itself.

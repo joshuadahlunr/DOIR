@@ -1,13 +1,13 @@
-/// Portable in-process Mizu bytecode fallback backend (`T-Intrinsic`, `H-Det`, `roadmap.md` Phase 8).
-/// Lowers a flat standard-DOIR `LoweredFunction` and its `AllocationResult` directly into Mizu `Opcode` streams executed inside the host process, serving non-x86-64 hosts, `wasm32-wasi`, and differential verification against native x86-64.
-/// Custom DOIRcore instructions are registered via `mizu.lookup.Lookup!(doir.core.mizu)` without touching `mizu.lookup.defaultLookup`.
+/// Portable baked-in Mizu bytecode JIT and comptime engine (`T-Intrinsic`, `H-Det`, `roadmap.md` Phase 8 & Phase 12).
+/// Lowers a flat standard-DOIR `LoweredFunction` and its `AllocationResult` directly into Mizu `Opcode` streams executed inside the host process on every architecture (x86-64, ARM64, Windows, macOS, Linux, and `wasm32-wasi`).
+/// Custom DOIRcore instructions are registered via `mizu.lookup.Lookup!(doir.core.mizu_jit)` without touching `mizu.lookup.defaultLookup`.
 ///
 /// Examples:
 /// ---
 /// static import mizu.lookup;
 /// assert(CoreLookup.entryCount > mizu.lookup.defaultLookup.entryCount);
 /// ---
-module doir.core.backends.mizu;
+module doir.core.mizu_jit;
 
 static import diagnose;
 static import doir.core.components.ast;
@@ -48,7 +48,7 @@ version(unittest) static import fp.testing;
 // --- public types and custom Mizu lookup -------------------------------------
 
 /// Extended Mizu instruction lookup table adding DOIRcore's runtime instructions on top of `mizu.lookup.defaultLookup`.
-alias CoreLookup = mizu.lookup.Lookup!(doir.core.backends.mizu);
+alias CoreLookup = mizu.lookup.Lookup!(doir.core.mizu_jit);
 
 /// Callback invoked by `doirIndirectCall` when a lazy callee slot has not been compiled yet (`L-Embed`).
 alias LazyCompileCallback = bool function(void* context, size_t slot) @nogc nothrow;
@@ -250,6 +250,30 @@ private doir.core.jit.TrapCode mapMizuTrap(mizu.opcode.TrapCode code) {
 	}
 }
 
+private pragma(inline, true) uint opcodeImmediate(const(mizu.opcode.Opcode)* programCounter) @trusted {
+	return cast(uint) programCounter.a | (cast(uint) programCounter.b << 16);
+}
+
+private pragma(inline, false) bool execDoirComptimeMem(MizuRuntime* runtime, uint index, mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment) @trusted {
+	if (runtime is null || runtime.comptimeMemory is null || index >= fp.dynarray.size(runtime.memSpecs)) {
+		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, "Mizu comptime memory descriptor out of range");
+		return false;
+	}
+	immutable spec = runtime.memSpecs[index];
+	ulong resultBits;
+	resultBits = 0;
+	if (!runComptimeMemSpec(*runtime.comptimeMemory, spec, registers[scratchA], registers[scratchB], resultBits)) {
+		runtime.failed = true;
+		runtime.trapCode = trapForMemoryFault(runtime.comptimeMemory.lastFault);
+		runtime.failureMessage = runtime.comptimeMemory.faultDetail.length != 0 ? runtime.comptimeMemory.faultDetail : "MEM-Access: comptime memory violation";
+		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, runtime.failureMessage);
+		return false;
+	}
+	if (programCounter.out_ != mizu.opcode.Registers.zero)
+		registers[programCounter.out_] = resultBits;
+	return true;
+}
+
 /// Executes a checked `ComptimeMemory` operation indexed by `immediate` on operands in `t16`/`t17`, writing any result to `out_`.
 ///
 /// Params:
@@ -268,24 +292,10 @@ extern(C) void* doirComptimeMem(mizu.opcode.Opcode* programCounter, ulong* regis
 	assert(mizu.opcode.registersValid!("out_")(*programCounter), "register index out of range");
 
 	auto runtime = cast(MizuRuntime*) cast(size_t) registers[runtimeReg];
-	immutable index = mizu.opcode.immediate(*programCounter);
-	if (runtime is null || runtime.comptimeMemory is null || index >= fp.dynarray.size(runtime.memSpecs)) {
-		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, "Mizu comptime memory descriptor out of range");
-		return mizu.opcode.trapHalt(programCounter, registers, environment, stackPointer);
-	}
-	immutable spec = runtime.memSpecs[index];
-	ulong resultBits;
-	resultBits = 0;
-	if (!runComptimeMemSpec(*runtime.comptimeMemory, spec, registers[scratchA], registers[scratchB], resultBits)) {
-		runtime.failed = true;
-		runtime.trapCode = trapForMemoryFault(runtime.comptimeMemory.lastFault);
-		runtime.failureMessage = runtime.comptimeMemory.faultDetail.length != 0 ? runtime.comptimeMemory.faultDetail : "MEM-Access: comptime memory violation";
-		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, runtime.failureMessage);
-		return mizu.opcode.trapHalt(programCounter, registers, environment, stackPointer);
-	}
-	if (programCounter.out_ != mizu.opcode.Registers.zero)
-		registers[programCounter.out_] = resultBits;
-	mixin(mizu.opcode.nextInstruction);
+	immutable index = opcodeImmediate(programCounter);
+	immutable trapped = !execDoirComptimeMem(runtime, index, programCounter, registers, environment);
+	cast(void) trapped;
+	mixin(mizu.opcode.nextOrTrap);
 }
 
 /// Computes the host pointer address of `stackPointer + immediate` and writes it to `out_`.
@@ -305,9 +315,30 @@ extern(C) void* doirComptimeMem(mizu.opcode.Opcode* programCounter, ulong* regis
 extern(C) void* doirStackAddress(mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment, ubyte* stackPointer) @trusted {
 	assert(mizu.opcode.registersValid!("out_")(*programCounter), "register index out of range");
 
-	immutable offset = mizu.opcode.immediate(*programCounter);
+	immutable offset = opcodeImmediate(programCounter);
 	registers[programCounter.out_] = cast(ulong) cast(size_t)(stackPointer + offset);
 	mixin(mizu.opcode.nextInstruction);
+}
+
+private pragma(inline, false) const(mizu.opcode.Opcode)* resolveDoirIndirectTarget(MizuRuntime* runtime, uint slot, mizu.opcode.Opcode* programCounter, mizu.opcode.RegistersAndStack* environment) @trusted {
+	if (runtime is null || slot >= fp.dynarray.size(runtime.slots)) {
+		if (runtime !is null) {
+			runtime.failed = true;
+			runtime.failureMessage = "Mizu indirect call slot out of range";
+		}
+		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, "Mizu indirect call slot out of range");
+		return null;
+	}
+	if (runtime.slots[slot] is null && runtime.compileCallback !is null)
+		cast(void) runtime.compileCallback(runtime.compileContext, slot);
+	const target = runtime.slots[slot];
+	if (target is null) {
+		runtime.failed = true;
+		runtime.failureMessage = "Mizu lazy callee failed to compile";
+		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, "Mizu lazy callee failed to compile");
+		return null;
+	}
+	return target;
 }
 
 /// Calls the function slot indexed by `immediate` through `MizuRuntime.slots`, triggering lazy compilation on first call if null (`L-Embed`).
@@ -326,27 +357,33 @@ extern(C) void* doirStackAddress(mizu.opcode.Opcode* programCounter, ulong* regi
 /// ---
 extern(C) void* doirIndirectCall(mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment, ubyte* stackPointer) @trusted {
 	auto runtime = cast(MizuRuntime*) cast(size_t) registers[runtimeReg];
-	immutable slot = mizu.opcode.immediate(*programCounter);
-	if (runtime is null || slot >= fp.dynarray.size(runtime.slots)) {
-		if (runtime !is null) {
-			runtime.failed = true;
-			runtime.failureMessage = "Mizu indirect call slot out of range";
-		}
-		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, "Mizu indirect call slot out of range");
-		return mizu.opcode.trapHalt(programCounter, registers, environment, stackPointer);
+	immutable slot = opcodeImmediate(programCounter);
+	const target = resolveDoirIndirectTarget(runtime, slot, programCounter, environment);
+	immutable trapped = target is null;
+	if (!trapped) {
+		registers[mizu.opcode.Registers.ra] = cast(ulong) cast(size_t)(programCounter + 1);
+		programCounter = cast(mizu.opcode.Opcode*) target - 1;
 	}
-	if (runtime.slots[slot] is null && runtime.compileCallback !is null)
-		cast(void) runtime.compileCallback(runtime.compileContext, slot);
-	const target = runtime.slots[slot];
-	if (target is null) {
+	mixin(mizu.opcode.nextOrTrap);
+}
+
+private pragma(inline, false) bool execDoirPrimitive(MizuRuntime* runtime, uint index, mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment) @trusted {
+	if (runtime is null || index >= fp.dynarray.size(runtime.primitives)) {
+		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, "Mizu primitive descriptor out of range");
+		return false;
+	}
+	immutable spec = runtime.primitives[index];
+	immutable answer = runPrimitiveSpec(spec, registers[scratchA], registers[scratchB]);
+	if (answer.status != doir.core.primitives.Status.defined) {
 		runtime.failed = true;
-		runtime.failureMessage = "Mizu lazy callee failed to compile";
-		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, "Mizu lazy callee failed to compile");
-		return mizu.opcode.trapHalt(programCounter, registers, environment, stackPointer);
+		runtime.trapCode = doir.core.jit.TrapCode.undefinedOperation;
+		runtime.failureMessage = answer.status == doir.core.primitives.Status.undefined ? "undefined primitive operation at runtime" : "unsupported primitive operation at runtime";
+		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.divisionByZero, runtime.failureMessage);
+		return false;
 	}
-	registers[mizu.opcode.Registers.ra] = cast(ulong) cast(size_t)(programCounter + 1);
-	programCounter = cast(mizu.opcode.Opcode*) target - 1;
-	mixin(mizu.opcode.nextInstruction);
+	if (programCounter.out_ != mizu.opcode.Registers.zero)
+		registers[programCounter.out_] = answer.bits;
+	return true;
 }
 
 /// Executes the `PrimitiveSpec` indexed by `immediate` on operands in `t16` (`scratchA`) and `t17` (`scratchB`), writing the result to `out_`.
@@ -367,23 +404,83 @@ extern(C) void* doirPrimitive(mizu.opcode.Opcode* programCounter, ulong* registe
 	assert(mizu.opcode.registersValid!("out_")(*programCounter), "register index out of range");
 
 	auto runtime = cast(MizuRuntime*) cast(size_t) registers[runtimeReg];
-	immutable index = mizu.opcode.immediate(*programCounter);
-	if (runtime is null || index >= fp.dynarray.size(runtime.primitives)) {
-		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, "Mizu primitive descriptor out of range");
-		return mizu.opcode.trapHalt(programCounter, registers, environment, stackPointer);
+	immutable index = opcodeImmediate(programCounter);
+	immutable trapped = !execDoirPrimitive(runtime, index, programCounter, registers, environment);
+	cast(void) trapped;
+	mixin(mizu.opcode.nextOrTrap);
+}
+
+private bool runMizuHostHook(ref MizuRuntime runtime, ref const HookSpec hook, ulong* registers, ubyte* stackPointer, ref ulong resultBits, ref bool stopSilently) @trusted {
+	resultBits = 0;
+	stopSilently = false;
+	if (hook.kind == HookKind.statementHook || hook.kind == HookKind.osCall) {
+		ulong[maxHookArguments] argBits;
+		foreach (i; 0 .. hook.argCount) {
+			final switch (hook.argKinds[i]) {
+				case HookArgKind.constant:
+					argBits[i] = hook.argConsts[i];
+					break;
+				case HookArgKind.register:
+					argBits[i] = registers[hook.argLocs[i]];
+					break;
+				case HookArgKind.spill:
+					argBits[i] = *cast(const(ulong)*)(stackPointer + hook.argLocs[i]);
+					break;
+			}
+		}
+		if (hook.kind == HookKind.osCall)
+			return dispatchOsHook(runtime, hook, argBits[0 .. hook.argCount], resultBits);
+		bool isPending = false;
+		if (runtime.statementCallback is null
+			|| !runtime.statementCallback(runtime.statementContext, hook.statement, argBits.ptr, hook.argCount, &resultBits, &isPending)) {
+			runtime.hookPending = isPending;
+			runtime.failed = !isPending;
+			runtime.trapCode = isPending ? doir.core.jit.TrapCode.hookPending : doir.core.jit.TrapCode.hookFailed;
+			stopSilently = true;
+			return false;
+		}
+		return true;
 	}
-	immutable spec = runtime.primitives[index];
-	immutable answer = runPrimitiveSpec(spec, registers[scratchA], registers[scratchB]);
-	if (answer.status != doir.core.primitives.Status.defined) {
+	if (hook.kind == HookKind.assertHook) {
+		if ((registers[scratchA] & 1) == 0) {
+			runtime.failed = true;
+			runtime.trapCode = doir.core.jit.TrapCode.assertion;
+			runtime.failureMessage = hook.message.length != 0 ? hook.message : "runtime assertion failed";
+			return false;
+		}
+		return true;
+	}
+	bool hookFailed;
+	hookFailed = false;
+	if (runtime.hostCallback !is null)
+		resultBits = runtime.hostCallback(runtime.hostContext, hook.path, registers[scratchA], registers[scratchB], hookFailed);
+	if (hookFailed) {
 		runtime.failed = true;
-		runtime.trapCode = doir.core.jit.TrapCode.undefinedOperation;
-		runtime.failureMessage = answer.status == doir.core.primitives.Status.undefined ? "undefined primitive operation at runtime" : "unsupported primitive operation at runtime";
-		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.divisionByZero, runtime.failureMessage);
-		return mizu.opcode.trapHalt(programCounter, registers, environment, stackPointer);
+		runtime.trapCode = doir.core.jit.TrapCode.hookFailed;
+		runtime.failureMessage = "runtime host hook failed";
+		return false;
 	}
-	if (programCounter.out_ != mizu.opcode.Registers.zero)
-		registers[programCounter.out_] = answer.bits;
-	mixin(mizu.opcode.nextInstruction);
+	return true;
+}
+
+private pragma(inline, false) bool execDoirHostHook(MizuRuntime* runtime, uint index, mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment, ubyte* stackPointer) @trusted {
+	if (runtime is null || index >= fp.dynarray.size(runtime.hooks)) {
+		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, "Mizu host hook out of range");
+		return false;
+	}
+	const hook = runtime.hooks[index];
+	ulong resultBits;
+	resultBits = 0;
+	bool stopSilently;
+	stopSilently = false;
+	if (!runMizuHostHook(*runtime, hook, registers, stackPointer, resultBits, stopSilently)) {
+		if (!stopSilently)
+			mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, runtime.failureMessage);
+		return false;
+	}
+	if (hook.kind != HookKind.assertHook && programCounter.out_ != mizu.opcode.Registers.zero)
+		registers[programCounter.out_] = resultBits;
+	return true;
 }
 
 /// Executes the runtime `HostServices` hook indexed by `immediate` with operands in `t16` and `t17`, writing any result to `out_`.
@@ -404,72 +501,10 @@ extern(C) void* doirHostHook(mizu.opcode.Opcode* programCounter, ulong* register
 	assert(mizu.opcode.registersValid!("out_")(*programCounter), "register index out of range");
 
 	auto runtime = cast(MizuRuntime*) cast(size_t) registers[runtimeReg];
-	immutable index = mizu.opcode.immediate(*programCounter);
-	if (runtime is null || index >= fp.dynarray.size(runtime.hooks)) {
-		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, "Mizu host hook out of range");
-		return mizu.opcode.trapHalt(programCounter, registers, environment, stackPointer);
-	}
-	const hook = runtime.hooks[index];
-	if (hook.kind == HookKind.statementHook || hook.kind == HookKind.osCall) {
-		ulong[maxHookArguments] argBits;
-		foreach (i; 0 .. hook.argCount) {
-			final switch (hook.argKinds[i]) {
-				case HookArgKind.constant:
-					argBits[i] = hook.argConsts[i];
-					break;
-				case HookArgKind.register:
-					argBits[i] = registers[hook.argLocs[i]];
-					break;
-				case HookArgKind.spill:
-					argBits[i] = *cast(const(ulong)*)(stackPointer + hook.argLocs[i]);
-					break;
-			}
-		}
-		ulong resultBits;
-		resultBits = 0;
-		if (hook.kind == HookKind.osCall) {
-			if (!dispatchOsHook(*runtime, hook, argBits[0 .. hook.argCount], resultBits)) {
-				mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, runtime.failureMessage);
-				return mizu.opcode.trapHalt(programCounter, registers, environment, stackPointer);
-			}
-			if (programCounter.out_ != mizu.opcode.Registers.zero) registers[programCounter.out_] = resultBits;
-			mixin(mizu.opcode.nextInstruction);
-		}
-		bool isPending = false;
-		if (runtime.statementCallback is null
-			|| !runtime.statementCallback(runtime.statementContext, hook.statement, argBits.ptr, hook.argCount, &resultBits, &isPending)) {
-			runtime.hookPending = isPending;
-			runtime.failed = !isPending;
-			runtime.trapCode = isPending ? doir.core.jit.TrapCode.hookPending : doir.core.jit.TrapCode.hookFailed;
-			return null;
-		}
-		if (programCounter.out_ != mizu.opcode.Registers.zero) registers[programCounter.out_] = resultBits;
-		mixin(mizu.opcode.nextInstruction);
-	}
-	if (hook.kind == HookKind.assertHook) {
-		if ((registers[scratchA] & 1) == 0) {
-			runtime.failed = true;
-			runtime.trapCode = doir.core.jit.TrapCode.assertion;
-			runtime.failureMessage = hook.message.length != 0 ? hook.message : "runtime assertion failed";
-			mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, runtime.failureMessage);
-			return mizu.opcode.trapHalt(programCounter, registers, environment, stackPointer);
-		}
-		mixin(mizu.opcode.nextInstruction);
-	}
-	bool hookFailed;
-	hookFailed = false;
-	ulong resultBits = 0;
-	if (runtime.hostCallback !is null)
-		resultBits = runtime.hostCallback(runtime.hostContext, hook.path, registers[scratchA], registers[scratchB], hookFailed);
-	if (hookFailed) {
-		runtime.failed = true;
-		runtime.trapCode = doir.core.jit.TrapCode.hookFailed;
-		runtime.failureMessage = "runtime host hook failed";
-		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, runtime.failureMessage);
-		return mizu.opcode.trapHalt(programCounter, registers, environment, stackPointer);
-	}
-	if (programCounter.out_ != mizu.opcode.Registers.zero) registers[programCounter.out_] = resultBits;
-	mixin(mizu.opcode.nextInstruction);
+	immutable index = opcodeImmediate(programCounter);
+	immutable trapped = !execDoirHostHook(runtime, index, programCounter, registers, environment, stackPointer);
+	cast(void) trapped;
+	mixin(mizu.opcode.nextOrTrap);
 }
 
 
@@ -608,73 +643,50 @@ bool executeSlot(ref MizuRuntime runtime, size_t slot, const(ulong)[] arguments,
 }
 
 
-// --- JitBackendPlugin entry points -------------------------------------------
+// --- baked-in DOIRcore engine entry point ------------------------------------
 
-/// Returns the `JitBackendPlugin` descriptor for the portable in-process Mizu backend (suitable for static `doir.core.jit.registerBackend` natively and on `wasm32-wasi`).
+/// Returns the baked-in `NativeEngine` descriptor for the portable in-process Mizu VM (used by default in `doir.core.jit`).
 ///
-/// Returns: Pointer to the immutable `mizu` `JitBackendPlugin` vtable.
+/// Returns: Pointer to the immutable `mizu` `NativeEngine` descriptor.
 ///
 /// Examples:
 /// ---
-/// static import doir.core.jit;
-/// const plugin = mizuBackendPlugin();
-/// assert(doir.core.jit.isValidPlugin(plugin));
-/// assert(doir.core.jit.pluginName(plugin) == "mizu");
+/// assert(mizuEngine().name == "mizu");
 /// ---
-const(doir.core.jit.JitBackendPlugin)* mizuBackendPlugin() {
-	return &mizuPluginVtable;
+const(doir.core.jit.NativeEngine)* mizuEngine() {
+	return &mizuEngineDescriptor;
 }
 
-version(DoirJitDynamicPlugin) {
-	/// C-ABI dynamic plugin entry point exported by `libdoir-jit-mizu` for `doir.core.jit.loadBackendPlugin`.
-	///
-	/// Returns: Pointer to the immutable `mizu` `JitBackendPlugin` vtable.
-	///
-	/// Examples:
-	/// ---
-	/// version(DoirJitDynamicPlugin) assert(doir_jit_backend_v2() is mizuBackendPlugin());
-	/// ---
-	export extern(C) const(doir.core.jit.JitBackendPlugin)* doir_jit_backend_v2() {
-		return &mizuPluginVtable;
-	}
-}
-
-private struct MizuPluginState {
+private struct MizuEngineState {
 	MizuRuntime runtime;
 	fp.dynarray.DynamicArray!MizuFunction functions;
-	doir.core.jit.JitHostApi host;
+	doir.core.jit.JitHost* host = null;
 }
 
-// wrapper: C-ABI callback required by `JitBackendPlugin.supported`
-private extern(C) bool mizuPluginSupported() { return true; }
-
-private extern(C) bool mizuPluginRegisterProfile(size_t targetIndex, doir.core.regalloc.RegisterProfile* output) {
-	if (output is null) return false;
-	*output = doir.core.regalloc.mizuRegisterProfile(targetIndex);
+private bool mizuRegisterProfile(size_t targetIndex, ref doir.core.regalloc.RegisterProfile output) {
+	output = doir.core.regalloc.mizuRegisterProfile(targetIndex);
 	return true;
 }
 
 private bool mizuLazyForward(void* rawState, size_t slot) @trusted {
-	auto state = cast(MizuPluginState*) rawState;
-	if (state is null || state.host.compileLazy is null) return false;
-	return state.host.compileLazy(state.host.hostContext, slot);
+	auto state = cast(MizuEngineState*) rawState;
+	return state !is null && doir.core.jit.compileLazySlot(state.host, slot);
 }
 
-private extern(C) void* mizuPluginCreateRuntime(doir.core.jit.JitHostApi* hostApi) @trusted {
-	if (hostApi is null) return null;
-	if (hostApi.ecrsRegistry !is null) ecrs.registry.attachRegistry(hostApi.ecrsRegistry);
-	auto state = cast(MizuPluginState*) fp.pointer.allocator(null, MizuPluginState.sizeof);
+private void* mizuCreateRuntime(void*, doir.core.jit.JitHost* host) @trusted {
+	if (host is null) return null;
+	auto state = cast(MizuEngineState*) fp.pointer.allocator(null, MizuEngineState.sizeof);
 	if (state is null) return null;
-	*state = MizuPluginState.init;
-	state.host = *hostApi;
+	*state = MizuEngineState.init;
+	state.host = host;
 	state.runtime.compileCallback = &mizuLazyForward;
 	state.runtime.compileContext = state;
 	return state;
 }
 
-private extern(C) void mizuPluginDestroyRuntime(void* raw) @trusted {
+private void mizuDestroyRuntime(void* raw) @trusted {
 	if (raw is null) return;
-	auto state = cast(MizuPluginState*) raw;
+	auto state = cast(MizuEngineState*) raw;
 	foreach (ref compiled; fp.dynarray.slice(state.functions))
 		free(compiled);
 	fp.dynarray.free(state.functions);
@@ -682,8 +694,8 @@ private extern(C) void mizuPluginDestroyRuntime(void* raw) @trusted {
 	cast(void) fp.pointer.allocator(state, 0);
 }
 
-private extern(C) size_t mizuPluginAllocateSlot(void* raw) @trusted {
-	auto state = cast(MizuPluginState*) raw;
+private size_t mizuAllocateSlot(void* raw) @trusted {
+	auto state = cast(MizuEngineState*) raw;
 	if (state is null) return fp.pointer.notFound;
 	immutable slot = fp.dynarray.size(state.runtime.slots);
 	if (!fp.dynarray.pushBack(state.runtime.slots, cast(mizu.opcode.Opcode*) null)) return fp.pointer.notFound;
@@ -691,27 +703,17 @@ private extern(C) size_t mizuPluginAllocateSlot(void* raw) @trusted {
 	return slot;
 }
 
+// wrapper: SlotResolver callback matching compileFunction's void* context signature
 private size_t mizuResolveHostSlot(void* rawHost, ecrs.registry.EntityId callSite) @trusted {
-	auto host = cast(doir.core.jit.JitHostApi*) rawHost;
-	if (host is null || host.resolveSlot is null) return fp.pointer.notFound;
-	return host.resolveSlot(host.hostContext, callSite);
+	return doir.core.jit.resolveCallSlot(cast(doir.core.jit.JitHost*) rawHost, callSite);
 }
 
-private extern(C) bool mizuPluginCompileSlot(
-	void* raw,
-	size_t slot,
-	doir.core.evaluation.Evaluation* evaluation,
-	const(doir.core.lowering.LoweredFunction)* lowered,
-	const(doir.core.regalloc.AllocationResult)* allocation,
-	const(doir.core.regalloc.RegisterProfile)* profile,
-	doir.core.jit.JitCompiledSlot* output,
-) @trusted {
-	auto state = cast(MizuPluginState*) raw;
-	if (state is null || evaluation is null || lowered is null || allocation is null || profile is null || output is null)
+private bool mizuCompileSlot(void* raw, size_t slot, ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.lowering.LoweredFunction lowered, const(doir.core.regalloc.AllocationResult)* allocation, const(doir.core.regalloc.RegisterProfile)* profile, ref doir.core.jit.JitCompiledSlot output) @trusted {
+	auto state = cast(MizuEngineState*) raw;
+	if (state is null || allocation is null || profile is null || slot >= fp.dynarray.size(state.functions))
 		return false;
-	if (slot >= fp.dynarray.size(state.functions)) return false;
 	MizuFunction compiled;
-	if (!compileFunction(*evaluation, *lowered, *allocation, *profile, state.runtime, &mizuResolveHostSlot, &state.host, compiled))
+	if (!compileFunction(evaluation, lowered, *allocation, *profile, state.runtime, &mizuResolveHostSlot, state.host, compiled))
 		return false;
 	free(state.functions[slot]);
 	state.functions[slot] = compiled;
@@ -722,34 +724,20 @@ private extern(C) bool mizuPluginCompileSlot(
 	return true;
 }
 
-private extern(C) bool mizuPluginCallSlot(
-	void* raw,
-	size_t slot,
-	const(ulong)* arguments,
-	const(doir.core.regalloc.RegisterClass)*,
-	size_t argumentCount,
-	doir.core.regalloc.RegisterClass,
-	ulong* result,
-) @trusted {
-	auto state = cast(MizuPluginState*) raw;
-	if (state is null || result is null) return false;
-	const argSlice = argumentCount == 0 ? null : arguments[0 .. argumentCount];
-	return executeSlot(state.runtime, slot, argSlice, *result);
+private bool mizuCallSlot(void* raw, size_t slot, const(ulong)[] arguments, const(doir.core.regalloc.RegisterClass)[], doir.core.regalloc.RegisterClass, ref ulong result) @trusted {
+	auto state = cast(MizuEngineState*) raw;
+	if (state is null) return false;
+	return executeSlot(state.runtime, slot, arguments, result);
 }
 
-private extern(C) const(char)* mizuPluginLastFailure(const(void)* raw, size_t* length) @trusted {
-	const state = cast(const(MizuPluginState)*) raw;
-	if (state is null || state.runtime.failureMessage.length == 0) {
-		if (length !is null) *length = 0;
-		return null;
-	}
-	if (length !is null) *length = state.runtime.failureMessage.length;
-	return state.runtime.failureMessage.ptr;
+private const(char)[] mizuLastFailure(const(void)* raw) @trusted {
+	const state = cast(const(MizuEngineState)*) raw;
+	return state is null ? null : state.runtime.failureMessage;
 }
 
-private extern(C) void mizuPluginConfigureComptime(void* raw, doir.core.jit.JitComptimeConfig* config) @trusted {
-	auto state = cast(MizuPluginState*) raw;
-	if (state is null || config is null) return;
+private void mizuConfigureComptime(void* raw, ref doir.core.jit.JitComptimeConfig config) @trusted {
+	auto state = cast(MizuEngineState*) raw;
+	if (state is null) return;
 	state.runtime.deadline = config.deadlineNs;
 	state.runtime.comptimeMemory = config.comptimeMemory;
 	state.runtime.osTable = config.osTable;
@@ -758,26 +746,24 @@ private extern(C) void mizuPluginConfigureComptime(void* raw, doir.core.jit.JitC
 	state.runtime.comptimeMode = config.comptimeMode;
 }
 
-private extern(C) doir.core.jit.TrapCode mizuPluginLastTrapCode(const(void)* raw) @trusted {
-	const state = cast(const(MizuPluginState)*) raw;
+private doir.core.jit.TrapCode mizuLastTrapCode(const(void)* raw) @trusted {
+	const state = cast(const(MizuEngineState)*) raw;
 	return state is null ? doir.core.jit.TrapCode.none : state.runtime.trapCode;
 }
 
-private static immutable doir.core.jit.JitBackendPlugin mizuPluginVtable = doir.core.jit.JitBackendPlugin(
-	doir.core.jit.jitBackendAbiVersion,
+private static immutable doir.core.jit.NativeEngine mizuEngineDescriptor = doir.core.jit.NativeEngine(
 	"mizu",
-	&mizuPluginSupported,
-	&mizuPluginRegisterProfile,
-	&mizuPluginCreateRuntime,
-	&mizuPluginDestroyRuntime,
-	&mizuPluginAllocateSlot,
+	&mizuRegisterProfile,
+	&mizuCreateRuntime,
+	&mizuDestroyRuntime,
+	&mizuAllocateSlot,
 	null,
-	&mizuPluginCompileSlot,
-	&mizuPluginCallSlot,
+	&mizuCompileSlot,
+	&mizuCallSlot,
 	null,
-	&mizuPluginLastFailure,
-	&mizuPluginConfigureComptime,
-	&mizuPluginLastTrapCode,
+	&mizuLastFailure,
+	&mizuConfigureComptime,
+	&mizuLastTrapCode,
 );
 
 
@@ -1914,6 +1900,10 @@ version(unittest) {
 	assert(executeSlot(runtime, 0, fibArg[], fibResult), "fib(10) executes cleanly in Mizu");
 	assert(fibResult == 55, "fib(10) == 55");
 
+	ulong[1] fib20Arg = [20];
+	assert(executeSlot(runtime, 0, fib20Arg[], fibResult), "fib(20) executes cleanly without host stack overflow in Mizu");
+	assert(fibResult == 6765, "fib(20) == 6765");
+
 	double nine = 9.0;
 	ulong nineBits = *(() @trusted => cast(ulong*) &nine)();
 	ulong sqrtBits;
@@ -1928,7 +1918,7 @@ version(unittest) {
 	assert(runtime.failureMessage == "expected positive", "runtime preserves assertion message");
 }
 
-@system unittest { // mizuBackendPlugin drives doir.core.jit with lazy callee compilation on both native and WASI
+@system unittest { // baked-in Mizu engine drives doir.core.jit with lazy callee compilation on both native and WASI
 	Fixture fixture;
 	openFixture(fixture, "double_it : (x: std.u64) -> std.u64 = {\n\ts : std.u64 = std.integer.add(x, x)\n\t_ : _ = std.return(s)\n}\n"
 		~ "quad : (x: std.u64) -> std.u64 = {\n\ta : std.u64 = double_it(x)\n\tb : std.u64 = double_it(a)\n\t_ : _ = std.return(b)\n}\n");
@@ -1936,8 +1926,7 @@ version(unittest) {
 
 	auto jit = doir.core.jit.create(fixture.evaluation);
 	scope(exit) doir.core.jit.free(jit);
-	assert(doir.core.jit.registerBackend(jit, mizuBackendPlugin()), "registers mizu plugin");
-	assert(doir.core.jit.compileNamed(jit, "quad"), "compiles quad with lazy callee slot");
+	assert(doir.core.jit.compileNamed(jit, "quad"), "compiles quad with lazy callee slot on baked-in Mizu");
 	immutable doubleEntity = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program).related[0];
 	assert(ecrs.context.findComponent!(doir.core.components.lowering.JitCompiled)(fixture.store, doubleEntity).lazyStub, "double_it starts lazy");
 
@@ -1969,7 +1958,6 @@ version(unittest) {
 
 	auto jit = doir.core.jit.create(fixture.evaluation);
 	scope(exit) doir.core.jit.free(jit);
-	assert(doir.core.jit.registerBackend(jit, mizuBackendPlugin()), "registers mizu");
 
 	doir.core.jit.JitComptimeConfig config;
 	config.comptimeMode = true;

@@ -1,0 +1,28 @@
+// The in-memory JIT format: page-aligned code, read-only, writable data, and zero-filled sections loaded directly into W^X host memory by `jit_load_memory` (rules O-Format, O-Section).
+// Every section starts on a 4096-byte page boundary so internal PC-relative displacements resolved by `place_sections` remain exact after mapping and each section receives strict W^X protection (`RX`, `R`, or `RW`).
+// Dynamic imports (`load_from_library`) are supported and bound in-process via GOT slots and trampolines without invoking an external linker or writing files to disk.
+
+export object : namespace = {
+	page_alignment : compiler.pointer_sized = 4096
+
+	code_name : compiler.byte_pointer = ".text"
+	code_flags : compiler.pointer_sized = 1	// executable
+	code : compiler.section = compiler.sections.make(code_name, code_flags, page_alignment)
+
+	read_only_name : compiler.byte_pointer = ".rodata"
+	read_only_flags : compiler.pointer_sized = 0	// read-only
+	read_only : compiler.section = compiler.sections.make(read_only_name, read_only_flags, page_alignment)
+
+	data_name : compiler.byte_pointer = ".data"
+	data_flags : compiler.pointer_sized = 2	// writable
+	data : compiler.section = compiler.sections.make(data_name, data_flags, page_alignment)
+
+	zero_name : compiler.byte_pointer = ".bss"
+	zero_flags : compiler.pointer_sized = 6	// writable | zero-filled
+	zero : compiler.section = compiler.sections.make(zero_name, zero_flags, page_alignment)
+
+	dynamic_imports : compiler.pointer_sized = 1
+
+	// Schedule targeting in-memory W^X execution instead of writing an object file on disk (`L-Lower`).
+	jit_schedule : compiler.byte_pointer = "sequential(assign_registers, materialize_immediates, materialize_labels, lower_functions, place_sections, jit_load_memory)"
+}

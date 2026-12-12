@@ -101,16 +101,21 @@ struct Tower {
 	fp.dynarray.DynamicArray!Named bound; /// The functions `bind_pass` names, in the order they are written.
 	fp.dynarray.DynamicArray!size_t targets; /// The levels with an explicit edge onto `builtin` (`L-Lower`), by index.
 	fp.dynarray.DynamicArray!size_t hosts; /// The targets `set_host` names, by index.
+	fp.dynarray.DynamicArray!size_t jitBackends; /// The levels `compiler.jit_backend` names, by index.
 	fp.dynarray.DynamicArray!Site sites; /// Every tower call read at level scope, resolved.
 	size_t host = fp.pointer.notFound; /// The host target, set by `finishTower` (`T-Value`).
+	size_t jitBackend = fp.pointer.notFound; /// Explicit JIT/comptime backend level override set by `compiler.jit_backend`, or `fp.pointer.notFound` for the default host backend.
 	bool bundled; /// Whether a `compiler.levels.bundle` call is written, which `roadmap.md` Phase 12 builds.
 	size_t standard = fp.pointer.notFound; /// The level of `standard.doir`'s root, whose signature every target it sits over provides (`T-Sig`), or `fp.pointer.notFound`.
 	bool failed; /// Whether the scan reported an error.
 }
 
-/// The checks and passes the compiler provides (`H-Boot`, `L-Sema`, `L-Lower`), which `bind_pass` may not rebind: the legacy schedule's, until `roadmap.md` Phase 7's descent replaces it.
-static immutable string[16] providedNames = ["nameReuse", "functionArity", "foldBaseTypes", "typeCheck", "computeTypeProperties", "runSchedule", "runRegisteredSchedules", "sort", "pinRegisters",
-	"computeAllocatorInputs", "assignTemporaries", "computeCompilerNamespace", "materializeImmediates", "materializeLabels", "monomorphizeFunctions", "inlineFunctions"];
+/// The checks and passes the compiler provides (`H-Boot`, `L-Sema`, `L-Lower`), which `bind_pass` may not rebind.
+static immutable string[25] providedNames = [
+	"nameReuse", "functionArity", "foldBaseTypes", "typeCheck", "computeTypeProperties", "runSchedule", "runRegisteredSchedules", "sort", "pinRegisters",
+	"computeAllocatorInputs", "assignTemporaries", "computeCompilerNamespace", "materializeImmediates", "materializeLabels", "monomorphizeFunctions", "inlineFunctions",
+	"inline_functions", "assign_registers", "materialize_immediates", "materialize_labels", "lower_functions", "place_sections", "write_object", "jit_load_memory", "function_arity",
+];
 
 /// What every target `std` sits over provides (`T-Sig`), relative to its backend namespace; one of `machine.u32` and `machine.u64` too.
 static immutable string[10] requiredNames = ["machine.u1", "machine.u8", "machine.pointer_sized", "machine.pointer_difference", "machine.byte_order",
@@ -139,6 +144,7 @@ void free(ref Tower tower) {
 	fp.dynarray.free(tower.bound);
 	fp.dynarray.free(tower.targets);
 	fp.dynarray.free(tower.hosts);
+	fp.dynarray.free(tower.jitBackends);
 	fp.dynarray.free(tower.sites);
 }
 
@@ -217,6 +223,35 @@ bool addDefaultBackend(ref Tower tower, ecrs.registry.EntityId root) {
 	return fp.dynarray.pushBack(tower.edges, Edge([ecrs.registry.invalidEntity, ecrs.registry.invalidEntity], index, 0, true)) && fp.dynarray.pushBack(tower.targets, index);
 }
 
+/// Adds the default backend rooted at `defaultRoot` (`T-Value`) and scans its declared `lower_to` edges against `files` so even the default target declares its own pass schedules (`L-Lower`).
+/// Returns false if an allocation was refused.
+///
+/// Params:
+///   tower = A tower `readTower` read, with no target.
+///   evaluation = The build's evaluation holding the parsed files.
+///   files = The other file roots already read into `tower`.
+///   defaultRoot = The default backend file root.
+///
+/// Returns: True on success, or false on allocation refusal.
+/// Examples:
+/// ---
+/// Tower tower;
+/// free(tower);
+/// ---
+bool addDefaultBackendWithEdges(ref Tower tower, ref doir.core.evaluation.Evaluation evaluation, const(ecrs.registry.EntityId)[] files, ecrs.registry.EntityId defaultRoot) {
+	assert(fp.dynarray.size(tower.targets) == 0, "a default backend beside a target");
+	assert(fp.dynarray.size(tower.levels) >= 1, "a tower has a builtin level");
+
+	if (!fp.dynarray.pushBack(tower.levels, Level([defaultRoot, ecrs.registry.invalidEntity], LevelKind.defaultBackend, 0, false))) return false;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) allFiles;
+	scope(exit) fp.dynarray.free(allFiles);
+	foreach (root; files)
+		if (!fp.dynarray.pushBack(allFiles, root)) return false;
+	if (!fp.dynarray.pushBack(allFiles, defaultRoot)) return false;
+	auto scan = Scan(&tower, &evaluation, tower.levels[0].root, fp.dynarray.slice(allFiles), evaluation.store, evaluation.strings);
+	return scan.walk(defaultRoot, true, Pass.levels) && scan.walk(defaultRoot, true, Pass.calls);
+}
+
 /// Reports a backend that pastes two operating systems or two formats (`OS-Target`), adds the implicit edges (`L-Lower`), reports a cycle or an ambiguous edge (`L-Scan`), two ways down to one target (`L-Lower`) and a reference upward (`L-Mono`), ranks the levels (`L-Tower`), chooses the host (`T-Value`), and reports a target `std` sits over that lacks a name `std` requires (`T-Sig`).
 /// Returns false if an allocation was refused; what it finds wrong is reported to `evaluation` and sets `tower.failed`.
 ///
@@ -268,6 +303,62 @@ const(size_t)[] beneath(ref const Tower tower, size_t index, ref size_t[64] buff
 			found[j - 1] = swap;
 		}
 	return found;
+}
+
+/// Computes the top-down sequence of edge indices in `tower.edges` lowering `fromLevel` down through `targetLevel` onto `builtin` (level 0), ordered by descending source-level rank (`L-Lower`).
+/// Returns false only on allocation refusal.
+///
+/// Params:
+///   tower = A finished tower.
+///   fromLevel = Starting level index (typically the program's level).
+///   targetLevel = Target backend level index lowering onto `builtin`.
+///   outEdges = Receives the ordered edge indices in `tower.edges`.
+///
+/// Returns: True on success, or false on allocation refusal.
+/// Examples:
+/// ---
+/// static import fp.dynarray;
+/// Tower tower;
+/// fp.dynarray.DynamicArray!size_t path;
+/// scope(exit) fp.dynarray.free(path);
+/// assert(descentPath(tower, 0, 0, path));
+/// assert(fp.dynarray.size(path) == 0);
+/// ---
+bool descentPath(ref const Tower tower, size_t fromLevel, size_t targetLevel, ref fp.dynarray.DynamicArray!size_t outEdges) {
+	fp.dynarray.clear(outEdges);
+	const levels = fp.dynarray.slice(tower.levels);
+	const edges = fp.dynarray.slice(tower.edges);
+	if (fromLevel >= levels.length || targetLevel >= levels.length || fromLevel == 0) return true;
+	ulong active = 0;
+	if (fromLevel == targetLevel || (levels[fromLevel].below & (1UL << targetLevel)) != 0)
+		active |= 1UL << fromLevel;
+	foreach (i; 1 .. levels.length) {
+		if ((levels[fromLevel].below & (1UL << i)) == 0) continue;
+		if (i == targetLevel || (levels[i].below & (1UL << targetLevel)) != 0)
+			active |= 1UL << i;
+	}
+	if (active == 0) return true;
+	size_t[doir.core.evaluation.maxTowerLevels] ordered;
+	size_t count = 0;
+	foreach (i; 1 .. levels.length)
+		if ((active & (1UL << i)) != 0) ordered[count++] = i;
+	foreach (i; 1 .. count)
+		for (size_t j = i; j > 0 && levels[ordered[j - 1]].rank < levels[ordered[j]].rank; --j) {
+			immutable swap = ordered[j];
+			ordered[j] = ordered[j - 1];
+			ordered[j - 1] = swap;
+		}
+	foreach (lvl; ordered[0 .. count]) {
+		foreach (edgeIdx, ref edge; edges) {
+			if (edge.from != lvl) continue;
+			immutable leadsToTarget = lvl == targetLevel
+				? edge.to == 0
+				: (edge.to == targetLevel || (levels[edge.to].below & (1UL << targetLevel)) != 0);
+			if (!leadsToTarget) continue;
+			if (!fp.dynarray.pushBack(outEdges, edgeIdx)) return false;
+		}
+	}
+	return true;
 }
 
 
@@ -347,7 +438,7 @@ doir.core.host.HookResult fold(ref const Tower tower, ref doir.core.evaluation.E
 		return doir.core.host.HookResult.done;
 	}
 	size_t arity = 0;
-	if (name == "make" || name == "set_host") arity = 1;
+	if (name == "make" || name == "set_host" || name == "jit_backend") arity = 1;
 	else if (name == "check" || name == "bind_pass") arity = 2;
 	else if (name == "lower_to") arity = 3;
 	if (arity == 0 || arguments.length != arity || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity) {
@@ -364,9 +455,9 @@ doir.core.host.HookResult fold(ref const Tower tower, ref doir.core.evaluation.E
 private enum Pass : ubyte { levels, calls }
 
 // The tower calls the scan reads, by the callee spelled out.
-private enum Call : ubyte { none, make, thisFile, lowerTo, check, bindPass, setHost, bundle }
+private enum Call : ubyte { none, make, thisFile, lowerTo, check, bindPass, setHost, bundle, jitBackend }
 
-private static immutable string[Call.max + 1] callNames = ["", "compiler.levels.make", "compiler.levels.this_file", "compiler.levels.lower_to", "compiler.levels.check", "compiler.levels.bind_pass", "compiler.levels.set_host", "compiler.levels.bundle"];
+private static immutable string[Call.max + 1] callNames = ["", "compiler.levels.make", "compiler.levels.this_file", "compiler.levels.lower_to", "compiler.levels.check", "compiler.levels.bind_pass", "compiler.levels.set_host", "compiler.levels.bundle", "compiler.jit_backend"];
 
 // A name an entity writes.
 private struct Use {
@@ -463,7 +554,7 @@ private bool walk(ref Scan scan, ecrs.registry.EntityId block, bool levelScope, 
 private string belowScopeMessage(ref Scan scan, Call call) {
 	final switch (call) {
 		case Call.none: assert(false, "not a tower call");
-		case Call.make, Call.thisFile, Call.lowerTo, Call.setHost, Call.bundle: return "L-Scan: the scan reads this call before anything runs, so it cannot be written below level scope";
+		case Call.make, Call.thisFile, Call.lowerTo, Call.setHost, Call.bundle, Call.jitBackend: return "L-Scan: the scan reads this call before anything runs, so it cannot be written below level scope";
 		case Call.check: return "L-Sema: a level's checks are found without running anything, so this check cannot be written below level scope";
 		case Call.bindPass: return "L-Bind: a bound pass is found without running anything, so this bind_pass cannot be written below level scope";
 	}
@@ -499,6 +590,12 @@ private bool read(ref Scan scan, ecrs.registry.EntityId entity, Call call) {
 		case Call.bundle:
 			scan.tower.bundled = true;
 			return true;
+		case Call.jitBackend:
+			if (arguments.length != 1) return scan.fail(entity, "T-Value: compiler.jit_backend takes the one level that compiles JIT and comptime code", "pass a backend level, as in `compiler.jit_backend(x64_jit)`");
+			immutable led = scan.levelNamed(entity, arguments[0]);
+			if (led.level == fp.pointer.notFound) return true; // reported
+			immutable ecrs.registry.EntityId[1] chosen = [led.declaration];
+			return fp.dynarray.pushBack(scan.tower.jitBackends, led.level) && scan.record(entity, call, chosen[]);
 	}
 }
 
@@ -550,7 +647,7 @@ private bool readCheck(ref Scan scan, ecrs.registry.EntityId entity, const(doir.
 private bool readBindPass(ref Scan scan, ecrs.registry.EntityId entity, const(doir.core.strings.StringId)[] arguments) {
 	if (arguments.length != 2) return scan.fail(entity, "L-Bind: bind_pass takes the function and the name it binds", "write `compiler.levels.bind_pass(function, name)`");
 	immutable function_ = scan.resolve(entity, arguments[0]);
-	if (function_.declaration == ecrs.registry.invalidEntity || !ecrs.context.hasComponent!(doir.core.components.ast.Block)(*scan.store, function_.declaration) || scan.isNamespace(function_.declaration))
+	if (function_.declaration == ecrs.registry.invalidEntity || !doir.core.evaluation.hasBody(*scan.store, function_.declaration) || scan.isNamespace(function_.declaration))
 		return scan.fail(entity, "L-Bind: bind_pass binds a function, and this names none", "pass a function declared with a body, as in `compiler.levels.bind_pass(forbid_recursion, name)`");
 	immutable name = scan.stringNamed(entity, arguments[1]);
 	if (name == doir.core.strings.unnamed) return scan.fail(entity, "L-Bind: a bound pass's name must fold without running anything, and this one does not", "name a declaration whose value is a string literal, as in `name : compiler.byte_pointer = \"forbidRecursion\"`");
@@ -1090,7 +1187,27 @@ private bool declaredWithinPath(ref Scan scan, ecrs.registry.EntityId entity, si
 	return false;
 }
 
+private bool chooseJitBackend(ref Scan scan) {
+	auto chosen = fp.dynarray.slice(scan.tower.jitBackends);
+	if (chosen.length == 0) return true;
+	size_t selected = chosen[0];
+	foreach (candidate; chosen) {
+		if (candidate == 0)
+			return scan.fail(scan.tower.levels[0].root, "T-Value: compiler.jit_backend cannot select compiler.levels.builtin", "pass a backend level made with compiler.levels.make");
+		if (candidate != selected) {
+			immutable doir.core.diagnostics.Related[2] related = [
+				doir.core.diagnostics.Related([scan.tower.levels[selected].site != ecrs.registry.invalidEntity ? scan.tower.levels[selected].site : scan.tower.levels[selected].root], "first JIT backend"),
+				doir.core.diagnostics.Related([scan.tower.levels[candidate].site != ecrs.registry.invalidEntity ? scan.tower.levels[candidate].site : scan.tower.levels[candidate].root], "conflicting JIT backend"),
+			];
+			return scan.fail(related[1].target, "T-Value: compiler.jit_backend names more than one level", "keep one compiler.jit_backend override per build", related[]);
+		}
+	}
+	scan.tower.jitBackend = selected;
+	return true;
+}
+
 private bool chooseHost(ref Scan scan) {
+	if (!scan.chooseJitBackend()) return false;
 	auto targets = fp.dynarray.slice(scan.tower.targets);
 	auto hosts = fp.dynarray.slice(scan.tower.hosts);
 	foreach (host; hosts) {
@@ -1327,6 +1444,58 @@ version(unittest) {
 		assert(run(fixture), "the scan runs");
 		assert(reported(fixture, "builtin cannot be given a check"), "the check on builtin is reported");
 		assert(reported(fixture, "a check or pass the compiler provides"), "the provided name is reported");
+	}
+}
+
+@system unittest { // descentPath orders edges top-down from program through intermediate levels and target onto builtin (L-Lower)
+	Fixture fixture;
+	scope(exit) tearDown(fixture);
+	enum dslText = "dsl : namespace = {\n\tsched : compiler.byte_pointer = \"\"\n\tadd_ten : (x: std.u8) -> std.u8\n}\n"
+		~ "dsl_level : compiler.level = compiler.levels.make(dsl)\n"
+		~ "prog_level : compiler.level = compiler.levels.this_file()\n"
+		~ "_ : compiler.level = compiler.levels.lower_to(prog_level, dsl_level, dsl.sched)\n"
+		~ "_ : compiler.level = compiler.levels.lower_to(dsl_level, std.level, dsl.sched)\n";
+	setUp(fixture, backendsText, standardText, dslText ~ "y : std.u8 = dsl.add_ten(1)\n");
+	assert(run(fixture), "the scan runs");
+	assert(!fixture.tower.failed, "a three-hop tower is well formed");
+	immutable programLevel = levelOfRoot(fixture.tower, fixture.files[2]);
+	fp.dynarray.DynamicArray!size_t path;
+	scope(exit) fp.dynarray.free(path);
+	assert(descentPath(fixture.tower, programLevel, fixture.tower.host, path), "descentPath succeeds");
+	const edges = fp.dynarray.slice(path);
+	assert(edges.length == 4, "four edges: program -> dsl_level -> std -> target -> builtin");
+	assert(fixture.tower.edges[edges[0]].from == programLevel, "starts at program level");
+	assert(fixture.tower.edges[edges[$ - 1]].from == fixture.tower.host, "ends at host target");
+	assert(fixture.tower.edges[edges[$ - 1]].to == 0, "reaches builtin");
+}
+
+@system unittest { // compiler.jit_backend records one valid level override and rejects builtin or conflicting calls
+	enum two = "a_backend : namespace = {\n\tk : compiler.pointer_sized = 0\n}\nb_backend : namespace = {\n\tk : compiler.pointer_sized = 0\n}\n"
+		~ "a : compiler.level = compiler.levels.make(a_backend)\nb : compiler.level = compiler.levels.make(b_backend)\n"
+		~ "_ : compiler.level = compiler.levels.lower_to(a, compiler.levels.builtin, a_backend.k)\n"
+		~ "_ : compiler.level = compiler.levels.lower_to(b, compiler.levels.builtin, b_backend.k)\n"
+		~ "_ : compiler.level = compiler.levels.set_host(a)\n";
+	{
+		Fixture fixture;
+		scope(exit) tearDown(fixture);
+		setUp(fixture, two ~ "_ : compiler.level = compiler.jit_backend(b)\n");
+		assert(run(fixture), "the scan runs");
+		assert(!fixture.tower.failed, "a single jit_backend override is well formed");
+		assert(fixture.tower.jitBackend == levelOfRoot(fixture.tower, fixture.files[0]) + 2, "jit_backend selects b");
+	}
+	{
+		Fixture fixture;
+		scope(exit) tearDown(fixture);
+		setUp(fixture, two ~ "_ : compiler.level = compiler.jit_backend(a)\n_ : compiler.level = compiler.jit_backend(b)\n");
+		assert(run(fixture), "the scan runs");
+		assert(reported(fixture, "more than one level"), "conflicting jit_backend levels are reported");
+	}
+	{
+		Fixture fixture;
+		scope(exit) tearDown(fixture);
+		setUp(fixture, two ~ "_ : compiler.level = compiler.jit_backend(compiler.levels.builtin)\n");
+		assert(run(fixture), "the scan runs");
+		assert(reported(fixture, "cannot select compiler.levels.builtin"), "builtin jit_backend is reported");
 	}
 }
 

@@ -1175,7 +1175,7 @@ private std.typecons.Nullable!Binding lookUp(ref const Lowering lowering, ref do
 	// A `void` value is nothing, such as `std.nothing`, which a block hands back when it yields no value.
 	if (typeResolved(lowering, evaluation, target) == doir.core.resolution.builtinNamed(evaluation, "void")) return typeof(return)(Binding([argument, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime.init, noRegister));
 	// A block is named as itself, wherever it is declared (B-Inline).
-	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, target)) return typeof(return).init;
+	if (!doir.core.evaluation.hasBody(*evaluation.store, target)) return typeof(return).init;
 	return typeof(return)(Binding([argument, ecrs.registry.invalidEntity], doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.entity), noRegister));
 }
 
@@ -1300,10 +1300,18 @@ private ecrs.registry.EntityId findPath(ref doir.core.evaluation.Evaluation eval
 	auto store = evaluation.store;
 	auto entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, block);
 	if (entries is null || path.length == 0) return ecrs.registry.invalidEntity;
+	immutable leaf = path.length == 1;
 	foreach (entry; fp.dynarray.slice(entries.related)) {
 		auto name = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, entry);
-		if (name is null || doir.core.strings.text(*evaluation.strings, name.value) != path[0] || !ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, entry)) continue;
-		immutable found = path.length == 1 ? entry : findPath(evaluation, entry, path[1 .. $]);
+		immutable hasEntries = leaf
+			? doir.core.evaluation.hasBody(*store, entry)
+			: ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, entry);
+		if (name is null || doir.core.strings.text(*evaluation.strings, name.value) != path[0] || !hasEntries) continue;
+		if (leaf) {
+			if (!doir.core.evaluation.ensureBodyHydrated(evaluation, entry)) return ecrs.registry.invalidEntity;
+			return entry;
+		}
+		immutable found = findPath(evaluation, entry, path[1 .. $]);
 		if (found != ecrs.registry.invalidEntity) return found;
 	}
 	return ecrs.registry.invalidEntity;

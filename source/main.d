@@ -36,6 +36,7 @@ static import doir.core.strings;
 static import doir.core.syntax.parser;
 static import doir.emission;
 static import doir.lsp.server;
+static import doir.mizu_runner;
 static import doir.module_cache;
 static import doir.modules;
 static import doir.printer;
@@ -545,6 +546,62 @@ private int runModuleCommand(int argc, char** argv, const(char)[] preludeDir) {
 	return 1;
 }
 
+private int runTargetCommand(int argc, char** argv, doir.build.Prelude prelude) {
+	Inputs inputs;
+	scope(exit) {
+		fp.dynarray.free(inputs.paths);
+		fp.dynarray.free(inputs.defines);
+	}
+	if (!readInputs(inputs, argc, argv, 2) || fp.dynarray.size(inputs.paths) != 1) {
+		cast(void) fp.io.print(fp.io.Console.error, "usage: doir run [-D\"declaration\"]... [--module-root dir] [--comptime-timeout seconds] file.mizu|file.doir\n");
+		return 1;
+	}
+	const targetPath = fp.string.slice(inputs.paths[0]);
+	const rawOpt = fp.io.readFile(targetPath);
+	if (rawOpt.isNull) {
+		cast(void) fp.io.print(fp.io.Console.error, "doir run: cannot read `", targetPath, "`\n");
+		return 1;
+	}
+	auto raw = cast(fp.string.String) rawOpt.get;
+	scope(exit) fp.string.free(raw);
+	const rawBytes = cast(const(ubyte)[]) fp.string.slice(raw);
+	if (doir.mizu_runner.isPortableMizuBytes(rawBytes)) {
+		const ran = doir.mizu_runner.runPortableBytes(rawBytes);
+		if (ran.ok) return 0;
+		cast(void) fp.io.print(fp.io.Console.error, "doir run: ", ran.errorMessage, "\n");
+		return 1;
+	}
+	prelude.moduleRoot = inputs.moduleRoot;
+	diagnose.Manager manager;
+	scope(exit) diagnose.free(manager);
+	doir.build.Build build;
+	scope(exit) doir.build.free(build);
+	if (!doir.build.open(build, prelude, targetPath, fp.string.slice(raw), doir.build.Role.program, fp.dynarray.slice(inputs.defines)))
+		return outOfMemory();
+	build.comptime.timeout = inputs.comptimeTimeout;
+	build.comptime.host = inputs.comptimeHost;
+	immutable outcome = doir.build.evaluate(build);
+	if (outcome == doir.build.Outcome.refused || !doir.build.report(build, manager)) return outOfMemory();
+	if (printAll(manager) != 0 || outcome != doir.build.Outcome.built) return 1;
+	if (build.jitImage.ok && build.jitImage.entryAddress !is null) {
+		alias EntryFn = extern(C) int function() @nogc nothrow;
+		auto entryFn = cast(EntryFn) build.jitImage.entryAddress;
+		cast(void) entryFn();
+		return 0;
+	}
+	foreach (ref artifact; doir.build.artifactsOf(build)) {
+		const bytes = doir.emission.contents(build.emission.sections[artifact.section]);
+		if (doir.mizu_runner.isPortableMizuBytes(bytes)) {
+			const ran = doir.mizu_runner.runPortableBytes(bytes);
+			if (ran.ok) return 0;
+			cast(void) fp.io.print(fp.io.Console.error, "doir run: ", ran.errorMessage, "\n");
+			return 1;
+		}
+	}
+	cast(void) fp.io.print(fp.io.Console.error, "doir run: build produced no runnable Mizu or in-memory JIT image\n");
+	return 1;
+}
+
 /// Parses the files named on the command line; see the module documentation for the modes.
 /// Returns 1 if a file cannot be read or has an error, 0 otherwise.
 /// An unreadable file is reported as a diagnostic, and the other files are still parsed.
@@ -567,6 +624,7 @@ extern(C) int main(int argc, char** argv) {
 		return 1;
 	}
 	if (mode == "module") return runModuleCommand(argc, argv, fp.string.slice(prelude));
+	if (mode == "run") return runTargetCommand(argc, argv, doir.build.Prelude(fp.string.slice(prelude)));
 	if (mode == "lsp") {
 		const(char)[] lspModuleRoot = null;
 		for (int i = 2; i < argc; ++i) {

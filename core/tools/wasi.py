@@ -153,18 +153,9 @@ def main():
 	mode.add_argument('--serve', nargs='?', const=8000, type=int, metavar='PORT', help='serve the test page for a browser')
 	mode.add_argument('--node', action='store_true', help='run the tests under Node')
 	parser.add_argument('--single-threaded', action='store_true', help='build for plain wasip1, without threads')
-	parser.add_argument('--package', default=None, help='optional dub subpackage to test (for example :mizu or :x64)')
 	parsed = parser.parse_args()
 
-	if parsed.node and parsed.package is None:
-		for pkg in (None, ':x64', ':mizu'):
-			build(not parsed.single_threaded, package=pkg)
-			status = run_node()
-			if status != 0:
-				sys.exit(status)
-		return
-
-	build(not parsed.single_threaded, package=parsed.package)
+	build(not parsed.single_threaded)
 	if parsed.serve:
 		serve(parsed.serve)
 	elif parsed.node:

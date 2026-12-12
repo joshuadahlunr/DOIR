@@ -1,0 +1,20 @@
+// Native x86-64 comptime JIT backend (`roadmap.md` Phase 12, `C-Interpret`, `L-Lower`, `O-Format`).
+// Composes `machines/x86_64.doir`, `os/os.comptime.doir`, and `formats/format.jit.doir` into the default host JIT level used by `doir.jit_native` (and overrideable via `compiler.jit_backend(level)`).
+
+x64_comptime_jit : namespace = {
+	machine_path : compiler.byte_pointer = "../machines/x86_64.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(machine_path)
+
+	os_path : compiler.byte_pointer = "../os/os.comptime.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+
+	format_path : compiler.byte_pointer = "../formats/format.jit.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+}
+
+export targets : namespace = {
+	export comptime_x64 : compiler.level = compiler.levels.make(x64_comptime_jit)
+	_ : compiler.level = compiler.levels.lower_to(comptime_x64, compiler.levels.builtin, x64_comptime_jit.object.jit_schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, comptime_x64, x64_comptime_jit.machine.std_schedule)
+	_ : compiler.level = compiler.jit_backend(comptime_x64)
+}

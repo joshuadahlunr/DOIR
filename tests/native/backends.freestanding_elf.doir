@@ -16,5 +16,5 @@ x64_freestanding_elf : namespace = {
 export targets : namespace = {
 	export free : compiler.level = compiler.levels.make(x64_freestanding_elf)
 	_ : compiler.level = compiler.levels.lower_to(free, compiler.levels.builtin, x64_freestanding_elf.machine.schedule)
-	_ : compiler.level = compiler.levels.lower_to(std.level, free, x64_freestanding_elf.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, free, x64_freestanding_elf.machine.std_schedule)
 }

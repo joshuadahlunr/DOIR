@@ -12,5 +12,5 @@ x64_freestanding_flat : namespace = {
 export targets : namespace = {
 	export flat : compiler.level = compiler.levels.make(x64_freestanding_flat)
 	_ : compiler.level = compiler.levels.lower_to(flat, compiler.levels.builtin, x64_freestanding_flat.machine.schedule)
-	_ : compiler.level = compiler.levels.lower_to(std.level, flat, x64_freestanding_flat.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, flat, x64_freestanding_flat.machine.std_schedule)
 }

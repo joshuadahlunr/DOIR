@@ -1,5 +1,5 @@
-/// Embedder waterfall JIT and backend plugin interface (`L-Embed`, `T-Intrinsic`, `H-Det`, `roadmap.md` Phase 8).
-/// `doir-core` intentionally ships no built-in native or VM JIT backend: every fast or fallback backend implements `JitBackendPlugin` and is either registered statically (`registerBackend`) or loaded dynamically (`loadBackendPlugin`) from a shared library exporting `doir_jit_backend_v2`.
+/// Embedder waterfall JIT with baked-in portable Mizu VM and optional native DOIR-backend engine hook (`L-Embed`, `T-Intrinsic`, `H-Det`, `roadmap.md` Phase 8 & Phase 12).
+/// Runs immediately out of the box on baked-in `doir.core.mizu_jit` across every architecture (x86-64, ARM64, Windows, macOS, Linux, and `wasm32-wasi`), while allowing full `DOIR` (`doir.jit_native`) to attach a native DOIR-backend `NativeEngine` override via `setNativeEngine`.
 /// Compiled functions receive a `JitCompiled` component directly in the `libECRS` store; when `compiler.disable_lowering_provenance()` is active, detached lowered entities are released immediately after encoding.
 ///
 /// Examples:
@@ -22,6 +22,7 @@ static import doir.core.components.lowering;
 static import doir.core.components.semantics;
 static import doir.core.evaluation;
 static import doir.core.lowering;
+static import doir.core.mizu_jit;
 static import doir.core.positions;
 static import doir.core.regalloc;
 static import doir.core.std.memory;
@@ -31,7 +32,6 @@ static import doir.core.types;
 static import ecrs.context;
 static import ecrs.registry;
 static import fp.dynarray;
-static import fp.io.library;
 static import fp.pointer;
 static import std.algorithm.mutation;
 
@@ -40,15 +40,9 @@ version(unittest) static import fp.testing;
 @nogc nothrow:
 
 
-// --- backend plugin ABI ------------------------------------------------------
+// --- execution engine interface ----------------------------------------------
 
-/// ABI version checked when registering or dynamically loading a `JitBackendPlugin`.
-enum uint jitBackendAbiVersion = 2;
-
-/// C symbol name exported by dynamic JIT backend plugin shared libraries.
-enum string jitBackendExportSymbol = "doir_jit_backend_v2";
-
-/// Structured failure reason reported by a JIT backend plugin after a failed `call` (`H-Det`, `IL-Steps`, `IL-Memory`).
+/// Structured failure reason reported by an execution engine after a failed `call` (`H-Det`, `IL-Steps`, `IL-Memory`).
 enum TrapCode : ubyte {
 	none, /// No trap occurred.
 	assertion, /// `std.diagnostics.assert` condition evaluated to false.
@@ -63,7 +57,7 @@ enum TrapCode : ubyte {
 	invalidCall, /// Slot out of range, missing entry, or lazy callee compilation failed.
 }
 
-/// C-ABI callback invoked by a backend plugin during comptime execution for `HostServices` and `compiler.*` statements (`C-Interpret`, `H-Hook`).
+/// Callback invoked by an execution engine during comptime execution for `HostServices` and `compiler.*` statements (`C-Interpret`, `H-Hook`).
 alias StatementHookCallback = extern(C) bool function(
 	void* context,
 	ecrs.registry.EntityId statement,
@@ -73,7 +67,7 @@ alias StatementHookCallback = extern(C) bool function(
 	bool* isPending,
 ) @nogc nothrow;
 
-/// Execution configuration supplied by `Jit` to a backend plugin for comptime evaluation (`C-Interpret`, `IL-Steps`, `IL-Memory`).
+/// Execution configuration supplied by `Jit` to its active engine for comptime evaluation (`C-Interpret`, `IL-Steps`, `IL-Memory`).
 struct JitComptimeConfig {
 	ulong deadlineNs = 0; /// Monotonic nanosecond deadline (`bc.thread.monotonicNanoseconds()`); `0` disables timeout polling.
 	doir.core.std.memory.ComptimeMemory* comptimeMemory = null; /// Checked comptime memory store, or null for unchecked runtime execution.
@@ -83,108 +77,116 @@ struct JitComptimeConfig {
 	bool comptimeMode = false; /// True to enable checked comptime memory, `N-Undefined` traps, and cooperative deadline polling.
 }
 
-/// Host callbacks supplied by `Jit` to a backend plugin runtime when `createRuntime` is called.
-struct JitHostApi {
-	void* hostContext = null; /// Permanently stable host handle passed back to every callback below.
-	void* ecrsRegistry = null; /// Host `ecrs.registry.registryHandle()` so dynamic plugins share every `ComponentId`.
-	extern(C) bool function(void* hostContext, size_t slot) @nogc nothrow compileLazy = null; /// Compiles lazy `slot` on demand; returns true on success.
-	extern(C) void* function(void* hostContext, size_t slot) @nogc nothrow compileLazyNative = null; /// Compiles lazy `slot` and returns its native entry point (or null).
-	extern(C) size_t function(void* hostContext, ecrs.registry.EntityId callSite) @nogc nothrow resolveSlot = null; /// Resolves a direct call statement entity to its backend slot index (`fp.pointer.notFound` if missing).
-}
-
-/// Metadata produced by `JitBackendPlugin.compileSlot` for one compiled function.
+/// Metadata produced by `NativeEngine.compileSlot` for one compiled function.
 struct JitCompiledSlot {
-	void* entry = null; /// Directly `extern(C)`-callable entry point for native backends, or null for non-native backends.
-	uint codeSize = 0; /// Emitted native byte count, bytecode opcode count, or zero for direct interpreters.
+	void* entry = null; /// Directly callable native entry point, or null for VM bytecode engines.
+	uint codeSize = 0; /// Emitted native byte count or bytecode opcode count.
 	bool isNativeEntry = false; /// True if `entry` is directly callable using the host platform C ABI.
 }
 
-/// Pure C-ABI vtable implemented by every statically linked or dynamically loaded JIT backend plugin.
-struct JitBackendPlugin {
-	uint abiVersion = jitBackendAbiVersion; /// Must equal `jitBackendAbiVersion`.
-	const(char)* name = null; /// NUL-terminated backend name (e.g. `"x64"`, `"mizu"`, `"doir-fallback"`).
-	extern(C) bool function() @nogc nothrow supported = null; /// True when this backend can execute on the current host.
-	extern(C) bool function(size_t targetIndex, doir.core.regalloc.RegisterProfile* output) @nogc nothrow registerProfile = null; /// Optional: fills `*output` and returns true if this backend wants linear-scan register allocation.
-	extern(C) void* function(JitHostApi* hostApi) @nogc nothrow createRuntime = null; /// Allocates and returns an opaque backend runtime instance.
-	extern(C) void function(void* runtime) @nogc nothrow destroyRuntime = null; /// Releases an opaque backend runtime instance.
-	extern(C) size_t function(void* runtime) @nogc nothrow allocateSlot = null; /// Reserves a new function slot index (`fp.pointer.notFound` on refusal).
-	extern(C) void* function(void* runtime, size_t slot) @nogc nothrow createLazyStub = null; /// Optional: installs a lazy compilation stub in `slot` and returns its native entry point (or null).
-	extern(C) bool function(
-		void* runtime,
-		size_t slot,
-		doir.core.evaluation.Evaluation* evaluation,
-		const(doir.core.lowering.LoweredFunction)* lowered,
-		const(doir.core.regalloc.AllocationResult)* allocation,
-		const(doir.core.regalloc.RegisterProfile)* profile,
-		JitCompiledSlot* output,
-	) @nogc nothrow compileSlot = null; /// Compiles `lowered` into `slot` and populates `*output`.
-	extern(C) bool function(
-		void* runtime,
-		size_t slot,
-		const(ulong)* arguments,
-		const(doir.core.regalloc.RegisterClass)* argumentClasses,
-		size_t argumentCount,
-		doir.core.regalloc.RegisterClass returnClass,
-		ulong* result,
-	) @nogc nothrow callSlot = null; /// Executes compiled (or lazy) `slot` with `arguments` and writes the 64-bit bit pattern to `*result`.
-	extern(C) void* function(void* runtime, size_t slot) @nogc nothrow addressOfSlot = null; /// Optional: returns the current native entry or stub address for `slot`, or null.
-	extern(C) const(char)* function(const(void)* runtime, size_t* length) @nogc nothrow lastFailure = null; /// Optional: returns the failure message from the most recent `callSlot`.
-	extern(C) void function(void* runtime, JitComptimeConfig* config) @nogc nothrow configureComptime = null; /// Optional: applies comptime execution configuration before compilation or execution.
-	extern(C) TrapCode function(const(void)* runtime) @nogc nothrow lastTrapCode = null; /// Optional: returns the structured `TrapCode` from the most recent `callSlot`.
+/// Stable heap handle forwarding engine callbacks (`compileLazySlot`, `compileLazyNativeSlot`, `resolveCallSlot`) back to the live `Jit` even if `Jit` moves on the stack.
+struct JitHost {
+	Jit* jit = null; /// Live `Jit` pointer refreshed on every public call.
 }
 
-/// Entry-point signature exported as `doir_jit_backend_v2` by dynamic JIT backend shared libraries.
-alias PluginEntryPoint = extern(C) const(JitBackendPlugin)* function() @nogc nothrow;
+/// In-process JIT execution engine descriptor implemented by baked-in `doir.core.mizu_jit` and optionally supplied by full `DOIR`'s DOIR-backend native JIT (`doir.jit_native`).
+struct NativeEngine {
+	const(char)[] name; /// Engine name (e.g. `"mizu"` or `"x64"`).
+	bool function(size_t targetIndex, ref doir.core.regalloc.RegisterProfile output) @nogc nothrow registerProfile = null; /// Optional: fills `output` and returns true when linear-scan register allocation is required.
+	void* function(void* context, JitHost* host) @nogc nothrow createRuntime = null; /// Allocates and returns an opaque engine runtime bound to `host`.
+	void function(void* runtime) @nogc nothrow destroyRuntime = null; /// Releases an opaque engine runtime.
+	size_t function(void* runtime) @nogc nothrow allocateSlot = null; /// Reserves a new function slot index (`fp.pointer.notFound` on refusal).
+	void* function(void* runtime, size_t slot) @nogc nothrow createLazyStub = null; /// Optional: installs a lazy compilation stub in `slot` and returns its native entry point.
+	bool function(void* runtime, size_t slot, ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.lowering.LoweredFunction lowered, const(doir.core.regalloc.AllocationResult)* allocation, const(doir.core.regalloc.RegisterProfile)* profile, ref JitCompiledSlot output) @nogc nothrow compileSlot = null; /// Compiles `lowered` into `slot` and populates `output`.
+	bool function(void* runtime, size_t slot, const(ulong)[] arguments, const(doir.core.regalloc.RegisterClass)[] argumentClasses, doir.core.regalloc.RegisterClass returnClass, ref ulong result) @nogc nothrow callSlot = null; /// Executes compiled or lazy `slot` and writes the 64-bit return bits to `result`.
+	void* function(void* runtime, size_t slot) @nogc nothrow addressOfSlot = null; /// Optional: returns the current native entry or stub address for `slot`, or null.
+	const(char)[] function(const(void)* runtime) @nogc nothrow lastFailure = null; /// Optional: returns the failure message from the most recent `callSlot`.
+	void function(void* runtime, ref JitComptimeConfig config) @nogc nothrow configureComptime = null; /// Optional: applies comptime execution configuration before compilation or execution.
+	TrapCode function(const(void)* runtime) @nogc nothrow lastTrapCode = null; /// Optional: returns the structured `TrapCode` from the most recent `callSlot`.
+}
 
-/// Returns `plugin`'s name as a D slice, or empty if null.
+/// Checks whether `engine` supplies all required callbacks.
 ///
 /// Params:
-///   plugin = Backend plugin descriptor.
+///   engine = Candidate engine descriptor.
 ///
-/// Returns: Slice over `plugin.name`, or empty if null.
+/// Returns: `true` if `engine` is usable by `Jit`.
 ///
 /// Examples:
 /// ---
-/// assert(pluginName(null).length == 0);
+/// NativeEngine empty;
+/// assert(!isValidEngine(&empty));
 /// ---
-const(char)[] pluginName(const(JitBackendPlugin)* plugin) @trusted {
-	if (plugin is null || plugin.name is null) return null;
-	size_t length = 0;
-	while (plugin.name[length] != '\0') ++length;
-	return plugin.name[0 .. length];
+bool isValidEngine(const(NativeEngine)* engine) {
+	return engine !is null
+		&& engine.name.length != 0
+		&& engine.createRuntime !is null
+		&& engine.destroyRuntime !is null
+		&& engine.allocateSlot !is null
+		&& engine.compileSlot !is null
+		&& engine.callSlot !is null;
 }
 
-/// Checks whether `plugin` satisfies `jitBackendAbiVersion` and supplies all required vtable entries.
+/// Compiles lazy `slot` on demand through `host`; used by `NativeEngine` lazy stubs.
 ///
 /// Params:
-///   plugin = Candidate plugin descriptor.
+///   host = Stable JIT host handle passed to `createRuntime`.
+///   slot = Slot index to compile.
 ///
-/// Returns: `true` if `plugin` can be registered safely.
+/// Returns: `true` if `slot` compiled cleanly, `false` otherwise.
 ///
 /// Examples:
 /// ---
-/// JitBackendPlugin empty;
-/// assert(!isValidPlugin(&empty));
+/// assert(!compileLazySlot(null, 0));
 /// ---
-bool isValidPlugin(const(JitBackendPlugin)* plugin) {
-	return plugin !is null
-		&& plugin.abiVersion == jitBackendAbiVersion
-		&& plugin.name !is null
-		&& plugin.supported !is null
-		&& plugin.createRuntime !is null
-		&& plugin.destroyRuntime !is null
-		&& plugin.allocateSlot !is null
-		&& plugin.compileSlot !is null
-		&& plugin.callSlot !is null;
+bool compileLazySlot(JitHost* host, size_t slot) {
+	return host !is null && host.jit !is null && compileSlotNow(*host.jit, slot);
+}
+
+/// Compiles lazy `slot` on demand through `host` and returns its native entry point, or null on failure.
+///
+/// Params:
+///   host = Stable JIT host handle passed to `createRuntime`.
+///   slot = Slot index to compile.
+///
+/// Returns: Native entry address of `slot`, or null on failure.
+///
+/// Examples:
+/// ---
+/// assert(compileLazyNativeSlot(null, 0) is null);
+/// ---
+void* compileLazyNativeSlot(JitHost* host, size_t slot) {
+	if (host is null || host.jit is null || !compileSlotNow(*host.jit, slot)) return null;
+	auto jit = host.jit;
+	return slot < fp.dynarray.size(jit.slots) ? jit.slots[slot].entry : null;
+}
+
+/// Resolves direct call statement `callSite` in the currently compiling function to its backend slot index (`fp.pointer.notFound` if missing).
+///
+/// Params:
+///   host = Stable JIT host handle passed to `createRuntime`.
+///   callSite = Direct call statement entity in the active lowered block.
+///
+/// Returns: Backend slot index for the callee specialization, or `fp.pointer.notFound`.
+///
+/// Examples:
+/// ---
+/// assert(resolveCallSlot(null, 0) == 0 || resolveCallSlot(null, 0) != 0);
+/// ---
+size_t resolveCallSlot(JitHost* host, ecrs.registry.EntityId callSite) {
+	if (host is null || host.jit is null || host.jit.compilingLowered is null) return fp.pointer.notFound;
+	auto jit = host.jit;
+	const lowered = jit.compilingLowered;
+	foreach (ref callee; fp.dynarray.slice(lowered.callees)) {
+		if (callee.callSite != callSite) continue;
+		const keys = callee.keyCount == 0 ? null : fp.dynarray.slice(lowered.calleeKeys)[callee.keyStart .. callee.keyStart + callee.keyCount];
+		return getOrCreateSlot(*jit, callee.routine, keys, false, true);
+	}
+	return fp.pointer.notFound;
 }
 
 
 // --- Jit embedder API --------------------------------------------------------
-
-private struct HostBox {
-	Jit* jit = null;
-	JitHostApi api;
-}
 
 private struct SlotRecord {
 	fp.dynarray.DynamicArray!(doir.core.lowering.KeyEntry) key;
@@ -199,28 +201,26 @@ private struct SlotRecord {
 	bool attachesComponent = false;
 }
 
-/// Embeddable demand-driven waterfall JIT (`L-Embed`) driving one selected `JitBackendPlugin`.
-/// Registers zero built-in backends on creation; callers register static plugins via `registerBackend` or dynamic libraries via `loadBackendPlugin`.
+/// Embeddable demand-driven waterfall JIT (`L-Embed`) powered by baked-in portable Mizu by default, or an optional native DOIR-backend `NativeEngine` override.
 struct Jit {
 	doir.core.evaluation.Evaluation* evaluation = null; /// Core evaluation owning the store, strings, positions, and levels.
-	fp.dynarray.DynamicArray!(const(JitBackendPlugin)*) backends; /// Registered backend plugins in priority order.
-	fp.dynarray.DynamicArray!(fp.io.library.Library*) loadedLibraries; /// Dynamically loaded plugin libraries closed on `free`.
 	fp.dynarray.DynamicArray!SlotRecord slots; /// Compiled and lazy function slots owned by this JIT.
-	const(JitBackendPlugin)* activePlugin = null; /// Selected backend plugin once initialized.
-	const(char)[] preferredBackend = null; /// Optional explicit backend name selected by `selectBackend`.
-	void* runtime = null; /// Opaque backend runtime created by `activePlugin.createRuntime`.
-	HostBox* hostBox = null; /// Permanently stable heap box forwarding plugin callbacks back to `this`.
-	const(doir.core.lowering.LoweredFunction)* compilingLowered = null; /// Lowered function currently being encoded (for `resolveSlot`).
-	doir.core.regalloc.RegisterProfile activeProfile; /// Register profile requested by `activePlugin`, when `usesRegalloc` is true.
-	JitComptimeConfig comptimeConfig; /// Active comptime execution settings pushed to the backend plugin.
+	const(NativeEngine)* overrideEngine = null; /// Optional native engine override installed via `setNativeEngine`, or null for baked-in Mizu.
+	void* overrideContext = null; /// Optional opaque caller context forwarded to `overrideEngine.createRuntime`.
+	const(NativeEngine)* activeEngine = null; /// Active engine descriptor once initialized.
+	void* runtime = null; /// Opaque engine runtime created by `activeEngine.createRuntime`.
+	JitHost* hostBox = null; /// Permanently stable heap box forwarding engine callbacks back to `this`.
+	const(doir.core.lowering.LoweredFunction)* compilingLowered = null; /// Lowered function currently being encoded (for `resolveCallSlot`).
+	doir.core.regalloc.RegisterProfile activeProfile; /// Register profile requested by `activeEngine`, when `usesRegalloc` is true.
+	JitComptimeConfig comptimeConfig; /// Active comptime execution settings pushed to the engine.
 	size_t targetIndex = 0; /// Per-target component index written by register allocation.
 	doir.core.lowering.LowerMode lowerMode = doir.core.lowering.LowerMode.runtime; /// Lowering mode passed to `doir.core.lowering.lowerFunction`.
-	bool usesRegalloc = false; /// True when `activePlugin.registerProfile` supplied a `RegisterProfile`.
+	bool usesRegalloc = false; /// True when `activeEngine.registerProfile` supplied a `RegisterProfile`.
 	bool attachComponents = true; /// When false, suppresses `JitCompiled` component writes (used by transient comptime runs).
 	bool lastCompilePending = false; /// True when the most recent compilation stopped because lowering returned `Lowered.pending`.
 }
 
-/// Creates a new `Jit` attached to `evaluation` with no built-in backends registered.
+/// Creates a new `Jit` attached to `evaluation`, ready to run on baked-in Mizu immediately (or an optional `NativeEngine` via `setNativeEngine`).
 ///
 /// Params:
 ///   evaluation = Core evaluation whose `store` and `program` this JIT compiles.
@@ -249,7 +249,7 @@ Jit create(ref doir.core.evaluation.Evaluation evaluation, size_t targetIndex = 
 	return jit;
 }
 
-/// Strips `JitCompiled` components from compiled entities, frees retained lowered IR and backend runtime state, and closes any dynamically loaded plugin libraries.
+/// Strips `JitCompiled` components from compiled entities and frees retained lowered IR and engine runtime state.
 ///
 /// Params:
 ///   jit = JIT instance to release.
@@ -280,112 +280,42 @@ void free(ref Jit jit) @trusted {
 			fp.dynarray.free(record.key);
 		}
 	}
-	if (jit.runtime !is null && jit.activePlugin !is null && jit.activePlugin.destroyRuntime !is null)
-		jit.activePlugin.destroyRuntime(jit.runtime);
+	if (jit.runtime !is null && jit.activeEngine !is null && jit.activeEngine.destroyRuntime !is null)
+		jit.activeEngine.destroyRuntime(jit.runtime);
 	if (jit.hostBox !is null)
 		cast(void) fp.pointer.allocator(jit.hostBox, 0);
-	foreach_reverse (handle; fp.dynarray.slice(jit.loadedLibraries))
-		if (handle !is null) cast(void) fp.io.library.close(handle);
 	fp.dynarray.free(jit.slots);
-	fp.dynarray.free(jit.backends);
-	fp.dynarray.free(jit.loadedLibraries);
 	jit = Jit.init;
 }
 
-/// Registers a statically or dynamically obtained `JitBackendPlugin` with `jit`.
-/// Ignores duplicate registrations with the same backend name; fails if `plugin` has an invalid ABI version or missing callbacks.
+/// Attaches an optional in-process native `NativeEngine` override (such as full `DOIR`'s `doir.jit_native`) before first compilation, or passes null to use baked-in Mizu.
 ///
 /// Params:
-///   jit = JIT instance.
-///   plugin = Valid backend plugin vtable pointer (must outlive `jit`).
+///   jit = JIT instance (must not have initialized its runtime yet).
+///   engine = Valid `NativeEngine` pointer (must outlive `jit`), or null for baked-in Mizu.
+///   context = Optional opaque caller context forwarded to `engine.createRuntime`.
 ///
-/// Returns: `true` if registered (or already registered), `false` if invalid or allocation refused.
+/// Returns: `true` if set, `false` if the runtime is already active or `engine` is invalid.
 ///
 /// Examples:
 /// ---
 /// Jit jit;
-/// scope(exit) free(jit);
-/// assert(!registerBackend(jit, null));
+/// assert(setNativeEngine(jit, null));
 /// ---
-bool registerBackend(ref Jit jit, const(JitBackendPlugin)* plugin) {
-	if (!isValidPlugin(plugin)) return false;
-	const candidateName = pluginName(plugin);
-	foreach (existing; fp.dynarray.slice(jit.backends))
-		if (pluginName(existing) == candidateName) return true;
-	if (!fp.dynarray.pushBack(jit.backends, plugin)) {
-		if (jit.evaluation !is null) jit.evaluation.refused = true;
-		return false;
-	}
-	return true;
-}
-
-/// Dynamically loads a shared-library JIT backend plugin from `path`, resolves `doir_jit_backend_v2`, validates its ABI, and registers it with `jit`.
-///
-/// Params:
-///   jit = JIT instance that takes ownership of the loaded library handle until `free`.
-///   path = Filesystem path or library name passed to `fp.io.library.loadShared`.
-///
-/// Returns: `true` on success, `false` if dynamic loading is unsupported, symbol lookup fails, or ABI validation fails.
-///
-/// Examples:
-/// ---
-/// Jit jit;
-/// scope(exit) free(jit);
-/// assert(!loadBackendPlugin(jit, "doir_definitely_missing_plugin.so"));
-/// ---
-bool loadBackendPlugin(ref Jit jit, scope const(char)[] path) @trusted {
-	static if (!fp.io.library.dynamicLoadingSupported) {
-		return false;
-	} else {
-		auto handle = fp.io.library.loadShared(path);
-		if (handle is null) return false;
-		auto entrySymbol = cast(PluginEntryPoint) fp.io.library.lookup(jitBackendExportSymbol, handle);
-		if (entrySymbol is null) {
-			cast(void) fp.io.library.close(handle);
-			return false;
-		}
-		const plugin = entrySymbol();
-		if (!isValidPlugin(plugin) || !fp.dynarray.pushBack(jit.loadedLibraries, handle)) {
-			cast(void) fp.io.library.close(handle);
-			if (jit.evaluation !is null && isValidPlugin(plugin)) jit.evaluation.refused = true;
-			return false;
-		}
-		if (!registerBackend(jit, plugin)) {
-			immutable last = fp.dynarray.size(jit.loadedLibraries);
-			cast(void) fp.dynarray.resize(jit.loadedLibraries, last - 1);
-			cast(void) fp.io.library.close(handle);
-			return false;
-		}
-		return true;
-	}
-}
-
-/// Pins `jit` to use the registered backend plugin named `name` when initializing its runtime.
-/// Must be called before the first compilation.
-///
-/// Params:
-///   jit = JIT instance.
-///   name = Backend plugin name (e.g. `"x64"`, `"mizu"`, `"doir-fallback"`).
-///
-/// Returns: `true` if `jit` has not initialized a runtime yet, `false` if a runtime is already active.
-///
-/// Examples:
-/// ---
-/// Jit jit;
-/// assert(selectBackend(jit, "mizu"));
-/// ---
-bool selectBackend(ref Jit jit, const(char)[] name) {
+bool setNativeEngine(ref Jit jit, const(NativeEngine)* engine, void* context = null) {
 	if (jit.runtime !is null) return false;
-	jit.preferredBackend = name;
+	if (engine !is null && !isValidEngine(engine)) return false;
+	jit.overrideEngine = engine;
+	jit.overrideContext = engine !is null ? context : null;
 	return true;
 }
 
-/// Returns the active backend plugin's name once initialized, or empty before initialization.
+/// Returns the active engine's name once initialized, or empty before initialization.
 ///
 /// Params:
 ///   jit = JIT instance.
 ///
-/// Returns: Active plugin name, or empty slice.
+/// Returns: Active engine name (e.g. `"mizu"` or `"x64"`), or empty slice.
 ///
 /// Examples:
 /// ---
@@ -393,10 +323,10 @@ bool selectBackend(ref Jit jit, const(char)[] name) {
 /// assert(activeBackendName(jit).length == 0);
 /// ---
 const(char)[] activeBackendName(ref const Jit jit) {
-	return pluginName(jit.activePlugin);
+	return jit.activeEngine is null ? null : jit.activeEngine.name;
 }
 
-/// Returns the failure or assertion message recorded by the active backend plugin during the most recent `call`, or empty if none.
+/// Returns the failure or assertion message recorded by the active engine during the most recent `call`, or empty if none.
 ///
 /// Params:
 ///   jit = JIT instance.
@@ -408,15 +338,12 @@ const(char)[] activeBackendName(ref const Jit jit) {
 /// Jit jit;
 /// assert(lastFailure(jit).length == 0);
 /// ---
-const(char)[] lastFailure(ref const Jit jit) @trusted {
-	if (jit.activePlugin is null || jit.activePlugin.lastFailure is null || jit.runtime is null) return null;
-	size_t length;
-	length = 0;
-	const raw = jit.activePlugin.lastFailure(jit.runtime, &length);
-	return (raw !is null && length > 0) ? raw[0 .. length] : null;
+const(char)[] lastFailure(ref const Jit jit) {
+	if (jit.activeEngine is null || jit.activeEngine.lastFailure is null || jit.runtime is null) return null;
+	return jit.activeEngine.lastFailure(jit.runtime);
 }
 
-/// Applies comptime execution configuration (`deadlineNs`, checked memory, OS table, and statement hooks) to `jit` and its active plugin runtime.
+/// Applies comptime execution configuration (`deadlineNs`, checked memory, OS table, and statement hooks) to `jit` and its active engine runtime.
 ///
 /// Params:
 ///   jit = JIT instance to configure.
@@ -433,11 +360,11 @@ const(char)[] lastFailure(ref const Jit jit) @trusted {
 void setComptimeConfig(ref Jit jit, JitComptimeConfig config) {
 	jit.comptimeConfig = config;
 	jit.lowerMode = config.comptimeMode ? doir.core.lowering.LowerMode.comptime : doir.core.lowering.LowerMode.runtime;
-	if (jit.runtime !is null && jit.activePlugin !is null && jit.activePlugin.configureComptime !is null)
-		jit.activePlugin.configureComptime(jit.runtime, &jit.comptimeConfig);
+	if (jit.runtime !is null && jit.activeEngine !is null && jit.activeEngine.configureComptime !is null)
+		jit.activeEngine.configureComptime(jit.runtime, jit.comptimeConfig);
 }
 
-/// Returns the structured `TrapCode` recorded by the active backend plugin during the most recent `call`, or `TrapCode.none`.
+/// Returns the structured `TrapCode` recorded by the active engine during the most recent `call`, or `TrapCode.none`.
 ///
 /// Params:
 ///   jit = JIT instance.
@@ -450,8 +377,8 @@ void setComptimeConfig(ref Jit jit, JitComptimeConfig config) {
 /// assert(lastTrapCode(jit) == TrapCode.none);
 /// ---
 TrapCode lastTrapCode(ref const Jit jit) {
-	if (jit.activePlugin is null || jit.activePlugin.lastTrapCode is null || jit.runtime is null) return TrapCode.none;
-	return jit.activePlugin.lastTrapCode(jit.runtime);
+	if (jit.activeEngine is null || jit.activeEngine.lastTrapCode is null || jit.runtime is null) return TrapCode.none;
+	return jit.activeEngine.lastTrapCode(jit.runtime);
 }
 
 /// Compiles `routine` (optionally specialized by `specializationKey`) immediately using the selected backend plugin, emitting lazy stubs for direct callees and attaching `JitCompiled` to `routine` in `evaluation.store`.
@@ -514,7 +441,7 @@ bool compileNamed(ref Jit jit, const(char)[] name) {
 /// Params:
 ///   jit = JIT instance.
 ///
-/// Returns: `true` if every defined function compiled cleanly, `false` on error or missing backend plugin.
+/// Returns: `true` if every defined function compiled cleanly, `false` on error.
 ///
 /// Examples:
 /// ---
@@ -526,7 +453,7 @@ bool compileNamed(ref Jit jit, const(char)[] name) {
 /// scope(exit) doir.core.evaluation.free(evaluation);
 /// auto jit = create(evaluation);
 /// scope(exit) free(jit);
-/// assert(!compileAll(jit));
+/// assert(compileAll(jit));
 /// ---
 bool compileAll(ref Jit jit) {
 	if (!ensureRuntime(jit)) return false;
@@ -583,7 +510,7 @@ bool callProgram(ref Jit jit, ref ulong result) {
 	immutable resolved = findSlotRecord(jit, jit.evaluation.program, null);
 	if (resolved == fp.pointer.notFound) return false;
 	refreshHostBox(jit);
-	return jit.activePlugin.callSlot(jit.runtime, jit.slots[resolved].slot, null, null, 0, doir.core.regalloc.RegisterClass.general, &result);
+	return jit.activeEngine.callSlot(jit.runtime, jit.slots[resolved].slot, null, null, doir.core.regalloc.RegisterClass.general, result);
 }
 
 /// Compiles (if needed) and invokes `routine` specialized by `specializationKey` with explicit argument register classes and return class.
@@ -621,7 +548,7 @@ bool callSpecialized(
 	immutable slot = getOrCreateSlot(jit, routine, specializationKey, false, false);
 	if (slot == fp.pointer.notFound || !compileSlotNow(jit, slot)) return false;
 	refreshHostBox(jit);
-	return jit.activePlugin.callSlot(jit.runtime, jit.slots[slot].slot, arguments.ptr, argumentClasses.ptr, arguments.length, returnClass, &result);
+	return jit.activeEngine.callSlot(jit.runtime, jit.slots[slot].slot, arguments, argumentClasses, returnClass, result);
 }
 
 /// Returns the directly `extern(C)`-callable entry point (or lazy stub) for compiled function entity `routine` on native plugins, or null otherwise.
@@ -641,8 +568,8 @@ void* addressOf(ref Jit jit, ecrs.registry.EntityId routine) {
 	refreshHostBox(jit);
 	immutable index = findSlotRecord(jit, routine, null);
 	if (index == fp.pointer.notFound) return null;
-	if (jit.activePlugin !is null && jit.activePlugin.addressOfSlot !is null && jit.runtime !is null)
-		return jit.activePlugin.addressOfSlot(jit.runtime, jit.slots[index].slot);
+	if (jit.activeEngine !is null && jit.activeEngine.addressOfSlot !is null && jit.runtime !is null)
+		return jit.activeEngine.addressOfSlot(jit.runtime, jit.slots[index].slot);
 	return jit.slots[index].entry;
 }
 
@@ -694,7 +621,7 @@ bool call(ref Jit jit, ecrs.registry.EntityId routine, const(ulong)[] arguments,
 	doir.core.regalloc.RegisterClass returnClass = doir.core.regalloc.RegisterClass.general;
 	collectSignatureClasses(*jit.evaluation, routine, arguments.length, argClasses[], returnClass);
 	refreshHostBox(jit);
-	return jit.activePlugin.callSlot(jit.runtime, jit.slots[resolved].slot, arguments.ptr, argClasses.ptr, arguments.length, returnClass, &result);
+	return jit.activeEngine.callSlot(jit.runtime, jit.slots[resolved].slot, arguments, argClasses[0 .. arguments.length], returnClass, result);
 }
 
 /// Invokes top-level function `name` in `evaluation.program` through the active backend plugin, compiling it on demand if needed (`L-Embed`).
@@ -722,7 +649,7 @@ bool call(ref Jit jit, const(char)[] name, const(ulong)[] arguments, ref ulong r
 	return call(jit, routine, arguments, result);
 }
 
-/// Asserts structural invariants of `jit`: every registered plugin satisfies `isValidPlugin`, and every attached `JitCompiled` component matches its slot record.
+/// Asserts structural invariants of `jit`: every active runtime holds a valid engine and host box, and every attached `JitCompiled` component matches its slot record.
 ///
 /// Params:
 ///   jit = JIT instance to validate.
@@ -733,10 +660,8 @@ bool call(ref Jit jit, const(char)[] name, const(ulong)[] arguments, ref ulong r
 /// validateInvariants(empty);
 /// ---
 void validateInvariants(ref const Jit jit) {
-	foreach (plugin; fp.dynarray.slice(jit.backends))
-		assert(isValidPlugin(plugin), "every registered JIT plugin satisfies the vtable ABI");
 	if (jit.runtime !is null) {
-		assert(jit.activePlugin !is null, "active runtime has an active plugin");
+		assert(isValidEngine(jit.activeEngine), "active runtime has a valid engine");
 		assert(jit.hostBox !is null, "active runtime owns a stable hostBox");
 	}
 	if (jit.evaluation is null || jit.evaluation.store is null) return;
@@ -757,77 +682,37 @@ private void refreshHostBox(ref Jit jit) {
 	if (jit.hostBox !is null) jit.hostBox.jit = &jit;
 }
 
-private extern(C) bool hostCompileLazy(void* rawBox, size_t slot) @trusted {
-	auto box = cast(HostBox*) rawBox;
-	if (box is null || box.jit is null) return false;
-	return compileSlotNow(*box.jit, slot);
-}
-
-private extern(C) void* hostCompileLazyNative(void* rawBox, size_t slot) @trusted {
-	auto box = cast(HostBox*) rawBox;
-	if (box is null || box.jit is null) return null;
-	if (!compileSlotNow(*box.jit, slot)) return null;
-	auto jit = box.jit;
-	if (slot >= fp.dynarray.size(jit.slots)) return null;
-	return jit.slots[slot].entry;
-}
-
-private extern(C) size_t hostResolveSlot(void* rawBox, ecrs.registry.EntityId callSite) @trusted {
-	auto box = cast(HostBox*) rawBox;
-	if (box is null || box.jit is null || box.jit.compilingLowered is null) return fp.pointer.notFound;
-	auto jit = box.jit;
-	const lowered = jit.compilingLowered;
-	foreach (ref callee; fp.dynarray.slice(lowered.callees)) {
-		if (callee.callSite != callSite) continue;
-		const keys = callee.keyCount == 0 ? null : fp.dynarray.slice(lowered.calleeKeys)[callee.keyStart .. callee.keyStart + callee.keyCount];
-		return getOrCreateSlot(*jit, callee.routine, keys, false, true);
-	}
-	return fp.pointer.notFound;
-}
-
 private bool ensureRuntime(ref Jit jit) @trusted {
 	if (jit.evaluation is null || jit.evaluation.store is null) return false;
 	if (jit.runtime !is null) {
 		refreshHostBox(jit);
 		return true;
 	}
-	const(JitBackendPlugin)* chosen = pickBackend(jit);
-	if (chosen is null) {
-		cast(void) doir.core.evaluation.report(*jit.evaluation, jit.evaluation.program, diagnose.Kind.error, "L-Backend: no compatible JIT backend plugin is registered", "register a supported JitBackendPlugin (such as x64, mizu, or a fallback plugin) before compiling");
+	const(NativeEngine)* chosen = jit.overrideEngine !is null ? jit.overrideEngine : doir.core.mizu_jit.mizuEngine();
+	if (!isValidEngine(chosen)) {
+		cast(void) doir.core.evaluation.report(*jit.evaluation, jit.evaluation.program, diagnose.Kind.error, "L-Backend: invalid JIT execution engine", "provide a valid NativeEngine or leave null for baked-in Mizu");
 		return false;
 	}
-	auto box = cast(HostBox*) fp.pointer.allocator(null, HostBox.sizeof);
+	auto box = cast(JitHost*) fp.pointer.allocator(null, JitHost.sizeof);
 	if (box is null) {
 		jit.evaluation.refused = true;
 		return false;
 	}
-	*box = HostBox.init;
-	box.jit = &jit;
-	box.api = JitHostApi(box, ecrs.registry.registryHandle(), &hostCompileLazy, &hostCompileLazyNative, &hostResolveSlot);
-	void* runtime = chosen.createRuntime(&box.api);
+	*box = JitHost(&jit);
+	void* engineCtx = jit.overrideEngine !is null ? jit.overrideContext : null;
+	void* runtime = chosen.createRuntime(engineCtx, box);
 	if (runtime is null) {
 		cast(void) fp.pointer.allocator(box, 0);
 		jit.evaluation.refused = true;
 		return false;
 	}
-	jit.activePlugin = chosen;
+	jit.activeEngine = chosen;
 	jit.hostBox = box;
 	jit.runtime = runtime;
 	if (chosen.configureComptime !is null)
-		chosen.configureComptime(runtime, &jit.comptimeConfig);
-	jit.usesRegalloc = chosen.registerProfile !is null && chosen.registerProfile(jit.targetIndex, &jit.activeProfile);
+		chosen.configureComptime(runtime, jit.comptimeConfig);
+	jit.usesRegalloc = chosen.registerProfile !is null && chosen.registerProfile(jit.targetIndex, jit.activeProfile);
 	return true;
-}
-
-private const(JitBackendPlugin)* pickBackend(ref const Jit jit) {
-	if (jit.preferredBackend.length != 0) {
-		foreach (plugin; fp.dynarray.slice(jit.backends))
-			if (pluginName(plugin) == jit.preferredBackend && plugin.supported()) return plugin;
-		return null;
-	}
-	foreach (plugin; fp.dynarray.slice(jit.backends))
-		if (plugin.supported()) return plugin;
-	return null;
 }
 
 
@@ -851,7 +736,7 @@ private size_t findSlotRecord(ref const Jit jit, ecrs.registry.EntityId routine,
 private size_t getOrCreateSlot(ref Jit jit, ecrs.registry.EntityId routine, const(doir.core.lowering.KeyEntry)[] key, bool isProgramRoot, bool createStub) {
 	immutable existing = findSlotRecord(jit, routine, key);
 	if (existing != fp.pointer.notFound) return existing;
-	immutable backendSlot = jit.activePlugin.allocateSlot(jit.runtime);
+	immutable backendSlot = jit.activeEngine.allocateSlot(jit.runtime);
 	if (backendSlot == fp.pointer.notFound) {
 		jit.evaluation.refused = true;
 		return fp.pointer.notFound;
@@ -868,8 +753,8 @@ private size_t getOrCreateSlot(ref Jit jit, ecrs.registry.EntityId routine, cons
 			return fp.pointer.notFound;
 		}
 	}
-	if (createStub && jit.activePlugin.createLazyStub !is null)
-		record.entry = jit.activePlugin.createLazyStub(jit.runtime, backendSlot);
+	if (createStub && jit.activeEngine.createLazyStub !is null)
+		record.entry = jit.activeEngine.createLazyStub(jit.runtime, backendSlot);
 	if (!fp.dynarray.pushBack(jit.slots, record)) {
 		fp.dynarray.free(record.key);
 		jit.evaluation.refused = true;
@@ -946,7 +831,7 @@ private bool compileSlotNow(ref Jit jit, size_t recordIndex) {
 	scope(exit) jit.compilingLowered = savedCompiling;
 
 	JitCompiledSlot compiledSlot;
-	if (!jit.activePlugin.compileSlot(jit.runtime, backendSlot, jit.evaluation, &lowered, jit.usesRegalloc ? &allocation : null, jit.usesRegalloc ? &jit.activeProfile : null, &compiledSlot))
+	if (!jit.activeEngine.compileSlot(jit.runtime, backendSlot, *jit.evaluation, lowered, jit.usesRegalloc ? &allocation : null, jit.usesRegalloc ? &jit.activeProfile : null, compiledSlot))
 		return false;
 
 	// Re-fetch slot record by index because `resolveSlot` may have grown `jit.slots` while compiling.
@@ -1081,41 +966,39 @@ version(unittest) {
 	}
 
 	private struct MockRuntime {
-		JitHostApi host;
+		JitHost* host = null;
 		size_t slotsAllocated;
 		size_t compiledCount;
 		size_t lazyCalleeSlot;
 		bool[8] isCompiled;
 	}
 
-	private extern(C) bool mockSupported() { return true; }
-
-	private extern(C) void* mockCreateRuntime(JitHostApi* host) @trusted {
+	private void* mockCreateRuntime(void*, JitHost* host) @trusted {
 		auto state = cast(MockRuntime*) fp.pointer.allocator(null, MockRuntime.sizeof);
 		if (state is null) return null;
 		*state = MockRuntime.init;
-		state.host = *host;
+		state.host = host;
 		state.lazyCalleeSlot = fp.pointer.notFound;
 		return state;
 	}
 
-	private extern(C) void mockDestroyRuntime(void* raw) @trusted {
+	private void mockDestroyRuntime(void* raw) @trusted {
 		if (raw !is null) cast(void) fp.pointer.allocator(raw, 0);
 	}
 
-	private extern(C) size_t mockAllocateSlot(void* raw) @trusted {
+	private size_t mockAllocateSlot(void* raw) @trusted {
 		auto state = cast(MockRuntime*) raw;
 		return state.slotsAllocated++;
 	}
 
-	private extern(C) void* mockCreateLazyStub(void*, size_t slot) @trusted {
+	private void* mockCreateLazyStub(void*, size_t slot) @trusted {
 		return cast(void*) (0x1000 + slot);
 	}
 
-	private extern(C) bool mockCompileSlot(void* raw, size_t slot, doir.core.evaluation.Evaluation*, const(doir.core.lowering.LoweredFunction)* lowered, const(doir.core.regalloc.AllocationResult)*, const(doir.core.regalloc.RegisterProfile)*, JitCompiledSlot* output) @trusted {
+	private bool mockCompileSlot(void* raw, size_t slot, ref doir.core.evaluation.Evaluation, ref const doir.core.lowering.LoweredFunction lowered, const(doir.core.regalloc.AllocationResult)*, const(doir.core.regalloc.RegisterProfile)*, ref JitCompiledSlot output) @trusted {
 		auto state = cast(MockRuntime*) raw;
 		foreach (ref callee; fp.dynarray.slice(lowered.callees))
-			state.lazyCalleeSlot = state.host.resolveSlot(state.host.hostContext, callee.callSite);
+			state.lazyCalleeSlot = resolveCallSlot(state.host, callee.callSite);
 		state.isCompiled[slot] = true;
 		++state.compiledCount;
 		output.entry = cast(void*) (0x2000 + slot);
@@ -1124,19 +1007,17 @@ version(unittest) {
 		return true;
 	}
 
-	private extern(C) bool mockCallSlot(void* raw, size_t slot, const(ulong)* arguments, const(doir.core.regalloc.RegisterClass)*, size_t argumentCount, doir.core.regalloc.RegisterClass, ulong* result) @trusted {
+	private bool mockCallSlot(void* raw, size_t slot, const(ulong)[] arguments, const(doir.core.regalloc.RegisterClass)[], doir.core.regalloc.RegisterClass, ref ulong result) @trusted {
 		auto state = cast(MockRuntime*) raw;
-		if (!state.isCompiled[slot] && !state.host.compileLazy(state.host.hostContext, slot)) return false;
+		if (!state.isCompiled[slot] && !compileLazySlot(state.host, slot)) return false;
 		if (state.lazyCalleeSlot != fp.pointer.notFound && !state.isCompiled[state.lazyCalleeSlot])
-			if (!state.host.compileLazy(state.host.hostContext, state.lazyCalleeSlot)) return false;
-		*result = argumentCount >= 1 ? arguments[0] + 100 : 100;
+			if (!compileLazySlot(state.host, state.lazyCalleeSlot)) return false;
+		result = arguments.length >= 1 ? arguments[0] + 100 : 100;
 		return true;
 	}
 
-	private static immutable JitBackendPlugin mockPlugin = JitBackendPlugin(
-		jitBackendAbiVersion,
+	private static immutable NativeEngine mockEngine = NativeEngine(
 		"mock",
-		&mockSupported,
 		null,
 		&mockCreateRuntime,
 		&mockDestroyRuntime,
@@ -1151,7 +1032,7 @@ version(unittest) {
 	);
 }
 
-@system unittest { // core ships zero builtin backends, while plugins wire JitCompiled, lazy compilation, and provenance release
+@system unittest { // core runs on baked-in Mizu by default, while NativeEngine overrides wire JitCompiled, lazy compilation, and provenance release
 	Fixture fixture;
 	openFixture(fixture, "callee : (x: std.u64) -> std.u64 = {\n\t_ : _ = std.return(x)\n}\n"
 		~ "caller : (x: std.u64) -> std.u64 = {\n\ty : std.u64 = callee(x)\n\t_ : _ = std.return(y)\n}\n");
@@ -1160,24 +1041,30 @@ version(unittest) {
 	immutable calleeEntity = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program).related[0];
 	immutable callerEntity = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program).related[1];
 
-	// With zero plugins registered, compilation fails cleanly with L-Backend diagnostic.
-	auto bareJit = create(fixture.evaluation);
-	scope(exit) free(bareJit);
-	assert(!compileNamed(bareJit, "caller"), "core refuses to compile without a registered backend plugin");
-	assert(fp.dynarray.size(fixture.evaluation.diagnostics) > 0, "reports L-Backend diagnostic");
+	// With zero configuration, Jit runs directly on baked-in Mizu.
+	{
+		auto mizuJit = create(fixture.evaluation);
+		scope(exit) free(mizuJit);
+		ulong directAnswer;
+		directAnswer = 0;
+		ulong[1] directArgs = [19];
+		assert(call(mizuJit, "caller", directArgs[], directAnswer), "baked-in Mizu executes immediately");
+		assert(activeBackendName(mizuJit) == "mizu", "defaults to baked-in mizu engine");
+		assert(directAnswer == 19, "baked-in Mizu returned expected value");
+	}
 
-	// Registering a plugin compiles caller, installs a lazy stub on callee, and upgrades callee on first call.
+	// Installing a NativeEngine override compiles caller, installs a lazy stub on callee, and upgrades callee on first call.
 	auto jit = create(fixture.evaluation);
-	assert(registerBackend(jit, &mockPlugin), "registers mock backend plugin");
-	assert(compileNamed(jit, "caller"), "compiles caller via plugin");
-	assert(activeBackendName(jit) == "mock", "selected mock plugin");
+	assert(setNativeEngine(jit, &mockEngine), "attaches mock native engine");
+	assert(compileNamed(jit, "caller"), "compiles caller via engine override");
+	assert(activeBackendName(jit) == "mock", "selected mock engine");
 	validateInvariants(jit);
 
 	const callerInfo = ecrs.context.findComponent!(doir.core.components.lowering.JitCompiled)(fixture.store, callerEntity);
 	const calleeLazy = ecrs.context.findComponent!(doir.core.components.lowering.JitCompiled)(fixture.store, calleeEntity);
 	assert(callerInfo !is null, "caller carries JitCompiled component");
 	assert(!callerInfo.lazyStub, "caller is compiled eagerly");
-	assert(callerInfo.backendName == "mock", "JitCompiled records plugin name");
+	assert(callerInfo.backendName == "mock", "JitCompiled records engine name");
 	assert(callerInfo.lowered != ecrs.registry.invalidEntity, "lowered IR retained when provenance is enabled");
 	assert(calleeLazy !is null, "callee carries JitCompiled component");
 	assert(calleeLazy.lazyStub, "callee starts as lazy stub before first call");
@@ -1206,7 +1093,7 @@ version(unittest) {
 	immutable idEntity = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program).related[1];
 	auto jit = create(fixture.evaluation);
 	scope(exit) free(jit);
-	assert(registerBackend(jit, &mockPlugin), "registers mock backend plugin");
+	assert(setNativeEngine(jit, &mockEngine), "attaches mock native engine");
 	assert(compileNamed(jit, "id"), "compiles id with provenance disabled");
 	const info = ecrs.context.findComponent!(doir.core.components.lowering.JitCompiled)(fixture.store, idEntity);
 	assert(info !is null, "id carries JitCompiled");

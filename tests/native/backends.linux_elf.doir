@@ -16,5 +16,5 @@ x64_linux_elf : namespace = {
 export targets : namespace = {
 	export linux : compiler.level = compiler.levels.make(x64_linux_elf)
 	_ : compiler.level = compiler.levels.lower_to(linux, compiler.levels.builtin, x64_linux_elf.machine.schedule)
-	_ : compiler.level = compiler.levels.lower_to(std.level, linux, x64_linux_elf.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, linux, x64_linux_elf.machine.std_schedule)
 }

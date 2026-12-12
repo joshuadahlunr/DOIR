@@ -1,6 +1,6 @@
 /// The core's check driver (`roadmap.md` Phase 5 and Phase 10), built by the `check` configuration as `bin/doir-core`: test tooling, not library API.
 /// It checks each file as the core profile would, printing `path: ok`, `path: FAIL` and its diagnostics, or `path: pending` and why it cannot decide yet, as `tests/conformance.py --checker` reads.
-/// Each file is checked in a store of its own, after the prelude read from disk (`reference/compiler.doir`, `doir.core.machine`, and `std/standard.doir` pasting `standard.emulated.doir` and `standard.os.doir`), running non-foldable comptime functions on `doir.core.comptime` (`x64` JIT by default on x86-64, or `mizu` via `--comptime-host=mizu`).
+/// Each file is checked in a store of its own, after the prelude read from disk (`reference/compiler.doir`, `doir.core.machine`, and `std/standard.doir` pasting `standard.emulated.doir` and `standard.os.doir`), running non-foldable comptime functions on `doir.core.comptime`'s baked-in portable Mizu VM.
 ///
 ///     doir-core [--prelude directory] [--comptime-host=jit|mizu|auto] [--comptime-timeout seconds] [-g grammar] file.doir... [-p program.doir...]
 ///     doir-core [--comptime-host=jit|mizu|auto] --tags        print the rule tags the core decides in full, one per line
@@ -9,8 +9,6 @@
 module check;
 
 static import diagnose;
-static import doir.core.backends.mizu;
-static import doir.core.backends.x64;
 static import doir.core.components.source;
 static import doir.core.comptime;
 static import doir.core.diagnostics;
@@ -139,8 +137,6 @@ private bool checkFile(const(char)[] path, bool program, ref const Prelude prelu
 
 	doir.core.comptime.ComptimeRunner runner;
 	scope(exit) doir.core.comptime.free(runner);
-	cast(void) doir.core.comptime.registerBackend(runner, doir.core.backends.x64.x64BackendPlugin());
-	cast(void) doir.core.comptime.registerBackend(runner, doir.core.backends.mizu.mizuBackendPlugin());
 	runner.host = options.comptimeHost;
 	runner.timeout = options.comptimeTimeout;
 	runner.programBytes = sourceBytes;

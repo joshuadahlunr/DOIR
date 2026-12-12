@@ -18,6 +18,7 @@ static import doir.core.components.source;
 static import doir.core.components.types;
 static import doir.core.diagnostics;
 static import doir.core.evaluation;
+static import doir.core.host_ir;
 static import doir.core.host_memory;
 static import doir.core.host_names;
 static import doir.core.host_reflection;
@@ -854,6 +855,16 @@ private ecrs.registry.EntityId returnTypeOf(ref doir.core.evaluation.Evaluation 
 private HookResult primitive(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId prototype, const(doir.core.components.semantics.Comptime)[] given, doir.core.primitives.Operation operation, Family family, doir.core.components.semantics.Comptime* result) {
 	auto evaluation = &evaluationOf(host);
 	if (given.length == 0 || given.length > 2) return HookResult.pending;
+	if (family == Family.integer && given.length == 2
+		&& (operation == doir.core.primitives.Operation.isEqual || operation == doir.core.primitives.Operation.isNotEqual)
+		&& given[0].kind == doir.core.components.semantics.ComptimeKind.entity && given[1].kind == doir.core.components.semantics.ComptimeKind.entity) {
+		immutable resultType = returnTypeOf(*evaluation, prototype);
+		if (resultType == ecrs.registry.invalidEntity) return HookResult.pending;
+		immutable equal = doir.core.types.through(*evaluation.store, given[0].entity) == doir.core.types.through(*evaluation.store, given[1].entity);
+		immutable bit = operation == doir.core.primitives.Operation.isEqual ? (equal ? 1UL : 0UL) : (equal ? 0UL : 1UL);
+		*result = doir.core.components.semantics.Comptime([resultType], bit, doir.core.components.semantics.ComptimeKind.integer);
+		return HookResult.done;
+	}
 	foreach (ref givenArgs; given)
 		if ((givenArgs.kind != doir.core.components.semantics.ComptimeKind.integer && givenArgs.kind != doir.core.components.semantics.ComptimeKind.float_) || givenArgs.entity == ecrs.registry.invalidEntity) return HookResult.pending;
 	immutable type = given[0].entity;
@@ -958,6 +969,22 @@ static immutable Entry[] entries = [
 	Entry("meta.source_location.start_column", &doir.core.host_reflection.sourceStartColumnHook),
 	Entry("meta.source_location.end_line", &doir.core.host_reflection.sourceEndLineHook),
 	Entry("meta.source_location.end_column", &doir.core.host_reflection.sourceEndColumnHook),
+	Entry("meta.ir.is_call", &doir.core.host_ir.irIsCallHook),
+	Entry("meta.ir.callee", &doir.core.host_ir.irCalleeHook),
+	Entry("meta.ir.has_body", &doir.core.host_ir.irHasBodyHook),
+	Entry("meta.ir.is_block", &doir.core.host_ir.irIsBlockHook),
+	Entry("meta.ir.parent", &doir.core.host_ir.irParentHook),
+	Entry("meta.ir.statement_count", &doir.core.host_ir.irStatementCountHook),
+	Entry("meta.ir.statement", &doir.core.host_ir.irStatementHook),
+	Entry("meta.ir.is_constant", &doir.core.host_ir.irIsConstantHook),
+	Entry("meta.ir.constant_integer", &doir.core.host_ir.irConstantIntegerHook),
+	Entry("meta.ir.replace_callee", &doir.core.host_ir.irReplaceCalleeHook),
+	Entry("meta.ir.replace_argument", &doir.core.host_ir.irReplaceArgumentHook),
+	Entry("meta.ir.replace_uses", &doir.core.host_ir.irReplaceUsesHook),
+	Entry("meta.ir.create_constant", &doir.core.host_ir.irCreateConstantHook),
+	Entry("meta.ir.create_call", &doir.core.host_ir.irCreateCallHook),
+	Entry("meta.ir.append_argument", &doir.core.host_ir.irAppendArgumentHook),
+	Entry("meta.ir.remove_statement", &doir.core.host_ir.irRemoveStatementHook),
 	Entry("numbers.integer_available", &doir.core.host_reflection.integerAvailableHook),
 	Entry("numbers.float_available", &doir.core.host_reflection.floatAvailableHook),
 	Entry("numbers.widen", &convertHook!(Conversion.widen)), Entry("numbers.truncate", &convertHook!(Conversion.truncate)), Entry("numbers.float_convert", &convertHook!(Conversion.floatConvert)),

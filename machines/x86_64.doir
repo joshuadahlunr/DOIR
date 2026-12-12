@@ -88,8 +88,9 @@ export machine : namespace = {
 	// Multi-byte immediates and displacements emit least-significant byte first (`O-Bits`).
 	_ : compiler.pointer_sized = compiler.assembler.bit_order(compiler.assembler.least_significant_first)
 
-	// Lowering passes run on edges onto this machine (`L-Lower`).
-	schedule : compiler.byte_pointer = "sequential(inline_functions, assign_registers, materialize_immediates, materialize_labels, lower_functions)"
+	// Lowering passes run on edges onto and out of this machine (`L-Lower`).
+	std_schedule : compiler.byte_pointer = "inline_functions"
+	schedule : compiler.byte_pointer = "sequential(assign_registers, materialize_immediates, materialize_labels, lower_functions, place_sections, write_object)"
 
 	// Closes the register classes (`REG-Phys`).
 	_ : compiler.assembler.register = compiler.assembler.begin_register_allocation()
@@ -1096,6 +1097,20 @@ export x64 : namespace = {
 		reg : compiler.assembler.register = std.numbers.truncate(num)
 		_ : _ = std.return(reg)
 	}
+
+	// Emits `call rel32` (`E8 disp32`) patched against `target` with PC-relative addend `-4`.
+	call_symbol_t : type = (target: compiler.entity) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(call_symbol_t)
+	call_symbol : call_symbol_t = {
+		zero : compiler.pointer_sized = 0
+		op_e8 : compiler.pointer_sized = 0xE8
+		neg4 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFFC
+		_ : compiler.pointer_sized = emit_byte(op_e8)
+		pos : compiler.pointer_sized = compiler.position(object.code)
+		_ : compiler.pointer_sized = emit_u32(zero)
+		_ : compiler.pointer_sized = compiler.relocate(object.code, pos, target, compiler.relocations.pc_relative_32, neg4)
+		_ : _ = std.return(pos)
+	}
 }
 
 // System V AMD64 calling-convention, frame, spill, static-address, and import-stub hooks (`T-Sig`).
@@ -1489,6 +1504,7 @@ export std : namespace = {
 		type_of : (e: compiler.entity) -> compiler.entity
 		types : namespace = {
 			size_bits : (e: compiler.entity) -> compiler.pointer_sized
+			align_bits : (e: compiler.entity) -> compiler.pointer_sized
 			stride_bits : (e: compiler.entity) -> compiler.pointer_sized
 			pointed_to_type : (e: compiler.entity) -> compiler.entity
 			field_offset_bits : (e: compiler.entity, field: compiler.entity) -> compiler.pointer_sized
@@ -1942,6 +1958,18 @@ export std : namespace = {
 			address : compiler.assembler.register = compiler.assembler.register_for(Tptr, pointer)
 			_ : compiler.pointer_sized = x64.test_rr(address)
 			_ : compiler.pointer_sized = x64.setcc_out(out, cc_e)
+		}
+	}
+
+	types : namespace = {
+		field_pointer : (Tret: deduced type, Tobj: deduced type, object: Tobj, field: compiler.entity) -> Tret = {
+			out : compiler.assembler.register = compiler.assembler.return_register(Tret)
+			address : compiler.assembler.register = compiler.assembler.register_for(Tobj, object)
+			ptr_kind : compiler.entity = std.meta.entity_of(Tobj)
+			obj_kind : compiler.entity = std.meta.types.pointed_to_type(ptr_kind)
+			off_bits : compiler.pointer_sized = std.meta.types.field_offset_bits(obj_kind, field)
+			off_bytes : compiler.pointer_sized = x64.bytes(off_bits)
+			_ : compiler.pointer_sized = x64.lea_mem(out, address, off_bytes)
 		}
 	}
 

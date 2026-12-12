@@ -32,7 +32,9 @@ static import doir.core.resolution;
 static import doir.core.strings;
 static import doir.core.types;
 static import doir.emission;
+static import doir.jit_loader;
 static import doir.lowering;
+static import doir.passes;
 static import doir.query;
 static import doir.semantics;
 static import ecrs.context;
@@ -434,6 +436,19 @@ struct EmitState {
 struct EmitContext {
 	EmitState* state = null; /// Borrowed `EmitState` on the active build.
 	doir.emission.Emission* emission = null; /// Borrowed `Emission` on the active build.
+}
+
+/// Optional comptime and standalone-JIT hooks passed to `emitStandaloneFunction` (`roadmap.md` Phase 12).
+struct StandaloneHooks {
+	void* context = null; /// Opaque caller context forwarded to every callback.
+	bool comptimeMode = false; /// True to emit `comptime_impl.*` checked operations, deadline polls, and frame tracking.
+	bool hasComptimeMemory = false; /// True when `ComptimeMemory` frame enter/exit calls should be emitted.
+	ecrs.registry.EntityId function(void* context, ecrs.registry.EntityId callSite) @nogc nothrow resolveCallSymbol = null; /// Returns the relocation symbol entity for a direct call site.
+	bool function(void* context, ecrs.registry.EntityId statement, const(char)[] path, const(char)[] builtin) @nogc nothrow isStatementHook = null; /// True when `statement` dispatches through a runtime comptime hook instead of a machine emitter body.
+	ulong function(void* context, ecrs.registry.EntityId statement, ref doir.core.evaluation.Evaluation evaluation) @nogc nothrow registerStatementHook = null; /// Registers a `HostServices` or compiler hook call and returns its hook index, or `ulong.max` on failure.
+	ulong function(void* context, ecrs.registry.EntityId statement, const(char)[] path, ref doir.core.evaluation.Evaluation evaluation) @nogc nothrow registerOsCall = null; /// Registers a `std.os.*` comptime call and returns its hook index, or `ulong.max` on failure.
+	ulong function(void* context, ecrs.registry.EntityId statement, ref doir.core.evaluation.Evaluation evaluation) @nogc nothrow registerAssert = null; /// Registers a `std.diagnostics.assert` call and returns its hook index, or `ulong.max` on failure.
+	bool function(void* context, ref const doir.core.components.semantics.Comptime constant, ref doir.core.evaluation.Evaluation evaluation, ref ulong address) @nogc nothrow registerComptimeConstant = null; /// Registers a static pointer or string literal constant in `ComptimeMemory` and writes its 64-bit address to `address`.
 }
 
 version(unittest) package(doir) __gshared size_t emitCount = 0; /// Count of `EmitFunction.compute` executions for incremental tests.
@@ -898,9 +913,75 @@ doir.core.host.HookResult foldAssembler(ref EmitState state, ref doir.core.evalu
 }
 
 
+/// Per-descent state shared across compiler emission passes executed by `doir.passes.runSchedule` (`L-Lower`).
+struct EmitPipeline {
+	EmitState* state = null; /// Borrowed build emit state.
+	doir.emission.Emission* emission = null; /// Borrowed build emission.
+	fp.dynarray.DynamicArray!FunctionKey worklist; /// Reachable function specializations populated by `inline_functions`; owned.
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) imports; /// Referenced dynamic imports populated by `inline_functions`; owned.
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) loweredRoots; /// Detached `LoweredFunction.root` blocks populated by `inline_functions`; owned.
+	const(doir.emission.PlacedObject)* placed = null; /// Placed object populated by `place_sections` for `write_object` / `jit_load_memory`.
+	doir.jit_loader.LoadedImage* jitImage = null; /// Target `LoadedImage` populated by `jit_load_memory`, or null.
+	doir.jit_loader.HostSymbolResolver jitResolver = null; /// Optional host symbol resolver forwarded to `jit_load_memory`.
+	void* jitResolverContext = null; /// Opaque context forwarded to `jitResolver`.
+	bool inlined = false; /// True once `inline_functions` has collected reachable lowered IR.
+	bool registersAssigned = false; /// True once `assign_registers` has run `AllocateRegisters`.
+	bool immediatesMaterialized = false; /// True once `materialize_immediates` has run.
+	bool labelsMaterialized = false; /// True once `materialize_labels` has run.
+	bool loweredFunctions = false; /// True once `lower_functions` has run `EmitFunction`.
+	bool sectionsPlaced = false; /// True once `place_sections` has run `PlaceSections` and synced sections.
+	bool objectWritten = false; /// True once `write_object` has run `compiler_impl.write_object`.
+	bool imageLoaded = false; /// True once `jit_load_memory` has loaded `placed` into W^X memory.
+}
+
+/// Releases buffers owned by `pipeline`.
+///
+/// Params:
+///   pipeline = Emission pipeline to free.
+/// Examples:
+/// ---
+/// EmitPipeline pipeline;
+/// free(pipeline);
+/// assert(pipeline.worklist.isNull);
+/// ---
+void free(ref EmitPipeline pipeline) {
+	fp.dynarray.free(pipeline.worklist);
+	fp.dynarray.free(pipeline.imports);
+	fp.dynarray.free(pipeline.loweredRoots);
+	pipeline = EmitPipeline.init;
+}
+
+/// Registers every compiler-provided lowering and emission pass (`inline_functions`, `assign_registers`, `materialize_immediates`, `materialize_labels`, `lower_functions`, `place_sections`, `write_object`, `jit_load_memory`) in `registry`.
+/// Returns false on allocation refusal.
+///
+/// Params:
+///   registry = Pass registry to populate.
+///
+/// Returns: True on success, false on allocation refusal.
+/// Examples:
+/// ---
+/// static import doir.passes;
+/// doir.passes.PassRegistry registry;
+/// scope(exit) doir.passes.free(registry);
+/// assert(registerCompilerPasses(registry));
+/// assert(doir.passes.find(registry, "inline_functions") !is null);
+/// assert(doir.passes.find(registry, "write_object") !is null);
+/// assert(doir.passes.find(registry, "jit_load_memory") !is null);
+/// ---
+bool registerCompilerPasses(ref doir.passes.PassRegistry registry) {
+	return doir.passes.registerCompilerPass(registry, "inline_functions", &passInlineFunctions)
+		&& doir.passes.registerCompilerPass(registry, "assign_registers", &passAssignRegisters)
+		&& doir.passes.registerCompilerPass(registry, "materialize_immediates", &passMaterializeImmediates)
+		&& doir.passes.registerCompilerPass(registry, "materialize_labels", &passMaterializeLabels)
+		&& doir.passes.registerCompilerPass(registry, "lower_functions", &passLowerFunctions)
+		&& doir.passes.registerCompilerPass(registry, "place_sections", &passPlaceSections)
+		&& doir.passes.registerCompilerPass(registry, "write_object", &passWriteObject)
+		&& doir.passes.registerCompilerPass(registry, "jit_load_memory", &passJitLoadMemory);
+}
+
 // --- program driver ----------------------------------------------------------
 
-/// Lowers, register-allocates, and emits `program` and all reachable non-inlined specializations onto `target` via memoized `LowerFunction`, `AllocateRegisters`, and `EmitFunction` queries, then runs `compiler_impl.write_object`.
+/// Executes `passes` as a declared schedule over the compiler emission passes registered by `registerCompilerPasses` (`L-Lower`).
 ///
 /// Params:
 ///   engine = Build query engine.
@@ -909,7 +990,7 @@ doir.core.host.HookResult foldAssembler(ref EmitState state, ref doir.core.evalu
 ///   program = Program root entity.
 ///   target = Host target backend root entity.
 ///   targetIndex = Per-target component index.
-///   passes = Pass list string from the host's lowering edge.
+///   passes = Declared pass schedule string.
 ///   edgeSite = `lower_to` edge entity for `L-Lower` diagnostics.
 ///
 /// Returns: Overall lowering outcome.
@@ -934,47 +1015,25 @@ doir.core.host.HookResult foldAssembler(ref EmitState state, ref doir.core.evalu
 doir.lowering.Lowered emitProgram(ref doir.query.QueryEngine engine, ref EmitState state, ref doir.emission.Emission emission, ecrs.registry.EntityId program, ecrs.registry.EntityId target, size_t targetIndex, const(char)[] passes, ecrs.registry.EntityId edgeSite) {
 	auto evaluation = &(cast(doir.semantics.Semantics*) engine.semantics).evaluation;
 	state.emission = &emission;
-	state.runtimeLines = 0;
-	state.emittedFunctions = 0;
-	state.emittedCalls = 0;
-	state.emittedLabels = 0;
-
-	PassFlags flags;
-	if (!parsePassFlags(passes, flags))
-		return failEmit(*evaluation, edgeSite, "L-Lower: this pass list names no pass, or one lowering does not provide", "write `sequential(...)` over inline_functions, assign_registers, materialize_immediates, materialize_labels and lower_functions");
-	if (!flags.hasInline && hasTopLevelRuntime(*evaluation, program))
-		return failEmit(*evaluation, edgeSite, "L-Lower: the host's edge onto builtin has no `inline_functions`, so the program's runtime lines are never lowered", "add `inline_functions` to its pass list");
-
-	if (state.hasBaseMark) doir.emission.rewind(emission, state.baseMark);
-	if (!doir.emission.take(emission, state.baseMark)) return refuseEmit(*evaluation);
-	state.hasBaseMark = true;
-
-	FunctionKey programKey;
-	programKey.routine = program;
-	programKey.target = target;
-	programKey.targetIndex = targetIndex;
-
-	fp.dynarray.DynamicArray!FunctionKey worklist;
-	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) imports;
-	scope(exit) {
-		fp.dynarray.free(worklist);
-		fp.dynarray.free(imports);
-	}
-	immutable discovered = collectReachable(engine, state, *evaluation, programKey, worklist, imports, true);
-	if (discovered != doir.lowering.Lowered.done) return discovered;
-	if (state.runtimeLines == 0) return doir.lowering.Lowered.done;
-	if (fp.dynarray.size(worklist) > 1 && !flags.hasLowerFunctions)
-		return failEmit(*evaluation, edgeSite, "L-Lower: the program calls functions that survive inlining, and the host's edge onto builtin has no `lower_functions` after `inline_functions`", "add `lower_functions` to its pass list, after `inline_functions`");
-
-	const placed = doir.query.query!PlaceSections(engine, PlaceKey([program, target], targetIndex));
-	if (placed is null) return refuseEmit(*evaluation);
-	if (placed.outcome != doir.core.lowering.Lowered.done)
-		return mapCoreOutcome(*evaluation, placed.outcome, placed.pendingAt, placed.pendingReason);
-	state.emittedFunctions = fp.dynarray.size(worklist) > 0 ? fp.dynarray.size(worklist) - 1 : 0;
-	if (!doir.emission.syncPlacedSections(emission, placed.placed)) return refuseEmit(*evaluation);
-	emission.placed = &placed.placed;
-	scope(exit) emission.placed = null;
-	return runWriteObject(state, *evaluation, program, target);
+	doir.passes.PassRegistry registry;
+	scope(exit) doir.passes.free(registry);
+	if (!registerCompilerPasses(registry)) return refuseEmit(*evaluation);
+	EmitPipeline pipeline;
+	pipeline.state = &state;
+	pipeline.emission = &emission;
+	scope(exit) free(pipeline);
+	doir.passes.PassContext context;
+	context.engine = &engine;
+	context.evaluation = evaluation;
+	context.driver = &pipeline;
+	context.program = program;
+	context.target = target;
+	context.activeRoot = program;
+	context.edgeSite = edgeSite;
+	context.targetIndex = targetIndex;
+	bool changed;
+	changed = false;
+	return fromPassOutcome(doir.passes.runSchedule(registry, context, passes, changed));
 }
 
 /// Runs a zero-argument comptime machine or format body (such as `compiler_impl.write_object`) directly against `evaluation`.
@@ -1011,6 +1070,170 @@ doir.lowering.Lowered runZeroArgBody(ref EmitState state, ref doir.core.evaluati
 	scope(exit) fp.dynarray.free(runner.bindings);
 	doir.core.components.semantics.Comptime ignored;
 	return executeBody(runner, site, bodyEntity, null, ecrs.registry.invalidEntity, 0, ignored);
+}
+
+/// Emits one lowered and register-allocated function into `contribution` directly against `evaluation` and `emission` without requiring a `QueryEngine` (`roadmap.md` Phase 12).
+///
+/// Params:
+///   state = Standalone emit state (may be separate from any active build's emit state).
+///   evaluation = Active evaluation holding `target` and the lowered IR.
+///   emission = Target emission receiving section bytes and relocations via `contribution`.
+///   target = Host target backend root entity (e.g. `x64_comptime_jit`).
+///   routine = Source routine entity.
+///   symbolEntity = Symbol entity representing this function's entry point.
+///   lowered = Detached lowered IR for `routine`.
+///   allocation = Register and frame allocation for `lowered`.
+///   profile = Target register profile used during allocation.
+///   contribution = Output contribution populated on `Lowered.done`.
+///   hooks = Optional comptime and standalone-JIT hooks, or null for plain native emission.
+///
+/// Returns: Emission outcome (`done`, `pending`, or `failed`).
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import doir.core.lowering;
+/// static import doir.core.regalloc;
+/// static import doir.emission;
+/// static import doir.lowering;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// EmitState state;
+/// doir.emission.Emission emission;
+/// doir.core.lowering.LoweredFunction lowered;
+/// doir.core.regalloc.AllocationResult allocation;
+/// doir.core.regalloc.RegisterProfile profile;
+/// doir.emission.Contribution contribution;
+/// scope(exit) doir.emission.free(contribution);
+/// immutable empty = ecrs.context.addEntity(store);
+/// assert(emitStandaloneFunction(state, evaluation, emission, empty, empty, empty, lowered, allocation, profile, contribution) == doir.lowering.Lowered.failed);
+/// ---
+doir.lowering.Lowered emitStandaloneFunction(ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, ref doir.emission.Emission emission, ecrs.registry.EntityId target, ecrs.registry.EntityId routine, ecrs.registry.EntityId symbolEntity, ref const doir.core.lowering.LoweredFunction lowered, ref const doir.core.regalloc.AllocationResult allocation, ref const doir.core.regalloc.RegisterProfile profile, ref doir.emission.Contribution contribution, StandaloneHooks* hooks = null) {
+	doir.emission.free(contribution);
+	const rootBlock = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, lowered.root);
+	if (rootBlock is null)
+		return failEmit(evaluation, routine, "L-Lower: standalone emission requires a lowered function block", "lower the function before emitting it");
+	const statements = fp.dynarray.slice(rootBlock.related);
+	ActiveFunction active;
+	scope(exit) fp.dynarray.free(active.localLabels);
+	active.state = &state;
+	active.key.routine = routine;
+	active.key.target = target;
+	active.key.targetIndex = profile.targetIndex;
+	active.lowered = &lowered;
+	active.allocation = &allocation;
+	active.profile = profile;
+	active.funcSlot = 1;
+	active.symbolEntity = symbolEntity;
+	active.standalone = hooks;
+	collectCalleeSaved(active);
+	if (!collectLocalLabels(active, evaluation, statements)) return refuseEmit(evaluation);
+
+	StandaloneFoldContext foldContext;
+	foldContext = StandaloneFoldContext(&state, &emission);
+	auto saved = pushStandaloneScope(state, evaluation, emission, active, contribution, foldContext);
+	scope(exit) popStandaloneScope(state, evaluation, emission, saved);
+	doir.lowering.Lowered emitted = emitFunctionBody(active, evaluation, statements);
+	if (emitted == doir.lowering.Lowered.done && !resolveLocalLabelRelocations(active, evaluation, contribution))
+		emitted = doir.lowering.Lowered.failed;
+	if (emitted == doir.lowering.Lowered.done && !doir.emission.finishContribution(evaluation, emission, contribution))
+		emitted = doir.lowering.Lowered.failed;
+	return emitted;
+}
+
+private struct StandaloneScope {
+	doir.emission.Emission* stateEmission = null;
+	ActiveFunction* active = null;
+	doir.emission.Contribution* contribution = null;
+	doir.core.host.Hook builtinHook = null;
+	void* builtinContext = null;
+	doir.core.host.Hook comptimeHook = null;
+	void* comptimeContext = null;
+	ecrs.registry.EntityId pendingAt = ecrs.registry.invalidEntity;
+	string pendingReason;
+	size_t savedLevelCount = 0;
+	bool pushedTargetLevel = false;
+	doir.core.profile.Profile savedProfile = doir.core.profile.Profile.core;
+}
+
+private StandaloneScope pushStandaloneScope(ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, ref doir.emission.Emission emission, ref ActiveFunction active, ref doir.emission.Contribution outContribution, ref StandaloneFoldContext foldContext) {
+	StandaloneScope saved;
+	saved.stateEmission = state.emission;
+	saved.active = state.active;
+	saved.contribution = emission.activeContribution;
+	saved.builtinHook = evaluation.builtinHook;
+	saved.builtinContext = evaluation.builtinContext;
+	saved.comptimeHook = evaluation.comptimeHook;
+	saved.comptimeContext = evaluation.comptimeContext;
+	saved.pendingAt = evaluation.pendingAt;
+	saved.pendingReason = evaluation.pendingReason;
+	saved.savedProfile = evaluation.profile;
+	saved.savedLevelCount = fp.dynarray.size(evaluation.levels);
+	if (doir.core.evaluation.levelOf(evaluation, active.key.target) == fp.pointer.notFound && saved.savedLevelCount > 0) {
+		if (doir.core.evaluation.addLevel(evaluation, active.key.target)) {
+			immutable builtinLevel = evaluation.levels[saved.savedLevelCount - 1];
+			evaluation.levels[saved.savedLevelCount - 1] = active.key.target;
+			evaluation.levels[saved.savedLevelCount] = builtinLevel;
+			saved.pushedTargetLevel = true;
+		}
+	}
+	state.emission = &emission;
+	state.active = &active;
+	emission.activeContribution = &outContribution;
+	evaluation.builtinHook = &standaloneFoldBuiltin;
+	evaluation.builtinContext = &foldContext;
+	evaluation.comptimeHook = null;
+	evaluation.comptimeContext = null;
+	evaluation.pendingAt = ecrs.registry.invalidEntity;
+	evaluation.profile = doir.core.profile.Profile.full;
+	return saved;
+}
+
+private void popStandaloneScope(ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, ref doir.emission.Emission emission, ref StandaloneScope saved) {
+	if (saved.pushedTargetLevel) {
+		evaluation.levels[saved.savedLevelCount - 1] = evaluation.levels[saved.savedLevelCount];
+		cast(void) fp.dynarray.resize(evaluation.levels, saved.savedLevelCount);
+	}
+	state.emission = saved.stateEmission;
+	state.active = saved.active;
+	emission.activeContribution = saved.contribution;
+	evaluation.builtinHook = saved.builtinHook;
+	evaluation.builtinContext = saved.builtinContext;
+	evaluation.comptimeHook = saved.comptimeHook;
+	evaluation.comptimeContext = saved.comptimeContext;
+	evaluation.pendingAt = saved.pendingAt;
+	evaluation.pendingReason = saved.pendingReason;
+	evaluation.profile = saved.savedProfile;
+}
+
+private struct StandaloneFoldContext {
+	EmitState* state = null;
+	doir.emission.Emission* emission = null;
+}
+
+private extern(C) doir.core.host.HookResult standaloneFoldBuiltin(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId prototype, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = cast(doir.core.evaluation.Evaluation*) host;
+	auto context = cast(StandaloneFoldContext*) evaluation.builtinContext;
+	if (context is null || context.state is null || context.emission is null)
+		return doir.core.host.HookResult.failed;
+	const given = count == 0 ? null : arguments[0 .. count];
+	char[128] pathBuf;
+	const path = doir.core.profile.builtinPath(*evaluation, prototype, pathBuf);
+	if (path == "load_library") return doir.core.host.loadLibrary(*evaluation, site, given, *result);
+	if (path == "load_from_library") return doir.core.host.loadFromLibrary(*evaluation, site, given, *result);
+	if (path == "set_symbol_name") return doir.core.host.setSymbolName(*evaluation, site, given, *result);
+	if ((path == "shift_right" && count == 2) || (path == "truncate_to_byte" && count == 1)) {
+		ulong value = given[0].bits & 0xFF;
+		if (count == 2) value = given[1].bits >= 64 ? 0 : given[0].bits >> given[1].bits;
+		*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], value, doir.core.components.semantics.ComptimeKind.integer);
+		return doir.core.host.HookResult.done;
+	}
+	if (path == "indicate_return" || path == "argument_count" || path == "argument"
+		|| (fp.string.startsWith(path, "assembler.") && path != "assembler.bit_order" && path != "assembler.register_range"))
+		return foldAssembler(*context.state, *evaluation, call, path, given, *result);
+	return doir.emission.foldWith(*evaluation, *context.emission, call, prototype, given, result);
 }
 
 
@@ -1062,6 +1285,7 @@ private struct ActiveFunction {
 	bool resultSpill = false;
 	bool resultIsFloat = false;
 	bool inCallMarshal = false;
+	StandaloneHooks* standalone = null;
 }
 
 private struct MachineBinding {
@@ -1084,9 +1308,191 @@ private struct BodyYield {
 	ecrs.registry.EntityId type = ecrs.registry.invalidEntity;
 }
 
-private struct PassFlags {
-	bool hasInline = false;
-	bool hasLowerFunctions = false;
+
+// --- compiler pass handlers --------------------------------------------------
+
+private doir.passes.PassOutcome toPassOutcome(doir.lowering.Lowered outcome) {
+	final switch (outcome) {
+		case doir.lowering.Lowered.done: return doir.passes.PassOutcome.done;
+		case doir.lowering.Lowered.pending: return doir.passes.PassOutcome.pending;
+		case doir.lowering.Lowered.failed: return doir.passes.PassOutcome.failed;
+	}
+}
+
+private doir.lowering.Lowered fromPassOutcome(doir.passes.PassOutcome outcome) {
+	final switch (outcome) {
+		case doir.passes.PassOutcome.done: return doir.lowering.Lowered.done;
+		case doir.passes.PassOutcome.pending: return doir.lowering.Lowered.pending;
+		case doir.passes.PassOutcome.failed: return doir.lowering.Lowered.failed;
+	}
+}
+
+private doir.passes.PassOutcome passInlineFunctions(ref doir.passes.PassContext context, ref bool) @trusted {
+	auto pipeline = cast(EmitPipeline*) context.driver;
+	if (pipeline is null || pipeline.state is null || pipeline.emission is null) return doir.passes.PassOutcome.done;
+	if (pipeline.inlined) return doir.passes.PassOutcome.done;
+	auto state = pipeline.state;
+	auto emission = pipeline.emission;
+	auto evaluation = context.evaluation;
+	state.emission = emission;
+	state.runtimeLines = 0;
+	state.emittedFunctions = 0;
+	state.emittedCalls = 0;
+	state.emittedLabels = 0;
+	if (state.hasBaseMark) doir.emission.rewind(*emission, state.baseMark);
+	if (!doir.emission.take(*emission, state.baseMark)) {
+		evaluation.refused = true;
+		return doir.passes.PassOutcome.failed;
+	}
+	state.hasBaseMark = true;
+	fp.dynarray.clear(pipeline.worklist);
+	fp.dynarray.clear(pipeline.imports);
+	fp.dynarray.clear(pipeline.loweredRoots);
+	FunctionKey programKey;
+	programKey.routine = context.program;
+	programKey.target = context.target;
+	programKey.targetIndex = context.targetIndex;
+	immutable discovered = collectReachable(*context.engine, *state, *evaluation, programKey, pipeline.worklist, pipeline.imports, true);
+	if (discovered != doir.lowering.Lowered.done) return toPassOutcome(discovered);
+	foreach (functionKey; fp.dynarray.slice(pipeline.worklist)) {
+		const lowered = doir.query.query!LowerFunction(*context.engine, functionKey);
+		if (lowered is null) {
+			evaluation.refused = true;
+			return doir.passes.PassOutcome.failed;
+		}
+		if (lowered.lowered.root != ecrs.registry.invalidEntity && !fp.dynarray.pushBack(pipeline.loweredRoots, lowered.lowered.root)) {
+			evaluation.refused = true;
+			return doir.passes.PassOutcome.failed;
+		}
+	}
+	context.loweredRoots = fp.dynarray.slice(pipeline.loweredRoots);
+	pipeline.inlined = true;
+	return doir.passes.PassOutcome.done;
+}
+
+private doir.passes.PassOutcome passAssignRegisters(ref doir.passes.PassContext context, ref bool) @trusted {
+	auto pipeline = cast(EmitPipeline*) context.driver;
+	if (pipeline is null || pipeline.state is null) return doir.passes.PassOutcome.done;
+	if (!pipeline.inlined) {
+		if (hasTopLevelRuntime(*context.evaluation, context.program)) {
+			cast(void) failEmit(*context.evaluation, context.edgeSite, "L-Lower: `assign_registers` requires `inline_functions` to run first", "add `inline_functions` before `assign_registers` in the lowering schedule");
+			return doir.passes.PassOutcome.failed;
+		}
+		return doir.passes.PassOutcome.done;
+	}
+	if (pipeline.state.runtimeLines == 0 || pipeline.registersAssigned) return doir.passes.PassOutcome.done;
+	foreach (functionKey; fp.dynarray.slice(pipeline.worklist)) {
+		const allocated = doir.query.query!AllocateRegisters(*context.engine, functionKey);
+		if (allocated is null) {
+			context.evaluation.refused = true;
+			return doir.passes.PassOutcome.failed;
+		}
+		if (!allocated.ok) return doir.passes.PassOutcome.failed;
+	}
+	pipeline.registersAssigned = true;
+	return doir.passes.PassOutcome.done;
+}
+
+private doir.passes.PassOutcome passMaterializeImmediates(ref doir.passes.PassContext context, ref bool) @trusted {
+	auto pipeline = cast(EmitPipeline*) context.driver;
+	if (pipeline is null || pipeline.state is null) return doir.passes.PassOutcome.done;
+	if (pipeline.inlined) pipeline.immediatesMaterialized = true;
+	return doir.passes.PassOutcome.done;
+}
+
+private doir.passes.PassOutcome passMaterializeLabels(ref doir.passes.PassContext context, ref bool) @trusted {
+	auto pipeline = cast(EmitPipeline*) context.driver;
+	if (pipeline is null || pipeline.state is null) return doir.passes.PassOutcome.done;
+	if (pipeline.inlined) pipeline.labelsMaterialized = true;
+	return doir.passes.PassOutcome.done;
+}
+
+private doir.passes.PassOutcome passLowerFunctions(ref doir.passes.PassContext context, ref bool) @trusted {
+	auto pipeline = cast(EmitPipeline*) context.driver;
+	if (pipeline is null || pipeline.state is null) return doir.passes.PassOutcome.done;
+	if (!pipeline.inlined) {
+		if (hasTopLevelRuntime(*context.evaluation, context.program)) {
+			cast(void) failEmit(*context.evaluation, context.edgeSite, "L-Lower: `lower_functions` requires `inline_functions` to run first", "add `inline_functions` before `lower_functions` in the lowering schedule");
+			return doir.passes.PassOutcome.failed;
+		}
+		return doir.passes.PassOutcome.done;
+	}
+	if (pipeline.state.runtimeLines == 0 || pipeline.loweredFunctions) return doir.passes.PassOutcome.done;
+	if (!pipeline.registersAssigned) {
+		cast(void) failEmit(*context.evaluation, context.edgeSite, "L-Lower: `lower_functions` requires `assign_registers` to run first", "add `assign_registers` before `lower_functions` in the lowering schedule");
+		return doir.passes.PassOutcome.failed;
+	}
+	foreach (functionKey; fp.dynarray.slice(pipeline.worklist)) {
+		const emitted = doir.query.query!EmitFunction(*context.engine, functionKey);
+		if (emitted is null) {
+			context.evaluation.refused = true;
+			return doir.passes.PassOutcome.failed;
+		}
+		if (emitted.outcome != doir.core.lowering.Lowered.done)
+			return toPassOutcome(mapCoreOutcome(*context.evaluation, emitted.outcome, emitted.pendingAt, emitted.pendingReason));
+	}
+	pipeline.state.emittedFunctions = fp.dynarray.size(pipeline.worklist) > 0 ? fp.dynarray.size(pipeline.worklist) - 1 : 0;
+	pipeline.loweredFunctions = true;
+	return doir.passes.PassOutcome.done;
+}
+
+private doir.passes.PassOutcome passPlaceSections(ref doir.passes.PassContext context, ref bool) @trusted {
+	auto pipeline = cast(EmitPipeline*) context.driver;
+	if (pipeline is null || pipeline.state is null || pipeline.emission is null) return doir.passes.PassOutcome.done;
+	if (!pipeline.inlined || pipeline.state.runtimeLines == 0 || pipeline.sectionsPlaced) return doir.passes.PassOutcome.done;
+	if (!pipeline.loweredFunctions) {
+		cast(void) failEmit(*context.evaluation, context.edgeSite, "L-Lower: `place_sections` requires `lower_functions` to run first", "add `lower_functions` before `place_sections` in the lowering schedule");
+		return doir.passes.PassOutcome.failed;
+	}
+	const placed = doir.query.query!PlaceSections(*context.engine, PlaceKey([context.program, context.target], context.targetIndex));
+	if (placed is null) {
+		context.evaluation.refused = true;
+		return doir.passes.PassOutcome.failed;
+	}
+	if (placed.outcome != doir.core.lowering.Lowered.done)
+		return toPassOutcome(mapCoreOutcome(*context.evaluation, placed.outcome, placed.pendingAt, placed.pendingReason));
+	if (!doir.emission.syncPlacedSections(*pipeline.emission, placed.placed)) {
+		context.evaluation.refused = true;
+		return doir.passes.PassOutcome.failed;
+	}
+	pipeline.placed = &placed.placed;
+	pipeline.sectionsPlaced = true;
+	return doir.passes.PassOutcome.done;
+}
+
+private doir.passes.PassOutcome passWriteObject(ref doir.passes.PassContext context, ref bool) @trusted {
+	auto pipeline = cast(EmitPipeline*) context.driver;
+	if (pipeline is null || pipeline.state is null || pipeline.emission is null) return doir.passes.PassOutcome.done;
+	if (!pipeline.inlined || pipeline.state.runtimeLines == 0 || pipeline.objectWritten) return doir.passes.PassOutcome.done;
+	if (!pipeline.sectionsPlaced || pipeline.placed is null) {
+		cast(void) failEmit(*context.evaluation, context.edgeSite, "L-Lower: `write_object` requires `place_sections` to run first", "add `place_sections` before `write_object` in the lowering schedule");
+		return doir.passes.PassOutcome.failed;
+	}
+	pipeline.emission.placed = pipeline.placed;
+	scope(exit) pipeline.emission.placed = null;
+	immutable outcome = runWriteObject(*pipeline.state, *context.evaluation, context.program, context.target);
+	if (outcome == doir.lowering.Lowered.done) pipeline.objectWritten = true;
+	return toPassOutcome(outcome);
+}
+
+private doir.passes.PassOutcome passJitLoadMemory(ref doir.passes.PassContext context, ref bool) @trusted {
+	auto pipeline = cast(EmitPipeline*) context.driver;
+	if (pipeline is null || pipeline.state is null) return doir.passes.PassOutcome.done;
+	if (!pipeline.inlined || pipeline.state.runtimeLines == 0 || pipeline.imageLoaded) return doir.passes.PassOutcome.done;
+	if (!pipeline.sectionsPlaced || pipeline.placed is null) {
+		cast(void) failEmit(*context.evaluation, context.edgeSite, "L-Lower: `jit_load_memory` requires `place_sections` to run first", "add `place_sections` before `jit_load_memory` in the lowering schedule");
+		return doir.passes.PassOutcome.failed;
+	}
+	if (pipeline.jitImage is null) {
+		cast(void) failEmit(*context.evaluation, context.edgeSite, "L-Lower: `jit_load_memory` requires a build-owned `LoadedImage` slot", "invoke lowering through `doir.build`");
+		return doir.passes.PassOutcome.failed;
+	}
+	if (!doir.jit_loader.loadImage(*pipeline.placed, *pipeline.jitImage, pipeline.jitResolver, pipeline.jitResolverContext)) {
+		cast(void) failEmit(*context.evaluation, context.edgeSite, "L-Lower: `jit_load_memory` failed to map, relocate, or W^X-seal the placed image", "ensure sections are page-aligned (`format.jit.doir`), imports are resolvable, and the host allows executable pages");
+		return doir.passes.PassOutcome.failed;
+	}
+	pipeline.imageLoaded = true;
+	return doir.passes.PassOutcome.done;
 }
 
 
@@ -1347,12 +1753,25 @@ private doir.lowering.Lowered emitFunctionBody(ref ActiveFunction active, ref do
 		immutable moved = emitIncomingParameters(active, evaluation);
 		if (moved != doir.lowering.Lowered.done) return moved;
 	}
+	immutable isComptime = active.standalone !is null && active.standalone.comptimeMode;
+	if (isComptime && active.standalone.hasComptimeMemory) {
+		immutable entered = emitComptimeHelper(active, evaluation, active.key.routine, "enter_frame");
+		if (entered != doir.lowering.Lowered.done) return entered;
+	}
+	if (isComptime) {
+		immutable polled = emitComptimeHelper(active, evaluation, active.key.routine, "poll");
+		if (polled != doir.lowering.Lowered.done) return polled;
+	}
 	bool endedWithReturn = false;
 	foreach (statement; statements) {
 		immutable emitted = emitStatement(active, evaluation, statement, endedWithReturn);
 		if (emitted != doir.lowering.Lowered.done) return emitted;
 	}
 	if (!isProgram && !endedWithReturn) {
+		if (isComptime && active.standalone.hasComptimeMemory) {
+			immutable exited = emitComptimeHelper(active, evaluation, active.key.routine, "exit_frame");
+			if (exited != doir.lowering.Lowered.done) return exited;
+		}
 		immutable epilogue = findTargetHook(evaluation, active.key.target, "epilogue");
 		if (epilogue == ecrs.registry.invalidEntity)
 			return failEmit(evaluation, active.key.routine, "T-Sig: the host target has no `compiler_impl.epilogue`, so this function cannot return", "give the machine a `compiler_impl.epilogue` body");
@@ -1450,7 +1869,11 @@ private doir.lowering.Lowered emitStatement(ref ActiveFunction active, ref doir.
 			return failEmit(evaluation, statement, "T-Sig: the host target has no `std.place_label`", "give the machine a `std.place_label` body");
 		recordLocalLabelOffset(active, evaluation, statement);
 		active.currentLabelNumber = localLabelNumber(active, statement);
-		return runHook(active, evaluation, statement, labelHook, null, ecrs.registry.invalidEntity);
+		immutable placed = runHook(active, evaluation, statement, labelHook, null, ecrs.registry.invalidEntity);
+		if (placed != doir.lowering.Lowered.done) return placed;
+		if (active.standalone !is null && active.standalone.comptimeMode)
+			return emitComptimeHelper(active, evaluation, statement, "poll");
+		return doir.lowering.Lowered.done;
 	}
 	const inputsComp = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
 	const operands = inputsComp is null ? null : fp.dynarray.slice(inputsComp.related);
@@ -1458,12 +1881,21 @@ private doir.lowering.Lowered emitStatement(ref ActiveFunction active, ref doir.
 		endedWithReturn = true;
 		return emitReturnStatement(active, evaluation, statement, operands);
 	}
+	if (active.standalone !is null && active.standalone.comptimeMode) {
+		immutable hooked = tryEmitComptimeHookStatement(active, evaluation, statement, path, builtin, operands);
+		if (hooked != ComptimeHookDispatch.notHandled)
+			return hooked == ComptimeHookDispatch.done ? doir.lowering.Lowered.done : doir.lowering.Lowered.failed;
+	}
 	if (const calleeRef = findCalleeReference(*active.lowered, statement))
 		return emitDirectCallStatement(active, evaluation, statement, *calleeRef, operands);
 	return emitPrimitiveStatement(active, evaluation, statement, callee, path, operands);
 }
 
 private doir.lowering.Lowered emitReturnStatement(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, const(ecrs.registry.EntityId)[] operands) {
+	if (active.standalone !is null && active.standalone.comptimeMode && active.standalone.hasComptimeMemory) {
+		immutable exited = emitComptimeHelper(active, evaluation, statement, "exit_frame");
+		if (exited != doir.lowering.Lowered.done) return exited;
+	}
 	if (operands.length == 0) {
 		immutable epilogue = findTargetHook(evaluation, active.key.target, "epilogue");
 		if (epilogue == ecrs.registry.invalidEntity)
@@ -1492,23 +1924,33 @@ private doir.lowering.Lowered emitDirectCallStatement(ref ActiveFunction active,
 		if (copied != doir.lowering.Lowered.done) return copied;
 	}
 
-	FunctionKey calleeKey;
-	if (!buildCalleeKey(*active.lowered, calleeRef, active.key.target, active.key.targetIndex, calleeKey))
-		return failEmit(evaluation, statement, "C-Specialize: direct call exceeds maximum inline specialization arguments", "reduce the number of comptime parameters on this function");
-	const calleeSlot = ensureSlot(*active.state, evaluation, calleeKey);
-	if (calleeSlot is null) {
-		evaluation.refused = true;
-		return doir.lowering.Lowered.failed;
+	ecrs.registry.EntityId targetSym = ecrs.registry.invalidEntity;
+	ulong targetLabel = 0;
+	if (active.standalone !is null && active.standalone.resolveCallSymbol !is null) {
+		targetSym = active.standalone.resolveCallSymbol(active.standalone.context, statement);
+		if (targetSym == ecrs.registry.invalidEntity)
+			return failEmit(evaluation, statement, "C-Interpret: standalone JIT could not resolve direct call target symbol", "ensure the callee slot is registered before emission");
+	} else {
+		FunctionKey calleeKey;
+		if (!buildCalleeKey(*active.lowered, calleeRef, active.key.target, active.key.targetIndex, calleeKey))
+			return failEmit(evaluation, statement, "C-Specialize: direct call exceeds maximum inline specialization arguments", "reduce the number of comptime parameters on this function");
+		const calleeSlot = ensureSlot(*active.state, evaluation, calleeKey);
+		if (calleeSlot is null) {
+			evaluation.refused = true;
+			return doir.lowering.Lowered.failed;
+		}
+		targetSym = calleeSlot.symbol;
+		targetLabel = cast(ulong) calleeSlot.slot << 16;
 	}
 	prepareStatementDestination(active, evaluation, statement);
 	active.currentCall = statement;
-	active.calleeTarget = calleeSlot.symbol;
-	active.calleeLabelNumber = cast(ulong) calleeSlot.slot << 16;
+	active.calleeTarget = targetSym;
+	active.calleeLabelNumber = targetLabel;
 	active.inCallMarshal = true;
 	scope(exit) active.inCallMarshal = false;
 
 	doir.core.components.semantics.Comptime[2] callArguments = [
-		doir.core.components.semantics.Comptime([calleeSlot.symbol], 0, doir.core.components.semantics.ComptimeKind.entity),
+		doir.core.components.semantics.Comptime([targetSym], 0, doir.core.components.semantics.ComptimeKind.entity),
 		doir.core.components.semantics.Comptime([statement], 0, doir.core.components.semantics.ComptimeKind.entity),
 	];
 	immutable ran = runHook(active, evaluation, statement, callHook, callArguments[], entityType(evaluation, statement));
@@ -1517,8 +1959,21 @@ private doir.lowering.Lowered emitDirectCallStatement(ref ActiveFunction active,
 }
 
 private doir.lowering.Lowered emitPrimitiveStatement(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ecrs.registry.EntityId callee, const(char)[] path, const(ecrs.registry.EntityId)[] operands) {
+	immutable comptimeMode = active.standalone !is null && active.standalone.comptimeMode;
 	if (path == "comptime_to_runtime" && operands.length == 1) {
 		const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, operands[0]);
+		if (constant !is null && comptimeMode) {
+			if (constant.kind == doir.core.components.semantics.ComptimeKind.staticPointer || constant.kind == doir.core.components.semantics.ComptimeKind.bytes) {
+				ulong address;
+				address = 0;
+				if (active.standalone.registerComptimeConstant is null
+					|| !active.standalone.registerComptimeConstant(active.standalone.context, *constant, evaluation, address))
+					return failEmit(evaluation, statement, "MEM-Comptime: failed to register comptime static or string constant", "ensure ComptimeMemory is active");
+				return emitComptimeIntToRuntime(active, evaluation, statement, address);
+			}
+			if (constant.kind == doir.core.components.semantics.ComptimeKind.entity)
+				return emitComptimeIntToRuntime(active, evaluation, statement, constant.entity);
+		}
 		if (constant !is null && constant.kind == doir.core.components.semantics.ComptimeKind.staticPointer) {
 			immutable staticHook = findTargetHook(evaluation, active.key.target, "load_static_address");
 			if (staticHook != ecrs.registry.invalidEntity) {
@@ -1533,7 +1988,11 @@ private doir.lowering.Lowered emitPrimitiveStatement(ref ActiveFunction active, 
 			}
 		}
 	}
-	immutable bodyEntity = path.length != 0 ? findTargetStd(evaluation, active.key.target, path) : callee;
+	ecrs.registry.EntityId bodyEntity = ecrs.registry.invalidEntity;
+	if (comptimeMode && path.length != 0)
+		bodyEntity = findTargetComptime(evaluation, active.key.target, path);
+	if (bodyEntity == ecrs.registry.invalidEntity)
+		bodyEntity = path.length != 0 ? findTargetStd(evaluation, active.key.target, path) : callee;
 	if (bodyEntity != ecrs.registry.invalidEntity && !doir.core.evaluation.ensureBodyHydrated(evaluation, bodyEntity))
 		return doir.lowering.Lowered.failed;
 	if (bodyEntity == ecrs.registry.invalidEntity || !ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, bodyEntity)) {
@@ -1544,20 +2003,130 @@ private doir.lowering.Lowered emitPrimitiveStatement(ref ActiveFunction active, 
 		return failEmit(evaluation, statement, "L-Lower: primitive call exceeds maximum argument count", "pass at most thirty-two arguments");
 
 	doir.core.components.semantics.Comptime[maxMachineArguments] given;
-	foreach (i, operand; operands) {
+	size_t givenCount = 0;
+	if (comptimeMode && path == "would_overflow.truncate" && operands.length == 1)
+		given[givenCount++] = doir.core.components.semantics.Comptime([entityType(evaluation, statement)], 0, doir.core.components.semantics.ComptimeKind.entity);
+	foreach (operand; operands) {
 		const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, operand);
 		if (constant !is null) {
-			given[i] = *constant;
+			given[givenCount++] = *constant;
 			continue;
 		}
 		immutable reloaded = reloadOperandIfSpilled(active, evaluation, statement, operand);
 		if (reloaded != doir.lowering.Lowered.done) return reloaded;
-		given[i] = doir.core.components.semantics.Comptime([operand], 0, doir.core.components.semantics.ComptimeKind.entity);
+		given[givenCount++] = doir.core.components.semantics.Comptime([operand], 0, doir.core.components.semantics.ComptimeKind.entity);
 	}
 	prepareStatementDestination(active, evaluation, statement);
-	immutable ran = runHook(active, evaluation, statement, bodyEntity, given[0 .. operands.length], entityType(evaluation, statement));
+	immutable ran = runHook(active, evaluation, statement, bodyEntity, given[0 .. givenCount], entityType(evaluation, statement));
 	if (ran != doir.lowering.Lowered.done) return ran;
 	return finalizeStatementDestination(active, evaluation, statement);
+}
+
+private enum ComptimeHookDispatch { notHandled, done, failed }
+
+private doir.lowering.Lowered emitComptimeIntToRuntime(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ulong bits) {
+	immutable bodyEntity = findTargetStd(evaluation, active.key.target, "comptime_to_runtime");
+	if (bodyEntity == ecrs.registry.invalidEntity)
+		return failEmit(evaluation, statement, "T-Sig: the host target has no `std.comptime_to_runtime`", "give the machine a `std.comptime_to_runtime` body");
+	immutable resType = entityType(evaluation, statement);
+	doir.core.components.semantics.Comptime[1] given = [
+		doir.core.components.semantics.Comptime([resType], bits, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	prepareStatementDestination(active, evaluation, statement);
+	immutable ran = runHook(active, evaluation, statement, bodyEntity, given[], resType);
+	return ran == doir.lowering.Lowered.done ? finalizeStatementDestination(active, evaluation, statement) : ran;
+}
+
+private doir.lowering.Lowered emitComptimeHelper(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, string name) {
+	immutable helper = findTargetComptime(evaluation, active.key.target, name);
+	if (helper == ecrs.registry.invalidEntity) return doir.lowering.Lowered.done;
+	return runHook(active, evaluation, site, helper, null, ecrs.registry.invalidEntity);
+}
+
+private ComptimeHookDispatch tryEmitComptimeHookStatement(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, const(char)[] path, const(char)[] builtin, const(ecrs.registry.EntityId)[] operands) {
+	auto hooks = active.standalone;
+	if (fp.string.startsWith(path, "os.") && hooks.registerOsCall !is null) {
+		immutable hookIndex = hooks.registerOsCall(hooks.context, statement, path, evaluation);
+		if (hookIndex == ulong.max) return ComptimeHookDispatch.failed;
+		return emitVarargHookCall(active, evaluation, statement, 17, hookIndex, operands, true) == doir.lowering.Lowered.done
+			? ComptimeHookDispatch.done : ComptimeHookDispatch.failed;
+	}
+	if (hooks.isStatementHook !is null && hooks.registerStatementHook !is null
+		&& hooks.isStatementHook(hooks.context, statement, path, builtin)) {
+		immutable hookIndex = hooks.registerStatementHook(hooks.context, statement, evaluation);
+		if (hookIndex == ulong.max) return ComptimeHookDispatch.failed;
+		return emitVarargHookCall(active, evaluation, statement, 16, hookIndex, operands, true) == doir.lowering.Lowered.done
+			? ComptimeHookDispatch.done : ComptimeHookDispatch.failed;
+	}
+	if (path == "diagnostics.assert" && hooks.registerAssert !is null) {
+		immutable hookIndex = hooks.registerAssert(hooks.context, statement, evaluation);
+		if (hookIndex == ulong.max) return ComptimeHookDispatch.failed;
+		const condSlice = operands.length >= 1 ? operands[0 .. 1] : null;
+		return emitVarargHookCall(active, evaluation, statement, 15, hookIndex, condSlice, false) == doir.lowering.Lowered.done
+			? ComptimeHookDispatch.done : ComptimeHookDispatch.failed;
+	}
+	return ComptimeHookDispatch.notHandled;
+}
+
+private doir.lowering.Lowered emitVarargHookCall(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ulong fnId, ulong hookIndex, const(ecrs.registry.EntityId)[] operands, bool mayProduceOutput) {
+	immutable pushConst = findTargetComptime(evaluation, active.key.target, "push_const");
+	immutable pushReg = findTargetComptime(evaluation, active.key.target, "push_reg");
+	immutable invoke = findTargetComptime(evaluation, active.key.target, "invoke_vararg");
+	if (pushConst == ecrs.registry.invalidEntity || pushReg == ecrs.registry.invalidEntity || invoke == ecrs.registry.invalidEntity)
+		return failEmit(evaluation, statement, "T-Sig: comptime target lacks `comptime_impl.{push_const,push_reg,invoke_vararg}`", "paste `os/os.comptime.doir` into the comptime JIT backend");
+	immutable paddedSlots = operands.length + (operands.length & 1);
+	if (paddedSlots > operands.length) {
+		doir.core.components.semantics.Comptime[1] padArg = [doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 0, doir.core.components.semantics.ComptimeKind.integer)];
+		immutable padded = runHook(active, evaluation, statement, pushConst, padArg[], ecrs.registry.invalidEntity);
+		if (padded != doir.lowering.Lowered.done) return padded;
+	}
+	for (size_t rev = operands.length; rev > 0; --rev) {
+		immutable pushed = pushComptimeHookOperand(active, evaluation, statement, operands[rev - 1], pushConst, pushReg);
+		if (pushed != doir.lowering.Lowered.done) return pushed;
+	}
+	prepareStatementDestination(active, evaluation, statement);
+	immutable writeOut = mayProduceOutput && active.hasResultReg;
+	doir.core.components.semantics.Comptime[6] callArgs = [
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], fnId, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], hookIndex, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], operands.length, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], paddedSlots * 8, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], writeOut ? 1UL : 0UL, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], writeOut ? active.resultReg : 0UL, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	immutable ran = runHook(active, evaluation, statement, invoke, callArgs[], ecrs.registry.invalidEntity);
+	if (ran != doir.lowering.Lowered.done) return ran;
+	return finalizeStatementDestination(active, evaluation, statement);
+}
+
+private doir.lowering.Lowered pushComptimeHookOperand(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ecrs.registry.EntityId operand, ecrs.registry.EntityId pushConst, ecrs.registry.EntityId pushReg) {
+	active.overrideCount = 0;
+	active.usedGenScratch = 0;
+	active.usedFloatScratch = 0;
+	if (const phys = findAssignment(*active.allocation, operand)) {
+		uint reg = phys.value;
+		if (phys.kind == doir.core.components.lowering.PhysicalReg.Kind.spill) {
+			immutable loaded = reloadOperandIfSpilled(active, evaluation, statement, operand);
+			if (loaded != doir.lowering.Lowered.done) return loaded;
+			if (const over = findOverride(active, operand)) reg = over.register;
+		}
+		doir.core.components.semantics.Comptime[1] regArg = [doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], reg, doir.core.components.semantics.ComptimeKind.integer)];
+		return runHook(active, evaluation, statement, pushReg, regArg[], ecrs.registry.invalidEntity);
+	}
+	ulong bits = 0;
+	if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, operand)) {
+		if (constant.kind == doir.core.components.semantics.ComptimeKind.integer || constant.kind == doir.core.components.semantics.ComptimeKind.float_)
+			bits = constant.bits;
+		else if (constant.kind == doir.core.components.semantics.ComptimeKind.entity)
+			bits = constant.entity;
+		else if ((constant.kind == doir.core.components.semantics.ComptimeKind.staticPointer || constant.kind == doir.core.components.semantics.ComptimeKind.bytes)
+			&& active.standalone.registerComptimeConstant !is null) {
+			if (!active.standalone.registerComptimeConstant(active.standalone.context, *constant, evaluation, bits))
+				return failEmit(evaluation, statement, "MEM-Comptime: failed to register comptime hook constant", "ensure ComptimeMemory is active");
+		}
+	}
+	doir.core.components.semantics.Comptime[1] valArg = [doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], bits, doir.core.components.semantics.ComptimeKind.integer)];
+	return runHook(active, evaluation, statement, pushConst, valArg[], ecrs.registry.invalidEntity);
 }
 
 
@@ -1807,6 +2376,7 @@ private doir.lowering.Lowered bindMachineParams(ref BodyRunner runner, ecrs.regi
 // bounded: `maxMachineDepth`
 private doir.lowering.Lowered executeBlock(ref BodyRunner runner, ecrs.registry.EntityId blockEntity, size_t depth, ref BodyYield yield) {
 	auto evaluation = runner.evaluation;
+	if (!doir.core.evaluation.ensureBodyHydrated(*evaluation, blockEntity)) return doir.lowering.Lowered.failed;
 	auto store = evaluation.store;
 	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, blockEntity);
 	if (block is null) return failEmit(*evaluation, blockEntity, "L-Lower: expected block in machine body", "pass a block declared with `: block = { ... }`");
@@ -1886,7 +2456,7 @@ private doir.lowering.Lowered executeLine(ref BodyRunner runner, ecrs.registry.E
 	if (path == "run_block" && rawArgs.length == 1) return spliceMachineBlock(runner, line, values[0].entity, depth, yield);
 	if (path == "if" && rawArgs.length == 3 && values[0].kind == doir.core.components.semantics.ComptimeKind.integer)
 		return spliceMachineBlock(runner, line, values[0].bits != 0 ? values[1].entity : values[2].entity, depth, yield);
-	return executeMachineCall(runner, line, callee, values[0 .. rawArgs.length], depth);
+	return executeMachineCall(runner, line, callee, path, values[0 .. rawArgs.length], depth);
 }
 
 // bounded: `maxMachineDepth`
@@ -1909,13 +2479,12 @@ private doir.lowering.Lowered spliceMachineBlock(ref BodyRunner runner, ecrs.reg
 }
 
 // bounded: `maxMachineDepth`
-private doir.lowering.Lowered executeMachineCall(ref BodyRunner runner, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)[] values, size_t depth) {
+private doir.lowering.Lowered executeMachineCall(ref BodyRunner runner, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] stdName, const(doir.core.components.semantics.Comptime)[] values, size_t depth) {
 	auto evaluation = runner.evaluation;
 	auto store = evaluation.store;
 	char[128] builtinBuf;
 	const builtin = doir.core.profile.builtinPath(*evaluation, callee, builtinBuf);
-	immutable shouldFold = builtin.length != 0 || !doir.core.evaluation.hasBody(*store, callee)
-		|| (doir.core.folding.calleeFlags(*evaluation, line) & doir.core.components.ast.Flags.NeverComptime) == 0;
+	immutable shouldFold = builtin.length != 0 || stdName.length != 0 || !doir.core.evaluation.hasBody(*store, callee);
 	if (shouldFold) {
 		doir.core.components.semantics.Comptime foldedValue;
 		immutable savedHook = evaluation.typeHook;
@@ -1958,8 +2527,14 @@ private doir.core.host.HookResult foldReturnRegister(ref ActiveFunction active, 
 }
 
 private doir.core.host.HookResult foldRegisterFor(ref EmitState, ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] given, ref doir.core.components.semantics.Comptime result) {
-	if (given.length != 2 || given[1].kind != doir.core.components.semantics.ComptimeKind.entity)
+	if (given.length != 2)
 		return failHook(evaluation, call, "REG-Phys: `register_for` expects a runtime value", "pass a runtime binding to `register_for`");
+	immutable typeEntity = given[0].kind == doir.core.components.semantics.ComptimeKind.entity ? given[0].entity : ecrs.registry.invalidEntity;
+	if (given[1].kind != doir.core.components.semantics.ComptimeKind.entity) {
+		if (active.standalone !is null)
+			return materializeConstantInScratch(active, evaluation, call, typeEntity, given[1], result);
+		return failHook(evaluation, call, "REG-Phys: `register_for` expects a runtime value", "pass a runtime binding to `register_for`");
+	}
 	immutable target = given[1].entity;
 	if (const overridden = findOverride(active, target))
 		return numberResult(evaluation, call, overridden.register, result);
@@ -1969,11 +2544,58 @@ private doir.core.host.HookResult foldRegisterFor(ref EmitState, ref ActiveFunct
 		if (const overThrough = findOverride(active, through))
 			return numberResult(evaluation, call, overThrough.register, result);
 		const physThrough = findAssignment(*active.allocation, through);
-		if (physThrough is null)
+		if (physThrough is null) {
+			if (active.standalone !is null) {
+				const constant = doir.core.folding.valueOf(evaluation, target);
+				if (!constant.isNull)
+					return materializeConstantInScratch(active, evaluation, call, typeEntity, constant.get, result);
+			}
 			return failHook(evaluation, call, "REG-Phys: `register_for` found no physical register for this value", "ensure the value has a runtime definition in this function");
+		}
 		return resolvePhysicalForRead(active, evaluation, call, through, *physThrough, result);
 	}
 	return resolvePhysicalForRead(active, evaluation, call, target, *phys, result);
+}
+
+private doir.core.host.HookResult materializeConstantInScratch(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId typeEntity, doir.core.components.semantics.Comptime constant, ref doir.core.components.semantics.Comptime result) {
+	ulong bits = constant.bits;
+	if (constant.kind == doir.core.components.semantics.ComptimeKind.entity) {
+		bits = constant.entity;
+	} else if (constant.kind == doir.core.components.semantics.ComptimeKind.staticPointer
+		|| constant.kind == doir.core.components.semantics.ComptimeKind.bytes) {
+		if (active.standalone is null || active.standalone.registerComptimeConstant is null
+			|| !active.standalone.registerComptimeConstant(active.standalone.context, constant, evaluation, bits))
+			return failHook(evaluation, call, "MEM-Comptime: failed to materialize comptime static or string constant", "ensure ComptimeMemory is active");
+	}
+	immutable bodyEntity = findTargetStd(evaluation, active.key.target, "comptime_to_runtime");
+	if (bodyEntity == ecrs.registry.invalidEntity)
+		return failHook(evaluation, call, "T-Sig: the host target has no `std.comptime_to_runtime`", "give the machine a `std.comptime_to_runtime` body");
+	immutable resolvedType = typeEntity != ecrs.registry.invalidEntity ? typeEntity : constant.entity;
+	immutable isFlt = isFloatType(evaluation, resolvedType);
+	immutable scratchIndex = isFlt ? active.usedFloatScratch : active.usedGenScratch;
+	immutable scratch = scratchReg(active.profile, isFlt, scratchIndex);
+	if (isFlt) {
+		if (active.usedFloatScratch + 1 < active.profile.floatScratchRegs.length) ++active.usedFloatScratch;
+	} else {
+		if (active.usedGenScratch + 1 < active.profile.generalScratchRegs.length) ++active.usedGenScratch;
+	}
+	immutable savedHas = active.hasResultReg;
+	immutable savedReg = active.resultReg;
+	immutable savedFlt = active.resultIsFloat;
+	active.hasResultReg = true;
+	active.resultReg = scratch;
+	active.resultIsFloat = isFlt;
+	scope(exit) {
+		active.hasResultReg = savedHas;
+		active.resultReg = savedReg;
+		active.resultIsFloat = savedFlt;
+	}
+	doir.core.components.semantics.Comptime[1] valueArguments = [
+		doir.core.components.semantics.Comptime([resolvedType], bits, isFlt ? doir.core.components.semantics.ComptimeKind.float_ : doir.core.components.semantics.ComptimeKind.integer),
+	];
+	immutable ran = runHook(active, evaluation, call, bodyEntity, valueArguments[], resolvedType);
+	if (ran != doir.lowering.Lowered.done) return doir.core.host.HookResult.failed;
+	return numberResult(evaluation, call, scratch, result);
 }
 
 private doir.core.host.HookResult resolvePhysicalForRead(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId entity, doir.core.components.lowering.PhysicalReg phys, ref doir.core.components.semantics.Comptime result) {
@@ -2416,7 +3038,7 @@ private std.typecons.Nullable!MachineBinding lookUpMachineOperand(ref BodyRunner
 	}
 	if (runnerLineType(runner, target) == doir.core.resolution.builtinNamed(*evaluation, "void"))
 		return typeof(return)(MachineBinding(argument, doir.core.resolution.builtinNamed(*evaluation, "void"), doir.core.components.semantics.Comptime.init));
-	if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, target))
+	if (doir.core.evaluation.hasBody(*store, target))
 		return typeof(return)(MachineBinding(argument, runnerLineType(runner, target), doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.entity)));
 	return typeof(return).init;
 }
@@ -2426,19 +3048,37 @@ private ecrs.registry.EntityId findTargetPath(ref doir.core.evaluation.Evaluatio
 	if (block == ecrs.registry.invalidEntity || segments.length == 0 || evaluation.strings is null) return ecrs.registry.invalidEntity;
 	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, block);
 	if (entries is null) return ecrs.registry.invalidEntity;
+	immutable leaf = segments.length == 1;
 	foreach (entry; fp.dynarray.slice(entries.related)) {
 		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, entry);
-		if (named is null || doir.core.strings.text(*evaluation.strings, named.value) != segments[0] || !ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, entry)) continue;
-		immutable found = segments.length == 1 ? entry : findTargetPath(evaluation, entry, segments[1 .. $]);
+		immutable hasEntries = leaf
+			? doir.core.evaluation.hasBody(*evaluation.store, entry)
+			: ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, entry);
+		if (named is null || doir.core.strings.text(*evaluation.strings, named.value) != segments[0] || !hasEntries) continue;
+		if (leaf) {
+			if (!doir.core.evaluation.ensureBodyHydrated(evaluation, entry)) return ecrs.registry.invalidEntity;
+			return entry;
+		}
+		immutable found = findTargetPath(evaluation, entry, segments[1 .. $]);
 		if (found != ecrs.registry.invalidEntity) return found;
 	}
 	return ecrs.registry.invalidEntity;
 }
 
+// wrapper: pins root namespace to `std` for target primitive lookup
 private ecrs.registry.EntityId findTargetStd(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, const(char)[] path) {
+	return findTargetUnder(evaluation, target, "std", path);
+}
+
+// wrapper: pins root namespace to `comptime_impl` for checked comptime override lookup
+private ecrs.registry.EntityId findTargetComptime(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, const(char)[] path) {
+	return findTargetUnder(evaluation, target, "comptime_impl", path);
+}
+
+private ecrs.registry.EntityId findTargetUnder(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, string root, const(char)[] path) {
 	const(char)[][16] segments;
 	size_t count = 1;
-	segments[0] = "std";
+	segments[0] = root;
 	size_t start = 0;
 	foreach (i; 0 .. path.length + 1) {
 		if (i < path.length && path[i] != '.') continue;
@@ -2477,31 +3117,6 @@ private size_t countPlaceLabels(ref doir.core.evaluation.Evaluation evaluation, 
 		if (doir.core.folding.stdPath(evaluation, callee, pathBuf) == "place_label") ++count;
 	}
 	return count;
-}
-
-private bool parsePassFlags(const(char)[] passes, ref PassFlags flags) {
-	const(char)[] list = trimSpaces(passes);
-	if (fp.string.startsWith(list, "sequential(") && list.length > "sequential(".length && list[$ - 1] == ')')
-		list = list["sequential(".length .. $ - 1];
-	size_t count = 0, start = 0;
-	foreach (i; 0 .. list.length + 1) {
-		if (i < list.length && list[i] != ',') continue;
-		const name = trimSpaces(list[start .. i]);
-		start = i + 1;
-		bool provided = false;
-		foreach (known; doir.lowering.providedPasses) provided |= known == name;
-		if (!provided) return false;
-		if (name == "inline_functions") flags.hasInline = true;
-		if (name == "lower_functions" && flags.hasInline) flags.hasLowerFunctions = true;
-		++count;
-	}
-	return count > 0;
-}
-
-private const(char)[] trimSpaces(const(char)[] text) {
-	while (text.length && (text[0] == ' ' || text[0] == '\t')) text = text[1 .. $];
-	while (text.length && (text[$ - 1] == ' ' || text[$ - 1] == '\t')) text = text[0 .. $ - 1];
-	return text;
 }
 
 private bool calleesEqual(ref const doir.core.lowering.LoweredFunction first, ref const doir.core.lowering.LoweredFunction second) {

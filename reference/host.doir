@@ -7,7 +7,7 @@
 // A hook's value of a deduced type crosses as the entity naming its binding, and so does a `_` result, which the destination aliases (`A-Bind`).
 // A primitive's value of a deduced type crosses as a `compiler.byte_pointer` to its bytes in comptime memory, its type's entity giving the layout, and a result of a deduced type is written through `result`.
 host_services : namespace = {
-	revision : compiler.pointer_sized = 6
+	revision : compiler.pointer_sized = 7
 
 	import : (path: std.c_string) -> std.pointer_sized
 	// Also serves the floor's `compiler.load_library`, as `meta.functions.load_from_library` and `set_symbol_name` serve their `compiler` twins (H-Boot, OS-Target).
@@ -94,6 +94,26 @@ host_services : namespace = {
 			start_column : (loc: std.meta.source_location.location) -> std.pointer_sized
 			end_line : (loc: std.meta.source_location.location) -> std.pointer_sized
 			end_column : (loc: std.meta.source_location.location) -> std.pointer_sized
+		}
+
+		// Store inspection and IR rewriting primitives for user-defined checks and lowering passes (L-Bind, L-Sema, L-Lower).
+		ir : namespace = {
+			is_call : (e: compiler.entity) -> std.u1
+			callee : (call: compiler.entity) -> compiler.entity
+			has_body : (e: compiler.entity) -> std.u1
+			is_block : (e: compiler.entity) -> std.u1
+			parent : (e: compiler.entity) -> compiler.entity
+			statement_count : (block: compiler.entity) -> std.pointer_sized
+			statement : (block: compiler.entity, index: std.pointer_sized) -> compiler.entity
+			is_constant : (e: compiler.entity) -> std.u1
+			constant_integer : (e: compiler.entity) -> std.pointer_sized
+			replace_callee : (call: compiler.entity, new_callee: compiler.entity) -> compiler.entity
+			replace_argument : (call: compiler.entity, index: std.pointer_sized, new_arg: compiler.entity) -> compiler.entity
+			replace_uses : (old_entity: compiler.entity, new_entity: compiler.entity) -> std.pointer_sized
+			create_constant : (block: compiler.entity, insert_before: compiler.entity, type_entity: compiler.entity, bits: std.pointer_sized) -> compiler.entity
+			create_call : (block: compiler.entity, insert_before: compiler.entity, result_type: compiler.entity, callee_entity: compiler.entity) -> compiler.entity
+			append_argument : (call: compiler.entity, arg: compiler.entity) -> compiler.entity
+			remove_statement : (block: compiler.entity, stmt: compiler.entity) -> std.u1
 		}
 	}
 

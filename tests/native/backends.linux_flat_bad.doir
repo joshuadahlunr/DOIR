@@ -12,5 +12,5 @@ x64_linux_flat_bad : namespace = {
 export targets : namespace = {
 	export bad : compiler.level = compiler.levels.make(x64_linux_flat_bad)
 	_ : compiler.level = compiler.levels.lower_to(bad, compiler.levels.builtin, x64_linux_flat_bad.machine.schedule)
-	_ : compiler.level = compiler.levels.lower_to(std.level, bad, x64_linux_flat_bad.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, bad, x64_linux_flat_bad.machine.std_schedule)
 }

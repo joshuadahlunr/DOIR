@@ -200,6 +200,9 @@ compiler : namespace = {
 		bundle_t : type = (from: level, targets: pack) -> level	// Comptime
 		bundle : bundle_t
 	}
+	// Overrides which level compiles JIT and comptime code for this build (`T-Value`, `L-Scan`); returns `t`.
+	jit_backend_t : type = (t: level) -> level	// Comptime
+	jit_backend : jit_backend_t
 
 	// The two layout operations the encoders need.
 	// `truncate_to_byte` is the one narrowing conversion: arithmetic is pointer_sized end to end, and `emit` writes a byte and `emit_bits` the low bits of a word.

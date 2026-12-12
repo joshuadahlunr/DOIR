@@ -27,7 +27,7 @@
 		},
 		"libfp": {
 			"repository": "git+https://github.com/doir-lang/libfp.git",
-			"version": "b95ee8f2b8a441df3a42c5e525565dcc4c9bbdf8"
+			"version": "c3d48e475ba8df81113eaeb455170a47085e1909"
 		},
 		"libdiagnose": {
 			"repository": "git+https://github.com/doir-lang/libdiagnose.git",
@@ -37,12 +37,6 @@
 			"path": "mizu"
 		},
 		"doir-core": {
-			"path": "core"
-		},
-		"doir-core:x64": {
-			"path": "core"
-		},
-		"doir-core:mizu": {
 			"path": "core"
 		}
 	},

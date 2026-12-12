@@ -224,33 +224,19 @@ def run_suite(sources, includes, package=None, include_readme=True):
 
 
 def main(argv):
-	"""Checks the sources named in `argv`, or `source/**/*.d` plus backend subpackages; returns 0 on success."""
+	"""Checks the sources named in `argv`, or `source/**/*.d`; returns 0 on success."""
 	includes, sources = [], []
-	package = None
 	i = 1
 	while i < len(argv):
-		if argv[i] == '--package' and i + 1 < len(argv):
-			package = argv[i + 1]
-			i += 2
-		elif argv[i].startswith('-I'):
+		if argv[i].startswith('-I'):
 			includes.append(argv[i][2:] or argv[i + 1])
 			i += 1 if argv[i][2:] else 2
 		else:
 			sources.append(argv[i])
 			i += 1
-	if sources or package:
-		if not sources:
-			sub = package.lstrip(':')
-			sources = sorted(glob.glob(os.path.join(root, 'backends', sub, 'source', '**', '*.d'), recursive=True))
-		return run_suite(sources, includes, package=package, include_readme=(package is None))
-	core_sources = sorted(glob.glob(os.path.join(root, 'source', '**', '*.d'), recursive=True))
-	if run_suite(core_sources, includes, package=None, include_readme=True) != 0:
-		return 1
-	for sub in ('x64', 'mizu'):
-		sub_sources = sorted(glob.glob(os.path.join(root, 'backends', sub, 'source', '**', '*.d'), recursive=True))
-		if sub_sources and run_suite(sub_sources, includes, package=':' + sub, include_readme=False) != 0:
-			return 1
-	return 0
+	if not sources:
+		sources = sorted(glob.glob(os.path.join(root, 'source', '**', '*.d'), recursive=True))
+	return run_suite(sources, includes, package=None, include_readme=True)
 
 
 if __name__ == '__main__':

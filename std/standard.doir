@@ -523,6 +523,58 @@ std : namespace = {
 			export end_line : position_t
 			export end_column : position_t
 		}
+
+		// Store inspection and IR rewriting primitives for user-defined checks and lowering passes (rules L-Bind, L-Sema, L-Lower).
+		ir : namespace = {
+			predicate_t : type = (e: entity) -> u1
+			_ : type = std.types.always_comptime(predicate_t)
+			export is_call : predicate_t
+			export has_body : predicate_t
+			export is_block : predicate_t
+			export is_constant : predicate_t
+
+			entity_query_t : type = (e: entity) -> entity
+			_ : type = std.types.always_comptime(entity_query_t)
+			export callee : entity_query_t
+			export parent : entity_query_t
+
+			count_query_t : type = (e: entity) -> pointer_sized
+			_ : type = std.types.always_comptime(count_query_t)
+			export statement_count : count_query_t
+			export constant_integer : count_query_t
+
+			statement_t : type = (block: entity, index: pointer_sized) -> entity
+			_ : type = std.types.always_comptime(statement_t)
+			export statement : statement_t
+
+			replace_callee_t : type = (call: entity, new_callee: entity) -> entity
+			_ : type = std.types.always_comptime(replace_callee_t)
+			export replace_callee : replace_callee_t
+
+			replace_argument_t : type = (call: entity, index: pointer_sized, new_arg: entity) -> entity
+			_ : type = std.types.always_comptime(replace_argument_t)
+			export replace_argument : replace_argument_t
+
+			replace_uses_t : type = (old_entity: entity, new_entity: entity) -> pointer_sized
+			_ : type = std.types.always_comptime(replace_uses_t)
+			export replace_uses : replace_uses_t
+
+			create_constant_t : type = (block: entity, insert_before: entity, type_entity: entity, bits: pointer_sized) -> entity
+			_ : type = std.types.always_comptime(create_constant_t)
+			export create_constant : create_constant_t
+
+			create_call_t : type = (block: entity, insert_before: entity, result_type: entity, callee_entity: entity) -> entity
+			_ : type = std.types.always_comptime(create_call_t)
+			export create_call : create_call_t
+
+			append_argument_t : type = (call: entity, arg: entity) -> entity
+			_ : type = std.types.always_comptime(append_argument_t)
+			export append_argument : append_argument_t
+
+			remove_statement_t : type = (block: entity, stmt: entity) -> u1
+			_ : type = std.types.always_comptime(remove_statement_t)
+			export remove_statement : remove_statement_t
+		}
 	}
 
 	// Each entry is an always-inline wrapper over its `std.meta.functions` counterpart (rule RF-Wrapper): take the entity of the function type, apply the entity version, turn it back.
