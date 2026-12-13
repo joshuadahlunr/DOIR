@@ -555,8 +555,8 @@ private bool splitCallArguments(
 			output.specKeys[output.specCount++] = doir.core.lowering.KeyEntry([parameter], boundValue);
 		} else {
 			if (output.runtimeArgCount >= output.runtimeArgs.length) return false;
-			output.argClasses[output.runtimeArgCount] = kindOf(evaluation, valueTypeOf(evaluation, boundValue, paramType)) == doir.core.components.semantics.ComptimeKind.float_
-				? doir.core.regalloc.RegisterClass.floating : doir.core.regalloc.RegisterClass.general;
+			immutable argType = valueTypeOf(evaluation, boundValue, paramType);
+			output.argClasses[output.runtimeArgCount] = doir.core.regalloc.registerClassOf(evaluation, argType);
 			if (boundValue.kind == doir.core.components.semantics.ComptimeKind.coreAttribute)
 				output.runtimeArgs[output.runtimeArgCount++] = cast(ulong) boundValue.entity | ((boundValue.bits & 0xFFFF_FFFFUL) << 32);
 			else
@@ -621,15 +621,18 @@ private ReturnKind returnKindOf(ref doir.core.evaluation.Evaluation evaluation, 
 		return ReturnKind(type, ReturnCategory.void_, doir.core.regalloc.RegisterClass.general);
 	if (isEntityType(evaluation, type))
 		return ReturnKind(type, ReturnCategory.entity, doir.core.regalloc.RegisterClass.general);
-	if (doir.core.types.shapeOf(*evaluation.store, type) == doir.core.types.Shape.pointer)
+	if (doir.core.types.shapeOf(*evaluation.store, type) == doir.core.types.Shape.pointer) {
+		const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, type);
+		if (pointer !is null && pointer.kind == doir.core.components.types.PointerKind.vector)
+			return ReturnKind.init;
 		return ReturnKind(type, ReturnCategory.pointer, doir.core.regalloc.RegisterClass.general);
+	}
 	if (doir.core.types.shapeOf(*evaluation.store, type) != doir.core.types.Shape.base)
 		return ReturnKind.init;
 	const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*evaluation.store, type);
 	if (definition is null || definition.size == 0 || definition.size > 64)
 		return ReturnKind.init;
-	immutable regClass = kindOf(evaluation, type) == doir.core.components.semantics.ComptimeKind.float_
-		? doir.core.regalloc.RegisterClass.floating : doir.core.regalloc.RegisterClass.general;
+	immutable regClass = doir.core.regalloc.registerClassOf(evaluation, type);
 	return ReturnKind(type, ReturnCategory.number, regClass);
 }
 

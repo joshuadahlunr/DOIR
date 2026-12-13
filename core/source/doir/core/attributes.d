@@ -505,6 +505,7 @@ private bool isFrozenTarget(ref const doir.core.evaluation.Evaluation evaluation
 	immutable siteRoot = doir.core.modifiers.rootOf(*evaluation.store, site);
 	immutable targetRoot = doir.core.modifiers.rootOf(*evaluation.store, target);
 	if (targetRoot == ecrs.registry.invalidEntity || siteRoot == targetRoot) return false;
+	if (evaluation.rewriteRoot != ecrs.registry.invalidEntity && targetRoot == evaluation.rewriteRoot) return false;
 	if (ecrs.context.hasComponent!(doir.core.components.effects.FrozenRoot)(*evaluation.store, targetRoot)) return true;
 	if (siteRoot == ecrs.registry.invalidEntity) return false;
 	immutable siteLevel = doir.core.evaluation.levelOf(evaluation, siteRoot);
@@ -585,7 +586,8 @@ private bool hasCoreTypeAttribute(ref doir.core.evaluation.Evaluation evaluation
 			&& ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(*store, target)
 			&& !ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, target);
 	if (coreId == Core.comptimeValue)
-		return doir.core.components.lowering.findPerTarget!(doir.core.components.semantics.Comptime)(*store, target, evaluation.activeTarget) !is null;
+		return doir.core.components.lowering.findPerTarget!(doir.core.components.semantics.Comptime)(*store, target, evaluation.activeTarget) !is null
+			|| ecrs.context.hasComponent!(doir.core.components.ast.ConstantVal)(*store, target);
 	if (coreId == Core.fieldLayout) {
 		if (doir.core.components.lowering.findPerTarget!(doir.core.components.types.FieldLayout)(*store, target, evaluation.activeTarget) !is null)
 			return true;
@@ -755,7 +757,8 @@ private doir.core.host.HookResult writeUserAttribute(ref doir.core.evaluation.Ev
 		return doir.core.host.HookResult.failed;
 	}
 	ecrs.registry.EntityId storedEntity = ecrs.registry.invalidEntity;
-	if (value.kind == doir.core.components.semantics.ComptimeKind.entity && value.entity != ecrs.registry.invalidEntity) {
+	if (value.kind == doir.core.components.semantics.ComptimeKind.entity && value.entity != ecrs.registry.invalidEntity
+		&& ecrs.context.hasComponent!(doir.core.components.semantics.ComptimeAggregate)(*evaluation.store, value.entity)) {
 		storedEntity = value.entity;
 	} else {
 		storedEntity = doir.core.evaluation.createEntity(evaluation, site);
@@ -983,15 +986,8 @@ private doir.core.host.HookResult projectCoreTypeField(ref doir.core.evaluation.
 		} else return doir.core.host.HookResult.pending;
 		return doir.core.host.HookResult.done;
 	}
-	if (coreId == Core.comptimeValue) {
-		const folded = doir.core.components.lowering.findPerTarget!(doir.core.components.semantics.Comptime)(*store, target, targetIndex);
-		if (folded is null) return doir.core.host.HookResult.pending;
-		if (fieldName == "kind") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], comptimeKindCode(folded.kind), doir.core.components.semantics.ComptimeKind.integer);
-		else if (fieldName == "bits") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], folded.bits, doir.core.components.semantics.ComptimeKind.integer);
-		else if (fieldName == "entity_reference") outValue = doir.core.components.semantics.Comptime([folded.entity], 0, doir.core.components.semantics.ComptimeKind.entity);
-		else return doir.core.host.HookResult.pending;
-		return doir.core.host.HookResult.done;
-	}
+	if (coreId == Core.comptimeValue)
+		return projectComptimeValueField(*store, target, targetIndex, fieldName, outValue);
 	if (coreId == Core.fieldLayout && fieldName == "offset_bits") {
 		if (const layout = doir.core.components.lowering.findPerTarget!(doir.core.components.types.FieldLayout)(*store, target, targetIndex)) {
 			outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], layout.offsetBits, doir.core.components.semantics.ComptimeKind.integer);
@@ -1004,6 +1000,40 @@ private doir.core.host.HookResult projectCoreTypeField(ref doir.core.evaluation.
 		return doir.core.host.HookResult.done;
 	}
 	return doir.core.host.HookResult.pending;
+}
+
+private doir.core.host.HookResult projectComptimeValueField(ref const ecrs.context.Context store, ecrs.registry.EntityId target, uint targetIndex, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+	doir.core.components.semantics.Comptime value;
+	if (const folded = doir.core.components.lowering.findPerTarget!(doir.core.components.semantics.Comptime)(store, target, targetIndex)) {
+		value = *folded;
+	} else if (const literal = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(store, target)) {
+		value = comptimeFromLiteral(*literal);
+	} else {
+		return doir.core.host.HookResult.pending;
+	}
+	if (fieldName == "kind") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], comptimeKindCode(value.kind), doir.core.components.semantics.ComptimeKind.integer);
+	else if (fieldName == "bits") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], value.bits, doir.core.components.semantics.ComptimeKind.integer);
+	else if (fieldName == "entity_reference") outValue = doir.core.components.semantics.Comptime([value.entity], 0, doir.core.components.semantics.ComptimeKind.entity);
+	else return doir.core.host.HookResult.pending;
+	return doir.core.host.HookResult.done;
+}
+
+private doir.core.components.semantics.Comptime comptimeFromLiteral(doir.core.components.ast.ConstantVal literal) {
+	alias Lit = doir.core.components.ast.ConstantVal.Kind;
+	alias Kind = doir.core.components.semantics.ComptimeKind;
+	final switch (literal.kind) {
+		case Lit.integer, Lit.negativeInteger:
+			return doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], literal.integerValue, Kind.integer);
+		case Lit.float_:
+			union Bits {
+				double value;
+				ulong raw;
+			}
+			Bits bits = Bits(literal.floatValue);
+			return doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], bits.raw, Kind.float_);
+		case Lit.bytes:
+			return doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], literal.bytesValue.value, Kind.bytes);
+	}
 }
 
 private ulong comptimeKindCode(doir.core.components.semantics.ComptimeKind kind) {

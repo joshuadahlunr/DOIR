@@ -28,6 +28,7 @@ static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.serialization;
 static import fp.dynarray;
+static import fp.hashtable;
 static import fp.lifecycle;
 static import fp.pointer;
 static import fp.string;
@@ -397,14 +398,31 @@ private struct LazyFuncEntry {
 	uint bodySlot = 0;
 }
 
+private struct EntityIndexEntry {
+	ecrs.registry.EntityId entity = ecrs.registry.invalidEntity;
+	uint index = 0;
+}
+
+private struct ByEntityIndex {
+	alias Slot = EntityIndexEntry;
+	alias Key = ecrs.registry.EntityId;
+
+	@nogc nothrow:
+	ref const(Key) keyOf(return ref const Slot slot) const { return slot.entity; }
+	size_t hash(ref const Key key) const { return cast(size_t) (cast(ulong) key * 0x9e37_79b9_7f4a_7c15UL); }
+	bool equal(ref const Key first, ref const Key second) const { return first == second; }
+}
+
 private struct WriterState {
 	doir.core.evaluation.Evaluation* evaluation = null;
 	ecrs.registry.EntityId primaryRoot = ecrs.registry.invalidEntity;
 	const(ecrs.registry.EntityId)[] extraRoots;
 	fp.dynarray.DynamicArray!(doir.core.modules_codec.DepRoot) depRoots;
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) tier1Entities;
+	fp.hashtable.HashTable!EntityIndexEntry tier1Index;
 	fp.dynarray.DynamicArray!LazyFuncEntry lazyFuncs;
 	fp.dynarray.DynamicArray!PendingSlot slots;
+	fp.hashtable.HashTable!EntityIndexEntry privateSlotIndex;
 	bool includeAll = false;
 	bool eagerBodies = false;
 }
@@ -412,6 +430,7 @@ private struct WriterState {
 private void freeWriterState(ref WriterState state) {
 	fp.dynarray.free(state.depRoots);
 	fp.dynarray.free(state.tier1Entities);
+	fp.hashtable.free(state.tier1Index);
 	fp.dynarray.free(state.lazyFuncs);
 	foreach (ref slot; fp.dynarray.slice(state.slots)) {
 		fp.dynarray.free(slot.depSlots);
@@ -419,6 +438,7 @@ private void freeWriterState(ref WriterState state) {
 		fp.dynarray.free(slot.blob);
 	}
 	fp.dynarray.free(state.slots);
+	fp.hashtable.free(state.privateSlotIndex);
 }
 
 /// Serializes an evaluated and frozen module rooted at `root` (and optional `options.extraRoots`) into the two-tier `.bin.doir` binary format (`DOIM`).
@@ -576,17 +596,19 @@ private bool hasInheritedExport(ref const WriterState state, ecrs.registry.Entit
 	return false;
 }
 
-private size_t indexOfEntity(const(ecrs.registry.EntityId)[] list, ecrs.registry.EntityId target) {
-	foreach (index, item; list)
-		if (item == target) return index;
-	return fp.pointer.notFound;
+private size_t findTier1Index(ref const WriterState state, ecrs.registry.EntityId target) {
+	if (state.tier1Index.isNull) return fp.pointer.notFound;
+	const found = fp.hashtable.find(ByEntityIndex(), state.tier1Index, target);
+	return found is null ? fp.pointer.notFound : found.index;
 }
 
 private bool enqueueTier1(ref WriterState state, ecrs.registry.EntityId entity) {
 	if (entity == ecrs.registry.invalidEntity || !isModuleOwned(state, entity)) return true;
 	if (isOwnedRoot(state, entity) && entity != state.primaryRoot) return true;
-	if (indexOfEntity(fp.dynarray.slice(state.tier1Entities), entity) != fp.pointer.notFound) return true;
-	return fp.dynarray.pushBack(state.tier1Entities, entity);
+	if (findTier1Index(state, entity) != fp.pointer.notFound) return true;
+	immutable nextIndex = cast(uint) fp.dynarray.size(state.tier1Entities);
+	return fp.dynarray.pushBack(state.tier1Entities, entity)
+		&& fp.hashtable.insert(ByEntityIndex(), state.tier1Index, EntityIndexEntry(entity, nextIndex)) !is null;
 }
 
 private bool isTowerCall(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
@@ -628,7 +650,11 @@ private bool collectFilteredBlockChildren(ref const WriterState state, ecrs.regi
 }
 
 private bool collectTier1Entities(ref WriterState state) {
-	if (!fp.dynarray.pushBack(state.tier1Entities, state.primaryRoot)) return false;
+	state.tier1Index = fp.hashtable.create!EntityIndexEntry();
+	if (state.tier1Index.isNull) return false;
+	if (!fp.dynarray.pushBack(state.tier1Entities, state.primaryRoot)
+		|| fp.hashtable.insert(ByEntityIndex(), state.tier1Index, EntityIndexEntry(state.primaryRoot, 0)) is null)
+		return false;
 	auto store = state.evaluation.store;
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) filtered;
 	scope(exit) fp.dynarray.free(filtered);
@@ -716,11 +742,17 @@ private bool stageTier1Entities(ref WriterState state, ref ecrs.context.Context 
 	immutable stagedRoot = doir.core.modules_codec.stageEntity(map, state.primaryRoot);
 	if (map.failed) return false;
 	foreach (extra; state.extraRoots)
-		if (!fp.dynarray.pushBack(map.hostIds, extra) || !fp.dynarray.pushBack(map.stagedIds, stagedRoot)) return false;
+		if (!doir.core.modules_codec.aliasHostEntity(map, extra, stagedRoot)) return false;
+
+	auto localStagedSet = fp.hashtable.create!(ecrs.registry.EntityId)();
+	if (localStagedSet.isNull) return false;
+	scope(exit) fp.hashtable.free(localStagedSet);
 
 	foreach (entity; entities) {
 		immutable staged = doir.core.modules_codec.stageEntity(map, entity);
-		if (map.failed || !fp.dynarray.pushBack(localStaged, staged)) return false;
+		if (map.failed || !fp.dynarray.pushBack(localStaged, staged)
+			|| fp.hashtable.insert(fp.hashtable.Set!(ecrs.registry.EntityId)(), localStagedSet, staged) is null)
+			return false;
 	}
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) filtered;
 	scope(exit) fp.dynarray.free(filtered);
@@ -739,18 +771,18 @@ private bool stageTier1Entities(ref WriterState state, ref ecrs.context.Context 
 				return false;
 		}
 		// Keep `ImportedFrom.site` and `StaticSlot.site` / `Library.site` inside Tier 1 (falling back to primaryRoot if site was unexported).
-		sanitizeTier1Sites(state, staging, staged, stagedRoot, fp.dynarray.slice(localStaged));
+		sanitizeTier1Sites(staging, staged, stagedRoot, localStagedSet);
 	}
 	return true;
 }
 
-private void sanitizeTier1Sites(ref const WriterState state, ref ecrs.context.Context staging, ecrs.registry.EntityId staged, ecrs.registry.EntityId stagedRoot, const(ecrs.registry.EntityId)[] localStaged) {
+private void sanitizeTier1Sites(ref ecrs.context.Context staging, ecrs.registry.EntityId staged, ecrs.registry.EntityId stagedRoot, ref const fp.hashtable.HashTable!(ecrs.registry.EntityId) localStagedSet) {
 	if (auto imp = ecrs.context.findForWriting!(doir.core.components.types.ImportedFrom)(staging, staged))
-		if (indexOfEntity(localStaged, imp.site) == fp.pointer.notFound) imp.site = stagedRoot;
+		if (!fp.hashtable.contains(fp.hashtable.Set!(ecrs.registry.EntityId)(), localStagedSet, imp.site)) imp.site = stagedRoot;
 	if (auto lib = ecrs.context.findForWriting!(doir.core.components.types.Library)(staging, staged))
-		if (indexOfEntity(localStaged, lib.site) == fp.pointer.notFound) lib.site = stagedRoot;
+		if (!fp.hashtable.contains(fp.hashtable.Set!(ecrs.registry.EntityId)(), localStagedSet, lib.site)) lib.site = stagedRoot;
 	if (auto slot = ecrs.context.findForWriting!(doir.core.components.types.StaticSlot)(staging, staged))
-		if (indexOfEntity(localStaged, slot.site) == fp.pointer.notFound) slot.site = stagedRoot;
+		if (!fp.hashtable.contains(fp.hashtable.Set!(ecrs.registry.EntityId)(), localStagedSet, slot.site)) slot.site = stagedRoot;
 }
 
 private bool encodeTier1Section(ref WriterState state, ref fp.dynarray.DynamicArray!ubyte outBytes, ref ulong outInterfaceHash) {
@@ -893,14 +925,20 @@ private bool encodeTier2Section(ref WriterState state, ref fp.dynarray.DynamicAr
 }
 
 private size_t findOrCreatePrivateSlot(ref WriterState state, ecrs.registry.EntityId hostDecl) {
-	foreach (index, ref slot; fp.dynarray.slice(state.slots))
-		if (slot.kind == SlotKind.privateDeclaration && slot.hostRoot == hostDecl) return index;
+	if (state.privateSlotIndex.isNull) {
+		state.privateSlotIndex = fp.hashtable.create!EntityIndexEntry();
+		if (state.privateSlotIndex.isNull) return fp.pointer.notFound;
+	}
+	if (const found = fp.hashtable.find(ByEntityIndex(), state.privateSlotIndex, hostDecl))
+		return found.index;
 	immutable nextIndex = fp.dynarray.size(state.slots);
 	PendingSlot slot;
 	slot.kind = SlotKind.privateDeclaration;
 	slot.tier1LocalIndex = uint.max;
 	slot.hostRoot = hostDecl;
-	if (!fp.dynarray.pushBack(state.slots, slot)) return fp.pointer.notFound;
+	if (!fp.dynarray.pushBack(state.slots, slot)
+		|| fp.hashtable.insert(ByEntityIndex(), state.privateSlotIndex, EntityIndexEntry(hostDecl, cast(uint) nextIndex)) is null)
+		return fp.pointer.notFound;
 	return nextIndex;
 }
 
@@ -931,7 +969,7 @@ private bool encodeOneTier2Slot(
 	immutable stagedPrimaryRoot = doir.core.modules_codec.stageEntity(map, state.primaryRoot);
 	if (map.failed) return false;
 	foreach (extra; state.extraRoots)
-		if (!fp.dynarray.pushBack(map.hostIds, extra) || !fp.dynarray.pushBack(map.stagedIds, stagedPrimaryRoot)) return false;
+		if (!doir.core.modules_codec.aliasHostEntity(map, extra, stagedPrimaryRoot)) return false;
 
 	foreach (entity; fp.dynarray.slice(slotLocals)) {
 		immutable staged = doir.core.modules_codec.stageEntity(map, entity);
@@ -957,10 +995,9 @@ private bool encodeOneTier2Slot(
 	auto subgraph = cast(ecrs.serialization.SerializedSubgraph) encoded.get;
 	scope(exit) ecrs.serialization.free(subgraph);
 
-	auto tier1Slice = fp.dynarray.slice(state.tier1Entities);
 	foreach (stagedExt; fp.dynarray.slice(subgraph.externals)) {
 		immutable hostExt = doir.core.modules_codec.hostForStaged(map, stagedExt);
-		if (!bindSlotExternal(state, slotIndex, hostExt, tier1Slice, extEntities, extRefs)) return false;
+		if (!bindSlotExternal(state, slotIndex, hostExt, extEntities, extRefs)) return false;
 	}
 	const blobBytes = fp.dynarray.slice(subgraph.bytes);
 	return blobBytes.length == 0 || fp.dynarray.concatenate(state.slots[slotIndex].blob, blobBytes);
@@ -970,11 +1007,10 @@ private bool bindSlotExternal(
 	ref WriterState state,
 	size_t slotIndex,
 	ecrs.registry.EntityId hostExt,
-	const(ecrs.registry.EntityId)[] tier1Slice,
 	ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) extEntities,
 	ref fp.dynarray.DynamicArray!(doir.core.modules_codec.ExternalRef) extRefs,
 ) {
-	immutable tier1Idx = indexOfEntity(tier1Slice, hostExt);
+	immutable tier1Idx = findTier1Index(state, hostExt);
 	if (tier1Idx != fp.pointer.notFound)
 		return fp.dynarray.pushBack(state.slots[slotIndex].extBindings, SlotExtBinding(SlotExtKind.tier1Local, cast(uint) tier1Idx));
 	if (isModuleOwned(state, hostExt)) {
@@ -997,7 +1033,12 @@ private bool containsUint(const(uint)[] list, uint value) {
 
 private bool collectSlotLocalEntities(ref const WriterState state, SlotKind kind, ecrs.registry.EntityId hostRoot, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) locals) {
 	auto store = state.evaluation.store;
-	if (!fp.dynarray.pushBack(locals, hostRoot)) return false;
+	auto localSet = fp.hashtable.create!(ecrs.registry.EntityId)();
+	if (localSet.isNull) return false;
+	scope(exit) fp.hashtable.free(localSet);
+	if (!fp.dynarray.pushBack(locals, hostRoot)
+		|| fp.hashtable.insert(fp.hashtable.Set!(ecrs.registry.EntityId)(), localSet, hostRoot) is null)
+		return false;
 	if (kind == SlotKind.privateDeclaration && isNamespaceBlock(*state.evaluation, hostRoot))
 		return true;
 	for (size_t cursor = 0; cursor < fp.dynarray.size(locals); ++cursor) {
@@ -1005,30 +1046,31 @@ private bool collectSlotLocalEntities(ref const WriterState state, SlotKind kind
 		// Walk child declarations inside bodies, nested blocks, and local types.
 		if (const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, entity))
 			foreach (child; fp.dynarray.slice(block.related))
-				if (!enqueueSlotLocal(state, hostRoot, locals, child)) return false;
+				if (!enqueueSlotLocal(state, hostRoot, locals, localSet, child)) return false;
 		if (cursor == 0 && kind == SlotKind.exportedFunctionBody) continue; // local 0's signature lives in Tier 1
 		if (const typeOf = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, entity))
-			if (isDescendantOf(*store, typeOf.type, hostRoot) && !enqueueSlotLocal(state, hostRoot, locals, typeOf.type)) return false;
+			if (isDescendantOf(*store, typeOf.type, hostRoot) && !enqueueSlotLocal(state, hostRoot, locals, localSet, typeOf.type)) return false;
 		if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, entity))
 			foreach (item; fp.dynarray.slice(inputs.related))
-				if (isDescendantOf(*store, item, hostRoot) && !enqueueSlotLocal(state, hostRoot, locals, item)) return false;
+				if (isDescendantOf(*store, item, hostRoot) && !enqueueSlotLocal(state, hostRoot, locals, localSet, item)) return false;
 		if (const comptime = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, entity))
 			if ((comptime.kind == doir.core.components.semantics.ComptimeKind.entity
 					|| comptime.kind == doir.core.components.semantics.ComptimeKind.staticPointer)
 				&& isMadeInside(*store, comptime.entity, hostRoot))
-				if (!enqueueSlotLocal(state, hostRoot, locals, comptime.entity)) return false;
+				if (!enqueueSlotLocal(state, hostRoot, locals, localSet, comptime.entity)) return false;
 		if (const alias_ = ecrs.context.findComponent!(doir.core.components.ast.Alias)(*store, entity))
 			if (isMadeInside(*store, alias_.target, hostRoot))
-				if (!enqueueSlotLocal(state, hostRoot, locals, alias_.target)) return false;
+				if (!enqueueSlotLocal(state, hostRoot, locals, localSet, alias_.target)) return false;
 	}
 	return true;
 }
 
-private bool enqueueSlotLocal(ref const WriterState state, ecrs.registry.EntityId hostRoot, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) locals, ecrs.registry.EntityId candidate) {
+private bool enqueueSlotLocal(ref const WriterState state, ecrs.registry.EntityId hostRoot, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) locals, ref fp.hashtable.HashTable!(ecrs.registry.EntityId) localSet, ecrs.registry.EntityId candidate) {
 	if (candidate == ecrs.registry.invalidEntity) return true;
-	if (candidate != hostRoot && indexOfEntity(fp.dynarray.slice(state.tier1Entities), candidate) != fp.pointer.notFound) return true;
-	if (indexOfEntity(fp.dynarray.slice(locals), candidate) != fp.pointer.notFound) return true;
-	return fp.dynarray.pushBack(locals, candidate);
+	if (candidate != hostRoot && findTier1Index(state, candidate) != fp.pointer.notFound) return true;
+	if (fp.hashtable.contains(fp.hashtable.Set!(ecrs.registry.EntityId)(), localSet, candidate)) return true;
+	return fp.dynarray.pushBack(locals, candidate)
+		&& fp.hashtable.insert(fp.hashtable.Set!(ecrs.registry.EntityId)(), localSet, candidate) !is null;
 }
 
 private bool isDescendantOf(ref const ecrs.context.Context store, ecrs.registry.EntityId entity, ecrs.registry.EntityId ancestor) {

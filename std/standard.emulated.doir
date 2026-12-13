@@ -2558,4 +2558,772 @@ emulated : namespace = {
 		difference_symbol : std.c_string = "std.pointers.difference"
 		_ : _ = std.functions.set_symbol_name(difference, difference_symbol)
 	}
+
+	// Lane-wise scalar fallback implementations of all 28 `std.vector.*` operations for targets without SIMD hardware (`SIMD-Legalize`, `I-Extern`).
+	// Hardware SIMD architectures (`architecture.mizu.vector.doir`, `architecture.x86.64.vector.doir`) replace every symbol here via `I-Extern`.
+	vector : namespace = {
+		binary_t : type = (Tvector: deduced type, left: Tvector, right: Tvector) -> Tvector
+		unary_t : type = (Tvector: deduced type, value: Tvector) -> Tvector
+		shift_t : type = (Tvector: deduced type, value: Tvector, shift_amount: std.pointer_sized) -> Tvector
+		compare_t : type = (Tmask: deduced type, Tvector: deduced type, left: Tvector, right: Tvector) -> Tmask
+		convert_unary_t : type = (Toutput: deduced type, Tinput: deduced type, value: Tinput) -> Toutput
+		convert_binary_t : type = (Toutput: deduced type, Tinput: deduced type, low: Tinput, high: Tinput) -> Toutput
+
+		// All-ones or zero mask lane from a `u1` predicate.
+		mask_lane : (Tlane: deduced type, cond: std.u1) -> Tlane = {
+			z_c : std.pointer_sized = 0
+			z_u : Tlane = resize(z_c)
+			z : Tlane = std.comptime_to_runtime(z_u)
+			ones : Tlane = std.bitwise_not(z)
+			t_blk : block = { _ : _ = std.block_result(ones) ; }
+			f_blk : block = { _ : _ = std.block_result(z) ; }
+			out : Tlane = std.if(cond, t_blk, f_blk)
+			_ : _ = std.return(out)
+		}
+
+		// Converts one scalar lane with saturating float-to-integer clamping (`SIMD-Vector`).
+		convert_lane : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout = {
+			in_flt : std.u1 = std.numbers.is_float(Tin)
+			out_flt : std.u1 = std.numbers.is_float(Tout)
+			not_out_flt : std.u1 = std.logical_not(out_flt)
+			flt_to_int : std.u1 = std.logical_and(in_flt, not_out_flt)
+			not_in_flt : std.u1 = std.logical_not(in_flt)
+			both_int : std.u1 = std.logical_and(not_in_flt, not_out_flt)
+			do_f2i : block = {
+				is_nan : std.u1 = std.is_not_a_number(v)
+				z_c : std.pointer_sized = 0
+				z_t : Tout = resize(z_c)
+				z_rt : Tout = std.comptime_to_runtime(z_t)
+				nan_blk : block = { _ : _ = std.block_result(z_rt) ; }
+				valid_blk : block = {
+					out_bits : std.pointer_sized = std.types.size_bits(Tout)
+					out_signed : std.u1 = std.numbers.is_signed(Tout)
+					one_c : std.pointer_sized = 1
+					one_t : Tout = resize(one_c)
+					max_u_c : Tout = std.bitwise_not(z_t)
+					sh_c : std.pointer_sized = std.subtract(out_bits, one_c)
+					sh_t : Tout = resize(sh_c)
+					min_s_c : Tout = std.shift_left(one_t, sh_t)
+					max_s_c : Tout = std.bitwise_not(min_s_c)
+					s_min_b : block = { _ : _ = std.block_result(min_s_c) ; }
+					u_min_b : block = { _ : _ = std.block_result(z_t) ; }
+					s_max_b : block = { _ : _ = std.block_result(max_s_c) ; }
+					u_max_b : block = { _ : _ = std.block_result(max_u_c) ; }
+					min_c : Tout = std.if(out_signed, s_min_b, u_min_b)
+					max_c : Tout = std.if(out_signed, s_max_b, u_max_b)
+					min_rt : Tout = std.comptime_to_runtime(min_c)
+					max_rt : Tout = std.comptime_to_runtime(max_c)
+					min_f_c : Tin = std.numbers.float_convert(min_c)
+					max_f_c : Tin = std.numbers.float_convert(max_c)
+					min_f : Tin = std.comptime_to_runtime(min_f_c)
+					max_f : Tin = std.comptime_to_runtime(max_f_c)
+					le_min : std.u1 = std.float.is_less_equal(v, min_f)
+					ge_max : std.u1 = std.float.is_greater_equal(v, max_f)
+					ret_min : block = { _ : _ = std.block_result(min_rt) ; }
+					check_max : block = {
+						ret_max : block = { _ : _ = std.block_result(max_rt) ; }
+						do_cvt : block = {
+							c : Tout = std.numbers.float_convert(v)
+							_ : _ = std.block_result(c)
+						}
+						r : Tout = std.if(ge_max, ret_max, do_cvt)
+						_ : _ = std.block_result(r)
+					}
+					r : Tout = std.if(le_min, ret_min, check_max)
+					_ : _ = std.block_result(r)
+				}
+				r : Tout = std.if(is_nan, nan_blk, valid_blk)
+				_ : _ = std.block_result(r)
+			}
+			do_other : block = {
+				i2i : block = {
+					r : Tout = resize(v)
+					_ : _ = std.block_result(r)
+				}
+				f_cvt : block = {
+					r : Tout = std.numbers.float_convert(v)
+					_ : _ = std.block_result(r)
+				}
+				r : Tout = std.if(both_int, i2i, f_cvt)
+				_ : _ = std.block_result(r)
+			}
+			out : Tout = std.if(flt_to_int, do_f2i, do_other)
+			_ : _ = std.return(out)
+		}
+
+		splat : (Tvector: deduced type, Telement: deduced type, value: Telement) -> Tvector = {
+			lanes_c : std.pointer_sized = std.types.vector_lane_count(Tvector)
+			lanes : std.pointer_sized = std.comptime_to_runtime(lanes_c)
+			zero_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : std.pointer_sized = std.comptime_to_runtime(one_c)
+			ElemPtr : type = std.types.pointer(Telement)
+			VecPtr : type = std.types.pointer(Tvector)
+			out_v : VecPtr = std.stack.allocate(Tvector)
+			out_e : ElemPtr = std.reinterpret_bits(out_v)
+			idx : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(idx, zero)
+			cond : block = {
+				i : std.pointer_sized = std.pointers.load(idx)
+				m : std.u1 = std.integer.is_less(i, lanes)
+				_ : _ = std.block_result(m)
+			}
+			body : block = {
+				i : std.pointer_sized = std.pointers.load(idx)
+				p : ElemPtr = std.pointers.element_pointer(out_e, i)
+				_ : Telement = std.pointers.store(p, value)
+				n : std.pointer_sized = std.integer.add(i, one)
+				_ : std.pointer_sized = std.pointers.store(idx, n)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, body)
+			out : Tvector = std.pointers.load(out_v)
+			_ : _ = std.return(out)
+		}
+		splat_symbol : std.c_string = "std.vector.splat"
+		_ : _ = std.functions.set_symbol_name(splat, splat_symbol)
+
+		extract_lane : (Telement: deduced type, Tvector: deduced type, vector: Tvector, lane_index: std.pointer_sized) -> Telement = {
+			lanes_c : std.pointer_sized = std.types.vector_lane_count(Tvector)
+			lanes : std.pointer_sized = std.comptime_to_runtime(lanes_c)
+			ElemPtr : type = std.types.pointer(Telement)
+			VecPtr : type = std.types.pointer(Tvector)
+			buf : VecPtr = std.stack.allocate(Tvector)
+			_ : Tvector = std.pointers.store(buf, vector)
+			elems : ElemPtr = std.reinterpret_bits(buf)
+			masked : std.pointer_sized = std.integer.remainder(lane_index, lanes)
+			p : ElemPtr = std.pointers.element_pointer(elems, masked)
+			out : Telement = std.pointers.load(p)
+			_ : _ = std.return(out)
+		}
+		extract_lane_symbol : std.c_string = "std.vector.extract_lane"
+		_ : _ = std.functions.set_symbol_name(extract_lane, extract_lane_symbol)
+
+		insert_lane : (Tvector: deduced type, Telement: deduced type, vector: Tvector, value: Telement, lane_index: std.pointer_sized) -> Tvector = {
+			lanes_c : std.pointer_sized = std.types.vector_lane_count(Tvector)
+			lanes : std.pointer_sized = std.comptime_to_runtime(lanes_c)
+			ElemPtr : type = std.types.pointer(Telement)
+			VecPtr : type = std.types.pointer(Tvector)
+			buf : VecPtr = std.stack.allocate(Tvector)
+			_ : Tvector = std.pointers.store(buf, vector)
+			elems : ElemPtr = std.reinterpret_bits(buf)
+			masked : std.pointer_sized = std.integer.remainder(lane_index, lanes)
+			p : ElemPtr = std.pointers.element_pointer(elems, masked)
+			_ : Telement = std.pointers.store(p, value)
+			out : Tvector = std.pointers.load(buf)
+			_ : _ = std.return(out)
+		}
+		insert_lane_symbol : std.c_string = "std.vector.insert_lane"
+		_ : _ = std.functions.set_symbol_name(insert_lane, insert_lane_symbol)
+
+		shuffle_bytes : binary_t = {
+			bits_c : std.pointer_sized = std.types.size_bits(Tvector)
+			bytes_c : std.pointer_sized = bytes_for_bits(bits_c)
+			bytes : std.pointer_sized = std.comptime_to_runtime(bytes_c)
+			zero_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			z8_c : std.u8 = 0
+			zero : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : std.pointer_sized = std.comptime_to_runtime(one_c)
+			z8 : std.u8 = std.comptime_to_runtime(z8_c)
+			VecPtr : type = std.types.pointer(Tvector)
+			tbl_v : VecPtr = std.stack.allocate(Tvector)
+			idx_v : VecPtr = std.stack.allocate(Tvector)
+			out_v : VecPtr = std.stack.allocate(Tvector)
+			_ : Tvector = std.pointers.store(tbl_v, left)
+			_ : Tvector = std.pointers.store(idx_v, right)
+			tbl_b : std.byte_pointer = std.reinterpret_bits(tbl_v)
+			idx_b : std.byte_pointer = std.reinterpret_bits(idx_v)
+			out_b : std.byte_pointer = std.reinterpret_bits(out_v)
+			ctr : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(ctr, zero)
+			cond : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				m : std.u1 = std.integer.is_less(i, bytes)
+				_ : _ = std.block_result(m)
+			}
+			body : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				ip : std.byte_pointer = std.pointers.element_pointer(idx_b, i)
+				sel8 : std.u8 = std.pointers.load(ip)
+				sel : std.pointer_sized = std.numbers.widen(sel8)
+				in_rng : std.u1 = std.integer.is_less(sel, bytes)
+				take : block = {
+					tp : std.byte_pointer = std.pointers.element_pointer(tbl_b, sel)
+					b : std.u8 = std.pointers.load(tp)
+					_ : _ = std.block_result(b)
+				}
+				miss : block = { _ : _ = std.block_result(z8) ; }
+				val : std.u8 = std.if(in_rng, take, miss)
+				op : std.byte_pointer = std.pointers.element_pointer(out_b, i)
+				_ : std.u8 = std.pointers.store(op, val)
+				n : std.pointer_sized = std.integer.add(i, one)
+				_ : std.pointer_sized = std.pointers.store(ctr, n)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, body)
+			out : Tvector = std.pointers.load(out_v)
+			_ : _ = std.return(out)
+		}
+		shuffle_bytes_symbol : std.c_string = "std.vector.shuffle_bytes"
+		_ : _ = std.functions.set_symbol_name(shuffle_bytes, shuffle_bytes_symbol)
+
+		lane_bitmask : (Tvector: deduced type, vector: Tvector) -> std.pointer_sized = {
+			Elem : type = std.types.element(Tvector)
+			Twin : type = unsigned_twin(Elem)
+			lanes_c : std.pointer_sized = std.types.vector_lane_count(Tvector)
+			ebits_c : std.pointer_sized = std.types.size_bits(Elem)
+			zero_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			sh_c : std.pointer_sized = std.subtract(ebits_c, one_c)
+			sh_t : Twin = resize(sh_c)
+			lanes : std.pointer_sized = std.comptime_to_runtime(lanes_c)
+			zero : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : std.pointer_sized = std.comptime_to_runtime(one_c)
+			sh : Twin = std.comptime_to_runtime(sh_t)
+			VecPtr : type = std.types.pointer(Tvector)
+			TwinPtr : type = std.types.pointer(Twin)
+			buf : VecPtr = std.stack.allocate(Tvector)
+			_ : Tvector = std.pointers.store(buf, vector)
+			lanes_p : TwinPtr = std.reinterpret_bits(buf)
+			ctr : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+			acc : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(ctr, zero)
+			_ : std.pointer_sized = std.pointers.store(acc, zero)
+			cond : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				m : std.u1 = std.integer.is_less(i, lanes)
+				_ : _ = std.block_result(m)
+			}
+			body : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				p : TwinPtr = std.pointers.element_pointer(lanes_p, i)
+				w : Twin = std.pointers.load(p)
+				bit_t : Twin = std.shift_right(w, sh)
+				bit_p : std.pointer_sized = resize(bit_t)
+				bit_s : std.pointer_sized = std.shift_left(bit_p, i)
+				cur : std.pointer_sized = std.pointers.load(acc)
+				upd : std.pointer_sized = std.bitwise_or(cur, bit_s)
+				_ : std.pointer_sized = std.pointers.store(acc, upd)
+				n : std.pointer_sized = std.integer.add(i, one)
+				_ : std.pointer_sized = std.pointers.store(ctr, n)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, body)
+			out : std.pointer_sized = std.pointers.load(acc)
+			_ : _ = std.return(out)
+		}
+		lane_bitmask_symbol : std.c_string = "std.vector.lane_bitmask"
+		_ : _ = std.functions.set_symbol_name(lane_bitmask, lane_bitmask_symbol)
+
+		// Always-comptime operation selector tags so `C-Specialize` + `C-Splice` emit only the active lane op (`WF-ToRuntime`, `C-Splice`).
+		op_code : type = std.types.distinct_copy(std.pointer_sized)
+		_ : type = std.types.always_comptime(op_code)
+		op_flag : type = std.types.distinct_copy(std.u1)
+		_ : type = std.types.always_comptime(op_flag)
+
+		// Shared lane-wise binary arithmetic/bitwise loop (`op`: 0=and, 1=or, 2=xor, 3=add, 4=sub, 5=mul, 6=div, 7=max, 8=min).
+		lane_binary_loop : (Tvector: deduced type, op: op_code, left: Tvector, right: Tvector) -> Tvector = {
+			Elem : type = std.types.element(Tvector)
+			Twin : type = unsigned_twin(Elem)
+			lanes_c : std.pointer_sized = std.types.vector_lane_count(Tvector)
+			lanes : std.pointer_sized = std.comptime_to_runtime(lanes_c)
+			zero_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			op0 : op_code = 0
+			op1 : op_code = 1
+			op3 : op_code = 3
+			op4 : op_code = 4
+			op5 : op_code = 5
+			op6 : op_code = 6
+			op7 : op_code = 7
+			zero : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : std.pointer_sized = std.comptime_to_runtime(one_c)
+			VecPtr : type = std.types.pointer(Tvector)
+			ElemPtr : type = std.types.pointer(Elem)
+			TwinPtr : type = std.types.pointer(Twin)
+			lv : VecPtr = std.stack.allocate(Tvector)
+			rv : VecPtr = std.stack.allocate(Tvector)
+			ov : VecPtr = std.stack.allocate(Tvector)
+			_ : Tvector = std.pointers.store(lv, left)
+			_ : Tvector = std.pointers.store(rv, right)
+			le : ElemPtr = std.reinterpret_bits(lv)
+			re : ElemPtr = std.reinterpret_bits(rv)
+			oe : ElemPtr = std.reinterpret_bits(ov)
+			lt : TwinPtr = std.reinterpret_bits(lv)
+			rt : TwinPtr = std.reinterpret_bits(rv)
+			ot : TwinPtr = std.reinterpret_bits(ov)
+			ctr : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(ctr, zero)
+			is_bw : std.u1 = std.integer.is_less(op, op3)
+			is0 : std.u1 = std.integer.is_equal(op, op0)
+			is1 : std.u1 = std.integer.is_equal(op, op1)
+			is3 : std.u1 = std.integer.is_equal(op, op3)
+			is4 : std.u1 = std.integer.is_equal(op, op4)
+			is5 : std.u1 = std.integer.is_equal(op, op5)
+			is6 : std.u1 = std.integer.is_equal(op, op6)
+			is7 : std.u1 = std.integer.is_equal(op, op7)
+			cond : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				m : std.u1 = std.integer.is_less(i, lanes)
+				_ : _ = std.block_result(m)
+			}
+			body : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				bw_blk : block = {
+					pl : TwinPtr = std.pointers.element_pointer(lt, i)
+					pr : TwinPtr = std.pointers.element_pointer(rt, i)
+					po : TwinPtr = std.pointers.element_pointer(ot, i)
+					a : Twin = std.pointers.load(pl)
+					b : Twin = std.pointers.load(pr)
+					b_and : block = { r : Twin = std.bitwise_and(a, b) ; _ : _ = std.block_result(r) ; }
+					b_ox : block = {
+						b_or : block = { r : Twin = std.bitwise_or(a, b) ; _ : _ = std.block_result(r) ; }
+						b_xor : block = { r : Twin = std.bitwise_xor(a, b) ; _ : _ = std.block_result(r) ; }
+						r : Twin = std.if(is1, b_or, b_xor)
+						_ : _ = std.block_result(r)
+					}
+					res : Twin = std.if(is0, b_and, b_ox)
+					_ : Twin = std.pointers.store(po, res)
+					_ : _ = std.block_result(std.nothing)
+				}
+				ar_blk : block = {
+					pl : ElemPtr = std.pointers.element_pointer(le, i)
+					pr : ElemPtr = std.pointers.element_pointer(re, i)
+					po : ElemPtr = std.pointers.element_pointer(oe, i)
+					a : Elem = std.pointers.load(pl)
+					b : Elem = std.pointers.load(pr)
+					b_add : block = { r : Elem = std.add(a, b) ; _ : _ = std.block_result(r) ; }
+					b_sub : block = { r : Elem = std.subtract(a, b) ; _ : _ = std.block_result(r) ; }
+					b_mul : block = { r : Elem = std.multiply(a, b) ; _ : _ = std.block_result(r) ; }
+					b_div : block = {
+						is_f : std.u1 = std.numbers.is_float(Elem)
+						f_div : block = { r : Elem = std.float.divide(a, b) ; _ : _ = std.block_result(r) ; }
+						i_div : block = {
+							ze_c : Elem = resize(zero_c)
+							ze : Elem = std.comptime_to_runtime(ze_c)
+							dz : std.u1 = std.integer.is_equal(b, ze)
+							ret_z : block = { _ : _ = std.block_result(ze) ; }
+							nz : block = {
+								ovf : std.u1 = std.would_overflow.divide(a, b)
+								ret_a : block = { _ : _ = std.block_result(a) ; }
+								do_d : block = { q : Elem = std.integer.divide(a, b) ; _ : _ = std.block_result(q) ; }
+								r : Elem = std.if(ovf, ret_a, do_d)
+								_ : _ = std.block_result(r)
+							}
+							r : Elem = std.if(dz, ret_z, nz)
+							_ : _ = std.block_result(r)
+						}
+						r : Elem = std.if(is_f, f_div, i_div)
+						_ : _ = std.block_result(r)
+					}
+					b_max : block = { r : Elem = std.max(a, b) ; _ : _ = std.block_result(r) ; }
+					b_min : block = { r : Elem = std.min(a, b) ; _ : _ = std.block_result(r) ; }
+					c7 : block = { r : Elem = std.if(is7, b_max, b_min) ; _ : _ = std.block_result(r) ; }
+					c6 : block = { r : Elem = std.if(is6, b_div, c7) ; _ : _ = std.block_result(r) ; }
+					c5 : block = { r : Elem = std.if(is5, b_mul, c6) ; _ : _ = std.block_result(r) ; }
+					c4 : block = { r : Elem = std.if(is4, b_sub, c5) ; _ : _ = std.block_result(r) ; }
+					res : Elem = std.if(is3, b_add, c4)
+					_ : Elem = std.pointers.store(po, res)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_bw, bw_blk, ar_blk)
+				n : std.pointer_sized = std.integer.add(i, one)
+				_ : std.pointer_sized = std.pointers.store(ctr, n)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, body)
+			out : Tvector = std.pointers.load(ov)
+			_ : _ = std.return(out)
+		}
+
+		bitwise_and : binary_t = { op : op_code = 0 ; out : Tvector = lane_binary_loop(op, left, right) ; _ : _ = std.return(out) ; }
+		bitwise_and_symbol : std.c_string = "std.vector.bitwise_and"
+		_ : _ = std.functions.set_symbol_name(bitwise_and, bitwise_and_symbol)
+
+		bitwise_or : binary_t = { op : op_code = 1 ; out : Tvector = lane_binary_loop(op, left, right) ; _ : _ = std.return(out) ; }
+		bitwise_or_symbol : std.c_string = "std.vector.bitwise_or"
+		_ : _ = std.functions.set_symbol_name(bitwise_or, bitwise_or_symbol)
+
+		bitwise_xor : binary_t = { op : op_code = 2 ; out : Tvector = lane_binary_loop(op, left, right) ; _ : _ = std.return(out) ; }
+		bitwise_xor_symbol : std.c_string = "std.vector.bitwise_xor"
+		_ : _ = std.functions.set_symbol_name(bitwise_xor, bitwise_xor_symbol)
+
+		select_bits : (Tvector: deduced type, mask: Tvector, when_true: Tvector, when_false: Tvector) -> Tvector = {
+			a : Tvector = std.vector.bitwise_and(mask, when_true)
+			b : Tvector = std.vector.bitwise_and(mask, when_false)
+			c : Tvector = std.vector.bitwise_xor(b, when_false)
+			out : Tvector = std.vector.bitwise_or(a, c)
+			_ : _ = std.return(out)
+		}
+		select_bits_symbol : std.c_string = "std.vector.select_bits"
+		_ : _ = std.functions.set_symbol_name(select_bits, select_bits_symbol)
+
+		add : binary_t = { op : op_code = 3 ; out : Tvector = lane_binary_loop(op, left, right) ; _ : _ = std.return(out) ; }
+		add_symbol : std.c_string = "std.vector.add"
+		_ : _ = std.functions.set_symbol_name(add, add_symbol)
+
+		subtract : binary_t = { op : op_code = 4 ; out : Tvector = lane_binary_loop(op, left, right) ; _ : _ = std.return(out) ; }
+		subtract_symbol : std.c_string = "std.vector.subtract"
+		_ : _ = std.functions.set_symbol_name(subtract, subtract_symbol)
+
+		multiply : binary_t = { op : op_code = 5 ; out : Tvector = lane_binary_loop(op, left, right) ; _ : _ = std.return(out) ; }
+		multiply_symbol : std.c_string = "std.vector.multiply"
+		_ : _ = std.functions.set_symbol_name(multiply, multiply_symbol)
+
+		divide : binary_t = { op : op_code = 6 ; out : Tvector = lane_binary_loop(op, left, right) ; _ : _ = std.return(out) ; }
+		divide_symbol : std.c_string = "std.vector.divide"
+		_ : _ = std.functions.set_symbol_name(divide, divide_symbol)
+
+		maximum : binary_t = { op : op_code = 7 ; out : Tvector = lane_binary_loop(op, left, right) ; _ : _ = std.return(out) ; }
+		maximum_symbol : std.c_string = "std.vector.maximum"
+		_ : _ = std.functions.set_symbol_name(maximum, maximum_symbol)
+
+		minimum : binary_t = { op : op_code = 8 ; out : Tvector = lane_binary_loop(op, left, right) ; _ : _ = std.return(out) ; }
+		minimum_symbol : std.c_string = "std.vector.minimum"
+		_ : _ = std.functions.set_symbol_name(minimum, minimum_symbol)
+
+		fused_multiply_add : (Tvector: deduced type, accumulator: Tvector, left: Tvector, right: Tvector) -> Tvector = {
+			prod : Tvector = std.vector.multiply(left, right)
+			out : Tvector = std.vector.add(prod, accumulator)
+			_ : _ = std.return(out)
+		}
+		fused_multiply_add_symbol : std.c_string = "std.vector.fused_multiply_add"
+		_ : _ = std.functions.set_symbol_name(fused_multiply_add, fused_multiply_add_symbol)
+
+		square_root : unary_t = {
+			Elem : type = std.types.element(Tvector)
+			lanes_c : std.pointer_sized = std.types.vector_lane_count(Tvector)
+			lanes : std.pointer_sized = std.comptime_to_runtime(lanes_c)
+			zero_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : std.pointer_sized = std.comptime_to_runtime(one_c)
+			VecPtr : type = std.types.pointer(Tvector)
+			ElemPtr : type = std.types.pointer(Elem)
+			iv : VecPtr = std.stack.allocate(Tvector)
+			ov : VecPtr = std.stack.allocate(Tvector)
+			_ : Tvector = std.pointers.store(iv, value)
+			ie : ElemPtr = std.reinterpret_bits(iv)
+			oe : ElemPtr = std.reinterpret_bits(ov)
+			ctr : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(ctr, zero)
+			cond : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				m : std.u1 = std.integer.is_less(i, lanes)
+				_ : _ = std.block_result(m)
+			}
+			body : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				pi : ElemPtr = std.pointers.element_pointer(ie, i)
+				po : ElemPtr = std.pointers.element_pointer(oe, i)
+				v : Elem = std.pointers.load(pi)
+				r : Elem = std.square_root(v)
+				_ : Elem = std.pointers.store(po, r)
+				n : std.pointer_sized = std.integer.add(i, one)
+				_ : std.pointer_sized = std.pointers.store(ctr, n)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, body)
+			out : Tvector = std.pointers.load(ov)
+			_ : _ = std.return(out)
+		}
+		square_root_symbol : std.c_string = "std.vector.square_root"
+		_ : _ = std.functions.set_symbol_name(square_root, square_root_symbol)
+
+		// Shared shift loop (`is_right`: 0=left, 1=right).
+		lane_shift_loop : (Tvector: deduced type, is_right: op_flag, value: Tvector, shift_amount: std.pointer_sized) -> Tvector = {
+			Elem : type = std.types.element(Tvector)
+			lanes_c : std.pointer_sized = std.types.vector_lane_count(Tvector)
+			ebits_c : std.pointer_sized = std.types.size_bits(Elem)
+			zero_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			flag1 : op_flag = 1
+			is_r : std.u1 = std.integer.is_equal(is_right, flag1)
+			mask_c : std.pointer_sized = std.subtract(ebits_c, one_c)
+			lanes : std.pointer_sized = std.comptime_to_runtime(lanes_c)
+			zero : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : std.pointer_sized = std.comptime_to_runtime(one_c)
+			mask : std.pointer_sized = std.comptime_to_runtime(mask_c)
+			amt_p : std.pointer_sized = std.bitwise_and(shift_amount, mask)
+			amt : Elem = resize(amt_p)
+			VecPtr : type = std.types.pointer(Tvector)
+			ElemPtr : type = std.types.pointer(Elem)
+			iv : VecPtr = std.stack.allocate(Tvector)
+			ov : VecPtr = std.stack.allocate(Tvector)
+			_ : Tvector = std.pointers.store(iv, value)
+			ie : ElemPtr = std.reinterpret_bits(iv)
+			oe : ElemPtr = std.reinterpret_bits(ov)
+			ctr : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(ctr, zero)
+			cond : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				m : std.u1 = std.integer.is_less(i, lanes)
+				_ : _ = std.block_result(m)
+			}
+			body : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				pi : ElemPtr = std.pointers.element_pointer(ie, i)
+				po : ElemPtr = std.pointers.element_pointer(oe, i)
+				v : Elem = std.pointers.load(pi)
+				sh_r : block = { r : Elem = std.shift_right(v, amt) ; _ : _ = std.block_result(r) ; }
+				sh_l : block = { r : Elem = std.shift_left(v, amt) ; _ : _ = std.block_result(r) ; }
+				res : Elem = std.if(is_r, sh_r, sh_l)
+				_ : Elem = std.pointers.store(po, res)
+				n : std.pointer_sized = std.integer.add(i, one)
+				_ : std.pointer_sized = std.pointers.store(ctr, n)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, body)
+			out : Tvector = std.pointers.load(ov)
+			_ : _ = std.return(out)
+		}
+
+		shift_left : shift_t = { u0 : op_flag = 0 ; out : Tvector = lane_shift_loop(u0, value, shift_amount) ; _ : _ = std.return(out) ; }
+		shift_left_symbol : std.c_string = "std.vector.shift_left"
+		_ : _ = std.functions.set_symbol_name(shift_left, shift_left_symbol)
+
+		shift_right : shift_t = { u1 : op_flag = 1 ; out : Tvector = lane_shift_loop(u1, value, shift_amount) ; _ : _ = std.return(out) ; }
+		shift_right_symbol : std.c_string = "std.vector.shift_right"
+		_ : _ = std.functions.set_symbol_name(shift_right, shift_right_symbol)
+
+		// Shared lane-wise comparison & binary overflow mask loop (`op`: 0=eq, 1=lt, 2=ovf_add, 3=ovf_sub, 4=ovf_mul).
+		lane_compare_loop : (Tmask: deduced type, Tvector: deduced type, op: op_code, left: Tvector, right: Tvector) -> Tmask = {
+			Elem : type = std.types.element(Tvector)
+			MElem : type = std.types.element(Tmask)
+			lanes_c : std.pointer_sized = std.types.vector_lane_count(Tvector)
+			lanes : std.pointer_sized = std.comptime_to_runtime(lanes_c)
+			zero_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			op0 : op_code = 0
+			op1 : op_code = 1
+			op2 : op_code = 2
+			op3 : op_code = 3
+			zero : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : std.pointer_sized = std.comptime_to_runtime(one_c)
+			VecPtr : type = std.types.pointer(Tvector)
+			MaskPtr : type = std.types.pointer(Tmask)
+			ElemPtr : type = std.types.pointer(Elem)
+			MElemPtr : type = std.types.pointer(MElem)
+			lv : VecPtr = std.stack.allocate(Tvector)
+			rv : VecPtr = std.stack.allocate(Tvector)
+			mv : MaskPtr = std.stack.allocate(Tmask)
+			_ : Tvector = std.pointers.store(lv, left)
+			_ : Tvector = std.pointers.store(rv, right)
+			le : ElemPtr = std.reinterpret_bits(lv)
+			re : ElemPtr = std.reinterpret_bits(rv)
+			me : MElemPtr = std.reinterpret_bits(mv)
+			ctr : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(ctr, zero)
+			is0 : std.u1 = std.integer.is_equal(op, op0)
+			is1 : std.u1 = std.integer.is_equal(op, op1)
+			is2 : std.u1 = std.integer.is_equal(op, op2)
+			is3 : std.u1 = std.integer.is_equal(op, op3)
+			cond : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				m : std.u1 = std.integer.is_less(i, lanes)
+				_ : _ = std.block_result(m)
+			}
+			body : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				pl : ElemPtr = std.pointers.element_pointer(le, i)
+				pr : ElemPtr = std.pointers.element_pointer(re, i)
+				pm : MElemPtr = std.pointers.element_pointer(me, i)
+				a : Elem = std.pointers.load(pl)
+				b : Elem = std.pointers.load(pr)
+				b0 : block = { r : std.u1 = std.is_equal(a, b) ; _ : _ = std.block_result(r) ; }
+				b1 : block = { r : std.u1 = std.is_less(a, b) ; _ : _ = std.block_result(r) ; }
+				b2 : block = { r : std.u1 = std.would_overflow.add(a, b) ; _ : _ = std.block_result(r) ; }
+				b3 : block = { r : std.u1 = std.would_overflow.subtract(a, b) ; _ : _ = std.block_result(r) ; }
+				b4 : block = { r : std.u1 = std.would_overflow.multiply(a, b) ; _ : _ = std.block_result(r) ; }
+				c3 : block = { r : std.u1 = std.if(is3, b3, b4) ; _ : _ = std.block_result(r) ; }
+				c2 : block = { r : std.u1 = std.if(is2, b2, c3) ; _ : _ = std.block_result(r) ; }
+				c1 : block = { r : std.u1 = std.if(is1, b1, c2) ; _ : _ = std.block_result(r) ; }
+				pred : std.u1 = std.if(is0, b0, c1)
+				ml : MElem = mask_lane(pred)
+				_ : MElem = std.pointers.store(pm, ml)
+				n : std.pointer_sized = std.integer.add(i, one)
+				_ : std.pointer_sized = std.pointers.store(ctr, n)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, body)
+			out : Tmask = std.pointers.load(mv)
+			_ : _ = std.return(out)
+		}
+
+		is_equal : compare_t = { op : op_code = 0 ; out : Tmask = lane_compare_loop(op, left, right) ; _ : _ = std.return(out) ; }
+		is_equal_symbol : std.c_string = "std.vector.is_equal"
+		_ : _ = std.functions.set_symbol_name(is_equal, is_equal_symbol)
+
+		is_less : compare_t = { op : op_code = 1 ; out : Tmask = lane_compare_loop(op, left, right) ; _ : _ = std.return(out) ; }
+		is_less_symbol : std.c_string = "std.vector.is_less"
+		_ : _ = std.functions.set_symbol_name(is_less, is_less_symbol)
+
+		add_would_overflow : compare_t = { op : op_code = 2 ; out : Tmask = lane_compare_loop(op, left, right) ; _ : _ = std.return(out) ; }
+		add_would_overflow_symbol : std.c_string = "std.vector.add_would_overflow"
+		_ : _ = std.functions.set_symbol_name(add_would_overflow, add_would_overflow_symbol)
+
+		subtract_would_overflow : compare_t = { op : op_code = 3 ; out : Tmask = lane_compare_loop(op, left, right) ; _ : _ = std.return(out) ; }
+		subtract_would_overflow_symbol : std.c_string = "std.vector.subtract_would_overflow"
+		_ : _ = std.functions.set_symbol_name(subtract_would_overflow, subtract_would_overflow_symbol)
+
+		multiply_would_overflow : compare_t = { op : op_code = 4 ; out : Tmask = lane_compare_loop(op, left, right) ; _ : _ = std.return(out) ; }
+		multiply_would_overflow_symbol : std.c_string = "std.vector.multiply_would_overflow"
+		_ : _ = std.functions.set_symbol_name(multiply_would_overflow, multiply_would_overflow_symbol)
+
+		shift_left_would_overflow : (Tmask: deduced type, Tvector: deduced type, value: Tvector, shift_amount: std.pointer_sized) -> Tmask = {
+			Elem : type = std.types.element(Tvector)
+			MElem : type = std.types.element(Tmask)
+			lanes_c : std.pointer_sized = std.types.vector_lane_count(Tvector)
+			ebits_c : std.pointer_sized = std.types.size_bits(Elem)
+			zero_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			ze_c : Elem = resize(zero_c)
+			lanes : std.pointer_sized = std.comptime_to_runtime(lanes_c)
+			ebits : std.pointer_sized = std.comptime_to_runtime(ebits_c)
+			zero : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : std.pointer_sized = std.comptime_to_runtime(one_c)
+			ze : Elem = std.comptime_to_runtime(ze_c)
+			wide_sh : std.u1 = std.integer.is_greater_equal(shift_amount, ebits)
+			amt : Elem = resize(shift_amount)
+			VecPtr : type = std.types.pointer(Tvector)
+			MaskPtr : type = std.types.pointer(Tmask)
+			ElemPtr : type = std.types.pointer(Elem)
+			MElemPtr : type = std.types.pointer(MElem)
+			iv : VecPtr = std.stack.allocate(Tvector)
+			mv : MaskPtr = std.stack.allocate(Tmask)
+			_ : Tvector = std.pointers.store(iv, value)
+			ie : ElemPtr = std.reinterpret_bits(iv)
+			me : MElemPtr = std.reinterpret_bits(mv)
+			ctr : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(ctr, zero)
+			cond : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				m : std.u1 = std.integer.is_less(i, lanes)
+				_ : _ = std.block_result(m)
+			}
+			body : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				pi : ElemPtr = std.pointers.element_pointer(ie, i)
+				pm : MElemPtr = std.pointers.element_pointer(me, i)
+				v : Elem = std.pointers.load(pi)
+				w_blk : block = { r : std.u1 = std.integer.is_not_equal(v, ze) ; _ : _ = std.block_result(r) ; }
+				n_blk : block = { r : std.u1 = std.would_overflow.shift_left(v, amt) ; _ : _ = std.block_result(r) ; }
+				pred : std.u1 = std.if(wide_sh, w_blk, n_blk)
+				ml : MElem = mask_lane(pred)
+				_ : MElem = std.pointers.store(pm, ml)
+				n : std.pointer_sized = std.integer.add(i, one)
+				_ : std.pointer_sized = std.pointers.store(ctr, n)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, body)
+			out : Tmask = std.pointers.load(mv)
+			_ : _ = std.return(out)
+		}
+		shift_left_would_overflow_symbol : std.c_string = "std.vector.shift_left_would_overflow"
+		_ : _ = std.functions.set_symbol_name(shift_left_would_overflow, shift_left_would_overflow_symbol)
+
+		convert_lanes : convert_unary_t = {
+			InElem : type = std.types.element(Tinput)
+			OutElem : type = std.types.element(Toutput)
+			lanes_c : std.pointer_sized = std.types.vector_lane_count(Toutput)
+			lanes : std.pointer_sized = std.comptime_to_runtime(lanes_c)
+			zero_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : std.pointer_sized = std.comptime_to_runtime(one_c)
+			InVecPtr : type = std.types.pointer(Tinput)
+			OutVecPtr : type = std.types.pointer(Toutput)
+			InElemPtr : type = std.types.pointer(InElem)
+			OutElemPtr : type = std.types.pointer(OutElem)
+			iv : InVecPtr = std.stack.allocate(Tinput)
+			ov : OutVecPtr = std.stack.allocate(Toutput)
+			_ : Tinput = std.pointers.store(iv, value)
+			ie : InElemPtr = std.reinterpret_bits(iv)
+			oe : OutElemPtr = std.reinterpret_bits(ov)
+			ctr : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(ctr, zero)
+			cond : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				m : std.u1 = std.integer.is_less(i, lanes)
+				_ : _ = std.block_result(m)
+			}
+			body : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				pi : InElemPtr = std.pointers.element_pointer(ie, i)
+				po : OutElemPtr = std.pointers.element_pointer(oe, i)
+				v : InElem = std.pointers.load(pi)
+				r : OutElem = convert_lane(v)
+				_ : OutElem = std.pointers.store(po, r)
+				n : std.pointer_sized = std.integer.add(i, one)
+				_ : std.pointer_sized = std.pointers.store(ctr, n)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, body)
+			out : Toutput = std.pointers.load(ov)
+			_ : _ = std.return(out)
+		}
+		convert_lanes_symbol : std.c_string = "std.vector.convert_lanes"
+		_ : _ = std.functions.set_symbol_name(convert_lanes, convert_lanes_symbol)
+
+		promote_lanes : convert_unary_t = {
+			out : Toutput = convert_lanes(value)
+			_ : _ = std.return(out)
+		}
+		promote_lanes_symbol : std.c_string = "std.vector.promote_lanes"
+		_ : _ = std.functions.set_symbol_name(promote_lanes, promote_lanes_symbol)
+
+		pack_lanes : convert_binary_t = {
+			InElem : type = std.types.element(Tinput)
+			OutElem : type = std.types.element(Toutput)
+			in_lanes_c : std.pointer_sized = std.types.vector_lane_count(Tinput)
+			in_lanes : std.pointer_sized = std.comptime_to_runtime(in_lanes_c)
+			zero_c : std.pointer_sized = 0
+			one_c : std.pointer_sized = 1
+			zero : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : std.pointer_sized = std.comptime_to_runtime(one_c)
+			InVecPtr : type = std.types.pointer(Tinput)
+			OutVecPtr : type = std.types.pointer(Toutput)
+			InElemPtr : type = std.types.pointer(InElem)
+			OutElemPtr : type = std.types.pointer(OutElem)
+			lv : InVecPtr = std.stack.allocate(Tinput)
+			hv : InVecPtr = std.stack.allocate(Tinput)
+			ov : OutVecPtr = std.stack.allocate(Toutput)
+			_ : Tinput = std.pointers.store(lv, low)
+			_ : Tinput = std.pointers.store(hv, high)
+			le : InElemPtr = std.reinterpret_bits(lv)
+			he : InElemPtr = std.reinterpret_bits(hv)
+			oe : OutElemPtr = std.reinterpret_bits(ov)
+			ctr : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(ctr, zero)
+			cond : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				m : std.u1 = std.integer.is_less(i, in_lanes)
+				_ : _ = std.block_result(m)
+			}
+			body : block = {
+				i : std.pointer_sized = std.pointers.load(ctr)
+				hi_i : std.pointer_sized = std.integer.add(i, in_lanes)
+				pl : InElemPtr = std.pointers.element_pointer(le, i)
+				ph : InElemPtr = std.pointers.element_pointer(he, i)
+				pol : OutElemPtr = std.pointers.element_pointer(oe, i)
+				poh : OutElemPtr = std.pointers.element_pointer(oe, hi_i)
+				vl : InElem = std.pointers.load(pl)
+				vh : InElem = std.pointers.load(ph)
+				rl : OutElem = convert_lane(vl)
+				rh : OutElem = convert_lane(vh)
+				_ : OutElem = std.pointers.store(pol, rl)
+				_ : OutElem = std.pointers.store(poh, rh)
+				n : std.pointer_sized = std.integer.add(i, one)
+				_ : std.pointer_sized = std.pointers.store(ctr, n)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, body)
+			out : Toutput = std.pointers.load(ov)
+			_ : _ = std.return(out)
+		}
+		pack_lanes_symbol : std.c_string = "std.vector.pack_lanes"
+		_ : _ = std.functions.set_symbol_name(pack_lanes, pack_lanes_symbol)
+	}
 }

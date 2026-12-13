@@ -27,6 +27,7 @@ static import doir.core.regalloc;
 static import doir.core.std.memory;
 static import doir.core.std.numbers;
 static import doir.core.std.os;
+static import doir.core.std.vector;
 static import doir.core.strings;
 static import doir.core.types;
 static import ecrs.context;
@@ -41,6 +42,8 @@ static import mizu.ffi.libffi;
 static import mizu.ffi.trampoline;
 static import mizu.instructions.core;
 static import mizu.instructions.unsafe;
+static import mizu.instructions.vector.floating;
+static import mizu.instructions.vector.integer;
 static import mizu.lookup;
 static import mizu.opcode;
 
@@ -84,6 +87,42 @@ enum PrimitiveKind : ubyte {
 	isNotANumber, /// IEEE-754 NaN check (`std.is_not_a_number`).
 	loadFieldBits, /// Bit-level or byte-aligned field load (`pointers.load_field`).
 	storeFieldBits, /// Bit-level or byte-aligned field store (`pointers.store_field`).
+}
+
+/// Category of one `doirVectorOp` descriptor stored in `MizuRuntime.vectorSpecs` (`SIMD-Vector`).
+enum VectorOpKind : ubyte {
+	splat, /// Broadcasts `scratchA` into every lane (`std.vector.splat`).
+	extractLane, /// Reads lane `scratchB` from `vScratchA` into scalar `out_` (`std.vector.extract_lane`).
+	insertLane, /// Writes `scratchA` into lane `scratchB` of `vScratchA` (`std.vector.insert_lane`).
+	shuffleBytes, /// Single-table byte permute of `vScratchA` by `vScratchB` (`std.vector.shuffle_bytes`).
+	laneBitmask, /// Extracts one sign/MSB bit per active lane into scalar `out_` (`std.vector.lane_bitmask`).
+	bitwise, /// Bitwise AND/OR/XOR over `vScratchA` and `vScratchB`.
+	selectBits, /// Bitwise select `(vScratchB & vScratchA) | (vScratchC & ~vScratchA)`.
+	binary, /// Lane-wise arithmetic or extremum over `vScratchA` and `vScratchB`.
+	fusedMultiplyAdd, /// Lane-wise IEEE FMA `vScratchA * vScratchB + vScratchC`.
+	squareRoot, /// Lane-wise IEEE square root of `vScratchA`.
+	shift, /// Lane-wise left or right shift of `vScratchA` by scalar `scratchA`.
+	compare, /// Lane-wise equality or less-than comparison of `vScratchA` and `vScratchB`.
+	overflow, /// Lane-wise integer overflow predicate over `vScratchA` and `vScratchB` or scalar `scratchA`.
+	convertLanes, /// Same-lane-count numeric conversion from `vScratchA`.
+	promoteLanes, /// Widening numeric conversion from `vScratchA` (`1:1` or `2:1` low half).
+	packLanes, /// Narrowing numeric conversion packing `vScratchA` (low) and `vScratchB` (high).
+	pointerLoadBytes, /// Exact-width runtime load of `descriptor.byteSize` bytes from address `scratchA`.
+	pointerStoreBytes, /// Exact-width runtime store of `descriptor.byteSize` bytes from `vScratchA` to address `scratchA`.
+	stackLoadBytes, /// Exact-width runtime load of `descriptor.byteSize` bytes from `stackPointer + scratchA`.
+	stackStoreBytes, /// Exact-width runtime store of `descriptor.byteSize` bytes from `vScratchA` to `stackPointer + scratchA`.
+	comptimePointerLoad, /// Checked `ComptimeMemory` load of `descriptor.byteSize` bytes from address `scratchA`.
+	comptimePointerStore, /// Checked `ComptimeMemory` store of `descriptor.byteSize` bytes from `vScratchA` to address `scratchA`.
+	comptimeStackLoad, /// Checked `ComptimeMemory` stack load of `descriptor.byteSize` bytes at offset `scratchA`.
+	comptimeStackStore, /// Checked `ComptimeMemory` stack store of `descriptor.byteSize` bytes from `vScratchA` at offset `scratchA`.
+}
+
+/// Immutable side-table descriptor executed by `doirVectorOp` (`SIMD-Vector`).
+struct VectorSpec {
+	doir.core.std.vector.VectorDescriptor sourceDescriptor; /// Primary (or source) vector layout and element descriptor.
+	doir.core.std.vector.VectorDescriptor targetDescriptor; /// Destination vector layout for conversions, promotions, and packs.
+	VectorOpKind kind = VectorOpKind.splat; /// Kind of vector operation.
+	ubyte subOperation = 0; /// Enum-encoded sub-operation (`VectorBitwiseOp`, `VectorBinaryOp`, `VectorShiftDirection`, `VectorCompareOp`, or `VectorOverflowOp`).
 }
 
 /// Immutable side-table descriptor executed by `doirPrimitive`.
@@ -176,6 +215,7 @@ struct MizuFunction {
 struct MizuRuntime {
 	fp.dynarray.DynamicArray!(mizu.opcode.Opcode*) slots; /// Mutable slot table mapping function slot indices to entry `Opcode*` (null if lazy).
 	fp.dynarray.DynamicArray!PrimitiveSpec primitives; /// Primitive operation descriptors referenced by `doirPrimitive`.
+	fp.dynarray.DynamicArray!VectorSpec vectorSpecs; /// SIMD vector operation descriptors referenced by `doirVectorOp`.
 	fp.dynarray.DynamicArray!HookSpec hooks; /// Host hook and `std.os` descriptors referenced by `doirHostHook`.
 	fp.dynarray.DynamicArray!(ExternalCallSpec*) externalCalls; /// Owned heap descriptors for embedder-registered external C calls (stable addresses for `ffi_cif`).
 	fp.dynarray.DynamicArray!MemSpec memSpecs; /// Checked comptime memory descriptors referenced by `doirComptimeMem`.
@@ -230,6 +270,7 @@ void free(ref MizuFunction compiled) {
 void free(ref MizuRuntime runtime) @trusted {
 	fp.dynarray.free(runtime.slots);
 	fp.dynarray.free(runtime.primitives);
+	fp.dynarray.free(runtime.vectorSpecs);
 	fp.dynarray.free(runtime.hooks);
 	foreach (spec; fp.dynarray.slice(runtime.externalCalls))
 		if (spec !is null) cast(void) fp.pointer.allocator(spec, 0);
@@ -264,6 +305,14 @@ private enum mizu.opcode.Register scratchA = mizu.opcode.Registers.t(16);
 private enum mizu.opcode.Register scratchB = mizu.opcode.Registers.t(17);
 private enum mizu.opcode.Register scratchC = mizu.opcode.Registers.t(18);
 private enum mizu.opcode.Register runtimeReg = mizu.opcode.Registers.t(19);
+private enum mizu.opcode.Register vScratchA = mizu.opcode.Registers.v(28);
+private enum mizu.opcode.Register vScratchB = mizu.opcode.Registers.v(29);
+private enum mizu.opcode.Register vScratchC = mizu.opcode.Registers.v(30);
+private enum mizu.opcode.Register vScratchD = mizu.opcode.Registers.v(31);
+
+private bool isVectorReg(mizu.opcode.Register reg) {
+	return reg >= mizu.opcode.vectorRegisterFirst;
+}
 
 private doir.core.jit.TrapCode trapForMemoryFault(doir.core.std.memory.MemoryFault fault) {
 	return fault == doir.core.std.memory.MemoryFault.outOfMemory ? doir.core.jit.TrapCode.outOfMemory : doir.core.jit.TrapCode.memoryFault;
@@ -436,6 +485,28 @@ extern(C) void* doirPrimitive(mizu.opcode.Opcode* programCounter, ulong* registe
 	auto runtime = cast(MizuRuntime*) cast(size_t) registers[runtimeReg];
 	immutable index = opcodeImmediate(programCounter);
 	immutable trapped = !execDoirPrimitive(runtime, index, programCounter, registers, environment);
+	cast(void) trapped;
+	mixin(mizu.opcode.nextOrTrap);
+}
+
+/// Executes the `VectorSpec` indexed by `immediate` on vector/scalar scratch operands, writing the result to vector or scalar register `out_` (`SIMD-Vector`).
+///
+/// Params:
+///   programCounter = Current opcode pointer.
+///   registers = Mizu register file.
+///   environment = Mizu execution environment.
+///   stackPointer = Current Mizu stack pointer.
+///
+/// Returns: Whatever the halted or trapped VM returns.
+///
+/// Examples:
+/// ---
+/// assert(&doirVectorOp !is null);
+/// ---
+extern(C) void* doirVectorOp(mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment, ubyte* stackPointer) @trusted {
+	auto runtime = cast(MizuRuntime*) cast(size_t) registers[runtimeReg];
+	immutable index = opcodeImmediate(programCounter);
+	immutable trapped = !execDoirVectorOp(runtime, index, programCounter, registers, environment, stackPointer);
 	cast(void) trapped;
 	mixin(mizu.opcode.nextOrTrap);
 }
@@ -1131,6 +1202,183 @@ private doir.core.primitives.Answer runPrimitiveSpec(ref const PrimitiveSpec spe
 	}
 }
 
+private void copyVectorRegBytes(ulong* registers, mizu.opcode.Register reg, ref ubyte[doir.core.std.vector.maxVectorBytes] buffer, size_t byteSize) @trusted {
+	const raw = mizu.instructions.vector.integer.register!ubyte(registers, reg);
+	immutable copyLen = byteSize < 16 ? byteSize : 16;
+	buffer[] = 0;
+	foreach (i; 0 .. copyLen) buffer[i] = raw[i];
+}
+
+private void storeVectorRegBytes(ulong* registers, mizu.opcode.Register reg, const(ubyte)[] source, size_t byteSize) @trusted {
+	auto target = &mizu.instructions.vector.integer.register!ubyte(registers, reg);
+	(*target)[] = 0;
+	immutable copyLen = byteSize < 16 ? byteSize : 16;
+	foreach (i; 0 .. copyLen) (*target)[i] = source[i];
+}
+
+private pragma(inline, false) bool execDoirVectorOp(MizuRuntime* runtime, uint index, mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment, ubyte* stackPointer) @trusted {
+	if (runtime is null || index >= fp.dynarray.size(runtime.vectorSpecs)) {
+		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, "Mizu vector descriptor out of range");
+		return false;
+	}
+	immutable spec = runtime.vectorSpecs[index];
+	if (spec.kind >= VectorOpKind.pointerLoadBytes)
+		return runVectorMemoryOp(*runtime, spec, programCounter, registers, environment, stackPointer);
+	return runVectorComputeOp(*runtime, spec, programCounter, registers, environment);
+}
+
+private ubyte* resolveComptimeVectorAddress(ref MizuRuntime runtime, VectorOpKind kind, ulong rawAddress) @trusted {
+	if (runtime.comptimeMemory is null) return null;
+	if (kind == VectorOpKind.comptimeStackLoad || kind == VectorOpKind.comptimeStackStore) {
+		ubyte* top = doir.core.std.memory.stackTop(*runtime.comptimeMemory);
+		return top is null ? null : top + cast(size_t) rawAddress;
+	}
+	return cast(ubyte*) cast(size_t) rawAddress;
+}
+
+private bool runVectorMemoryOp(ref MizuRuntime runtime, ref const VectorSpec spec, mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment, ubyte* stackPointer) @trusted {
+	immutable size_t byteSize = cast(size_t) spec.sourceDescriptor.totalBytes;
+	ubyte[doir.core.std.vector.maxVectorBytes] buffer = 0;
+	switch (spec.kind) {
+		case VectorOpKind.pointerLoadBytes:
+			const ptr = cast(const(ubyte)*) cast(size_t) registers[scratchA];
+			foreach (i; 0 .. byteSize) buffer[i] = ptr[i];
+			storeVectorRegBytes(registers, programCounter.out_, buffer[], byteSize);
+			return true;
+		case VectorOpKind.pointerStoreBytes:
+			copyVectorRegBytes(registers, vScratchA, buffer, byteSize);
+			ubyte* destination = cast(ubyte*) cast(size_t) registers[scratchA];
+			foreach (i; 0 .. byteSize) destination[i] = buffer[i];
+			if (isVectorReg(programCounter.out_)) storeVectorRegBytes(registers, programCounter.out_, buffer[], byteSize);
+			return true;
+		case VectorOpKind.stackLoadBytes:
+			const ptr = stackPointer + cast(size_t) registers[scratchA];
+			foreach (i; 0 .. byteSize) buffer[i] = ptr[i];
+			storeVectorRegBytes(registers, programCounter.out_, buffer[], byteSize);
+			return true;
+		case VectorOpKind.stackStoreBytes:
+			copyVectorRegBytes(registers, vScratchA, buffer, byteSize);
+			ubyte* destination = stackPointer + cast(size_t) registers[scratchA];
+			foreach (i; 0 .. byteSize) destination[i] = buffer[i];
+			if (isVectorReg(programCounter.out_)) storeVectorRegBytes(registers, programCounter.out_, buffer[], byteSize);
+			return true;
+		case VectorOpKind.comptimePointerLoad, VectorOpKind.comptimeStackLoad:
+			const base = resolveComptimeVectorAddress(runtime, spec.kind, registers[scratchA]);
+			if (runtime.comptimeMemory is null || !doir.core.std.memory.checkedLoad(*runtime.comptimeMemory, base, buffer.ptr, byteSize))
+				return failVectorMemory(runtime, programCounter, environment);
+			storeVectorRegBytes(registers, programCounter.out_, buffer[], byteSize);
+			return true;
+		case VectorOpKind.comptimePointerStore, VectorOpKind.comptimeStackStore:
+			copyVectorRegBytes(registers, vScratchA, buffer, byteSize);
+			ubyte* base = resolveComptimeVectorAddress(runtime, spec.kind, registers[scratchA]);
+			if (runtime.comptimeMemory is null || !doir.core.std.memory.checkedStore(*runtime.comptimeMemory, base, buffer.ptr, byteSize))
+				return failVectorMemory(runtime, programCounter, environment);
+			if (isVectorReg(programCounter.out_)) storeVectorRegBytes(registers, programCounter.out_, buffer[], byteSize);
+			return true;
+		default:
+			return false;
+	}
+}
+
+private bool failVectorMemory(ref MizuRuntime runtime, mizu.opcode.Opcode* programCounter, mizu.opcode.RegistersAndStack* environment) @trusted {
+	runtime.failed = true;
+	if (runtime.comptimeMemory !is null) {
+		runtime.trapCode = trapForMemoryFault(runtime.comptimeMemory.lastFault);
+		runtime.failureMessage = runtime.comptimeMemory.faultDetail.length != 0 ? runtime.comptimeMemory.faultDetail : "MEM-Access: comptime memory violation";
+	} else {
+		runtime.trapCode = doir.core.jit.TrapCode.memoryFault;
+		runtime.failureMessage = "MEM-Access: comptime memory inactive";
+	}
+	mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, runtime.failureMessage);
+	return false;
+}
+
+private doir.core.primitives.Status evaluateVectorSpec(
+	ref const VectorSpec spec,
+	const(ubyte)[] first,
+	const(ubyte)[] second,
+	const(ubyte)[] third,
+	ulong scalarA,
+	ulong scalarB,
+	ubyte[] output,
+	ref ulong scalarOut,
+	ref bool writesScalar,
+) {
+	switch (spec.kind) {
+		case VectorOpKind.splat:
+			doir.core.std.vector.evalSplat(spec.sourceDescriptor, scalarA, output);
+			return doir.core.primitives.Status.defined;
+		case VectorOpKind.extractLane:
+			writesScalar = true;
+			scalarOut = doir.core.std.vector.evalExtractLane(spec.sourceDescriptor, first, scalarB);
+			return doir.core.primitives.Status.defined;
+		case VectorOpKind.insertLane:
+			doir.core.std.vector.evalInsertLane(spec.sourceDescriptor, first, scalarA, scalarB, output);
+			return doir.core.primitives.Status.defined;
+		case VectorOpKind.shuffleBytes:
+			doir.core.std.vector.evalShuffleBytes(first, second, output);
+			return doir.core.primitives.Status.defined;
+		case VectorOpKind.laneBitmask:
+			writesScalar = true;
+			scalarOut = doir.core.std.vector.evalLaneBitmask(spec.sourceDescriptor, first);
+			return doir.core.primitives.Status.defined;
+		case VectorOpKind.bitwise:
+			doir.core.std.vector.evalBitwise(cast(doir.core.std.vector.VectorBitwiseOp) spec.subOperation, first, second, output);
+			return doir.core.primitives.Status.defined;
+		case VectorOpKind.selectBits:
+			doir.core.std.vector.evalSelectBits(first, second, third, output);
+			return doir.core.primitives.Status.defined;
+		case VectorOpKind.binary:
+			return doir.core.std.vector.evalLaneBinary(cast(doir.core.std.vector.VectorBinaryOp) spec.subOperation, spec.sourceDescriptor, first, second, output);
+		case VectorOpKind.fusedMultiplyAdd:
+			return doir.core.std.vector.evalFusedMultiplyAdd(spec.sourceDescriptor, first, second, third, output);
+		case VectorOpKind.squareRoot:
+			return doir.core.std.vector.evalSquareRoot(spec.sourceDescriptor, first, output);
+		case VectorOpKind.shift:
+			return doir.core.std.vector.evalShift(cast(doir.core.std.vector.VectorShiftDirection) spec.subOperation, spec.sourceDescriptor, first, scalarA, output);
+		case VectorOpKind.compare:
+			return doir.core.std.vector.evalCompare(cast(doir.core.std.vector.VectorCompareOp) spec.subOperation, spec.sourceDescriptor, spec.targetDescriptor, first, second, output);
+		case VectorOpKind.overflow:
+			return doir.core.std.vector.evalOverflow(cast(doir.core.std.vector.VectorOverflowOp) spec.subOperation, spec.sourceDescriptor, spec.targetDescriptor, first, second, scalarA, output);
+		case VectorOpKind.convertLanes:
+			return doir.core.std.vector.evalConvertLanes(spec.sourceDescriptor, spec.targetDescriptor, first, output);
+		case VectorOpKind.promoteLanes:
+			return doir.core.std.vector.evalPromoteLanes(spec.sourceDescriptor, spec.targetDescriptor, first, output);
+		case VectorOpKind.packLanes:
+			return doir.core.std.vector.evalPackLanes(spec.sourceDescriptor, spec.targetDescriptor, first, second, output);
+		default:
+			return doir.core.primitives.Status.unsupported;
+	}
+}
+
+private bool runVectorComputeOp(ref MizuRuntime runtime, ref const VectorSpec spec, mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment) @trusted {
+	ubyte[doir.core.std.vector.maxVectorBytes] first = 0, second = 0, third = 0, output = 0;
+	immutable srcBytes = cast(size_t) spec.sourceDescriptor.totalBytes;
+	immutable dstBytes = spec.targetDescriptor.totalBytes != 0 ? cast(size_t) spec.targetDescriptor.totalBytes : srcBytes;
+	copyVectorRegBytes(registers, vScratchA, first, srcBytes);
+	copyVectorRegBytes(registers, vScratchB, second, srcBytes);
+	copyVectorRegBytes(registers, vScratchC, third, srcBytes);
+	ulong scalarOut;
+	scalarOut = 0;
+	bool writesScalar;
+	writesScalar = false;
+	immutable status = evaluateVectorSpec(spec, first[0 .. srcBytes], second[0 .. srcBytes], third[0 .. srcBytes], registers[scratchA], registers[scratchB], output[0 .. dstBytes], scalarOut, writesScalar);
+	if (status != doir.core.primitives.Status.defined) {
+		runtime.failed = true;
+		runtime.trapCode = doir.core.jit.TrapCode.undefinedOperation;
+		runtime.failureMessage = status == doir.core.primitives.Status.undefined ? "undefined vector operation at runtime" : "unsupported vector operation at runtime";
+		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.divisionByZero, runtime.failureMessage);
+		return false;
+	}
+	if (writesScalar) {
+		if (programCounter.out_ != mizu.opcode.Registers.zero)
+			registers[programCounter.out_] = scalarOut;
+	} else if (isVectorReg(programCounter.out_)) {
+		storeVectorRegBytes(registers, programCounter.out_, output[], dstBytes);
+	}
+	return true;
+}
+
 private ulong readFieldBits(const(ubyte)* base, ulong bitOffset, ulong bitWidth) @trusted {
 	if (bitWidth == 0 || bitWidth > 64) return 0;
 	ulong value = 0;
@@ -1179,7 +1427,7 @@ private struct Emitter {
 	MizuFunction* output = null;
 	fp.dynarray.DynamicArray!LabelTarget labels;
 	fp.dynarray.DynamicArray!BranchPatch patches;
-	mizu.opcode.Register[64] savedRegs;
+	mizu.opcode.Register[80] savedRegs;
 	size_t savedCount = 0;
 	uint totalFrameBytes = 0;
 	size_t epilogueIndex = 0;
@@ -1226,18 +1474,48 @@ private bool emitLoadConst(ref Emitter emitter, mizu.opcode.Register target, ulo
 }
 
 private bool emitMove(ref Emitter emitter, mizu.opcode.Register target, mizu.opcode.Register source) {
-	if (target == source) return true;
+	if (target == source || target == mizu.opcode.Registers.zero) return true;
+	if (isVectorReg(target) && isVectorReg(source))
+		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.bitwiseOr, target, source, source));
 	return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.convertToU64, target, source));
 }
 
 private bool emitSpillLoad(ref Emitter emitter, mizu.opcode.Register target, uint offset) {
 	if (!emitLoadConst(emitter, scratchC, offset)) return false;
+	if (isVectorReg(target))
+		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.stackLoad, target, scratchC));
 	return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackLoadU64, target, scratchC));
 }
 
 private bool emitSpillStore(ref Emitter emitter, mizu.opcode.Register valueReg, uint offset) {
 	if (!emitLoadConst(emitter, scratchC, offset)) return false;
+	if (isVectorReg(valueReg))
+		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.stackStore, mizu.opcode.Registers.zero, valueReg, scratchC));
 	return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackStoreU64, mizu.opcode.Registers.zero, valueReg, scratchC));
+}
+
+private bool isVectorEntity(ref Emitter emitter, ecrs.registry.EntityId entity) {
+	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, entity);
+	return declared !is null && doir.core.regalloc.registerClassOf(*emitter.evaluation, declared.type) == doir.core.regalloc.RegisterClass.vector;
+}
+
+private bool emitLoadVectorConst(ref Emitter emitter, mizu.opcode.Register target, ref const doir.core.components.semantics.Comptime constant) {
+	ulong lowWord = 0, highWord = 0;
+	if (constant.kind == doir.core.components.semantics.ComptimeKind.vector && emitter.evaluation.strings !is null) {
+		const raw = cast(const(ubyte)[]) doir.core.strings.text(*emitter.evaluation.strings, doir.core.strings.StringId(cast(uint) constant.bits));
+		immutable lowLimit = raw.length < 8 ? raw.length : 8;
+		foreach (i; 0 .. lowLimit)
+			lowWord |= cast(ulong) raw[i] << (i * 8);
+		immutable highLimit = raw.length < 16 ? raw.length : 16;
+		foreach (i; 8 .. highLimit)
+			highWord |= cast(ulong) raw[i] << ((i - 8) * 8);
+	}
+	return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.setElementWidth, 0, mizu.opcode.VectorElementWidth.bits64))
+		&& emitLoadConst(emitter, scratchA, lowWord)
+		&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.insertLane, target, scratchA, mizu.opcode.Registers.zero))
+		&& emitLoadConst(emitter, scratchA, highWord)
+		&& emitLoadConst(emitter, scratchB, 1)
+		&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.insertLane, target, scratchA, scratchB));
 }
 
 private ulong resolveStaticAddress(ref Emitter emitter, ecrs.registry.EntityId slotEntity, ulong byteOffset) @trusted {
@@ -1282,8 +1560,14 @@ private bool loadOperand(ref Emitter emitter, ecrs.registry.EntityId operand, mi
 			return emitMove(emitter, targetReg, cast(mizu.opcode.Register) phys.value);
 		return emitSpillLoad(emitter, targetReg, phys.value);
 	}
-	if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, operand))
+	if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, operand)) {
+		if (isVectorReg(targetReg))
+			return emitLoadVectorConst(emitter, targetReg, *constant);
 		return emitLoadConst(emitter, targetReg, comptimeBitsOf(emitter, *constant));
+	}
+	if (isVectorReg(targetReg))
+		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.setElementWidth, 0, mizu.opcode.VectorElementWidth.bits64))
+			&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.splat, targetReg, mizu.opcode.Registers.zero));
 	return emitLoadConst(emitter, targetReg, 0);
 }
 
@@ -1292,7 +1576,8 @@ private Destination destinationOf(ref Emitter emitter, ecrs.registry.EntityId st
 	if (phys is null) return Destination.init;
 	if (phys.kind == doir.core.components.lowering.PhysicalReg.Kind.register)
 		return Destination(0, cast(mizu.opcode.Register) phys.value, false);
-	return Destination(phys.value, scratchA, true);
+	immutable scratch = isVectorEntity(emitter, statement) ? vScratchA : scratchA;
+	return Destination(phys.value, scratch, true);
 }
 
 private bool commitDestination(ref Emitter emitter, Destination destination) {
@@ -1305,16 +1590,17 @@ private bool commitDestination(ref Emitter emitter, Destination destination) {
 
 private void collectSavedRegs(ref Emitter emitter) {
 	emitter.savedCount = 0;
+	uint saveBytes = 8; // Saved return address `ra`.
 	foreach (uint reg; 0 .. doir.core.regalloc.maxPhysicalRegs) {
-		if (doir.core.regalloc.hasMaskBit(emitter.allocation.usedCalleeSavedMask, reg))
-			emitter.savedRegs[emitter.savedCount++] = cast(mizu.opcode.Register) reg;
+		if (!doir.core.regalloc.hasMaskBit(emitter.allocation.usedCalleeSavedMask, reg)) continue;
+		immutable mizuReg = cast(mizu.opcode.Register) reg;
+		emitter.savedRegs[emitter.savedCount++] = mizuReg;
+		saveBytes += isVectorReg(mizuReg) ? 16 : 8;
 	}
-	// Reserve space for local frame + saved callee-saved regs + saved return address `ra`.
-	immutable saveBytes = cast(uint) ((emitter.savedCount + 1) * 8);
 	emitter.totalFrameBytes = emitter.allocation.stackFrameBytes + saveBytes;
 }
 
-private bool emitParallelRegMoves(ref Emitter emitter, mizu.opcode.Register[] sources, mizu.opcode.Register[] destinations) {
+private bool emitParallelRegMoves(ref Emitter emitter, mizu.opcode.Register[] sources, mizu.opcode.Register[] destinations, mizu.opcode.Register cycleScratch = scratchC) {
 	bool[16] done = false;
 	immutable count = sources.length;
 	size_t remaining = 0;
@@ -1341,10 +1627,10 @@ private bool emitParallelRegMoves(ref Emitter emitter, mizu.opcode.Register[] so
 		if (progressed) continue;
 		foreach (i; 0 .. count) {
 			if (done[i]) continue;
-			if (!emitMove(emitter, scratchC, sources[i])) return false;
+			if (!emitMove(emitter, cycleScratch, sources[i])) return false;
 			immutable broken = sources[i];
 			foreach (j; 0 .. count)
-				if (!done[j] && sources[j] == broken) sources[j] = scratchC;
+				if (!done[j] && sources[j] == broken) sources[j] = cycleScratch;
 			break;
 		}
 	}
@@ -1366,8 +1652,9 @@ private bool emitPrologue(ref Emitter emitter) {
 	if (!emitSpillStore(emitter, mizu.opcode.Registers.ra, cursor)) return false;
 	cursor += 8;
 	foreach (i; 0 .. emitter.savedCount) {
-		if (!emitSpillStore(emitter, emitter.savedRegs[i], cursor)) return false;
-		cursor += 8;
+		immutable reg = emitter.savedRegs[i];
+		if (!emitSpillStore(emitter, reg, cursor)) return false;
+		cursor += isVectorReg(reg) ? 16 : 8;
 	}
 	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
 		if (!emitComptimeMemCall(emitter, MemSpec(0, 0, MemOpKind.enterFrame), Destination.init)) return false;
@@ -1376,24 +1663,40 @@ private bool emitPrologue(ref Emitter emitter) {
 	if (emitter.runtime.comptimeMode) {
 		if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.label))) return false;
 	}
-	// Move incoming parameters from `a0..a(K-1)` into their allocated physical homes.
+	return emitIncomingParameters(emitter);
+}
+
+private bool emitIncomingParameters(ref Emitter emitter) {
 	auto store = emitter.evaluation.store;
-	mizu.opcode.Register[16] regSources, regDests;
-	size_t regMoveCount = 0;
-	foreach (i, parameter; fp.dynarray.slice(emitter.lowered.parameters)) {
-		if (i >= 16) break;
+	mizu.opcode.Register[16] scalarSources, scalarDests, vectorSources, vectorDests;
+	size_t scalarMoveCount = 0, vectorMoveCount = 0, scalarSlot = 0, vectorSlot = 0;
+	foreach (parameter; fp.dynarray.slice(emitter.lowered.parameters)) {
+		immutable isVec = isVectorEntity(emitter, parameter);
 		const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, parameter, emitter.profile.targetIndex);
-		if (phys is null) continue;
-		immutable incoming = mizu.opcode.Registers.a(i);
+		if (isVec) {
+			immutable slot = vectorSlot++;
+			if (slot >= 8 || phys is null) continue;
+			immutable incoming = mizu.opcode.Registers.v(slot);
+			if (phys.kind == doir.core.components.lowering.PhysicalReg.Kind.spill) {
+				if (!emitSpillStore(emitter, incoming, phys.value)) return false;
+			} else {
+				vectorSources[vectorMoveCount] = incoming;
+				vectorDests[vectorMoveCount++] = cast(mizu.opcode.Register) phys.value;
+			}
+			continue;
+		}
+		immutable slot = scalarSlot++;
+		if (slot >= 16 || phys is null) continue;
+		immutable incoming = mizu.opcode.Registers.a(slot);
 		if (phys.kind == doir.core.components.lowering.PhysicalReg.Kind.spill) {
 			if (!emitSpillStore(emitter, incoming, phys.value)) return false;
 		} else {
-			regSources[regMoveCount] = incoming;
-			regDests[regMoveCount] = cast(mizu.opcode.Register) phys.value;
-			++regMoveCount;
+			scalarSources[scalarMoveCount] = incoming;
+			scalarDests[scalarMoveCount++] = cast(mizu.opcode.Register) phys.value;
 		}
 	}
-	return emitParallelRegMoves(emitter, regSources[0 .. regMoveCount], regDests[0 .. regMoveCount]);
+	return emitParallelRegMoves(emitter, scalarSources[0 .. scalarMoveCount], scalarDests[0 .. scalarMoveCount], scratchC)
+		&& emitParallelRegMoves(emitter, vectorSources[0 .. vectorMoveCount], vectorDests[0 .. vectorMoveCount], vScratchC);
 }
 
 private bool emitEpilogue(ref Emitter emitter) {
@@ -1405,8 +1708,9 @@ private bool emitEpilogue(ref Emitter emitter) {
 	if (!emitSpillLoad(emitter, mizu.opcode.Registers.ra, cursor)) return false;
 	cursor += 8;
 	foreach (i; 0 .. emitter.savedCount) {
-		if (!emitSpillLoad(emitter, emitter.savedRegs[i], cursor)) return false;
-		cursor += 8;
+		immutable reg = emitter.savedRegs[i];
+		if (!emitSpillLoad(emitter, reg, cursor)) return false;
+		cursor += isVectorReg(reg) ? 16 : 8;
 	}
 	if (emitter.totalFrameBytes > 0)
 		if (!emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&mizu.instructions.core.stackPopImmediate), emitter.totalFrameBytes)))
@@ -1440,6 +1744,7 @@ private bool emitStatement(ref Emitter emitter, ecrs.registry.EntityId statement
 	if (path == "square_root" || path == "is_infinite" || path == "is_not_a_number")
 		return emitFloatQueryOp(emitter, statement, path);
 	if (fp.string.startsWith(path, "would_overflow.")) return emitOverflowOp(emitter, statement, path);
+	if (fp.string.startsWith(path, "vector.")) return emitVectorOp(emitter, statement, path["vector.".length .. $]);
 	if (!doir.core.regalloc.operationOf(path).isNull) return emitNumericOp(emitter, statement, path);
 	return emitCallOrHook(emitter, statement, callee, path);
 }
@@ -1487,7 +1792,8 @@ private bool emitJump(ref Emitter emitter, ecrs.registry.EntityId statement, boo
 private bool emitReturn(ref Emitter emitter, ecrs.registry.EntityId statement) {
 	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*emitter.evaluation.store, statement);
 	if (inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
-		if (!loadOperand(emitter, inputs.related[0], mizu.opcode.Registers.a(0))) return false;
+		immutable retReg = isVectorEntity(emitter, inputs.related[0]) ? mizu.opcode.Registers.v(0) : mizu.opcode.Registers.a(0);
+		if (!loadOperand(emitter, inputs.related[0], retReg)) return false;
 	} else {
 		if (!emitLoadConst(emitter, mizu.opcode.Registers.a(0), 0)) return false;
 	}
@@ -1500,12 +1806,18 @@ private bool emitComptimeToRuntime(ref Emitter emitter, ecrs.registry.EntityId s
 	immutable target = destinationOf(emitter, statement);
 	if (target.register == mizu.opcode.Registers.zero) return true;
 	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*emitter.evaluation.store, statement);
-	ulong bits = 0;
 	if (inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
 		const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*emitter.evaluation.store, inputs.related[0]);
-		if (constant !is null) bits = comptimeBitsOf(emitter, *constant);
+		if (constant !is null && isVectorReg(target.register))
+			return emitLoadVectorConst(emitter, target.register, *constant) && commitDestination(emitter, target);
+		if (constant !is null)
+			return emitLoadConst(emitter, target.register, comptimeBitsOf(emitter, *constant)) && commitDestination(emitter, target);
 	}
-	return emitLoadConst(emitter, target.register, bits) && commitDestination(emitter, target);
+	if (isVectorReg(target.register))
+		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.setElementWidth, 0, mizu.opcode.VectorElementWidth.bits64))
+			&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.splat, target.register, mizu.opcode.Registers.zero))
+			&& commitDestination(emitter, target);
+	return emitLoadConst(emitter, target.register, 0) && commitDestination(emitter, target);
 }
 
 private bool emitCopyOrReinterpret(ref Emitter emitter, ecrs.registry.EntityId statement, bool isCopy) {
@@ -1514,11 +1826,74 @@ private bool emitCopyOrReinterpret(ref Emitter emitter, ecrs.registry.EntityId s
 	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*emitter.evaluation.store, statement);
 	immutable valueIndex = isCopy ? 1 : 0;
 	if (inputs is null || fp.dynarray.size(inputs.related) <= valueIndex) return false;
-	return loadOperand(emitter, inputs.related[valueIndex], target.register) && commitDestination(emitter, target);
+	immutable source = inputs.related[valueIndex];
+	immutable srcVec = isVectorEntity(emitter, source);
+	immutable dstVec = isVectorReg(target.register);
+	if (srcVec == dstVec)
+		return loadOperand(emitter, source, target.register) && commitDestination(emitter, target);
+	if (!srcVec && dstVec) {
+		return loadOperand(emitter, source, scratchA)
+			&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.setElementWidth, 0, mizu.opcode.VectorElementWidth.bits64))
+			&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.splat, target.register, mizu.opcode.Registers.zero))
+			&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.insertLane, target.register, scratchA, mizu.opcode.Registers.zero))
+			&& commitDestination(emitter, target);
+	}
+	return loadOperand(emitter, source, vScratchA)
+		&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.setElementWidth, 0, mizu.opcode.VectorElementWidth.bits64))
+		&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.extractLane, target.register, vScratchA, mizu.opcode.Registers.zero))
+		&& commitDestination(emitter, target);
 }
 
 
 // --- stack and pointer emission ----------------------------------------------
+
+private enum VectorMemoryDispatch : ubyte {
+	notVector,
+	done,
+	failed,
+}
+
+private VectorMemoryDispatch tryEmitVectorStackOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path, const(ecrs.registry.EntityId)[] operands, Destination target) {
+	doir.core.std.vector.VectorDescriptor descriptor;
+	immutable comptimeMem = emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null;
+	if (path == "stack.load" && operands.length >= 1 && describeEntityVector(emitter, statement, descriptor)) {
+		if (!loadOperand(emitter, operands[0], scratchA)) return VectorMemoryDispatch.failed;
+		if (comptimeMem) return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.comptimeStackLoad), target) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+		if (descriptor.totalBytes == 16)
+			return (emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.stackLoad, target.register, scratchA)) && commitDestination(emitter, target)) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+		return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.stackLoadBytes), target) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+	}
+	if (path == "stack.store" && operands.length >= 2 && describeEntityVector(emitter, operands[0], descriptor)) {
+		if (!loadOperand(emitter, operands[0], vScratchA) || !loadOperand(emitter, operands[1], scratchA)) return VectorMemoryDispatch.failed;
+		if (comptimeMem) return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.comptimeStackStore), target) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+		if (descriptor.totalBytes == 16)
+			return (emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.stackStore, mizu.opcode.Registers.zero, vScratchA, scratchA))
+				&& emitMove(emitter, target.register, vScratchA) && commitDestination(emitter, target)) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+		return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.stackStoreBytes), target) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+	}
+	return VectorMemoryDispatch.notVector;
+}
+
+private VectorMemoryDispatch tryEmitVectorPointerOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path, const(ecrs.registry.EntityId)[] operands, Destination target) {
+	doir.core.std.vector.VectorDescriptor descriptor;
+	immutable comptimeMem = emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null;
+	if (path == "pointers.load" && operands.length >= 1 && describeEntityVector(emitter, statement, descriptor)) {
+		if (!loadOperand(emitter, operands[0], scratchA)) return VectorMemoryDispatch.failed;
+		if (comptimeMem) return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.comptimePointerLoad), target) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+		if (descriptor.totalBytes == 16)
+			return (emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.pointerLoad, target.register, scratchA)) && commitDestination(emitter, target)) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+		return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.pointerLoadBytes), target) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+	}
+	if (path == "pointers.store" && operands.length >= 2 && describeEntityVector(emitter, operands[1], descriptor)) {
+		if (!loadOperand(emitter, operands[0], scratchA) || !loadOperand(emitter, operands[1], vScratchA)) return VectorMemoryDispatch.failed;
+		if (comptimeMem) return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.comptimePointerStore), target) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+		if (descriptor.totalBytes == 16)
+			return (emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.pointerStore, mizu.opcode.Registers.zero, vScratchA, scratchA))
+				&& emitMove(emitter, target.register, vScratchA) && commitDestination(emitter, target)) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+		return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.pointerStoreBytes), target) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+	}
+	return VectorMemoryDispatch.notVector;
+}
 
 private bool emitComptimeStackOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path, Destination target) {
 	if (path == "stack.allocate") {
@@ -1537,27 +1912,30 @@ private bool emitComptimeStackOp(ref Emitter emitter, ecrs.registry.EntityId sta
 	if (path == "stack.top")
 		return emitComptimeMemCall(emitter, MemSpec(0, 0, MemOpKind.stackTop), target);
 	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*emitter.evaluation.store, statement);
-	if (path == "stack.load" && inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
-		if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
+	const operands = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	immutable vecDispatched = tryEmitVectorStackOp(emitter, statement, path, operands, target);
+	if (vecDispatched != VectorMemoryDispatch.notVector) return vecDispatched == VectorMemoryDispatch.done;
+	if (path == "stack.load" && operands.length >= 1) {
+		if (!loadOperand(emitter, operands[0], scratchA)) return false;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, statement);
 		immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
 		return emitComptimeMemCall(emitter, MemSpec(width == 1 ? 1 : 0, (width + 7) / 8, MemOpKind.stackLoad), target);
 	}
-	if (path == "stack.store" && inputs !is null && fp.dynarray.size(inputs.related) >= 2) {
-		if (!loadOperand(emitter, inputs.related[0], scratchA) || !loadOperand(emitter, inputs.related[1], scratchB)) return false;
-		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, inputs.related[0]);
+	if (path == "stack.store" && operands.length >= 2) {
+		if (!loadOperand(emitter, operands[0], scratchA) || !loadOperand(emitter, operands[1], scratchB)) return false;
+		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, operands[0]);
 		immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
 		return emitComptimeMemCall(emitter, MemSpec(0, (width + 7) / 8, MemOpKind.stackStore), target);
 	}
-	if (path == "stack.push" && inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
-		if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
-		if (fp.dynarray.size(inputs.related) >= 2) {
-			if (!loadOperand(emitter, inputs.related[1], scratchB)) return false;
+	if (path == "stack.push" && operands.length >= 1) {
+		if (!loadOperand(emitter, operands[0], scratchA)) return false;
+		if (operands.length >= 2) {
+			if (!loadOperand(emitter, operands[1], scratchB)) return false;
 		} else if (!emitLoadConst(emitter, scratchB, 8)) return false;
 		return emitComptimeMemCall(emitter, MemSpec(0, 0, MemOpKind.stackPush), target);
 	}
-	if (path == "stack.pop" && inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
-		if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
+	if (path == "stack.pop" && operands.length >= 1) {
+		if (!loadOperand(emitter, operands[0], scratchA)) return false;
 		return emitComptimeMemCall(emitter, MemSpec(0, 0, MemOpKind.stackPop), target);
 	}
 	return failCompile(emitter, statement, "Mizu: unsupported stack operation", "use stack.allocate, top, load, store, push, or pop");
@@ -1577,32 +1955,33 @@ private bool emitStackOp(ref Emitter emitter, ecrs.registry.EntityId statement, 
 		return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirStackAddress, target.register), 0))
 			&& commitDestination(emitter, target);
 	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*emitter.evaluation.store, statement);
-	if (path == "stack.load" && inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
-		if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
+	const operands = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	immutable vecDispatched = tryEmitVectorStackOp(emitter, statement, path, operands, target);
+	if (vecDispatched != VectorMemoryDispatch.notVector) return vecDispatched == VectorMemoryDispatch.done;
+	if (path == "stack.load" && operands.length >= 1) {
+		if (!loadOperand(emitter, operands[0], scratchA)) return false;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, statement);
 		immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
-		immutable loadInst = stackLoadInstruction(width);
-		return emit(emitter, mizu.opcode.Opcode(loadInst, target.register, scratchA)) && commitDestination(emitter, target);
+		return emit(emitter, mizu.opcode.Opcode(stackLoadInstruction(width), target.register, scratchA)) && commitDestination(emitter, target);
 	}
-	if (path == "stack.store" && inputs !is null && fp.dynarray.size(inputs.related) >= 2) {
-		if (!loadOperand(emitter, inputs.related[0], scratchA) || !loadOperand(emitter, inputs.related[1], scratchB)) return false;
-		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, inputs.related[0]);
+	if (path == "stack.store" && operands.length >= 2) {
+		if (!loadOperand(emitter, operands[0], scratchA) || !loadOperand(emitter, operands[1], scratchB)) return false;
+		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, operands[0]);
 		immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
-		immutable storeInst = stackStoreInstruction(width);
-		return emit(emitter, mizu.opcode.Opcode(storeInst, target.register, scratchA, scratchB)) && commitDestination(emitter, target);
+		return emit(emitter, mizu.opcode.Opcode(stackStoreInstruction(width), target.register, scratchA, scratchB)) && commitDestination(emitter, target);
 	}
-	if (path == "stack.push" && inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
+	if (path == "stack.push" && operands.length >= 1) {
 		if (emitter.runtime.statementCallback !is null)
 			return failCompile(emitter, statement, "MEM-Stack: dynamic stack.push is not yet checked on the Mizu comptime host", "use stack.allocate for comptime stack storage");
-		if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
+		if (!loadOperand(emitter, operands[0], scratchA)) return false;
 		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackPush, mizu.opcode.Registers.zero, scratchA))
 			&& emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirStackAddress, target.register), 0))
 			&& commitDestination(emitter, target);
 	}
-	if (path == "stack.pop" && inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
+	if (path == "stack.pop" && operands.length >= 1) {
 		if (emitter.runtime.statementCallback !is null)
 			return failCompile(emitter, statement, "MEM-Stack: dynamic stack.pop is not yet checked on the Mizu comptime host", "use stack.allocate for comptime stack storage");
-		if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
+		if (!loadOperand(emitter, operands[0], scratchA)) return false;
 		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackPop, mizu.opcode.Registers.zero, scratchA))
 			&& emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirStackAddress, target.register), 0))
 			&& commitDestination(emitter, target);
@@ -1614,20 +1993,23 @@ private bool emitPointerOp(ref Emitter emitter, ecrs.registry.EntityId statement
 	immutable target = destinationOf(emitter, statement);
 	auto store = emitter.evaluation.store;
 	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
+	const operands = inputs is null ? null : fp.dynarray.slice(inputs.related);
 	if (path == "pointers.null")
 		return emitLoadConst(emitter, target.register, 0) && commitDestination(emitter, target);
-	if (inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
-		const ptrConst = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, inputs.related[0]);
+	if (operands.length >= 1) {
+		const ptrConst = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, operands[0]);
 		if (ptrConst !is null && ptrConst.kind == doir.core.components.semantics.ComptimeKind.bytes)
 			return failCompile(emitter, statement, "MEM-String: comptime byte string handle cannot be dereferenced as a raw pointer", "allocate in static storage before taking a pointer");
 	}
-	if (path == "pointers.is_null" && inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
-		if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
+	if (path == "pointers.is_null" && operands.length >= 1) {
+		if (!loadOperand(emitter, operands[0], scratchA)) return false;
 		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.setIfEqual, target.register, scratchA, mizu.opcode.Registers.zero))
 			&& commitDestination(emitter, target);
 	}
-	if (path == "pointers.load" && inputs !is null && fp.dynarray.size(inputs.related) >= 1) {
-		if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
+	immutable vecDispatched = tryEmitVectorPointerOp(emitter, statement, path, operands, target);
+	if (vecDispatched != VectorMemoryDispatch.notVector) return vecDispatched == VectorMemoryDispatch.done;
+	if (path == "pointers.load" && operands.length >= 1) {
+		if (!loadOperand(emitter, operands[0], scratchA)) return false;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
 		immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
 		if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null)
@@ -1639,9 +2021,9 @@ private bool emitPointerOp(ref Emitter emitter, ecrs.registry.EntityId statement
 		}
 		return commitDestination(emitter, target);
 	}
-	if (path == "pointers.store" && inputs !is null && fp.dynarray.size(inputs.related) >= 2) {
-		if (!loadOperand(emitter, inputs.related[0], scratchA) || !loadOperand(emitter, inputs.related[1], scratchB)) return false;
-		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, inputs.related[1]);
+	if (path == "pointers.store" && operands.length >= 2) {
+		if (!loadOperand(emitter, operands[0], scratchA) || !loadOperand(emitter, operands[1], scratchB)) return false;
+		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, operands[1]);
 		immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
 		if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null)
 			return emitComptimeMemCall(emitter, MemSpec(0, (width + 7) / 8, MemOpKind.ptrStore), target);
@@ -1680,6 +2062,33 @@ private bool emitPointerArithmeticOrField(ref Emitter emitter, ecrs.registry.Ent
 	return emitFieldOp(emitter, statement, path, target);
 }
 
+private VectorMemoryDispatch tryEmitVectorFieldOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path, const(ecrs.registry.EntityId)[] operands, ulong bitOffset, Destination target) {
+	doir.core.std.vector.VectorDescriptor descriptor;
+	immutable comptimeMem = emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null;
+	if (path == "pointers.load_field" && operands.length >= 1 && describeEntityVector(emitter, statement, descriptor)) {
+		if (!loadOperand(emitter, operands[0], scratchA)) return VectorMemoryDispatch.failed;
+		if (bitOffset >= 8 && (!emitLoadConst(emitter, scratchB, bitOffset / 8)
+			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchA, scratchA, scratchB))))
+			return VectorMemoryDispatch.failed;
+		if (comptimeMem) return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.comptimePointerLoad), target) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+		if (descriptor.totalBytes == 16)
+			return (emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.pointerLoad, target.register, scratchA)) && commitDestination(emitter, target)) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+		return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.pointerLoadBytes), target) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+	}
+	if (path == "pointers.store_field" && operands.length >= 3 && describeEntityVector(emitter, operands[2], descriptor)) {
+		if (!loadOperand(emitter, operands[0], scratchA) || !loadOperand(emitter, operands[2], vScratchA)) return VectorMemoryDispatch.failed;
+		if (bitOffset >= 8 && (!emitLoadConst(emitter, scratchB, bitOffset / 8)
+			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchA, scratchA, scratchB))))
+			return VectorMemoryDispatch.failed;
+		if (comptimeMem) return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.comptimePointerStore), target) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+		if (descriptor.totalBytes == 16)
+			return (emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.pointerStore, mizu.opcode.Registers.zero, vScratchA, scratchA))
+				&& emitMove(emitter, target.register, vScratchA) && commitDestination(emitter, target)) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+		return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.pointerStoreBytes), target) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+	}
+	return VectorMemoryDispatch.notVector;
+}
+
 private bool emitFieldOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path, Destination target) {
 	auto store = emitter.evaluation.store;
 	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
@@ -1696,6 +2105,8 @@ private bool emitFieldOp(ref Emitter emitter, ecrs.registry.EntityId statement, 
 		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, target.register, scratchA, scratchB))
 			&& commitDestination(emitter, target);
 	}
+	immutable vecField = tryEmitVectorFieldOp(emitter, statement, path, fp.dynarray.slice(inputs.related), layout.bitOffset, target);
+	if (vecField != VectorMemoryDispatch.notVector) return vecField == VectorMemoryDispatch.done;
 	if (path == "pointers.load_field") {
 		if (!loadOperand(emitter, inputs.related[0], scratchA)) return false;
 		if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null)
@@ -2123,27 +2534,323 @@ private bool emitDirectCall(ref Emitter emitter, ecrs.registry.EntityId statemen
 	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
 	if (inputs !is null) {
 		const arguments = fp.dynarray.slice(inputs.related);
-		mizu.opcode.Register[16] regSources, regDests;
-		size_t regMoveCount = 0;
-		foreach (i, argument; arguments) {
+		mizu.opcode.Register[16] scalarSources, scalarDests, vectorSources, vectorDests;
+		size_t scalarMoveCount = 0, vectorMoveCount = 0, scalarSlot = 0, vectorSlot = 0;
+		foreach (argument; arguments) {
+			immutable isVec = isVectorEntity(emitter, argument);
 			const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, argument, emitter.profile.targetIndex);
+			immutable dstReg = isVec ? mizu.opcode.Registers.v(vectorSlot++) : mizu.opcode.Registers.a(scalarSlot++);
 			if (phys !is null && phys.kind == doir.core.components.lowering.PhysicalReg.Kind.register) {
-				regSources[regMoveCount] = cast(mizu.opcode.Register) phys.value;
-				regDests[regMoveCount] = mizu.opcode.Registers.a(i);
-				++regMoveCount;
+				if (isVec) {
+					vectorSources[vectorMoveCount] = cast(mizu.opcode.Register) phys.value;
+					vectorDests[vectorMoveCount++] = dstReg;
+				} else {
+					scalarSources[scalarMoveCount] = cast(mizu.opcode.Register) phys.value;
+					scalarDests[scalarMoveCount++] = dstReg;
+				}
 			}
 		}
-		if (!emitParallelRegMoves(emitter, regSources[0 .. regMoveCount], regDests[0 .. regMoveCount])) return false;
-		foreach (i, argument; arguments) {
+		if (!emitParallelRegMoves(emitter, scalarSources[0 .. scalarMoveCount], scalarDests[0 .. scalarMoveCount], scratchC)
+			|| !emitParallelRegMoves(emitter, vectorSources[0 .. vectorMoveCount], vectorDests[0 .. vectorMoveCount], vScratchC))
+			return false;
+		scalarSlot = 0;
+		vectorSlot = 0;
+		foreach (argument; arguments) {
+			immutable isVec = isVectorEntity(emitter, argument);
+			immutable dstReg = isVec ? mizu.opcode.Registers.v(vectorSlot++) : mizu.opcode.Registers.a(scalarSlot++);
 			const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, argument, emitter.profile.targetIndex);
 			if (phys is null || phys.kind == doir.core.components.lowering.PhysicalReg.Kind.spill)
-				if (!loadOperand(emitter, argument, mizu.opcode.Registers.a(i))) return false;
+				if (!loadOperand(emitter, argument, dstReg)) return false;
 		}
 	}
 	if (!emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirIndirectCall), cast(uint) slot))) return false;
 	immutable target = destinationOf(emitter, statement);
 	if (target.register == mizu.opcode.Registers.zero) return true;
-	return emitMove(emitter, target.register, mizu.opcode.Registers.a(0)) && commitDestination(emitter, target);
+	immutable retSource = isVectorReg(target.register) ? mizu.opcode.Registers.v(0) : mizu.opcode.Registers.a(0);
+	return emitMove(emitter, target.register, retSource) && commitDestination(emitter, target);
+}
+
+
+// --- SIMD vector emission (`SIMD-Vector`) ------------------------------------
+
+private bool emitVectorSpecCall(ref Emitter emitter, VectorSpec spec, Destination target) {
+	immutable specIndex = cast(uint) fp.dynarray.size(emitter.runtime.vectorSpecs);
+	if (!fp.dynarray.pushBack(emitter.runtime.vectorSpecs, spec)) return refuse(emitter);
+	return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirVectorOp, target.register), specIndex))
+		&& commitDestination(emitter, target);
+}
+
+private mizu.opcode.VectorElementWidth vectorElementWidthFor(ulong widthBits) {
+	if (widthBits == 8) return mizu.opcode.VectorElementWidth.bits8;
+	if (widthBits == 16) return mizu.opcode.VectorElementWidth.bits16;
+	if (widthBits == 64) return mizu.opcode.VectorElementWidth.bits64;
+	return mizu.opcode.VectorElementWidth.bits32;
+}
+
+private bool emitSetVectorWidth(ref Emitter emitter, ulong widthBits) {
+	return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.setElementWidth, 0, vectorElementWidthFor(widthBits)));
+}
+
+private bool describeEntityVector(ref Emitter emitter, ecrs.registry.EntityId entity, ref doir.core.std.vector.VectorDescriptor descriptor) {
+	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, entity);
+	return declared !is null && doir.core.std.vector.describeVector(*emitter.evaluation, declared.type, descriptor);
+}
+
+private bool emitVectorOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] leaf) {
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*emitter.evaluation.store, statement);
+	const operands = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	immutable target = destinationOf(emitter, statement);
+	if (leaf == "splat" || leaf == "extract_lane" || leaf == "insert_lane" || leaf == "shuffle_bytes" || leaf == "lane_bitmask")
+		return emitVectorLaneOp(emitter, statement, leaf, operands, target);
+	if (leaf == "convert_lanes" || leaf == "promote_lanes" || leaf == "pack_lanes")
+		return emitVectorConvertOp(emitter, statement, leaf, operands, target);
+	if (leaf == "add" || leaf == "subtract" || leaf == "multiply" || leaf == "divide" || leaf == "fused_multiply_add"
+		|| leaf == "square_root" || leaf == "maximum" || leaf == "minimum")
+		return emitVectorArithmeticOp(emitter, statement, leaf, operands, target);
+	return emitVectorBitOrCompareOp(emitter, statement, leaf, operands, target);
+}
+
+private bool emitVectorShuffleOrMask(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] leaf, const(ecrs.registry.EntityId)[] operands, Destination target) {
+	doir.core.std.vector.VectorDescriptor descriptor;
+	if (leaf == "shuffle_bytes" && operands.length == 2 && describeEntityVector(emitter, operands[0], descriptor)) {
+		if (!loadOperand(emitter, operands[0], vScratchA) || !loadOperand(emitter, operands[1], vScratchB)) return false;
+		if (descriptor.totalBytes == 16)
+			return emitSetVectorWidth(emitter, 64)
+				&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.splat, vScratchC, mizu.opcode.Registers.zero))
+				&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.shuffleBytes, vScratchB, vScratchA, vScratchC))
+				&& emitMove(emitter, target.register, vScratchB)
+				&& commitDestination(emitter, target);
+		return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.shuffleBytes), target);
+	}
+	if (leaf == "lane_bitmask" && operands.length == 1 && describeEntityVector(emitter, operands[0], descriptor)) {
+		if (!loadOperand(emitter, operands[0], vScratchA)) return false;
+		if (descriptor.totalBytes == 16 && descriptor.element.width == 8)
+			return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.laneBitmask, target.register, vScratchA))
+				&& commitDestination(emitter, target);
+		return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.laneBitmask), target);
+	}
+	return failCompile(emitter, statement, "Mizu: malformed vector lane operation", "verify vector operand types and arity");
+}
+
+private bool emitVectorLaneOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] leaf, const(ecrs.registry.EntityId)[] operands, Destination target) {
+	doir.core.std.vector.VectorDescriptor descriptor;
+	if (leaf == "splat" && operands.length == 1 && describeEntityVector(emitter, statement, descriptor)) {
+		if (!loadOperand(emitter, operands[0], scratchA)) return false;
+		if (descriptor.totalBytes == 16)
+			return emitSetVectorWidth(emitter, descriptor.element.width)
+				&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.splat, target.register, scratchA))
+				&& commitDestination(emitter, target);
+		return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.splat), target);
+	}
+	if (leaf == "extract_lane" && operands.length == 2 && describeEntityVector(emitter, operands[0], descriptor)) {
+		if (!loadOperand(emitter, operands[0], vScratchA) || !loadOperand(emitter, operands[1], scratchB)) return false;
+		if (descriptor.totalBytes == 16)
+			return emitSetVectorWidth(emitter, descriptor.element.width)
+				&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.extractLane, target.register, vScratchA, scratchB))
+				&& commitDestination(emitter, target);
+		return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.extractLane), target);
+	}
+	if (leaf == "insert_lane" && operands.length == 3 && describeEntityVector(emitter, operands[0], descriptor)) {
+		if (!loadOperand(emitter, operands[0], vScratchA) || !loadOperand(emitter, operands[1], scratchA) || !loadOperand(emitter, operands[2], scratchB)) return false;
+		if (descriptor.totalBytes == 16)
+			return emitSetVectorWidth(emitter, descriptor.element.width)
+				&& emitMove(emitter, target.register, vScratchA)
+				&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.insertLane, target.register, scratchA, scratchB))
+				&& commitDestination(emitter, target);
+		return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.insertLane), target);
+	}
+	return emitVectorShuffleOrMask(emitter, statement, leaf, operands, target);
+}
+
+private mizu.opcode.Instruction selectNativeVectorBinary(const(char)[] leaf, ref const doir.core.std.vector.VectorDescriptor descriptor, ref doir.core.std.vector.VectorBinaryOp binaryOp) {
+	immutable bool isNativeFloat = descriptor.totalBytes == 16 && descriptor.element.float_ && !descriptor.element.bfloat && (descriptor.element.width == 32 || descriptor.element.width == 64);
+	immutable bool isNativeInt = descriptor.totalBytes == 16 && !descriptor.element.float_;
+	if (leaf == "add") {
+		binaryOp = doir.core.std.vector.VectorBinaryOp.add;
+		return isNativeFloat ? &mizu.instructions.vector.floating.addFloat : (isNativeInt ? &mizu.instructions.vector.integer.add : null);
+	}
+	if (leaf == "subtract") {
+		binaryOp = doir.core.std.vector.VectorBinaryOp.subtract;
+		return isNativeFloat ? &mizu.instructions.vector.floating.subtractFloat : (isNativeInt ? &mizu.instructions.vector.integer.subtract : null);
+	}
+	if (leaf == "multiply") {
+		binaryOp = doir.core.std.vector.VectorBinaryOp.multiply;
+		return isNativeFloat ? &mizu.instructions.vector.floating.multiplyFloat : (isNativeInt ? &mizu.instructions.vector.integer.multiply : null);
+	}
+	if (leaf == "divide") {
+		binaryOp = doir.core.std.vector.VectorBinaryOp.divide;
+		return isNativeFloat ? &mizu.instructions.vector.floating.divideFloat : null;
+	}
+	if (leaf == "maximum") {
+		binaryOp = doir.core.std.vector.VectorBinaryOp.maximum;
+		return isNativeFloat ? &mizu.instructions.vector.floating.maxFloat : null;
+	}
+	binaryOp = doir.core.std.vector.VectorBinaryOp.minimum;
+	return isNativeFloat ? &mizu.instructions.vector.floating.minFloat : null;
+}
+
+private bool emitVectorArithmeticOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] leaf, const(ecrs.registry.EntityId)[] operands, Destination target) {
+	doir.core.std.vector.VectorDescriptor descriptor;
+	if (operands.length < 1 || !describeEntityVector(emitter, operands[0], descriptor))
+		return failCompile(emitter, statement, "Mizu: vector arithmetic expects a vector operand", "pass a std.types.vector value");
+	if (!loadOperand(emitter, operands[0], vScratchA)) return false;
+	if (operands.length >= 2 && !loadOperand(emitter, operands[1], vScratchB)) return false;
+	if (operands.length >= 3 && !loadOperand(emitter, operands[2], vScratchC)) return false;
+	immutable bool isNativeFloat = descriptor.totalBytes == 16 && descriptor.element.float_ && !descriptor.element.bfloat && (descriptor.element.width == 32 || descriptor.element.width == 64);
+	if (leaf == "fused_multiply_add" && operands.length == 3) {
+		if (isNativeFloat)
+			return emitSetVectorWidth(emitter, descriptor.element.width)
+				&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.floating.fusedMultiplyAddFloat, vScratchA, vScratchB, vScratchC))
+				&& emitMove(emitter, target.register, vScratchA)
+				&& commitDestination(emitter, target);
+		return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.fusedMultiplyAdd), target);
+	}
+	if (leaf == "square_root" && operands.length == 1) {
+		if (isNativeFloat)
+			return emitSetVectorWidth(emitter, descriptor.element.width)
+				&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.floating.squareRootFloat, target.register, vScratchA))
+				&& commitDestination(emitter, target);
+		return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.squareRoot), target);
+	}
+	if (operands.length != 2) return failCompile(emitter, statement, "Mizu: binary vector op expects two operands", "pass two vectors of identical type");
+	doir.core.std.vector.VectorBinaryOp binaryOp;
+	binaryOp = doir.core.std.vector.VectorBinaryOp.add;
+	if (auto nativeInst = selectNativeVectorBinary(leaf, descriptor, binaryOp))
+		return emitSetVectorWidth(emitter, descriptor.element.width)
+			&& emit(emitter, mizu.opcode.Opcode(nativeInst, target.register, vScratchA, vScratchB))
+			&& commitDestination(emitter, target);
+	return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.binary, cast(ubyte) binaryOp), target);
+}
+
+private bool emitVectorBitOrCompareOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] leaf, const(ecrs.registry.EntityId)[] operands, Destination target) {
+	doir.core.std.vector.VectorDescriptor descriptor, maskDescriptor;
+	if (operands.length < 2 || !describeEntityVector(emitter, operands[0], descriptor))
+		return failCompile(emitter, statement, "Mizu: vector operation expects vector operands", "verify vector arguments");
+	if (!describeEntityVector(emitter, statement, maskDescriptor)) maskDescriptor = descriptor;
+	if (!loadOperand(emitter, operands[0], vScratchA)) return false;
+	if (leaf == "select_bits" && operands.length == 3) {
+		if (!loadOperand(emitter, operands[1], vScratchB) || !loadOperand(emitter, operands[2], vScratchC)) return false;
+		if (descriptor.totalBytes == 16)
+			return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.selectBits, vScratchA, vScratchB, vScratchC))
+				&& emitMove(emitter, target.register, vScratchA)
+				&& commitDestination(emitter, target);
+		return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.selectBits), target);
+	}
+	if (leaf == "shift_left" || leaf == "shift_right" || leaf == "shift_left_would_overflow") {
+		if (!loadOperand(emitter, operands[1], scratchA)) return false;
+		if (descriptor.totalBytes == 16 && !descriptor.element.float_) {
+			mizu.opcode.Instruction shiftInst = &mizu.instructions.vector.integer.shiftLeft;
+			if (leaf == "shift_right")
+				shiftInst = descriptor.element.signed ? &mizu.instructions.vector.integer.shiftRightArithmetic : &mizu.instructions.vector.integer.shiftRightLogical;
+			else if (leaf == "shift_left_would_overflow")
+				shiftInst = descriptor.element.signed ? &mizu.instructions.vector.integer.shiftLeftWouldOverflowSigned : &mizu.instructions.vector.integer.shiftLeftWouldOverflow;
+			return emitSetVectorWidth(emitter, descriptor.element.width)
+				&& emit(emitter, mizu.opcode.Opcode(shiftInst, target.register, vScratchA, scratchA))
+				&& commitDestination(emitter, target);
+		}
+		if (leaf == "shift_left_would_overflow")
+			return emitVectorSpecCall(emitter, VectorSpec(descriptor, maskDescriptor, VectorOpKind.overflow, cast(ubyte) doir.core.std.vector.VectorOverflowOp.shiftLeft), target);
+		immutable dir = leaf == "shift_left" ? doir.core.std.vector.VectorShiftDirection.left : doir.core.std.vector.VectorShiftDirection.right;
+		return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.shift, cast(ubyte) dir), target);
+	}
+	if (!loadOperand(emitter, operands[1], vScratchB)) return false;
+	return emitVectorBinaryMaskOp(emitter, statement, leaf, descriptor, maskDescriptor, target);
+}
+
+private bool emitVectorBinaryMaskOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] leaf, ref const doir.core.std.vector.VectorDescriptor descriptor, ref const doir.core.std.vector.VectorDescriptor maskDescriptor, Destination target) {
+	immutable bool is128 = descriptor.totalBytes == 16;
+	immutable bool isNativeFloat = is128 && descriptor.element.float_ && !descriptor.element.bfloat && (descriptor.element.width == 32 || descriptor.element.width == 64);
+	immutable bool isNativeInt = is128 && !descriptor.element.float_;
+	if (leaf == "bitwise_and" || leaf == "bitwise_or" || leaf == "bitwise_xor") {
+		immutable bitOp = leaf == "bitwise_and" ? doir.core.std.vector.VectorBitwiseOp.and_
+			: (leaf == "bitwise_or" ? doir.core.std.vector.VectorBitwiseOp.or_ : doir.core.std.vector.VectorBitwiseOp.xor_);
+		if (is128) {
+			mizu.opcode.Instruction inst = leaf == "bitwise_and" ? &mizu.instructions.vector.integer.bitwiseAnd
+				: (leaf == "bitwise_or" ? &mizu.instructions.vector.integer.bitwiseOr : &mizu.instructions.vector.integer.bitwiseXor);
+			return emit(emitter, mizu.opcode.Opcode(inst, target.register, vScratchA, vScratchB)) && commitDestination(emitter, target);
+		}
+		return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.bitwise, cast(ubyte) bitOp), target);
+	}
+	if (leaf == "is_equal" || leaf == "is_less") {
+		immutable cmpOp = leaf == "is_equal" ? doir.core.std.vector.VectorCompareOp.equal : doir.core.std.vector.VectorCompareOp.less;
+		mizu.opcode.Instruction inst = null;
+		if (isNativeFloat)
+			inst = leaf == "is_equal" ? &mizu.instructions.vector.floating.setIfEqualFloat : &mizu.instructions.vector.floating.setIfLessFloat;
+		else if (isNativeInt)
+			inst = leaf == "is_equal" ? &mizu.instructions.vector.integer.setIfEqual
+				: (descriptor.element.signed ? &mizu.instructions.vector.integer.setIfLessSigned : &mizu.instructions.vector.integer.setIfLess);
+		if (inst !is null)
+			return emitSetVectorWidth(emitter, descriptor.element.width)
+				&& emit(emitter, mizu.opcode.Opcode(inst, target.register, vScratchA, vScratchB))
+				&& commitDestination(emitter, target);
+		return emitVectorSpecCall(emitter, VectorSpec(descriptor, maskDescriptor, VectorOpKind.compare, cast(ubyte) cmpOp), target);
+	}
+	if (leaf == "add_would_overflow" || leaf == "subtract_would_overflow" || leaf == "multiply_would_overflow") {
+		immutable ovOp = leaf == "add_would_overflow" ? doir.core.std.vector.VectorOverflowOp.add
+			: (leaf == "subtract_would_overflow" ? doir.core.std.vector.VectorOverflowOp.subtract : doir.core.std.vector.VectorOverflowOp.multiply);
+		if (isNativeInt) {
+			mizu.opcode.Instruction inst = null;
+			if (leaf == "add_would_overflow")
+				inst = descriptor.element.signed ? &mizu.instructions.vector.integer.addWouldOverflowSigned : &mizu.instructions.vector.integer.addWouldOverflow;
+			else if (leaf == "subtract_would_overflow")
+				inst = descriptor.element.signed ? &mizu.instructions.vector.integer.subtractWouldOverflowSigned : &mizu.instructions.vector.integer.subtractWouldOverflow;
+			else
+				inst = descriptor.element.signed ? &mizu.instructions.vector.integer.multiplyWouldOverflowSigned : &mizu.instructions.vector.integer.multiplyWouldOverflow;
+			return emitSetVectorWidth(emitter, descriptor.element.width)
+				&& emit(emitter, mizu.opcode.Opcode(inst, target.register, vScratchA, vScratchB))
+				&& commitDestination(emitter, target);
+		}
+		return emitVectorSpecCall(emitter, VectorSpec(descriptor, maskDescriptor, VectorOpKind.overflow, cast(ubyte) ovOp), target);
+	}
+	return failCompile(emitter, statement, "Mizu: unknown std.vector operation", "use one of the 28 standard std.vector primitives");
+}
+
+private mizu.opcode.Instruction selectNativePack(ref const doir.core.std.vector.VectorDescriptor sourceDesc, ref const doir.core.std.vector.VectorDescriptor targetDesc) {
+	if (sourceDesc.totalBytes != 16 || targetDesc.totalBytes != 16 || !sourceDesc.element.float_ || !targetDesc.element.float_)
+		return null;
+	if (sourceDesc.element.width == 64 && targetDesc.element.width == 32) return &mizu.instructions.vector.floating.packF64ToF32;
+	if (sourceDesc.element.width == 32 && targetDesc.element.width == 16 && !targetDesc.element.bfloat) return &mizu.instructions.vector.floating.packF32ToF16;
+	if (sourceDesc.element.width == 32 && targetDesc.element.width == 16 && targetDesc.element.bfloat) return &mizu.instructions.vector.floating.packF32ToBF16;
+	return null;
+}
+
+private mizu.opcode.Instruction selectNativePromote(ref const doir.core.std.vector.VectorDescriptor sourceDesc, ref const doir.core.std.vector.VectorDescriptor targetDesc) {
+	if (sourceDesc.totalBytes != 16 || targetDesc.totalBytes != 16 || !sourceDesc.element.float_ || !targetDesc.element.float_)
+		return null;
+	if (sourceDesc.element.width == 32 && targetDesc.element.width == 64) return &mizu.instructions.vector.floating.promoteF32ToF64;
+	if (sourceDesc.element.width == 16 && !sourceDesc.element.bfloat && targetDesc.element.width == 32) return &mizu.instructions.vector.floating.promoteF16ToF32;
+	return null;
+}
+
+private bool emitVectorConvertOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] leaf, const(ecrs.registry.EntityId)[] operands, Destination target) {
+	doir.core.std.vector.VectorDescriptor sourceDesc, targetDesc;
+	if (!describeEntityVector(emitter, statement, targetDesc))
+		return failCompile(emitter, statement, "Mizu: vector conversion expects a vector result type", "annotate the conversion with a std.types.vector type");
+	if (leaf == "pack_lanes" && operands.length == 2 && describeEntityVector(emitter, operands[0], sourceDesc)) {
+		if (!loadOperand(emitter, operands[0], vScratchA) || !loadOperand(emitter, operands[1], vScratchB)) return false;
+		if (auto packInst = selectNativePack(sourceDesc, targetDesc))
+			return emit(emitter, mizu.opcode.Opcode(packInst, target.register, vScratchA, vScratchB)) && commitDestination(emitter, target);
+		return emitVectorSpecCall(emitter, VectorSpec(sourceDesc, targetDesc, VectorOpKind.packLanes), target);
+	}
+	if (operands.length != 1 || !describeEntityVector(emitter, operands[0], sourceDesc))
+		return failCompile(emitter, statement, "Mizu: vector conversion expects one source vector operand", "pass one source std.types.vector value");
+	if (!loadOperand(emitter, operands[0], vScratchA)) return false;
+	if (leaf == "promote_lanes") {
+		if (auto promoteInst = selectNativePromote(sourceDesc, targetDesc))
+			return emit(emitter, mizu.opcode.Opcode(promoteInst, target.register, vScratchA)) && commitDestination(emitter, target);
+		return emitVectorSpecCall(emitter, VectorSpec(sourceDesc, targetDesc, VectorOpKind.promoteLanes), target);
+	}
+	immutable bool canNativeConvert = sourceDesc.totalBytes == 16 && targetDesc.totalBytes == 16 && sourceDesc.element.width == targetDesc.element.width
+		&& (sourceDesc.element.width == 32 || sourceDesc.element.width == 64) && sourceDesc.element.float_ != targetDesc.element.float_;
+	if (canNativeConvert) {
+		mizu.opcode.Instruction cvtInst = targetDesc.element.float_
+			? (sourceDesc.element.signed ? &mizu.instructions.vector.floating.convertSignedToFloat : &mizu.instructions.vector.floating.convertToFloat)
+			: (targetDesc.element.signed ? &mizu.instructions.vector.floating.convertSignedFromFloat : &mizu.instructions.vector.floating.convertFromFloat);
+		return emitSetVectorWidth(emitter, sourceDesc.element.width)
+			&& emit(emitter, mizu.opcode.Opcode(cvtInst, target.register, vScratchA))
+			&& commitDestination(emitter, target);
+	}
+	return emitVectorSpecCall(emitter, VectorSpec(sourceDesc, targetDesc, VectorOpKind.convertLanes), target);
 }
 
 

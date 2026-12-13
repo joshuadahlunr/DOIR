@@ -43,16 +43,20 @@ version(unittest) static import fp.testing;
 
 // --- public types and profiles -----------------------------------------------
 
-/// Maximum distinct physical register id indexable by `RegisterProfile`.
-enum uint maxPhysicalRegs = 256;
+/// Maximum distinct physical register id indexable by `RegisterProfile` (covers Mizu scalar `0..255` and vector `256..287`).
+enum uint maxPhysicalRegs = 320;
+
+/// Number of 64-bit words in a `maxPhysicalRegs` register bitmask.
+enum size_t maskWordCount = maxPhysicalRegs / 64;
 
 /// Sentinel indicating no register preference hint.
 enum uint noRegisterHint = uint.max;
 
 /// Register bank class of a runtime value.
 enum RegisterClass : ubyte {
-	general, /// Integer, boolean, pointer, and address values.
-	floating, /// IEEE-754 `f32` and `f64` floating-point values.
+	general, /// Integer, boolean, pointer, half-float storage, and address values.
+	floating, /// IEEE-754 `f32` and `f64` scalar floating-point values.
+	vector, /// Fixed-width SIMD vector values (`std.types.vector`).
 }
 
 /// Native x86-64 calling convention selector (`H-Target`).
@@ -71,6 +75,10 @@ enum RegisterRangeKind : ubyte {
 	floatCalleeSaved, /// Floating-point callee-saved allocatable registers preserved across calls.
 	floatArgument, /// Floating-point ABI incoming argument registers.
 	floatScratch, /// Floating-point reserved scratch registers excluded from allocation.
+	vectorCallerSaved, /// SIMD vector caller-saved allocatable registers.
+	vectorCalleeSaved, /// SIMD vector callee-saved allocatable registers preserved across calls.
+	vectorArgument, /// SIMD vector ABI incoming argument registers.
+	vectorScratch, /// SIMD vector reserved scratch registers excluded from allocation.
 }
 
 /// Whether direct function calls clobber caller-saved registers under a target's ABI.
@@ -90,36 +98,50 @@ struct RegisterRange {
 struct RegisterProfile {
 	const(uint)[] generalRegs; /// Allocatable general-purpose physical register ids in preference order.
 	const(uint)[] floatRegs; /// Allocatable floating-point physical register ids in preference order.
+	const(uint)[] vectorRegs; /// Allocatable SIMD vector physical register ids in preference order.
 	const(uint)[] generalArgRegs; /// ABI incoming general-purpose argument registers.
 	const(uint)[] floatArgRegs; /// ABI incoming floating-point argument registers.
+	const(uint)[] vectorArgRegs; /// ABI incoming SIMD vector argument registers.
 	const(uint)[] generalScratchRegs; /// Reserved general-purpose scratch registers for spill materialization.
 	const(uint)[] floatScratchRegs; /// Reserved floating-point scratch registers for spill materialization.
-	ulong[4] calleeSavedMask; /// 256-bit mask of physical register ids preserved across calls.
+	const(uint)[] vectorScratchRegs; /// Reserved SIMD vector scratch registers for spill materialization.
+	ulong[maskWordCount] calleeSavedMask; /// 320-bit mask of physical register ids preserved across calls.
 	size_t targetIndex = 0; /// Per-target component index passed to `setPerTarget`.
 	uint generalReturnReg = 0; /// ABI general-purpose return register id.
 	uint floatReturnReg = 0; /// ABI floating-point return register id.
+	uint vectorReturnReg = 0; /// ABI SIMD vector return register id.
 	uint spillSlotBytes = 8; /// Size of one scalar spill slot in bytes.
-	uint spillAlignment = 8; /// Required alignment of spill slots in bytes.
+	uint spillAlignment = 8; /// Required alignment of scalar spill slots in bytes.
+	uint vectorSpillSlotBytes = 16; /// Size of one SIMD vector spill slot in bytes.
+	uint vectorSpillAlignment = 16; /// Required alignment of SIMD vector spill slots in bytes.
 	bool callsClobberCallerSaved = true; /// True if non-callee-saved registers are clobbered by direct calls.
 	bool unifiedArgSlots = false; /// True if general and float arguments share positional slot indices.
+	bool vectorSharesFloatBank = true; /// True when vector registers share the floating-point argument bank (e.g. x86-64 XMM).
 }
 
 /// Owned backing storage for a `RegisterProfile` built dynamically from backend `RegisterRange` declarations.
 struct OwnedRegisterProfile {
 	fp.dynarray.DynamicArray!uint generalRegs; /// Owned allocatable general-purpose registers.
 	fp.dynarray.DynamicArray!uint floatRegs; /// Owned allocatable floating-point registers.
+	fp.dynarray.DynamicArray!uint vectorRegs; /// Owned allocatable SIMD vector registers.
 	fp.dynarray.DynamicArray!uint generalArgRegs; /// Owned general ABI argument registers.
 	fp.dynarray.DynamicArray!uint floatArgRegs; /// Owned float ABI argument registers.
+	fp.dynarray.DynamicArray!uint vectorArgRegs; /// Owned SIMD vector ABI argument registers.
 	fp.dynarray.DynamicArray!uint generalScratchRegs; /// Owned reserved general scratch registers.
 	fp.dynarray.DynamicArray!uint floatScratchRegs; /// Owned reserved float scratch registers.
-	ulong[4] calleeSavedMask; /// 256-bit mask of callee-saved physical registers.
+	fp.dynarray.DynamicArray!uint vectorScratchRegs; /// Owned reserved SIMD vector scratch registers.
+	ulong[maskWordCount] calleeSavedMask; /// 320-bit mask of callee-saved physical registers.
 	size_t targetIndex = 0; /// Per-target component index.
 	uint generalReturnReg = 0; /// ABI general-purpose return register id.
 	uint floatReturnReg = 0; /// ABI floating-point return register id.
+	uint vectorReturnReg = 0; /// ABI SIMD vector return register id.
 	uint spillSlotBytes = 8; /// Size of one scalar spill slot in bytes.
-	uint spillAlignment = 8; /// Required alignment of spill slots in bytes.
+	uint spillAlignment = 8; /// Required alignment of scalar spill slots in bytes.
+	uint vectorSpillSlotBytes = 16; /// Size of one SIMD vector spill slot in bytes.
+	uint vectorSpillAlignment = 16; /// Required alignment of SIMD vector spill slots in bytes.
 	bool callsClobberCallerSaved = true; /// True if non-callee-saved registers are clobbered by calls.
 	bool unifiedArgSlots = false; /// True when no separate float bank was declared.
+	bool vectorSharesFloatBank = true; /// True when vector registers share the floating-point argument bank.
 }
 
 /// Frame slot allocated for a `std.stack.allocate` statement inside a lowered function.
@@ -147,7 +169,7 @@ struct RegAssignment {
 struct AllocationResult {
 	fp.dynarray.DynamicArray!StackAllocation stackAllocations; /// Fixed frame slots for `std.stack.allocate` calls.
 	fp.dynarray.DynamicArray!RegAssignment assignments; /// Every allocated entity's virtual and physical register assignment.
-	ulong[4] usedCalleeSavedMask; /// 256-bit mask of callee-saved physical registers assigned to live intervals.
+	ulong[maskWordCount] usedCalleeSavedMask; /// 320-bit mask of callee-saved physical registers assigned to live intervals.
 	uint virtualRegCount = 0; /// Number of distinct canonical virtual registers allocated.
 	uint spillSlotCount = 0; /// Number of scalar stack spill slots assigned.
 	uint spillBytes = 0; /// Total byte size reserved for scalar spill slots.
@@ -193,22 +215,22 @@ bool isCalleeSaved(ref const RegisterProfile profile, uint reg) {
 	return (profile.calleeSavedMask[reg / 64] & (1UL << (reg % 64))) != 0;
 }
 
-/// Tests whether physical register `reg` is set in a 256-bit register mask.
+/// Tests whether physical register `reg` is set in a `maxPhysicalRegs`-bit register mask.
 ///
 /// Params:
-///   mask = Four-word bitmask covering register ids `0 .. 255`.
+///   mask = Five-word bitmask covering register ids `0 .. 319`.
 ///   reg = Physical register id.
 ///
 /// Returns: `true` if bit `reg` is set.
 ///
 /// Examples:
 /// ---
-/// ulong[4] mask;
+/// ulong[maskWordCount] mask;
 /// mask[0] = 1UL << 12;
 /// assert(hasMaskBit(mask, 12));
 /// assert(!hasMaskBit(mask, 13));
 /// ---
-bool hasMaskBit(ref const ulong[4] mask, uint reg) {
+bool hasMaskBit(ref const ulong[maskWordCount] mask, uint reg) {
 	if (reg >= maxPhysicalRegs) return false;
 	return (mask[reg / 64] & (1UL << (reg % 64))) != 0;
 }
@@ -242,17 +264,24 @@ RegisterProfile x64RegisterProfile(X64Abi abi = X64Abi.systemV, size_t targetInd
 	RegisterProfile profile;
 	profile.targetIndex = targetIndex;
 	profile.floatRegs = xmmAlloc[];
+	profile.vectorRegs = xmmAlloc[];
 	profile.generalScratchRegs = x64GenScratch[];
 	profile.floatScratchRegs = x64FloatScratch[];
+	profile.vectorScratchRegs = x64FloatScratch[];
 	profile.generalReturnReg = 0;
 	profile.floatReturnReg = 16;
+	profile.vectorReturnReg = 16;
 	profile.spillSlotBytes = 8;
 	profile.spillAlignment = 8;
+	profile.vectorSpillSlotBytes = 16;
+	profile.vectorSpillAlignment = 16;
 	profile.callsClobberCallerSaved = true;
+	profile.vectorSharesFloatBank = true;
 	if (abi == X64Abi.win64) {
 		profile.generalRegs = winGeneral[];
 		profile.generalArgRegs = winGenArgs[];
 		profile.floatArgRegs = winFloatArgs[];
+		profile.vectorArgRegs = winFloatArgs[];
 		profile.unifiedArgSlots = true;
 		profile.calleeSavedMask[0] = (1UL << 3) | (1UL << 6) | (1UL << 7)
 			| (1UL << 12) | (1UL << 13) | (1UL << 14) | (1UL << 15)
@@ -262,6 +291,7 @@ RegisterProfile x64RegisterProfile(X64Abi abi = X64Abi.systemV, size_t targetInd
 		profile.generalRegs = sysvGeneral[];
 		profile.generalArgRegs = sysvGenArgs[];
 		profile.floatArgRegs = sysvFloatArgs[];
+		profile.vectorArgRegs = sysvFloatArgs[];
 		profile.unifiedArgSlots = false;
 		profile.calleeSavedMask[0] = (1UL << 3) | (1UL << 12) | (1UL << 13) | (1UL << 14) | (1UL << 15);
 	}
@@ -309,22 +339,39 @@ RegisterProfile mizuRegisterProfile(size_t targetIndex = 0) {
 	];
 	static immutable uint[16] argRegs = [22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37];
 	static immutable uint[4] scratchRegs = [17, 18, 19, 20];
+	static immutable uint[28] vectorPool = [
+		256, 257, 258, 259, 260, 261, 262, 263,
+		264, 265, 266, 267, 268, 269, 270, 271,
+		272, 273, 274, 275, 276, 277, 278, 279,
+		280, 281, 282, 283,
+	];
+	static immutable uint[8] vectorArgs = [256, 257, 258, 259, 260, 261, 262, 263];
+	static immutable uint[4] vectorScratch = [284, 285, 286, 287];
 
 	RegisterProfile profile;
 	profile.targetIndex = targetIndex;
 	profile.generalRegs = unified[];
 	profile.floatRegs = unified[];
+	profile.vectorRegs = vectorPool[];
 	profile.generalArgRegs = argRegs[];
 	profile.floatArgRegs = argRegs[];
+	profile.vectorArgRegs = vectorArgs[];
 	profile.generalScratchRegs = scratchRegs[];
 	profile.floatScratchRegs = scratchRegs[];
+	profile.vectorScratchRegs = vectorScratch[];
 	profile.generalReturnReg = 22;
 	profile.floatReturnReg = 22;
+	profile.vectorReturnReg = 256;
 	profile.spillSlotBytes = 8;
 	profile.spillAlignment = 8;
+	profile.vectorSpillSlotBytes = 16;
+	profile.vectorSpillAlignment = 16;
 	profile.callsClobberCallerSaved = true;
 	profile.unifiedArgSlots = true;
+	profile.vectorSharesFloatBank = false;
 	foreach (uint reg; 38 .. 86)
+		profile.calleeSavedMask[reg / 64] |= (1UL << (reg % 64));
+	foreach (uint reg; 272 .. 284)
 		profile.calleeSavedMask[reg / 64] |= (1UL << (reg % 64));
 	return profile;
 }
@@ -344,10 +391,13 @@ RegisterProfile mizuRegisterProfile(size_t targetIndex = 0) {
 void free(ref OwnedRegisterProfile owned) {
 	fp.dynarray.free(owned.generalRegs);
 	fp.dynarray.free(owned.floatRegs);
+	fp.dynarray.free(owned.vectorRegs);
 	fp.dynarray.free(owned.generalArgRegs);
 	fp.dynarray.free(owned.floatArgRegs);
+	fp.dynarray.free(owned.vectorArgRegs);
 	fp.dynarray.free(owned.generalScratchRegs);
 	fp.dynarray.free(owned.floatScratchRegs);
+	fp.dynarray.free(owned.vectorScratchRegs);
 	owned = OwnedRegisterProfile.init;
 }
 
@@ -371,18 +421,25 @@ RegisterProfile profileOf(ref const OwnedRegisterProfile owned) {
 	RegisterProfile profile;
 	profile.generalRegs = fp.dynarray.slice(owned.generalRegs);
 	profile.floatRegs = fp.dynarray.slice(owned.floatRegs);
+	profile.vectorRegs = fp.dynarray.slice(owned.vectorRegs);
 	profile.generalArgRegs = fp.dynarray.slice(owned.generalArgRegs);
 	profile.floatArgRegs = fp.dynarray.slice(owned.floatArgRegs);
+	profile.vectorArgRegs = fp.dynarray.slice(owned.vectorArgRegs);
 	profile.generalScratchRegs = fp.dynarray.slice(owned.generalScratchRegs);
 	profile.floatScratchRegs = fp.dynarray.slice(owned.floatScratchRegs);
+	profile.vectorScratchRegs = fp.dynarray.slice(owned.vectorScratchRegs);
 	profile.calleeSavedMask = owned.calleeSavedMask;
 	profile.targetIndex = owned.targetIndex;
 	profile.generalReturnReg = owned.generalReturnReg;
 	profile.floatReturnReg = owned.floatReturnReg;
+	profile.vectorReturnReg = owned.vectorReturnReg;
 	profile.spillSlotBytes = owned.spillSlotBytes;
 	profile.spillAlignment = owned.spillAlignment;
+	profile.vectorSpillSlotBytes = owned.vectorSpillSlotBytes;
+	profile.vectorSpillAlignment = owned.vectorSpillAlignment;
 	profile.callsClobberCallerSaved = owned.callsClobberCallerSaved;
 	profile.unifiedArgSlots = owned.unifiedArgSlots;
+	profile.vectorSharesFloatBank = owned.vectorSharesFloatBank;
 	return profile;
 }
 
@@ -423,60 +480,63 @@ bool buildRegisterProfile(
 ) {
 	free(owned);
 	bool hasFloatBank = false;
+	bool hasVectorBank = false;
 	foreach (ref range; ranges) {
 		if (range.first > range.last || range.last >= maxPhysicalRegs) return false;
 		if (isFloatRangeKind(range.kind)) hasFloatBank = true;
+		if (isVectorRangeKind(range.kind)) hasVectorBank = true;
 	}
 	owned.targetIndex = targetIndex;
 	owned.spillSlotBytes = spillSlotBytes;
 	owned.spillAlignment = spillAlignment;
+	owned.vectorSpillSlotBytes = 16;
+	owned.vectorSpillAlignment = 16;
 	owned.callsClobberCallerSaved = clobber == CallClobber.callerSaved;
-	bool[maxPhysicalRegs] genScratch = false, floatScratch = false, emptyMask = false;
-	bool[maxPhysicalRegs] seenArgs = false, seenPool = false;
-	if (!appendRangeRegs(owned.generalScratchRegs, ranges, RegisterRangeKind.scratch, emptyMask, genScratch)
-		|| !appendRangeRegs(owned.floatScratchRegs, ranges, RegisterRangeKind.floatScratch, emptyMask, floatScratch)
-		|| !appendRangeRegs(owned.generalArgRegs, ranges, RegisterRangeKind.argument, genScratch, seenArgs)
-		|| !appendRangeRegs(owned.generalRegs, ranges, RegisterRangeKind.callerSaved, genScratch, seenPool)
-		|| !appendRangeRegs(owned.generalRegs, ranges, RegisterRangeKind.calleeSaved, genScratch, seenPool)) {
-		free(owned);
-		return false;
-	}
-	if (fp.dynarray.size(owned.generalRegs) == 0
-		&& !appendRangeRegs(owned.generalRegs, ranges, RegisterRangeKind.argument, genScratch, seenPool)) {
+	if (!populateGeneralBank(ranges, owned)
+		|| !populateFloatBank(ranges, hasFloatBank ? BankPresence.present : BankPresence.absent, owned)
+		|| !populateVectorBank(ranges, hasFloatBank ? BankPresence.present : BankPresence.absent, hasVectorBank ? BankPresence.present : BankPresence.absent, owned)) {
 		free(owned);
 		return false;
 	}
 	foreach (ref range; ranges)
-		if (range.kind == RegisterRangeKind.calleeSaved || range.kind == RegisterRangeKind.floatCalleeSaved)
+		if (range.kind == RegisterRangeKind.calleeSaved || range.kind == RegisterRangeKind.floatCalleeSaved || range.kind == RegisterRangeKind.vectorCalleeSaved)
 			foreach (uint reg; range.first .. range.last + 1) pushMaskBit(owned.calleeSavedMask, reg);
-	owned.generalReturnReg = firstOrZero(owned.generalArgRegs, owned.generalRegs);
-	if (!hasFloatBank) {
-		owned.unifiedArgSlots = true;
-		owned.floatReturnReg = owned.generalReturnReg;
-		if (!copyRegArray(owned.floatRegs, fp.dynarray.slice(owned.generalRegs))
-			|| !copyRegArray(owned.floatArgRegs, fp.dynarray.slice(owned.generalArgRegs))
-			|| !copyRegArray(owned.floatScratchRegs, fp.dynarray.slice(owned.generalScratchRegs))) {
-			free(owned);
-			return false;
-		}
-		return true;
-	}
-	seenArgs[] = false;
-	seenPool[] = false;
-	if (!appendRangeRegs(owned.floatArgRegs, ranges, RegisterRangeKind.floatArgument, floatScratch, seenArgs)
-		|| !appendRangeRegs(owned.floatRegs, ranges, RegisterRangeKind.floatCallerSaved, floatScratch, seenPool)
-		|| !appendRangeRegs(owned.floatRegs, ranges, RegisterRangeKind.floatCalleeSaved, floatScratch, seenPool)) {
-		free(owned);
-		return false;
-	}
-	if (fp.dynarray.size(owned.floatRegs) == 0
-		&& !appendRangeRegs(owned.floatRegs, ranges, RegisterRangeKind.floatArgument, floatScratch, seenPool)) {
-		free(owned);
-		return false;
-	}
-	owned.unifiedArgSlots = false;
-	owned.floatReturnReg = firstOrZero(owned.floatArgRegs, owned.floatRegs);
 	return true;
+}
+
+/// Classifies resolved type `type` into its target register bank (`general`, `floating`, or `vector`).
+/// Half-precision scalar floats (`f16`, `bf16`) stay in `RegisterClass.general` so 16-bit loads, stores, and bit reinterprets match `u16`, while SIMD vectors (`PointerKind.vector`) select `RegisterClass.vector`.
+///
+/// Params:
+///   evaluation = Core evaluation holding the entity store and type layout queries.
+///   type = Type entity (alias or concrete type).
+///
+/// Returns: Target `RegisterClass` for values of `type`.
+///
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(registerClassOf(evaluation, ecrs.context.addEntity(store)) == RegisterClass.general);
+/// ---
+RegisterClass registerClassOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type) {
+	if (type == ecrs.registry.invalidEntity) return RegisterClass.general;
+	immutable resolved = doir.core.types.demandThrough(evaluation, type);
+	if (const ptrInfo = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, resolved)) {
+		if (ptrInfo.kind == doir.core.components.types.PointerKind.vector)
+			return RegisterClass.vector;
+		return RegisterClass.general;
+	}
+	if ((doir.core.types.flagsAt(evaluation, resolved, doir.core.positions.end) & doir.core.components.ast.Flags.Float) != 0) {
+		const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*evaluation.store, resolved);
+		if (definition !is null && definition.size >= 32)
+			return RegisterClass.floating;
+	}
+	return RegisterClass.general;
 }
 
 
@@ -872,13 +932,112 @@ private bool refuse(ref Allocator state) {
 	return false;
 }
 
-private void pushMaskBit(ref ulong[4] mask, uint reg) {
+private enum BankPresence : ubyte {
+	absent,
+	present,
+}
+
+private void pushMaskBit(ref ulong[maskWordCount] mask, uint reg) {
 	if (reg < maxPhysicalRegs) mask[reg / 64] |= (1UL << (reg % 64));
 }
 
 private bool isFloatRangeKind(RegisterRangeKind kind) {
 	return kind == RegisterRangeKind.floatCallerSaved || kind == RegisterRangeKind.floatCalleeSaved
 		|| kind == RegisterRangeKind.floatArgument || kind == RegisterRangeKind.floatScratch;
+}
+
+private bool isVectorRangeKind(RegisterRangeKind kind) {
+	return kind == RegisterRangeKind.vectorCallerSaved || kind == RegisterRangeKind.vectorCalleeSaved
+		|| kind == RegisterRangeKind.vectorArgument || kind == RegisterRangeKind.vectorScratch;
+}
+
+private bool rangesOverlap(const(uint)[] first, const(uint)[] second) {
+	foreach (reg; first)
+		foreach (other; second)
+			if (reg == other) return true;
+	return false;
+}
+
+private bool populateGeneralBank(const(RegisterRange)[] ranges, ref OwnedRegisterProfile owned) {
+	bool[maxPhysicalRegs] scratchMask = false, emptyMask = false;
+	bool[maxPhysicalRegs] seenArgs = false, seenPool = false;
+	if (!appendRangeRegs(owned.generalScratchRegs, ranges, RegisterRangeKind.scratch, emptyMask, scratchMask)
+		|| !appendRangeRegs(owned.generalArgRegs, ranges, RegisterRangeKind.argument, scratchMask, seenArgs)
+		|| !appendRangeRegs(owned.generalRegs, ranges, RegisterRangeKind.callerSaved, scratchMask, seenPool)
+		|| !appendRangeRegs(owned.generalRegs, ranges, RegisterRangeKind.calleeSaved, scratchMask, seenPool))
+		return false;
+	if (fp.dynarray.size(owned.generalRegs) == 0
+		&& !appendRangeRegs(owned.generalRegs, ranges, RegisterRangeKind.argument, scratchMask, seenPool))
+		return false;
+	owned.generalReturnReg = firstOrZero(owned.generalArgRegs, owned.generalRegs);
+	return true;
+}
+
+private bool populateFloatBank(const(RegisterRange)[] ranges, BankPresence floatBank, ref OwnedRegisterProfile owned) {
+	if (floatBank == BankPresence.absent) {
+		owned.unifiedArgSlots = true;
+		owned.floatReturnReg = owned.generalReturnReg;
+		return copyRegArray(owned.floatRegs, fp.dynarray.slice(owned.generalRegs))
+			&& copyRegArray(owned.floatArgRegs, fp.dynarray.slice(owned.generalArgRegs))
+			&& copyRegArray(owned.floatScratchRegs, fp.dynarray.slice(owned.generalScratchRegs));
+	}
+	bool[maxPhysicalRegs] scratchMask = false, emptyMask = false;
+	bool[maxPhysicalRegs] seenArgs = false, seenPool = false;
+	if (!appendRangeRegs(owned.floatScratchRegs, ranges, RegisterRangeKind.floatScratch, emptyMask, scratchMask)
+		|| !appendRangeRegs(owned.floatArgRegs, ranges, RegisterRangeKind.floatArgument, scratchMask, seenArgs)
+		|| !appendRangeRegs(owned.floatRegs, ranges, RegisterRangeKind.floatCallerSaved, scratchMask, seenPool)
+		|| !appendRangeRegs(owned.floatRegs, ranges, RegisterRangeKind.floatCalleeSaved, scratchMask, seenPool))
+		return false;
+	if (fp.dynarray.size(owned.floatRegs) == 0
+		&& !appendRangeRegs(owned.floatRegs, ranges, RegisterRangeKind.floatArgument, scratchMask, seenPool))
+		return false;
+	owned.unifiedArgSlots = false;
+	owned.floatReturnReg = firstOrZero(owned.floatArgRegs, owned.floatRegs);
+	return true;
+}
+
+private bool populateVectorBank(const(RegisterRange)[] ranges, BankPresence floatBank, BankPresence vectorBank, ref OwnedRegisterProfile owned) {
+	if (vectorBank == BankPresence.absent) {
+		owned.vectorReturnReg = owned.floatReturnReg;
+		owned.vectorSharesFloatBank = true;
+		return copyRegArray(owned.vectorRegs, fp.dynarray.slice(owned.floatRegs))
+			&& copyRegArray(owned.vectorArgRegs, fp.dynarray.slice(owned.floatArgRegs))
+			&& copyRegArray(owned.vectorScratchRegs, fp.dynarray.slice(owned.floatScratchRegs));
+	}
+	bool[maxPhysicalRegs] scratchMask = false, emptyMask = false;
+	bool[maxPhysicalRegs] seenArgs = false, seenPool = false;
+	if (!appendRangeRegs(owned.vectorScratchRegs, ranges, RegisterRangeKind.vectorScratch, emptyMask, scratchMask)
+		|| !appendRangeRegs(owned.vectorArgRegs, ranges, RegisterRangeKind.vectorArgument, scratchMask, seenArgs)
+		|| !appendRangeRegs(owned.vectorRegs, ranges, RegisterRangeKind.vectorCallerSaved, scratchMask, seenPool)
+		|| !appendRangeRegs(owned.vectorRegs, ranges, RegisterRangeKind.vectorCalleeSaved, scratchMask, seenPool))
+		return false;
+	if (fp.dynarray.size(owned.vectorRegs) == 0
+		&& !appendRangeRegs(owned.vectorRegs, ranges, RegisterRangeKind.vectorArgument, scratchMask, seenPool))
+		return false;
+	owned.vectorReturnReg = firstOrZero(owned.vectorArgRegs, owned.vectorRegs);
+	owned.vectorSharesFloatBank = floatBank == BankPresence.present
+		&& rangesOverlap(fp.dynarray.slice(owned.vectorRegs), fp.dynarray.slice(owned.floatRegs));
+	return true;
+}
+
+private const(uint)[] poolForClass(ref const RegisterProfile profile, RegisterClass regClass) {
+	final switch (regClass) {
+		case RegisterClass.general: return profile.generalRegs;
+		case RegisterClass.floating: return profile.floatRegs.length != 0 ? profile.floatRegs : profile.generalRegs;
+		case RegisterClass.vector:
+			if (profile.vectorRegs.length != 0) return profile.vectorRegs;
+			return profile.floatRegs.length != 0 ? profile.floatRegs : profile.generalRegs;
+	}
+}
+
+private const(uint)[] argBankForClass(ref const RegisterProfile profile, RegisterClass regClass) {
+	final switch (regClass) {
+		case RegisterClass.general: return profile.generalArgRegs;
+		case RegisterClass.floating: return profile.floatArgRegs.length != 0 ? profile.floatArgRegs : profile.generalArgRegs;
+		case RegisterClass.vector:
+			if (profile.vectorArgRegs.length != 0) return profile.vectorArgRegs;
+			return profile.floatArgRegs.length != 0 ? profile.floatArgRegs : profile.generalArgRegs;
+	}
 }
 
 private bool appendRangeRegs(
@@ -924,12 +1083,6 @@ private bool intervalsOverlap(ref const Interval left, ref const Interval right)
 
 // --- pass 1: value discovery and virtual register assignment -----------------
 
-private bool isFloatType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type) {
-	if (type == ecrs.registry.invalidEntity) return false;
-	immutable resolved = doir.core.types.demandThrough(evaluation, type);
-	return (doir.core.types.flagsAt(evaluation, resolved, doir.core.positions.end) & doir.core.components.ast.Flags.Float) != 0;
-}
-
 private bool producesRuntimeValue(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, const(char)[] path, const(char)[] builtin) {
 	if (path == "place_label" || path == "jump_to" || path == "jump_to_if" || path == "return" || path == "halt" || builtin == "return" || builtin == "assembler.share_register" || builtin == "assembler.pin_register")
 		return false;
@@ -961,18 +1114,23 @@ private bool isCallClobberingStatement(ref const Allocator state, ecrs.registry.
 private bool discoverValues(ref Allocator state) {
 	auto evaluation = state.evaluation;
 	auto store = evaluation.store;
-	size_t genArg = 0, floatArg = 0, unifiedArg = 0;
+	size_t genArg = 0, floatArg = 0, vectorArg = 0, unifiedArg = 0;
 	foreach (parameter; fp.dynarray.slice(state.lowered.parameters)) {
 		if (!producesRuntimeValue(*evaluation, parameter, null, null)) continue;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
-		immutable regClass = isFloatType(*evaluation, declared.type) ? RegisterClass.floating : RegisterClass.general;
+		immutable regClass = registerClassOf(*evaluation, declared.type);
 		uint hint = noRegisterHint;
-		if (state.profile.unifiedArgSlots) {
-			const regs = regClass == RegisterClass.floating ? state.profile.floatArgRegs : state.profile.generalArgRegs;
+		if (regClass == RegisterClass.vector && !state.profile.vectorSharesFloatBank) {
+			const regs = argBankForClass(*state.profile, RegisterClass.vector);
+			if (vectorArg < regs.length) hint = regs[vectorArg];
+			++vectorArg;
+		} else if (state.profile.unifiedArgSlots) {
+			const regs = argBankForClass(*state.profile, regClass);
 			if (unifiedArg < regs.length) hint = regs[unifiedArg];
 			++unifiedArg;
-		} else if (regClass == RegisterClass.floating) {
-			if (floatArg < state.profile.floatArgRegs.length) hint = state.profile.floatArgRegs[floatArg];
+		} else if (regClass == RegisterClass.floating || regClass == RegisterClass.vector) {
+			const regs = argBankForClass(*state.profile, regClass);
+			if (floatArg < regs.length) hint = regs[floatArg];
 			++floatArg;
 		} else {
 			if (genArg < state.profile.generalArgRegs.length) hint = state.profile.generalArgRegs[genArg];
@@ -1005,7 +1163,7 @@ private bool discoverStatements(ref Allocator state) {
 			if (!recordStackAllocation(state, statement)) return false;
 		if (!producesRuntimeValue(*evaluation, statement, path, builtin)) continue;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
-		immutable regClass = isFloatType(*evaluation, declared.type) ? RegisterClass.floating : RegisterClass.general;
+		immutable regClass = registerClassOf(*evaluation, declared.type);
 		immutable index = cast(uint) fp.dynarray.size(state.values);
 		if (!fp.dynarray.pushBack(state.values, ValueEntry(statement, ecrs.registry.invalidEntity, pos, index, noRegisterHint, noRegisterHint, regClass))) return refuse(state);
 	}
@@ -1099,7 +1257,7 @@ private bool checkShareTypes(ref Allocator state, ecrs.registry.EntityId stateme
 		}
 	}
 	if (state.values[firstIndex].regClass != state.values[secondIndex].regClass) {
-		cast(void) doir.core.evaluation.report(*evaluation, sourceOf(*store, statement), diagnose.Kind.error, "REG-Share: cannot share a register between general and floating-point values", "ensure both operands of `compiler.assembler.share_register` belong to the same register class");
+		cast(void) doir.core.evaluation.report(*evaluation, sourceOf(*store, statement), diagnose.Kind.error, "REG-Share: cannot share a register between values of different register classes", "ensure both operands of `compiler.assembler.share_register` belong to the same register class");
 		return false;
 	}
 	return true;
@@ -1119,7 +1277,7 @@ private bool collectPins(ref Allocator state) {
 		if (valueIndex == fp.pointer.notFound) continue;
 		const regConstant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, inputs.related[2]);
 		if (regConstant is null || regConstant.kind != doir.core.components.semantics.ComptimeKind.integer || regConstant.bits >= maxPhysicalRegs) {
-			cast(void) doir.core.evaluation.report(*evaluation, sourceOf(*store, statement), diagnose.Kind.error, "REG-Phys: `compiler.assembler.pin_register` target register is out of range", "pass a valid physical register id below 256");
+			cast(void) doir.core.evaluation.report(*evaluation, sourceOf(*store, statement), diagnose.Kind.error, "REG-Phys: `compiler.assembler.pin_register` target register is out of range", "pass a valid physical register id below 320");
 			return false;
 		}
 		immutable reg = cast(uint) regConstant.bits;
@@ -1347,7 +1505,7 @@ private void expireOldIntervals(ref Allocator state, uint currentStart, ref bool
 }
 
 private uint pickFreeRegister(ref const Allocator state, ref const Interval iv, ref const bool[maxPhysicalRegs] inUse) {
-	const pool = iv.regClass == RegisterClass.floating ? state.profile.floatRegs : state.profile.generalRegs;
+	const pool = poolForClass(*state.profile, iv.regClass);
 	if (iv.hintReg != noRegisterHint && iv.hintReg < maxPhysicalRegs && !inUse[iv.hintReg] && !overlapsPinned(state, iv, iv.hintReg)) {
 		if (!iv.crossesCall || isCalleeSaved(*state.profile, iv.hintReg))
 			foreach (reg; pool)
@@ -1393,7 +1551,7 @@ private bool spillInterval(ref Allocator state, size_t intervalIndex, ref bool[m
 			break;
 		}
 	}
-	immutable slotOffset = allocateSpillSlot(state);
+	immutable slotOffset = allocateSpillSlot(state, iv.regClass);
 	if (victimPos != fp.pointer.notFound) {
 		immutable victimIndex = active[victimPos];
 		immutable stolenReg = state.intervals[victimIndex].assigned.value;
@@ -1411,10 +1569,15 @@ private bool spillInterval(ref Allocator state, size_t intervalIndex, ref bool[m
 	return true;
 }
 
-private uint allocateSpillSlot(ref Allocator state) {
-	immutable alignment = state.profile.spillAlignment == 0 ? 8 : state.profile.spillAlignment;
+private uint allocateSpillSlot(ref Allocator state, RegisterClass regClass) {
+	immutable slotBytes = regClass == RegisterClass.vector
+		? (state.profile.vectorSpillSlotBytes == 0 ? 16 : state.profile.vectorSpillSlotBytes)
+		: (state.profile.spillSlotBytes == 0 ? 8 : state.profile.spillSlotBytes);
+	immutable alignment = regClass == RegisterClass.vector
+		? (state.profile.vectorSpillAlignment == 0 ? 16 : state.profile.vectorSpillAlignment)
+		: (state.profile.spillAlignment == 0 ? 8 : state.profile.spillAlignment);
 	immutable offset = cast(uint) fp.algorithms.alignUp(state.result.spillBytes, alignment);
-	state.result.spillBytes = offset + state.profile.spillSlotBytes;
+	state.result.spillBytes = offset + slotBytes;
 	++state.result.spillSlotCount;
 	return offset;
 }
@@ -1822,4 +1985,62 @@ version(unittest) {
 	static assert(ecrs.registry.hasRemapEntities!StackAllocation, "StackAllocation implements remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!RegAssignment, "RegAssignment implements remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!AllocationResult, "AllocationResult implements remapEntities");
+}
+
+@system unittest { // vector register ranges build split Mizu vs shared x86-64 banks and classify half-floats and vectors
+	OwnedRegisterProfile mizuVec;
+	scope(exit) free(mizuVec);
+	immutable RegisterRange[8] mizuRanges = [
+		RegisterRange(RegisterRangeKind.argument, 22, 29),
+		RegisterRange(RegisterRangeKind.callerSaved, 1, 16),
+		RegisterRange(RegisterRangeKind.calleeSaved, 30, 37),
+		RegisterRange(RegisterRangeKind.scratch, 17, 20),
+		RegisterRange(RegisterRangeKind.vectorArgument, 256, 263),
+		RegisterRange(RegisterRangeKind.vectorCallerSaved, 256, 271),
+		RegisterRange(RegisterRangeKind.vectorCalleeSaved, 272, 283),
+		RegisterRange(RegisterRangeKind.vectorScratch, 284, 287),
+	];
+	assert(buildRegisterProfile(mizuRanges[], mizuVec), "Mizu vector profile builds cleanly");
+	const mView = profileOf(mizuVec);
+	assert(mView.unifiedArgSlots, "scalar float shares general bank on Mizu");
+	assert(!mView.vectorSharesFloatBank, "Mizu v0..v31 vector bank is separate from scalar bank");
+	assert(mView.vectorArgRegs.length == 8, "Mizu exposes 8 vector argument regs");
+	assert(mView.vectorReturnReg == 256, "Mizu returns vectors in v0");
+	assert(isCalleeSaved(mView, 272), "Mizu v16 is callee-saved");
+	assert(!isCalleeSaved(mView, 256), "Mizu v0 is caller-saved");
+
+	OwnedRegisterProfile x64Vec;
+	scope(exit) free(x64Vec);
+	immutable RegisterRange[8] x64Ranges = [
+		RegisterRange(RegisterRangeKind.argument, 7, 7),
+		RegisterRange(RegisterRangeKind.callerSaved, 7, 7),
+		RegisterRange(RegisterRangeKind.scratch, 10, 11),
+		RegisterRange(RegisterRangeKind.floatArgument, 16, 23),
+		RegisterRange(RegisterRangeKind.floatCallerSaved, 16, 28),
+		RegisterRange(RegisterRangeKind.floatScratch, 29, 30),
+		RegisterRange(RegisterRangeKind.vectorArgument, 16, 23),
+		RegisterRange(RegisterRangeKind.vectorCallerSaved, 16, 28),
+	];
+	assert(buildRegisterProfile(x64Ranges[], x64Vec), "x86-64 shared XMM vector profile builds cleanly");
+	const xView = profileOf(x64Vec);
+	assert(!xView.unifiedArgSlots, "x86-64 splits GPR and XMM args");
+	assert(xView.vectorSharesFloatBank, "x86-64 vector bank shares XMM argument slots with floats");
+	assert(xView.vectorReturnReg == 16, "x86-64 returns vectors in xmm0");
+
+	Fixture fixture;
+	openFixture(fixture, "f32_t : alias = machine.f32\n"
+		~ "f16_t : alias = machine.f16\n"
+		~ "bf16_t : alias = machine.bf16\n"
+		~ "v4f32 : type = compiler.pointer(f32_t)\n");
+	scope(exit) closeFixture(fixture);
+	const root = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program);
+	assert(registerClassOf(fixture.evaluation, root.related[0]) == RegisterClass.floating, "f32 uses floating bank");
+	assert(registerClassOf(fixture.evaluation, root.related[1]) == RegisterClass.general, "f16 scalar stays in general bank");
+	assert(registerClassOf(fixture.evaluation, root.related[2]) == RegisterClass.general, "bf16 scalar stays in general bank");
+	const v4Def = doir.core.types.demandThrough(fixture.evaluation, root.related[3]);
+	doir.core.components.types.PointerInformation ptrInfo = ecrs.context.getComponent!(doir.core.components.types.PointerInformation)(fixture.store, v4Def);
+	ptrInfo.kind = doir.core.components.types.PointerKind.vector;
+	ptrInfo.elementCount = 4;
+	assert(ecrs.context.setComponent!(doir.core.components.types.PointerInformation)(fixture.store, v4Def, ptrInfo), "writes vector PointerInformation");
+	assert(registerClassOf(fixture.evaluation, root.related[3]) == RegisterClass.vector, "vector type uses vector bank");
 }

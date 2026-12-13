@@ -14,6 +14,7 @@ static import diagnose;
 static import doir.core.attributes;
 static import doir.core.components.ast;
 static import doir.core.components.effects;
+static import doir.core.components.lowering;
 static import doir.core.components.semantics;
 static import doir.core.components.source;
 static import doir.core.components.types;
@@ -139,7 +140,7 @@ private extern(C) HookResult fromEntityHook(void* host, ecrs.registry.EntityId, 
 	auto evaluation = &evaluationOf(host);
 	auto given = argumentsOf(arguments, count);
 	if (given.length != 1 || given[0].kind != doir.core.components.semantics.ComptimeKind.entity) return HookResult.pending;
-	if (const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, given[0].entity)) {
+	if (const folded = doir.core.components.lowering.findPerTarget!(doir.core.components.semantics.Comptime)(*evaluation.store, given[0].entity, evaluation.activeTarget)) {
 		if (folded.kind == doir.core.components.semantics.ComptimeKind.integer
 			|| folded.kind == doir.core.components.semantics.ComptimeKind.float_
 			|| folded.kind == doir.core.components.semantics.ComptimeKind.bytes
@@ -157,7 +158,7 @@ private extern(C) HookResult typeOfHook(void* host, ecrs.registry.EntityId, ecrs
 	auto given = argumentsOf(arguments, count);
 	if (given.length != 1 || given[0].kind != doir.core.components.semantics.ComptimeKind.entity) return HookResult.pending;
 	doir.core.types.demand(*evaluation, given[0].entity);
-	auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, given[0].entity);
+	auto type = doir.core.components.lowering.findPerTarget!(doir.core.components.ast.TypeOf)(*evaluation.store, given[0].entity, evaluation.activeTarget);
 	return type is null ? HookResult.pending : answer(result, doir.core.components.semantics.Comptime([type.type], 0, doir.core.components.semantics.ComptimeKind.entity));
 }
 

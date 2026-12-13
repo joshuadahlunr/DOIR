@@ -19,6 +19,7 @@ static import doir.core.components.ast;
 static import doir.core.components.semantics;
 static import doir.core.evaluation;
 static import doir.core.folding;
+static import doir.core.locations;
 static import doir.core.strings;
 static import doir.core.types;
 static import ecrs.context;
@@ -138,6 +139,16 @@ private bool isStd(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry
 	return root !is null && doir.core.evaluation.levelOf(evaluation, root.parent) != fp.pointer.notFound;
 }
 
+private ecrs.registry.EntityId enclosingRoot(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	ecrs.registry.EntityId at = entity;
+	foreach (climb; 0 .. doir.core.locations.maxClimb) {
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(store, at);
+		if (parent is null) break;
+		at = parent.parent;
+	}
+	return at;
+}
+
 /// Whether the call `declaration` holds, its callee resolved, is one the core profile allows (`P-Core`); a call it rejects is reported at the declaration.
 /// A declaration that calls nothing is allowed, and so is every call under the full profile (`P-Full`).
 /// Returns false for a rejected call, and on a refused allocation while reporting it, which sets `evaluation.refused`.
@@ -161,6 +172,8 @@ bool allowed(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Entit
 	auto store = evaluation.store;
 	auto call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, declaration);
 	if (call is null || evaluation.strings is null || evaluation.profile == Profile.full) return true;
+	immutable level = doir.core.evaluation.levelOf(evaluation, enclosingRoot(*store, declaration));
+	if (level != 0 && level != fp.pointer.notFound) return true;
 	immutable callee = doir.core.types.through(*store, call.callee);
 	char[128] buffer;
 	const path = builtinPath(evaluation, callee, buffer);

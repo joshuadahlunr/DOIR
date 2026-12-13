@@ -1,0 +1,749 @@
+// Pure-DOIR core `std` lowering passes (`SIMD-Legalize`, `L-Bind`, `AT-Core`, `IR-Build`).
+// `standard.doir` pastes this file into `std` (`I-Paste`), binding `legalize_vectors` at `std`'s level scope so any target or program schedule can invoke `"legalize_vectors"` (or `"until_stable(legalize_vectors)"`) over Level-0 `compiler.attributes` and `compiler.builder`.
+// Entity handles stay in bindings and private ECRS attributes (`low_half_attr`, `high_half_attr`) rather than stack/heap memory so `MEM-Escape` and `E-Remap` hold without exception.
+
+passes : namespace = {
+	// Private ECRS attribute tags recording the `(low_half, high_half)` legalized vector entities produced when splitting a wide vector statement (`SIMD-Legalize`).
+	low_half_attr : type = {}
+	high_half_attr : type = {}
+
+	low_half_id_t : type = () -> compiler.pointer_sized
+	_ : type = compiler.always_comptime(low_half_id_t)
+	low_half_id : low_half_id_t = {
+		tag : compiler.entity = compiler.entity_of(low_half_attr)
+		id : compiler.pointer_sized = compiler.attributes.id_of_type(tag)
+		_ : _ = std.return(id)
+	}
+
+	high_half_id : low_half_id_t = {
+		tag : compiler.entity = compiler.entity_of(high_half_attr)
+		id : compiler.pointer_sized = compiler.attributes.id_of_type(tag)
+		_ : _ = std.return(id)
+	}
+
+	// Returns `true` when `entity` carries flag `bit`.
+	has_flag_t : type = (entity: compiler.entity, bit: compiler.u64) -> std.u1
+	_ : type = compiler.always_comptime(has_flag_t)
+	has_flag : has_flag_t = {
+		has_f : std.u1 = compiler.attributes.has(entity, compiler.attributes.core.id_flags)
+		read_f : block = {
+			zero : compiler.u64 = 0
+			f_val : compiler.attributes.core.flags = compiler.attributes.get(entity, compiler.attributes.core.id_flags)
+			bits_field : compiler.entity = compiler.entity_of(compiler.attributes.core.flags.bits)
+			bits : compiler.u64 = compiler.field_of(f_val, bits_field)
+			masked : compiler.u64 = std.bitwise_and(bits, bit)
+			set : std.u1 = std.integer.is_not_equal(masked, zero)
+			_ : _ = std.block_result(set)
+		}
+		no_f : block = {
+			_ : _ = std.block_result(std.false)
+		}
+		out : std.u1 = std.if(has_f, read_f, no_f)
+		_ : _ = std.return(out)
+	}
+
+	// Returns the resolved callee entity of call statement `call_entity`.
+	callee_of_t : type = (call_entity: compiler.entity) -> compiler.entity
+	_ : type = compiler.always_comptime(callee_of_t)
+	callee_of : callee_of_t = {
+		info : compiler.attributes.core.call_information = compiler.attributes.get(call_entity, compiler.attributes.core.id_call_information)
+		callee_field : compiler.entity = compiler.entity_of(compiler.attributes.core.call_information.callee)
+		out : compiler.entity = compiler.field_of(info, callee_field)
+		_ : _ = std.return(out)
+	}
+
+	// Returns the statement count of block entity `block_entity`.
+	block_count_t : type = (block_entity: compiler.entity) -> compiler.pointer_sized
+	_ : type = compiler.always_comptime(block_count_t)
+	block_count : block_count_t = {
+		has_b : std.u1 = compiler.attributes.has(block_entity, compiler.attributes.core.id_block)
+		read_b : block = {
+			info : compiler.attributes.core.block = compiler.attributes.get(block_entity, compiler.attributes.core.id_block)
+			cnt_field : compiler.entity = compiler.entity_of(compiler.attributes.core.block.count)
+			cnt : compiler.pointer_sized = compiler.field_of(info, cnt_field)
+			_ : _ = std.block_result(cnt)
+		}
+		no_b : block = {
+			zero : compiler.pointer_sized = 0
+			_ : _ = std.block_result(zero)
+		}
+		out : compiler.pointer_sized = std.if(has_b, read_b, no_b)
+		_ : _ = std.return(out)
+	}
+
+	// Safely returns the declared type entity of `entity`, or `compiler.invalid_entity` when `entity` carries no `TypeOf` component (e.g. `_ : _ = std.halt()`).
+	safe_type_of_t : type = (entity: compiler.entity) -> compiler.entity
+	_ : type = compiler.always_comptime(safe_type_of_t)
+	_ : type = std.functions.never_inline(safe_type_of_t)
+	safe_type_of : safe_type_of_t = {
+		has_t : std.u1 = compiler.attributes.has(entity, compiler.attributes.core.id_type_of)
+		yes_t : block = {
+			info : compiler.attributes.core.type_of = compiler.attributes.get(entity, compiler.attributes.core.id_type_of)
+			ty_field : compiler.entity = compiler.entity_of(compiler.attributes.core.type_of.type_entity)
+			t : compiler.entity = compiler.field_of(info, ty_field)
+			_ : _ = std.block_result(t)
+		}
+		no_t : block = {
+			_ : _ = std.block_result(compiler.invalid_entity)
+		}
+		out : compiler.entity = std.if(has_t, yes_t, no_t)
+		_ : _ = std.return(out)
+	}
+
+	// Returns `true` when `type_entity` is a SIMD vector wider than 128 bits with an even lane count `>= 4` (`SIMD-Legalize`).
+	is_wide_vector_t : type = (type_entity: compiler.entity) -> std.u1
+	_ : type = compiler.always_comptime(is_wide_vector_t)
+	_ : type = std.functions.never_inline(is_wide_vector_t)
+	is_wide_vector : is_wide_vector_t = {
+		is_inv : std.u1 = compiler.handle_equal(type_entity, compiler.invalid_entity)
+		inv_blk : block = {
+			_ : _ = std.block_result(std.false)
+		}
+		not_inv : block = {
+			has_pi : std.u1 = compiler.attributes.has(type_entity, compiler.attributes.core.id_pointer_information)
+			has_td : std.u1 = compiler.attributes.has(type_entity, compiler.attributes.core.id_type_definition)
+			has_both : std.u1 = std.logical_and(has_pi, has_td)
+			check_w : block = {
+				pi : compiler.attributes.core.pointer_information = compiler.attributes.get(type_entity, compiler.attributes.core.id_pointer_information)
+				kind_f : compiler.entity = compiler.entity_of(compiler.attributes.core.pointer_information.kind)
+				cnt_f : compiler.entity = compiler.entity_of(compiler.attributes.core.pointer_information.element_count)
+				kind : compiler.byte = compiler.field_of(pi, kind_f)
+				is_vec : std.u1 = std.integer.is_equal(kind, compiler.attributes.pointer_kind.vector)
+				lanes : compiler.pointer_sized = compiler.field_of(pi, cnt_f)
+				td : compiler.attributes.core.type_definition = compiler.attributes.get(type_entity, compiler.attributes.core.id_type_definition)
+				sz_f : compiler.entity = compiler.entity_of(compiler.attributes.core.type_definition.size_bits)
+				bits : compiler.pointer_sized = compiler.field_of(td, sz_f)
+				%128 : compiler.pointer_sized = 128
+				%4 : compiler.pointer_sized = 4
+				%1 : compiler.pointer_sized = 1
+				%0 : compiler.pointer_sized = 0
+				wide : std.u1 = std.integer.is_greater(bits, %128)
+				ge4 : std.u1 = std.integer.is_greater_equal(lanes, %4)
+				rem : compiler.pointer_sized = std.bitwise_and(lanes, %1)
+				even : std.u1 = std.integer.is_equal(rem, %0)
+				v_w : std.u1 = std.logical_and(is_vec, wide)
+				g_e : std.u1 = std.logical_and(ge4, even)
+				ok : std.u1 = std.logical_and(v_w, g_e)
+				_ : _ = std.block_result(ok)
+			}
+			no_vec : block = {
+				_ : _ = std.block_result(std.false)
+			}
+			ans : std.u1 = std.if(has_both, check_w, no_vec)
+			_ : _ = std.block_result(ans)
+		}
+		out : std.u1 = std.if(is_inv, inv_blk, not_inv)
+		_ : _ = std.return(out)
+	}
+
+	// Builds the half-width vector type `vector(T, N / 2)` for a wide vector `wide_vec_type`.
+	half_vector_type_t : type = (wide_vec_type: compiler.entity) -> compiler.entity
+	_ : type = compiler.always_comptime(half_vector_type_t)
+	half_vector_type : half_vector_type_t = {
+		two : std.pointer_sized = 2
+		elem : compiler.entity = std.meta.types.pointed_to_type(wide_vec_type)
+		lanes : std.pointer_sized = std.meta.types.vector_lane_count(wide_vec_type)
+		half_lanes : std.pointer_sized = std.integer.divide(lanes, two)
+		out : compiler.entity = std.meta.types.vector(elem, half_lanes)
+		_ : _ = std.return(out)
+	}
+
+	// Records `(lo, hi)` on `source_entity` and removes `source_entity` from `block_entity`.
+	record_split_t : type = (block_entity: compiler.entity, source_entity: compiler.entity, lo: compiler.entity, hi: compiler.entity) -> void
+	_ : type = compiler.always_comptime(record_split_t)
+	record_split : record_split_t = {
+		lid : compiler.pointer_sized = low_half_id()
+		hid : compiler.pointer_sized = high_half_id()
+		_ : compiler.entity = compiler.attributes.set(source_entity, lid, lo)
+		_ : compiler.entity = compiler.attributes.set(source_entity, hid, hi)
+		_ : std.u1 = compiler.builder.remove_statement(block_entity, source_entity)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Returns `true` when `entity` has already been split into `(low_half, high_half)`.
+	is_split_t : type = (entity: compiler.entity) -> std.u1
+	_ : type = compiler.always_comptime(is_split_t)
+	is_split : is_split_t = {
+		lid : compiler.pointer_sized = low_half_id()
+		has_l : std.u1 = compiler.attributes.has(entity, lid)
+		_ : _ = std.return(has_l)
+	}
+
+	// Reads the recorded low or high half (`want_high == 0` -> low, `1` -> high) of a split wide-vector statement.
+	get_half_t : type = (entity: compiler.entity, want_high: std.u1) -> compiler.entity
+	_ : type = compiler.always_comptime(get_half_t)
+	get_half : get_half_t = {
+		read_hi : block = {
+			hid : compiler.pointer_sized = high_half_id()
+			h : compiler.entity = compiler.attributes.get(entity, hid)
+			_ : _ = std.block_result(h)
+		}
+		read_lo : block = {
+			lid : compiler.pointer_sized = low_half_id()
+			l : compiler.entity = compiler.attributes.get(entity, lid)
+			_ : _ = std.block_result(l)
+		}
+		out : compiler.entity = std.if(want_high, read_hi, read_lo)
+		_ : _ = std.return(out)
+	}
+
+	// Extracts a compile-time unsigned integer value from `expr`, peeling `std.comptime_to_runtime` if present.
+	// Returns `0xFFFFFFFFFFFFFFFF` when `expr` does not carry a compile-time integer constant.
+	try_const_u64_t : type = (expr: compiler.entity) -> compiler.u64
+	_ : type = compiler.always_comptime(try_const_u64_t)
+	_ : type = std.functions.never_inline(try_const_u64_t)
+	try_const_u64 : try_const_u64_t = {
+		miss : compiler.u64 = 0xFFFFFFFFFFFFFFFF
+		has_cv : std.u1 = compiler.attributes.has(expr, compiler.attributes.core.id_comptime_value)
+		read_direct : block = {
+			cv : compiler.attributes.core.comptime_value = compiler.attributes.get(expr, compiler.attributes.core.id_comptime_value)
+			kind_field : compiler.entity = compiler.entity_of(compiler.attributes.core.comptime_value.kind)
+			bits_field : compiler.entity = compiler.entity_of(compiler.attributes.core.comptime_value.bits)
+			kind : compiler.byte = compiler.field_of(cv, kind_field)
+			is_int : std.u1 = std.integer.is_equal(kind, compiler.attributes.comptime_kind.integer)
+			yes_int : block = {
+				bits : compiler.u64 = compiler.field_of(cv, bits_field)
+				_ : _ = std.block_result(bits)
+			}
+			no_int : block = {
+				_ : _ = std.block_result(miss)
+			}
+			v : compiler.u64 = std.if(is_int, yes_int, no_int)
+			_ : _ = std.block_result(v)
+		}
+		check_c2r : block = {
+			is_call : std.u1 = compiler.attributes.has(expr, compiler.attributes.core.id_call_information)
+			try_peel : block = {
+				callee : compiler.entity = callee_of(expr)
+				c2r_entity : compiler.entity = compiler.entity_of(std.comptime_to_runtime)
+				is_c2r : std.u1 = compiler.handle_equal(callee, c2r_entity)
+				peel : block = {
+					zero : compiler.pointer_sized = 0
+					inner : compiler.entity = compiler.builder.argument_at(expr, zero)
+					v : compiler.u64 = try_const_u64(inner)
+					_ : _ = std.block_result(v)
+				}
+				not_c2r : block = {
+					_ : _ = std.block_result(miss)
+				}
+				ans : compiler.u64 = std.if(is_c2r, peel, not_c2r)
+				_ : _ = std.block_result(ans)
+			}
+			not_call : block = {
+				_ : _ = std.block_result(miss)
+			}
+			ans : compiler.u64 = std.if(is_call, try_peel, not_call)
+			_ : _ = std.block_result(ans)
+		}
+		out : compiler.u64 = std.if(has_cv, read_direct, check_c2r)
+		_ : _ = std.return(out)
+	}
+
+	// Emits a `std.pointer_sized` constant wrapped in `std.comptime_to_runtime` before `insert_before` (`WF-ToRuntime`).
+	emit_runtime_index_t : type = (block_entity: compiler.entity, insert_before: compiler.entity, value: compiler.u64) -> compiler.entity
+	_ : type = compiler.always_comptime(emit_runtime_index_t)
+	emit_runtime_index : emit_runtime_index_t = {
+		ps_t : compiler.entity = compiler.entity_of(std.pointer_sized)
+		c2r_fn : compiler.entity = compiler.entity_of(std.comptime_to_runtime)
+		c_ent : compiler.entity = compiler.builder.create_integer_constant(block_entity, insert_before, ps_t, value)
+		rt_ent : compiler.entity = compiler.builder.create_call(block_entity, insert_before, ps_t, c2r_fn)
+		_ : compiler.entity = compiler.builder.append_argument(rt_ent, c_ent)
+		_ : _ = std.return(rt_ent)
+	}
+
+	// Checks whether `callee` is a pure lane-wise binary vector op (`add`, `subtract`, `multiply`, `divide`, `bitwise_*`, `maximum`, `minimum`, `is_equal`, `is_less`, `*_would_overflow`).
+	is_lane_binary_t : type = (callee: compiler.entity) -> std.u1
+	_ : type = compiler.always_comptime(is_lane_binary_t)
+	_ : type = std.functions.never_inline(is_lane_binary_t)
+	is_lane_binary : is_lane_binary_t = {
+		e_add : compiler.entity = compiler.entity_of(std.vector.add)
+		e_sub : compiler.entity = compiler.entity_of(std.vector.subtract)
+		e_mul : compiler.entity = compiler.entity_of(std.vector.multiply)
+		e_div : compiler.entity = compiler.entity_of(std.vector.divide)
+		e_and : compiler.entity = compiler.entity_of(std.vector.bitwise_and)
+		e_or : compiler.entity = compiler.entity_of(std.vector.bitwise_or)
+		e_xor : compiler.entity = compiler.entity_of(std.vector.bitwise_xor)
+		e_max : compiler.entity = compiler.entity_of(std.vector.maximum)
+		e_min : compiler.entity = compiler.entity_of(std.vector.minimum)
+		e_eq : compiler.entity = compiler.entity_of(std.vector.is_equal)
+		e_lt : compiler.entity = compiler.entity_of(std.vector.is_less)
+		e_oa : compiler.entity = compiler.entity_of(std.vector.add_would_overflow)
+		e_os : compiler.entity = compiler.entity_of(std.vector.subtract_would_overflow)
+		e_om : compiler.entity = compiler.entity_of(std.vector.multiply_would_overflow)
+		m0 : std.u1 = compiler.handle_equal(callee, e_add)
+		m1 : std.u1 = compiler.handle_equal(callee, e_sub)
+		m2 : std.u1 = compiler.handle_equal(callee, e_mul)
+		m3 : std.u1 = compiler.handle_equal(callee, e_div)
+		m4 : std.u1 = compiler.handle_equal(callee, e_and)
+		m5 : std.u1 = compiler.handle_equal(callee, e_or)
+		m6 : std.u1 = compiler.handle_equal(callee, e_xor)
+		m7 : std.u1 = compiler.handle_equal(callee, e_max)
+		m8 : std.u1 = compiler.handle_equal(callee, e_min)
+		m9 : std.u1 = compiler.handle_equal(callee, e_eq)
+		m10 : std.u1 = compiler.handle_equal(callee, e_lt)
+		m11 : std.u1 = compiler.handle_equal(callee, e_oa)
+		m12 : std.u1 = compiler.handle_equal(callee, e_os)
+		m13 : std.u1 = compiler.handle_equal(callee, e_om)
+		o1 : std.u1 = std.logical_or(m0, m1)
+		o2 : std.u1 = std.logical_or(o1, m2)
+		o3 : std.u1 = std.logical_or(o2, m3)
+		o4 : std.u1 = std.logical_or(o3, m4)
+		o5 : std.u1 = std.logical_or(o4, m5)
+		o6 : std.u1 = std.logical_or(o5, m6)
+		o7 : std.u1 = std.logical_or(o6, m7)
+		o8 : std.u1 = std.logical_or(o7, m8)
+		o9 : std.u1 = std.logical_or(o8, m9)
+		o10 : std.u1 = std.logical_or(o9, m10)
+		o11 : std.u1 = std.logical_or(o10, m11)
+		o12 : std.u1 = std.logical_or(o11, m12)
+		out : std.u1 = std.logical_or(o12, m13)
+		_ : _ = std.return(out)
+	}
+
+	// Checks whether `callee` is a pure lane-wise unary vector op (`square_root`, `convert_lanes`).
+	is_lane_unary : is_lane_binary_t = {
+		e_sqrt : compiler.entity = compiler.entity_of(std.vector.square_root)
+		e_cvt : compiler.entity = compiler.entity_of(std.vector.convert_lanes)
+		m0 : std.u1 = compiler.handle_equal(callee, e_sqrt)
+		m1 : std.u1 = compiler.handle_equal(callee, e_cvt)
+		out : std.u1 = std.logical_or(m0, m1)
+		_ : _ = std.return(out)
+	}
+
+	// Checks whether `callee` is a lane-wise shift vector op (`shift_left`, `shift_right`, `shift_left_would_overflow`).
+	is_lane_shift : is_lane_binary_t = {
+		e_shl : compiler.entity = compiler.entity_of(std.vector.shift_left)
+		e_shr : compiler.entity = compiler.entity_of(std.vector.shift_right)
+		e_os : compiler.entity = compiler.entity_of(std.vector.shift_left_would_overflow)
+		m0 : std.u1 = compiler.handle_equal(callee, e_shl)
+		m1 : std.u1 = compiler.handle_equal(callee, e_shr)
+		m2 : std.u1 = compiler.handle_equal(callee, e_os)
+		o1 : std.u1 = std.logical_or(m0, m1)
+		out : std.u1 = std.logical_or(o1, m2)
+		_ : _ = std.return(out)
+	}
+
+	// Checks whether `callee` is a lane-wise ternary vector op (`fused_multiply_add`, `select_bits`).
+	is_lane_ternary : is_lane_binary_t = {
+		e_fma : compiler.entity = compiler.entity_of(std.vector.fused_multiply_add)
+		e_sel : compiler.entity = compiler.entity_of(std.vector.select_bits)
+		m0 : std.u1 = compiler.handle_equal(callee, e_fma)
+		m1 : std.u1 = compiler.handle_equal(callee, e_sel)
+		out : std.u1 = std.logical_or(m0, m1)
+		_ : _ = std.return(out)
+	}
+
+	// Splits a wide-result call statement into two half-width calls; returns next statement index in `block_entity`.
+	legalize_wide_t : type = (block_entity: compiler.entity, stmt: compiler.entity, callee: compiler.entity, res_type: compiler.entity, idx: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.always_comptime(legalize_wide_t)
+	_ : type = std.functions.never_inline(legalize_wide_t)
+	legalize_wide : legalize_wide_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		three : compiler.pointer_sized = 3
+		six : compiler.pointer_sized = 6
+		u0 : std.u1 = 0
+		u1 : std.u1 = 1
+		next_default : compiler.pointer_sized = std.integer.add(idx, one)
+		half_t : compiler.entity = half_vector_type(res_type)
+		e_splat : compiler.entity = compiler.entity_of(std.vector.splat)
+		e_ins : compiler.entity = compiler.entity_of(std.vector.insert_lane)
+		e_pload : compiler.entity = compiler.entity_of(std.pointers.load)
+		e_pstore : compiler.entity = compiler.entity_of(std.pointers.store)
+		is_splat : std.u1 = compiler.handle_equal(callee, e_splat)
+		is_bin : std.u1 = is_lane_binary(callee)
+		is_un : std.u1 = is_lane_unary(callee)
+		is_sh : std.u1 = is_lane_shift(callee)
+		is_ter : std.u1 = is_lane_ternary(callee)
+		is_ins : std.u1 = compiler.handle_equal(callee, e_ins)
+		is_pload : std.u1 = compiler.handle_equal(callee, e_pload)
+		is_pstore : std.u1 = compiler.handle_equal(callee, e_pstore)
+
+		do_splat : block = {
+			arg0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
+			lo : compiler.entity = compiler.builder.create_call(block_entity, stmt, half_t, callee)
+			_ : compiler.entity = compiler.builder.append_argument(lo, arg0)
+			hi : compiler.entity = compiler.builder.create_call(block_entity, stmt, half_t, callee)
+			_ : compiler.entity = compiler.builder.append_argument(hi, arg0)
+			_ : void = record_split(block_entity, stmt, lo, hi)
+			adv : compiler.pointer_sized = std.integer.add(idx, two)
+			_ : _ = std.return(adv)
+		}
+		no_op : block = { _ : _ = std.block_result(std.nothing) ; }
+		_ : void = std.if(is_splat, do_splat, no_op)
+
+		do_bin : block = {
+			a0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
+			a1 : compiler.entity = compiler.builder.argument_at(stmt, one)
+			s0 : std.u1 = is_split(a0)
+			s1 : std.u1 = is_split(a1)
+			both : std.u1 = std.logical_and(s0, s1)
+			emit_bin : block = {
+				a0_lo : compiler.entity = get_half(a0, u0)
+				a0_hi : compiler.entity = get_half(a0, u1)
+				a1_lo : compiler.entity = get_half(a1, u0)
+				a1_hi : compiler.entity = get_half(a1, u1)
+				lo : compiler.entity = compiler.builder.create_call(block_entity, stmt, half_t, callee)
+				_ : compiler.entity = compiler.builder.append_argument(lo, a0_lo)
+				_ : compiler.entity = compiler.builder.append_argument(lo, a1_lo)
+				hi : compiler.entity = compiler.builder.create_call(block_entity, stmt, half_t, callee)
+				_ : compiler.entity = compiler.builder.append_argument(hi, a0_hi)
+				_ : compiler.entity = compiler.builder.append_argument(hi, a1_hi)
+				_ : void = record_split(block_entity, stmt, lo, hi)
+				adv : compiler.pointer_sized = std.integer.add(idx, two)
+				_ : _ = std.return(adv)
+			}
+			_ : void = std.if(both, emit_bin, no_op)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_bin, do_bin, no_op)
+
+		do_un : block = {
+			a0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
+			s0 : std.u1 = is_split(a0)
+			emit_un : block = {
+				a0_lo : compiler.entity = get_half(a0, u0)
+				a0_hi : compiler.entity = get_half(a0, u1)
+				lo : compiler.entity = compiler.builder.create_call(block_entity, stmt, half_t, callee)
+				_ : compiler.entity = compiler.builder.append_argument(lo, a0_lo)
+				hi : compiler.entity = compiler.builder.create_call(block_entity, stmt, half_t, callee)
+				_ : compiler.entity = compiler.builder.append_argument(hi, a0_hi)
+				_ : void = record_split(block_entity, stmt, lo, hi)
+				adv : compiler.pointer_sized = std.integer.add(idx, two)
+				_ : _ = std.return(adv)
+			}
+			_ : void = std.if(s0, emit_un, no_op)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_un, do_un, no_op)
+
+		do_sh : block = {
+			a0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
+			a1 : compiler.entity = compiler.builder.argument_at(stmt, one)
+			s0 : std.u1 = is_split(a0)
+			emit_sh : block = {
+				a0_lo : compiler.entity = get_half(a0, u0)
+				a0_hi : compiler.entity = get_half(a0, u1)
+				lo : compiler.entity = compiler.builder.create_call(block_entity, stmt, half_t, callee)
+				_ : compiler.entity = compiler.builder.append_argument(lo, a0_lo)
+				_ : compiler.entity = compiler.builder.append_argument(lo, a1)
+				hi : compiler.entity = compiler.builder.create_call(block_entity, stmt, half_t, callee)
+				_ : compiler.entity = compiler.builder.append_argument(hi, a0_hi)
+				_ : compiler.entity = compiler.builder.append_argument(hi, a1)
+				_ : void = record_split(block_entity, stmt, lo, hi)
+				adv : compiler.pointer_sized = std.integer.add(idx, two)
+				_ : _ = std.return(adv)
+			}
+			_ : void = std.if(s0, emit_sh, no_op)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_sh, do_sh, no_op)
+
+		do_ter : block = {
+			a0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
+			a1 : compiler.entity = compiler.builder.argument_at(stmt, one)
+			a2 : compiler.entity = compiler.builder.argument_at(stmt, two)
+			s0 : std.u1 = is_split(a0)
+			s1 : std.u1 = is_split(a1)
+			s2 : std.u1 = is_split(a2)
+			s01 : std.u1 = std.logical_and(s0, s1)
+			all3 : std.u1 = std.logical_and(s01, s2)
+			emit_ter : block = {
+				a0_lo : compiler.entity = get_half(a0, u0)
+				a0_hi : compiler.entity = get_half(a0, u1)
+				a1_lo : compiler.entity = get_half(a1, u0)
+				a1_hi : compiler.entity = get_half(a1, u1)
+				a2_lo : compiler.entity = get_half(a2, u0)
+				a2_hi : compiler.entity = get_half(a2, u1)
+				lo : compiler.entity = compiler.builder.create_call(block_entity, stmt, half_t, callee)
+				_ : compiler.entity = compiler.builder.append_argument(lo, a0_lo)
+				_ : compiler.entity = compiler.builder.append_argument(lo, a1_lo)
+				_ : compiler.entity = compiler.builder.append_argument(lo, a2_lo)
+				hi : compiler.entity = compiler.builder.create_call(block_entity, stmt, half_t, callee)
+				_ : compiler.entity = compiler.builder.append_argument(hi, a0_hi)
+				_ : compiler.entity = compiler.builder.append_argument(hi, a1_hi)
+				_ : compiler.entity = compiler.builder.append_argument(hi, a2_hi)
+				_ : void = record_split(block_entity, stmt, lo, hi)
+				adv : compiler.pointer_sized = std.integer.add(idx, two)
+				_ : _ = std.return(adv)
+			}
+			_ : void = std.if(all3, emit_ter, no_op)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_ter, do_ter, no_op)
+
+		do_ins : block = {
+			a0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
+			a1 : compiler.entity = compiler.builder.argument_at(stmt, one)
+			a2 : compiler.entity = compiler.builder.argument_at(stmt, two)
+			s0 : std.u1 = is_split(a0)
+			miss : compiler.u64 = 0xFFFFFFFFFFFFFFFF
+			k : compiler.u64 = try_const_u64(a2)
+			has_k : std.u1 = std.integer.is_not_equal(k, miss)
+			ok : std.u1 = std.logical_and(s0, has_k)
+			emit_ins : block = {
+				lanes_t : std.pointer_sized = std.meta.types.vector_lane_count(res_type)
+				lanes : compiler.u64 = std.numbers.widen(lanes_t)
+				one64 : compiler.u64 = 1
+				two64 : compiler.u64 = 2
+				mask : compiler.u64 = std.integer.subtract(lanes, one64)
+				lane : compiler.u64 = std.bitwise_and(k, mask)
+				half_n : compiler.u64 = std.integer.divide(lanes, two64)
+				in_lo : std.u1 = std.integer.is_less(lane, half_n)
+				a0_lo : compiler.entity = get_half(a0, u0)
+				a0_hi : compiler.entity = get_half(a0, u1)
+				put_lo : block = {
+					idx_rt : compiler.entity = emit_runtime_index(block_entity, stmt, lane)
+					new_lo : compiler.entity = compiler.builder.create_call(block_entity, stmt, half_t, callee)
+					_ : compiler.entity = compiler.builder.append_argument(new_lo, a0_lo)
+					_ : compiler.entity = compiler.builder.append_argument(new_lo, a1)
+					_ : compiler.entity = compiler.builder.append_argument(new_lo, idx_rt)
+					_ : void = record_split(block_entity, stmt, new_lo, a0_hi)
+				}
+				put_hi : block = {
+					hi_lane : compiler.u64 = std.integer.subtract(lane, half_n)
+					idx_rt : compiler.entity = emit_runtime_index(block_entity, stmt, hi_lane)
+					new_hi : compiler.entity = compiler.builder.create_call(block_entity, stmt, half_t, callee)
+					_ : compiler.entity = compiler.builder.append_argument(new_hi, a0_hi)
+					_ : compiler.entity = compiler.builder.append_argument(new_hi, a1)
+					_ : compiler.entity = compiler.builder.append_argument(new_hi, idx_rt)
+					_ : void = record_split(block_entity, stmt, a0_lo, new_hi)
+				}
+				_ : void = std.if(in_lo, put_lo, put_hi)
+				adv : compiler.pointer_sized = std.integer.add(idx, three)
+				_ : _ = std.return(adv)
+			}
+			_ : void = std.if(ok, emit_ins, no_op)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_ins, do_ins, no_op)
+
+		do_pload : block = {
+			ptr_arg : compiler.entity = compiler.builder.argument_at(stmt, zero)
+			ptr_h_t : compiler.entity = std.meta.types.pointer(half_t)
+			reint_fn : compiler.entity = compiler.entity_of(std.reinterpret_bits)
+			elem_ptr_fn : compiler.entity = compiler.entity_of(std.pointers.element_pointer)
+			ptr_lo : compiler.entity = compiler.builder.create_call(block_entity, stmt, ptr_h_t, reint_fn)
+			_ : compiler.entity = compiler.builder.append_argument(ptr_lo, ptr_arg)
+			lo : compiler.entity = compiler.builder.create_call(block_entity, stmt, half_t, callee)
+			_ : compiler.entity = compiler.builder.append_argument(lo, ptr_lo)
+			one64 : compiler.u64 = 1
+			one_rt : compiler.entity = emit_runtime_index(block_entity, stmt, one64)
+			ptr_hi : compiler.entity = compiler.builder.create_call(block_entity, stmt, ptr_h_t, elem_ptr_fn)
+			_ : compiler.entity = compiler.builder.append_argument(ptr_hi, ptr_lo)
+			_ : compiler.entity = compiler.builder.append_argument(ptr_hi, one_rt)
+			hi : compiler.entity = compiler.builder.create_call(block_entity, stmt, half_t, callee)
+			_ : compiler.entity = compiler.builder.append_argument(hi, ptr_hi)
+			_ : void = record_split(block_entity, stmt, lo, hi)
+			adv : compiler.pointer_sized = std.integer.add(idx, six)
+			_ : _ = std.return(adv)
+		}
+		_ : void = std.if(is_pload, do_pload, no_op)
+
+		do_pstore : block = {
+			ptr_arg : compiler.entity = compiler.builder.argument_at(stmt, zero)
+			val_arg : compiler.entity = compiler.builder.argument_at(stmt, one)
+			s_val : std.u1 = is_split(val_arg)
+			emit_ps : block = {
+				v_lo : compiler.entity = get_half(val_arg, u0)
+				v_hi : compiler.entity = get_half(val_arg, u1)
+				ptr_h_t : compiler.entity = std.meta.types.pointer(half_t)
+				reint_fn : compiler.entity = compiler.entity_of(std.reinterpret_bits)
+				elem_ptr_fn : compiler.entity = compiler.entity_of(std.pointers.element_pointer)
+				ptr_lo : compiler.entity = compiler.builder.create_call(block_entity, stmt, ptr_h_t, reint_fn)
+				_ : compiler.entity = compiler.builder.append_argument(ptr_lo, ptr_arg)
+				s_lo : compiler.entity = compiler.builder.create_call(block_entity, stmt, half_t, callee)
+				_ : compiler.entity = compiler.builder.append_argument(s_lo, ptr_lo)
+				_ : compiler.entity = compiler.builder.append_argument(s_lo, v_lo)
+				one64 : compiler.u64 = 1
+				one_rt : compiler.entity = emit_runtime_index(block_entity, stmt, one64)
+				ptr_hi : compiler.entity = compiler.builder.create_call(block_entity, stmt, ptr_h_t, elem_ptr_fn)
+				_ : compiler.entity = compiler.builder.append_argument(ptr_hi, ptr_lo)
+				_ : compiler.entity = compiler.builder.append_argument(ptr_hi, one_rt)
+				s_hi : compiler.entity = compiler.builder.create_call(block_entity, stmt, half_t, callee)
+				_ : compiler.entity = compiler.builder.append_argument(s_hi, ptr_hi)
+				_ : compiler.entity = compiler.builder.append_argument(s_hi, v_hi)
+				_ : void = record_split(block_entity, stmt, s_lo, s_hi)
+				adv : compiler.pointer_sized = std.integer.add(idx, six)
+				_ : _ = std.return(adv)
+			}
+			_ : void = std.if(s_val, emit_ps, no_op)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_pstore, do_pstore, no_op)
+		_ : _ = std.return(next_default)
+	}
+
+	// Rewrites scalar-result consumers (`extract_lane`, `lane_bitmask`) of a split wide vector.
+	legalize_scalar_t : type = (block_entity: compiler.entity, stmt: compiler.entity, callee: compiler.entity, idx: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.always_comptime(legalize_scalar_t)
+	_ : type = std.functions.never_inline(legalize_scalar_t)
+	legalize_scalar : legalize_scalar_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		three : compiler.pointer_sized = 3
+		six : compiler.pointer_sized = 6
+		u0 : std.u1 = 0
+		u1 : std.u1 = 1
+		next_default : compiler.pointer_sized = std.integer.add(idx, one)
+		e_ext : compiler.entity = compiler.entity_of(std.vector.extract_lane)
+		e_bm : compiler.entity = compiler.entity_of(std.vector.lane_bitmask)
+		is_ext : std.u1 = compiler.handle_equal(callee, e_ext)
+		is_bm : std.u1 = compiler.handle_equal(callee, e_bm)
+		no_op : block = { _ : _ = std.block_result(std.nothing) ; }
+
+		do_ext : block = {
+			a0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
+			a1 : compiler.entity = compiler.builder.argument_at(stmt, one)
+			s0 : std.u1 = is_split(a0)
+			miss : compiler.u64 = 0xFFFFFFFFFFFFFFFF
+			k : compiler.u64 = try_const_u64(a1)
+			has_k : std.u1 = std.integer.is_not_equal(k, miss)
+			ok : std.u1 = std.logical_and(s0, has_k)
+			emit_ext : block = {
+				vec_t : compiler.entity = safe_type_of(a0)
+				lanes_t : std.pointer_sized = std.meta.types.vector_lane_count(vec_t)
+				lanes : compiler.u64 = std.numbers.widen(lanes_t)
+				one64 : compiler.u64 = 1
+				two64 : compiler.u64 = 2
+				mask : compiler.u64 = std.integer.subtract(lanes, one64)
+				lane : compiler.u64 = std.bitwise_and(k, mask)
+				half_n : compiler.u64 = std.integer.divide(lanes, two64)
+				in_lo : std.u1 = std.integer.is_less(lane, half_n)
+				a0_lo : compiler.entity = get_half(a0, u0)
+				a0_hi : compiler.entity = get_half(a0, u1)
+				use_lo : block = {
+					idx_rt : compiler.entity = emit_runtime_index(block_entity, stmt, lane)
+					_ : compiler.entity = compiler.builder.replace_argument(stmt, zero, a0_lo)
+					_ : compiler.entity = compiler.builder.replace_argument(stmt, one, idx_rt)
+				}
+				use_hi : block = {
+					hi_lane : compiler.u64 = std.integer.subtract(lane, half_n)
+					idx_rt : compiler.entity = emit_runtime_index(block_entity, stmt, hi_lane)
+					_ : compiler.entity = compiler.builder.replace_argument(stmt, zero, a0_hi)
+					_ : compiler.entity = compiler.builder.replace_argument(stmt, one, idx_rt)
+				}
+				_ : void = std.if(in_lo, use_lo, use_hi)
+				adv : compiler.pointer_sized = std.integer.add(idx, three)
+				_ : _ = std.return(adv)
+			}
+			_ : void = std.if(ok, emit_ext, no_op)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_ext, do_ext, no_op)
+
+		do_bm : block = {
+			a0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
+			s0 : std.u1 = is_split(a0)
+			emit_bm : block = {
+				vec_t : compiler.entity = safe_type_of(a0)
+				lanes_t : std.pointer_sized = std.meta.types.vector_lane_count(vec_t)
+				lanes : compiler.u64 = std.numbers.widen(lanes_t)
+				two64 : compiler.u64 = 2
+				half_n : compiler.u64 = std.integer.divide(lanes, two64)
+				a0_lo : compiler.entity = get_half(a0, u0)
+				a0_hi : compiler.entity = get_half(a0, u1)
+				ps_t : compiler.entity = compiler.entity_of(std.pointer_sized)
+				shl_fn : compiler.entity = compiler.entity_of(std.shift_left)
+				bor_fn : compiler.entity = compiler.entity_of(std.bitwise_or)
+				m_lo : compiler.entity = compiler.builder.create_call(block_entity, stmt, ps_t, callee)
+				_ : compiler.entity = compiler.builder.append_argument(m_lo, a0_lo)
+				m_hi : compiler.entity = compiler.builder.create_call(block_entity, stmt, ps_t, callee)
+				_ : compiler.entity = compiler.builder.append_argument(m_hi, a0_hi)
+				sh_rt : compiler.entity = emit_runtime_index(block_entity, stmt, half_n)
+				m_hi_sh : compiler.entity = compiler.builder.create_call(block_entity, stmt, ps_t, shl_fn)
+				_ : compiler.entity = compiler.builder.append_argument(m_hi_sh, m_hi)
+				_ : compiler.entity = compiler.builder.append_argument(m_hi_sh, sh_rt)
+				_ : compiler.entity = compiler.builder.replace_callee(stmt, bor_fn)
+				_ : compiler.entity = compiler.builder.replace_argument(stmt, zero, m_lo)
+				_ : compiler.entity = compiler.builder.append_argument(stmt, m_hi_sh)
+				adv : compiler.pointer_sized = std.integer.add(idx, six)
+				_ : _ = std.return(adv)
+			}
+			_ : void = std.if(s0, emit_bm, no_op)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_bm, do_bm, no_op)
+		_ : _ = std.return(next_default)
+	}
+
+	// Attempts to split one call statement `stmt` inside `block_entity`.
+	legalize_call_t : type = (block_entity: compiler.entity, stmt: compiler.entity, idx: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.always_comptime(legalize_call_t)
+	_ : type = std.functions.never_inline(legalize_call_t)
+	legalize_call : legalize_call_t = {
+		callee : compiler.entity = callee_of(stmt)
+		res_type : compiler.entity = safe_type_of(stmt)
+		res_wide : std.u1 = is_wide_vector(res_type)
+		b_wide : block = {
+			r : compiler.pointer_sized = legalize_wide(block_entity, stmt, callee, res_type, idx)
+			_ : _ = std.block_result(r)
+		}
+		b_scalar : block = {
+			r : compiler.pointer_sized = legalize_scalar(block_entity, stmt, callee, idx)
+			_ : _ = std.block_result(r)
+		}
+		next_idx : compiler.pointer_sized = std.if(res_wide, b_wide, b_scalar)
+		_ : _ = std.return(next_idx)
+	}
+
+	// Walks statements of `block_entity` iteratively with `std.while`, recursing only on nested blocks/functions (`O(nesting_depth)` stack).
+	walk_block_t : type = (block_entity: compiler.entity) -> void
+	_ : type = compiler.always_comptime(walk_block_t)
+	_ : type = std.functions.never_inline(walk_block_t)
+	walk_block : walk_block_t = {
+		ps_ptr : type = std.types.pointer(compiler.pointer_sized)
+		zero_c : compiler.pointer_sized = 0
+		one_c : compiler.pointer_sized = 1
+		zero : compiler.pointer_sized = std.comptime_to_runtime(zero_c)
+		one : compiler.pointer_sized = std.comptime_to_runtime(one_c)
+		idx_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(idx_slot, zero)
+		has_more : block = {
+			cur : compiler.pointer_sized = std.pointers.load(idx_slot)
+			count : compiler.pointer_sized = block_count(block_entity)
+			more : std.u1 = std.integer.is_less(cur, count)
+			_ : _ = std.block_result(more)
+		}
+		step : block = {
+			cur : compiler.pointer_sized = std.pointers.load(idx_slot)
+			stmt : compiler.entity = compiler.builder.statement_at(block_entity, cur)
+			is_call : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_call_information)
+			call_case : block = {
+				next_i : compiler.pointer_sized = legalize_call(block_entity, stmt, cur)
+				_ : compiler.pointer_sized = std.pointers.store(idx_slot, next_i)
+				_ : _ = std.block_result(std.nothing)
+			}
+			non_call_case : block = {
+				has_b : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_block)
+				descend : block = {
+					_ : void = walk_block(stmt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				skip_b : block = {
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(has_b, descend, skip_b)
+				next_i : compiler.pointer_sized = std.integer.add(cur, one)
+				_ : compiler.pointer_sized = std.pointers.store(idx_slot, next_i)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_call, call_case, non_call_case)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(has_more, step)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Splits SIMD vector operations wider than 128 bits (`vec8<f32>`, `vec4<f64>`, `vec16<f32>`, …) into half-width vector chunks (`SIMD-Legalize`, `L-Bind`).
+	pass_t : type = (root: compiler.entity) -> void
+	_ : type = compiler.always_comptime(pass_t)
+	export legalize_vectors : pass_t = {
+		_ : void = walk_block(root)
+		_ : _ = std.return(std.nothing)
+	}
+
+	legalize_vectors_name : compiler.byte_pointer = "legalize_vectors"
+	_ : pass_t = compiler.levels.bind_pass(legalize_vectors, legalize_vectors_name)
+}

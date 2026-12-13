@@ -1418,4 +1418,8 @@ std : namespace = {
 	// The operating-system interface, `std.os` (rules OS-Sig, OS-Target), pasted like the software bodies so that a target supplies it as it supplies the machine's primitives.
 	os_path : c_string = "standard.os.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+
+	// Pure-DOIR core `std` lowering passes (`std.passes.legalize_vectors`, rule SIMD-Legalize), pasted so `std` binds its own lowering passes over `compiler.attributes` and `compiler.builder`.
+	passes_path : compiler.byte_pointer = "standard.passes.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(passes_path)
 }

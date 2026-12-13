@@ -1320,6 +1320,7 @@ private bool readBarrier(ref Build build, ecrs.registry.EntityId program) {
 		// Only a declaration's evaluation belongs to a level; the program's own may read it.
 		const key = ecrs.context.findComponent!(doir.components.query.QueryKey!(doir.semantics.Evaluate))(*store, owner);
 		if (evaluates == fp.pointer.notFound || key is null || within(build, key.key.related[0], program)) continue;
+		if (doir.core.evaluation.levelOf(build.semantics.evaluation, fileRootOf(build, key.key.related[0])) == fp.pointer.notFound) continue;
 		foreach (read; fp.dynarray.slice(ecrs.context.getComponent!(doir.components.query.Reads)(*store, owner).related)) {
 			if (!within(build, read, program) || read == program) continue;
 			cast(void) doir.core.evaluation.report(build.semantics.evaluation, key.key.related[0], diagnose.Kind.error, "L-Erase: this declaration, beneath the program, reads one of the program's, which lowering retired", "name only what this level and those beneath it declare (L-Mono)"); // a refusal sets `refused`
@@ -2099,6 +2100,10 @@ private bool parseRegisterRangeKind(const(char)[] path, ref doir.core.regalloc.R
 	if (path == "assembler.float_callee_saved_registers") { kind = doir.core.regalloc.RegisterRangeKind.floatCalleeSaved; return true; }
 	if (path == "assembler.float_argument_registers") { kind = doir.core.regalloc.RegisterRangeKind.floatArgument; return true; }
 	if (path == "assembler.float_scratch_registers") { kind = doir.core.regalloc.RegisterRangeKind.floatScratch; return true; }
+	if (path == "assembler.vector_caller_saved_registers") { kind = doir.core.regalloc.RegisterRangeKind.vectorCallerSaved; return true; }
+	if (path == "assembler.vector_callee_saved_registers") { kind = doir.core.regalloc.RegisterRangeKind.vectorCalleeSaved; return true; }
+	if (path == "assembler.vector_argument_registers") { kind = doir.core.regalloc.RegisterRangeKind.vectorArgument; return true; }
+	if (path == "assembler.vector_scratch_registers") { kind = doir.core.regalloc.RegisterRangeKind.vectorScratch; return true; }
 	return false;
 }
 

@@ -27,6 +27,7 @@ static import doir.core.positions;
 static import doir.core.profile;
 static import doir.core.regalloc;
 static import doir.core.resolution;
+static import doir.core.std.vector;
 static import doir.core.strings;
 static import doir.core.types;
 static import ecrs.context;
@@ -682,7 +683,14 @@ private struct CopyMove {
 	uint targetReg = 0;
 	uint sourceReg = 0;
 	ecrs.registry.EntityId type = ecrs.registry.invalidEntity;
-	bool isFloat = false;
+	doir.core.regalloc.RegisterClass regClass = doir.core.regalloc.RegisterClass.general;
+}
+
+private struct ArgSlotCounters {
+	size_t generalIndex = 0;
+	size_t floatIndex = 0;
+	size_t vectorIndex = 0;
+	size_t unifiedIndex = 0;
 }
 
 private struct ActiveFunction {
@@ -705,11 +713,12 @@ private struct ActiveFunction {
 	size_t overrideCount = 0;
 	uint usedGenScratch = 0;
 	uint usedFloatScratch = 0;
+	uint usedVectorScratch = 0;
 	uint resultReg = 0;
 	uint resultSpillOffset = 0;
+	doir.core.regalloc.RegisterClass resultClass = doir.core.regalloc.RegisterClass.general;
 	bool hasResultReg = false;
 	bool resultSpill = false;
-	bool resultIsFloat = false;
 	bool inCallMarshal = false;
 	StandaloneHooks* standalone = null;
 	bool standaloneEntry = false;
@@ -891,12 +900,12 @@ private doir.core.lowering.Lowered emitIncomingParameters(ref ActiveFunction act
 	if (parameters.length == 0) return doir.core.lowering.Lowered.done;
 	CopyMove[maxMachineArguments] moves;
 	size_t moveCount = 0;
-	size_t genIdx = 0, floatIdx = 0, unifiedIdx = 0;
+	ArgSlotCounters counters;
 	struct StackParam {
 		ecrs.registry.EntityId type;
 		doir.core.components.lowering.PhysicalReg target;
 		size_t stackIndex;
-		bool isFloat;
+		doir.core.regalloc.RegisterClass regClass;
 	}
 	StackParam[maxMachineArguments] stackParams;
 	size_t stackParamCount = 0;
@@ -905,33 +914,14 @@ private doir.core.lowering.Lowered emitIncomingParameters(ref ActiveFunction act
 	foreach (parameter; parameters) {
 		const phys = findAssignment(*active.allocation, parameter);
 		immutable type = entityType(evaluation, parameter);
-		immutable isFloat = isFloatType(evaluation, type);
-		bool inReg = false;
-		uint argReg = 0;
-		if (active.profile.unifiedArgSlots) {
-			const regs = isFloat ? active.profile.floatArgRegs : active.profile.generalArgRegs;
-			if (unifiedIdx < regs.length) {
-				inReg = true;
-				argReg = regs[unifiedIdx];
-			}
-			++unifiedIdx;
-		} else if (isFloat) {
-			if (floatIdx < active.profile.floatArgRegs.length) {
-				inReg = true;
-				argReg = active.profile.floatArgRegs[floatIdx];
-			}
-			++floatIdx;
-		} else {
-			if (genIdx < active.profile.generalArgRegs.length) {
-				inReg = true;
-				argReg = active.profile.generalArgRegs[genIdx];
-			}
-			++genIdx;
-		}
-		if (!inReg) {
+		immutable regClass = doir.core.regalloc.registerClassOf(evaluation, type);
+		uint argReg;
+		argReg = 0;
+		if (!nextArgumentReg(active.profile, regClass, counters, argReg)) {
 			if (phys !is null && stackParamCount < stackParams.length)
-				stackParams[stackParamCount++] = StackParam(type, *phys, stackArgIndex, isFloat);
-			++stackArgIndex;
+				stackParams[stackParamCount++] = StackParam(type, *phys, stackArgIndex, regClass);
+			immutable wideVectorSlot = regClass == doir.core.regalloc.RegisterClass.vector && active.profile.vectorArgRegs.length != 0;
+			stackArgIndex += wideVectorSlot ? 2 : 1;
 			continue;
 		}
 		if (phys is null) continue;
@@ -939,14 +929,14 @@ private doir.core.lowering.Lowered emitIncomingParameters(ref ActiveFunction act
 			immutable stored = emitSpillOp(active, evaluation, active.key.routine, "store_spill", type, argReg, phys.value);
 			if (stored != doir.core.lowering.Lowered.done) return stored;
 		} else if (phys.value != argReg && moveCount < moves.length) {
-			moves[moveCount++] = CopyMove(phys.value, argReg, type, isFloat);
+			moves[moveCount++] = CopyMove(phys.value, argReg, type, regClass);
 		}
 	}
 	immutable copied = emitParallelCopies(active, evaluation, active.key.routine, moves[0 .. moveCount]);
 	if (copied != doir.core.lowering.Lowered.done) return copied;
 	foreach (ref item; stackParams[0 .. stackParamCount]) {
 		immutable reg = item.target.kind == doir.core.components.lowering.PhysicalReg.Kind.register
-			? item.target.value : scratchReg(active.profile, item.isFloat, 0);
+			? item.target.value : scratchReg(active.profile, item.regClass, 0);
 		immutable loaded = emitSpillOp(active, evaluation, active.key.routine, "load_stack_argument", item.type, reg, cast(uint) item.stackIndex);
 		if (loaded != doir.core.lowering.Lowered.done) return loaded;
 		if (item.target.kind == doir.core.components.lowering.PhysicalReg.Kind.spill) {
@@ -1029,7 +1019,7 @@ private doir.core.lowering.Lowered emitCallToResolvedSymbol(ref ActiveFunction a
 	immutable callHook = bridgeHook != ecrs.registry.invalidEntity ? bridgeHook : findTargetHook(evaluation, active.key.target, "call");
 	if (callHook == ecrs.registry.invalidEntity)
 		return failEmit(evaluation, statement, "T-Sig: the host target has no `compiler_impl.call`", "give the machine a `compiler_impl.call` body");
-	immutable singleBankUnified = active.profile.unifiedArgSlots && active.profile.generalArgRegs.ptr == active.profile.floatArgRegs.ptr;
+	immutable singleBankUnified = active.profile.unifiedArgSlots && sameRegisterBank(active.profile.generalArgRegs, active.profile.floatArgRegs);
 	if (singleBankUnified) {
 		immutable copied = preCopyConflictingCallArgs(active, evaluation, statement, operands);
 		if (copied != doir.core.lowering.Lowered.done) return copied;
@@ -1103,6 +1093,10 @@ private doir.core.lowering.Lowered tryEmitComptimeToRuntimeConstant(ref ActiveFu
 			handled = true;
 			return emitComptimeIntToRuntime(active, evaluation, statement, cast(ulong) constant.entity | ((constant.bits & 0xFFFF_FFFFUL) << 32));
 		}
+	}
+	if (constant.kind == doir.core.components.semantics.ComptimeKind.vector) {
+		handled = true;
+		return emitComptimeVectorToRuntime(active, evaluation, statement, *constant);
 	}
 	if (constant.kind == doir.core.components.semantics.ComptimeKind.pointer) {
 		handled = true;
@@ -1254,6 +1248,7 @@ private doir.core.lowering.Lowered pushComptimeHookOperand(ref ActiveFunction ac
 	active.overrideCount = 0;
 	active.usedGenScratch = 0;
 	active.usedFloatScratch = 0;
+	active.usedVectorScratch = 0;
 	if (const phys = findAssignment(*active.allocation, operand)) {
 		uint reg = phys.value;
 		if (phys.kind == doir.core.components.lowering.PhysicalReg.Kind.spill) {
@@ -1291,8 +1286,8 @@ private doir.core.lowering.Lowered reloadOperandIfSpilled(ref ActiveFunction act
 	if (phys is null || phys.kind != doir.core.components.lowering.PhysicalReg.Kind.spill)
 		return doir.core.lowering.Lowered.done;
 	immutable type = entityType(evaluation, operand);
-	immutable isFloat = isFloatType(evaluation, type);
-	immutable reg = takeScratch(active, isFloat);
+	immutable regClass = doir.core.regalloc.registerClassOf(evaluation, type);
+	immutable reg = takeScratch(active, regClass);
 	immutable loaded = emitSpillOp(active, evaluation, site, "load_spill", type, reg, phys.value);
 	if (loaded != doir.core.lowering.Lowered.done) return loaded;
 	if (active.overrideCount < active.overrides.length)
@@ -1302,7 +1297,7 @@ private doir.core.lowering.Lowered reloadOperandIfSpilled(ref ActiveFunction act
 
 private void prepareStatementDestination(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement) {
 	immutable type = entityType(evaluation, statement);
-	active.resultIsFloat = isFloatType(evaluation, type);
+	active.resultClass = doir.core.regalloc.registerClassOf(evaluation, type);
 	const phys = findAssignment(*active.allocation, statement);
 	if (phys is null) return;
 	if (phys.kind == doir.core.components.lowering.PhysicalReg.Kind.register) {
@@ -1310,7 +1305,7 @@ private void prepareStatementDestination(ref ActiveFunction active, ref doir.cor
 		active.hasResultReg = true;
 		return;
 	}
-	active.resultReg = pickOutputScratch(active, active.resultIsFloat);
+	active.resultReg = pickOutputScratch(active, active.resultClass);
 	active.resultSpillOffset = phys.value;
 	active.hasResultReg = true;
 	active.resultSpill = true;
@@ -1340,40 +1335,21 @@ private doir.core.lowering.Lowered preCopyConflictingCallArgs(ref ActiveFunction
 	CopyMove[maxMachineArguments] moves;
 	ecrs.registry.EntityId[maxMachineArguments] moveEntities;
 	size_t moveCount = 0;
-	size_t genIdx = 0, floatIdx = 0, unifiedIdx = 0;
+	ArgSlotCounters counters;
 	bool anyConflict = false;
 
 	foreach (operand; operands) {
 		const phys = findAssignment(*active.allocation, operand);
 		immutable type = entityType(evaluation, operand);
-		immutable isFloat = isFloatType(evaluation, type);
-		bool hasArgReg = false;
-		uint dstReg = 0;
-		if (active.profile.unifiedArgSlots) {
-			const regs = isFloat ? active.profile.floatArgRegs : active.profile.generalArgRegs;
-			if (unifiedIdx < regs.length) {
-				hasArgReg = true;
-				dstReg = regs[unifiedIdx];
-			}
-			++unifiedIdx;
-		} else if (isFloat) {
-			if (floatIdx < active.profile.floatArgRegs.length) {
-				hasArgReg = true;
-				dstReg = active.profile.floatArgRegs[floatIdx];
-			}
-			++floatIdx;
-		} else {
-			if (genIdx < active.profile.generalArgRegs.length) {
-				hasArgReg = true;
-				dstReg = active.profile.generalArgRegs[genIdx];
-			}
-			++genIdx;
-		}
-		if (!hasArgReg || phys is null || phys.kind != doir.core.components.lowering.PhysicalReg.Kind.register)
+		immutable regClass = doir.core.regalloc.registerClassOf(evaluation, type);
+		uint dstReg;
+		dstReg = 0;
+		if (!nextArgumentReg(active.profile, regClass, counters, dstReg)
+			|| phys is null || phys.kind != doir.core.components.lowering.PhysicalReg.Kind.register)
 			continue;
 		if (isArgReg(active.profile, phys.value)) anyConflict = true;
 		if (moveCount < moves.length) {
-			moves[moveCount] = CopyMove(dstReg, phys.value, type, isFloat);
+			moves[moveCount] = CopyMove(dstReg, phys.value, type, regClass);
 			moveEntities[moveCount] = operand;
 			++moveCount;
 		}
@@ -1416,7 +1392,7 @@ private doir.core.lowering.Lowered emitParallelCopies(ref ActiveFunction active,
 			continue;
 		}
 		immutable broken = work[0];
-		immutable scratch = scratchReg(active.profile, broken.isFloat, 0);
+		immutable scratch = scratchReg(active.profile, broken.regClass, 0);
 		immutable saved = emitRegCopy(active, evaluation, site, copyHook, broken.type, scratch, broken.sourceReg);
 		if (saved != doir.core.lowering.Lowered.done) return saved;
 		foreach (i; 0 .. count)
@@ -1678,7 +1654,7 @@ private doir.core.lowering.Lowered executeMachineCall(ref BodyRunner runner, ecr
 
 private doir.core.host.HookResult foldReturnRegister(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] given, ref doir.core.components.semantics.Comptime result) {
 	if (given.length == 1 && given[0].kind == doir.core.components.semantics.ComptimeKind.entity && !active.hasResultReg)
-		active.resultIsFloat = isFloatType(evaluation, given[0].entity);
+		active.resultClass = doir.core.regalloc.registerClassOf(evaluation, given[0].entity);
 	immutable reg = assignReturnReg(active);
 	return numberResult(evaluation, call, reg, result);
 }
@@ -1706,6 +1682,10 @@ private doir.core.host.HookResult foldRegisterFor(ref EmitCore, ref ActiveFuncti
 				const constant = doir.core.folding.valueOf(evaluation, target);
 				if (!constant.isNull)
 					return materializeConstantInScratch(active, evaluation, call, typeEntity, constant.get, result);
+				immutable isAlwaysComptime = typeEntity != ecrs.registry.invalidEntity
+					&& (doir.core.types.flagsAt(evaluation, typeEntity, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0;
+				if (target == ecrs.registry.invalidEntity || isAlwaysComptime)
+					return materializeConstantInScratch(active, evaluation, call, typeEntity, given[1], result);
 			}
 			return failHook(evaluation, call, "REG-Phys: `register_for` found no physical register for this value", "ensure the value has a runtime definition in this function");
 		}
@@ -1715,6 +1695,8 @@ private doir.core.host.HookResult foldRegisterFor(ref EmitCore, ref ActiveFuncti
 }
 
 private doir.core.host.HookResult materializeConstantInScratch(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId typeEntity, doir.core.components.semantics.Comptime constant, ref doir.core.components.semantics.Comptime result) {
+	if (constant.kind == doir.core.components.semantics.ComptimeKind.vector)
+		return materializeVectorInScratch(active, evaluation, call, constant, result);
 	ulong bits = constant.bits;
 	if (constant.kind == doir.core.components.semantics.ComptimeKind.entity) {
 		bits = constant.entity;
@@ -1730,27 +1712,22 @@ private doir.core.host.HookResult materializeConstantInScratch(ref ActiveFunctio
 	if (bodyEntity == ecrs.registry.invalidEntity)
 		return failHook(evaluation, call, "T-Sig: the host target has no `std.comptime_to_runtime`", "give the machine a `std.comptime_to_runtime` body");
 	immutable resolvedType = typeEntity != ecrs.registry.invalidEntity ? typeEntity : constant.entity;
-	immutable isFlt = isFloatType(evaluation, resolvedType);
-	immutable scratchIndex = isFlt ? active.usedFloatScratch : active.usedGenScratch;
-	immutable scratch = scratchReg(active.profile, isFlt, scratchIndex);
-	if (isFlt) {
-		if (active.usedFloatScratch + 1 < active.profile.floatScratchRegs.length) ++active.usedFloatScratch;
-	} else {
-		if (active.usedGenScratch + 1 < active.profile.generalScratchRegs.length) ++active.usedGenScratch;
-	}
+	immutable regClass = doir.core.regalloc.registerClassOf(evaluation, resolvedType);
+	immutable scratch = takeScratchClamped(active, regClass);
 	immutable savedHas = active.hasResultReg;
 	immutable savedReg = active.resultReg;
-	immutable savedFlt = active.resultIsFloat;
+	immutable savedClass = active.resultClass;
 	active.hasResultReg = true;
 	active.resultReg = scratch;
-	active.resultIsFloat = isFlt;
+	active.resultClass = regClass;
 	scope(exit) {
 		active.hasResultReg = savedHas;
 		active.resultReg = savedReg;
-		active.resultIsFloat = savedFlt;
+		active.resultClass = savedClass;
 	}
+	immutable isFloat = regClass == doir.core.regalloc.RegisterClass.floating;
 	doir.core.components.semantics.Comptime[1] valueArguments = [
-		doir.core.components.semantics.Comptime([resolvedType], bits, isFlt ? doir.core.components.semantics.ComptimeKind.float_ : doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([resolvedType], bits, isFloat ? doir.core.components.semantics.ComptimeKind.float_ : doir.core.components.semantics.ComptimeKind.integer),
 	];
 	immutable ran = runHook(active, evaluation, call, bodyEntity, valueArguments[], resolvedType);
 	if (ran != doir.core.lowering.Lowered.done) return doir.core.host.HookResult.failed;
@@ -1763,8 +1740,8 @@ private doir.core.host.HookResult resolvePhysicalForRead(ref ActiveFunction acti
 	if (!active.inCallMarshal)
 		return failHook(evaluation, call, "REG-Phys: spilled value was not materialized into a scratch register before `register_for`", "ensure the machine declares scratch registers and spill hooks");
 	immutable type = entityType(evaluation, entity);
-	immutable isFloat = isFloatType(evaluation, type);
-	immutable scratch = scratchReg(active.profile, isFloat, 0);
+	immutable regClass = doir.core.regalloc.registerClassOf(evaluation, type);
+	immutable scratch = scratchReg(active.profile, regClass, 0);
 	immutable loaded = emitSpillOp(active, evaluation, call, "load_spill", type, scratch, phys.value);
 	if (loaded != doir.core.lowering.Lowered.done) return doir.core.host.HookResult.failed;
 	return numberResult(evaluation, call, scratch, result);
@@ -2078,11 +2055,12 @@ private void resetStatementState(ref ActiveFunction active, ecrs.registry.Entity
 	active.overrideCount = 0;
 	active.usedGenScratch = 0;
 	active.usedFloatScratch = 0;
+	active.usedVectorScratch = 0;
 	active.resultReg = 0;
 	active.resultSpillOffset = 0;
+	active.resultClass = doir.core.regalloc.RegisterClass.general;
 	active.hasResultReg = false;
 	active.resultSpill = false;
-	active.resultIsFloat = false;
 }
 
 private const(OperandOverride)* findOverride(ref const ActiveFunction active, ecrs.registry.EntityId entity) {
@@ -2097,32 +2075,168 @@ private const(doir.core.components.lowering.PhysicalReg)* findAssignment(ref con
 	return null;
 }
 
-private uint scratchReg(ref const doir.core.regalloc.RegisterProfile profile, bool isFloat, size_t index) {
-	const bank = (isFloat && profile.floatScratchRegs.length != 0) ? profile.floatScratchRegs : profile.generalScratchRegs;
+private const(uint)[] argBank(ref const doir.core.regalloc.RegisterProfile profile, doir.core.regalloc.RegisterClass regClass) {
+	final switch (regClass) {
+		case doir.core.regalloc.RegisterClass.general: return profile.generalArgRegs;
+		case doir.core.regalloc.RegisterClass.floating: return profile.floatArgRegs.length != 0 ? profile.floatArgRegs : profile.generalArgRegs;
+		case doir.core.regalloc.RegisterClass.vector:
+			if (profile.vectorArgRegs.length != 0) return profile.vectorArgRegs;
+			return profile.floatArgRegs.length != 0 ? profile.floatArgRegs : profile.generalArgRegs;
+	}
+}
+
+private bool nextArgumentReg(ref const doir.core.regalloc.RegisterProfile profile, doir.core.regalloc.RegisterClass regClass, ref ArgSlotCounters counters, ref uint argReg) {
+	if (regClass == doir.core.regalloc.RegisterClass.vector && !profile.vectorSharesFloatBank) {
+		const bank = argBank(profile, doir.core.regalloc.RegisterClass.vector);
+		if (counters.vectorIndex >= bank.length) return false;
+		argReg = bank[counters.vectorIndex++];
+		return true;
+	}
+	if (profile.unifiedArgSlots) {
+		const bank = argBank(profile, regClass);
+		immutable slot = counters.unifiedIndex++;
+		if (slot >= bank.length) return false;
+		argReg = bank[slot];
+		return true;
+	}
+	if (regClass == doir.core.regalloc.RegisterClass.floating || regClass == doir.core.regalloc.RegisterClass.vector) {
+		const bank = argBank(profile, regClass);
+		immutable slot = counters.floatIndex++;
+		if (slot >= bank.length) return false;
+		argReg = bank[slot];
+		return true;
+	}
+	immutable slot = counters.generalIndex++;
+	if (slot >= profile.generalArgRegs.length) return false;
+	argReg = profile.generalArgRegs[slot];
+	return true;
+}
+
+private const(uint)[] scratchBank(ref const doir.core.regalloc.RegisterProfile profile, doir.core.regalloc.RegisterClass regClass) {
+	final switch (regClass) {
+		case doir.core.regalloc.RegisterClass.general: return profile.generalScratchRegs;
+		case doir.core.regalloc.RegisterClass.floating:
+			return profile.floatScratchRegs.length != 0 ? profile.floatScratchRegs : profile.generalScratchRegs;
+		case doir.core.regalloc.RegisterClass.vector:
+			if (profile.vectorScratchRegs.length != 0) return profile.vectorScratchRegs;
+			return profile.floatScratchRegs.length != 0 ? profile.floatScratchRegs : profile.generalScratchRegs;
+	}
+}
+
+private uint scratchReg(ref const doir.core.regalloc.RegisterProfile profile, doir.core.regalloc.RegisterClass regClass, size_t index) {
+	const bank = scratchBank(profile, regClass);
 	if (bank.length != 0) return bank[index < bank.length ? index : 0];
-	const fallback = (isFloat && profile.floatRegs.length != 0) ? profile.floatRegs : profile.generalRegs;
-	return fallback.length != 0 ? fallback[$ - 1] : 0;
+	final switch (regClass) {
+		case doir.core.regalloc.RegisterClass.general:
+			return profile.generalRegs.length != 0 ? profile.generalRegs[$ - 1] : 0;
+		case doir.core.regalloc.RegisterClass.floating:
+			const fpool = profile.floatRegs.length != 0 ? profile.floatRegs : profile.generalRegs;
+			return fpool.length != 0 ? fpool[$ - 1] : 0;
+		case doir.core.regalloc.RegisterClass.vector:
+			const vpool = profile.vectorRegs.length != 0 ? profile.vectorRegs : (profile.floatRegs.length != 0 ? profile.floatRegs : profile.generalRegs);
+			return vpool.length != 0 ? vpool[$ - 1] : 0;
+	}
 }
 
-private uint takeScratch(ref ActiveFunction active, bool isFloat) {
-	if (isFloat && active.profile.floatScratchRegs.length != 0)
-		return scratchReg(active.profile, true, active.usedFloatScratch++);
-	return scratchReg(active.profile, false, active.usedGenScratch++);
+private uint takeScratch(ref ActiveFunction active, doir.core.regalloc.RegisterClass regClass) {
+	if (regClass == doir.core.regalloc.RegisterClass.vector && !active.profile.vectorSharesFloatBank && active.profile.vectorScratchRegs.length != 0)
+		return scratchReg(active.profile, regClass, active.usedVectorScratch++);
+	if ((regClass == doir.core.regalloc.RegisterClass.floating || regClass == doir.core.regalloc.RegisterClass.vector) && active.profile.floatScratchRegs.length != 0)
+		return scratchReg(active.profile, regClass, active.usedFloatScratch++);
+	return scratchReg(active.profile, doir.core.regalloc.RegisterClass.general, active.usedGenScratch++);
 }
 
-private uint pickOutputScratch(ref ActiveFunction active, bool isFloat) {
-	const bank = (isFloat && active.profile.floatScratchRegs.length != 0) ? active.profile.floatScratchRegs : active.profile.generalScratchRegs;
-	immutable used = (isFloat && active.profile.floatScratchRegs.length != 0) ? active.usedFloatScratch : active.usedGenScratch;
-	if (bank.length == 0) return scratchReg(active.profile, isFloat, 0);
+private uint takeScratchClamped(ref ActiveFunction active, doir.core.regalloc.RegisterClass regClass) {
+	if (regClass == doir.core.regalloc.RegisterClass.vector && !active.profile.vectorSharesFloatBank && active.profile.vectorScratchRegs.length != 0) {
+		immutable reg = scratchReg(active.profile, regClass, active.usedVectorScratch);
+		if (active.usedVectorScratch + 1 < active.profile.vectorScratchRegs.length) ++active.usedVectorScratch;
+		return reg;
+	}
+	if ((regClass == doir.core.regalloc.RegisterClass.floating || regClass == doir.core.regalloc.RegisterClass.vector) && active.profile.floatScratchRegs.length != 0) {
+		immutable reg = scratchReg(active.profile, regClass, active.usedFloatScratch);
+		if (active.usedFloatScratch + 1 < active.profile.floatScratchRegs.length) ++active.usedFloatScratch;
+		return reg;
+	}
+	immutable reg = scratchReg(active.profile, doir.core.regalloc.RegisterClass.general, active.usedGenScratch);
+	if (active.usedGenScratch + 1 < active.profile.generalScratchRegs.length) ++active.usedGenScratch;
+	return reg;
+}
+
+private uint pickOutputScratch(ref ActiveFunction active, doir.core.regalloc.RegisterClass regClass) {
+	const bank = scratchBank(active.profile, regClass);
+	size_t used = active.usedGenScratch;
+	if (regClass == doir.core.regalloc.RegisterClass.vector && !active.profile.vectorSharesFloatBank && active.profile.vectorScratchRegs.length != 0)
+		used = active.usedVectorScratch;
+	else if ((regClass == doir.core.regalloc.RegisterClass.floating || regClass == doir.core.regalloc.RegisterClass.vector) && active.profile.floatScratchRegs.length != 0)
+		used = active.usedFloatScratch;
+	if (bank.length == 0) return scratchReg(active.profile, regClass, 0);
 	return used < bank.length ? bank[used] : bank[0];
 }
 
 private uint assignReturnReg(ref ActiveFunction active) {
 	if (active.hasResultReg) return active.resultReg;
-	active.resultReg = pickOutputScratch(active, active.resultIsFloat);
+	active.resultReg = pickOutputScratch(active, active.resultClass);
 	active.hasResultReg = true;
 	active.resultSpill = false;
 	return active.resultReg;
+}
+
+private void unpackVectorConstantHalves(ref const doir.core.evaluation.Evaluation evaluation, ref const doir.core.components.semantics.Comptime constant, ref ulong lowWord, ref ulong highWord) {
+	lowWord = 0;
+	highWord = 0;
+	if (constant.kind != doir.core.components.semantics.ComptimeKind.vector || evaluation.strings is null) return;
+	const raw = cast(const(ubyte)[]) doir.core.strings.text(*evaluation.strings, doir.core.strings.StringId(cast(uint) constant.bits));
+	immutable lowLimit = raw.length < 8 ? raw.length : 8;
+	foreach (i; 0 .. lowLimit)
+		lowWord |= cast(ulong) raw[i] << (i * 8);
+	immutable highLimit = raw.length < 16 ? raw.length : 16;
+	foreach (i; 8 .. highLimit)
+		highWord |= cast(ulong) raw[i] << ((i - 8) * 8);
+}
+
+private doir.core.lowering.Lowered emitComptimeVectorToRuntime(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ref const doir.core.components.semantics.Comptime constant) {
+	immutable hook = findTargetHook(evaluation, active.key.target, "load_vector_constant");
+	if (hook == ecrs.registry.invalidEntity)
+		return failEmit(evaluation, statement, "SIMD-Vector: target has no `compiler_impl.load_vector_constant` hook", "implement `compiler_impl.load_vector_constant` on the target architecture");
+	ulong lowWord, highWord;
+	lowWord = 0;
+	highWord = 0;
+	unpackVectorConstantHalves(evaluation, constant, lowWord, highWord);
+	prepareStatementDestination(active, evaluation, statement);
+	immutable outReg = assignReturnReg(active);
+	doir.core.components.semantics.Comptime[3] hookArgs = [
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], outReg, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], lowWord, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], highWord, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	immutable ran = runHook(active, evaluation, statement, hook, hookArgs[], ecrs.registry.invalidEntity);
+	return ran == doir.core.lowering.Lowered.done ? finalizeStatementDestination(active, evaluation, statement) : ran;
+}
+
+private doir.core.host.HookResult materializeVectorInScratch(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ref const doir.core.components.semantics.Comptime constant, ref doir.core.components.semantics.Comptime result) {
+	immutable hook = findTargetHook(evaluation, active.key.target, "load_vector_constant");
+	if (hook == ecrs.registry.invalidEntity)
+		return failHook(evaluation, call, "SIMD-Vector: target has no `compiler_impl.load_vector_constant` hook", "implement `compiler_impl.load_vector_constant` on the target architecture");
+	ulong lowWord, highWord;
+	lowWord = 0;
+	highWord = 0;
+	unpackVectorConstantHalves(evaluation, constant, lowWord, highWord);
+	immutable scratch = takeScratchClamped(active, doir.core.regalloc.RegisterClass.vector);
+	doir.core.components.semantics.Comptime[3] hookArgs = [
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], scratch, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], lowWord, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], highWord, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	immutable ran = runHook(active, evaluation, call, hook, hookArgs[], ecrs.registry.invalidEntity);
+	if (ran != doir.core.lowering.Lowered.done) return doir.core.host.HookResult.failed;
+	return numberResult(evaluation, call, scratch, result);
+}
+
+private bool sameRegisterBank(const(uint)[] left, const(uint)[] right) {
+	if (left.length != right.length) return false;
+	foreach (i, value; left)
+		if (right[i] != value) return false;
+	return true;
 }
 
 private bool isArgReg(ref const doir.core.regalloc.RegisterProfile profile, uint reg) {
@@ -2132,18 +2246,15 @@ private bool isArgReg(ref const doir.core.regalloc.RegisterProfile profile, uint
 	foreach (candidate; profile.floatArgRegs) {
 		if (candidate == reg) return true;
 	}
+	foreach (candidate; profile.vectorArgRegs) {
+		if (candidate == reg) return true;
+	}
 	return false;
 }
 
 private ecrs.registry.EntityId entityType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
 	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, entity);
 	return declared is null ? ecrs.registry.invalidEntity : doir.core.types.through(*evaluation.store, declared.type);
-}
-
-private bool isFloatType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type) {
-	if (type == ecrs.registry.invalidEntity) return false;
-	immutable resolved = doir.core.types.demandThrough(evaluation, type);
-	return (doir.core.types.flagsAt(evaluation, resolved, doir.core.positions.end) & doir.core.components.ast.Flags.Float) != 0;
 }
 
 private const(MachineBinding)* findRunnerBinding(ref const BodyRunner runner, ecrs.registry.EntityId source) {
@@ -2174,8 +2285,10 @@ private ecrs.registry.EntityId runnerLineType(ref BodyRunner runner, ecrs.regist
 }
 
 private ecrs.registry.EntityId inferArgType(ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.components.semantics.Comptime value, ecrs.registry.EntityId fallback) {
-	immutable isNumber = value.kind == doir.core.components.semantics.ComptimeKind.integer || value.kind == doir.core.components.semantics.ComptimeKind.float_;
-	if (isNumber && value.entity != ecrs.registry.invalidEntity) return doir.core.types.through(*evaluation.store, value.entity);
+	immutable isTypedValue = value.kind == doir.core.components.semantics.ComptimeKind.integer
+		|| value.kind == doir.core.components.semantics.ComptimeKind.float_
+		|| value.kind == doir.core.components.semantics.ComptimeKind.vector;
+	if (isTypedValue && value.entity != ecrs.registry.invalidEntity) return doir.core.types.through(*evaluation.store, value.entity);
 	if (value.kind == doir.core.components.semantics.ComptimeKind.entity && value.entity != ecrs.registry.invalidEntity) {
 		immutable declared = entityType(evaluation, value.entity);
 		if (declared != ecrs.registry.invalidEntity) return declared;

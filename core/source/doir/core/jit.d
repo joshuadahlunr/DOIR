@@ -1308,15 +1308,13 @@ private void collectSignatureClasses(
 			immutable paramType = doir.core.types.demandThrough(evaluation, paramDecl.type);
 			if ((doir.core.types.flagsAt(evaluation, paramType, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0)
 				continue;
-			if (runtimeIndex < argCount && doir.core.regalloc.numberOf(evaluation, paramType).float_)
-				argClasses[runtimeIndex] = doir.core.regalloc.RegisterClass.floating;
+			if (runtimeIndex < argCount)
+				argClasses[runtimeIndex] = doir.core.regalloc.registerClassOf(evaluation, paramType);
 			++runtimeIndex;
 		}
 	}
-	if (const returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*store, fnType)) {
-		if (doir.core.regalloc.numberOf(evaluation, returned.type).float_)
-			returnClass = doir.core.regalloc.RegisterClass.floating;
-	}
+	if (const returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*store, fnType))
+		returnClass = doir.core.regalloc.registerClassOf(evaluation, returned.type);
 }
 
 

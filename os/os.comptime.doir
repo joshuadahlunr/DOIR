@@ -216,6 +216,49 @@ export comptime_impl : namespace = {
 		_ : compiler.pointer_sized = call_dispatch(machine.rax)
 	}
 
+	// Checked vector memory load/store helper dispatching `fn_id = 22` (`mode`: 0=stack load, 1=stack store, 2=ptr load, 3=ptr store).
+	vec_mem_dispatch_t : type = (mode: compiler.pointer_sized, addr_reg: compiler.assembler.register, byte_width: compiler.pointer_sized, byte_off: compiler.pointer_sized, val_reg: compiler.assembler.register, out_reg: compiler.assembler.register, is_store: machine.u1) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(vec_mem_dispatch_t)
+	vec_mem_dispatch : vec_mem_dispatch_t = {
+		fn_id : compiler.pointer_sized = 22
+		zero : compiler.pointer_sized = 0
+		sixteen : compiler.pointer_sized = 16
+		_ : compiler.pointer_sized = x64.sub_rsp(sixteen)
+		_ : compiler.pointer_sized = x64.zero_xmm15()
+		_ : compiler.pointer_sized = x64.store_xmm128(machine.rsp, zero, machine.xmm15)
+		put_src : block = {
+			_ : compiler.pointer_sized = x64.store_xmm128(machine.rsp, zero, val_reg)
+		}
+		no_src : block = {}
+		_ : void = std.if(is_store, put_src, no_src)
+		_ : compiler.pointer_sized = push_const(byte_off)
+		// Compute `buf_ptr = rsp + 8` in `rax` so `r10`/`r11` (possible spilled `addr_reg`) stay intact.
+		b48 : compiler.pointer_sized = 0x48
+		b83 : compiler.pointer_sized = 0x83
+		bc0 : compiler.pointer_sized = 0xC0
+		b08 : compiler.pointer_sized = 8
+		_ : compiler.pointer_sized = x64.mov_rr(machine.rax, machine.rsp)
+		_ : compiler.pointer_sized = x64.emit_byte(b48)
+		_ : compiler.pointer_sized = x64.emit_byte(b83)
+		_ : compiler.pointer_sized = x64.emit_byte(bc0)
+		_ : compiler.pointer_sized = x64.emit_byte(b08)
+		_ : compiler.pointer_sized = x64.push_r(machine.rax)
+		_ : compiler.pointer_sized = push_const(byte_width)
+		_ : compiler.pointer_sized = push_reg(addr_reg)
+		_ : compiler.pointer_sized = push_const(mode)
+		_ : compiler.pointer_sized = push_const(fn_id)
+		_ : compiler.pointer_sized = call_dispatch(machine.rax)
+		fin_store : block = {
+			_ : compiler.pointer_sized = x64.mov_xmm(out_reg, val_reg)
+		}
+		fin_load : block = {
+			_ : compiler.pointer_sized = x64.load_xmm128(out_reg, machine.rsp, zero)
+		}
+		_ : void = std.if(is_store, fin_store, fin_load)
+		_ : compiler.pointer_sized = x64.add_rsp(sixteen)
+		_ : _ = std.return(zero)
+	}
+
 	// --- checked ComptimeMemory stack operations (`MEM-Stack`, `IL-Memory`) ---
 
 	export stack : namespace = {
@@ -297,37 +340,54 @@ export comptime_impl : namespace = {
 			fn_id : compiler.pointer_sized = 6
 			zero : compiler.pointer_sized = 0
 			one : compiler.pointer_sized = 1
+			u0 : machine.u1 = 0
 			out : compiler.assembler.register = compiler.assembler.return_register(T)
 			off_reg : compiler.assembler.register = compiler.assembler.register_for(machine.pointer_sized, stack_offset)
 			kind : compiler.entity = std.meta.entity_of(T)
 			bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
 			byte_width : compiler.pointer_sized = x64.bytes(bits)
-			is_signed : machine.u1 = std.meta.numbers.is_signed(kind)
-			signed_flag : compiler.pointer_sized = x64.pick(is_signed, one, zero)
-			_ : compiler.pointer_sized = push_const(zero)
-			_ : compiler.pointer_sized = push_const(signed_flag)
-			_ : compiler.pointer_sized = push_const(bits)
-			_ : compiler.pointer_sized = push_const(byte_width)
-			_ : compiler.pointer_sized = push_reg(off_reg)
-			_ : compiler.pointer_sized = push_const(fn_id)
-			_ : compiler.pointer_sized = call_dispatch(out)
+			is_vec : machine.u1 = std.meta.types.is_vector(kind)
+			vec_blk : block = {
+				_ : compiler.pointer_sized = vec_mem_dispatch(zero, off_reg, byte_width, zero, out, out, u0)
+			}
+			scalar_blk : block = {
+				is_signed : machine.u1 = std.meta.numbers.is_signed(kind)
+				signed_flag : compiler.pointer_sized = x64.pick(is_signed, one, zero)
+				_ : compiler.pointer_sized = push_const(zero)
+				_ : compiler.pointer_sized = push_const(signed_flag)
+				_ : compiler.pointer_sized = push_const(bits)
+				_ : compiler.pointer_sized = push_const(byte_width)
+				_ : compiler.pointer_sized = push_reg(off_reg)
+				_ : compiler.pointer_sized = push_const(fn_id)
+				_ : compiler.pointer_sized = call_dispatch(out)
+			}
+			_ : void = std.if(is_vec, vec_blk, scalar_blk)
 		}
 		store : (T: deduced type, value: T, stack_offset: machine.pointer_sized) -> T = {
 			fn_id : compiler.pointer_sized = 7
 			zero : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			u1 : machine.u1 = 1
 			out : compiler.assembler.register = compiler.assembler.return_register(T)
 			val_reg : compiler.assembler.register = compiler.assembler.register_for(T, value)
 			off_reg : compiler.assembler.register = compiler.assembler.register_for(machine.pointer_sized, stack_offset)
 			kind : compiler.entity = std.meta.entity_of(T)
 			bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
 			byte_width : compiler.pointer_sized = x64.bytes(bits)
-			_ : compiler.pointer_sized = push_const(zero)
-			_ : compiler.pointer_sized = push_const(zero)
-			_ : compiler.pointer_sized = push_const(byte_width)
-			_ : compiler.pointer_sized = push_reg(val_reg)
-			_ : compiler.pointer_sized = push_reg(off_reg)
-			_ : compiler.pointer_sized = push_const(fn_id)
-			_ : compiler.pointer_sized = call_dispatch(out)
+			is_vec : machine.u1 = std.meta.types.is_vector(kind)
+			vec_blk : block = {
+				_ : compiler.pointer_sized = vec_mem_dispatch(one, off_reg, byte_width, zero, val_reg, out, u1)
+			}
+			scalar_blk : block = {
+				_ : compiler.pointer_sized = push_const(zero)
+				_ : compiler.pointer_sized = push_const(zero)
+				_ : compiler.pointer_sized = push_const(byte_width)
+				_ : compiler.pointer_sized = push_reg(val_reg)
+				_ : compiler.pointer_sized = push_reg(off_reg)
+				_ : compiler.pointer_sized = push_const(fn_id)
+				_ : compiler.pointer_sized = call_dispatch(out)
+			}
+			_ : void = std.if(is_vec, vec_blk, scalar_blk)
 		}
 	}
 
@@ -338,37 +398,55 @@ export comptime_impl : namespace = {
 			fn_id : compiler.pointer_sized = 8
 			zero : compiler.pointer_sized = 0
 			one : compiler.pointer_sized = 1
+			two : compiler.pointer_sized = 2
+			u0 : machine.u1 = 0
 			out : compiler.assembler.register = compiler.assembler.return_register(Tvalue)
 			ptr_reg : compiler.assembler.register = compiler.assembler.register_for(Tptr, pointer)
 			kind : compiler.entity = std.meta.entity_of(Tvalue)
 			bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
 			byte_width : compiler.pointer_sized = x64.bytes(bits)
-			is_signed : machine.u1 = std.meta.numbers.is_signed(kind)
-			signed_flag : compiler.pointer_sized = x64.pick(is_signed, one, zero)
-			_ : compiler.pointer_sized = push_const(zero)
-			_ : compiler.pointer_sized = push_const(signed_flag)
-			_ : compiler.pointer_sized = push_const(bits)
-			_ : compiler.pointer_sized = push_const(byte_width)
-			_ : compiler.pointer_sized = push_reg(ptr_reg)
-			_ : compiler.pointer_sized = push_const(fn_id)
-			_ : compiler.pointer_sized = call_dispatch(out)
+			is_vec : machine.u1 = std.meta.types.is_vector(kind)
+			vec_blk : block = {
+				_ : compiler.pointer_sized = vec_mem_dispatch(two, ptr_reg, byte_width, zero, out, out, u0)
+			}
+			scalar_blk : block = {
+				is_signed : machine.u1 = std.meta.numbers.is_signed(kind)
+				signed_flag : compiler.pointer_sized = x64.pick(is_signed, one, zero)
+				_ : compiler.pointer_sized = push_const(zero)
+				_ : compiler.pointer_sized = push_const(signed_flag)
+				_ : compiler.pointer_sized = push_const(bits)
+				_ : compiler.pointer_sized = push_const(byte_width)
+				_ : compiler.pointer_sized = push_reg(ptr_reg)
+				_ : compiler.pointer_sized = push_const(fn_id)
+				_ : compiler.pointer_sized = call_dispatch(out)
+			}
+			_ : void = std.if(is_vec, vec_blk, scalar_blk)
 		}
 		store : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue) -> Tvalue = {
 			fn_id : compiler.pointer_sized = 9
 			zero : compiler.pointer_sized = 0
+			three : compiler.pointer_sized = 3
+			u1 : machine.u1 = 1
 			out : compiler.assembler.register = compiler.assembler.return_register(Tvalue)
 			ptr_reg : compiler.assembler.register = compiler.assembler.register_for(Tptr, pointer)
 			val_reg : compiler.assembler.register = compiler.assembler.register_for(Tvalue, value)
 			kind : compiler.entity = std.meta.entity_of(Tvalue)
 			bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
 			byte_width : compiler.pointer_sized = x64.bytes(bits)
-			_ : compiler.pointer_sized = push_const(zero)
-			_ : compiler.pointer_sized = push_const(zero)
-			_ : compiler.pointer_sized = push_const(byte_width)
-			_ : compiler.pointer_sized = push_reg(val_reg)
-			_ : compiler.pointer_sized = push_reg(ptr_reg)
-			_ : compiler.pointer_sized = push_const(fn_id)
-			_ : compiler.pointer_sized = call_dispatch(out)
+			is_vec : machine.u1 = std.meta.types.is_vector(kind)
+			vec_blk : block = {
+				_ : compiler.pointer_sized = vec_mem_dispatch(three, ptr_reg, byte_width, zero, val_reg, out, u1)
+			}
+			scalar_blk : block = {
+				_ : compiler.pointer_sized = push_const(zero)
+				_ : compiler.pointer_sized = push_const(zero)
+				_ : compiler.pointer_sized = push_const(byte_width)
+				_ : compiler.pointer_sized = push_reg(val_reg)
+				_ : compiler.pointer_sized = push_reg(ptr_reg)
+				_ : compiler.pointer_sized = push_const(fn_id)
+				_ : compiler.pointer_sized = call_dispatch(out)
+			}
+			_ : void = std.if(is_vec, vec_blk, scalar_blk)
 		}
 		difference : (Tptr: deduced type, a: Tptr, b: Tptr) -> machine.pointer_difference = {
 			fn_id : compiler.pointer_sized = 10
@@ -388,6 +466,9 @@ export comptime_impl : namespace = {
 			fn_id : compiler.pointer_sized = 11
 			zero : compiler.pointer_sized = 0
 			one : compiler.pointer_sized = 1
+			two : compiler.pointer_sized = 2
+			eight : compiler.pointer_sized = 8
+			u0 : machine.u1 = 0
 			out : compiler.assembler.register = compiler.assembler.return_register(Tvalue)
 			ptr_reg : compiler.assembler.register = compiler.assembler.register_for(Tptr, object)
 			ptr_kind : compiler.entity = std.meta.entity_of(Tptr)
@@ -395,19 +476,31 @@ export comptime_impl : namespace = {
 			off_bits : compiler.pointer_sized = std.meta.types.field_offset_bits(obj_kind, field)
 			val_kind : compiler.entity = std.meta.entity_of(Tvalue)
 			bits : compiler.pointer_sized = std.meta.types.size_bits(val_kind)
-			is_signed : machine.u1 = std.meta.numbers.is_signed(val_kind)
-			signed_flag : compiler.pointer_sized = x64.pick(is_signed, one, zero)
-			_ : compiler.pointer_sized = push_const(zero)
-			_ : compiler.pointer_sized = push_const(signed_flag)
-			_ : compiler.pointer_sized = push_const(bits)
-			_ : compiler.pointer_sized = push_const(off_bits)
-			_ : compiler.pointer_sized = push_reg(ptr_reg)
-			_ : compiler.pointer_sized = push_const(fn_id)
-			_ : compiler.pointer_sized = call_dispatch(out)
+			is_vec : machine.u1 = std.meta.types.is_vector(val_kind)
+			vec_blk : block = {
+				byte_width : compiler.pointer_sized = x64.bytes(bits)
+				off_bytes : compiler.pointer_sized = std.integer.divide(off_bits, eight)
+				_ : compiler.pointer_sized = vec_mem_dispatch(two, ptr_reg, byte_width, off_bytes, out, out, u0)
+			}
+			scalar_blk : block = {
+				is_signed : machine.u1 = std.meta.numbers.is_signed(val_kind)
+				signed_flag : compiler.pointer_sized = x64.pick(is_signed, one, zero)
+				_ : compiler.pointer_sized = push_const(zero)
+				_ : compiler.pointer_sized = push_const(signed_flag)
+				_ : compiler.pointer_sized = push_const(bits)
+				_ : compiler.pointer_sized = push_const(off_bits)
+				_ : compiler.pointer_sized = push_reg(ptr_reg)
+				_ : compiler.pointer_sized = push_const(fn_id)
+				_ : compiler.pointer_sized = call_dispatch(out)
+			}
+			_ : void = std.if(is_vec, vec_blk, scalar_blk)
 		}
 		store_field : (Tptr: deduced type, Tvalue: deduced type, object: Tptr, field: compiler.entity, value: Tvalue) -> Tvalue = {
 			fn_id : compiler.pointer_sized = 12
 			zero : compiler.pointer_sized = 0
+			three : compiler.pointer_sized = 3
+			eight : compiler.pointer_sized = 8
+			u1 : machine.u1 = 1
 			out : compiler.assembler.register = compiler.assembler.return_register(Tvalue)
 			ptr_reg : compiler.assembler.register = compiler.assembler.register_for(Tptr, object)
 			val_reg : compiler.assembler.register = compiler.assembler.register_for(Tvalue, value)
@@ -416,13 +509,22 @@ export comptime_impl : namespace = {
 			off_bits : compiler.pointer_sized = std.meta.types.field_offset_bits(obj_kind, field)
 			val_kind : compiler.entity = std.meta.entity_of(Tvalue)
 			bits : compiler.pointer_sized = std.meta.types.size_bits(val_kind)
-			_ : compiler.pointer_sized = push_const(zero)
-			_ : compiler.pointer_sized = push_const(bits)
-			_ : compiler.pointer_sized = push_const(off_bits)
-			_ : compiler.pointer_sized = push_reg(val_reg)
-			_ : compiler.pointer_sized = push_reg(ptr_reg)
-			_ : compiler.pointer_sized = push_const(fn_id)
-			_ : compiler.pointer_sized = call_dispatch(out)
+			is_vec : machine.u1 = std.meta.types.is_vector(val_kind)
+			vec_blk : block = {
+				byte_width : compiler.pointer_sized = x64.bytes(bits)
+				off_bytes : compiler.pointer_sized = std.integer.divide(off_bits, eight)
+				_ : compiler.pointer_sized = vec_mem_dispatch(three, ptr_reg, byte_width, off_bytes, val_reg, out, u1)
+			}
+			scalar_blk : block = {
+				_ : compiler.pointer_sized = push_const(zero)
+				_ : compiler.pointer_sized = push_const(bits)
+				_ : compiler.pointer_sized = push_const(off_bits)
+				_ : compiler.pointer_sized = push_reg(val_reg)
+				_ : compiler.pointer_sized = push_reg(ptr_reg)
+				_ : compiler.pointer_sized = push_const(fn_id)
+				_ : compiler.pointer_sized = call_dispatch(out)
+			}
+			_ : void = std.if(is_vec, vec_blk, scalar_blk)
 		}
 	}
 
@@ -511,6 +613,24 @@ export comptime_impl : namespace = {
 	}
 
 	// Deterministic IEEE-754 float remainder and NaN-propagating min/max (`H-Det`, `N-Float`).
+	checked_flt_binop_t : type = (op_code: compiler.pointer_sized, bits: compiler.pointer_sized, is_bfloat: machine.u1, left: compiler.assembler.register, right: compiler.assembler.register, out: compiler.assembler.register) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(checked_flt_binop_t)
+	checked_flt_binop : checked_flt_binop_t = {
+		fn_id : compiler.pointer_sized = 13
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		three : compiler.pointer_sized = 3
+		flags : compiler.pointer_sized = x64.pick(is_bfloat, three, one)
+		_ : compiler.pointer_sized = push_reg(right)
+		_ : compiler.pointer_sized = push_reg(left)
+		_ : compiler.pointer_sized = push_const(flags)
+		_ : compiler.pointer_sized = push_const(bits)
+		_ : compiler.pointer_sized = push_const(op_code)
+		_ : compiler.pointer_sized = push_const(fn_id)
+		_ : compiler.pointer_sized = call_dispatch(out)
+		_ : _ = std.return(zero)
+	}
+
 	export float : namespace = {
 		remainder : (T: deduced type, a: T, b: T) -> T = {
 			op_frem : compiler.pointer_sized = 5
@@ -519,8 +639,8 @@ export comptime_impl : namespace = {
 			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
 			kind : compiler.entity = std.meta.entity_of(T)
 			bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
-			is_signed : machine.u1 = std.meta.numbers.is_signed(kind)
-			_ : compiler.pointer_sized = checked_binop(op_frem, bits, is_signed, left, right, out)
+			is_bf : machine.u1 = std.meta.numbers.is_bfloat(kind)
+			_ : compiler.pointer_sized = checked_flt_binop(op_frem, bits, is_bf, left, right, out)
 		}
 		max : (T: deduced type, a: T, b: T) -> T = {
 			op_fmax : compiler.pointer_sized = 6
@@ -529,8 +649,8 @@ export comptime_impl : namespace = {
 			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
 			kind : compiler.entity = std.meta.entity_of(T)
 			bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
-			is_signed : machine.u1 = std.meta.numbers.is_signed(kind)
-			_ : compiler.pointer_sized = checked_binop(op_fmax, bits, is_signed, left, right, out)
+			is_bf : machine.u1 = std.meta.numbers.is_bfloat(kind)
+			_ : compiler.pointer_sized = checked_flt_binop(op_fmax, bits, is_bf, left, right, out)
 		}
 		min : (T: deduced type, a: T, b: T) -> T = {
 			op_fmin : compiler.pointer_sized = 7
@@ -539,8 +659,8 @@ export comptime_impl : namespace = {
 			right : compiler.assembler.register = compiler.assembler.register_for(T, b)
 			kind : compiler.entity = std.meta.entity_of(T)
 			bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
-			is_signed : machine.u1 = std.meta.numbers.is_signed(kind)
-			_ : compiler.pointer_sized = checked_binop(op_fmin, bits, is_signed, left, right, out)
+			is_bf : machine.u1 = std.meta.numbers.is_bfloat(kind)
+			_ : compiler.pointer_sized = checked_flt_binop(op_fmin, bits, is_bf, left, right, out)
 		}
 	}
 
@@ -551,6 +671,7 @@ export comptime_impl : namespace = {
 			zero : compiler.pointer_sized = 0
 			one : compiler.pointer_sized = 1
 			two : compiler.pointer_sized = 2
+			four : compiler.pointer_sized = 4
 			out : compiler.assembler.register = compiler.assembler.return_register(Tout)
 			val : compiler.assembler.register = compiler.assembler.register_for(Tin, v)
 			in_kind : compiler.entity = std.meta.entity_of(Tin)
@@ -559,14 +680,20 @@ export comptime_impl : namespace = {
 			out_bits : compiler.pointer_sized = std.meta.types.size_bits(out_kind)
 			in_signed : machine.u1 = std.meta.numbers.is_signed(in_kind)
 			in_flt : machine.u1 = std.meta.numbers.is_float(in_kind)
+			in_bf : machine.u1 = std.meta.numbers.is_bfloat(in_kind)
 			out_signed : machine.u1 = std.meta.numbers.is_signed(out_kind)
 			out_flt : machine.u1 = std.meta.numbers.is_float(out_kind)
+			out_bf : machine.u1 = std.meta.numbers.is_bfloat(out_kind)
 			in_s : compiler.pointer_sized = x64.pick(in_signed, one, zero)
 			in_f : compiler.pointer_sized = x64.pick(in_flt, two, zero)
-			in_flags : compiler.pointer_sized = std.bitwise_or(in_s, in_f)
+			in_b : compiler.pointer_sized = x64.pick(in_bf, four, zero)
+			in_sf : compiler.pointer_sized = std.bitwise_or(in_s, in_f)
+			in_flags : compiler.pointer_sized = std.bitwise_or(in_sf, in_b)
 			out_s : compiler.pointer_sized = x64.pick(out_signed, one, zero)
 			out_f : compiler.pointer_sized = x64.pick(out_flt, two, zero)
-			out_flags : compiler.pointer_sized = std.bitwise_or(out_s, out_f)
+			out_b : compiler.pointer_sized = x64.pick(out_bf, four, zero)
+			out_sf : compiler.pointer_sized = std.bitwise_or(out_s, out_f)
+			out_flags : compiler.pointer_sized = std.bitwise_or(out_sf, out_b)
 			_ : compiler.pointer_sized = push_reg(val)
 			_ : compiler.pointer_sized = push_const(out_flags)
 			_ : compiler.pointer_sized = push_const(out_bits)

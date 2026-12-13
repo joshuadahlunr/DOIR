@@ -1,0 +1,784 @@
+// Shared portable SIMD (`SIMD-Vector`) & half-precision (`f16`/`bf16`) parity suite pasted by Mizu and Linux x86-64 tests.
+// Every check folds at comptime and executes identically at runtime, mixing results into a deterministic 64-bit FNV-1a digest (`H-Det`).
+
+simd_suite : namespace = {
+	export f16 : alias = std.numbers.f16
+	export bf16 : alias = std.numbers.bf16
+	export f32 : alias = std.numbers.f32
+	export f64 : alias = std.numbers.f64
+	export u8 : alias = std.numbers.u8
+	export i16 : alias = std.numbers.i16
+	export u16 : alias = std.numbers.u16
+	export i32 : alias = std.numbers.i32
+	export u32 : alias = std.numbers.u32
+	export i64 : alias = std.numbers.i64
+	export u64 : alias = std.numbers.u64
+
+	%2 : std.pointer_sized = 2
+	%3 : std.pointer_sized = 3
+	%4 : std.pointer_sized = 4
+	%8 : std.pointer_sized = 8
+	%16 : std.pointer_sized = 16
+
+	export v4f32 : type = std.types.vector(f32, %4)
+	export v3f32 : type = std.types.vector(f32, %3)
+	export v2f64 : type = std.types.vector(f64, %2)
+	export v4i32 : type = std.types.vector(i32, %4)
+	export v4u32 : type = std.types.vector(u32, %4)
+	export v8i16 : type = std.types.vector(i16, %8)
+	export v8u16 : type = std.types.vector(u16, %8)
+	export v4i16 : type = std.types.vector(i16, %4)
+	export v2i32 : type = std.types.vector(i32, %2)
+	export v16u8 : type = std.types.vector(u8, %16)
+	export v2i64 : type = std.types.vector(i64, %2)
+	export v2u64 : type = std.types.vector(u64, %2)
+	export v8f16 : type = std.types.vector(f16, %8)
+	export v8bf16 : type = std.types.vector(bf16, %8)
+
+	export vec3_guarded : type = {
+		vec : v3f32
+		guard : u32
+	}
+	export vec3_guarded_ptr : type = std.types.pointer(vec3_guarded)
+
+	// Mixes `word` into 64-bit FNV-1a accumulator `h`.
+	mix64 : (h: u64, word: u64) -> u64 = {
+		prime_c : u64 = 1099511628211
+		prime : u64 = std.comptime_to_runtime(prime_c)
+		x : u64 = std.bitwise_xor(h, word)
+		out : u64 = std.integer.multiply(x, prime)
+		_ : _ = std.return(out)
+	}
+
+	// Normalizes any NaN payload to a canonical tag so cross-hardware NaN payloads match while preserving exact finite/Inf/signed-zero bits.
+	canon_f16 : (v: f16) -> u64 = {
+		nan_c : u64 = 0x7E00
+		nan_u : u64 = std.comptime_to_runtime(nan_c)
+		is_n : std.u1 = std.is_not_a_number(v)
+		b_nan : block = { _ : _ = std.block_result(nan_u) ; }
+		b_ok : block = {
+			raw16 : u16 = std.reinterpret_bits(v)
+			raw64 : u64 = std.numbers.widen(raw16)
+			_ : _ = std.block_result(raw64)
+		}
+		out : u64 = std.if(is_n, b_nan, b_ok)
+		_ : _ = std.return(out)
+	}
+
+	canon_bf16 : (v: bf16) -> u64 = {
+		nan_c : u64 = 0x7FC0
+		nan_u : u64 = std.comptime_to_runtime(nan_c)
+		is_n : std.u1 = std.is_not_a_number(v)
+		b_nan : block = { _ : _ = std.block_result(nan_u) ; }
+		b_ok : block = {
+			raw16 : u16 = std.reinterpret_bits(v)
+			raw64 : u64 = std.numbers.widen(raw16)
+			_ : _ = std.block_result(raw64)
+		}
+		out : u64 = std.if(is_n, b_nan, b_ok)
+		_ : _ = std.return(out)
+	}
+
+	canon_f32 : (v: f32) -> u64 = {
+		nan_c : u64 = 0x7FC00000
+		nan_u : u64 = std.comptime_to_runtime(nan_c)
+		is_n : std.u1 = std.is_not_a_number(v)
+		b_nan : block = { _ : _ = std.block_result(nan_u) ; }
+		b_ok : block = {
+			raw32 : u32 = std.reinterpret_bits(v)
+			raw64 : u64 = std.numbers.widen(raw32)
+			_ : _ = std.block_result(raw64)
+		}
+		out : u64 = std.if(is_n, b_nan, b_ok)
+		_ : _ = std.return(out)
+	}
+
+	canon_f64 : (v: f64) -> u64 = {
+		nan_c : u64 = 0x7FF8000000000000
+		nan_u : u64 = std.comptime_to_runtime(nan_c)
+		is_n : std.u1 = std.is_not_a_number(v)
+		b_nan : block = { _ : _ = std.block_result(nan_u) ; }
+		b_ok : block = {
+			raw64 : u64 = std.reinterpret_bits(v)
+			_ : _ = std.block_result(raw64)
+		}
+		out : u64 = std.if(is_n, b_nan, b_ok)
+		_ : _ = std.return(out)
+	}
+
+	// 1. Scalar `f16` and `bf16` arithmetic, subnormals, signed zero, Inf, NaN, comparisons, and conversions.
+	check_half_scalar : (seed: u64) -> u64 = {
+		h0 : u64 = seed
+		c_a : f16 = 1.5
+		c_b : f16 = 2.25
+		c_m : f16 = -2.5
+		c_2 : f16 = 2.0
+		c_s1 : u16 = 0x0001
+		c_mn : u16 = 0x0400
+		c_inf : u16 = 0x7C00
+		c_nan : u16 = 0x7E00
+		c_nz : u16 = 0x8000
+		a : f16 = std.comptime_to_runtime(c_a)
+		b : f16 = std.comptime_to_runtime(c_b)
+		m : f16 = std.comptime_to_runtime(c_m)
+		two : f16 = std.comptime_to_runtime(c_2)
+		s1_u : u16 = std.comptime_to_runtime(c_s1)
+		mn_u : u16 = std.comptime_to_runtime(c_mn)
+		inf_u : u16 = std.comptime_to_runtime(c_inf)
+		nan_u : u16 = std.comptime_to_runtime(c_nan)
+		nz_u : u16 = std.comptime_to_runtime(c_nz)
+		s1 : f16 = std.reinterpret_bits(s1_u)
+		mn : f16 = std.reinterpret_bits(mn_u)
+		inf : f16 = std.reinterpret_bits(inf_u)
+		nan : f16 = std.reinterpret_bits(nan_u)
+		nz : f16 = std.reinterpret_bits(nz_u)
+
+		r_add : f16 = std.float.add(a, b)
+		r_sub : f16 = std.float.subtract(b, a)
+		r_mul : f16 = std.float.multiply(a, m)
+		r_div : f16 = std.float.divide(b, two)
+		r_sq : f16 = std.square_root(b)
+		r_neg : f16 = std.float.negate(nz)
+		r_max : f16 = std.float.max(m, b)
+		r_min : f16 = std.float.min(m, b)
+		r_subn1 : f16 = std.float.add(s1, s1)
+		r_subn2 : f16 = std.float.divide(mn, two)
+		p_lt : std.u1 = std.float.is_less(m, a)
+		p_inf : std.u1 = std.is_infinite(inf)
+		p_nan : std.u1 = std.is_not_a_number(nan)
+		p_neg : std.u1 = std.float.is_negative(m)
+		p_pos : std.u1 = std.float.is_positive(nz)
+
+		w_add : u64 = canon_f16(r_add)
+		w_sub : u64 = canon_f16(r_sub)
+		w_mul : u64 = canon_f16(r_mul)
+		w_div : u64 = canon_f16(r_div)
+		w_sq : u64 = canon_f16(r_sq)
+		w_neg : u64 = canon_f16(r_neg)
+		w_max : u64 = canon_f16(r_max)
+		w_min : u64 = canon_f16(r_min)
+		w_s1 : u64 = canon_f16(r_subn1)
+		w_s2 : u64 = canon_f16(r_subn2)
+		w_p1 : u64 = std.numbers.widen(p_lt)
+		w_p2 : u64 = std.numbers.widen(p_inf)
+		w_p3 : u64 = std.numbers.widen(p_nan)
+		w_p4 : u64 = std.numbers.widen(p_neg)
+		w_p5 : u64 = std.numbers.widen(p_pos)
+
+		// Conversions: `f16 -> f32 -> bf16 -> f64 -> i32 -> f16`.
+		as_f32 : f32 = std.numbers.float_convert(r_mul)
+		as_bf16 : bf16 = std.numbers.float_convert(as_f32)
+		as_f64 : f64 = std.numbers.float_convert(as_bf16)
+		c_bf2 : bf16 = 3.5
+		bf2 : bf16 = std.comptime_to_runtime(c_bf2)
+		bf_sum : bf16 = std.float.add(as_bf16, bf2)
+		bf_sq : bf16 = std.square_root(bf2)
+		as_i32 : i32 = std.numbers.float_convert(r_add)
+		back_f16 : f16 = std.numbers.float_convert(as_i32)
+		w_f32 : u64 = canon_f32(as_f32)
+		w_bf : u64 = canon_bf16(as_bf16)
+		w_f64 : u64 = canon_f64(as_f64)
+		w_bfs : u64 = canon_bf16(bf_sum)
+		w_bfq : u64 = canon_bf16(bf_sq)
+		w_i32_u : u32 = std.reinterpret_bits(as_i32)
+		w_i32 : u64 = std.numbers.widen(w_i32_u)
+		w_back : u64 = canon_f16(back_f16)
+
+		h1 : u64 = mix64(h0, w_add)
+		h2 : u64 = mix64(h1, w_sub)
+		h3 : u64 = mix64(h2, w_mul)
+		h4 : u64 = mix64(h3, w_div)
+		h5 : u64 = mix64(h4, w_sq)
+		h6 : u64 = mix64(h5, w_neg)
+		h7 : u64 = mix64(h6, w_max)
+		h8 : u64 = mix64(h7, w_min)
+		h9 : u64 = mix64(h8, w_s1)
+		h10 : u64 = mix64(h9, w_s2)
+		h11 : u64 = mix64(h10, w_p1)
+		h12 : u64 = mix64(h11, w_p2)
+		h13 : u64 = mix64(h12, w_p3)
+		h14 : u64 = mix64(h13, w_p4)
+		h15 : u64 = mix64(h14, w_p5)
+		h16 : u64 = mix64(h15, w_f32)
+		h17 : u64 = mix64(h16, w_bf)
+		h18 : u64 = mix64(h17, w_f64)
+		h19 : u64 = mix64(h18, w_bfs)
+		h20 : u64 = mix64(h19, w_bfq)
+		h21 : u64 = mix64(h20, w_i32)
+		h22 : u64 = mix64(h21, w_back)
+		_ : _ = std.return(h22)
+	}
+
+	// 2. Float SIMD (`vec4<f32>`, `vec2<f64>`, `vec8<f16>`, `vec8<bf16>`): arithmetic, FMA, sqrt, NaN-propagating min/max, comparisons, bitmask, select_bits.
+	check_vec_float : (seed: u64) -> u64 = {
+		c0 : std.pointer_sized = 0
+		c1 : std.pointer_sized = 1
+		c2 : std.pointer_sized = 2
+		c3 : std.pointer_sized = 3
+		i0 : std.pointer_sized = std.comptime_to_runtime(c0)
+		i1 : std.pointer_sized = std.comptime_to_runtime(c1)
+		i2 : std.pointer_sized = std.comptime_to_runtime(c2)
+		i3 : std.pointer_sized = std.comptime_to_runtime(c3)
+
+		fa0_c : f32 = 1.5
+		fa1_c : f32 = -2.0
+		fa2_c : f32 = 4.0
+		fa3_c : f32 = 9.0
+		fb0_c : f32 = 2.5
+		fb1_c : f32 = 3.0
+		fb2_c : f32 = 0.5
+		fb3_c : f32 = -1.0
+		fc0_c : f32 = 0.25
+		fnan_u_c : u32 = 0x7FC00000
+		fa0 : f32 = std.comptime_to_runtime(fa0_c)
+		fa1 : f32 = std.comptime_to_runtime(fa1_c)
+		fa2 : f32 = std.comptime_to_runtime(fa2_c)
+		fa3 : f32 = std.comptime_to_runtime(fa3_c)
+		fb0 : f32 = std.comptime_to_runtime(fb0_c)
+		fb1 : f32 = std.comptime_to_runtime(fb1_c)
+		fb2 : f32 = std.comptime_to_runtime(fb2_c)
+		fb3 : f32 = std.comptime_to_runtime(fb3_c)
+		fc0 : f32 = std.comptime_to_runtime(fc0_c)
+		fnan_u : u32 = std.comptime_to_runtime(fnan_u_c)
+		fnan : f32 = std.reinterpret_bits(fnan_u)
+
+		va0 : v4f32 = std.vector.splat(fa0)
+		va1 : v4f32 = std.vector.insert_lane(va0, fa1, i1)
+		va2 : v4f32 = std.vector.insert_lane(va1, fa2, i2)
+		va : v4f32 = std.vector.insert_lane(va2, fa3, i3)
+		vb0 : v4f32 = std.vector.splat(fb0)
+		vb1 : v4f32 = std.vector.insert_lane(vb0, fb1, i1)
+		vb2 : v4f32 = std.vector.insert_lane(vb1, fb2, i2)
+		vb : v4f32 = std.vector.insert_lane(vb2, fb3, i3)
+		vc : v4f32 = std.vector.splat(fc0)
+
+		v_add : v4f32 = std.vector.add(va, vb)
+		v_sub : v4f32 = std.vector.subtract(va, vb)
+		v_mul : v4f32 = std.vector.multiply(va, vb)
+		v_div : v4f32 = std.vector.divide(va, vb)
+		v_fma : v4f32 = std.vector.fused_multiply_add(vc, va, vb)
+		v_abs_a : v4f32 = std.vector.maximum(va, vc)
+		v_sq : v4f32 = std.vector.square_root(v_abs_a)
+		v_lt : v4u32 = std.vector.is_less(va, vb)
+		v_eq : v4u32 = std.vector.is_equal(va, va)
+		bm_lt : std.pointer_sized = std.vector.lane_bitmask(v_lt)
+		bm_eq : std.pointer_sized = std.vector.lane_bitmask(v_eq)
+		bm_sign : std.pointer_sized = std.vector.lane_bitmask(va)
+		v_lt_f : v4f32 = std.reinterpret_bits(v_lt)
+		v_sel : v4f32 = std.vector.select_bits(v_lt_f, v_add, v_sub)
+
+		// NaN-propagating `maximum` and `minimum` (NaN in left lane 0 and right lane 1).
+		vn_l : v4f32 = std.vector.insert_lane(va, fnan, i0)
+		vn_r : v4f32 = std.vector.insert_lane(vb, fnan, i1)
+		v_nmax : v4f32 = std.vector.maximum(vn_l, vn_r)
+		v_nmin : v4f32 = std.vector.minimum(vn_l, vn_r)
+
+		// `vec2<f64>`
+		d0_c : f64 = 1.5
+		d1_c : f64 = 4.0
+		d2_c : f64 = 2.0
+		d3_c : f64 = -0.5
+		d0 : f64 = std.comptime_to_runtime(d0_c)
+		d1 : f64 = std.comptime_to_runtime(d1_c)
+		d2 : f64 = std.comptime_to_runtime(d2_c)
+		d3 : f64 = std.comptime_to_runtime(d3_c)
+		da0 : v2f64 = std.vector.splat(d0)
+		da : v2f64 = std.vector.insert_lane(da0, d1, i1)
+		db0 : v2f64 = std.vector.splat(d2)
+		db : v2f64 = std.vector.insert_lane(db0, d3, i1)
+		dfma : v2f64 = std.vector.fused_multiply_add(da, da, db)
+		dsq : v2f64 = std.vector.square_root(da)
+		dlt : v2u64 = std.vector.is_less(db, da)
+		dbm : std.pointer_sized = std.vector.lane_bitmask(dlt)
+
+		// `vec8<f16>` and `vec8<bf16>`
+		hf0_c : f16 = 1.5
+		hf1_c : f16 = 4.0
+		hf0 : f16 = std.comptime_to_runtime(hf0_c)
+		hf1 : f16 = std.comptime_to_runtime(hf1_c)
+		vh0 : v8f16 = std.vector.splat(hf0)
+		vh1 : v8f16 = std.vector.insert_lane(vh0, hf1, i2)
+		vh_add : v8f16 = std.vector.add(vh1, vh0)
+		vh_fma : v8f16 = std.vector.fused_multiply_add(vh0, vh1, vh0)
+		vh_sq : v8f16 = std.vector.square_root(vh1)
+		bf0_c : bf16 = 2.0
+		bf1_c : bf16 = -3.0
+		bf0 : bf16 = std.comptime_to_runtime(bf0_c)
+		bf1 : bf16 = std.comptime_to_runtime(bf1_c)
+		vbf0 : v8bf16 = std.vector.splat(bf0)
+		vbf1 : v8bf16 = std.vector.insert_lane(vbf0, bf1, i1)
+		vbf_mul : v8bf16 = std.vector.multiply(vbf1, vbf0)
+		vbf_bm : std.pointer_sized = std.vector.lane_bitmask(vbf1)
+
+		e0 : f32 = std.vector.extract_lane(v_fma, i0)
+		e1 : f32 = std.vector.extract_lane(v_fma, i1)
+		e2 : f32 = std.vector.extract_lane(v_div, i2)
+		e3 : f32 = std.vector.extract_lane(v_sq, i3)
+		e4 : f32 = std.vector.extract_lane(v_sel, i1)
+		e5 : f32 = std.vector.extract_lane(v_sel, i2)
+		e6 : f32 = std.vector.extract_lane(v_nmax, i0)
+		e7 : f32 = std.vector.extract_lane(v_nmax, i1)
+		e8 : f32 = std.vector.extract_lane(v_nmin, i0)
+		e9 : f32 = std.vector.extract_lane(v_nmin, i2)
+		e10 : f64 = std.vector.extract_lane(dfma, i0)
+		e11 : f64 = std.vector.extract_lane(dsq, i1)
+		e12 : f16 = std.vector.extract_lane(vh_add, i2)
+		e13 : f16 = std.vector.extract_lane(vh_fma, i2)
+		e14 : f16 = std.vector.extract_lane(vh_sq, i2)
+		e15 : bf16 = std.vector.extract_lane(vbf_mul, i1)
+
+		w0 : u64 = canon_f32(e0)
+		w1 : u64 = canon_f32(e1)
+		w2 : u64 = canon_f32(e2)
+		w3 : u64 = canon_f32(e3)
+		w4 : u64 = canon_f32(e4)
+		w5 : u64 = canon_f32(e5)
+		w6 : u64 = canon_f32(e6)
+		w7 : u64 = canon_f32(e7)
+		w8 : u64 = canon_f32(e8)
+		w9 : u64 = canon_f32(e9)
+		w10 : u64 = canon_f64(e10)
+		w11 : u64 = canon_f64(e11)
+		w12 : u64 = canon_f16(e12)
+		w13 : u64 = canon_f16(e13)
+		w14 : u64 = canon_f16(e14)
+		w15 : u64 = canon_bf16(e15)
+		w_b1 : u64 = std.numbers.widen(bm_lt)
+		w_b2 : u64 = std.numbers.widen(bm_eq)
+		w_b3 : u64 = std.numbers.widen(bm_sign)
+		w_b4 : u64 = std.numbers.widen(dbm)
+		w_b5 : u64 = std.numbers.widen(vbf_bm)
+
+		h0 : u64 = mix64(seed, w0)
+		h1 : u64 = mix64(h0, w1)
+		h2 : u64 = mix64(h1, w2)
+		h3 : u64 = mix64(h2, w3)
+		h4 : u64 = mix64(h3, w4)
+		h5 : u64 = mix64(h4, w5)
+		h6 : u64 = mix64(h5, w6)
+		h7 : u64 = mix64(h6, w7)
+		h8 : u64 = mix64(h7, w8)
+		h9 : u64 = mix64(h8, w9)
+		h10 : u64 = mix64(h9, w10)
+		h11 : u64 = mix64(h10, w11)
+		h12 : u64 = mix64(h11, w12)
+		h13 : u64 = mix64(h12, w13)
+		h14 : u64 = mix64(h13, w14)
+		h15 : u64 = mix64(h14, w15)
+		h16 : u64 = mix64(h15, w_b1)
+		h17 : u64 = mix64(h16, w_b2)
+		h18 : u64 = mix64(h17, w_b3)
+		h19 : u64 = mix64(h18, w_b4)
+		h20 : u64 = mix64(h19, w_b5)
+		_ : _ = std.return(h20)
+	}
+
+	// 3. Integer SIMD (`vec4<i32>`, `vec4<u32>`, `vec8<i16>`, `vec16<u8>`, `vec2<i64>`), overflow masks, and `shuffle_bytes`.
+	check_vec_int_and_shuffle : (seed: u64) -> u64 = {
+		c0 : std.pointer_sized = 0
+		c1 : std.pointer_sized = 1
+		c2 : std.pointer_sized = 2
+		c3 : std.pointer_sized = 3
+		c35 : std.pointer_sized = 35
+		i0 : std.pointer_sized = std.comptime_to_runtime(c0)
+		i1 : std.pointer_sized = std.comptime_to_runtime(c1)
+		i2 : std.pointer_sized = std.comptime_to_runtime(c2)
+		i3 : std.pointer_sized = std.comptime_to_runtime(c3)
+		sh35 : std.pointer_sized = std.comptime_to_runtime(c35)
+
+		a0_c : i32 = 2147483647
+		a1_c : i32 = -2147483648
+		a2_c : i32 = -16
+		a3_c : i32 = 0
+		b0_c : i32 = 1
+		b1_c : i32 = -1
+		b2_c : i32 = 3
+		b3_c : i32 = 0
+		a0 : i32 = std.comptime_to_runtime(a0_c)
+		a1 : i32 = std.comptime_to_runtime(a1_c)
+		a2 : i32 = std.comptime_to_runtime(a2_c)
+		a3 : i32 = std.comptime_to_runtime(a3_c)
+		b0 : i32 = std.comptime_to_runtime(b0_c)
+		b1 : i32 = std.comptime_to_runtime(b1_c)
+		b2 : i32 = std.comptime_to_runtime(b2_c)
+		b3 : i32 = std.comptime_to_runtime(b3_c)
+
+		vi0 : v4i32 = std.vector.splat(a0)
+		vi1 : v4i32 = std.vector.insert_lane(vi0, a1, i1)
+		vi2 : v4i32 = std.vector.insert_lane(vi1, a2, i2)
+		vi : v4i32 = std.vector.insert_lane(vi2, a3, i3)
+		vj0 : v4i32 = std.vector.splat(b0)
+		vj1 : v4i32 = std.vector.insert_lane(vj0, b1, i1)
+		vj2 : v4i32 = std.vector.insert_lane(vj1, b2, i2)
+		vj : v4i32 = std.vector.insert_lane(vj2, b3, i3)
+
+		// Wrapping arithmetic, total integer divide (`INT_MIN / -1 == INT_MIN`, `x / 0 == 0`), shifts, extrema, and overflow masks.
+		v_add : v4i32 = std.vector.add(vi, vj)
+		v_sub : v4i32 = std.vector.subtract(vi, vj)
+		v_mul : v4i32 = std.vector.multiply(vi, vj)
+		v_div : v4i32 = std.vector.divide(vi, vj)
+		v_max : v4i32 = std.vector.maximum(vi, vj)
+		v_min : v4i32 = std.vector.minimum(vi, vj)
+		v_shl : v4i32 = std.vector.shift_left(vi, sh35)
+		v_shr : v4i32 = std.vector.shift_right(vi, i2)
+		v_oa : v4u32 = std.vector.add_would_overflow(vi, vj)
+		v_os : v4u32 = std.vector.subtract_would_overflow(vi, vj)
+		v_om : v4u32 = std.vector.multiply_would_overflow(vi, vj)
+		v_osh : v4u32 = std.vector.shift_left_would_overflow(vi, sh35)
+		bm_oa : std.pointer_sized = std.vector.lane_bitmask(v_oa)
+		bm_os : std.pointer_sized = std.vector.lane_bitmask(v_os)
+		bm_om : std.pointer_sized = std.vector.lane_bitmask(v_om)
+		bm_osh : std.pointer_sized = std.vector.lane_bitmask(v_osh)
+
+		// Unsigned `vec4<u32>` logical right shift & comparison.
+		vu : v4u32 = std.reinterpret_bits(vi)
+		vu_shr : v4u32 = std.vector.shift_right(vu, i2)
+		vu_lt : v4u32 = std.vector.is_less(vu_shr, vu)
+		bm_ult : std.pointer_sized = std.vector.lane_bitmask(vu_lt)
+
+		// `vec16<u8>` `shuffle_bytes`: valid (3, 0), out-of-range (16, 42), and bit-7-set (0x80, 0xFF) -> zero.
+		t0_c : u8 = 0x11
+		t1_c : u8 = 0x22
+		t2_c : u8 = 0x33
+		t3_c : u8 = 0x44
+		s_a_c : u8 = 3
+		s_b_c : u8 = 16
+		s_c_c : u8 = 42
+		s_d_c : u8 = 0x80
+		s_e_c : u8 = 0xFF
+		t0 : u8 = std.comptime_to_runtime(t0_c)
+		t1 : u8 = std.comptime_to_runtime(t1_c)
+		t2 : u8 = std.comptime_to_runtime(t2_c)
+		t3 : u8 = std.comptime_to_runtime(t3_c)
+		s_a : u8 = std.comptime_to_runtime(s_a_c)
+		s_b : u8 = std.comptime_to_runtime(s_b_c)
+		s_c : u8 = std.comptime_to_runtime(s_c_c)
+		s_d : u8 = std.comptime_to_runtime(s_d_c)
+		s_e : u8 = std.comptime_to_runtime(s_e_c)
+		c4 : std.pointer_sized = 4
+		i4 : std.pointer_sized = std.comptime_to_runtime(c4)
+		tbl0 : v16u8 = std.vector.splat(t0)
+		tbl1 : v16u8 = std.vector.insert_lane(tbl0, t1, i1)
+		tbl2 : v16u8 = std.vector.insert_lane(tbl1, t2, i2)
+		tbl : v16u8 = std.vector.insert_lane(tbl2, t3, i3)
+		idx0 : v16u8 = std.vector.splat(s_a)
+		idx1 : v16u8 = std.vector.insert_lane(idx0, s_b, i1)
+		idx2 : v16u8 = std.vector.insert_lane(idx1, s_c, i2)
+		idx3 : v16u8 = std.vector.insert_lane(idx2, s_d, i3)
+		idxv : v16u8 = std.vector.insert_lane(idx3, s_e, i4)
+		shuf : v16u8 = std.vector.shuffle_bytes(tbl, idxv)
+		sh0 : u8 = std.vector.extract_lane(shuf, i0)
+		sh1 : u8 = std.vector.extract_lane(shuf, i1)
+		sh2 : u8 = std.vector.extract_lane(shuf, i2)
+		sh3 : u8 = std.vector.extract_lane(shuf, i3)
+		sh4 : u8 = std.vector.extract_lane(shuf, i4)
+
+		// `vec8<i16>` bitmask and `vec2<i64>` arithmetic.
+		k16_c : i16 = -7
+		k16p_c : i16 = 9
+		k16 : i16 = std.comptime_to_runtime(k16_c)
+		k16p : i16 = std.comptime_to_runtime(k16p_c)
+		v16a : v8i16 = std.vector.splat(k16p)
+		v16b : v8i16 = std.vector.insert_lane(v16a, k16, i2)
+		bm16 : std.pointer_sized = std.vector.lane_bitmask(v16b)
+		k64a_c : i64 = 100000000000
+		k64b_c : i64 = -50000000000
+		k64a : i64 = std.comptime_to_runtime(k64a_c)
+		k64b : i64 = std.comptime_to_runtime(k64b_c)
+		v64a : v2i64 = std.vector.splat(k64a)
+		v64b : v2i64 = std.vector.splat(k64b)
+		v64s : v2i64 = std.vector.add(v64a, v64b)
+		e64 : i64 = std.vector.extract_lane(v64s, i1)
+
+		d0 : i32 = std.vector.extract_lane(v_add, i0)
+		d1 : i32 = std.vector.extract_lane(v_sub, i1)
+		d2 : i32 = std.vector.extract_lane(v_mul, i2)
+		d3 : i32 = std.vector.extract_lane(v_div, i1)
+		d4 : i32 = std.vector.extract_lane(v_div, i3)
+		d5 : i32 = std.vector.extract_lane(v_max, i1)
+		d6 : i32 = std.vector.extract_lane(v_min, i2)
+		d7 : i32 = std.vector.extract_lane(v_shl, i2)
+		d8 : i32 = std.vector.extract_lane(v_shr, i2)
+		d9 : u32 = std.vector.extract_lane(vu_shr, i1)
+
+		u_d0 : u32 = std.reinterpret_bits(d0)
+		u_d1 : u32 = std.reinterpret_bits(d1)
+		u_d2 : u32 = std.reinterpret_bits(d2)
+		u_d3 : u32 = std.reinterpret_bits(d3)
+		u_d4 : u32 = std.reinterpret_bits(d4)
+		u_d5 : u32 = std.reinterpret_bits(d5)
+		u_d6 : u32 = std.reinterpret_bits(d6)
+		u_d7 : u32 = std.reinterpret_bits(d7)
+		u_d8 : u32 = std.reinterpret_bits(d8)
+
+		w0 : u64 = std.numbers.widen(u_d0)
+		w1 : u64 = std.numbers.widen(u_d1)
+		w2 : u64 = std.numbers.widen(u_d2)
+		w3 : u64 = std.numbers.widen(u_d3)
+		w4 : u64 = std.numbers.widen(u_d4)
+		w5 : u64 = std.numbers.widen(u_d5)
+		w6 : u64 = std.numbers.widen(u_d6)
+		w7 : u64 = std.numbers.widen(u_d7)
+		w8 : u64 = std.numbers.widen(u_d8)
+		w9 : u64 = std.numbers.widen(d9)
+		w10 : u64 = std.numbers.widen(bm_oa)
+		w11 : u64 = std.numbers.widen(bm_os)
+		w12 : u64 = std.numbers.widen(bm_om)
+		w13 : u64 = std.numbers.widen(bm_osh)
+		w14 : u64 = std.numbers.widen(bm_ult)
+		w15 : u64 = std.numbers.widen(sh0)
+		w16 : u64 = std.numbers.widen(sh1)
+		w17 : u64 = std.numbers.widen(sh2)
+		w18 : u64 = std.numbers.widen(sh3)
+		w19 : u64 = std.numbers.widen(sh4)
+		w20 : u64 = std.numbers.widen(bm16)
+		w21 : u64 = std.reinterpret_bits(e64)
+
+		h0 : u64 = mix64(seed, w0)
+		h1 : u64 = mix64(h0, w1)
+		h2 : u64 = mix64(h1, w2)
+		h3 : u64 = mix64(h2, w3)
+		h4 : u64 = mix64(h3, w4)
+		h5 : u64 = mix64(h4, w5)
+		h6 : u64 = mix64(h5, w6)
+		h7 : u64 = mix64(h6, w7)
+		h8 : u64 = mix64(h7, w8)
+		h9 : u64 = mix64(h8, w9)
+		h10 : u64 = mix64(h9, w10)
+		h11 : u64 = mix64(h10, w11)
+		h12 : u64 = mix64(h11, w12)
+		h13 : u64 = mix64(h12, w13)
+		h14 : u64 = mix64(h13, w14)
+		h15 : u64 = mix64(h14, w15)
+		h16 : u64 = mix64(h15, w16)
+		h17 : u64 = mix64(h16, w17)
+		h18 : u64 = mix64(h17, w18)
+		h19 : u64 = mix64(h18, w19)
+		h20 : u64 = mix64(h19, w20)
+		h21 : u64 = mix64(h20, w21)
+		_ : _ = std.return(h21)
+	}
+
+	// 4. `vec3<f32>` 12-byte layout & neighbor-byte memory safety + `convert_lanes`, `promote_lanes`, `pack_lanes`.
+	check_vec3_and_converts : (seed: u64) -> u64 = {
+		c0 : std.pointer_sized = 0
+		c1 : std.pointer_sized = 1
+		c2 : std.pointer_sized = 2
+		c3 : std.pointer_sized = 3
+		c5 : std.pointer_sized = 5
+		i0 : std.pointer_sized = std.comptime_to_runtime(c0)
+		i1 : std.pointer_sized = std.comptime_to_runtime(c1)
+		i2 : std.pointer_sized = std.comptime_to_runtime(c2)
+		i3 : std.pointer_sized = std.comptime_to_runtime(c3)
+		i5 : std.pointer_sized = std.comptime_to_runtime(c5)
+
+		v3_sz_c : std.pointer_sized = std.types.size_bits(v3f32)
+		v3_al_c : std.pointer_sized = std.types.align_bits(v3f32)
+		v3_st_c : std.pointer_sized = std.types.stride_bits(v3f32)
+		v3_sz : std.pointer_sized = std.comptime_to_runtime(v3_sz_c)
+		v3_al : std.pointer_sized = std.comptime_to_runtime(v3_al_c)
+		v3_st : std.pointer_sized = std.comptime_to_runtime(v3_st_c)
+
+		// Verify `vec3<f32>` store touches ONLY 12 bytes and never clobbers the adjacent `guard` field!
+		sentinel_c : u32 = 0xDEADBEEF
+		sentinel : u32 = std.comptime_to_runtime(sentinel_c)
+		m1_c : f32 = -1.5
+		p2_c : f32 = 2.5
+		m3_c : f32 = -3.5
+		m1 : f32 = std.comptime_to_runtime(m1_c)
+		p2 : f32 = std.comptime_to_runtime(p2_c)
+		m3 : f32 = std.comptime_to_runtime(m3_c)
+		v3a : v3f32 = std.vector.splat(m1)
+		v3b : v3f32 = std.vector.insert_lane(v3a, p2, i1)
+		v3c : v3f32 = std.vector.insert_lane(v3b, m3, i2)
+		cell : vec3_guarded_ptr = std.stack.allocate(vec3_guarded)
+		guard_f : std.meta.entity = std.meta.entity_of(vec3_guarded.guard)
+		vec_f : std.meta.entity = std.meta.entity_of(vec3_guarded.vec)
+		_ : u32 = std.pointers.store_field(cell, guard_f, sentinel)
+		_ : v3f32 = std.pointers.store_field(cell, vec_f, v3c)
+		guard_after : u32 = std.pointers.load_field(cell, guard_f)
+		v3_loaded : v3f32 = std.pointers.load_field(cell, vec_f)
+		v3_bm : std.pointer_sized = std.vector.lane_bitmask(v3_loaded)
+		v3_e2 : f32 = std.vector.extract_lane(v3_loaded, i2)
+
+		// Saturating `convert_lanes`: `f32 -> i32` (`+inf -> INT32_MAX`, `-inf -> INT32_MIN`, `NaN -> 0`, `-3.5 -> -3`), `i32 -> f32`, `f32 -> u32`.
+		pinf_u_c : u32 = 0x7F800000
+		ninf_u_c : u32 = 0xFF800000
+		nan_u_c : u32 = 0x7FC00000
+		pinf_u : u32 = std.comptime_to_runtime(pinf_u_c)
+		ninf_u : u32 = std.comptime_to_runtime(ninf_u_c)
+		nan_u : u32 = std.comptime_to_runtime(nan_u_c)
+		pinf : f32 = std.reinterpret_bits(pinf_u)
+		ninf : f32 = std.reinterpret_bits(ninf_u)
+		nan : f32 = std.reinterpret_bits(nan_u)
+		vf0 : v4f32 = std.vector.splat(m3)
+		vf1 : v4f32 = std.vector.insert_lane(vf0, pinf, i1)
+		vf2 : v4f32 = std.vector.insert_lane(vf1, ninf, i2)
+		vf : v4f32 = std.vector.insert_lane(vf2, nan, i3)
+		ci : v4i32 = std.vector.convert_lanes(vf)
+		cu : v4u32 = std.vector.convert_lanes(vf)
+		k_neg_c : i32 = -42
+		k_neg : i32 = std.comptime_to_runtime(k_neg_c)
+		vi_in : v4i32 = std.vector.splat(k_neg)
+		cf : v4f32 = std.vector.convert_lanes(vi_in)
+
+		// `promote_lanes` & `pack_lanes`: `f32 <-> f64`, `f32 <-> f16`, `f32 <-> bf16`, `i16 <-> i32`.
+		vp_a : v4f32 = std.vector.splat(p2)
+		vp_b : v4f32 = std.vector.insert_lane(vp_a, m1, i1)
+		p_f64 : v2f64 = std.vector.promote_lanes(vp_b)
+		pk_f32 : v4f32 = std.vector.pack_lanes(p_f64, p_f64)
+		pk_f16 : v8f16 = std.vector.pack_lanes(vp_b, vp_a)
+		pr_f16 : v4f32 = std.vector.promote_lanes(pk_f16)
+		pk_bf16 : v8bf16 = std.vector.pack_lanes(vp_b, vp_a)
+		pr_bf16 : v4f32 = std.vector.promote_lanes(pk_bf16)
+
+		ci0 : i32 = std.vector.extract_lane(ci, i0)
+		ci1 : i32 = std.vector.extract_lane(ci, i1)
+		ci2 : i32 = std.vector.extract_lane(ci, i2)
+		ci3 : i32 = std.vector.extract_lane(ci, i3)
+		cu0 : u32 = std.vector.extract_lane(cu, i0)
+		cu1 : u32 = std.vector.extract_lane(cu, i1)
+		cf0 : f32 = std.vector.extract_lane(cf, i0)
+		pf0 : f32 = std.vector.extract_lane(pk_f32, i3)
+		ph5 : f16 = std.vector.extract_lane(pk_f16, i5)
+		pr1 : f32 = std.vector.extract_lane(pr_f16, i1)
+		pb5 : bf16 = std.vector.extract_lane(pk_bf16, i5)
+		pbr1 : f32 = std.vector.extract_lane(pr_bf16, i1)
+
+		u_ci0 : u32 = std.reinterpret_bits(ci0)
+		u_ci1 : u32 = std.reinterpret_bits(ci1)
+		u_ci2 : u32 = std.reinterpret_bits(ci2)
+		u_ci3 : u32 = std.reinterpret_bits(ci3)
+
+		w0 : u64 = std.numbers.widen(v3_sz)
+		w1 : u64 = std.numbers.widen(v3_al)
+		w2 : u64 = std.numbers.widen(v3_st)
+		w3 : u64 = std.numbers.widen(guard_after)
+		w4 : u64 = std.numbers.widen(v3_bm)
+		w5 : u64 = canon_f32(v3_e2)
+		w6 : u64 = std.numbers.widen(u_ci0)
+		w7 : u64 = std.numbers.widen(u_ci1)
+		w8 : u64 = std.numbers.widen(u_ci2)
+		w9 : u64 = std.numbers.widen(u_ci3)
+		w10 : u64 = std.numbers.widen(cu0)
+		w11 : u64 = std.numbers.widen(cu1)
+		w12 : u64 = canon_f32(cf0)
+		w13 : u64 = canon_f32(pf0)
+		w14 : u64 = canon_f16(ph5)
+		w15 : u64 = canon_f32(pr1)
+		w16 : u64 = canon_bf16(pb5)
+		w17 : u64 = canon_f32(pbr1)
+
+		h0 : u64 = mix64(seed, w0)
+		h1 : u64 = mix64(h0, w1)
+		h2 : u64 = mix64(h1, w2)
+		h3 : u64 = mix64(h2, w3)
+		h4 : u64 = mix64(h3, w4)
+		h5 : u64 = mix64(h4, w5)
+		h6 : u64 = mix64(h5, w6)
+		h7 : u64 = mix64(h6, w7)
+		h8 : u64 = mix64(h7, w8)
+		h9 : u64 = mix64(h8, w9)
+		h10 : u64 = mix64(h9, w10)
+		h11 : u64 = mix64(h10, w11)
+		h12 : u64 = mix64(h11, w12)
+		h13 : u64 = mix64(h12, w13)
+		h14 : u64 = mix64(h13, w14)
+		h15 : u64 = mix64(h14, w15)
+		h16 : u64 = mix64(h15, w16)
+		h17 : u64 = mix64(h16, w17)
+		_ : _ = std.return(h17)
+	}
+
+	// 5. Vector ABI passing, returning, and 15-live-vector spilling across a call.
+	vec_combine4_t : type = (a: v4f32, b: v4f32, c: v4f32, d: v4f32) -> v4f32
+	_ : type = std.functions.never_inline(vec_combine4_t)
+	vec_combine4 : vec_combine4_t = {
+		s1 : v4f32 = std.vector.add(a, b)
+		s2 : v4f32 = std.vector.add(c, d)
+		out : v4f32 = std.vector.add(s1, s2)
+		_ : _ = std.return(out)
+	}
+
+	check_vec_abi_and_spill : (seed: u64) -> u64 = {
+		c0 : std.pointer_sized = 0
+		c3 : std.pointer_sized = 3
+		i0 : std.pointer_sized = std.comptime_to_runtime(c0)
+		i3 : std.pointer_sized = std.comptime_to_runtime(c3)
+		f1_c : f32 = 1.0
+		f2_c : f32 = 2.0
+		f3_c : f32 = 3.0
+		f4_c : f32 = 4.0
+		f5_c : f32 = 5.0
+		f6_c : f32 = 6.0
+		f7_c : f32 = 7.0
+		f8_c : f32 = 8.0
+		f9_c : f32 = 9.0
+		f10_c : f32 = 10.0
+		f11_c : f32 = 11.0
+		f12_c : f32 = 12.0
+		f13_c : f32 = 13.0
+		f14_c : f32 = 14.0
+		f15_c : f32 = 15.0
+		f1 : f32 = std.comptime_to_runtime(f1_c)
+		f2 : f32 = std.comptime_to_runtime(f2_c)
+		f3 : f32 = std.comptime_to_runtime(f3_c)
+		f4 : f32 = std.comptime_to_runtime(f4_c)
+		f5 : f32 = std.comptime_to_runtime(f5_c)
+		f6 : f32 = std.comptime_to_runtime(f6_c)
+		f7 : f32 = std.comptime_to_runtime(f7_c)
+		f8 : f32 = std.comptime_to_runtime(f8_c)
+		f9 : f32 = std.comptime_to_runtime(f9_c)
+		f10 : f32 = std.comptime_to_runtime(f10_c)
+		f11 : f32 = std.comptime_to_runtime(f11_c)
+		f12 : f32 = std.comptime_to_runtime(f12_c)
+		f13 : f32 = std.comptime_to_runtime(f13_c)
+		f14 : f32 = std.comptime_to_runtime(f14_c)
+		f15 : f32 = std.comptime_to_runtime(f15_c)
+		v1 : v4f32 = std.vector.splat(f1)
+		v2 : v4f32 = std.vector.splat(f2)
+		v3 : v4f32 = std.vector.splat(f3)
+		v4 : v4f32 = std.vector.splat(f4)
+		v5 : v4f32 = std.vector.splat(f5)
+		v6 : v4f32 = std.vector.splat(f6)
+		v7 : v4f32 = std.vector.splat(f7)
+		v8 : v4f32 = std.vector.splat(f8)
+		v9 : v4f32 = std.vector.splat(f9)
+		v10 : v4f32 = std.vector.splat(f10)
+		v11 : v4f32 = std.vector.splat(f11)
+		v12 : v4f32 = std.vector.splat(f12)
+		v13 : v4f32 = std.vector.splat(f13)
+		v14 : v4f32 = std.vector.splat(f14)
+		v15 : v4f32 = std.vector.splat(f15)
+		// Call across 15 live vectors (forces 16B vector spill & reload on x86-64 XMM!).
+		res0 : v4f32 = vec_combine4(v1, v2, v3, v4)
+		s1 : v4f32 = std.vector.add(res0, v5)
+		s2 : v4f32 = std.vector.add(s1, v6)
+		s3 : v4f32 = std.vector.add(s2, v7)
+		s4 : v4f32 = std.vector.add(s3, v8)
+		s5 : v4f32 = std.vector.add(s4, v9)
+		s6 : v4f32 = std.vector.add(s5, v10)
+		s7 : v4f32 = std.vector.add(s6, v11)
+		s8 : v4f32 = std.vector.add(s7, v12)
+		s9 : v4f32 = std.vector.add(s8, v13)
+		s10 : v4f32 = std.vector.add(s9, v14)
+		s11 : v4f32 = std.vector.add(s10, v15)
+		s12 : v4f32 = std.vector.add(s11, v1)
+		e0 : f32 = std.vector.extract_lane(s12, i0)
+		e3 : f32 = std.vector.extract_lane(s12, i3)
+		w0 : u64 = canon_f32(e0)
+		w1 : u64 = canon_f32(e3)
+		h0 : u64 = mix64(seed, w0)
+		h1 : u64 = mix64(h0, w1)
+		_ : _ = std.return(h1)
+	}
+
+	export simd_digest : (seed: u64) -> u64 = {
+		h1 : u64 = check_half_scalar(seed)
+		h2 : u64 = check_vec_float(h1)
+		h3 : u64 = check_vec_int_and_shuffle(h2)
+		h4 : u64 = check_vec3_and_converts(h3)
+		h5 : u64 = check_vec_abi_and_spill(h4)
+		_ : _ = std.return(h5)
+	}
+}

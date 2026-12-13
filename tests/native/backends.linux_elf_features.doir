@@ -1,0 +1,26 @@
+// Linux x86-64 dynamic ELF64 backend with opt-in SSSE3, SSE4.1, FMA3, and F16C SIMD hardware extensions enabled (`SIMD-Vector`).
+x64_linux_elf_features : namespace = {
+	arch_path : compiler.byte_pointer = "../../architectures/architecture.x86.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	_ : compiler.pointer_sized = machine.enable_ssse3()
+	_ : compiler.pointer_sized = machine.enable_sse4_1()
+	_ : compiler.pointer_sized = machine.enable_fma()
+	_ : compiler.pointer_sized = machine.enable_f16c()
+	abi_path : compiler.byte_pointer = "../../abis/abi.x86_64.sysv.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "../../os/os.linux.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	output_path : compiler.byte_pointer = "program"
+	elf_machine : compiler.pointer_sized = 62
+	elf_osabi : compiler.pointer_sized = 0
+	elf_interpreter : compiler.byte_pointer = "/lib64/ld-linux-x86-64.so.2"
+	elf_reloc_glob_dat : compiler.pointer_sized = 6
+	format_path : compiler.byte_pointer = "../../formats/format.elf.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+}
+
+export targets : namespace = {
+	export linux : compiler.level = compiler.levels.make(x64_linux_elf_features)
+	_ : compiler.level = compiler.levels.lower_to(linux, compiler.levels.builtin, x64_linux_elf_features.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, linux, x64_linux_elf_features.machine.std_schedule)
+}

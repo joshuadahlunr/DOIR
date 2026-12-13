@@ -642,6 +642,11 @@ compiler : namespace = {
 		float_callee_saved_registers : register_range_t
 		float_argument_registers : register_range_t
 		float_scratch_registers : register_range_t
+		// Optional SIMD vector register classes (`SIMD-Vector`, `REG-Phys`): e.g. Mizu `v0..v31` or x86-64 `xmm0..xmm15`.
+		vector_caller_saved_registers : register_range_t
+		vector_callee_saved_registers : register_range_t
+		vector_argument_registers : register_range_t
+		vector_scratch_registers : register_range_t
 		// Marks an ABI whose integer and floating-point arguments share positional slots (e.g. Win64: rcx/xmm0 .. r9/xmm3).
 		unified_argument_slots_t : type = () -> pointer_sized	// Comptime
 		unified_argument_slots : unified_argument_slots_t

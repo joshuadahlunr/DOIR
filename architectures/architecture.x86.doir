@@ -20,11 +20,58 @@ export machine : namespace = {
 	i16 : type = compiler.signed_base_type(%16, %16)
 	i32 : type = compiler.signed_base_type(%32, %32)
 
-	// IEEE 754 binary32 storage type (`T-Optional`, `N-Float`); runs in software on `x86_32` and on SSE2 on `x86_64`.
+	// IEEE 754 binary16, brain-float16, and binary32 storage types (`T-Optional`, `N-Float`, `S-Numeric`); run in software on `x86_32` and on SSE2/F16C on `x86_64`.
+	f16 : type = compiler.float_base_type(%16, %16)
+	bf16 : type = compiler.bfloat_base_type(%16, %16)
 	f32 : type = compiler.float_base_type(%32, %32)
 
 	// Little-endian byte order (`T-Sig`, `H-Target`).
 	byte_order : compiler.pointer_sized = 0
+
+	// Opt-in x86-64 SIMD ISA feature markers (`SIMD-Vector`); default unmarked (= 0) emits universal SSE2 baseline.
+	// Backends opt in between pasting `architecture.x86.doir` and the 64-bit ABI via `machine.enable_{ssse3,sse4_1,avx2,fma,f16c}()`.
+	feature_ssse3_tag : type = {}
+	feature_sse4_1_tag : type = {}
+	feature_avx2_tag : type = {}
+	feature_fma_tag : type = {}
+	feature_f16c_tag : type = {}
+	feature_ssse3_ent : compiler.entity = compiler.entity_of(feature_ssse3_tag)
+	feature_sse4_1_ent : compiler.entity = compiler.entity_of(feature_sse4_1_tag)
+	feature_avx2_ent : compiler.entity = compiler.entity_of(feature_avx2_tag)
+	feature_fma_ent : compiler.entity = compiler.entity_of(feature_fma_tag)
+	feature_f16c_ent : compiler.entity = compiler.entity_of(feature_f16c_tag)
+	feature_ssse3_id : compiler.pointer_sized = compiler.attributes.id_of_type(feature_ssse3_ent)
+	feature_sse4_1_id : compiler.pointer_sized = compiler.attributes.id_of_type(feature_sse4_1_ent)
+	feature_avx2_id : compiler.pointer_sized = compiler.attributes.id_of_type(feature_avx2_ent)
+	feature_fma_id : compiler.pointer_sized = compiler.attributes.id_of_type(feature_fma_ent)
+	feature_f16c_id : compiler.pointer_sized = compiler.attributes.id_of_type(feature_f16c_ent)
+	feature_enable_t : type = () -> compiler.pointer_sized
+	_ : type = compiler.always_comptime(feature_enable_t)
+	enable_ssse3 : feature_enable_t = {
+		_ : compiler.entity = compiler.attributes.mark(feature_ssse3_ent, feature_ssse3_id)
+		one : compiler.pointer_sized = 1
+		_ : _ = std.return(one)
+	}
+	enable_sse4_1 : feature_enable_t = {
+		_ : compiler.entity = compiler.attributes.mark(feature_sse4_1_ent, feature_sse4_1_id)
+		one : compiler.pointer_sized = 1
+		_ : _ = std.return(one)
+	}
+	enable_avx2 : feature_enable_t = {
+		_ : compiler.entity = compiler.attributes.mark(feature_avx2_ent, feature_avx2_id)
+		one : compiler.pointer_sized = 1
+		_ : _ = std.return(one)
+	}
+	enable_fma : feature_enable_t = {
+		_ : compiler.entity = compiler.attributes.mark(feature_fma_ent, feature_fma_id)
+		one : compiler.pointer_sized = 1
+		_ : _ = std.return(one)
+	}
+	enable_f16c : feature_enable_t = {
+		_ : compiler.entity = compiler.attributes.mark(feature_f16c_ent, feature_f16c_id)
+		one : compiler.pointer_sized = 1
+		_ : _ = std.return(one)
+	}
 
 	// Core general-purpose registers (`0..7`), shared by 32-bit (`eax..edi`) and 64-bit (`rax..rdi`) x86 encodings.
 	eax : compiler.assembler.register = 0
@@ -493,6 +540,36 @@ export x64 : namespace = {
 		_ : _ = std.return(disp32)
 	}
 
+	// Emits 128-bit `movdqu xmm_dst, [base + disp32]` for vector loads and full XMM register restores.
+	load_xmm128_t : type = (xmm_dst: compiler.assembler.register, base: compiler.assembler.register, disp32: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(load_xmm128_t)
+	load_xmm128 : load_xmm128_t = {
+		pf3 : compiler.pointer_sized = 0xF3
+		p0f : compiler.pointer_sized = 0x0F
+		op : compiler.pointer_sized = 0x6F
+		_ : compiler.pointer_sized = emit_byte(pf3)
+		_ : compiler.pointer_sized = emit_rex_opt(xmm_dst, base)
+		_ : compiler.pointer_sized = emit_byte(p0f)
+		_ : compiler.pointer_sized = emit_byte(op)
+		_ : compiler.pointer_sized = emit_mem_disp32(xmm_dst, base, disp32)
+		_ : _ = std.return(disp32)
+	}
+
+	// Emits 128-bit `movdqu [base + disp32], xmm_src` for vector stores and full XMM register saves.
+	store_xmm128_t : type = (base: compiler.assembler.register, disp32: compiler.pointer_sized, xmm_src: compiler.assembler.register) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(store_xmm128_t)
+	store_xmm128 : store_xmm128_t = {
+		pf3 : compiler.pointer_sized = 0xF3
+		p0f : compiler.pointer_sized = 0x0F
+		op : compiler.pointer_sized = 0x7F
+		_ : compiler.pointer_sized = emit_byte(pf3)
+		_ : compiler.pointer_sized = emit_rex_opt(xmm_src, base)
+		_ : compiler.pointer_sized = emit_byte(p0f)
+		_ : compiler.pointer_sized = emit_byte(op)
+		_ : compiler.pointer_sized = emit_mem_disp32(xmm_src, base, disp32)
+		_ : _ = std.return(disp32)
+	}
+
 	// Emits `movabs dst, imm64` in 64-bit mode or `mov dst, imm32` in 32-bit mode from any integer or float constant.
 	movabs_imm64_t : type = (T: deduced type, dst: compiler.assembler.register, value: T) -> compiler.pointer_sized
 	_ : type = compiler.never_comptime(movabs_imm64_t)
@@ -615,11 +692,109 @@ export x64 : namespace = {
 		%32 : compiler.pointer_sized = 32
 		use_xmm : machine.u1 = is_xmm(out)
 		flt_blk : block = {
-			is32 : machine.u1 = std.integer.is_less_equal(bits, %32)
+			zero : compiler.pointer_sized = 0
+			two : compiler.pointer_sized = 2
+			%24 : compiler.pointer_sized = 24
+			%48 : compiler.pointer_sized = 48
+			%64 : compiler.pointer_sized = 64
+			%96 : compiler.pointer_sized = 96
+			%128 : compiler.pointer_sized = 128
 			pf3 : compiler.pointer_sized = 0xF3
 			pf2 : compiler.pointer_sized = 0xF2
-			pref : compiler.pointer_sized = pick(is32, pf3, pf2)
-			_ : compiler.pointer_sized = load_sse_mem(pref, out, base, disp32)
+			p66 : compiler.pointer_sized = 0x66
+			p0f : compiler.pointer_sized = 0x0F
+			is128 : machine.u1 = std.integer.is_greater_equal(bits, %128)
+			is96 : machine.u1 = std.integer.is_equal(bits, %96)
+			is64 : machine.u1 = std.integer.is_equal(bits, %64)
+			is48 : machine.u1 = std.integer.is_equal(bits, %48)
+			is32 : machine.u1 = std.integer.is_equal(bits, %32)
+			ld_128 : block = {
+				_ : compiler.pointer_sized = load_xmm128(out, base, disp32)
+			}
+			ld_96 : block = {
+				eight : compiler.pointer_sized = 8
+				xmm15_n : compiler.pointer_sized = 31
+				xmm15_r : compiler.assembler.register = std.numbers.truncate(xmm15_n)
+				disp8 : compiler.pointer_sized = std.integer.add(disp32, eight)
+				op6c : compiler.pointer_sized = 0x6C
+				_ : compiler.pointer_sized = load_sse_mem(pf2, out, base, disp32)
+				_ : compiler.pointer_sized = load_sse_mem(pf3, xmm15_r, base, disp8)
+				_ : compiler.pointer_sized = emit_byte(p66)
+				_ : compiler.pointer_sized = emit_rex_opt(out, xmm15_r)
+				_ : compiler.pointer_sized = emit_byte(p0f)
+				_ : compiler.pointer_sized = emit_byte(op6c)
+				_ : compiler.pointer_sized = emit_modrm(three, out, xmm15_r)
+			}
+			ld_64 : block = {
+				_ : compiler.pointer_sized = load_sse_mem(pf2, out, base, disp32)
+			}
+			ld_48 : block = {
+				disp4 : compiler.pointer_sized = std.integer.add(disp32, four)
+				opb7 : compiler.pointer_sized = 0xB7
+				opc4 : compiler.pointer_sized = 0xC4
+				_ : compiler.pointer_sized = load_sse_mem(pf3, out, base, disp32)
+				_ : compiler.pointer_sized = push_r(machine.rax)
+				_ : compiler.pointer_sized = emit_rex(one, machine.rax, base)
+				_ : compiler.pointer_sized = emit_byte(p0f)
+				_ : compiler.pointer_sized = emit_byte(opb7)
+				_ : compiler.pointer_sized = emit_mem_disp32(machine.rax, base, disp4)
+				_ : compiler.pointer_sized = emit_byte(p66)
+				_ : compiler.pointer_sized = emit_rex_opt(out, machine.rax)
+				_ : compiler.pointer_sized = emit_byte(p0f)
+				_ : compiler.pointer_sized = emit_byte(opc4)
+				_ : compiler.pointer_sized = emit_modrm(three, out, machine.rax)
+				_ : compiler.pointer_sized = emit_byte(two)
+				_ : compiler.pointer_sized = pop_r(machine.rax)
+			}
+			ld_32 : block = {
+				_ : compiler.pointer_sized = load_sse_mem(pf3, out, base, disp32)
+			}
+			ld_small : block = {
+				// 16-bit (`vec2<u8>`) or 24-bit (`vec3<u8>`): exact byte/word load into `rax` then `movd out, eax`.
+				opb7 : compiler.pointer_sized = 0xB7
+				opb6 : compiler.pointer_sized = 0xB6
+				is24 : machine.u1 = std.integer.is_equal(bits, %24)
+				_ : compiler.pointer_sized = push_r(machine.rax)
+				_ : compiler.pointer_sized = emit_rex(one, machine.rax, base)
+				_ : compiler.pointer_sized = emit_byte(p0f)
+				_ : compiler.pointer_sized = emit_byte(opb7)
+				_ : compiler.pointer_sized = emit_mem_disp32(machine.rax, base, disp32)
+				add_hi_byte : block = {
+					disp2 : compiler.pointer_sized = std.integer.add(disp32, two)
+					opc1 : compiler.pointer_sized = 0xC1
+					op0b : compiler.pointer_sized = 0x0B
+					_ : compiler.pointer_sized = push_r(machine.rcx)
+					_ : compiler.pointer_sized = emit_rex(one, machine.rcx, base)
+					_ : compiler.pointer_sized = emit_byte(p0f)
+					_ : compiler.pointer_sized = emit_byte(opb6)
+					_ : compiler.pointer_sized = emit_mem_disp32(machine.rcx, base, disp2)
+					_ : compiler.pointer_sized = emit_rex(one, machine.rax, machine.rcx)
+					_ : compiler.pointer_sized = emit_byte(opc1)
+					_ : compiler.pointer_sized = emit_modrm_ext(three, four, machine.rcx)
+					_ : compiler.pointer_sized = emit_byte(%16)
+					_ : compiler.pointer_sized = emit_rex(one, machine.rax, machine.rcx)
+					_ : compiler.pointer_sized = emit_byte(op0b)
+					_ : compiler.pointer_sized = emit_modrm(three, machine.rax, machine.rcx)
+					_ : compiler.pointer_sized = pop_r(machine.rcx)
+				}
+				no_hi_byte : block = {}
+				_ : void = std.if(is24, add_hi_byte, no_hi_byte)
+				_ : compiler.pointer_sized = mov_xmm_gpr(zero, out, machine.rax)
+				_ : compiler.pointer_sized = pop_r(machine.rax)
+			}
+			f_n32 : block = {
+				_ : void = std.if(is32, ld_32, ld_small)
+			}
+			f_n48 : block = {
+				_ : void = std.if(is48, ld_48, f_n32)
+			}
+			f_n64 : block = {
+				_ : void = std.if(is64, ld_64, f_n48)
+			}
+			f_n96 : block = {
+				_ : void = std.if(is96, ld_96, f_n64)
+			}
+			_ : void = std.if(is128, ld_128, f_n96)
 		}
 		int_blk : block = {
 			fits8 : machine.u1 = std.integer.is_less_equal(bits, %8)
@@ -698,11 +873,106 @@ export x64 : namespace = {
 		%32 : compiler.pointer_sized = 32
 		use_xmm : machine.u1 = is_xmm(val)
 		flt_blk : block = {
-			is32 : machine.u1 = std.integer.is_less_equal(bits, %32)
+			one : compiler.pointer_sized = 1
+			two : compiler.pointer_sized = 2
+			three : compiler.pointer_sized = 3
+			five : compiler.pointer_sized = 5
+			%24 : compiler.pointer_sized = 24
+			%48 : compiler.pointer_sized = 48
+			%64 : compiler.pointer_sized = 64
+			%96 : compiler.pointer_sized = 96
+			%128 : compiler.pointer_sized = 128
 			pf3 : compiler.pointer_sized = 0xF3
 			pf2 : compiler.pointer_sized = 0xF2
-			pref : compiler.pointer_sized = pick(is32, pf3, pf2)
-			_ : compiler.pointer_sized = store_sse_mem(pref, base, disp32, val)
+			p66 : compiler.pointer_sized = 0x66
+			p0f : compiler.pointer_sized = 0x0F
+			is128 : machine.u1 = std.integer.is_greater_equal(bits, %128)
+			is96 : machine.u1 = std.integer.is_equal(bits, %96)
+			is64 : machine.u1 = std.integer.is_equal(bits, %64)
+			is48 : machine.u1 = std.integer.is_equal(bits, %48)
+			is32 : machine.u1 = std.integer.is_equal(bits, %32)
+			st_128 : block = {
+				_ : compiler.pointer_sized = store_xmm128(base, disp32, val)
+			}
+			st_96 : block = {
+				xmm15_n : compiler.pointer_sized = 31
+				xmm15_r : compiler.assembler.register = std.numbers.truncate(xmm15_n)
+				disp8 : compiler.pointer_sized = std.integer.add(disp32, %8)
+				op73 : compiler.pointer_sized = 0x73
+				_ : compiler.pointer_sized = store_sse_mem(pf2, base, disp32, val)
+				_ : compiler.pointer_sized = mov_xmm(xmm15_r, val)
+				// `psrldq xmm15, 8` (`66 41 0F 73 DF 08`)
+				_ : compiler.pointer_sized = emit_byte(p66)
+				_ : compiler.pointer_sized = emit_rex_opt(machine.rax, xmm15_r)
+				_ : compiler.pointer_sized = emit_byte(p0f)
+				_ : compiler.pointer_sized = emit_byte(op73)
+				_ : compiler.pointer_sized = emit_modrm_ext(three, three, xmm15_r)
+				_ : compiler.pointer_sized = emit_byte(%8)
+				_ : compiler.pointer_sized = store_sse_mem(pf3, base, disp8, xmm15_r)
+			}
+			st_64 : block = {
+				_ : compiler.pointer_sized = store_sse_mem(pf2, base, disp32, val)
+			}
+			st_48 : block = {
+				disp4 : compiler.pointer_sized = std.integer.add(disp32, four)
+				opc5 : compiler.pointer_sized = 0xC5
+				op89 : compiler.pointer_sized = 0x89
+				_ : compiler.pointer_sized = store_sse_mem(pf3, base, disp32, val)
+				_ : compiler.pointer_sized = push_r(machine.rax)
+				_ : compiler.pointer_sized = emit_byte(p66)
+				_ : compiler.pointer_sized = emit_rex_opt(machine.rax, val)
+				_ : compiler.pointer_sized = emit_byte(p0f)
+				_ : compiler.pointer_sized = emit_byte(opc5)
+				_ : compiler.pointer_sized = emit_modrm(three, machine.rax, val)
+				_ : compiler.pointer_sized = emit_byte(two)
+				_ : compiler.pointer_sized = emit_byte(p66)
+				_ : compiler.pointer_sized = emit_rex_opt(machine.rax, base)
+				_ : compiler.pointer_sized = emit_byte(op89)
+				_ : compiler.pointer_sized = emit_mem_disp32(machine.rax, base, disp4)
+				_ : compiler.pointer_sized = pop_r(machine.rax)
+			}
+			st_32 : block = {
+				_ : compiler.pointer_sized = store_sse_mem(pf3, base, disp32, val)
+			}
+			st_small : block = {
+				// 16-bit (`vec2<u8>`) or 24-bit (`vec3<u8>`): exact byte/word store from `rax`.
+				op89 : compiler.pointer_sized = 0x89
+				op88 : compiler.pointer_sized = 0x88
+				opc1 : compiler.pointer_sized = 0xC1
+				is24 : machine.u1 = std.integer.is_equal(bits, %24)
+				_ : compiler.pointer_sized = push_r(machine.rax)
+				_ : compiler.pointer_sized = mov_gpr_xmm(zero, machine.rax, val)
+				_ : compiler.pointer_sized = emit_byte(p66)
+				_ : compiler.pointer_sized = emit_rex_opt(machine.rax, base)
+				_ : compiler.pointer_sized = emit_byte(op89)
+				_ : compiler.pointer_sized = emit_mem_disp32(machine.rax, base, disp32)
+				put_hi_byte : block = {
+					disp2 : compiler.pointer_sized = std.integer.add(disp32, two)
+					_ : compiler.pointer_sized = emit_rex(one, machine.rax, machine.rax)
+					_ : compiler.pointer_sized = emit_byte(opc1)
+					_ : compiler.pointer_sized = emit_modrm_ext(three, five, machine.rax)
+					_ : compiler.pointer_sized = emit_byte(%16)
+					_ : compiler.pointer_sized = emit_rex(zero, machine.rax, base)
+					_ : compiler.pointer_sized = emit_byte(op88)
+					_ : compiler.pointer_sized = emit_mem_disp32(machine.rax, base, disp2)
+				}
+				no_hi_byte : block = {}
+				_ : void = std.if(is24, put_hi_byte, no_hi_byte)
+				_ : compiler.pointer_sized = pop_r(machine.rax)
+			}
+			s_n32 : block = {
+				_ : void = std.if(is32, st_32, st_small)
+			}
+			s_n48 : block = {
+				_ : void = std.if(is48, st_48, s_n32)
+			}
+			s_n64 : block = {
+				_ : void = std.if(is64, st_64, s_n48)
+			}
+			s_n96 : block = {
+				_ : void = std.if(is96, st_96, s_n64)
+			}
+			_ : void = std.if(is128, st_128, s_n96)
 		}
 		int_blk : block = {
 			fits8 : machine.u1 = std.integer.is_less_equal(bits, %8)
@@ -949,9 +1219,12 @@ export std : namespace = {
 			stride_bits : (e: compiler.entity) -> compiler.pointer_sized
 			pointed_to_type : (e: compiler.entity) -> compiler.entity
 			field_offset_bits : (e: compiler.entity, field: compiler.entity) -> compiler.pointer_sized
+			is_vector : (e: compiler.entity) -> machine.u1
+			vector_lane_count : (e: compiler.entity) -> compiler.pointer_sized
 		}
 		numbers : namespace = {
 			is_float : (e: compiler.entity) -> machine.u1
+			is_bfloat : (e: compiler.entity) -> machine.u1
 			is_signed : (e: compiler.entity) -> machine.u1
 		}
 	}

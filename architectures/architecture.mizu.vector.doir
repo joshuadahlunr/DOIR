@@ -1,0 +1,1074 @@
+// 128-bit Mizu SIMD vector primitives pasted by `architectures/architecture.mizu.doir` (`SIMD-Vector`).
+// Lowers all 28 `std.vector.*` operations onto Mizu's 50 native vector instructions (`instructions.vector.*`) with exact lane-loop fallbacks for `f16`/`bf16`, integer `divide`, integer `promote_lanes`/`pack_lanes`, multi-byte `lane_bitmask`, and sub-128-bit shapes (`vec3<f32>`).
+
+export mizu_vec : namespace = {
+	// Computes `1 << shift` at comptime (for `shift < 64`).
+	pow2_t : type = (shift: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(pow2_t)
+	pow2 : pow2_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		is_zero : machine.u1 = std.integer.is_equal(shift, zero)
+		base : block = {
+			_ : _ = std.block_result(one)
+		}
+		step : block = {
+			prev : compiler.pointer_sized = std.integer.subtract(shift, one)
+			half : compiler.pointer_sized = pow2(prev)
+			doubled : compiler.pointer_sized = std.integer.add(half, half)
+			_ : _ = std.block_result(doubled)
+		}
+		out : compiler.pointer_sized = std.if(is_zero, base, step)
+		_ : _ = std.return(out)
+	}
+
+	// Compacts byte-level MSB mask in `machine.t15` into lane-level MSB mask in `out` (`lanes` lanes of `lane_bytes` bytes each).
+	// Iterates downward from `remaining - 1` to `0`, shifting `out` left by 1 via `add(out, out, out)` so `t15` stays untouched.
+	compact_mask_t : type = (out: compiler.assembler.register, remaining: compiler.pointer_sized, lane_bytes: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(compact_mask_t)
+	compact_mask : compact_mask_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		more : machine.u1 = std.integer.is_greater(remaining, zero)
+		step : block = {
+			idx : compiler.pointer_sized = std.integer.subtract(remaining, one)
+			byte_base : compiler.pointer_sized = std.integer.multiply(idx, lane_bytes)
+			msb_off : compiler.pointer_sized = std.integer.subtract(lane_bytes, one)
+			bit_pos : compiler.pointer_sized = std.integer.add(byte_base, msb_off)
+			bit_mask : compiler.pointer_sized = pow2(bit_pos)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, out, out, out)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, bit_mask)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_and, machine.t16, machine.t15, machine.t16)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.set_if_not_equal, machine.t16, machine.t16, machine.x0)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_or, out, out, machine.t16)
+			_ : void = compact_mask(out, idx, lane_bytes)
+		}
+		done : block = {}
+		_ : void = std.if(more, step, done)
+	}
+
+	// Emits a scalar `f16`/`bf16` binary operation over `f64` for lanes `idx .. lanes - 1`.
+	half_binop_loop_t : type = (out: compiler.assembler.register, left: compiler.assembler.register, right: compiler.assembler.register, idx: compiler.pointer_sized, lanes: compiler.pointer_sized, is_bf: machine.u1, f64_op: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(half_binop_loop_t)
+	half_binop_loop : half_binop_loop_t = {
+		more : machine.u1 = std.integer.is_less(idx, lanes)
+		step : block = {
+			one : compiler.pointer_sized = 1
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, idx)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.extract_lane, machine.t15, left, machine.t16)
+			_ : compiler.pointer_sized = mizu.half_to_f64(machine.t15, machine.t15, is_bf)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.extract_lane, machine.t16, right, machine.t16)
+			_ : compiler.pointer_sized = mizu.half_to_f64(machine.t16, machine.t16, is_bf)
+			_ : compiler.pointer_sized = mizu.emit_opcode(f64_op, machine.t15, machine.t15, machine.t16)
+			_ : compiler.pointer_sized = mizu.f64_to_half(machine.t15, machine.t15, is_bf)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, idx)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.insert_lane, out, machine.t15, machine.t16)
+			next : compiler.pointer_sized = std.integer.add(idx, one)
+			_ : void = half_binop_loop(out, left, right, next, lanes, is_bf, f64_op)
+		}
+		done : block = {}
+		_ : void = std.if(more, step, done)
+	}
+
+	// Emits a scalar `f16`/`bf16` comparison (`f64_cmp`) writing `0xFFFF` or `0` per lane into `out`.
+	half_cmp_loop_t : type = (out: compiler.assembler.register, left: compiler.assembler.register, right: compiler.assembler.register, idx: compiler.pointer_sized, lanes: compiler.pointer_sized, is_bf: machine.u1, f64_cmp: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(half_cmp_loop_t)
+	half_cmp_loop : half_cmp_loop_t = {
+		more : machine.u1 = std.integer.is_less(idx, lanes)
+		step : block = {
+			one : compiler.pointer_sized = 1
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, idx)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.extract_lane, machine.t15, left, machine.t16)
+			_ : compiler.pointer_sized = mizu.half_to_f64(machine.t15, machine.t15, is_bf)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.extract_lane, machine.t16, right, machine.t16)
+			_ : compiler.pointer_sized = mizu.half_to_f64(machine.t16, machine.t16, is_bf)
+			_ : compiler.pointer_sized = mizu.emit_opcode(f64_cmp, machine.t15, machine.t15, machine.t16)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.subtract, machine.t15, machine.x0, machine.t15)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, idx)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.insert_lane, out, machine.t15, machine.t16)
+			next : compiler.pointer_sized = std.integer.add(idx, one)
+			_ : void = half_cmp_loop(out, left, right, next, lanes, is_bf, f64_cmp)
+		}
+		done : block = {}
+		_ : void = std.if(more, step, done)
+	}
+
+	// Emits a scalar `f16`/`bf16` square root loop over `f64`.
+	half_sqrt_loop_t : type = (out: compiler.assembler.register, src: compiler.assembler.register, idx: compiler.pointer_sized, lanes: compiler.pointer_sized, is_bf: machine.u1)
+	_ : type = compiler.never_comptime(half_sqrt_loop_t)
+	half_sqrt_loop : half_sqrt_loop_t = {
+		more : machine.u1 = std.integer.is_less(idx, lanes)
+		step : block = {
+			one : compiler.pointer_sized = 1
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, idx)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.extract_lane, machine.t15, src, machine.t16)
+			_ : compiler.pointer_sized = mizu.half_to_f64(machine.t15, machine.t15, is_bf)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.f64.square_root_f64, machine.t15, machine.t15, machine.x0)
+			_ : compiler.pointer_sized = mizu.f64_to_half(machine.t15, machine.t15, is_bf)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.insert_lane, out, machine.t15, machine.t16)
+			next : compiler.pointer_sized = std.integer.add(idx, one)
+			_ : void = half_sqrt_loop(out, src, next, lanes, is_bf)
+		}
+		done : block = {}
+		_ : void = std.if(more, step, done)
+	}
+
+	// Emits a scalar `f16`/`bf16` FMA loop via `f64` `multiply_f64` + `add_f64` (`acc`, `left`, `right` do not alias `out`).
+	half_fma_loop_t : type = (out: compiler.assembler.register, acc: compiler.assembler.register, left: compiler.assembler.register, right: compiler.assembler.register, idx: compiler.pointer_sized, lanes: compiler.pointer_sized, is_bf: machine.u1)
+	_ : type = compiler.never_comptime(half_fma_loop_t)
+	half_fma_loop : half_fma_loop_t = {
+		more : machine.u1 = std.integer.is_less(idx, lanes)
+		step : block = {
+			one : compiler.pointer_sized = 1
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, idx)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.extract_lane, machine.t15, left, machine.t16)
+			_ : compiler.pointer_sized = mizu.half_to_f64(machine.t15, machine.t15, is_bf)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.extract_lane, machine.t16, right, machine.t16)
+			_ : compiler.pointer_sized = mizu.half_to_f64(machine.t16, machine.t16, is_bf)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.f64.multiply_f64, machine.t15, machine.t15, machine.t16)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, idx)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.extract_lane, machine.t16, acc, machine.t16)
+			_ : compiler.pointer_sized = mizu.half_to_f64(machine.t16, machine.t16, is_bf)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.f64.add_f64, machine.t15, machine.t15, machine.t16)
+			_ : compiler.pointer_sized = mizu.f64_to_half(machine.t15, machine.t15, is_bf)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, idx)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.insert_lane, out, machine.t15, machine.t16)
+			next : compiler.pointer_sized = std.integer.add(idx, one)
+			_ : void = half_fma_loop(out, acc, left, right, next, lanes, is_bf)
+		}
+		done : block = {}
+		_ : void = std.if(more, step, done)
+	}
+
+	// Emits a scalar integer lane-wise division loop for lanes `idx .. lanes - 1`.
+	int_div_loop_t : type = (out: compiler.assembler.register, left: compiler.assembler.register, right: compiler.assembler.register, idx: compiler.pointer_sized, lanes: compiler.pointer_sized, elem_bits: compiler.pointer_sized, is_signed: machine.u1)
+	_ : type = compiler.never_comptime(int_div_loop_t)
+	int_div_loop : int_div_loop_t = {
+		more : machine.u1 = std.integer.is_less(idx, lanes)
+		step : block = {
+			one : compiler.pointer_sized = 1
+			eight : compiler.pointer_sized = 8
+			%64 : compiler.pointer_sized = 64
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, idx)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.extract_lane, machine.t15, left, machine.t16)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.extract_lane, machine.t16, right, machine.t16)
+			narrow : machine.u1 = std.integer.is_less(elem_bits, %64)
+			do_sign_ext : machine.u1 = std.logical_and(narrow, is_signed)
+			sext : block = {
+				shift : compiler.pointer_sized = std.integer.subtract(%64, elem_bits)
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.stack_push_immediate, machine.x0, eight)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, machine.t16, machine.x0)
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, shift)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.shift_left, machine.t15, machine.t15, machine.t16)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.shift_right_arithmetic, machine.t15, machine.t15, machine.t16)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, machine.t16, machine.x0, machine.x0)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, machine.t15, machine.x0)
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t15, shift)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.shift_left, machine.t16, machine.t16, machine.t15)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.shift_right_arithmetic, machine.t16, machine.t16, machine.t15)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, machine.t15, machine.x0, machine.x0)
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.stack_pop_immediate, machine.x0, eight)
+			}
+			no_sext : block = {}
+			_ : void = std.if(do_sign_ext, sext, no_sext)
+			div_id : compiler.pointer_sized = mizu.by_sign(is_signed, instructions.core.divide, instructions.core.divide_signed)
+			is64 : machine.u1 = std.integer.is_equal(elem_bits, %64)
+			is_s64 : machine.u1 = std.logical_and(is64, is_signed)
+			// Total integer vector divide: `right == 0 -> 0`, and signed `INT64_MIN / -1 -> INT64_MIN` (`SIMD-Vector`).
+			two : compiler.pointer_sized = 2
+			three : compiler.pointer_sized = 3
+			four : compiler.pointer_sized = 4
+			seven : compiler.pointer_sized = 7
+			fifteen : compiler.pointer_sized = 15
+			s64_div : block = {
+				// 0: if t16 != 0 -> 3; 1: t15 = 0; 2: jump -> 17 (offset 15)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.branch_relative_immediate, machine.x0, machine.t16, three)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t15, machine.x0, machine.x0)
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.jump_relative_immediate, machine.x0, fifteen)
+				// 3..7: save t15; if t16 + 1 != 0 -> 14 (offset 7)
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.stack_push_immediate, machine.x0, eight)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, machine.t15, machine.x0)
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t15, one)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t15, machine.t16, machine.t15)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.branch_relative_immediate, machine.x0, machine.t15, seven)
+				// 8..13: handle `0/-1` and `INT64_MIN/-1` without trapping (`(t15 + t15) == 0`).
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, machine.t15, machine.x0, machine.x0)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t15, machine.t15, machine.t15)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.branch_relative_immediate, machine.x0, machine.t15, four)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, machine.t15, machine.x0, machine.x0)
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.stack_pop_immediate, machine.x0, eight)
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.jump_relative_immediate, machine.x0, four)
+				// 14..16: restore t15 and divide
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, machine.t15, machine.x0, machine.x0)
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.stack_pop_immediate, machine.x0, eight)
+				_ : compiler.pointer_sized = mizu.emit_opcode(div_id, machine.t15, machine.t15, machine.t16)
+			}
+			std_div : block = {
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.branch_relative_immediate, machine.x0, machine.t16, three)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t15, machine.x0, machine.x0)
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.jump_relative_immediate, machine.x0, two)
+				_ : compiler.pointer_sized = mizu.emit_opcode(div_id, machine.t15, machine.t15, machine.t16)
+			}
+			_ : void = std.if(is_s64, s64_div, std_div)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, idx)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.insert_lane, out, machine.t15, machine.t16)
+			next : compiler.pointer_sized = std.integer.add(idx, one)
+			_ : void = int_div_loop(out, left, right, next, lanes, elem_bits, is_signed)
+		}
+		done : block = {}
+		_ : void = std.if(more, step, done)
+	}
+
+	// Emits a scalar lane-wise conversion loop between scalar types `in_elem` and `out_elem`.
+	convert_lane_loop_t : type = (out: compiler.assembler.register, src: compiler.assembler.register, idx: compiler.pointer_sized, lanes: compiler.pointer_sized, in_elem: compiler.entity, out_elem: compiler.entity)
+	_ : type = compiler.never_comptime(convert_lane_loop_t)
+	convert_lane_loop : convert_lane_loop_t = {
+		more : machine.u1 = std.integer.is_less(idx, lanes)
+		step : block = {
+			one : compiler.pointer_sized = 1
+			%16 : compiler.pointer_sized = 16
+			%64 : compiler.pointer_sized = 64
+			in_bits : compiler.pointer_sized = std.meta.types.size_bits(in_elem)
+			out_bits : compiler.pointer_sized = std.meta.types.size_bits(out_elem)
+			in_flt : machine.u1 = std.meta.numbers.is_float(in_elem)
+			out_flt : machine.u1 = std.meta.numbers.is_float(out_elem)
+			in_signed : machine.u1 = std.meta.numbers.is_signed(in_elem)
+			out_signed : machine.u1 = std.meta.numbers.is_signed(out_elem)
+			_ : compiler.pointer_sized = mizu.set_elem_width(in_bits)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, idx)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.extract_lane, machine.t15, src, machine.t16)
+			in_is_int : machine.u1 = std.logical_not(in_flt)
+			norm_in : block = {
+				_ : compiler.pointer_sized = mizu.normalize(in_bits, in_signed, machine.t15)
+			}
+			keep_in_raw : block = {}
+			_ : void = std.if(in_is_int, norm_in, keep_in_raw)
+			any_flt : machine.u1 = std.logical_or(in_flt, out_flt)
+			do_flt : block = {
+				in_w16 : machine.u1 = std.integer.is_equal(in_bits, %16)
+				out_w16 : machine.u1 = std.integer.is_equal(out_bits, %16)
+				in_half : machine.u1 = std.logical_and(in_flt, in_w16)
+				out_half : machine.u1 = std.logical_and(out_flt, out_w16)
+				p_in : block = {
+					in_bf : machine.u1 = std.meta.numbers.is_bfloat(in_elem)
+					_ : compiler.pointer_sized = mizu.half_to_f64(machine.t15, machine.t15, in_bf)
+				}
+				k_in : block = {}
+				_ : void = std.if(in_half, p_in, k_in)
+				eff_in : compiler.pointer_sized = mizu.by_sign(in_half, in_bits, %64)
+				eff_out : compiler.pointer_sized = mizu.by_sign(out_half, out_bits, %64)
+				both_flt : machine.u1 = std.logical_and(in_flt, out_flt)
+				same_w : machine.u1 = std.integer.is_equal(eff_in, eff_out)
+				skip_mid : machine.u1 = std.logical_and(both_flt, same_w)
+				mid_noop : block = {}
+				mid_cvt : block = {
+					to_f32 : compiler.pointer_sized = mizu.by_sign(in_signed, instructions.f32.convert_to_f32, instructions.f32.convert_signed_to_f32)
+					to_f64 : compiler.pointer_sized = mizu.by_sign(in_signed, instructions.f64.convert_to_f64, instructions.f64.convert_signed_to_f64)
+					from_f32 : compiler.pointer_sized = mizu.by_sign(out_signed, instructions.f32.convert_from_f32, instructions.f32.convert_signed_from_f32)
+					from_f64 : compiler.pointer_sized = mizu.by_sign(out_signed, instructions.f64.convert_from_f64, instructions.f64.convert_signed_from_f64)
+					ff_id : compiler.pointer_sized = mizu.by_width(eff_out, instructions.f64.convert_f64_to_f32, instructions.f64.convert_f64_to_f32, instructions.f64.convert_f64_to_f32, instructions.f64.convert_f32_to_f64)
+					if_id : compiler.pointer_sized = mizu.by_width(eff_out, to_f32, to_f32, to_f32, to_f64)
+					fi_id : compiler.pointer_sized = mizu.by_width(eff_in, from_f32, from_f32, from_f32, from_f64)
+					bf_id : compiler.pointer_sized = mizu.by_sign(out_flt, fi_id, ff_id)
+					cvt_id : compiler.pointer_sized = mizu.by_sign(in_flt, if_id, bf_id)
+					_ : compiler.pointer_sized = mizu.emit_opcode(cvt_id, machine.t15, machine.t15, machine.x0)
+				}
+				_ : void = std.if(skip_mid, mid_noop, mid_cvt)
+				d_out : block = {
+					out_bf : machine.u1 = std.meta.numbers.is_bfloat(out_elem)
+					_ : compiler.pointer_sized = mizu.f64_to_half(machine.t15, machine.t15, out_bf)
+				}
+				k_out : block = {}
+				_ : void = std.if(out_half, d_out, k_out)
+			}
+			do_int : block = {}
+			_ : void = std.if(any_flt, do_flt, do_int)
+			_ : compiler.pointer_sized = mizu.set_elem_width(out_bits)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, idx)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.insert_lane, out, machine.t15, machine.t16)
+			next : compiler.pointer_sized = std.integer.add(idx, one)
+			_ : void = convert_lane_loop(out, src, next, lanes, in_elem, out_elem)
+		}
+		done : block = {}
+		_ : void = std.if(more, step, done)
+	}
+
+	// Emits a scalar lane-wise pack loop copying `lanes` narrowed elements from `src` into `out` starting at output lane `out_base`.
+	pack_half_loop_t : type = (out: compiler.assembler.register, src: compiler.assembler.register, idx: compiler.pointer_sized, lanes: compiler.pointer_sized, out_base: compiler.pointer_sized, in_elem: compiler.entity, out_elem: compiler.entity)
+	_ : type = compiler.never_comptime(pack_half_loop_t)
+	pack_half_loop : pack_half_loop_t = {
+		more : machine.u1 = std.integer.is_less(idx, lanes)
+		step : block = {
+			one : compiler.pointer_sized = 1
+			in_bits : compiler.pointer_sized = std.meta.types.size_bits(in_elem)
+			out_bits : compiler.pointer_sized = std.meta.types.size_bits(out_elem)
+			in_flt : machine.u1 = std.meta.numbers.is_float(in_elem)
+			out_idx : compiler.pointer_sized = std.integer.add(out_base, idx)
+			_ : compiler.pointer_sized = mizu.set_elem_width(in_bits)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, idx)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.extract_lane, machine.t15, src, machine.t16)
+			do_flt : block = {
+				%32 : compiler.pointer_sized = 32
+				is32_out : machine.u1 = std.integer.is_equal(out_bits, %32)
+				f64_32 : block = {
+					_ : compiler.pointer_sized = mizu.emit_opcode(instructions.f64.convert_f64_to_f32, machine.t15, machine.t15, machine.x0)
+				}
+				f32_16 : block = {
+					out_bf : machine.u1 = std.meta.numbers.is_bfloat(out_elem)
+					_ : compiler.pointer_sized = mizu.emit_opcode(instructions.f64.convert_f32_to_f64, machine.t15, machine.t15, machine.x0)
+					_ : compiler.pointer_sized = mizu.f64_to_half(machine.t15, machine.t15, out_bf)
+				}
+				_ : void = std.if(is32_out, f64_32, f32_16)
+			}
+			do_int : block = {}
+			_ : void = std.if(in_flt, do_flt, do_int)
+			_ : compiler.pointer_sized = mizu.set_elem_width(out_bits)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, out_idx)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.insert_lane, out, machine.t15, machine.t16)
+			next : compiler.pointer_sized = std.integer.add(idx, one)
+			_ : void = pack_half_loop(out, src, next, lanes, out_base, in_elem, out_elem)
+		}
+		done : block = {}
+		_ : void = std.if(more, step, done)
+	}
+
+	// Emits a binary vector arithmetic op (`add`, `subtract`, `multiply`) handling int, f32/f64, f16/bf16, and sub-128-bit shapes.
+	emit_arith_t : type = (vec_kind: compiler.entity, out: compiler.assembler.register, left: compiler.assembler.register, right: compiler.assembler.register, int_op: compiler.pointer_sized, flt_op: compiler.pointer_sized, f64_op: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(emit_arith_t)
+	emit_arith : emit_arith_t = {
+		zero : compiler.pointer_sized = 0
+		%16 : compiler.pointer_sized = 16
+		%64 : compiler.pointer_sized = 64
+		elem : compiler.entity = std.meta.types.pointed_to_type(vec_kind)
+		elem_bits : compiler.pointer_sized = std.meta.types.size_bits(elem)
+		lanes : compiler.pointer_sized = std.meta.types.vector_lane_count(vec_kind)
+		vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+		total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+		is_flt : machine.u1 = std.meta.numbers.is_float(elem)
+		is16 : machine.u1 = std.integer.is_equal(elem_bits, %16)
+		is_half : machine.u1 = std.logical_and(is_flt, is16)
+		half_blk : block = {
+			is_bf : machine.u1 = std.meta.numbers.is_bfloat(elem)
+			_ : compiler.pointer_sized = mizu.mov_vreg(machine.v30, left)
+			_ : compiler.pointer_sized = mizu.mov_vreg(machine.v31, right)
+			_ : compiler.pointer_sized = mizu.set_elem_width(%64)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.splat, out, machine.x0, machine.x0)
+			_ : compiler.pointer_sized = mizu.set_elem_width(%16)
+			_ : void = half_binop_loop(out, machine.v30, machine.v31, zero, lanes, is_bf, f64_op)
+		}
+		native_blk : block = {
+			op : compiler.pointer_sized = mizu.by_sign(is_flt, int_op, flt_op)
+			_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+			_ : compiler.pointer_sized = mizu.emit_opcode(op, out, left, right)
+			_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+		}
+		_ : void = std.if(is_half, half_blk, native_blk)
+		_ : _ = std.return(elem_bits)
+	}
+}
+
+export std : namespace = {
+	export vector : namespace = {
+		binary_t : type = (Tvector: deduced type, left: Tvector, right: Tvector) -> Tvector
+		unary_t : type = (Tvector: deduced type, value: Tvector) -> Tvector
+		shift_t : type = (Tvector: deduced type, value: Tvector, shift_amount: machine.pointer_sized) -> Tvector
+		compare_t : type = (Tmask: deduced type, Tvector: deduced type, left: Tvector, right: Tvector) -> Tmask
+		convert_unary_t : type = (Toutput: deduced type, Tinput: deduced type, value: Tinput) -> Toutput
+		convert_binary_t : type = (Toutput: deduced type, Tinput: deduced type, low: Tinput, high: Tinput) -> Toutput
+
+		splat : (Tvector: deduced type, Telement: deduced type, value: Telement) -> Tvector = {
+			out : compiler.assembler.register = compiler.assembler.return_register(Tvector)
+			val : compiler.assembler.register = compiler.assembler.register_for(Telement, value)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			elem : compiler.entity = std.meta.types.pointed_to_type(vec_kind)
+			elem_bits : compiler.pointer_sized = std.meta.types.size_bits(elem)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+		total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.splat, out, val, machine.x0)
+			_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+		}
+
+		extract_lane : (Telement: deduced type, Tvector: deduced type, vector: Tvector, lane_index: machine.pointer_sized) -> Telement = {
+			out : compiler.assembler.register = compiler.assembler.return_register(Telement)
+			vec : compiler.assembler.register = compiler.assembler.register_for(Tvector, vector)
+			idx : compiler.assembler.register = compiler.assembler.register_for(machine.pointer_sized, lane_index)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			elem : compiler.entity = std.meta.types.pointed_to_type(vec_kind)
+			elem_bits : compiler.pointer_sized = std.meta.types.size_bits(elem)
+			lanes : compiler.pointer_sized = std.meta.types.vector_lane_count(vec_kind)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+		total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			sixteen : compiler.pointer_sized = 16
+			narrow : machine.u1 = std.integer.is_less(total_bytes, sixteen)
+			_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+			mod_blk : block = {
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, lanes)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.remainder, machine.t15, idx, machine.t16)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.extract_lane, out, vec, machine.t15)
+			}
+			direct_blk : block = {
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.extract_lane, out, vec, idx)
+			}
+			_ : void = std.if(narrow, mod_blk, direct_blk)
+			is_flt : machine.u1 = std.meta.numbers.is_float(elem)
+			is_int : machine.u1 = std.logical_not(is_flt)
+			norm_int : block = {
+				signed : machine.u1 = std.meta.numbers.is_signed(elem)
+				_ : compiler.pointer_sized = mizu.normalize(elem_bits, signed, out)
+			}
+			keep_flt : block = {}
+			_ : void = std.if(is_int, norm_int, keep_flt)
+		}
+
+		insert_lane : (Tvector: deduced type, Telement: deduced type, vector: Tvector, value: Telement, lane_index: machine.pointer_sized) -> Tvector = {
+			out : compiler.assembler.register = compiler.assembler.return_register(Tvector)
+			vec : compiler.assembler.register = compiler.assembler.register_for(Tvector, vector)
+			val : compiler.assembler.register = compiler.assembler.register_for(Telement, value)
+			idx : compiler.assembler.register = compiler.assembler.register_for(machine.pointer_sized, lane_index)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			elem : compiler.entity = std.meta.types.pointed_to_type(vec_kind)
+			elem_bits : compiler.pointer_sized = std.meta.types.size_bits(elem)
+			lanes : compiler.pointer_sized = std.meta.types.vector_lane_count(vec_kind)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+		total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			sixteen : compiler.pointer_sized = 16
+			narrow : machine.u1 = std.integer.is_less(total_bytes, sixteen)
+			_ : compiler.pointer_sized = mizu.mov_vreg(out, vec)
+			_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+			mod_blk : block = {
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, lanes)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.remainder, machine.t15, idx, machine.t16)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.insert_lane, out, val, machine.t15)
+			}
+			direct_blk : block = {
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.insert_lane, out, val, idx)
+			}
+			_ : void = std.if(narrow, mod_blk, direct_blk)
+			_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+		}
+
+		shuffle_bytes : binary_t = {
+			%64 : compiler.pointer_sized = 64
+			sixteen : compiler.pointer_sized = 16
+			out : compiler.assembler.register = compiler.assembler.return_register(Tvector)
+			table : compiler.assembler.register = compiler.assembler.register_for(Tvector, left)
+			indices : compiler.assembler.register = compiler.assembler.register_for(Tvector, right)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+		total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			// `table` already has zeroed upper bytes `[total_bytes .. 15]`, and `v31` is all zeros for indices `>= 16`.
+			_ : compiler.pointer_sized = mizu.mov_vreg(machine.v30, table)
+			_ : compiler.pointer_sized = mizu.set_elem_width(%64)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.splat, machine.v31, machine.x0, machine.x0)
+			_ : compiler.pointer_sized = mizu.mov_vreg(out, indices)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.shuffle_bytes, out, machine.v30, machine.v31)
+			_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+		}
+
+		lane_bitmask : (Tvector: deduced type, vector: Tvector) -> machine.pointer_sized = {
+			eight : compiler.pointer_sized = 8
+			sixteen : compiler.pointer_sized = 16
+			out : compiler.assembler.register = compiler.assembler.return_register(machine.pointer_sized)
+			vec : compiler.assembler.register = compiler.assembler.register_for(Tvector, vector)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			elem : compiler.entity = std.meta.types.pointed_to_type(vec_kind)
+			elem_bits : compiler.pointer_sized = std.meta.types.size_bits(elem)
+			lanes : compiler.pointer_sized = std.meta.types.vector_lane_count(vec_kind)
+			lane_bytes : compiler.pointer_sized = mizu.bytes(elem_bits)
+			is8 : machine.u1 = std.integer.is_equal(elem_bits, eight)
+			is16lanes : machine.u1 = std.integer.is_equal(lanes, sixteen)
+			fast_byte : machine.u1 = std.logical_and(is8, is16lanes)
+			fast_blk : block = {
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.lane_bitmask, out, vec, machine.x0)
+			}
+			compact_blk : block = {
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.lane_bitmask, machine.t15, vec, machine.x0)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, out, machine.x0, machine.x0)
+				_ : void = mizu_vec.compact_mask(out, lanes, lane_bytes)
+			}
+			_ : void = std.if(fast_byte, fast_blk, compact_blk)
+		}
+
+		bitwise_and : binary_t = {
+			out : compiler.assembler.register = compiler.assembler.return_register(Tvector)
+			l : compiler.assembler.register = compiler.assembler.register_for(Tvector, left)
+			r : compiler.assembler.register = compiler.assembler.register_for(Tvector, right)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+			total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.bitwise_and, out, l, r)
+			_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+		}
+
+		bitwise_or : binary_t = {
+			out : compiler.assembler.register = compiler.assembler.return_register(Tvector)
+			l : compiler.assembler.register = compiler.assembler.register_for(Tvector, left)
+			r : compiler.assembler.register = compiler.assembler.register_for(Tvector, right)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+			total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.bitwise_or, out, l, r)
+			_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+		}
+
+		bitwise_xor : binary_t = {
+			out : compiler.assembler.register = compiler.assembler.return_register(Tvector)
+			l : compiler.assembler.register = compiler.assembler.register_for(Tvector, left)
+			r : compiler.assembler.register = compiler.assembler.register_for(Tvector, right)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+			total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.bitwise_xor, out, l, r)
+			_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+		}
+
+		select_bits : (Tvector: deduced type, mask: Tvector, when_true: Tvector, when_false: Tvector) -> Tvector = {
+			out : compiler.assembler.register = compiler.assembler.return_register(Tvector)
+			m : compiler.assembler.register = compiler.assembler.register_for(Tvector, mask)
+			t_reg : compiler.assembler.register = compiler.assembler.register_for(Tvector, when_true)
+			f_reg : compiler.assembler.register = compiler.assembler.register_for(Tvector, when_false)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+			total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			_ : compiler.pointer_sized = mizu.mov_vreg(machine.v30, t_reg)
+			_ : compiler.pointer_sized = mizu.mov_vreg(machine.v31, f_reg)
+			_ : compiler.pointer_sized = mizu.mov_vreg(out, m)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.select_bits, out, machine.v30, machine.v31)
+			_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+		}
+
+		add : binary_t = {
+			out : compiler.assembler.register = compiler.assembler.return_register(Tvector)
+			l : compiler.assembler.register = compiler.assembler.register_for(Tvector, left)
+			r : compiler.assembler.register = compiler.assembler.register_for(Tvector, right)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			_ : compiler.pointer_sized = mizu_vec.emit_arith(vec_kind, out, l, r, instructions.vector.add, instructions.vector.add_float, instructions.f64.add_f64)
+		}
+
+		subtract : binary_t = {
+			out : compiler.assembler.register = compiler.assembler.return_register(Tvector)
+			l : compiler.assembler.register = compiler.assembler.register_for(Tvector, left)
+			r : compiler.assembler.register = compiler.assembler.register_for(Tvector, right)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			_ : compiler.pointer_sized = mizu_vec.emit_arith(vec_kind, out, l, r, instructions.vector.subtract, instructions.vector.subtract_float, instructions.f64.subtract_f64)
+		}
+
+		multiply : binary_t = {
+			out : compiler.assembler.register = compiler.assembler.return_register(Tvector)
+			l : compiler.assembler.register = compiler.assembler.register_for(Tvector, left)
+			r : compiler.assembler.register = compiler.assembler.register_for(Tvector, right)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			_ : compiler.pointer_sized = mizu_vec.emit_arith(vec_kind, out, l, r, instructions.vector.multiply, instructions.vector.multiply_float, instructions.f64.multiply_f64)
+		}
+
+		divide : binary_t = {
+			zero : compiler.pointer_sized = 0
+			%16 : compiler.pointer_sized = 16
+			%64 : compiler.pointer_sized = 64
+			out : compiler.assembler.register = compiler.assembler.return_register(Tvector)
+			l : compiler.assembler.register = compiler.assembler.register_for(Tvector, left)
+			r : compiler.assembler.register = compiler.assembler.register_for(Tvector, right)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			elem : compiler.entity = std.meta.types.pointed_to_type(vec_kind)
+			elem_bits : compiler.pointer_sized = std.meta.types.size_bits(elem)
+			lanes : compiler.pointer_sized = std.meta.types.vector_lane_count(vec_kind)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+		total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			is_flt : machine.u1 = std.meta.numbers.is_float(elem)
+			flt_blk : block = {
+				is16 : machine.u1 = std.integer.is_equal(elem_bits, %16)
+				half_blk : block = {
+					is_bf : machine.u1 = std.meta.numbers.is_bfloat(elem)
+					_ : compiler.pointer_sized = mizu.mov_vreg(machine.v30, l)
+					_ : compiler.pointer_sized = mizu.mov_vreg(machine.v31, r)
+					_ : compiler.pointer_sized = mizu.set_elem_width(%64)
+					_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.splat, out, machine.x0, machine.x0)
+					_ : compiler.pointer_sized = mizu.set_elem_width(%16)
+					_ : void = mizu_vec.half_binop_loop(out, machine.v30, machine.v31, zero, lanes, is_bf, instructions.f64.divide_f64)
+				}
+				std_flt : block = {
+					_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+					_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.divide_float, out, l, r)
+					_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+				}
+				_ : void = std.if(is16, half_blk, std_flt)
+			}
+			int_blk : block = {
+				signed : machine.u1 = std.meta.numbers.is_signed(elem)
+				_ : compiler.pointer_sized = mizu.mov_vreg(machine.v30, l)
+				_ : compiler.pointer_sized = mizu.mov_vreg(machine.v31, r)
+				_ : compiler.pointer_sized = mizu.set_elem_width(%64)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.splat, out, machine.x0, machine.x0)
+				_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+				_ : void = mizu_vec.int_div_loop(out, machine.v30, machine.v31, zero, lanes, elem_bits, signed)
+			}
+			_ : void = std.if(is_flt, flt_blk, int_blk)
+		}
+
+		maximum : binary_t = {
+			zero : compiler.pointer_sized = 0
+			%16 : compiler.pointer_sized = 16
+			%64 : compiler.pointer_sized = 64
+			out : compiler.assembler.register = compiler.assembler.return_register(Tvector)
+			l : compiler.assembler.register = compiler.assembler.register_for(Tvector, left)
+			r : compiler.assembler.register = compiler.assembler.register_for(Tvector, right)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			elem : compiler.entity = std.meta.types.pointed_to_type(vec_kind)
+			elem_bits : compiler.pointer_sized = std.meta.types.size_bits(elem)
+			lanes : compiler.pointer_sized = std.meta.types.vector_lane_count(vec_kind)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+		total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			is_flt : machine.u1 = std.meta.numbers.is_float(elem)
+			flt_blk : block = {
+				is16 : machine.u1 = std.integer.is_equal(elem_bits, %16)
+				half_blk : block = {
+					is_bf : machine.u1 = std.meta.numbers.is_bfloat(elem)
+					_ : compiler.pointer_sized = mizu.mov_vreg(machine.v30, l)
+					_ : compiler.pointer_sized = mizu.mov_vreg(machine.v31, r)
+					_ : compiler.pointer_sized = mizu.set_elem_width(%64)
+					_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.splat, out, machine.x0, machine.x0)
+					_ : compiler.pointer_sized = mizu.set_elem_width(%16)
+					_ : void = mizu_vec.half_binop_loop(out, machine.v30, machine.v31, zero, lanes, is_bf, instructions.f64.max_f64)
+				}
+				std_flt : block = {
+					_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+					_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.max_float, out, l, r)
+					_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+				}
+				_ : void = std.if(is16, half_blk, std_flt)
+			}
+			int_blk : block = {
+				signed : machine.u1 = std.meta.numbers.is_signed(elem)
+				cmp_id : compiler.pointer_sized = mizu.by_sign(signed, instructions.vector.set_if_less, instructions.vector.set_if_less_signed)
+				_ : compiler.pointer_sized = mizu.mov_vreg(machine.v30, l)
+				_ : compiler.pointer_sized = mizu.mov_vreg(machine.v31, r)
+				_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+				_ : compiler.pointer_sized = mizu.emit_opcode(cmp_id, out, machine.v30, machine.v31)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.select_bits, out, machine.v31, machine.v30)
+				_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+			}
+			_ : void = std.if(is_flt, flt_blk, int_blk)
+		}
+
+		minimum : binary_t = {
+			zero : compiler.pointer_sized = 0
+			%16 : compiler.pointer_sized = 16
+			%64 : compiler.pointer_sized = 64
+			out : compiler.assembler.register = compiler.assembler.return_register(Tvector)
+			l : compiler.assembler.register = compiler.assembler.register_for(Tvector, left)
+			r : compiler.assembler.register = compiler.assembler.register_for(Tvector, right)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			elem : compiler.entity = std.meta.types.pointed_to_type(vec_kind)
+			elem_bits : compiler.pointer_sized = std.meta.types.size_bits(elem)
+			lanes : compiler.pointer_sized = std.meta.types.vector_lane_count(vec_kind)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+		total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			is_flt : machine.u1 = std.meta.numbers.is_float(elem)
+			flt_blk : block = {
+				is16 : machine.u1 = std.integer.is_equal(elem_bits, %16)
+				half_blk : block = {
+					is_bf : machine.u1 = std.meta.numbers.is_bfloat(elem)
+					_ : compiler.pointer_sized = mizu.mov_vreg(machine.v30, l)
+					_ : compiler.pointer_sized = mizu.mov_vreg(machine.v31, r)
+					_ : compiler.pointer_sized = mizu.set_elem_width(%64)
+					_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.splat, out, machine.x0, machine.x0)
+					_ : compiler.pointer_sized = mizu.set_elem_width(%16)
+					_ : void = mizu_vec.half_binop_loop(out, machine.v30, machine.v31, zero, lanes, is_bf, instructions.f64.min_f64)
+				}
+				std_flt : block = {
+					_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+					_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.min_float, out, l, r)
+					_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+				}
+				_ : void = std.if(is16, half_blk, std_flt)
+			}
+			int_blk : block = {
+				signed : machine.u1 = std.meta.numbers.is_signed(elem)
+				cmp_id : compiler.pointer_sized = mizu.by_sign(signed, instructions.vector.set_if_less, instructions.vector.set_if_less_signed)
+				_ : compiler.pointer_sized = mizu.mov_vreg(machine.v30, l)
+				_ : compiler.pointer_sized = mizu.mov_vreg(machine.v31, r)
+				_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+				_ : compiler.pointer_sized = mizu.emit_opcode(cmp_id, out, machine.v30, machine.v31)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.select_bits, out, machine.v30, machine.v31)
+				_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+			}
+			_ : void = std.if(is_flt, flt_blk, int_blk)
+		}
+
+		fused_multiply_add : (Tvector: deduced type, accumulator: Tvector, left: Tvector, right: Tvector) -> Tvector = {
+			zero : compiler.pointer_sized = 0
+			%16 : compiler.pointer_sized = 16
+			%64 : compiler.pointer_sized = 64
+			out : compiler.assembler.register = compiler.assembler.return_register(Tvector)
+			acc : compiler.assembler.register = compiler.assembler.register_for(Tvector, accumulator)
+			l : compiler.assembler.register = compiler.assembler.register_for(Tvector, left)
+			r : compiler.assembler.register = compiler.assembler.register_for(Tvector, right)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			elem : compiler.entity = std.meta.types.pointed_to_type(vec_kind)
+			elem_bits : compiler.pointer_sized = std.meta.types.size_bits(elem)
+			lanes : compiler.pointer_sized = std.meta.types.vector_lane_count(vec_kind)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+		total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			is_flt : machine.u1 = std.meta.numbers.is_float(elem)
+			is16 : machine.u1 = std.integer.is_equal(elem_bits, %16)
+			is_half : machine.u1 = std.logical_and(is_flt, is16)
+			half_blk : block = {
+				is_bf : machine.u1 = std.meta.numbers.is_bfloat(elem)
+				// `v30` and `v31` isolate `left` and `right`; `half_fma_loop` reads `acc[idx]` before writing `out[idx]`, so `out == acc` is safe.
+				_ : compiler.pointer_sized = mizu.mov_vreg(machine.v30, l)
+				_ : compiler.pointer_sized = mizu.mov_vreg(machine.v31, r)
+				_ : compiler.pointer_sized = mizu.set_elem_width(%16)
+				_ : void = mizu_vec.half_fma_loop(out, acc, machine.v30, machine.v31, zero, lanes, is_bf)
+				_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+			}
+			native_blk : block = {
+				_ : compiler.pointer_sized = mizu.mov_vreg(machine.v30, l)
+				_ : compiler.pointer_sized = mizu.mov_vreg(machine.v31, r)
+				_ : compiler.pointer_sized = mizu.mov_vreg(out, acc)
+				_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.fused_multiply_add_float, out, machine.v30, machine.v31)
+				_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+			}
+			_ : void = std.if(is_half, half_blk, native_blk)
+		}
+
+		square_root : unary_t = {
+			zero : compiler.pointer_sized = 0
+			%16 : compiler.pointer_sized = 16
+			%64 : compiler.pointer_sized = 64
+			out : compiler.assembler.register = compiler.assembler.return_register(Tvector)
+			v : compiler.assembler.register = compiler.assembler.register_for(Tvector, value)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			elem : compiler.entity = std.meta.types.pointed_to_type(vec_kind)
+			elem_bits : compiler.pointer_sized = std.meta.types.size_bits(elem)
+			lanes : compiler.pointer_sized = std.meta.types.vector_lane_count(vec_kind)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+		total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			is16 : machine.u1 = std.integer.is_equal(elem_bits, %16)
+			half_blk : block = {
+				is_bf : machine.u1 = std.meta.numbers.is_bfloat(elem)
+				_ : compiler.pointer_sized = mizu.mov_vreg(machine.v30, v)
+				_ : compiler.pointer_sized = mizu.set_elem_width(%64)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.splat, out, machine.x0, machine.x0)
+				_ : compiler.pointer_sized = mizu.set_elem_width(%16)
+				_ : void = mizu_vec.half_sqrt_loop(out, machine.v30, zero, lanes, is_bf)
+			}
+			native_blk : block = {
+				_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.square_root_float, out, v, machine.x0)
+				_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+			}
+			_ : void = std.if(is16, half_blk, native_blk)
+		}
+
+		shift_left : shift_t = {
+			out : compiler.assembler.register = compiler.assembler.return_register(Tvector)
+			v : compiler.assembler.register = compiler.assembler.register_for(Tvector, value)
+			amt : compiler.assembler.register = compiler.assembler.register_for(machine.pointer_sized, shift_amount)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			elem : compiler.entity = std.meta.types.pointed_to_type(vec_kind)
+			elem_bits : compiler.pointer_sized = std.meta.types.size_bits(elem)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+		total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.shift_left, out, v, amt)
+			_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+		}
+
+		shift_right : shift_t = {
+			out : compiler.assembler.register = compiler.assembler.return_register(Tvector)
+			v : compiler.assembler.register = compiler.assembler.register_for(Tvector, value)
+			amt : compiler.assembler.register = compiler.assembler.register_for(machine.pointer_sized, shift_amount)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			elem : compiler.entity = std.meta.types.pointed_to_type(vec_kind)
+			elem_bits : compiler.pointer_sized = std.meta.types.size_bits(elem)
+			signed : machine.u1 = std.meta.numbers.is_signed(elem)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+		total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			op : compiler.pointer_sized = mizu.by_sign(signed, instructions.vector.shift_right_logical, instructions.vector.shift_right_arithmetic)
+			_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+			_ : compiler.pointer_sized = mizu.emit_opcode(op, out, v, amt)
+			_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+		}
+
+		is_equal : compare_t = {
+			zero : compiler.pointer_sized = 0
+			%16 : compiler.pointer_sized = 16
+			%64 : compiler.pointer_sized = 64
+			out : compiler.assembler.register = compiler.assembler.return_register(Tmask)
+			l : compiler.assembler.register = compiler.assembler.register_for(Tvector, left)
+			r : compiler.assembler.register = compiler.assembler.register_for(Tvector, right)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			elem : compiler.entity = std.meta.types.pointed_to_type(vec_kind)
+			elem_bits : compiler.pointer_sized = std.meta.types.size_bits(elem)
+			lanes : compiler.pointer_sized = std.meta.types.vector_lane_count(vec_kind)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+		total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			is_flt : machine.u1 = std.meta.numbers.is_float(elem)
+			is16 : machine.u1 = std.integer.is_equal(elem_bits, %16)
+			is_half : machine.u1 = std.logical_and(is_flt, is16)
+			half_blk : block = {
+				is_bf : machine.u1 = std.meta.numbers.is_bfloat(elem)
+				_ : compiler.pointer_sized = mizu.mov_vreg(machine.v30, l)
+				_ : compiler.pointer_sized = mizu.mov_vreg(machine.v31, r)
+				_ : compiler.pointer_sized = mizu.set_elem_width(%64)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.splat, out, machine.x0, machine.x0)
+				_ : compiler.pointer_sized = mizu.set_elem_width(%16)
+				_ : void = mizu_vec.half_cmp_loop(out, machine.v30, machine.v31, zero, lanes, is_bf, instructions.f64.set_if_equal_f64)
+			}
+			native_blk : block = {
+				op : compiler.pointer_sized = mizu.by_sign(is_flt, instructions.vector.set_if_equal, instructions.vector.set_if_equal_float)
+				_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+				_ : compiler.pointer_sized = mizu.emit_opcode(op, out, l, r)
+				_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+			}
+			_ : void = std.if(is_half, half_blk, native_blk)
+		}
+
+		is_less : compare_t = {
+			zero : compiler.pointer_sized = 0
+			%16 : compiler.pointer_sized = 16
+			%64 : compiler.pointer_sized = 64
+			out : compiler.assembler.register = compiler.assembler.return_register(Tmask)
+			l : compiler.assembler.register = compiler.assembler.register_for(Tvector, left)
+			r : compiler.assembler.register = compiler.assembler.register_for(Tvector, right)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			elem : compiler.entity = std.meta.types.pointed_to_type(vec_kind)
+			elem_bits : compiler.pointer_sized = std.meta.types.size_bits(elem)
+			lanes : compiler.pointer_sized = std.meta.types.vector_lane_count(vec_kind)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+		total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			is_flt : machine.u1 = std.meta.numbers.is_float(elem)
+			is16 : machine.u1 = std.integer.is_equal(elem_bits, %16)
+			is_half : machine.u1 = std.logical_and(is_flt, is16)
+			half_blk : block = {
+				is_bf : machine.u1 = std.meta.numbers.is_bfloat(elem)
+				_ : compiler.pointer_sized = mizu.mov_vreg(machine.v30, l)
+				_ : compiler.pointer_sized = mizu.mov_vreg(machine.v31, r)
+				_ : compiler.pointer_sized = mizu.set_elem_width(%64)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.splat, out, machine.x0, machine.x0)
+				_ : compiler.pointer_sized = mizu.set_elem_width(%16)
+				_ : void = mizu_vec.half_cmp_loop(out, machine.v30, machine.v31, zero, lanes, is_bf, instructions.f64.set_if_less_f64)
+			}
+			native_blk : block = {
+				signed : machine.u1 = std.meta.numbers.is_signed(elem)
+				int_op : compiler.pointer_sized = mizu.by_sign(signed, instructions.vector.set_if_less, instructions.vector.set_if_less_signed)
+				op : compiler.pointer_sized = mizu.by_sign(is_flt, int_op, instructions.vector.set_if_less_float)
+				_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+				_ : compiler.pointer_sized = mizu.emit_opcode(op, out, l, r)
+				_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+			}
+			_ : void = std.if(is_half, half_blk, native_blk)
+		}
+
+		add_would_overflow : compare_t = {
+			out : compiler.assembler.register = compiler.assembler.return_register(Tmask)
+			l : compiler.assembler.register = compiler.assembler.register_for(Tvector, left)
+			r : compiler.assembler.register = compiler.assembler.register_for(Tvector, right)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			elem : compiler.entity = std.meta.types.pointed_to_type(vec_kind)
+			elem_bits : compiler.pointer_sized = std.meta.types.size_bits(elem)
+			signed : machine.u1 = std.meta.numbers.is_signed(elem)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+		total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			op : compiler.pointer_sized = mizu.by_sign(signed, instructions.vector.add_would_overflow, instructions.vector.add_would_overflow_signed)
+			_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+			_ : compiler.pointer_sized = mizu.emit_opcode(op, out, l, r)
+			_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+		}
+
+		subtract_would_overflow : compare_t = {
+			out : compiler.assembler.register = compiler.assembler.return_register(Tmask)
+			l : compiler.assembler.register = compiler.assembler.register_for(Tvector, left)
+			r : compiler.assembler.register = compiler.assembler.register_for(Tvector, right)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			elem : compiler.entity = std.meta.types.pointed_to_type(vec_kind)
+			elem_bits : compiler.pointer_sized = std.meta.types.size_bits(elem)
+			signed : machine.u1 = std.meta.numbers.is_signed(elem)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+		total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			op : compiler.pointer_sized = mizu.by_sign(signed, instructions.vector.subtract_would_overflow, instructions.vector.subtract_would_overflow_signed)
+			_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+			_ : compiler.pointer_sized = mizu.emit_opcode(op, out, l, r)
+			_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+		}
+
+		multiply_would_overflow : compare_t = {
+			out : compiler.assembler.register = compiler.assembler.return_register(Tmask)
+			l : compiler.assembler.register = compiler.assembler.register_for(Tvector, left)
+			r : compiler.assembler.register = compiler.assembler.register_for(Tvector, right)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			elem : compiler.entity = std.meta.types.pointed_to_type(vec_kind)
+			elem_bits : compiler.pointer_sized = std.meta.types.size_bits(elem)
+			signed : machine.u1 = std.meta.numbers.is_signed(elem)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+		total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			op : compiler.pointer_sized = mizu.by_sign(signed, instructions.vector.multiply_would_overflow, instructions.vector.multiply_would_overflow_signed)
+			_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+			_ : compiler.pointer_sized = mizu.emit_opcode(op, out, l, r)
+			_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+		}
+
+		shift_left_would_overflow : (Tmask: deduced type, Tvector: deduced type, value: Tvector, shift_amount: machine.pointer_sized) -> Tmask = {
+			out : compiler.assembler.register = compiler.assembler.return_register(Tmask)
+			v : compiler.assembler.register = compiler.assembler.register_for(Tvector, value)
+			amt : compiler.assembler.register = compiler.assembler.register_for(machine.pointer_sized, shift_amount)
+			vec_kind : compiler.entity = std.meta.entity_of(Tvector)
+			elem : compiler.entity = std.meta.types.pointed_to_type(vec_kind)
+			elem_bits : compiler.pointer_sized = std.meta.types.size_bits(elem)
+			signed : machine.u1 = std.meta.numbers.is_signed(elem)
+			vec_bits : compiler.pointer_sized = std.meta.types.size_bits(vec_kind)
+		total_bytes : compiler.pointer_sized = mizu.bytes(vec_bits)
+			op : compiler.pointer_sized = mizu.by_sign(signed, instructions.vector.shift_left_would_overflow, instructions.vector.shift_left_would_overflow_signed)
+			_ : compiler.pointer_sized = mizu.set_elem_width(elem_bits)
+			_ : compiler.pointer_sized = mizu.emit_opcode(op, out, v, amt)
+			_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+		}
+
+		convert_lanes : convert_unary_t = {
+			zero : compiler.pointer_sized = 0
+			%32 : compiler.pointer_sized = 32
+			%64 : compiler.pointer_sized = 64
+			out : compiler.assembler.register = compiler.assembler.return_register(Toutput)
+			src : compiler.assembler.register = compiler.assembler.register_for(Tinput, value)
+			in_vec : compiler.entity = std.meta.entity_of(Tinput)
+			out_vec : compiler.entity = std.meta.entity_of(Toutput)
+			in_elem : compiler.entity = std.meta.types.pointed_to_type(in_vec)
+			out_elem : compiler.entity = std.meta.types.pointed_to_type(out_vec)
+			in_bits : compiler.pointer_sized = std.meta.types.size_bits(in_elem)
+			out_bits : compiler.pointer_sized = std.meta.types.size_bits(out_elem)
+			lanes : compiler.pointer_sized = std.meta.types.vector_lane_count(out_vec)
+			out_vec_bits : compiler.pointer_sized = std.meta.types.size_bits(out_vec)
+			total_bytes : compiler.pointer_sized = mizu.bytes(out_vec_bits)
+			in_flt : machine.u1 = std.meta.numbers.is_float(in_elem)
+			out_flt : machine.u1 = std.meta.numbers.is_float(out_elem)
+			same_bits : machine.u1 = std.integer.is_equal(in_bits, out_bits)
+			is32 : machine.u1 = std.integer.is_equal(in_bits, %32)
+			is64 : machine.u1 = std.integer.is_equal(in_bits, %64)
+			is32_64 : machine.u1 = std.logical_or(is32, is64)
+			diff_kind : machine.u1 = std.integer.is_not_equal(in_flt, out_flt)
+			a_ok : machine.u1 = std.logical_and(same_bits, is32_64)
+			can_native : machine.u1 = std.logical_and(a_ok, diff_kind)
+			native_blk : block = {
+				in_signed : machine.u1 = std.meta.numbers.is_signed(in_elem)
+				out_signed : machine.u1 = std.meta.numbers.is_signed(out_elem)
+				to_flt_op : compiler.pointer_sized = mizu.by_sign(in_signed, instructions.vector.convert_to_float, instructions.vector.convert_signed_to_float)
+				from_flt_op : compiler.pointer_sized = mizu.by_sign(out_signed, instructions.vector.convert_from_float, instructions.vector.convert_signed_from_float)
+				op : compiler.pointer_sized = mizu.by_sign(out_flt, from_flt_op, to_flt_op)
+				_ : compiler.pointer_sized = mizu.set_elem_width(in_bits)
+				_ : compiler.pointer_sized = mizu.emit_opcode(op, out, src, machine.x0)
+				_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+			}
+			loop_blk : block = {
+				_ : compiler.pointer_sized = mizu.mov_vreg(machine.v30, src)
+				_ : compiler.pointer_sized = mizu.set_elem_width(%64)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.splat, out, machine.x0, machine.x0)
+				_ : void = mizu_vec.convert_lane_loop(out, machine.v30, zero, lanes, in_elem, out_elem)
+			}
+			_ : void = std.if(can_native, native_blk, loop_blk)
+		}
+
+		promote_lanes : convert_unary_t = {
+			zero : compiler.pointer_sized = 0
+			%16 : compiler.pointer_sized = 16
+			%32 : compiler.pointer_sized = 32
+			%64 : compiler.pointer_sized = 64
+			out : compiler.assembler.register = compiler.assembler.return_register(Toutput)
+			src : compiler.assembler.register = compiler.assembler.register_for(Tinput, value)
+			in_vec : compiler.entity = std.meta.entity_of(Tinput)
+			out_vec : compiler.entity = std.meta.entity_of(Toutput)
+			in_elem : compiler.entity = std.meta.types.pointed_to_type(in_vec)
+			out_elem : compiler.entity = std.meta.types.pointed_to_type(out_vec)
+			in_bits : compiler.pointer_sized = std.meta.types.size_bits(in_elem)
+			out_bits : compiler.pointer_sized = std.meta.types.size_bits(out_elem)
+			lanes : compiler.pointer_sized = std.meta.types.vector_lane_count(out_vec)
+			out_vec_bits : compiler.pointer_sized = std.meta.types.size_bits(out_vec)
+			total_bytes : compiler.pointer_sized = mizu.bytes(out_vec_bits)
+			in_flt : machine.u1 = std.meta.numbers.is_float(in_elem)
+			out_flt : machine.u1 = std.meta.numbers.is_float(out_elem)
+			both_flt : machine.u1 = std.logical_and(in_flt, out_flt)
+			flt_blk : block = {
+				in_is32 : machine.u1 = std.integer.is_equal(in_bits, %32)
+				out_is64 : machine.u1 = std.integer.is_equal(out_bits, %64)
+				is_f32_to_f64 : machine.u1 = std.logical_and(in_is32, out_is64)
+				is_bf16_in : machine.u1 = std.meta.numbers.is_bfloat(in_elem)
+				p_f32_f64 : block = {
+					_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.promote_f32_to_f64, out, src, machine.x0)
+					_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+				}
+				p_half_f32 : block = {
+					p_bf16 : block = {
+						// Place each 16-bit bf16 lane into the upper 16 bits of an f32 lane, zero-filling the low 16 bits.
+						lo_idx : compiler.pointer_sized = 0x0302808001008080
+						hi_idx : compiler.pointer_sized = 0x0706808005048080
+						_ : compiler.pointer_sized = mizu.mov_vreg(machine.v30, src)
+						_ : compiler.pointer_sized = mizu.set_elem_width(%64)
+						_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.splat, machine.v31, machine.x0, machine.x0)
+						_ : compiler.pointer_sized = mizu.load_vec_words(out, lo_idx, hi_idx)
+						_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.shuffle_bytes, out, machine.v30, machine.v31)
+						_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+					}
+					p_f16 : block = {
+						_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.promote_f16_to_f32, out, src, machine.x0)
+						_ : compiler.pointer_sized = mizu.mask_active_bytes(out, total_bytes)
+					}
+					_ : void = std.if(is_bf16_in, p_bf16, p_f16)
+				}
+				_ : void = std.if(is_f32_to_f64, p_f32_f64, p_half_f32)
+			}
+			int_blk : block = {
+				_ : compiler.pointer_sized = mizu.mov_vreg(machine.v30, src)
+				_ : compiler.pointer_sized = mizu.set_elem_width(%64)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.splat, out, machine.x0, machine.x0)
+				_ : void = mizu_vec.convert_lane_loop(out, machine.v30, zero, lanes, in_elem, out_elem)
+			}
+			_ : void = std.if(both_flt, flt_blk, int_blk)
+		}
+
+		pack_lanes : convert_binary_t = {
+			zero : compiler.pointer_sized = 0
+			%16 : compiler.pointer_sized = 16
+			%32 : compiler.pointer_sized = 32
+			%64 : compiler.pointer_sized = 64
+			sixteen : compiler.pointer_sized = 16
+			out : compiler.assembler.register = compiler.assembler.return_register(Toutput)
+			lo : compiler.assembler.register = compiler.assembler.register_for(Tinput, low)
+			hi : compiler.assembler.register = compiler.assembler.register_for(Tinput, high)
+			in_vec : compiler.entity = std.meta.entity_of(Tinput)
+			out_vec : compiler.entity = std.meta.entity_of(Toutput)
+			in_elem : compiler.entity = std.meta.types.pointed_to_type(in_vec)
+			out_elem : compiler.entity = std.meta.types.pointed_to_type(out_vec)
+			in_bits : compiler.pointer_sized = std.meta.types.size_bits(in_elem)
+			out_bits : compiler.pointer_sized = std.meta.types.size_bits(out_elem)
+			in_lanes : compiler.pointer_sized = std.meta.types.vector_lane_count(in_vec)
+			in_vec_bits : compiler.pointer_sized = std.meta.types.size_bits(in_vec)
+			out_vec_bits : compiler.pointer_sized = std.meta.types.size_bits(out_vec)
+			in_bytes : compiler.pointer_sized = mizu.bytes(in_vec_bits)
+			out_bytes : compiler.pointer_sized = mizu.bytes(out_vec_bits)
+			in_flt : machine.u1 = std.meta.numbers.is_float(in_elem)
+			out_flt : machine.u1 = std.meta.numbers.is_float(out_elem)
+			both_flt : machine.u1 = std.logical_and(in_flt, out_flt)
+			in_full16 : machine.u1 = std.integer.is_equal(in_bytes, sixteen)
+			out_full16 : machine.u1 = std.integer.is_equal(out_bytes, sixteen)
+			full16 : machine.u1 = std.logical_and(in_full16, out_full16)
+			native_flt : machine.u1 = std.logical_and(both_flt, full16)
+			native_blk : block = {
+				is_f64_f32 : machine.u1 = std.integer.is_equal(out_bits, %32)
+				out_bf : machine.u1 = std.meta.numbers.is_bfloat(out_elem)
+				half_op : compiler.pointer_sized = mizu.by_sign(out_bf, instructions.vector.pack_f32_to_f16, instructions.vector.pack_f32_to_bf16)
+				op : compiler.pointer_sized = mizu.by_sign(is_f64_f32, half_op, instructions.vector.pack_f64_to_f32)
+				_ : compiler.pointer_sized = mizu.emit_opcode(op, out, lo, hi)
+			}
+			loop_blk : block = {
+				_ : compiler.pointer_sized = mizu.mov_vreg(machine.v30, lo)
+				_ : compiler.pointer_sized = mizu.mov_vreg(machine.v31, hi)
+				_ : compiler.pointer_sized = mizu.set_elem_width(%64)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.splat, out, machine.x0, machine.x0)
+				_ : void = mizu_vec.pack_half_loop(out, machine.v30, zero, in_lanes, zero, in_elem, out_elem)
+				_ : void = mizu_vec.pack_half_loop(out, machine.v31, zero, in_lanes, in_lanes, in_elem, out_elem)
+			}
+			_ : void = std.if(native_flt, native_blk, loop_blk)
+		}
+	}
+}

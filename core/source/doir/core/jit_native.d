@@ -82,7 +82,7 @@ const(doir.core.jit.NativeEngine)* nativeEngine() {
 	return &nativeX64Engine;
 }
 
-/// Returns the System V AMD64 register profile matching `abis/abi.x86_64.sysv.doir` (`xmm0..xmm12` allocatable, `xmm13..xmm14` float scratch, `r10..r11` general scratch, reserving `xmm15` for internal encoder ops).
+/// Returns the System V AMD64 register profile matching `abis/abi.x86_64.sysv.doir` (`xmm0..xmm11` allocatable, `xmm12..xmm14` float/vector scratch, `r10..r11` general scratch, reserving `xmm15` for internal encoder ops).
 ///
 /// Params:
 ///   targetIndex = Per-target component index.
@@ -93,30 +93,37 @@ const(doir.core.jit.NativeEngine)* nativeEngine() {
 /// ---
 /// const profile = nativeX64Profile(0);
 /// assert(profile.generalArgRegs.length == 6);
-/// assert(profile.floatRegs.length == 13);
+/// assert(profile.floatRegs.length == 12);
 /// ---
 doir.core.regalloc.RegisterProfile nativeX64Profile(size_t targetIndex = 0) {
 	static immutable uint[11] general = [7, 6, 2, 1, 8, 9, 3, 12, 13, 14, 15];
-	static immutable uint[13] floating = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+	static immutable uint[12] floating = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27];
 	static immutable uint[6] genArgs = [7, 6, 2, 1, 8, 9];
 	static immutable uint[8] floatArgs = [16, 17, 18, 19, 20, 21, 22, 23];
 	static immutable uint[2] genScratch = [10, 11];
-	static immutable uint[2] floatScratch = [29, 30];
+	static immutable uint[3] floatScratch = [28, 29, 30];
 
 	doir.core.regalloc.RegisterProfile profile;
 	profile.targetIndex = targetIndex;
 	profile.generalRegs = general[];
 	profile.floatRegs = floating[];
+	profile.vectorRegs = floating[];
 	profile.generalArgRegs = genArgs[];
 	profile.floatArgRegs = floatArgs[];
+	profile.vectorArgRegs = floatArgs[];
 	profile.generalScratchRegs = genScratch[];
 	profile.floatScratchRegs = floatScratch[];
+	profile.vectorScratchRegs = floatScratch[];
 	profile.generalReturnReg = 0;
 	profile.floatReturnReg = 16;
+	profile.vectorReturnReg = 16;
 	profile.spillSlotBytes = 8;
 	profile.spillAlignment = 8;
+	profile.vectorSpillSlotBytes = 16;
+	profile.vectorSpillAlignment = 16;
 	profile.callsClobberCallerSaved = true;
 	profile.unifiedArgSlots = false;
+	profile.vectorSharesFloatBank = true;
 	profile.calleeSavedMask[0] = (1UL << 3) | (1UL << 12) | (1UL << 13) | (1UL << 14) | (1UL << 15);
 	return profile;
 }
@@ -446,7 +453,7 @@ private extern(C) doir.core.host.HookResult backendBuildFold(void* host, ecrs.re
 		*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], value, doir.core.components.semantics.ComptimeKind.integer);
 		return doir.core.host.HookResult.done;
 	}
-	if (path == "assembler.register_range" || path == "assembler.unified_argument_slots" || path == "jit_backend" || fp.string.startsWith(path, "levels.")) {
+	if (path == "assembler.register_range" || path == "assembler.unified_argument_slots" || fp.string.endsWith(path, "_registers") || path == "jit_backend" || fp.string.startsWith(path, "levels.")) {
 		*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 0, doir.core.components.semantics.ComptimeKind.integer);
 		return doir.core.host.HookResult.done;
 	}
@@ -570,24 +577,24 @@ private void emitMovAbs64(ref ByteBuf buffer, ubyte reg, ulong imm) {
 }
 
 private void emitSaveXmm(ref ByteBuf buffer, size_t count) {
-	immutable bytes = ((count * 8 + 15) / 16) * 16;
+	immutable bytes = count * 16;
 	putBytes(buffer, 0x48, 0x81, 0xEC);
 	putU32(buffer, cast(uint) bytes);
 	foreach (k; 0 .. count) {
-		putB(buffer, 0xF2);
+		putB(buffer, 0xF3);
 		if (k >= 8) putB(buffer, 0x44);
-		putBytes(buffer, 0x0F, 0x11, cast(ubyte) (0x84 | ((k & 7) << 3)), 0x24);
-		putU32(buffer, cast(uint) (k * 8));
+		putBytes(buffer, 0x0F, 0x7F, cast(ubyte) (0x84 | ((k & 7) << 3)), 0x24);
+		putU32(buffer, cast(uint) (k * 16));
 	}
 }
 
 private void emitRestoreXmm(ref ByteBuf buffer, size_t count) {
-	immutable bytes = ((count * 8 + 15) / 16) * 16;
+	immutable bytes = count * 16;
 	foreach (k; 0 .. count) {
-		putB(buffer, 0xF2);
+		putB(buffer, 0xF3);
 		if (k >= 8) putB(buffer, 0x44);
-		putBytes(buffer, 0x0F, 0x10, cast(ubyte) (0x84 | ((k & 7) << 3)), 0x24);
-		putU32(buffer, cast(uint) (k * 8));
+		putBytes(buffer, 0x0F, 0x6F, cast(ubyte) (0x84 | ((k & 7) << 3)), 0x24);
+		putU32(buffer, cast(uint) (k * 16));
 	}
 	putBytes(buffer, 0x48, 0x81, 0xC4);
 	putU32(buffer, cast(uint) bytes);
@@ -634,7 +641,7 @@ private void emitInvokeStub(ref ByteBuf buffer) {
 	putBytes(buffer, 0x49, 0x89, 0xF2); // mov r10, rsi
 	putBytes(buffer, 0x48, 0x89, 0xD0); // mov rax, rdx
 	foreach (k; 0 .. 8)
-		putBytes(buffer, 0xF2, 0x0F, 0x10, cast(ubyte) (0x40 | (k << 3)), cast(ubyte) (k * 8));
+		putBytes(buffer, 0xF3, 0x0F, 0x6F, cast(ubyte) (0x40 | (k << 3)), cast(ubyte) (k * 16));
 	emitInvokeStackArgs(buffer);
 
 	putBytes(buffer, 0x49, 0x8B, 0x7A, 0x00); // mov rdi, [r10+0]
@@ -647,7 +654,7 @@ private void emitInvokeStub(ref ByteBuf buffer) {
 	putBytes(buffer, 0x41, 0xFF, 0xD3); // call r11
 
 	putBytes(buffer, 0x4C, 0x8B, 0x55, 0x10); // mov r10, [rbp+16]
-	putBytes(buffer, 0xF2, 0x41, 0x0F, 0x11, 0x02); // movsd [r10], xmm0
+	putBytes(buffer, 0xF3, 0x41, 0x0F, 0x7F, 0x02); // movdqu [r10], xmm0
 	putBytes(buffer, 0x4C, 0x8B, 0x55, 0x18); // mov r10, [rbp+24]
 	putBytes(buffer, 0x41, 0xC6, 0x02, 0x00); // mov byte ptr [r10], 0
 	putBytes(buffer, 0x48, 0x8D, 0x65, 0xD8); // lea rsp, [rbp - 40]
@@ -676,15 +683,15 @@ private void emitUnwindStub(ref ByteBuf buffer) {
 private void emitCtDispatchStub(ref ByteBuf buffer, ulong runtimeAddr, ulong handlerAddr) {
 	putBytes(buffer, 0x55, 0x48, 0x89, 0xE5); // push rbp; mov rbp, rsp
 	putBytes(buffer, 0x57, 0x56, 0x52, 0x51, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53); // push rdi..r11
-	emitSaveXmm(buffer, 13);
+	emitSaveXmm(buffer, 15);
 	putBytes(buffer, 0x48, 0x8D, 0x75, 0x10); // lea rsi, [rbp+16]
 	putBytes(buffer, 0x48, 0x83, 0xE4, 0xF0); // and rsp, -16
 	emitMovAbs64(buffer, 7, runtimeAddr);
 	emitMovAbs64(buffer, 0, handlerAddr);
 	putBytes(buffer, 0xFF, 0xD0); // call rax
-	putBytes(buffer, 0x48, 0x8D, 0xA5); // lea rsp, [rbp - 176]
-	putU32(buffer, cast(uint) (-176));
-	emitRestoreXmm(buffer, 13);
+	putBytes(buffer, 0x48, 0x8D, 0xA5); // lea rsp, [rbp - 304]
+	putU32(buffer, cast(uint) (-304));
+	emitRestoreXmm(buffer, 15);
 	putBytes(buffer, 0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x59, 0x5A, 0x5E, 0x5F);
 	putBytes(buffer, 0x5D, 0xC3); // pop rbp; ret
 }
@@ -693,14 +700,14 @@ private void emitVoidPreserveStub(ref ByteBuf buffer, ulong runtimeAddr, ulong h
 	putBytes(buffer, 0x55, 0x48, 0x89, 0xE5); // push rbp; mov rbp, rsp
 	putB(buffer, 0x50); // push rax
 	putBytes(buffer, 0x57, 0x56, 0x52, 0x51, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53);
-	emitSaveXmm(buffer, 13);
+	emitSaveXmm(buffer, 15);
 	putBytes(buffer, 0x48, 0x83, 0xE4, 0xF0); // and rsp, -16
 	emitMovAbs64(buffer, 7, runtimeAddr);
 	emitMovAbs64(buffer, 0, handlerAddr);
 	putBytes(buffer, 0xFF, 0xD0);
-	putBytes(buffer, 0x48, 0x8D, 0xA5); // lea rsp, [rbp - 184]
-	putU32(buffer, cast(uint) (-184));
-	emitRestoreXmm(buffer, 13);
+	putBytes(buffer, 0x48, 0x8D, 0xA5); // lea rsp, [rbp - 312]
+	putU32(buffer, cast(uint) (-312));
+	emitRestoreXmm(buffer, 15);
 	putBytes(buffer, 0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x59, 0x5A, 0x5E, 0x5F);
 	putBytes(buffer, 0x58, 0x5D, 0xC3); // pop rax; pop rbp; ret
 }
@@ -716,14 +723,14 @@ private void emitPollStub(ref ByteBuf buffer, ulong runtimeAddr, ulong counterAd
 	putU32(buffer, 1024);
 	putBytes(buffer, 0x55, 0x48, 0x89, 0xE5); // push rbp; mov rbp, rsp
 	putBytes(buffer, 0x57, 0x56, 0x52, 0x51, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53);
-	emitSaveXmm(buffer, 13);
+	emitSaveXmm(buffer, 15);
 	putBytes(buffer, 0x48, 0x83, 0xE4, 0xF0); // and rsp, -16
 	emitMovAbs64(buffer, 7, runtimeAddr);
 	emitMovAbs64(buffer, 0, handlerAddr);
 	putBytes(buffer, 0xFF, 0xD0);
-	putBytes(buffer, 0x48, 0x8D, 0xA5); // lea rsp, [rbp - 176]
-	putU32(buffer, cast(uint) (-176));
-	emitRestoreXmm(buffer, 13);
+	putBytes(buffer, 0x48, 0x8D, 0xA5); // lea rsp, [rbp - 304]
+	putU32(buffer, cast(uint) (-304));
+	emitRestoreXmm(buffer, 15);
 	putBytes(buffer, 0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x59, 0x5A, 0x5E, 0x5F);
 	putB(buffer, 0x5D); // pop rbp
 	patchU32At(buffer, donePatch, cast(uint) (buffer.pos - (donePatch + 4)));
@@ -740,7 +747,8 @@ private void emitLazyHelperStub(ref ByteBuf buffer, ulong runtimeAddr, ulong com
 	emitMovAbs64(buffer, 0, compilerAddr);
 	putBytes(buffer, 0xFF, 0xD0); // call rax
 	putBytes(buffer, 0x49, 0x89, 0xC3); // mov r11, rax
-	putBytes(buffer, 0x48, 0x8D, 0x65, 0x90); // lea rsp, [rbp - 112]
+	putBytes(buffer, 0x48, 0x8D, 0xA5); // lea rsp, [rbp - 176]
+	putU32(buffer, cast(uint) (-176));
 	emitRestoreXmm(buffer, 8);
 	putBytes(buffer, 0x41, 0x59, 0x41, 0x58, 0x59, 0x5A, 0x5E, 0x5F);
 	putB(buffer, 0x5D); // pop rbp
@@ -749,25 +757,30 @@ private void emitLazyHelperStub(ref ByteBuf buffer, ulong runtimeAddr, ulong com
 
 private void emitGuardedEntryHelper(ref ByteBuf buffer, ulong runtimeAddr, ulong handlerAddr) {
 	putBytes(buffer, 0x55, 0x48, 0x89, 0xE5); // push rbp; mov rbp, rsp
-	putBytes(buffer, 0x48, 0x81, 0xEC); // sub rsp, 128 (stays 16-byte aligned)
-	putU32(buffer, 128);
+	putBytes(buffer, 0x48, 0x81, 0xEC); // sub rsp, 208 (stays 16-byte aligned)
+	putU32(buffer, 208);
 	putBytes(buffer, 0x48, 0x89, 0x7D, 0xD0); // mov [rbp-48], rdi
 	putBytes(buffer, 0x48, 0x89, 0x75, 0xD8); // mov [rbp-40], rsi
 	putBytes(buffer, 0x48, 0x89, 0x55, 0xE0); // mov [rbp-32], rdx
 	putBytes(buffer, 0x48, 0x89, 0x4D, 0xE8); // mov [rbp-24], rcx
 	putBytes(buffer, 0x4C, 0x89, 0x45, 0xF0); // mov [rbp-16], r8
 	putBytes(buffer, 0x4C, 0x89, 0x4D, 0xF8); // mov [rbp-8], r9
-	foreach (k; 0 .. 8)
-		putBytes(buffer, 0xF2, 0x0F, 0x11, cast(ubyte) (0x45 | (k << 3)), cast(ubyte) (-112 + k * 8));
+	foreach (k; 0 .. 8) {
+		putBytes(buffer, 0xF3, 0x0F, 0x7F, cast(ubyte) (0x85 | (k << 3)));
+		putU32(buffer, cast(uint) (-176 + cast(int) (k * 16)));
+	}
 	emitMovAbs64(buffer, 7, runtimeAddr); // rdi = runtime
 	putBytes(buffer, 0x4C, 0x89, 0xDE); // mov rsi, r11 (slot)
 	putBytes(buffer, 0x48, 0x8D, 0x55, 0xD0); // lea rdx, [rbp-48] (gprArgs)
-	putBytes(buffer, 0x48, 0x8D, 0x4D, 0x90); // lea rcx, [rbp-112] (xmmArgs)
+	putBytes(buffer, 0x48, 0x8D, 0x8D); // lea rcx, [rbp-176] (xmmArgs)
+	putU32(buffer, cast(uint) (-176));
 	putBytes(buffer, 0x4C, 0x8D, 0x45, 0x10); // lea r8, [rbp+16] (callerStackArgs)
-	putBytes(buffer, 0x4C, 0x8D, 0x4D, 0x88); // lea r9, [rbp-120] (&outXmm0)
+	putBytes(buffer, 0x4C, 0x8D, 0x8D); // lea r9, [rbp-192] (&outXmm0)
+	putU32(buffer, cast(uint) (-192));
 	emitMovAbs64(buffer, 0, handlerAddr); // rax = &doirNativeGuardedCall
 	putBytes(buffer, 0xFF, 0xD0); // call rax
-	putBytes(buffer, 0xF2, 0x0F, 0x10, 0x45, 0x88); // movsd xmm0, [rbp-120]
+	putBytes(buffer, 0xF3, 0x0F, 0x6F, 0x85); // movdqu xmm0, [rbp-192]
+	putU32(buffer, cast(uint) (-192));
 	putBytes(buffer, 0xC9, 0xC3); // leave; ret
 }
 
@@ -872,6 +885,7 @@ private struct TypeMeta {
 	ulong width = 64;
 	bool signed = false;
 	bool isFloat = false;
+	bool isVector = false;
 }
 
 private struct NativeSlot {
@@ -950,17 +964,22 @@ private ulong signExtendBits(ulong bits, ulong width) {
 }
 
 private ulong normalizeForX64(ulong bits, ulong width, bool signed, bool isFloat) {
-	if (isFloat) return bits;
+	if (isFloat) {
+		if (width != 0 && width < 64) return maskBits(bits, width);
+		return bits;
+	}
 	return signed ? signExtendBits(bits, width) : maskBits(bits, width);
 }
 
 private TypeMeta typeMetaOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity) {
-	if (typeEntity == ecrs.registry.invalidEntity) return TypeMeta(64, false, false);
+	if (typeEntity == ecrs.registry.invalidEntity) return TypeMeta(64, false, false, false);
 	immutable resolved = doir.core.types.demandThrough(evaluation, typeEntity);
+	if (doir.core.regalloc.registerClassOf(evaluation, resolved) == doir.core.regalloc.RegisterClass.vector)
+		return TypeMeta(128, false, false, true);
 	if (doir.core.types.shapeOf(*evaluation.store, resolved) != doir.core.types.Shape.base)
-		return TypeMeta(64, false, false);
+		return TypeMeta(64, false, false, false);
 	immutable number = doir.core.regalloc.numberOf(evaluation, resolved);
-	return TypeMeta(number.width == 0 ? 64 : number.width, number.signed, number.float_);
+	return TypeMeta(number.width == 0 ? 64 : number.width, number.signed, number.float_, false);
 }
 
 
@@ -1027,7 +1046,41 @@ private extern(C) ulong doirCtDispatch(NativeJitRuntime* runtime, const(ulong)* 
 	if (fnId == 13 || fnId == 14 || fnId == 19 || fnId == 20 || fnId == 21)
 		return dispatchMathOp(runtime, fnId, a0, a1, a2, a3, a4);
 	if (fnId >= 15 && fnId <= 17) return dispatchHookOp(runtime, fnId, a0, a1, a2);
+	if (fnId == 22) return dispatchVectorMemOp(runtime, a0, a1, a2, a3, a4);
 	raiseTrap(runtime, doir.core.jit.TrapCode.invalidCall, "native JIT encountered unknown comptime dispatch id");
+	return 0;
+}
+
+private ulong dispatchVectorMemOp(NativeJitRuntime* runtime, ulong mode, ulong baseAddress, ulong byteWidth, ulong bufPtr, ulong byteOff) @trusted {
+	auto mem = runtime.comptime.comptimeMemory;
+	if (mem is null) {
+		raiseTrap(runtime, doir.core.jit.TrapCode.memoryFault, "MEM-Comptime: checked vector memory operation requires ComptimeMemory");
+		return 0;
+	}
+	doir.core.std.memory.resetFault(*mem);
+	immutable bytes = byteWidth == 0 ? 1 : cast(size_t) byteWidth;
+	if (mode == 0 || mode == 1) {
+		const ubyte* top = doir.core.std.memory.stackTop(*mem);
+		if (top is null) {
+			trapFromMemory(runtime, "MEM-Stack: vector stack load or store on empty stack");
+			return 0;
+		}
+		ubyte* address = cast(ubyte*) top + cast(size_t) baseAddress + cast(size_t) byteOff;
+		if (mode == 0) {
+			if (!doir.core.std.memory.checkedLoad(*mem, address, cast(ubyte*) cast(size_t) bufPtr, bytes))
+				trapFromMemory(runtime, "MEM-Stack: checked vector stack.load fault");
+		} else if (!doir.core.std.memory.checkedStore(*mem, address, cast(const(ubyte)*) cast(size_t) bufPtr, bytes)) {
+			trapFromMemory(runtime, "MEM-Stack: checked vector stack.store fault");
+		}
+		return 0;
+	}
+	ubyte* address = cast(ubyte*) cast(size_t) baseAddress + cast(size_t) byteOff;
+	if (mode == 2) {
+		if (!doir.core.std.memory.checkedLoad(*mem, address, cast(ubyte*) cast(size_t) bufPtr, bytes))
+			trapFromMemory(runtime, "MEM-Access: checked vector pointers.load fault");
+	} else if (!doir.core.std.memory.checkedStore(*mem, address, cast(const(ubyte)*) cast(size_t) bufPtr, bytes)) {
+		trapFromMemory(runtime, "MEM-Access: checked vector pointers.store fault");
+	}
 	return 0;
 }
 
@@ -1173,10 +1226,11 @@ private ulong dispatchMathOp(NativeJitRuntime* runtime, ulong fnId, ulong a0, ul
 	}
 	if (fnId == 13) {
 		immutable isFloat = a0 >= 5 && a0 <= 7;
-		immutable number = doir.core.primitives.Number(a1, a2 != 0, isFloat);
+		immutable isBfloat = isFloat && (a2 & 2) != 0;
+		immutable number = doir.core.primitives.Number(a1, isFloat ? true : (a2 != 0), isFloat, isBfloat);
 		immutable operation = checkedMathOperation(a0);
-		immutable left = isFloat ? a3 : maskBits(a3, a1);
-		immutable right = isFloat ? a4 : maskBits(a4, a1);
+		immutable left = maskBits(a3, a1);
+		immutable right = maskBits(a4, a1);
 		immutable ans = doir.core.primitives.evaluate(operation, number, left, right);
 		if (ans.status == doir.core.primitives.Status.undefined)
 			raiseTrap(runtime, doir.core.jit.TrapCode.undefinedOperation, "UB: undefined comptime integer division, remainder, or shift");
@@ -1196,8 +1250,8 @@ private ulong dispatchMathOp(NativeJitRuntime* runtime, ulong fnId, ulong a0, ul
 	}
 	ulong outBits;
 	outBits = 0;
-	immutable inBits = (a1 & 2) != 0 ? a4 : maskBits(a4, a0);
-	if (doir.core.std.numbers.doirCoreConvert(a0, cast(ubyte) a1, a2, cast(ubyte) a3, inBits, &outBits) == 0)
+	immutable inBits = maskBits(a4, a0);
+	if (doir.core.std.numbers.doirCoreConvert(a0, cast(ubyte) a1, a2, cast(ubyte) a3, inBits, &outBits) != doir.core.primitives.Status.defined)
 		raiseTrap(runtime, doir.core.jit.TrapCode.undefinedOperation, "N-FloatConvert: unsupported comptime numeric conversion");
 	return normalizeForX64(outBits, a2, (a3 & 1) != 0, (a3 & 2) != 0);
 }
@@ -1280,7 +1334,10 @@ private ulong dispatchNativeExternalHook(NativeJitRuntime* runtime, ref const Na
 }
 
 private extern(C) ulong doirNativeGuardedCall(NativeJitRuntime* runtime, size_t slot, const(ulong)* gprArgs, const(ulong)* xmmArgs, const(ulong)* callerStackArgs, ulong* outXmm0) @trusted {
-	if (outXmm0 !is null) *outXmm0 = 0;
+	if (outXmm0 !is null) {
+		outXmm0[0] = 0;
+		outXmm0[1] = 0;
+	}
 	if (runtime is null || slot >= fp.dynarray.size(runtime.slots)) return 0;
 	if (!runtime.slots[slot].compiled && !doir.core.jit.compileLazySlot(runtime.host, slot))
 		return 0;
@@ -1290,7 +1347,10 @@ private extern(C) ulong doirNativeGuardedCall(NativeJitRuntime* runtime, size_t 
 	const refSlot = &runtime.slots[slot];
 	size_t genIdx = 0, xmmIdx = 0, stackCount = 0;
 	foreach (i; 0 .. refSlot.paramCount) {
-		if (refSlot.paramMeta[i].isFloat) {
+		if (refSlot.paramMeta[i].isVector) {
+			if (xmmIdx < 8) ++xmmIdx;
+			else stackCount += 2;
+		} else if (refSlot.paramMeta[i].isFloat && refSlot.paramMeta[i].width >= 32) {
 			if (xmmIdx < 8) ++xmmIdx;
 			else ++stackCount;
 		} else {
@@ -1324,14 +1384,20 @@ private extern(C) ulong doirNativeGuardedCall(NativeJitRuntime* runtime, size_t 
 		}
 	}
 
-	ulong fltResult = 0;
+	ulong[2] fltResult = 0;
 	ubyte trapped = 0;
-	immutable gprResult = runtime.slab.invoke(entry, gprArgs, xmmArgs, callerStackArgs, stackCount, &frame, &fltResult, &trapped);
+	immutable gprResult = runtime.slab.invoke(entry, gprArgs, xmmArgs, callerStackArgs, stackCount, &frame, fltResult.ptr, &trapped);
 	if (trapped != 0 || runtime.failed || runtime.hookPending) {
-		if (outXmm0 !is null) *outXmm0 = 0;
+		if (outXmm0 !is null) {
+			outXmm0[0] = 0;
+			outXmm0[1] = 0;
+		}
 		return 0;
 	}
-	if (outXmm0 !is null) *outXmm0 = fltResult;
+	if (outXmm0 !is null) {
+		outXmm0[0] = fltResult[0];
+		outXmm0[1] = fltResult[1];
+	}
 	return gprResult;
 }
 
@@ -1810,17 +1876,22 @@ private bool nativeCallSlot(void* raw, size_t slot, const(ulong)[] arguments, co
 	if (entry is null) return false;
 
 	ulong[6] gprArgs = 0;
-	ulong[8] xmmArgs = 0;
+	ulong[16] xmmArgs = 0;
 	ulong[doir.core.lowering.maxArguments] stackArgs = 0;
 	size_t genIdx = 0, xmmIdx = 0, stackCount = 0;
 	const refSlot = &runtime.slots[slot];
 	foreach (i, value; arguments) {
-		immutable meta = i < refSlot.paramCount ? refSlot.paramMeta[i] : TypeMeta(64, false, false);
-		immutable isFlt = (i < argumentClasses.length && argumentClasses[i] == doir.core.regalloc.RegisterClass.floating) || meta.isFloat;
-		immutable norm = normalizeForX64(value, meta.width, meta.signed, isFlt);
+		immutable meta = i < refSlot.paramCount ? refSlot.paramMeta[i] : TypeMeta(64, false, false, false);
+		immutable isFlt = (i < argumentClasses.length && argumentClasses[i] == doir.core.regalloc.RegisterClass.floating)
+			|| (meta.isFloat && meta.width >= 32);
+		immutable norm = normalizeForX64(value, meta.width, meta.signed, meta.isFloat);
 		if (isFlt) {
-			if (xmmIdx < 8) xmmArgs[xmmIdx++] = norm;
-			else if (stackCount < stackArgs.length) stackArgs[stackCount++] = norm;
+			if (xmmIdx < 8) {
+				xmmArgs[xmmIdx * 2] = norm;
+				++xmmIdx;
+			} else if (stackCount < stackArgs.length) {
+				stackArgs[stackCount++] = norm;
+			}
 		} else {
 			if (genIdx < 6) gprArgs[genIdx++] = norm;
 			else if (stackCount < stackArgs.length) stackArgs[stackCount++] = norm;
@@ -1852,16 +1923,16 @@ private bool nativeCallSlot(void* raw, size_t slot, const(ulong)[] arguments, co
 		}
 	}
 
-	ulong fltResult;
-	fltResult = 0;
+	immutable returnMeta = refSlot.returnMeta;
+	ulong[2] fltResult = 0;
 	ubyte trapped;
 	trapped = 0;
-	immutable gprResult = runtime.slab.invoke(entry, gprArgs.ptr, xmmArgs.ptr, stackArgs.ptr, stackCount, &frame, &fltResult, &trapped);
+	immutable gprResult = runtime.slab.invoke(entry, gprArgs.ptr, xmmArgs.ptr, stackArgs.ptr, stackCount, &frame, fltResult.ptr, &trapped);
 	if (trapped != 0 || runtime.failed || runtime.hookPending) return false;
-	if (returnClass == doir.core.regalloc.RegisterClass.floating || refSlot.returnMeta.isFloat)
-		result = fltResult;
+	if (returnClass == doir.core.regalloc.RegisterClass.floating || (returnMeta.isFloat && returnMeta.width >= 32))
+		result = fltResult[0];
 	else
-		result = maskBits(gprResult, refSlot.returnMeta.width);
+		result = maskBits(gprResult, returnMeta.width);
 	return true;
 }
 

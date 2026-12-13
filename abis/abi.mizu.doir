@@ -1,14 +1,18 @@
 // Mizu VM calling convention (`roadmap.md` Phase 14, `T-Sig`, `REG-Phys`).
 // Pairs with `architectures/architecture.mizu.doir`, an operating system (`os.freestanding.doir`), and `formats/format.mizu.doir`.
-// Supplies register classes (`t0..t15` caller-saved, `a0..a7` arguments, `a8..a233` callee-saved, `t17..t19` scratch) and Mizu's frame, spill, call, and return hooks.
+// Supplies register classes (`t0..t14` caller-saved, `a0..a7` arguments, `a8..a233` callee-saved, `t17..t19` scratch; `v0..v15` vector caller-saved, `v0..v7` vector arguments, `v16..v26` vector callee-saved, `v27..v29` vector scratch) and Mizu's frame, spill, call, and return hooks.
 
 // Mizu register classes merged into `machine` (`R-Merge`, `REG-Phys`).
-// `x0`, `t16`, and `ra` are reserved; `t17` through `t19` are spill scratch registers.
+// `x0`, `t15..t16`, `ra`, and `v30..v31` are reserved; `t17..t19` and `v27..v29` are spill scratch registers.
 export machine : namespace = {
-	_ : compiler.assembler.register = compiler.assembler.caller_saved_registers(t0, t15)
+	_ : compiler.assembler.register = compiler.assembler.caller_saved_registers(t0, t14)
 	_ : compiler.assembler.register = compiler.assembler.scratch_registers(t17, t19)
 	_ : compiler.assembler.register = compiler.assembler.argument_registers(a0, a7)
 	_ : compiler.assembler.register = compiler.assembler.callee_saved_registers(a8, a233)
+	_ : compiler.assembler.register = compiler.assembler.vector_caller_saved_registers(v0, v15)
+	_ : compiler.assembler.register = compiler.assembler.vector_argument_registers(v0, v7)
+	_ : compiler.assembler.register = compiler.assembler.vector_callee_saved_registers(v16, v26)
+	_ : compiler.assembler.register = compiler.assembler.vector_scratch_registers(v27, v29)
 
 	// Closes the register classes; the return and yield registers are named per type, not per class.
 	_ : compiler.assembler.register = compiler.assembler.begin_register_allocation()
@@ -19,18 +23,53 @@ export compiler_impl : namespace = {
 	// `function` is a declaration handle, not a value: a call site cannot name a label buried in the callee's body (`R-Unqual` walks outward only), so lowering hands over the function itself.
 	frame_t : type = (function: compiler.entity)
 	_ : type = compiler.never_comptime(frame_t)
+
+	// Sums stack bytes needed for saved callee-saved registers (8 bytes per scalar, 16 bytes per vector).
+	saved_bytes_loop_t : type = (function: compiler.entity, i: compiler.pointer_sized, count: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(saved_bytes_loop_t)
+	saved_bytes_loop : saved_bytes_loop_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		eight : compiler.pointer_sized = 8
+		sixteen : compiler.pointer_sized = 16
+		more : machine.u1 = std.integer.is_less(i, count)
+		step : block = {
+			reg : compiler.assembler.register = compiler.assembler.callee_saved_at(function, i)
+			is_vec : machine.u1 = mizu.is_vreg(reg)
+			reg_bytes : compiler.pointer_sized = mizu.by_sign(is_vec, eight, sixteen)
+			next : compiler.pointer_sized = std.integer.add(i, one)
+			rest : compiler.pointer_sized = saved_bytes_loop(function, next, count)
+			total : compiler.pointer_sized = std.integer.add(reg_bytes, rest)
+			_ : _ = std.block_result(total)
+		}
+		done : block = {
+			_ : _ = std.block_result(zero)
+		}
+		out : compiler.pointer_sized = std.if(more, step, done)
+		_ : _ = std.return(out)
+	}
+
 	callee_saved_loop_t : type = (function: compiler.entity, i: compiler.pointer_sized, count: compiler.pointer_sized, offset: compiler.pointer_sized)
 	_ : type = compiler.never_comptime(callee_saved_loop_t)
 	save_callee_saved : callee_saved_loop_t = {
 		more : machine.u1 = std.integer.is_less(i, count)
 		save_one : block = {
 			reg : compiler.assembler.register = compiler.assembler.callee_saved_at(function, i)
-			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, offset)
-			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, reg, machine.t16)
+			is_vec : machine.u1 = mizu.is_vreg(reg)
 			one : compiler.pointer_sized = 1
 			eight : compiler.pointer_sized = 8
+			sixteen : compiler.pointer_sized = 16
+			step_bytes : compiler.pointer_sized = mizu.by_sign(is_vec, eight, sixteen)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, offset)
+			save_vec : block = {
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.stack_store, machine.x0, reg, machine.t16)
+			}
+			save_gpr : block = {
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, reg, machine.t16)
+			}
+			_ : void = std.if(is_vec, save_vec, save_gpr)
 			next_i : compiler.pointer_sized = std.integer.add(i, one)
-			next_offset : compiler.pointer_sized = std.integer.add(offset, eight)
+			next_offset : compiler.pointer_sized = std.integer.add(offset, step_bytes)
 			_ : void = save_callee_saved(function, next_i, count, next_offset)
 		}
 		done : block = {}
@@ -40,12 +79,21 @@ export compiler_impl : namespace = {
 		more : machine.u1 = std.integer.is_less(i, count)
 		restore_one : block = {
 			reg : compiler.assembler.register = compiler.assembler.callee_saved_at(function, i)
-			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, offset)
-			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, reg, machine.t16, machine.x0)
+			is_vec : machine.u1 = mizu.is_vreg(reg)
 			one : compiler.pointer_sized = 1
 			eight : compiler.pointer_sized = 8
+			sixteen : compiler.pointer_sized = 16
+			step_bytes : compiler.pointer_sized = mizu.by_sign(is_vec, eight, sixteen)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, offset)
+			rest_vec : block = {
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.stack_load, reg, machine.t16, machine.x0)
+			}
+			rest_gpr : block = {
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, reg, machine.t16, machine.x0)
+			}
+			_ : void = std.if(is_vec, rest_vec, rest_gpr)
 			next_i : compiler.pointer_sized = std.integer.add(i, one)
-			next_offset : compiler.pointer_sized = std.integer.add(offset, eight)
+			next_offset : compiler.pointer_sized = std.integer.add(offset, step_bytes)
 			_ : void = restore_callee_saved(function, next_i, count, next_offset)
 		}
 		done : block = {}
@@ -54,27 +102,27 @@ export compiler_impl : namespace = {
 
 	// Frame setup below `function`'s entry label: pushes the local frame, return address, and used callee-saved registers onto Mizu's stack.
 	prologue : frame_t = {
+		zero : compiler.pointer_sized = 0
 		frame : compiler.pointer_sized = compiler.assembler.frame_size(function)
 		count : compiler.pointer_sized = compiler.assembler.callee_saved_count(function)
 		eight : compiler.pointer_sized = 8
-		saved_bytes : compiler.pointer_sized = std.integer.multiply(count, eight)
+		saved_bytes : compiler.pointer_sized = saved_bytes_loop(function, zero, count)
 		ra_end : compiler.pointer_sized = std.integer.add(frame, eight)
 		total : compiler.pointer_sized = std.integer.add(ra_end, saved_bytes)
 		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.stack_push_immediate, machine.x0, total)
 		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, frame)
 		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, machine.ra, machine.t16)
-		zero : compiler.pointer_sized = 0
 		_ : void = save_callee_saved(function, zero, count, ra_end)
 	}
 	// Teardown: restores callee-saved registers and the return address from Mizu's stack, pops the frame, and jumps back.
 	epilogue : frame_t = {
+		zero : compiler.pointer_sized = 0
 		frame : compiler.pointer_sized = compiler.assembler.frame_size(function)
 		count : compiler.pointer_sized = compiler.assembler.callee_saved_count(function)
 		eight : compiler.pointer_sized = 8
-		saved_bytes : compiler.pointer_sized = std.integer.multiply(count, eight)
+		saved_bytes : compiler.pointer_sized = saved_bytes_loop(function, zero, count)
 		ra_end : compiler.pointer_sized = std.integer.add(frame, eight)
 		total : compiler.pointer_sized = std.integer.add(ra_end, saved_bytes)
-		zero : compiler.pointer_sized = 0
 		_ : void = restore_callee_saved(function, zero, count, ra_end)
 		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, frame)
 		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, machine.ra, machine.t16, machine.x0)
@@ -82,59 +130,105 @@ export compiler_impl : namespace = {
 		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.x0, machine.ra, machine.x0)
 	}
 
-	// Moves a spilled 64-bit register slot between Mizu's stack frame and scratch register `reg` (`REG-Phys`).
+	// Moves a spilled 64-bit scalar or 128-bit vector register slot between Mizu's stack frame and scratch register `reg` (`REG-Phys`).
 	spill_t : type = (T: type, reg: compiler.assembler.register, offset: compiler.pointer_sized)
 	_ : type = compiler.never_comptime(spill_t)
 	load_spill : spill_t = {
+		is_vec : machine.u1 = mizu.is_vreg(reg)
 		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, offset)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, reg, machine.t16, machine.x0)
+		load_vec : block = {
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.stack_load, reg, machine.t16, machine.x0)
+		}
+		load_gpr : block = {
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, reg, machine.t16, machine.x0)
+		}
+		_ : void = std.if(is_vec, load_vec, load_gpr)
 	}
 	store_spill : spill_t = {
+		is_vec : machine.u1 = mizu.is_vreg(reg)
 		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, offset)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, reg, machine.t16)
+		store_vec : block = {
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.stack_store, machine.x0, reg, machine.t16)
+		}
+		store_gpr : block = {
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, reg, machine.t16)
+		}
+		_ : void = std.if(is_vec, store_vec, store_gpr)
 	}
 
-	// One move per argument, into the register its position names.
-	// Recursive, since each argument lands in a different register: `i` is the slot as much as the index.
-	pass_arguments_t : type = (call: compiler.entity, i: machine.pointer_sized)
-	_ : type = compiler.never_comptime(pass_arguments_t)
-	pass_arguments : pass_arguments_t = {
+	// Marshals scalar arguments into `a0..a7` and vector arguments into `v0..v7` via separate bank indices.
+	pass_args_banked_t : type = (call: compiler.entity, i: machine.pointer_sized, gen_seen: machine.pointer_sized, vec_seen: machine.pointer_sized)
+	_ : type = compiler.never_comptime(pass_args_banked_t)
+	pass_args_banked : pass_args_banked_t = {
 		count : compiler.pointer_sized = compiler.argument_count(call)
 		more : machine.u1 = std.integer.is_less(i, count)
 		pass_one : block = {
+			one : compiler.pointer_sized = 1
 			argument : compiler.entity = compiler.argument(call, i)
 			from : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, argument)
-			first : machine.pointer_sized = 22	// a0
-			slot : machine.pointer_sized = std.integer.add(first, i)
-			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, slot, from, machine.x0)
-			one : machine.pointer_sized = 1
-			next : machine.pointer_sized = std.integer.add(i, one)
-			_ : void = pass_arguments(call, next)
+			is_vec : machine.u1 = mizu.is_vreg(from)
+			next_i : compiler.pointer_sized = std.integer.add(i, one)
+			pass_vec : block = {
+				first_v : machine.pointer_sized = 256	// v0
+				slot_v : machine.pointer_sized = std.integer.add(first_v, vec_seen)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.bitwise_or, slot_v, from, from)
+				next_vec : compiler.pointer_sized = std.integer.add(vec_seen, one)
+				_ : void = pass_args_banked(call, next_i, gen_seen, next_vec)
+			}
+			pass_gpr : block = {
+				first_a : machine.pointer_sized = 22	// a0
+				slot_a : machine.pointer_sized = std.integer.add(first_a, gen_seen)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, slot_a, from, machine.x0)
+				next_gen : compiler.pointer_sized = std.integer.add(gen_seen, one)
+				_ : void = pass_args_banked(call, next_i, next_gen, vec_seen)
+			}
+			_ : void = std.if(is_vec, pass_vec, pass_gpr)
 		}
 		passed : block = {}
 		_ : void = std.if(more, pass_one, passed)
 	}
 
+	pass_arguments_t : type = (call: compiler.entity, i: machine.pointer_sized)
+	_ : type = compiler.never_comptime(pass_arguments_t)
+	pass_arguments : pass_arguments_t = {
+		zero : machine.pointer_sized = 0
+		_ : void = pass_args_banked(call, i, zero, zero)
+	}
+
 	// Passes the call's arguments, leaves the return address in the return-address register for the prologue to spill, and jumps to `function`'s entry label.
 	transfer_t : type = (function: compiler.entity, call: compiler.entity)
 	_ : type = compiler.never_comptime(transfer_t)
-	// The call's own register holds the entry's address for the jump, then the result, copied out of `a0`.
+	// Loads the entry address into reserved scalar `t15`, jumps, then copies the result from `v0` (vector) or `a0` (scalar) into `out`.
 	call : transfer_t = {
 		zero : machine.pointer_sized = 0
 		_ : void = pass_arguments(call, zero)
 		number : compiler.pointer_sized = compiler.assembler.label_number(function)
 		out : compiler.assembler.register = compiler.assembler.return_register(compiler.pointer_sized)
-		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, out, number)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.ra, out, machine.x0)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, out, machine.a0, machine.x0)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, machine.t15, number)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.ra, machine.t15, machine.x0)
+		out_vec : machine.u1 = mizu.is_vreg(out)
+		take_vec : block = {
+			_ : compiler.pointer_sized = mizu.mov_vreg(out, machine.v0)
+		}
+		take_gpr : block = {
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, out, machine.a0, machine.x0)
+		}
+		_ : void = std.if(out_vec, take_vec, take_gpr)
 	}
 
-	// Moves `value` into the return register, `a0`, and tears the frame down there: Mizu's teardown is one jump, so each exit point has its own (`WF-Term`).
+	// Moves `value` into the return register (`v0` for vectors, `a0` for scalars) and tears the frame down (`WF-Term`).
 	emit_return_t : type = (T: deduced type, value: T, function: compiler.entity)
 	_ : type = compiler.never_comptime(emit_return_t)
 	emit_return : emit_return_t = {
 		from : compiler.assembler.register = compiler.assembler.register_for(T, value)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.a0, from, machine.x0)
+		is_vec : machine.u1 = mizu.is_vreg(from)
+		ret_vec : block = {
+			_ : compiler.pointer_sized = mizu.mov_vreg(machine.v0, from)
+		}
+		ret_gpr : block = {
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.a0, from, machine.x0)
+		}
+		_ : void = std.if(is_vec, ret_vec, ret_gpr)
 		_ : void = epilogue(function)
 	}
 

@@ -60,8 +60,40 @@ def check_readelf(binary_path, expect_dynamic, required_symbols=()):
 	return problems
 
 
-def check_linux_elf(name, expected_stdout, expected_code, required_symbols):
-	"""Builds, inspects with `readelf`, and runs one Linux x86-64 dynamic ELF test program."""
+def host_cpu_flags():
+	"""Returns the set of x86 CPU feature flags reported by Linux `/proc/cpuinfo`, or empty set elsewhere."""
+	cpuinfo = pathlib.Path("/proc/cpuinfo")
+	if not cpuinfo.exists():
+		return set()
+	for line in cpuinfo.read_text(encoding="ascii", errors="ignore").splitlines():
+		if line.startswith("flags"):
+			parts = line.split(":", 1)
+			if len(parts) == 2:
+				return set(parts[1].split())
+	return set()
+
+
+def check_disasm_opcodes(binary_path, required_opcodes=(), forbidden_opcodes=()):
+	"""Runs `objdump -d` when available and verifies emitted/absent SIMD instruction mnemonics."""
+	objdump = shutil.which("objdump")
+	if objdump is None or (not required_opcodes and not forbidden_opcodes):
+		return []
+	ran = subprocess.run([objdump, "-d", str(binary_path)], capture_output=True, text=True, timeout=60)
+	if ran.returncode != 0:
+		return [f"{binary_path.name}: `objdump -d` failed (exit {ran.returncode}): {ran.stderr.strip()}"]
+	tokens = set(ran.stdout.split())
+	problems = []
+	for op in required_opcodes:
+		if op not in tokens:
+			problems.append(f"{binary_path.name}: expected extended SIMD opcode `{op}` in disassembly")
+	for op in forbidden_opcodes:
+		if op in tokens:
+			problems.append(f"{binary_path.name}: baseline SSE2 binary unexpectedly emitted `{op}`")
+	return problems
+
+
+def check_linux_elf(name, expected_stdout, expected_code, required_symbols, required_opcodes=(), forbidden_opcodes=(), required_cpu_flags=()):
+	"""Builds, inspects with `readelf`/`objdump`, and runs one Linux x86-64 dynamic ELF test program."""
 	source = NATIVE_DIR / name
 	with tempfile.TemporaryDirectory() as directory:
 		built = build_program(source, directory)
@@ -76,7 +108,11 @@ def check_linux_elf(name, expected_stdout, expected_code, required_symbols):
 		problems = check_readelf(binary, expect_dynamic=True, required_symbols=required_symbols)
 		if problems:
 			return problems
-		if can_execute_linux_x64():
+		problems = check_disasm_opcodes(binary, required_opcodes=required_opcodes, forbidden_opcodes=forbidden_opcodes)
+		if problems:
+			return problems
+		can_run = can_execute_linux_x64() and (not required_cpu_flags or set(required_cpu_flags).issubset(host_cpu_flags()))
+		if can_run:
 			os.chmod(binary, 0o755)
 			ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
 			if ran.stdout != expected_stdout:
@@ -153,6 +189,8 @@ def main():
 		("calls.doir", lambda: check_linux_elf("calls.doir", "calls ok\n", 209, ("write", "exit"))),
 		("compute.doir", lambda: check_linux_elf("compute.doir", "compute ok\n", 134, ("write", "exit"))),
 		("imports.doir", lambda: check_linux_elf("imports.doir", "imports ok\n", 190, ("write", "exit"))),
+		("simd.doir", lambda: check_linux_elf("simd.doir", "simd ok\n", 42, ("write", "exit"), forbidden_opcodes=("pshufb", "pmulld", "pcmpeqq", "vfmadd213ps", "vfmadd213pd", "vcvtph2ps", "vcvtps2ph"))),
+		("simd_features.doir", lambda: check_linux_elf("simd_features.doir", "simd features ok\n", 42, ("write", "exit"), required_opcodes=("pshufb", "pmulld", "pcmpeqq", "vfmadd213ps", "vfmadd213pd", "vcvtph2ps", "vcvtps2ph"), required_cpu_flags=("ssse3", "sse4_1", "fma", "f16c"))),
 		("freestanding_elf.doir", check_freestanding_elf),
 		("freestanding_hex/flat parity", check_hex_flat_parity),
 		("reject_linux_flat.doir", check_reject_linux_flat),

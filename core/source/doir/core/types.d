@@ -64,6 +64,7 @@ version(unittest) static import fp.testing;
 /// assert(doir.core.evaluation.stateOf(evaluation, entity, doir.core.evaluation.Question.value) != doir.core.evaluation.State.unasked);
 /// ---
 void demand(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
+	if (entity == ecrs.registry.invalidEntity) return;
 	if (doir.core.evaluation.stateOf(evaluation, entity, doir.core.evaluation.Question.value) != doir.core.evaluation.State.unasked) return;
 	// A caller that memoizes each declaration's answer evaluates it, so the writes and reads are that answer's.
 	if (evaluation.demandHook !is null && evaluation.demandHook(evaluation.hookContext, entity)) return;
@@ -114,6 +115,7 @@ ecrs.registry.EntityId through(ref const ecrs.context.Context store, ecrs.regist
 ecrs.registry.EntityId demandThrough(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity) {
 	auto store = evaluation.store;
 	foreach (hop; 0 .. doir.core.limits.maxChain) {
+		if (typeEntity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
 		demand(evaluation, typeEntity);
 		const alias_ = ecrs.context.findComponent!(doir.core.components.ast.Alias)(*store, typeEntity);
 		if (alias_ is null) return typeEntity;

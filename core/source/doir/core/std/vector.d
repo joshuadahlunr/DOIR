@@ -444,7 +444,7 @@ void evalSelectBits(const(ubyte)[] mask, const(ubyte)[] whenTrue, const(ubyte)[]
 ///   right = Right operand bytes.
 ///   output = Output byte buffer.
 ///
-/// Returns: `Status.defined`, `Status.undefined` (integer divide by zero), or `Status.unsupported`.
+/// Returns: `Status.defined` or `Status.unsupported` (integer divide is total: `x / 0 == 0` and signed `MIN / -1 == MIN`, `SIMD-Vector`).
 ///
 /// Examples:
 /// ---
@@ -462,9 +462,21 @@ void evalSelectBits(const(ubyte)[] mask, const(ubyte)[] whenTrue, const(ubyte)[]
 /// ---
 doir.core.primitives.Status evalLaneBinary(VectorBinaryOp operation, ref const VectorDescriptor descriptor, const(ubyte)[] left, const(ubyte)[] right, ubyte[] output) {
 	immutable primitiveOp = mapBinaryOp(operation);
+	immutable mask = doir.core.primitives.maskOf(descriptor.element.width);
+	immutable signMin = 1UL << (descriptor.element.width - 1);
 	foreach (lane; 0 .. descriptor.laneCount) {
 		immutable leftLane = readLaneBits(left, lane, descriptor.laneBytes);
 		immutable rightLane = readLaneBits(right, lane, descriptor.laneBytes);
+		if (operation == VectorBinaryOp.divide && !descriptor.element.float_) {
+			if ((rightLane & mask) == 0) {
+				writeLaneBits(output, lane, descriptor.laneBytes, 0);
+				continue;
+			}
+			if (descriptor.element.signed && (leftLane & mask) == signMin && (rightLane & mask) == mask) {
+				writeLaneBits(output, lane, descriptor.laneBytes, signMin);
+				continue;
+			}
+		}
 		immutable answer = doir.core.primitives.evaluate(primitiveOp, descriptor.element, leftLane, rightLane);
 		if (answer.status != doir.core.primitives.Status.defined) return answer.status;
 		writeLaneBits(output, lane, descriptor.laneBytes, answer.bits);
@@ -1363,6 +1375,49 @@ private uint float32ToBits(float value) @trusted {
 		~ "\tbits16 : std.numbers.u16 = std.reinterpret_bits(back)\n"
 		~ "\tout : std.numbers.u64 = std.numbers.widen(bits16)\n"
 		~ "\t_ : _ = std.return(out)\n"
+		~ "}\n"
+		~ "v4i32 : type = std.types.vector(std.numbers.i32, n4)\n"
+		~ "v3f32_ptr : type = compiler.pointer(v3f32)\n"
+		~ "vec_helper : (x: v4f32, y: v4f32) -> v4f32 = {\n"
+		~ "\tone_c : std.numbers.f32 = 1.0\n"
+		~ "\tone_v : v4f32 = std.vector.splat(one_c)\n"
+		~ "\tone_rt : v4f32 = std.comptime_to_runtime(one_v)\n"
+		~ "\tr : v4f32 = std.vector.fused_multiply_add(one_rt, x, y)\n"
+		~ "\t_ : _ = std.return(r)\n"
+		~ "}\n"
+		~ "runtime_simd : (seed_raw: std.numbers.u64) -> std.numbers.u64 = {\n"
+		~ "\ts32 : std.numbers.u32 = std.numbers.truncate(seed_raw)\n"
+		~ "\tsf : std.numbers.f32 = std.numbers.float_convert(s32)\n"
+		~ "\tva : v4f32 = std.vector.splat(sf)\n"
+		~ "\tthree_c : std.numbers.f32 = 3.0\n"
+		~ "\tthree_rt : std.numbers.f32 = std.comptime_to_runtime(three_c)\n"
+		~ "\tvb : v4f32 = std.vector.splat(three_rt)\n"
+		~ "\ti1_c : std.pointer_sized = 1\n"
+		~ "\ti1 : std.pointer_sized = std.comptime_to_runtime(i1_c)\n"
+		~ "\tvb1 : v4f32 = std.vector.insert_lane(vb, sf, i1)\n"
+		~ "\tfma : v4f32 = vec_helper(va, vb1)\n"
+		~ "\t// lane0 = 1 + 2*3 = 7.0, lane1 = 1 + 2*2 = 5.0\n"
+		~ "\tp_h : v8f16 = std.vector.pack_lanes(fma, vb1)\n"
+		~ "\tq_f : v4f32 = std.vector.promote_lanes(p_h)\n"
+		~ "\tlt_mask : v4u32 = std.vector.is_less(vb1, q_f)\n"
+		~ "\tbm : std.pointer_sized = std.vector.lane_bitmask(lt_mask)\n"
+		~ "\t// All 4 lanes of vb1 ([3,2,3,3]) < q_f ([7,5,7,7]) => bm == 15\n"
+		~ "\tslot : v3f32_ptr = std.stack.allocate(v3f32)\n"
+		~ "\tv3 : v3f32 = std.vector.splat(sf)\n"
+		~ "\t_ : v3f32 = std.pointers.store(slot, v3)\n"
+		~ "\tv3_back : v3f32 = std.pointers.load(slot)\n"
+		~ "\tzero_c : std.pointer_sized = 0\n"
+		~ "\tzero_rt : std.pointer_sized = std.comptime_to_runtime(zero_c)\n"
+		~ "\tl0 : std.numbers.f32 = std.vector.extract_lane(q_f, zero_rt)\n"
+		~ "\tl1 : std.numbers.f32 = std.vector.extract_lane(v3_back, i1)\n"
+		~ "\tsum_f : std.numbers.f32 = std.float.add(l0, l1)\n"
+		~ "\tsum_u : std.numbers.u64 = std.numbers.float_convert(sum_f)\n"
+		~ "\t// sum_u = 7 + 2 = 9; 9 * 100 + 15 = 915\n"
+		~ "\thundred_c : std.numbers.u64 = 100\n"
+		~ "\thundred : std.numbers.u64 = std.comptime_to_runtime(hundred_c)\n"
+		~ "\tscaled : std.numbers.u64 = std.integer.multiply(sum_u, hundred)\n"
+		~ "\tout : std.numbers.u64 = std.integer.add(scaled, bm)\n"
+		~ "\t_ : _ = std.return(out)\n"
 		~ "}\n";
 
 	assert(doir.core.capi.doir_load_source(context, "simd_comptime.doir", source.ptr, source.length) == doir.core.capi.DoirStatus.DOIR_OK, "loads f16/bf16/vector DOIR program");
@@ -1379,4 +1434,10 @@ private uint float32ToBits(float value) @trusted {
 	halfArgs[1].as.u64 = 0x4000UL; // bf16(2.0)
 	assert(doir.core.capi.doir_call(context, "runtime_half", halfArgs.ptr, 2, &outVal) == doir.core.capi.DoirStatus.DOIR_OK, "runs runtime_half in Mizu");
 	assert(outVal.as.u64 == 0x4300UL, "Mizu runtime f16 + bf16 -> f16 matches 3.5 (0x4300)");
+
+	doir.core.capi.DoirValue[1] simdArgs;
+	simdArgs[0].kind = doir.core.capi.DoirValueKind.DOIR_VAL_U64;
+	simdArgs[0].as.u64 = 2UL;
+	assert(doir.core.capi.doir_call(context, "runtime_simd", simdArgs.ptr, 1, &outVal) == doir.core.capi.DoirStatus.DOIR_OK, "runs runtime_simd in Mizu");
+	assert(outVal.as.u64 == 915UL, "Mizu runtime SIMD FMA, pack/promote, bitmask, vec3 stack load/store, and vector call match 915");
 }

@@ -21,6 +21,7 @@ static import ecrs.registry;
 static import ecrs.relation;
 static import fp.algorithms;
 static import fp.dynarray;
+static import fp.hashtable;
 static import fp.lifecycle;
 static import fp.pointer;
 static import fp.string;
@@ -96,6 +97,21 @@ package(doir.core) ulong hashSlice(const(ubyte)[] data) {
 
 // --- local string, position, and unique tables -------------------------------
 
+private struct KeyValue(KeyType, ValueType) {
+	KeyType key;
+	ValueType value;
+}
+
+private struct ByKey(KeyType, ValueType) {
+	alias Slot = KeyValue!(KeyType, ValueType);
+	alias Key = KeyType;
+
+	@nogc nothrow:
+	ref const(KeyType) keyOf(return ref const Slot slot) const { return slot.key; }
+	size_t hash(ref const KeyType key) const { return cast(size_t) (cast(ulong) key * 0x9e37_79b9_7f4a_7c15UL); }
+	bool equal(ref const KeyType first, ref const KeyType second) const { return first == second; }
+}
+
 /// Collects dense local string, position, and distinct-type-unique indices for canonical serialization.
 package(doir.core) struct LocalTables {
 	const(doir.core.strings.Strings)* hostStrings = null;
@@ -103,6 +119,9 @@ package(doir.core) struct LocalTables {
 	fp.dynarray.DynamicArray!(doir.core.strings.StringId) stringIds; /// Local index -> host StringId.
 	fp.dynarray.DynamicArray!(doir.core.positions.Position) positionIds; /// Local index -> host Position (non-root, non-end).
 	fp.dynarray.DynamicArray!size_t freshUniques; /// Local unique offset -> host fresh unique (>= firstFresh).
+	fp.hashtable.HashTable!(KeyValue!(uint, uint)) stringIndex; /// Host StringId -> local index.
+	fp.hashtable.HashTable!(KeyValue!(uint, uint)) positionIndex; /// Host Position -> local index + 1.
+	fp.hashtable.HashTable!(KeyValue!(size_t, size_t)) uniqueIndex; /// Host unique -> local unique.
 	bool failed = false;
 }
 
@@ -111,15 +130,28 @@ package(doir.core) void free(ref LocalTables tables) {
 	fp.dynarray.free(tables.stringIds);
 	fp.dynarray.free(tables.positionIds);
 	fp.dynarray.free(tables.freshUniques);
+	fp.hashtable.free(tables.stringIndex);
+	fp.hashtable.free(tables.positionIndex);
+	fp.hashtable.free(tables.uniqueIndex);
 }
 
 /// Maps a host `StringId` to a dense local `StringId` (preserving `unnamed`).
 package(doir.core) doir.core.strings.StringId mapString(ref LocalTables tables, doir.core.strings.StringId hostId) {
 	if (hostId == doir.core.strings.unnamed || hostId == doir.core.strings.refused) return hostId;
-	foreach (index, existing; fp.dynarray.slice(tables.stringIds))
-		if (existing == hostId) return doir.core.strings.StringId(cast(uint) index);
+	if (!tables.stringIndex.isNull) {
+		if (const found = fp.hashtable.find(ByKey!(uint, uint)(), tables.stringIndex, hostId.value))
+			return doir.core.strings.StringId(found.value);
+	} else {
+		tables.stringIndex = fp.hashtable.create!(KeyValue!(uint, uint))();
+		if (tables.stringIndex.isNull) {
+			tables.failed = true;
+			return doir.core.strings.unnamed;
+		}
+	}
 	immutable nextIndex = fp.dynarray.size(tables.stringIds);
-	if (nextIndex >= uint.max - 2 || !fp.dynarray.pushBack(tables.stringIds, hostId)) {
+	if (nextIndex >= uint.max - 2
+		|| !fp.dynarray.pushBack(tables.stringIds, hostId)
+		|| fp.hashtable.insert(ByKey!(uint, uint)(), tables.stringIndex, KeyValue!(uint, uint)(hostId.value, cast(uint) nextIndex)) is null) {
 		tables.failed = true;
 		return doir.core.strings.unnamed;
 	}
@@ -130,27 +162,48 @@ package(doir.core) doir.core.strings.StringId mapString(ref LocalTables tables, 
 package(doir.core) doir.core.positions.Position mapPosition(ref LocalTables tables, doir.core.positions.Position hostPos) {
 	if (hostPos == doir.core.positions.root || hostPos == doir.core.positions.end || hostPos == doir.core.positions.refused)
 		return hostPos;
-	foreach (index, existing; fp.dynarray.slice(tables.positionIds))
-		if (existing == hostPos) return doir.core.positions.Position(cast(uint) (index + 1));
+	if (!tables.positionIndex.isNull) {
+		if (const found = fp.hashtable.find(ByKey!(uint, uint)(), tables.positionIndex, hostPos.value))
+			return doir.core.positions.Position(found.value);
+	} else {
+		tables.positionIndex = fp.hashtable.create!(KeyValue!(uint, uint))();
+		if (tables.positionIndex.isNull) {
+			tables.failed = true;
+			return doir.core.positions.end;
+		}
+	}
 	immutable nextIndex = fp.dynarray.size(tables.positionIds);
-	if (nextIndex >= uint.max - 3 || !fp.dynarray.pushBack(tables.positionIds, hostPos)) {
+	immutable mappedValue = cast(uint) (nextIndex + 1);
+	if (nextIndex >= uint.max - 3
+		|| !fp.dynarray.pushBack(tables.positionIds, hostPos)
+		|| fp.hashtable.insert(ByKey!(uint, uint)(), tables.positionIndex, KeyValue!(uint, uint)(hostPos.value, mappedValue)) is null) {
 		tables.failed = true;
 		return doir.core.positions.end;
 	}
-	return doir.core.positions.Position(cast(uint) (nextIndex + 1));
+	return doir.core.positions.Position(mappedValue);
 }
 
 /// Canonicalizes a `TypeDefinition.unique` value: reserved values stay unchanged, fresh discriminators map densely from `firstFresh`.
 package(doir.core) size_t mapUnique(ref LocalTables tables, size_t hostUnique) {
 	if (hostUnique < doir.core.components.ast.ReservedUnique.firstFresh) return hostUnique;
-	foreach (index, existing; fp.dynarray.slice(tables.freshUniques))
-		if (existing == hostUnique) return doir.core.components.ast.ReservedUnique.firstFresh + index;
+	if (!tables.uniqueIndex.isNull) {
+		if (const found = fp.hashtable.find(ByKey!(size_t, size_t)(), tables.uniqueIndex, hostUnique))
+			return found.value;
+	} else {
+		tables.uniqueIndex = fp.hashtable.create!(KeyValue!(size_t, size_t))();
+		if (tables.uniqueIndex.isNull) {
+			tables.failed = true;
+			return hostUnique;
+		}
+	}
 	immutable nextIndex = fp.dynarray.size(tables.freshUniques);
-	if (!fp.dynarray.pushBack(tables.freshUniques, hostUnique)) {
+	immutable mappedUnique = doir.core.components.ast.ReservedUnique.firstFresh + nextIndex;
+	if (!fp.dynarray.pushBack(tables.freshUniques, hostUnique)
+		|| fp.hashtable.insert(ByKey!(size_t, size_t)(), tables.uniqueIndex, KeyValue!(size_t, size_t)(hostUnique, mappedUnique)) is null) {
 		tables.failed = true;
 		return hostUnique;
 	}
-	return doir.core.components.ast.ReservedUnique.firstFresh + nextIndex;
+	return mappedUnique;
 }
 
 /// Encodes `tables`'s string table and position table into `out_`.
@@ -640,26 +693,60 @@ private ecrs.registry.EntityId directChildWithName(ref const ecrs.context.Contex
 /// Maps a host `EntityId` to its staging `EntityId` (creating a stub entity in `staging` for external references).
 package(doir.core) struct StagingMap {
 	ecrs.context.Context* staging = null;
-	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) hostIds;
-	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) stagedIds;
+	fp.hashtable.HashTable!(KeyValue!(ecrs.registry.EntityId, ecrs.registry.EntityId)) hostToStaged;
+	fp.hashtable.HashTable!(KeyValue!(ecrs.registry.EntityId, ecrs.registry.EntityId)) stagedToHost;
 	bool failed = false;
 }
 
-/// Releases arrays owned by `map`.
+/// Releases hash tables owned by `map`.
 package(doir.core) void free(ref StagingMap map) {
-	fp.dynarray.free(map.hostIds);
-	fp.dynarray.free(map.stagedIds);
+	fp.hashtable.free(map.hostToStaged);
+	fp.hashtable.free(map.stagedToHost);
+}
+
+private bool ensureStagingTables(ref StagingMap map) {
+	if (map.hostToStaged.isNull) {
+		map.hostToStaged = fp.hashtable.create!(KeyValue!(ecrs.registry.EntityId, ecrs.registry.EntityId))();
+		if (map.hostToStaged.isNull) {
+			map.failed = true;
+			return false;
+		}
+	}
+	if (map.stagedToHost.isNull) {
+		map.stagedToHost = fp.hashtable.create!(KeyValue!(ecrs.registry.EntityId, ecrs.registry.EntityId))();
+		if (map.stagedToHost.isNull) {
+			map.failed = true;
+			return false;
+		}
+	}
+	return true;
+}
+
+/// Maps an additional host entity id onto an existing `stagedEntity` without overwriting its primary reverse host entry.
+package(doir.core) bool aliasHostEntity(ref StagingMap map, ecrs.registry.EntityId hostEntity, ecrs.registry.EntityId stagedEntity) {
+	if (!ensureStagingTables(map)) return false;
+	alias Entry = KeyValue!(ecrs.registry.EntityId, ecrs.registry.EntityId);
+	if (fp.hashtable.find(ByKey!(ecrs.registry.EntityId, ecrs.registry.EntityId)(), map.hostToStaged, hostEntity) !is null)
+		return true;
+	if (fp.hashtable.insert(ByKey!(ecrs.registry.EntityId, ecrs.registry.EntityId)(), map.hostToStaged, Entry(hostEntity, stagedEntity)) is null) {
+		map.failed = true;
+		return false;
+	}
+	return true;
 }
 
 /// Returns the staging entity id for `hostEntity`, creating a fresh staging entity on first sight (preserving `invalidEntity`).
 package(doir.core) ecrs.registry.EntityId stageEntity(ref StagingMap map, ecrs.registry.EntityId hostEntity) {
 	if (hostEntity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
-	foreach (index, existing; fp.dynarray.slice(map.hostIds))
-		if (existing == hostEntity) return map.stagedIds[index];
+	if (!ensureStagingTables(map)) return ecrs.registry.invalidEntity;
+	alias View = ByKey!(ecrs.registry.EntityId, ecrs.registry.EntityId);
+	alias Entry = KeyValue!(ecrs.registry.EntityId, ecrs.registry.EntityId);
+	if (const found = fp.hashtable.find(View(), map.hostToStaged, hostEntity))
+		return found.value;
 	immutable created = ecrs.context.addEntity(*map.staging);
 	if (created == ecrs.registry.invalidEntity
-		|| !fp.dynarray.pushBack(map.hostIds, hostEntity)
-		|| !fp.dynarray.pushBack(map.stagedIds, created)) {
+		|| fp.hashtable.insert(View(), map.hostToStaged, Entry(hostEntity, created)) is null
+		|| fp.hashtable.insert(View(), map.stagedToHost, Entry(created, hostEntity)) is null) {
 		map.failed = true;
 		return ecrs.registry.invalidEntity;
 	}
@@ -668,9 +755,9 @@ package(doir.core) ecrs.registry.EntityId stageEntity(ref StagingMap map, ecrs.r
 
 /// Looks up the host entity id corresponding to a staging entity id (used to classify `SerializedSubgraph.externals`).
 package(doir.core) ecrs.registry.EntityId hostForStaged(ref const StagingMap map, ecrs.registry.EntityId stagedEntity) {
-	foreach (index, existing; fp.dynarray.slice(map.stagedIds))
-		if (existing == stagedEntity) return map.hostIds[index];
-	return ecrs.registry.invalidEntity;
+	if (map.stagedToHost.isNull) return ecrs.registry.invalidEntity;
+	const found = fp.hashtable.find(ByKey!(ecrs.registry.EntityId, ecrs.registry.EntityId)(), map.stagedToHost, stagedEntity);
+	return found is null ? ecrs.registry.invalidEntity : found.value;
 }
 
 /// Whether `copyBlockComponent` copies the entity's raw `Block` or an explicit filtered child slice.
