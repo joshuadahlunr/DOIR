@@ -12,6 +12,7 @@ Data-structure reference: Dahl & Harris, *An Argument for the Practicality of En
 '25 ([doi:10.1145/3759429.3762622](https://doi.org/10.1145/3759429.3762622)).  
 Editor reference: [dotnet/roslyn](https://github.com/dotnet/roslyn) (IDE semantic model and the green/red reuse idea only; DOIR parses into the entity store, not a separate syntax tree).  
 Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/DOIR/tree/D).  
+Companion minimal-core blueprint: [`docs/minimal-core-spec.md`](docs/minimal-core-spec.md) (concrete pinned-ID ECRS component table `1..21`, Level-0 `compiler.attributes` + `compiler.builder`, `[STD-Machine]` infinite-register Mizu + GPU mapping, 50-op Mizu SIMD / 28-op `std.vector`, `Q-Library`, and pure-DOIR library proofs).  
 `rustc-architecture.md`, `roslyn-architecture.md` and `ir-design.md` are references, not mandates: a phase that cites one adopts only the part it names, and where one disagrees with this roadmap or `doir.spec.md`, the roadmap and spec win.
 
 ---
@@ -592,14 +593,51 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
   3. Freestanding Mizu `std.os` (`OS-Comptime` host `page_size()` + runtime `-errors.unsupported` / null heap).
   4. Windows x86-64 PE32+ cross-compile over `os/os.windows.doir` + `abis/abi.x86_64.win64.doir` + `formats/format.pe.doir` inspected with `llvm-readobj --coff-imports`.
 
-### Phase 16: Graphics Target Backend (Chapter 6)
-- **Goal:** Prove that a target is ordinary library code and that the same source runs on two targets.
-  Chapter 6 is due before Chapter 4, so this phase starts as soon as Phase 7 makes the host ABI callable, and runs in parallel with Phase 15.
+### Phase 15.5: Portable SIMD (`std.vector`), `f16`/`bf16`, Standalone x86-64 Systems, and Minimal-Core ECRS Convergence
+- **Goal:** Implement the newly backported specification contracts (`doir.spec.md` and [`docs/minimal-core-spec.md`](docs/minimal-core-spec.md)) on top of Phase 15's working compiler and Mizu's already-shipped 50-op 128-bit SIMD + `f16`/`bf16` VM (`DOIR/mizu` `a363e2a`), resolving the implementation questions below in two sub-phases without breaking Phases 1–15.
+
+#### Phase 15.5a: Portable SIMD (`SIMD-Vector`, `SIMD-Legalize`) & Half-Precision (`f16`/`bf16`)
+- **Already complete in `DOIR/mizu` (`a363e2a`) and `architectures/architecture.mizu.instructions.doir`:**
+  - Concrete Mizu provides **32 × 128-bit vector registers** (`Registers.v(0..31)` at indices `256..287`, disjoint from scalar `0..255`, backed by `memory[256..319]`), **50 stateful-width SIMD instructions** in `mizu.vector.*` (`31` integer/memory/lane/shuffle/bitmask/bitwise/wrapping/shift/`setIf*`/`*WouldOverflow*` + `19` `f32`/`f64`/`f16`/`bf16` arithmetic/FMA/`setIf*`/convert/promote/pack, zero CISC micro-kernels, consistent with `mizu.instructions.overflow`), **4 scalar `f16`/`bf16` `f64`-interchange conversions**, static verification, portable snapshot & thread/coroutine inheritance, `examples/simd.d`, and regenerated `architecture.mizu.instructions.doir` (`tools/gen_mizu.d`).
 - **Deliverables:**
-  - A backend for the graphics API written against `HostServices` (`H-Hook`, `H-Services`), with its own register classes, made a target and lowered onto `builtin` by its own descent passes (`L-Lower`).
+  - Add `std.types.{vector, is_vector, vector_lane_count}`, `std.numbers.{bfloat, is_bfloat, bfloat_available}`, and the 28-op `std.vector.*` surface to `std/standard.doir`, `std/standard.emulated.doir`, `reference/host.doir` (regenerating `core/source/doir/core/host_names.d`), `doir.core.primitives`/`doir.core.std.numbers`, `doir.core.folding`, and `doir.core.mizu_jit`.
+  - Lower `std.vector.*` and `f16`/`bf16` in `architectures/architecture.mizu.doir` (onto `instructions.vector.*`, `instructions.f16.*`, `instructions.bf16.*`), `architectures/architecture.x86.doir` (SSE2/SSSE3/SSE4.1/FMA/AVX2/F16C), and `std/standard.emulated.doir` (scalar lane fallback for non-SIMD architectures).
+  - Add vector register classes (`compiler.assembler.vector_{argument, caller_saved, callee_saved, scratch}_registers`) to `doir.core.regalloc`, `abis/abi.mizu.doir`, `abis/abi.x86_64.sysv.doir`, and `abis/abi.x86_64.win64.doir`.
+- **Open Implementation Questions to Resolve in Phase 15.5a:**
+  1. **Comptime >64-bit vector values (`doir.core.components.semantics.Comptime`):** `Comptime` currently holds a single 64-bit `ulong bits`; decide between a store-backed comptime byte pool (`ComptimeKind.vector` / `ComptimeBytes`) vs comptime-memory-backed handles while keeping `E-Remap`, `.bin.doir` serialization, and `MEM-Escape` intact.
+  2. **Vector type component & `vec3` layout (`doir.core.components.types.Pointer`):** Decide whether to replace `Pointer(pointee, length)` with `PointerInformation(kind, pointee, element_count)` (`pointer`/`array`/`function_pointer`/`vector`) or add `Flags.Vector` beside `Pointer`, settle `vec3` memory size/alignment (`3 × elem` vs padded `4 × elem`), wire `D-Assert` peeling in `doir.core.typing`, and bump `.bin.doir` codec schema.
+  3. **`shuffle_bytes` arity (`std.vector.shuffle_bytes` vs `mizu.vector.shuffleBytes`):** Mizu's `shuffleBytes` permutes across two 16-byte sources `(a, b)` with indices in `out_` (`0..15` from `a`, `16..31` from `b`, `>= 32` zero), while `std.vector.shuffle_bytes` currently specifies single-table `(table, indices)`; decide whether `std.vector` should expose single-table, two-table, or both.
+  4. **Width legalization (`SIMD-Legalize`) placement:** Decide whether splitting vectors wider than hardware width (e.g. 256/512-bit on 128-bit Mizu/SSE2) runs as a pure-DOIR `bind_pass` before register allocation or inside architecture emitters.
+  5. **Vector register allocation & ABI lowering (`regalloc.d`, `abi.*.doir`):** Define 16-byte spill slot sizing/alignment in `regalloc.d` (`stackLoad`/`stackStore` on Mizu, `movdqu` on x86-64) and vector parameter/return passing across `abi.mizu.doir`, `abi.x86_64.sysv.doir`, and `abi.x86_64.win64.doir`.
+  6. **`f16` / `bf16` scalar & literal semantics:** Decide `Flags.BFloat` + `compiler.bfloat_base_type` + `ReservedUnique.bfloat` in `doir.core.bootstrap`/`primitives.d`, float-literal rounding to `f16`/`bf16` in `folding.d`, `std.numbers.{float_available(16), bfloat_available(16)}`, and whether scalar `f16`/`bf16` arithmetic lowers via Mizu's `f64` interchange ops (`convertF16ToF64`/`convertBF16ToF64`) or `f32` promotion.
+- **Verification:** `H-Det` bit-for-bit parity (Mizu vs Native JIT vs `standard.emulated.doir`) across all 28 `std.vector.*` ops and `f16`/`bf16`, plus SIMD/half-precision tests in `tests/std_run.py`, `tests/mizu_run.py`, and `tests/native_run.py`.
+
+#### Phase 15.5b: Minimal-Core ECRS Convergence, Flag-Driven Terminators, and Standalone x86-64 Systems
+- **Deliverables:**
+  - **Semantic `WF-Term` & pure-DOIR `B-Defer` (`lower_defers`):** Add `Flags.Terminator` (`compiler.mark_terminator`) so block termination is flag-driven rather than hardcoded in `source/doir/checks.d`, and move `std.defer` lowering into `std/standard.passes.doir` (`lower_defers`) using `compiler.builder.clone_block`.
+  - **Level-0 Direct ECRS (`compiler.attributes`) & Canonical Builder (`compiler.builder`):** Expose pinned-ID core components (`1..21`, [`docs/minimal-core-spec.md`](docs/minimal-core-spec.md) §2), zero-allocation `query_count`/`query_at` (`AT-Query`, `AT-Core`), full programmatic IR construction (`IR-Build`, `IR-Invariants`, `IR-Determinism`, `IR-Clone`, C99 `doir_builder_*`), `CFG-Edge` (`ExtraSuccessor`), `Q-Library` (`compiler.levels.bind_query`), and `OPT-Block` + importable `std/optimize.doir`.
+  - **Standalone systems primitives & native toolchain:** Implement `MEM-Volatile`, `MEM-Atomic` (8/16/32/64-bit + 128-bit `cmpxchg16b` and Mizu parity), `MEM-TLS` (`%fs:tpoff` / `R_X86_64_GOTTPOFF` + Mizu portable static/TLS payload segments), full System V AMD64 eightbyte aggregate classification + C variadics in `abi.x86_64.sysv.doir`, `compiler_impl.{call_indirect, tail_call, tail_call_indirect}`, `O-Build` (`compiler.build.*`), `O-Visibility`, `O-Linker`, and pure-DOIR `formats/format.elf_dwarf.doir` (`.eh_frame` + DWARF v4 over `Location`/`CodeSpan`/`PhysicalRegister`).
+- **Open Implementation Questions to Resolve in Phase 15.5b:**
+  1. **`HostServices` migration (`host_reflection.d` → Level-0 `compiler.attributes`):** Decide the migration path from `query-prototype`'s ~125 `host_reflection.d` hooks and `reference/host.doir` revision 7 to pinned-ID Level-0 `compiler.attributes` (`reference/compiler.doir` + `gen_host.py`) without breaking existing `libdoir_core`/`libdoir` embedders mid-transition.
+  2. **Syntactic `checks.d` → semantic `Flags.Terminator` under incremental LSP:** Ensure `WF-Term` diagnostics remain fast and incremental in `doir.lsp` once terminator checks depend on resolved callee flags rather than string tables.
+  3. **`DemandHooks` unification (`doir.core` vs `doir`):** Decide how much of `doir.semantics` / `doir.lowering` to unify behind a single `DemandHooks` abstraction (`WaterfallDemand` vs `QueryDemand`) while keeping Core JIT startup within `core/tests/jit_budget.json`.
+  4. **Mizu portable snapshot format bump for static/TLS & narrow/128-bit atomics:** Adding optional `.rodata`/`.data`/`.bss`/`tdata`/`tbss` payloads + per-thread `tlsBase` + 8/16/32/128-bit atomics bumps `mizu.portable_format` and `mizu.serialize` hashes; coordinate with `format.mizu.doir` and `tests/mizu_run.py`.
+- **Verification:** `llvm-dwarfdump --verify` (0 errors), scripted `gdb -batch` locals/backtraces, mixed-C `.o`/`.a`/`.so` linking with `cc -Wl,--gc-sections`, `std_run.py` atomics/volatile/TLS/defer tests, `core/tests/jit_budget.py`, and full `tools/test_all.py --wasi`.
+
+### Phase 16: Graphics Target Backend (Chapter 6)
+- **Goal:** Prove that a target is ordinary library code and that the same source runs on two targets, validating `[STD-Machine]`'s GPU subset mapping (SPIR-V / Vulkan / WebGPU WGSL).
+  Chapter 6 is due before Chapter 4, so this phase starts as soon as Phase 7 makes the host ABI callable, and runs in parallel with Phase 15/15.5.
+- **Deliverables:**
+  - A backend for the graphics API written against `HostServices` (`H-Hook`, `H-Services`), with its own register classes, made a target and lowered onto `builtin` by its own descent passes (`L-Lower`):
+    - Maps SSA scalars, `f16`/`bf16`/`f32`/`f64`, native `vec2`/`vec3`/`vec4` (`SIMD-Vector`), FMA, atomics, and structured `std.if`/`std.while`/`std.for` onto structured GPU IR merge headers before CFG flattening (`STD-Machine`).
+    - Rejects non-GPU constructs (recursion, function pointers / indirect calls, `std.os` / heap / dynamic libraries, raw cross-address-space pointer casts, and unstructured irreducible `jump_to`) at ascent via `compiler.levels.check` (`L-Sema`).
+    - Adds GPU address-space attributes (`storage`, `uniform`, `workgroup`, `private`), thread/workgroup builtins, barrier intrinsics, and host-to-device kernel dispatch through `T-Bridge`.
   - A port of that level to a second target for the web, with the concessions the port required recorded as a list.
   - The handle discipline that keeps entity ids out of host memory (`MEM-Escape`, `E-Remap`), tested by renumbering between levels while the backend holds handles.
     The table itself is Phase 7's (`H-ABI`).
+- **Open Implementation Questions:**
+  - Whether structured GPU control flow (`std.if`/`std.while`/`std.for`) lowers directly from high-level block IR before CFG flattening or reconstructs merge blocks from CFG dominance metadata.
+  - How GPU storage/uniform/workgroup pointer address spaces interact with `std.pointers.{load, store}` (`MEM-Access`) and `T-Bridge` host-buffer marshaling.
 - **Verification:** The same source compiled in two single-target builds, one per target, gives identical answers for every comptime query that reads no machine signature, and answers that read one differ only as the two signatures do (`H-Target`).
   Once Phase 14 exists the same check runs in one build over both (`T-Split`).
   `H-Det` is a claim about comptime hosts, not targets, and needs a second host to test (Deferred).
@@ -609,7 +647,7 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
 - **Goal:** Make level legality a checkable property and every rule tag testable.
 - **Deliverables:**
   - A legality verifier after each lowering for each target (`T-Legal`), extending Phase 7's read barrier: every entity read below the level just lowered for target τ satisfies that level's signature for τ, and nothing whose `Lowered` relation holds τ is still read.
-  - A conformance corpus keyed by rule tag, with at least one file each tag alone decides (spec Part II), and both an accepted and a rejected file for every tag a program can violate, run against the parser and the semantic checks.
+  - A conformance corpus keyed by rule tag, with at least one file each tag alone decides (spec Part II — including the Phase 15.5 tags `STD-Machine`, `SIMD-Vector`, `SIMD-Legalize`, `AT-Query`, `AT-Core`, `IR-Build`, `IR-Invariants`, `IR-Determinism`, `IR-Clone`, `Q-Library`, `OPT-Block`, `CFG-Edge`, `MEM-Volatile`, `MEM-Atomic`, `MEM-TLS`, `O-Build`, `O-Visibility`, `O-Linker`, and `I-Language`), and both an accepted and a rejected file for every tag a program can violate, run against the parser and the semantic checks.
     It starts as `tests/conformance`, run by `tests/conformance.py`.
   - Differential testing against `tests/doir_check.py` over that corpus.
 - **Verification:** Every tag in Part II has a corpus entry naming it, and every tag a program can violate has both an accepted and a rejected one.
@@ -620,12 +658,11 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
 - **Deliverables:**
   - **ARM64 JIT & Native Backend:**
     - Apple Silicon macOS `MAP_JIT` and `pthread_jit_write_protect_np` W^X executable memory support in `libfp`.
-    - `doir-core:arm64` native JIT backend plugin (`JitBackendPlugin` v2+ parity with `x64`: AAPCS64 Linux/Windows/macOS, W^X GOT lazy stubs, `TrapUnwindFrame`, cooperative `IL-Steps` deadline polling, checked comptime memory, `std.os`, `HostServices`, and host C callbacks).
-    - DOIR-source `machines/arm64.doir`, `os/os.macos.doir`, `formats/format.macho.doir`, and `formats/format.universal.doir` producing macOS universal `x86_64` + `arm64` Mach-O bundles over Phase 14's `O-Bundle`.
+    - DOIR-source `architectures/architecture.arm64.doir` (including NEON lowering of `std.vector.*` and `f16`/`bf16`), `abis/abi.arm64.aapcs64.doir`, `os/os.macos.doir`, `formats/format.macho.doir`, and `formats/format.universal.doir` producing macOS universal `x86_64` + `arm64` Mach-O bundles over Phase 14's `O-Bundle`, plus plugin-free ARM64 native JIT through `format.jit.doir` + `os.comptime.doir`.
   - **WebAssembly Backend:**
-    - DOIR-source `machines/wasm.doir` and `formats/format.wasm.doir` lowering DOIR programs (including `std.os` over WASI) to standalone `.wasm` modules.
+    - DOIR-source `architectures/architecture.wasm.doir` (with Wasm SIMD128 lowering for `std.vector.*`) and `formats/format.wasm.doir` lowering DOIR programs (including `std.os` over WASI) to standalone `.wasm` modules.
   - **Portable C Backend:**
-    - DOIR-source `machines/c.doir` and `formats/format.c.doir` lowering DOIR programs to portable C99 source compilable with `cc`, `clang`, or `gcc`.
+    - DOIR-source `architectures/architecture.c.doir` and `formats/format.c.doir` lowering DOIR programs to portable C99 source compilable with `cc`, `clang`, or `gcc`.
 - **Verification:** `doir-core`'s C sample host builds and executes natively on Linux, macOS, and Windows ARM64 with results matching `bin/doir`; the universal Mach-O bundle is accepted by `lipo -info` as `x86_64 arm64` and `lipo -thin` returns each slice byte for byte equal to its thin build; the WebAssembly backend runs the test suite on Node/wasmtime and the C backend compiles cleanly with `cc`/`clang` and matches x86-64 and Mizu outputs.
 
 ### Phase 19: Measurement (Chapter 4)
@@ -646,13 +683,14 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
 ### Phase 20: Heterogeneous Teaching Language and the Classroom Study (Chapter 7)
 - **Goal:** A ChocoPy-level front end over DOIR in which a function can be marked a kernel, plus the instruments for the Spring 2028 class.
 - **Deliverables:**
-  - A ChocoPy-level front end written as a standalone translator that emits DOIR source, which the build imports like any other file.
-    `language` blocks stay unimplemented (`I-Language`, Phase 2).
+  - A ChocoPy-level front end written as a standalone translator that emits DOIR source (or registers via `compiler.levels.bind_frontend` once `I-Language` + `compiler.builder` land from Phase 15.5b), which the build imports like any other file.
   - Kernel marking lowered to Phase 16's graphics target level — SPIR-V or slang — using Phase 12's `L-Bind` checks/passes and Phase 14's target sets and bridges.
   - The timed backend task (one compiler lowering to two targets in a single build, with a call across them), its rubric, and the matching task in an established infrastructure to serve as the control.
   - A replacement for the byte-emission layer Chapter 5 identified as the principal usability risk: a typed rule DSL for instruction selection in the manner of ISLE, so emitting bytes is not the part students have to learn.
   - Machine-checked verification of the DSL's rules in the manner of Crocus and Alive2, limited to the rule sets small enough to state as SMT obligations.
     It waits for the DSL because hand-written emission code in a machine level is not in a form SMT obligations can be stated over.
+- **Open Implementation Questions:**
+  - Whether `language "name" { ... }` (`I-Language`, `compiler.levels.bind_frontend`) lands as a JIT-compiled DOIR parser library emitting through `compiler.builder` before Spring 2028 or remains a standalone DOIR-source translator for the first classroom study.
 - **Verification:** H1 — novices complete the backend task in DOIR in less time and with fewer errors than in the control.
   The instruments are in place before the class starts; the study is the chapter's results section.
 
@@ -663,5 +701,5 @@ Each stays out of the chapters until a phase produces its evidence.
 
 - The aegraph mid-end, SSA-based register allocation and Datalog analyses (`ir-design.md` §5, row 6).
 - RVSDG block parameters and results, and OSSA ownership (`ir-design.md` §2, §4.1), until they are written into Part II; Phase 9's pinning workarounds stay until then.
-- Foreign-language frontends behind `language "name" { ... }` (`I-Language`); until then a `language` block is an error (Phase 2).
+- Foreign-language frontends behind `language "name" { ... }` (`I-Language`, `compiler.levels.bind_frontend`) if deferred past Phase 20; until then a `language` block is an error (Phase 2).
 - Per (entity, component type) dependencies (Phase 1), until profiling asks for them.

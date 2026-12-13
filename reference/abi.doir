@@ -20,6 +20,14 @@ export machine : namespace = {
 	//   _ : compiler.assembler.register = compiler.assembler.float_callee_saved_registers(f13, f15)
 	//   _ : compiler.assembler.register = compiler.assembler.float_scratch_registers(f14, f15)
 
+	// Optional SIMD vector argument and caller-saved registers (`REG-Phys`, `SIMD-Legalize`):
+	//   _ : compiler.assembler.register = compiler.assembler.vector_argument_registers(v0, v7)
+	//   _ : compiler.assembler.register = compiler.assembler.vector_caller_saved_registers(v0, v15)
+
+	// Optional SIMD vector callee-saved and scratch registers (`REG-Phys`, `SIMD-Legalize`):
+	//   _ : compiler.assembler.register = compiler.assembler.vector_callee_saved_registers(v16, v29)
+	//   _ : compiler.assembler.register = compiler.assembler.vector_scratch_registers(v30, v31)
+
 	// Optional unified positional argument slot numbering (for ABIs like Win64):
 	//   _ : compiler.pointer_sized = compiler.assembler.unified_argument_slots()
 
@@ -39,7 +47,7 @@ export compiler_impl : namespace = {
 	epilogue : frame_t
 
 	// Moves call arguments into ABI argument registers or stack slots (`T-Sig`).
-	pass_arguments_t : type = (call: compiler.entity, i: machine.pointer_sized)
+	pass_arguments_t : type = (call: compiler.entity, index: machine.pointer_sized)
 	_ : type = compiler.never_comptime(pass_arguments_t)
 	pass_arguments : pass_arguments_t
 
@@ -48,19 +56,28 @@ export compiler_impl : namespace = {
 	_ : type = compiler.never_comptime(transfer_t)
 	call : transfer_t
 
+	// Indirect call through a runtime function pointer held in `target_register` (`FP-Call`).
+	indirect_transfer_t : type = (target_register: compiler.assembler.register, call: compiler.entity)
+	_ : type = compiler.never_comptime(indirect_transfer_t)
+	call_indirect : indirect_transfer_t
+
+	// O(1)-stack sibling-jump tail calls after running active defers and frame teardown (`B-Tail`).
+	tail_call : transfer_t
+	tail_call_indirect : indirect_transfer_t
+
 	// Moves `value` into the ABI return register and runs `epilogue` (`WF-Term`).
 	emit_return_t : type = (T: deduced type, value: T, function: compiler.entity)
 	_ : type = compiler.never_comptime(emit_return_t)
 	emit_return : emit_return_t
 
 	// Spill and incoming stack-argument slot signature (`REG-Phys`, `T-Sig`).
-	spill_t : type = (T: type, reg: compiler.assembler.register, offset: compiler.pointer_sized)
+	spill_t : type = (T: type, register: compiler.assembler.register, offset: compiler.pointer_sized)
 	_ : type = compiler.never_comptime(spill_t)
-	// Loads a spilled scalar from frame slot `offset` into `reg`.
+	// Loads a spilled scalar or vector from frame slot `offset` into `register`.
 	load_spill : spill_t
-	// Stores a spilled scalar from `reg` into frame slot `offset`.
+	// Stores a spilled scalar or vector from `register` into frame slot `offset`.
 	store_spill : spill_t
-	// Loads incoming stack-passed argument `index` (zero-based past register arguments) into `reg`.
+	// Loads incoming stack-passed argument `index` (zero-based past register arguments) into `register`.
 	load_stack_argument : spill_t
 
 	// Optional cross-target bridge hooks (`T-Bridge`; needed only in multi-target bridged builds):

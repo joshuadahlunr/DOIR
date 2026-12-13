@@ -1,12 +1,15 @@
 # The DOIR Language Specification
 
-An intermediate representation and meta-language where the module is an entity store, every value declaration is a **binding** (a name and the value it holds, known at compile time or not), bindings that survive to runtime are internally assigned to virtual registers (temporaries), and virtual registers are mapped to physical registers.
+> **Guiding Principle:** DOIR is a tiny, data-oriented compiler core where targets, ABIs, object formats, debug info, runtimes, frontends, and even `-O2` are all just imported libraries.
+
+An intermediate representation and meta-language where the module is a single Entity-Component-Relation database (`libECRS`), every declaration is constructed through one canonical **Builder Interface** (`compiler.builder`), every value declaration is a **binding** (known at compile time or not), and bindings that survive to runtime are assigned to virtual and physical registers.
 
 ---
 
 # Part I: Language Notation
 
 DOIR does not possess intrinsic runtime semantics; a **level** supplies them.
+Both the DOIR text parser and programmatic frontends (`I-Language`, C embedders, and DOIR passes) construct the exact same entity graph through `compiler.builder` (`IR-Build`).
 In DOIR source code, every declaration except an alias produces a **binding** in the entity store: a named value, which may be known at compile time (comptime) or only at runtime; an alias only adds another name for an existing binding.
 Every source identifier (including numbered names like `%1`) names a binding.
 
@@ -156,7 +159,7 @@ else : block = { _ : _ = std.block_result(%0) ; }
 
 This is not a restriction invented for the spec; it is the shape the store already has.
 A call entity carries its arguments as names (`LookupFunctionInputs`, [`core/source/doir/core/components/ast.d`](core/source/doir/core/components/ast.d)) that resolution turns into the binding entities of `FunctionInputs`.
-A literal becomes a `ConstantVal` entity made by `pushConstant`, and a block becomes a block entity made by `pushBlock`, before either is named in a call.
+A literal becomes a `ConstantValue` entity made by `create_integer_constant` / `create_float_constant` / `create_byte_constant`, and a block becomes a block entity made by `create_block`, before either is named in a call.
 Naming the argument first is what the builder does anyway — the grammar says the same thing.
 
 A call may be prefixed with `inline`, `flatten`, or `tail`, which applies to that call only (`C-Inline`, `B-Tail`).
@@ -217,7 +220,7 @@ splat_t : type = (T: type, lanes: lane_count, v: T) -> T
 splat : splat_t = { ... }
 
 four : lane_count = 4
-_ : std.u32 = splat(std.u32, four, %v)   // a body of splat per (T, lanes)
+_ : std.numbers.u32 = splat(std.numbers.u32, four, %v)   // a body of splat per (T, lanes)
 ```
 
 Functions that are not inlined or evaluated away at comptime are emitted through the `compiler_impl` hooks every backend provides (`T-Sig`).
@@ -252,15 +255,17 @@ One file is the program: on the host its top-level declarations run top to botto
 A build with no target gets one by default: the backend native to the machine the compiler runs on, or Mizu if that cannot be determined (`T-Value`).
 There is no `main`.
 
-A target need not be DOIR source.
-An implementation may build in a target for the machine it runs on, with `std` already bound to native bodies (`T-Intrinsic`), and use it as that default.
-An embedded JIT does exactly this: it runs the core profile (`P-Core`), a fixed tower of the builtin block, its built-in target and `std`, and the program, and it may compile one function on request rather than run the program as a script (`L-Embed`).
+A target need not be compiled from separate toolchains.
+An implementation bakes in **Mizu** as its universal portable execution engine (plus `libffi` closures for native `address_of`) and executes DOIR-source native backends directly into memory via `format.jit.doir` (`H-Host`, `T-Intrinsic`).
+An embedded JIT runs the core profile (`P-Core`): one target, zero incremental query engine overhead (`WaterfallDemand`), caller-supplied `.bin.doir` / VFS / disk prelude and backend (zero embedded `.doir` files), and on-demand per-function compilation (`L-Embed`).
 
-A backend is a machine, an operating system and an executable format together.
-Its namespace pastes a machine file (`reference/machine.doir`, or x86 or RISC-V), an operating-system file (`os.linux.doir`, `os.windows.doir` or `os.freestanding.doir`) and a format file (`format.flat.doir`, or ELF, Intel HEX, PE or Mach-O), and their `std` and `compiler_impl` namespaces merge (`OS-Target`).
-The machine supplies `std`'s primitives, and the operating system supplies `std.os`: files, directories, processes, memory, time, threads and the heap (Part II §19).
-The format supplies the sections the machine's encoders write to and the writer that turns them into files (Part II §20), so freestanding code can be a flat image, a hex file or an ELF, and none of the three files names another.
+A backend is composed of **four orthogonal layers**: an architecture (ISA encoding), an ABI (calling convention and register classes), an operating system (`std.os`), and an executable/object format.
+Its namespace pastes an architecture file (`architectures/architecture.x86.doir`, `architecture.mizu.doir`, …), an ABI file (`abis/abi.x86_64.sysv.doir`, `abi.x86_64.win64.doir`, `abi.mizu.doir`, …), an operating-system file (`os/os.linux.doir`, `os.windows.doir`, `os.freestanding.doir`, `os.comptime.doir`), and a format file (`formats/format.elf.doir`, `format.pe.doir`, `format.flat.doir`, `format.hex.doir`, `format.mizu.doir`, `format.jit.doir`), and their `std`, `machine`, and `compiler_impl` namespaces merge (`OS-Target`).
+The architecture supplies `std`'s arithmetic, memory, and atomic primitives; the ABI supplies parameter/return marshaling, calls, and frames; the operating system supplies `std.os` (Part II §19); and the format supplies sections, debug/unwind writers, and artifact emission (Part II §20), so none of the four layers names another.
 Several targets can also be bundled into one file whose slices are alternatives, as a macOS universal binary holds an x86_64 and an arm64 image (`O-Bundle`).
+
+Build orchestration and optimization are ordinary DOIR libraries rather than CLI flag tables (`O-Build`, `OPT-Block`).
+A top-level build script calls `compiler.build.{executable, native_library, object_file, module}` to produce one or more artifacts in a single build, and imports an optimization library (e.g. `optimize.pipelines.standard`, `optimize.pipelines.size`, or a domain-specific library pass) rather than passing an opaque `-O2` compiler flag; individual blocks can likewise attach optimization passes via `std.attributes` (`OPT-Block`).
 
 ```rust
 x86_backend : namespace = { ... }      // machine, compiler_impl and the std bodies for x86
@@ -296,9 +301,8 @@ A declaration never passed to `std.targets.compile_for` is live for every target
 
 ## 7. The Builtin Block (Level 0)
 
-Level 0 is the `compiler` level: the builtin block, the root of the last scope every lookup reaches (`R-Unqual`).
-It descends from the legacy compiler's `buildBuiltinBlock` ([`source/doir/interface_.d`](https://github.com/doir-lang/DOIR/blob/D/source/doir/interface_.d#L1951), `tree/D`), and [`reference/compiler.doir`](reference/compiler.doir) states it as declarations.
-Under `H-Boot` this list is the bootstrap: every name below is there because the compiler needs it before anything can be jitted, and each one is a candidate for moving to a host hook or to DOIR source.
+Level 0 is the `compiler` level: the builtin block, the root of the last scope every lookup reaches (`R-Unqual`), stated as declarations in [`reference/compiler.doir`](reference/compiler.doir).
+Under `H-Boot`, Level 0 holds only the **bootstrap** and the **floor** required by code that sits below `std` (Level-1 architectures, ABIs, OSes, formats, and builds that do not import `std` at all): primitive type formers, direct ECRS access (`compiler.attributes`), the canonical IR builder (`compiler.builder`), level/pass/query/frontend binding (`compiler.levels`), output sections/builds (`compiler.sections`, `compiler.build`), and register/assembler floor hooks.
 
 **Builtin names reached unqualified.**
 `type` and `block` carry `AlwaysComptime`.
@@ -314,10 +318,11 @@ Under `H-Boot` this list is the bootstrap: every name below is there because the
 | Builtin                                                                                       | Signature                                                       | Purpose                                                                                                    |
 | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | `compiler.paste_file`                                                                      | `(path: compiler.byte_pointer) -> compiler.pointer_sized`       | Pastes a file's declarations in place, as if written there; not an import (`I-Paste`).                 |
-| `compiler.base_type`                                                                          | `(size_bits: pointer_sized, align_bits: pointer_sized) -> type` | Creates a primitive type with the given layout; defines `compiler.pointer_sized` and `compiler.byte`.      |
-| `compiler.comptime_base_type`                                                                 | as `base_type`                                                  | As `base_type`, carrying `AlwaysComptime` and a fresh discriminator; defines `compiler.entity` and `compiler.assembler.register`. |
-| `compiler.signed_base_type`                                                                   | as `base_type`                                                  | As `base_type`, carrying `Signed` and the reserved signed discriminator (`S-Numeric`); defines `machine.pointer_difference` and the optional `machine.i*`. |
-| `compiler.float_base_type`                                                                    | as `base_type`                                                  | As `base_type`, carrying `Float` and the reserved float discriminator (`S-Numeric`); defines the optional `machine.f32` and `machine.f64` (`T-Optional`). |
+| `compiler.base_type`                                                                          | `(size_bits: pointer_sized, align_bits: pointer_sized) -> type` | Creates an unsigned integer base type carrying `Integer`; defines `compiler.bit`, `byte`, `u16`, `u32`, `u64`, `pointer_sized`. |
+| `compiler.comptime_base_type`                                                                 | as `base_type`                                                  | As `base_type`, without `Integer`, carrying `AlwaysComptime` and a fresh discriminator; defines `compiler.entity`, `label`, `atomic_ordering`, `level`, `section`, `library`, and `assembler.register`. |
+| `compiler.signed_base_type`                                                                   | as `base_type`                                                  | As `base_type`, carrying `Integer | Signed` and the reserved signed discriminator (`S-Numeric`); defines `compiler.i32`, `i64`, `machine.pointer_difference` and optional `machine.i*`. |
+| `compiler.float_base_type`                                                                    | as `base_type`                                                  | As `base_type`, carrying `Float` and the reserved IEEE float discriminator (`S-Numeric`); defines optional `machine.f16`, `f32`, and `f64` (`T-Optional`). |
+| `compiler.bfloat_base_type`                                                                   | as `base_type`                                                  | As `base_type`, carrying `Float | BFloat` and a reserved discriminator distinct from IEEE floats (`S-Numeric`, `N-Float`); defines optional `machine.bf16` (`T-Optional`). |
 | `compiler.sections.make`                                                                      | `(name: byte_pointer, flags: pointer_sized, alignment: pointer_sized) -> section` | Makes an output section; the flags are `sections.executable`, `writable` and `zero_filled` (`O-Section`). |
 | `compiler.sections.set_address`                                                               | `(s: section, address: pointer_sized) -> section`               | Fixes the address a section is placed at (`O-Format`).                                                     |
 | `compiler.emit`                                                                               | `(s: section, b: byte) -> byte`                                 | Appends one byte to a section (`O-Section`).                                                               |
@@ -335,53 +340,60 @@ Under `H-Boot` this list is the bootstrap: every name below is there because the
 | `compiler.levels.this_file`                                                                   | `() -> level`                                                   | The root of the file it is written in, as a level (`T-Value`).                                             |
 | `compiler.levels.lower_to`                                                                    | `(from: level, to: level, passes: byte_pointer) -> level`       | Lowers `from` onto `to` by `passes`, and returns `from` (`L-Lower`).                                       |
 | `compiler.levels.check`                                                                       | `(t: level, name: byte_pointer) -> level`                       | Adds the check `name` to `t`'s semantic analysis, and returns `t` (`L-Sema`).                              |
-| `compiler.levels.bind_pass`                                                                      | `(T: deduced type, f: T, name: byte_pointer) -> T`              | Binds `name` to the function `f` as a check or pass, as the compiler binds its own, and returns `f` (`L-Bind`). |
+| `compiler.attributes.*`, `compiler.attributes.core.*`                                         | `{id_of_type, id_of_name, set_attribute_id, has, mark, set, get, query_count, query_at, active_target}` + pinned schemas `1..21` | Direct, zero-allocation ECRS attribute reads/writes, pinned core schemas/flag bits, and flat-slice store queries at every level, including Level-1 formats and `std`-free builds (`AT-Query`, `AT-Core`). |
+| `compiler.entity_of`, `from_entity`, `field_of`, `retype_string`, `handle_equal`              | see [`reference/compiler.doir`](reference/compiler.doir)        | Entity handle conversions (`RF-Entity`), zero-memory comptime aggregate field projection (`AT-Core`, `MEM-Escape`), host/target comptime string retyping (`H-Target`), and handle identity equality (`N-Kind`, `L-Mono`). |
+| `compiler.builder.*`                                                                          | `{create_block, create_namespace, create_type, create_function_type, create_parameter, create_function, create_valueless, create_alias, create_integer_constant, create_float_constant, create_byte_constant, create_call, append_argument, clone_block, replace_*, move_statement, remove_statement, apply_flag, set_source_location, add_extra_successor, extra_successor_at}` | Canonical programmatic IR builder used by the DOIR parser, `I-Language` frontends, C embedders, and DOIR passes (`IR-Build`, `IR-Invariants`, `IR-Clone`, `CFG-Edge`). |
+| `compiler.levels.bind_pass`, `bind_query`, `bind_frontend`                                    | `(T: deduced type, f: T, name: byte_pointer) -> T`              | Binds `f` as a check/lowering pass (`L-Bind`), pure memoized analysis query (`Q-Library`), or `language` block frontend (`I-Language`). |
 | `compiler.levels.set_host`                                                                    | `(t: level) -> level`                                           | Marks the target that runs the program's root as a script (`L-Entry`, `T-Value`).                          |
+| `compiler.jit_backend`                                                                        | `(t: level) -> level`                                           | Selects the level whose DOIR-source backend compiles comptime and JIT code (`H-Host`, `T-Value`).         |
+| `compiler.build.*`                                                                            | `{executable, native_library, object_file, module}`             | Declares build outputs from a top-level DOIR build script (`O-Build`).                                    |
 | `compiler.shift_right`                                                                        | `(value: pointer_sized, arg: pointer_sized) -> pointer_sized`   | Comptime shift used by instruction encoders.                                                               |
 | `compiler.truncate_to_byte`                                                                   | `(value: pointer_sized) -> byte`                                | The one narrowing conversion, used by instruction encoders.                                                |
 | `compiler.pointer`                                                                            | `(T: type) -> type`                                             | Pointer constructor (`M-Ctor`); `std.types.pointer` above level 0.                                         |
-| `compiler.always_inline`, `never_comptime`                                                    | `(T: type) -> type`                                             | Flag modifiers; `std.functions.always_inline`, `std.types.never_comptime` above level 0.                   |
+| `compiler.always_comptime`, `always_inline`, `never_comptime`, `mark_terminator`              | `(T: type) -> type`                                             | Flag modifiers (`AlwaysComptime`, `Inline`, `NeverComptime`, `Terminator`); mirrored in `std.functions` / `std.types` (`WF-Term`). |
 | `compiler.assembler.register_for`                                                             | `(T: type, value: T) -> register`                               | The physical register holding a runtime value; receives the binding, not its value (`C-Valid`).            |
 | `compiler.assembler.return_register`                                                          | `(_: type) -> register`                                         | The register a function returns through.                                                                   |
-| `compiler.assembler.placed_label`, `label_number`                                             | `() -> pointer_sized`, `(label: entity) -> pointer_sized`       | The number of the label the line being lowered places, and of a named label, each placement its own, for a machine that marks labels in its code (`B-Label`). |
-| `compiler.assembler.caller_saved_registers`, `callee_saved_registers`, `argument_registers`, `scratch_registers` | `(first: register, last: register) -> register` | Declares the machine's register classes and reserved scratch registers (plus optional `float_*_registers` for separate FP banks); repeated calls add ranges in order rather than replacing them. |
+| `compiler.assembler.placed_label`, `label_number`                                             | `() -> pointer_sized`, `(target_label: label) -> pointer_sized` | The number of the label the line being lowered places, and of a named label, each placement its own, for a machine that marks labels in its code (`B-Label`). |
+| `compiler.assembler.caller_saved_registers`, `callee_saved_registers`, `argument_registers`, `scratch_registers` | `(first: register, last: register) -> register` | Declares the machine's register classes and reserved scratch registers (plus optional `float_*_registers` and `vector_*_registers` for separate floating-point and SIMD vector banks); repeated calls add ranges in order rather than replacing them. |
 | `compiler.assembler.frame_size`, `callee_saved_count`, `callee_saved_at`, `stack_offset` | see [`reference/compiler.doir`](reference/compiler.doir) | Frame size, used callee-saved registers, and `std.stack.allocate` offsets for `compiler_impl.prologue` and `epilogue` (`REG-Phys`). |
 | `compiler.argument_count`                                                                     | `(call: entity) -> pointer_sized`                               | Number of arguments passed to `call`; allows `compiler_impl` hooks to marshal arguments without violating `L-Mono`. |
 | `compiler.argument`                                                                           | `(call: entity, i: pointer_sized) -> entity`                    | Returns the binding entity handle of argument `i` of `call` (`L-Mono`, `T-Bridge`).                        |
 
-**Other builtins** (runtime or marker functions): `compiler.indicate_return` marks what a body hands back; `compiler.return` and `compiler.block_result` (`(T: deduced type, value: T) -> T`) say which register it is handed back in; `compiler.assembler.pin_register(T: type, value: T, register)`; `compiler.assembler.share_register(T: deduced type, a: T, b: T) -> T`; `compiler.assembler.begin_register_allocation`.
-Constants and types: `compiler.pointer_sized` (host word), `compiler.byte`, `compiler.byte_pointer`, `compiler.entity` (the entity handle, `E-Remap`), `compiler.level` (a level of the tower, always-comptime, `T-Value`), `compiler.levels.builtin` (the builtin block as a level, `L-Lower`), `compiler.section` (an output section, always-comptime, `O-Section`), and the relocation kinds `compiler.relocations.absolute_64`, `absolute_32` and `pc_relative_32`.
+**Other builtins** (runtime or marker functions): `compiler.indicate_return` marks what a body hands back; `compiler.return` and `compiler.block_result` (`(T: deduced type, value: T) -> T`, marked `Terminator`) say which register it is handed back in; `compiler.assembler.pin_register(T: type, value: T, register)`; `compiler.assembler.share_register(T: deduced type, a: T, b: T) -> T`; `compiler.assembler.begin_register_allocation`.
+Constants and types: `compiler.bit`, `compiler.byte`, `compiler.u32`, `compiler.i32`, `compiler.u64`, `compiler.i64`, `compiler.pointer_sized` (host word), `compiler.byte_pointer`, `compiler.entity` and `compiler.invalid_entity` (`E-Remap`), `compiler.label` (`B-Label`), `compiler.atomic_ordering` (`MEM-Atomic`), `compiler.level` (a level of the tower, always-comptime, `T-Value`), `compiler.levels.builtin` (the builtin block as a level, `L-Lower`), `compiler.section` (an output section, always-comptime, `O-Section`), and the relocation kinds `compiler.relocations.absolute_64`, `absolute_32`, `pc_relative_32`, `thread_local_offset_32`, and `thread_local_indirect_offset_32` (`MEM-TLS`).
 
 ---
 
 # Part II: Formal Semantics
 
+Part II separates cleanly into two contracts sharing one specification:
+
+- **Core Compiler & ECRS Engine Contract (§§1–12, §§16–18, §20):** What the tiny host compiler core implements — ECRS store and target keying, the canonical Builder Interface (`IR-*`), name/alias resolution, structural typing and modifiers, demand-driven comptime evaluation, library-defined queries (`Q-Library`), flat CFG (`Flags.Terminator`, `tail`, `label`, `jump`, `ExtraSuccessor`, `EffectEdge`), direct/indirect calls, stratified levels and passes (`L-*`, `OPT-Block`), register allocation, and sections/build scripts (`O-*`).
+- **Standard Library (`std`) Contract (§7 `B-If`/`B-Loop`/`B-Defer`, §§13–15, §19):** Portable higher-level semantics supplied by `std` libraries, `std` passes, and 4-layer target files *above* the tiny core — `std`'s infinite-register Mizu abstract machine (`STD-Machine`), structured control flow, arithmetic, SIMD vectors (`SIMD-Vector`, `SIMD-Legalize`), software emulation, memory/volatile/atomics/TLS, diagnostics, `std.os`, and importable optimization libraries (`std/optimize.doir`).
+
 Every rule in this part carries a tag, and the tags are the keys of the conformance corpus: each rule has at least one test that it alone decides, and changing a rule means changing the corpus entry named by its tag.
 An implementation conforms when it accepts and rejects exactly the files the corpus says and reports the diagnostic the rule names.
 A rule with no corpus entry is not yet a rule the implementation is obliged to honour.
 
-An implementation conforms to one of two profiles, and the corpus says which profile each case is for.
-The rules state what a program means, not how an implementation finds it out: a query-driven implementation memoizes each answer and re-runs it after an edit, and an in-order one computes each answer once, and both must give the same answers.
+An implementation conforms to one of two profiles sharing the **same unified semantic engine** (parameterized by demand: `WaterfallDemand` vs `QueryDemand`), and the corpus says which profile each case is for.
+The rules state what a program means, not how an implementation finds it out: `QueryDemand` memoizes each answer and re-runs it incrementally after an edit, and `WaterfallDemand` computes each answer once in lexical order, and both must give identical answers.
 
 - **[P-Full] The Full Profile:**  
   $$
   \text{every rule of Part II holds}
   $$
-  > **In Plain English:** The full profile is the whole language: a tower of levels the program writes (`L-Tower`), backends written in DOIR, several targets in one build (`T-Value`), bundles (`O-Bundle`), output written to files (`O-Artifact`), and checks and passes the program binds (`L-Sema`, `L-Bind`).
-  > `bin/doir` is a full-profile implementation.
+  > **In Plain English:** The full profile is the whole language: incremental `QueryDemand` memoization, custom towers (`L-Tower`), library-defined queries (`Q-Library`) and frontends (`I-Language`), multiple targets per build (`T-Value`, `T-Bridge`), bundles (`O-Bundle`), top-level build scripts (`O-Build`), output to files (`O-Artifact`), and LSP support.
+  > `bin/doir` and `libdoir` are full-profile implementations.
 - **[P-Core] The Core Profile:**  
   $$
-  \text{levels} = \{\varepsilon, D, \mathtt{std}, \text{the program}\} \quad D \text{ the intrinsic host target (T-Intrinsic)} \quad \mathtt{std} \text{ intrinsic, always present}
+  \text{single target } D \text{ (baked-in Mizu or caller-supplied DOIR-source JIT target)} \quad \land \quad \text{one-shot } \mathrm{WaterfallDemand} \text{ (no incremental query graph, no multi-target bridges/bundles, no file artifacts)}
   $$
   $$
-  \text{ill-formed: a call of } \mathrm{compiler.levels.make}, \mathrm{lower\_to}, \mathrm{check}, \mathrm{bind\_pass}, \mathrm{set\_host}, \mathrm{bundle}\text{, an output builtin (O-Section, O-Bits, O-Fixup, O-Artifact, O-Format), or a paste or import of } \mathtt{standard.doir}
+  \text{ill-formed in standalone P-Core user scripts: } \mathrm{compiler.levels.bundle},\ \mathrm{compiler.levels.set\_host}\text{ with } >1 \text{ target, cross-target } \mathrm{T\text{-}Bridge}\text{, and } \mathrm{compiler.build.*}/\mathrm{emit\_artifact}
   $$
-  > **In Plain English:** The core profile is the language an embedded JIT runs: one target, the machine the program runs on, with `std` already built in and the program on top.
-  > The tower is fixed, so the calls that build one, and the builtins that only a DOIR-source backend or format needs, are rejected with a `P-Core` diagnostic whose hint says the program needs the full compiler.
-  > `std` is never loaded from source, so a program that pastes or imports its own `standard.doir` is rejected the same way; every `std` name is there without it.
-  > `std.targets.compile_for` is accepted only with the host target, which makes it do nothing.
-  > Every other rule holds as in the full profile, so a program the core profile accepts means the same under the full one.
-  > Nothing in the core profile requires incremental compilation or memoization.
+  > **In Plain English:** The core profile is the lean embedded JIT profile (`libdoir_core` — Mizu JIT and Core JIT): it shares the exact same semantic engine, ECRS store, and `compiler.builder` as the full profile, but runs in single-target `WaterfallDemand` mode with zero query-entity overhead and compiles directly into memory (`L-Embed`).
+  > Standalone `libdoir_core` embeds **zero** `.doir` source files: the host supplies `std` (optional) and any native DOIR-source backend via disk paths, precompiled `.bin.doir` bytes, or a VFS callback (`H-Host`).
+  > Every rule the core profile accepts means the exact same thing under the full profile.
 
 ## 1. The Store, Bindings, and Internal Registers
 
@@ -396,14 +408,18 @@ A module is a pair $M = \langle E, C \rangle$ where $E \subseteq_{\mathrm{fin}} 
 | `TypeOf`         | `EntityId`                            | Source binding   | Type binding of this value; `type` for a type entity.                              |
 | `TypeDefinition` | $\mathbb{N}^3$                        | Source binding       | $\langle \text{size}, \text{align}, \text{unique} \rangle$ in bits.                |
 | `Alias`          | `EntityId`                            | Source binding   | Makes this entity another name for a binding.                                      |
-| `Pointer`        | $E \times \mathbb{N}$                 | Source binding       | $\langle \text{pointee}, \text{len} \rangle$ ($0 = \text{ptr}, >0 = \text{array}$). |
+| `PointerInformation` | $E \times \mathbb{N} \times \text{Kind}$ | Source binding | $\langle \text{kind}, \text{pointee}, \text{count} \rangle$ (`pointer`, `array`, `function_pointer`, or `vector`, `M-Ctor`, `SIMD-Vector`). |
 | `FunctionInputs` | `EntityId*`                           | Source binding   | Parameter bindings of a function type, or argument bindings of a call (`WF-Par`).  |
 | `FunctionReturn` | `EntityId`                            | Source binding   | Return type binding of a function type (`void` when omitted), copied onto functions declared with it. |
 | `Call`           | `EntityId`                            | Source binding   | Callee binding.                                                                    |
-| `ConstantVal`    | number or byte string                 | Source binding   | Literal payload (`V-Literal`).                                                     |
-| $C_A$            | value of type $A$                     | Attribute        | One component per attribute type $A$ (`AT-Type`).                                   |
-| `VirtualReg_\tau`  | `VRegId`                              | Internal IR      | The binding's internal virtual register (temporary) for target $\tau$ (`REG-Virt`).    |
-| `PhysicalReg_\tau` | `PRegId` $\cup$ `SpillSlot`           | Internal Backend | The binding's assigned hardware register or spill offset for target $\tau$ (`REG-Phys`). |
+| `ConstantValue`  | number or byte string                 | Source binding   | Literal payload (`V-Literal`).                                                     |
+| $C_A$            | value of type $A$                     | Attribute        | One component per attribute type $A$ (`AT-Type`, `AT-Query`).                      |
+| `LoweredFrom`    | `EntityId` $\times$ `RegionRole`      | Provenance       | Source entity and structured control-flow role that produced a lowered entity (`AT-Core`). |
+| `EffectEdge`     | `EntityId` $\times$ `EffectKind`      | Internal IR      | State-token ordering edge threading side effects, `volatile`, atomics, and `T-Bridge` barriers (`T-Order`, `MEM-Volatile`). |
+| `ExtraSuccessor` | `EntityId*`                           | Internal IR      | Out-of-band CFG successor label(s) honored by lowering, dead-code elimination, and register allocation (`CFG-Edge`). |
+| `VirtualRegister_\tau`  | `VirtualRegisterId`            | Internal IR      | The binding's internal virtual register (temporary) for target $\tau$ (`REG-Virt`).    |
+| `PhysicalRegister_\tau` | `PhysicalRegisterId` $\cup$ `SpillSlot` | Internal Backend | The binding's assigned hardware register or spill offset for target $\tau$ (`REG-Phys`, `AT-Core`). |
+| `CodeSpan_\tau`    | `SectionId` $\times \mathbb{N}^2$     | Emission         | Placed section and `[start_offset, end_offset)` byte range emitted for an entity under target $\tau$ (`AT-Core`). |
 | `Rank`           | `u16`                                 | Tower            | Rank of the entity's level in the tower (`L-Tower`).                               |
 | `Flags`          | $\mathcal{P}(F)$                      | Metadata         | Set of flags from the table below.                                                 |
 | `On`             | $\mathcal{P}(\text{target})$          | Metadata         | Targets given by `std.targets.compile_for`; absent means live wherever the parent is (`T-Live`). |
@@ -412,9 +428,9 @@ A module is a pair $M = \langle E, C \rangle$ where $E \subseteq_{\mathrm{fin}} 
 
 > **In Plain English:** Think of the compiler as an in-memory relational database or Entity-Component System (ECS).
 > Every variable, type, namespace, and literal is just an ID number (an entity id $e$).
-> Instead of using heavy object trees or AST nodes, each ID has "rows" of data attached to it—such as its name, its parent block, its data type, or its assigned virtual and physical registers.
-> In a multi-target build (`T-Value`), backend-specific components (`VirtualReg` and `PhysicalReg`) are indexed by target $\tau$, and `Lowered` relates an entity to every target whose descent has retired it, however many the build has.
-> Each target's part (its registers, and its own entry in `Lowered`) is written only by target $\tau$'s lowering, allowing independent targets to coexist in the store without clobbering each other.
+> Instead of using heavy object trees or separate debug/stackmap/unwind side tables, each ID has "rows" of data attached to it — its name, parent block, type, flags, assigned physical register, emitted byte span, CFG edges, and any user-defined library attributes (`AT-Core`, `AT-Query`).
+> In a multi-target build (`T-Value`, `T-Split`), every target-sensitive component (resolved target-dependent answers, `VirtualRegister`, `PhysicalRegister`, and `CodeSpan`) is indexed by target $\tau$ (with target 0 as the zero-overhead single-target fast path), and `Lowered` relates an entity to every target whose descent has retired it.
+> Each target's slice is written only by target $\tau$'s evaluation and lowering, allowing independent targets to coexist in the store without clobbering each other.
 
 The flag set $F$:
 
@@ -422,20 +438,24 @@ The flag set $F$:
 | ------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------- |
 | `Valueless`         | Parser (declaration without `=`)                               | Declared without a value (struct fields, bodiless functions).             |
 | `Namespace`         | `: namespace`                                                  | The entity is a namespace.                                                |
-| `Export`            | `export`                                                       | Visible to importing files (`I-Export`).                                  |
+| `Export`            | `export`                                                       | Visible to importing files (`I-Export`) and exported as a public global native symbol when declared at a build root (`O-Visibility`). |
 | `Comptime`          | `C-Constant`, `C-Call`, `C-Type`, `C-FnType`; comptime results (`FP-Address`, `MEM-Static`) | Known during the current level's comptime.                                |
 | `AlwaysComptime`    | `std.types.always_comptime`; builtins `type`, `block`, `deduced type`, `pack`, `compiler.entity`, `compiler.level` | On a type: every value of it is `Comptime` (`C-Type`). On a function type, additionally: every call through it folds (`C-Call`). |
 | `NeverComptime`     | `std.types.never_comptime`                                     | Calls through this function type are never folded (`C-Call`); they are still specialized (`C-Specialize`). |
 | `Union`             | `std.types.union`                                              | Fields overlap at offset 0 (`S-Field`).                                   |
 | `Packed`            | `std.types.packed`                                             | Fields are packed to the bit, with no padding (`S-Field`).                |
+| `Integer`           | `compiler.base_type`, `compiler.signed_base_type`              | The type is a machine integer (`S-Numeric`, `N-Limits`).                  |
 | `Signed`            | `compiler.signed_base_type`                                    | Arithmetic, comparison and extension on the type are two's-complement signed (`S-Numeric`). |
-| `Float`             | `compiler.float_base_type`                                     | Arithmetic and comparison on the type are IEEE 754 (`S-Numeric`, `N-Float`). |
+| `Float`             | `compiler.float_base_type`, `compiler.bfloat_base_type`        | Arithmetic and comparison on the type are floating-point (`S-Numeric`, `N-Float`). |
+| `BFloat`            | `compiler.bfloat_base_type`                                    | Brain floating-point format (`bf16`: 8 exponent bits, 7 fraction bits; `S-Numeric`, `N-Float`). |
 | `ReadOnly`         | `std.pointers.read_only`                                       | Storing through a pointer of this type is a diagnostic.                   |
 | `Inline`            | `std.functions.always_inline` on a function type; `inline` keyword on a call | The body is spliced into the caller (`C-Inline`).                         |
 | `NeverInline`       | `std.functions.never_inline`                                   | Calls through this function type are never inlined by the optimizer; a call that must be spliced (`B-Inline`) is ill-formed. |
 | `Flatten`           | `std.functions.always_inline_recursively` on a function type; `flatten` keyword on a call | The body and everything it calls are inlined.                             |
 | `Tail`              | `tail` keyword on a call                                       | The call is emitted as a tail call (`B-Tail`).                            |
+| `Terminator`        | `compiler.mark_terminator`, `std.functions.mark_terminator` on a function type | A call through this function type terminates its enclosing block (`WF-Term`, `B-Defer`). |
 | `Pure`              | Compiler only                                                  | An unused call may be removed; never set on modifiers (`M-Impure`).       |
+| `Vector`            | `std.types.vector`                                             | The type is a fixed-width SIMD vector (`SIMD-Vector`, `S-Struct`).        |
 
 ### **[SSA] Single Static Assignment of Bindings**
 
@@ -453,14 +473,13 @@ $$
 \frac{\pi : E \to E' \text{ a bijective renumbering} \quad \text{no comptime evaluation is running}}{\forall C, e: \quad C'(\pi(e)) = \pi^{*}(C(e))}
 $$
 
-where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Parent`, `Block`, `TypeOf`, `Alias`, `Pointer`, `FunctionInputs`, `FunctionReturn`, `Call`, the targets in `On` and `Lowered`, every attribute component $C_A$ whose value holds a `compiler.entity` or a function, the comptime value of every binding of an always-comptime type — `compiler.entity`, `compiler.level`, `type`, `block`, `pack` — or of a function pointer type, the positioned effect logs behind `C-Order`, and the keys and values of query entities).
+where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Parent`, `Block`, `TypeOf`, `Alias`, `Pointer`, `FunctionInputs`, `FunctionReturn`, `Call`, `LoweredFrom`, `EffectEdge`, `ExtraSuccessor`, the targets in `On` and `Lowered`, every attribute component $C_A$ whose value holds a `compiler.entity` or a function, the comptime value of every binding of an always-comptime type — `compiler.entity`, `compiler.level`, `type`, `block`, `pack` — or of a function pointer type, the positioned effect logs behind `C-Order`, and the keys and values of query entities).
 
 > **In Plain English:** Entity ids are plain natural numbers and may be renumbered (compaction, canonical ordering, matching a reparse to the previous parse).
 > A renumbering is sound only if every holder of an entity id is rewritten in the same step: entity-valued components, attribute values, comptime values that are entities (a `meta.entity` binding's value is an id), and query memo tables.
 > Renumbering happens only between levels (`L-Stage`) or between edits, when no interpreted frame and no comptime memory exist (`MEM-Comptime`), so no entity id can be hiding in untyped bytes.
 > The one value that does reach memory is a function address (`FP-Address`), which may be stored in static storage at comptime (`MEM-Static`); in memory it is a relocation the store issues and rewrites, never a raw id (`H-ABI`).
-> `compiler.entity` is always-comptime, so an entity id never reaches runtime or static storage (`MEM-Escape`).
-> The legacy compiler's comptime corruption, which once motivated generational keys, came from holders that were skipped; under this discipline it cannot arise.
+> `compiler.entity` is always-comptime, so an entity id never reaches runtime or static storage (`MEM-Escape`), preventing stale-entity corruption across renumberings.
 
 ---
 
@@ -468,7 +487,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
 
 - **[val] Value Components:**  
   $$
-  \text{val}(e) = \{\, k \in \{\text{ConstantVal}, \text{Call}, \text{FunctionReturn}, \text{Block}\} \mid e : k \,\} \;\cup\; \{\, \text{Valueless} \mid \text{Valueless} \in \text{Flags}(e) \,\}
+  \text{val}(e) = \{\, k \in \{\text{ConstantValue}, \text{Call}, \text{FunctionReturn}, \text{Block}\} \mid e : k \,\} \;\cup\; \{\, \text{Valueless} \mid \text{Valueless} \in \text{Flags}(e) \,\}
   $$
   > **In Plain English:** The set of value sources an entity has: which of the constant, call, return-type and block components it carries, plus `Valueless` if it is explicitly marked as having no value.
 - **[WF-Val] Single Binding Definition:**  
@@ -506,15 +525,20 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   > A body cannot consume one without a copy of its own, so passing one through a function pointer is ill-formed (`FP-Call`).
   > A folded or inlined call is not emitted, so it is not subject to the rule; the transition primitive is exempt, since converting to runtime is exactly what it does.
   > An emitted terminator is a call like any other (`C-Term`).
-- **[WF-Term] Explicit Terminators:**  
+- **[WF-Term] Explicit Flag-Driven Terminators:**  
   $$
-  \text{Every function body, every block binding (of type } \mathtt{block}\text{, or the direct value of a declaration not of type } \mathtt{type} \text{ or } \mathtt{namespace}\text{, B-Result), and the program's root on the host target, where it executes as a script (L-Entry) must end with a call to a terminator } (\mathtt{std.return}, \mathtt{std.block_result}, \mathtt{std.halt}\text{, their level-0 forms } \mathtt{compiler.return} \text{ and } \mathtt{compiler.block\_result}\text{, or a } \mathtt{tail} \text{ call, B-Tail}).
+  \mathrm{isTerm}(c) \iff c : \text{Call} \land \bigl(\text{Tail} \in \text{Flags}(c) \;\lor\; \text{Terminator} \in \text{Flags}(\alpha(\text{TypeOf}(\alpha(\text{Call}(c)))))\bigr)
   $$
-  > **In Plain English:** Execution can never "fall off the edge" of a block.
-  > This applies to every block that runs, including the blocks spliced in by `std.if` and `B-Loop` bodies: an empty branch still has to say how it ends, so a do-nothing branch is `skip : block = { _ : _ = std.block_result(std.nothing) ; }` (`WF-Void`).
-  > The rule is syntactic, so a `block` binding must end properly even if nothing ever runs it.
-  > Code that sees no machine, such as a bundle's writer (`O-Bundle`), has no `std` to name and ends its bodies with `compiler.return` and `compiler.block_result`.
-  > Bodies that are never executed — a type definition, a namespace, the root of a file that is not the program, or the root of an accelerator/compute target where the file contributes only exported entry points (`L-Entry`) — are not held to it.
+  $$
+  \mathrm{isLabel}(c) \iff c : \text{Call} \land \alpha(\text{TypeOf}(c)) = \mathtt{compiler.label}
+  $$
+  $$
+  \text{Every executed block } B = \langle s_1, \dots, s_m \rangle \text{ satisfies } m \ge 1 \land \mathrm{isTerm}(s_m) \land \forall i < m.\ \bigl(\mathrm{isTerm}(s_i) \implies \mathrm{isLabel}(s_{i+1})\bigr)
+  $$
+  > **In Plain English:** Execution can never "fall off the edge" of a block, and no unreachable statement may follow a terminator inside the same block — the sole legal statement immediately following a terminator inside a flat block is a label placement (`std.place_label()`) opening a new reachable basic block (`B-Label`).
+  > Instead of hardcoding a fixed list of names in the parser, termination is a first-class flag on function types (`Flags.Terminator`), set by `compiler.mark_terminator` (`H-Boot`) and `std.functions.mark_terminator` (`M-Flag`) — so `compiler.{return, block_result}`, `std.{return, block_result, halt, jump_to, jump_relative}`, `std.os.process.exit`, and any user- or library-defined noreturn function (such as `panic` or `abort`) are checked by one uniform semantic rule after resolution and type checking.
+  > This applies to every executed block: function bodies, `block` bindings (including empty branches such as `skip : block = { _ : _ = std.block_result(std.nothing) }`, `WF-Void`), and an executable program's root on the host target (`L-Entry`).
+  > Bodies that are never executed — a type definition, a namespace, an untaken `C-Splice` branch, a library/object/build-script root (`O-Build`), the root of a non-program file, or a compute target root (`L-Entry`) — are exempt.
 - **[WF-Void] Returning and Yielding Nothing:**  
   $$
   \frac{f : (\dots) \to \mathtt{void} \;\lor\; \text{the value of block } B \text{ is unused}}{\mathrm{std.return}(\mathrm{std.nothing}) \text{ in } f \quad\text{and}\quad \mathrm{std.block\_result}(\mathrm{std.nothing}) \text{ in } B \text{ are the terminators that hand back no value}}
@@ -561,7 +585,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   e : \text{Alias} \implies C(e) = C(\alpha(e)) \quad \text{for every component } C \notin \{\text{Name}, \text{Parent}, \text{Alias}\}, \text{ and } \text{Flags}(e) \setminus \{\text{Export}\} = \text{Flags}(\alpha(e)) \setminus \{\text{Export}\}
   $$
   > **In Plain English:** An alias is another name for the same object, not a new object.
-  > Reading its type, value, flags, virtual register or physical register reads those of the aliased entity; in particular $\text{VirtualReg}_\tau(e) = \text{VirtualReg}_\tau(\alpha(e))$ and $\text{PhysicalReg}_\tau(e) = \text{PhysicalReg}_\tau(\alpha(e))$ for each target $\tau$.
+  > Reading its type, value, flags, virtual register or physical register reads those of the aliased entity; in particular $\text{VirtualRegister}_\tau(e) = \text{VirtualRegister}_\tau(\alpha(e))$ and $\text{PhysicalRegister}_\tau(e) = \text{PhysicalRegister}_\tau(\alpha(e))$ for each target $\tau$.
   > The only flag an alias owns is its own `Export`.
 - **[A-Bind] Results That Are Entities Bind as Aliases:**  
   $$
@@ -684,16 +708,16 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   > The pasted declarations are the includer's own: they belong to its level (`L-Tower`), run in its lexical comptime order and freeze with it (`C-Order`, `L-Freeze`), may modify and be modified by the declarations around them, and are read by the scan like any other line (`L-Scan`).
   > Nothing is evaluated or frozen separately and no aliases are added, so pasting one file twice into a block declares its names twice (`WF-Unique`).
   > At level scope the scan pastes the file before ascent, so there the path must be a name bound to a string literal.
-  > This is how a backends file fills a backend namespace from `machine.doir` (`reference/backends.doir`).
+  > This is how a backends file composes its four orthogonal layers (`reference/architecture.doir`, `reference/abi.doir`, `reference/operating_system.doir`, `reference/format.doir`) into one target namespace (`OS-Target`).
   > It is a bootstrap name (`H-Boot`): wherever `std` can be named, `std.import` gives a finished, separately compiled file instead (`I-Import`).
-- **[I-Language] Foreign-Language Blocks:**  
+- **[I-Language] Foreign-Language Frontends as DOIR Libraries (`compiler.levels.bind_frontend`):**  
   $$
-  \mathtt{language}\ \texttt{"}n\texttt{"}\ \{\ \text{text}\ \} \rightsquigarrow \text{the declarations the host's frontend for } n \text{ produces from text, added to the enclosing block at that position}
+  \frac{\mathrm{compiler.levels.bind\_frontend}(f, n) \quad \mathtt{language}\ \texttt{"}n\texttt{"}\ \{\ \text{text}\ \} \text{ at position } k \text{ in block } B}{f(\text{text}, B, k) \text{ constructs declarations directly into } B \text{ through } \mathtt{compiler.builder} \text{ (IR-Build)}}
   $$
-  > **In Plain English:** DOIR can carry source written in another language.
-  > The text between the matched braces is not parsed as DOIR; it is handed to the frontend the host registers for that name, which turns it into ordinary declarations in place.
-  > A name with no registered frontend is an error.
-  > Which frontends exist is the host's business; this repository's compiler registers none, so it parses a `language` block and reports it as this error.
+  > **In Plain English:** DOIR can embed source written in another language — and the frontend for that language is itself an ordinary DOIR library bound via `compiler.levels.bind_frontend(fn, "name")` (or registered by a host embedder).
+  > The text between matched braces is handed as a raw byte slice to `fn` along with the target block entity and insertion position; `fn` emits DOIR declarations directly into ECRS using `compiler.builder` (`IR-Build`, `IR-Invariants`) without round-tripping through DOIR source text.
+  > Because `fn` runs as JIT-compiled comptime code (`L-Bind`) and stamps source annotations (`AT-Source`), diagnostics and DWARF debug info point straight back to the embedded language's lines.
+  > Naming an unregistered language is a compile error with a hint naming `bind_frontend`.
 - **[I-Extern] Bodyless Declarations Are Prototypes:**  
   $$
   \frac{f : \text{FunctionType} \quad \text{val}(f) = \{\text{FunctionReturn}, \text{Valueless}\}}{f \text{ is callable; a call to it calls the definition bound to it}}
@@ -722,7 +746,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   $$
   \begin{aligned}
   \text{base} &\approx \text{base} \\
-  \text{Pointer}\langle p_1, n \rangle &\approx \text{Pointer}\langle p_2, n \rangle && \text{if } p_1 \sim p_2 \\
+  \text{PointerInformation}\langle k, p_1, n \rangle &\approx \text{PointerInformation}\langle k, p_2, n \rangle && \text{if } p_1 \sim p_2 \\
   \text{aggregate}\langle f_1..f_k \rangle &\approx \text{aggregate}\langle g_1..g_k \rangle && \text{if } \text{Flags} \cap \{\text{Packed}, \text{Union}\} \text{ agree and } \text{TypeOf}(f_i) \sim \text{TypeOf}(g_i) \\
   (p_1..p_k) \to r &\approx (q_1..q_k) \to s && \text{if } \text{TypeOf}(p_i) \sim \text{TypeOf}(q_i) \text{ and } r \approx_\alpha s
   \end{aligned}
@@ -735,12 +759,15 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   > Field names and flags other than `Packed` and `Union` do not count.
   > The relation is read coinductively, so a recursive type (`TF-Self`) compares equal to itself without being reported as a cycle (`Q-Cycle`).
   > Crossing between non-equivalent types is an explicit `std.reinterpret_bits`.
-- **[S-Numeric] Signed and Float Base Types:**  
+- **[S-Numeric] Integer, Signed, Float, and BFloat Base Types:**  
   $$
-  \text{signed\_base\_type}(s, a) \rightsquigarrow \langle s, a, \nu_{\text{signed}} \rangle,\ \text{Signed} \qquad \text{float\_base\_type}(s, a) \rightsquigarrow \langle s, a, \nu_{\text{float}} \rangle,\ \text{Float}
+  \text{base\_type}(s, a) \rightsquigarrow \langle s, a, 0 \rangle,\ \text{Integer} \qquad \text{signed\_base\_type}(s, a) \rightsquigarrow \langle s, a, \nu_{\text{signed}} \rangle,\ \text{Integer} \cup \text{Signed}
   $$
-  > **In Plain English:** Signedness and floating point are part of a type's identity: the two reserved discriminators keep `i64` apart from `u64` and `f64` from both under `S-Struct`, so `std.pointer_difference` is a distinct type from `std.pointer_sized` and converts to it only through `std.numbers.widen`, `truncate`, or `std.reinterpret_bits`.
-  > Operations that care (`std.is_less`, `std.divide`, `std.shift_right`, `std.numbers.widen`) read the `Signed` or `Float` flag of their operand type (§13).
+  $$
+  \text{float\_base\_type}(s, a) \rightsquigarrow \langle s, a, \nu_{\text{float}} \rangle,\ \text{Float} \qquad \text{bfloat\_base\_type}(s, a) \rightsquigarrow \langle s, a, \nu_{\text{bfloat}} \rangle,\ \text{Float} \cup \text{BFloat}
+  $$
+  > **In Plain English:** Signedness and floating-point format are part of a type's identity: reserved discriminators keep `i64` apart from `u64`, `f64` apart from both, and IEEE binary16 (`f16`) apart from bfloat16 (`bf16`) under `S-Struct`, so `std.pointer_difference` is distinct from `std.pointer_sized` and `f16` is distinct from `bf16` (converting only through `std.numbers.widen`, `truncate`, `float_convert`, or `std.reinterpret_bits`).
+  > Operations that care (`std.is_less`, `std.divide`, `std.shift_right`, `std.numbers.widen`, `std.numbers.float_convert`) read the `Integer`, `Signed`, `Float`, and `BFloat` flags of their operand type (§13).
 - **[S-Field] Layout in Memory:**  
   $$
   \text{storage}(T) = \text{alignUp}(\text{size}(T), 8) \qquad \text{malign}(T) = \max(\text{align}(T), 8) \qquad \text{stride}(T) = \text{alignUp}(\text{storage}(T), \text{malign}(T))
@@ -786,6 +813,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   | `std.functions.always_inline`   | `Inline`            |
   | `std.functions.never_inline`    | `NeverInline`       |
   | `std.functions.always_inline_recursively`  | `Flatten`           |
+  | `std.functions.mark_terminator` | `Terminator`        |
 
   A type carrying both `AlwaysComptime` and `NeverComptime`, or both `Inline` and `NeverInline`, is ill-formed.
   Not flag modifiers: the constructors `std.types.pointer`, `std.types.array`, `std.types.function_pointer` (`M-Ctor`) and `std.types.distinct_copy` (`M-Distinct`), `std.types.set_attribute_id` (`AT-Id`), `std.functions.set_symbol_name` (`M-SymbolName`) and `std.functions.load_from_library` (`FP-Load`).
@@ -814,7 +842,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   > New entities a higher level creates — specializations, former results — belong to that higher level (`L-Tower`), so they are not frozen yet.
 - **[M-Ctor] Type Constructors:**  
   $$
-  \frac{e \vdash a \Downarrow t' \quad t = \alpha(t') \quad t : \text{TypeDefinition} \quad c = \text{the former result for } t \text{ (TF-Memo)}}{\begin{aligned} \mathrm{std.types.pointer}(a) &\rightsquigarrow \text{Pointer}(c) = \langle t, 0 \rangle;\ \text{TypeDefinition}(c) = \langle \text{size}(\mathtt{std.pointer\_sized}), \text{align}(\mathtt{std.pointer\_sized}), 0 \rangle \\ \mathrm{std.types.array}(a, n) &\rightsquigarrow \text{Pointer}(c) = \langle t, n \rangle;\ \text{TypeDefinition}(c) = \langle n \cdot \text{stride}(t), \text{malign}(t), 0 \rangle \\ \mathrm{std.types.function\_pointer}(a) &\rightsquigarrow \text{Pointer}(c) = \langle t, 0 \rangle;\ \text{TypeDefinition}(c) = \langle \text{size}(\mathtt{std.pointer\_sized}), \text{align}(\mathtt{std.pointer\_sized}), \nu_{\text{fn}} \rangle \end{aligned}}
+  \frac{e \vdash a \Downarrow t' \quad t = \alpha(t') \quad t : \text{TypeDefinition} \quad c = \text{the former result for } t \text{ (TF-Memo)}}{\begin{aligned} \mathrm{std.types.pointer}(a) &\rightsquigarrow \text{PointerInformation}(c) = \langle \text{pointer}, t, 0 \rangle;\ \text{TypeDefinition}(c) = \langle \text{size}(\mathtt{std.pointer\_sized}), \text{align}(\mathtt{std.pointer\_sized}), 0 \rangle \\ \mathrm{std.types.array}(a, n) &\rightsquigarrow \text{PointerInformation}(c) = \langle \text{array}, t, n \rangle;\ \text{TypeDefinition}(c) = \langle n \cdot \text{stride}(t), \text{malign}(t), 0 \rangle \\ \mathrm{std.types.function\_pointer}(a) &\rightsquigarrow \text{PointerInformation}(c) = \langle \text{function\_pointer}, t, 0 \rangle;\ \text{TypeDefinition}(c) = \langle \text{size}(\mathtt{std.pointer\_sized}), \text{align}(\mathtt{std.pointer\_sized}), \nu_{\text{fn}} \rangle \\ \mathrm{std.types.vector}(a, n) &\rightsquigarrow \text{PointerInformation}(c) = \langle \text{vector}, t, n \rangle;\ \text{Flags}(c) \supseteq \{\text{Vector}\};\ \text{TypeDefinition}(c) = \langle n \cdot \text{size}(t), \text{nextPow2}(n \cdot \text{size}(t)), \nu_{\text{vec}} \rangle \end{aligned}}
   $$
   > **In Plain English:** Type constructors do not modify the input type $t$; they return the type built from it, creating it on the first call and returning the same entity on every later call with the same arguments (`TF-Memo`).
   > That type is an ordinary type definition with a pointer-sized layout (pointer) or $n$ strided elements (array), so pointers to pointers are legal and `S-Struct` can compare it.
@@ -875,7 +903,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   > If you want an actual copy in hardware, you must explicitly call `std.copy()` or `std.move()`.
 - **[V-Copy / V-Move] Value Duplication:**  
   $$
-  \mathrm{std.copy}(T, v) \rightsquigarrow \text{fresh binding } c \text{ with fresh } \text{VirtualReg}_\tau(c) \text{ per lowered target } \tau; \quad v \text{ remains live}
+  \mathrm{std.copy}(T, v) \rightsquigarrow \text{fresh binding } c \text{ with fresh } \text{VirtualRegister}_\tau(c) \text{ per lowered target } \tau; \quad v \text{ remains live}
   $$
   $$
   \mathrm{std.move}(T, v) \rightsquigarrow \mathrm{std.copy}(T, v); \quad \text{any read of } v \text{ at a later lexical position is ill-formed}
@@ -963,6 +991,8 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
 
 ## 7. Blocks, Control Flow, and Block Results
 
+*(Rules `B-Inline`, `B-Scope`, `B-Result`, `B-Return`, `B-Label`, `B-Tail`, and `CFG-Edge` belong to the **Core Compiler Contract**; structured `B-If`, `B-Loop`, and `B-Defer` belong to the **Standard Library (`std`) Contract** and may be lowered by JIT-compiled DOIR passes over `compiler.builder` and `compiler.attributes`.)*
+
 - **[B-Inline] Blocks as Values:**  
   $$
   \frac{c : \text{Call} \quad a \in \text{FunctionInputs}(c) \quad \text{TypeOf}(a) = \mathtt{block}}{c \text{ is inlined (C-Inline), and } B(a) \text{ runs in the caller's frame, its names resolved where } a \text{ was written}}
@@ -1020,13 +1050,22 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   >   A `std.return` out of the body (`B-Return`) frees what the loop had allocated.
   >
   > Each run of a block binds its declarations afresh (`SSA`), so nothing carries from one iteration to the next except memory: a loop mutates its counter through a stack cell (`std.stack.allocate` plus `std.pointers.store`), allocated before the loop (`MEM-Stack`).
-- **[B-Defer] Deferred Blocks:**  
+- **[B-Defer] Block-Scoped Deferred Blocks (`lower_defers`):**  
   $$
-  \mathrm{std.defer}(b) \rightsquigarrow b \text{ runs when the enclosing function returns, after every later-deferred block}
+  \frac{\mathrm{std.defer}(d) \text{ appears in block } B_k \text{ before terminator } t \text{ exiting scopes } B_k, \dots, B_j}{\text{lowering copies } \langle \_ : \mathtt{void} = \mathrm{std.run\_block}(d) \rangle \text{ in LIFO order immediately before } t}
   $$
-  > **In Plain English:** A deferred block runs at every exit of the function it is written in, in reverse order of the `defer` calls that were reached; for an inlined function, at the end of its splice.
-  > It yields `std.nothing`.
-  > A `defer` that is never reached defers nothing.
+  > **In Plain English:** `std.defer(d)` registers a `void`-yielding cleanup block `d` in the lexical block scope where the `std.defer` statement sits.
+  > An explicit `lower_defers` pass (expressible as a DOIR `bind_pass` over the ECRS store, running before control-flow flattening) removes each `std.defer(d)` registration and splices `_ : void = std.run_block(d)` in reverse registration order (LIFO) immediately before every terminator that exits that scope:
+  > - `std.block_result` / `compiler.block_result` unwinds only the current block's active defers.
+  > - `std.jump_to(lbl)` unwinds every active defer scope strictly inside `lbl`'s enclosing block.
+  > - Function- and process-leaving terminators (`std.return`, `tail`, `std.halt`, `std.os.process.exit`, and any custom `mark_terminator` call) unwind all active enclosing scopes in the function from innermost to outermost before running the terminator itself.
+  > Because unwinding is fully lexical and lowered statically, `std.defer` carries zero runtime tracking overhead, defers inside loop bodies clean up on every iteration, and a `defer` inside an unreached branch never runs.
+- **[CFG-Edge] Generic Extra CFG Successors (`ExtraSuccessor`):**  
+  $$
+  \frac{s : \text{ExtraSuccessor} \quad l \in \text{ExtraSuccessor}(s)}{l \in \mathrm{succ}(s) \text{ in lowering, dead-code elimination, and register allocation (REG-Phys)}}
+  $$
+  > **In Plain English:** A library pass (such as a zero-cost table-driven exception runtime or coroutine transform) may attach an `ExtraSuccessor` component naming a label `l` to a call or statement `s` in ECRS (`AT-Core`).
+  > Lowering, dead-code elimination, and `assign_registers` treat `l` as a real control-flow successor of `s`, keeping `l`'s block reachable and keeping any binding used in `l` live across `s` — without baking any exception ABI or runtime semantics into the core compiler.
 - **[B-Label] Labels and Jumps:**  
   $$
   \langle n : \mathtt{std.label} = \mathrm{std.place\_label}() \rangle \text{ marks its position as label } n; \quad \mathrm{std.jump\_to}(n),\ \mathrm{std.jump\_to\_if}(c, n) \text{ transfer to label } n \text{ in the same function}
@@ -1039,11 +1078,11 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   > `jump_relative` and `jump_relative_if` count machine instructions, so only a backend can use them meaningfully.
   > A binding read after a label must be bound on every path that reaches the read (`WF-Order`).
   > The values the jumps return have no meaning at the `std` level.
-- **[B-Tail] Tail Calls:**  
+- **[B-Tail] O(1)-Stack Tail Calls:**  
   $$
-  \frac{\langle c : \tau = \mathtt{tail}\ f(\dots) \rangle \text{ in the body of } g}{c \text{ is a terminator (WF-Term): it is the last declaration of its block, } f\text{'s return type is equivalent to } g\text{'s (S-Struct), and it returns } f\text{'s result from } g}
+  \frac{\langle c : \tau = \mathtt{tail}\ f(\dots) \rangle \text{ in the body of } g}{c \text{ is a terminator (WF-Term): it is the last declaration of its block, } f\text{'s return type is equivalent to } g\text{'s (S-Struct), active defers run before } c \text{ (B-Defer), and } c \text{ returns } f\text{'s result from } g}
   $$
-  > **In Plain English:** A `tail` call ends its block the way `std.return` does: `_ : _ = tail g(v)` returns `g(v)`'s result from the enclosing function, so the call can reuse the caller's frame and jump instead of call.
+  > **In Plain English:** A `tail` call ends its block the way `std.return` does: `_ : _ = tail g(v)` runs any active defers in the caller, restores callee-saved registers, tears down the caller's frame, and transfers control to `g` via a sibling jump (`jmp rel32` / `jmp reg` on x86-64, `jumpTo` on Mizu) in **O(1) stack space** whenever outgoing arguments fit in argument registers or within the caller's incoming stack-argument slots (falling back to `call` + `ret` only when outgoing stack arguments exceed incoming slots or across a `T-Bridge`).
   > Nothing may follow it in its block, and the callee must return the type the caller does.
   > Written in a spliced block, it leaves the function like an early `std.return` (`B-Return`); in an inlined function it ends the splice, whose value is the call's (`C-Inline`).
   > Outside a function body there is nothing to return from, so a `tail` call there is ill-formed.
@@ -1169,7 +1208,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
 
 - **[C-Constant] Literals Are Comptime Values:**  
   $$
-  \frac{e : \text{ConstantVal}}{\text{Flags}(e) := \text{Flags}(e) \cup \{\text{Comptime}\}}
+  \frac{e : \text{ConstantValue}}{\text{Flags}(e) := \text{Flags}(e) \cup \{\text{Comptime}\}}
   $$
   > **In Plain English:** A literal bound to a name is known at compile time by definition, so it carries `Comptime` like any other binding.
   > It is not special in any other way: `WF-Arg` requires it to be named before it is passed anywhere, and `WF-ToRuntime` requires it to be converted to runtime before an emitted call can use it.
@@ -1242,7 +1281,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   \frac{T \text{ deduced, unsolved by D-Deduce} \quad \text{the body opens with } \mathrm{std.diagnostics.assert}(\mathrm{std.types.is\_same\_type}(P, g(\dots T \dots)), m) \quad P \text{ solved} \quad P = g(\dots \tau \dots) \text{ (M-Ctor)}}{T := \tau}
   $$
   > **In Plain English:** A parameter line cannot write `std.types.pointer(T)` (`TF-Name`), so a function taking a pointer to its deduced `T` takes a deduced `Tptr` and opens its body by asserting `std.types.is_same_type(Tptr, std.types.pointer(T))`.
-  > Deduction reads those opening assertions: once `Tptr` is solved, the assertion runs as a match rather than a test, and if `Tptr` was built by the same type constructor (`std.types.pointer`, `std.types.array` or `std.types.function_pointer`), `T` is solved from what it was built from (its `Pointer` component), recursively for a constructor applied to a constructor, to the depth `IL-Deduce` sets.
+  > Deduction reads those opening assertions: once `Tptr` is solved, the assertion runs as a match rather than a test, and if `Tptr` was built by the same type constructor (`std.types.pointer`, `std.types.array`, `std.types.function_pointer`, or `std.types.vector`), `T` is solved from what it was built from (its `PointerInformation` component), recursively for a constructor applied to a constructor, to the depth `IL-Deduce` sets.
   > A `Tptr` the constructor did not build, a `distinct_copy` of one included (`M-Distinct`), solves nothing, and `T` is left to `D-Deduce`'s error; once every parameter is solved the assertion is an ordinary one (`DG-Assert`).
   > The opening is the body's leading run of such assertions and the bindings they name (the constructed type, the condition, the message); deduction reads nothing after it, so a caller's deduction depends on the callee's signature and those lines alone.
 - **[C-Splice] Comptime Block Selection:**  
@@ -1311,9 +1350,18 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   $$
   \frac{\text{answering question } q \text{ requires the answer to } q}{\text{ill-formed, reported with the chain of questions that closes the cycle}}
   $$
-  > **In Plain English:** Every question the compiler answers — what a name or alias resolves to, a type's layout, a deduced type, the value of a comptime call — may need the answers to others, and one that needs its own answer is an error naming the loop: an alias chain back to itself, a struct that contains itself by value, a comptime call whose argument is its own result.
-  > A query-driven implementation finds the loop on its stack of running queries, and an in-order one on its stack of declarations being evaluated; both report the same chain.
+  > **In Plain English:** Every question the compiler answers — what a name or alias resolves to, a type's layout, a deduced type, the value of a comptime call, or a library-defined query (`Q-Library`) — may need the answers to others, and one that needs its own answer is an error naming the loop: an alias chain back to itself, a struct that contains itself by value, a comptime call whose argument is its own result.
+  > `QueryDemand` finds the loop on its stack of running queries, and `WaterfallDemand` on its stack of active evaluations; both report the same chain.
   > A comptime evaluation that never terminates does not compile: it stops at the step limit (`IL-Steps`) with a diagnostic.
+- **[Q-Library] Library-Defined Memoized Queries (`compiler.levels.bind_query`):**  
+  $$
+  \frac{\mathrm{compiler.levels.bind\_query}(f, \nu) \quad \text{pure } f(\kappa) \to V}{\text{calling } f(\kappa) \text{ under QueryDemand memoizes on } \langle f, \kappa, \tau \rangle\text{, tracks all ECRS reads, fires early cutoff on equal } V\text{, and owns every attribute } f \text{ writes}}
+  $$
+  > **In Plain English:** Libraries do not merely scan existing ECRS components (`AT-Query`) or run mutating passes (`L-Bind`) — they can add **their own incremental queries** to the compiler's query engine.
+  > A library binds a pure analysis function (such as dominators, alias analysis, escape analysis, liveness, or taint tracking) with `compiler.levels.bind_query(f, name)` at level scope.
+  > Under `QueryDemand` (`P-Full`), every ECRS read `f` makes through `compiler.attributes` is automatically recorded in the query's `Reads`; if `f` writes derived analysis attributes to entities, those components belong to `f`'s `Outputs` and are cleanly evicted on invalidation; if an edit leaves `f`'s inputs unchanged (or `f` recomputes an equal result), early cutoff prevents downstream passes from re-running.
+  > Under `WaterfallDemand` (`P-Core`), `f` executes directly on demand with cycle detection (`Q-Cycle`).
+  > Mutating IR declarations (calls, blocks, types) inside a bound query is forbidden (`M-Freeze`); only pure return values and query-owned analysis attributes are permitted.
 
 ---
 
@@ -1323,10 +1371,10 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   $$
   \frac{f \text{ a bodyless prototype} \quad \text{Rank}(f) \ge 1 \quad \text{AlwaysComptime} \in \text{Flags}(\alpha(\text{TypeOf}(f)))}{f \text{ is supplied by the comptime host, at every level, for every target}}
   $$
-  > **In Plain English:** A prototype whose type is marked `std.types.always_comptime` only ever runs inside the compiler, so the compiler's host supplies it: `std.meta.*`, `std.import`, `std.attributes.*`, `std.packs.*`, `std.diagnostics.*`, `std.functions.address` and `bind_arguments`, `std.load_library`, `std.static.allocate`, `std.pointers.read_only`, and the rest listed in [`reference/host.doir`](reference/host.doir).
+  > **In Plain English:** A prototype whose type is marked `std.types.always_comptime` only ever runs inside the compiler, so the compiler's host supplies it (`reference/host.doir`): `std.import`, `std.diagnostics.*`, `std.packs.*`, `std.functions.address` and `bind_arguments`, `std.static.*`, comptime memory/numeric/vector/atomic primitives, and aliases to the Level-0 `compiler.attributes` and `compiler.builder` floor.
+  > Reflection helpers in `std.meta.*` that read ECRS components (`type_of`, `name_of`, `size_bits`, `field_count`, `is_call`, …) are **not** bespoke host hooks — they are thin DOIR wrappers over `compiler.attributes` (`AT-Core`, `AT-Query`, `RF-Wrapper`).
   > Every other prototype is supplied by a lower level or the linker (`I-Extern`).
-  > The bodyless builtins of level 0 are not hooks: they are the bootstrap, which the compiler implements itself (`H-Boot`).
-  > A hook is neither DOIR source nor machine code: it is one entry in the `HostServices` table (`H-Services`), which a mizu backend reaches through an instruction of the comptime machine and a native JIT through a direct call.
+  > A hook is one entry in the `HostServices` table (`H-Services`), which Mizu reaches through a host-call opcode and the native JIT through a direct indirect call.
 - **[H-Services] The HostServices Table:**  
   $$
   \text{HostServices} = \langle h_1, \dots, h_n \rangle \quad \text{one C-ABI function pointer per host hook listed in } \texttt{reference/host.doir}\text{, looked up by name (H-ABI)}
@@ -1353,39 +1401,37 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   > Neither is interpreted, and `H-Det` guarantees both give the same answer.
   >
   > `compiler` holds two kinds of name, and nothing else.
-  > The **bootstrap** is what gets a first implementation off the ground before level 1 can run: enough to build primitive types and emit bytes.
-  > The **floor** is what code that cannot name `std` needs: the levels below `std` (level 0 and the backends of level 1, which `L-Mono` keeps from naming it) and builds that do not include `standard.doir` at all, since DOIR does not depend on `std` existing.
-  > Every other name is a host hook or `std`: a name that can be written in DOIR over hooks belongs in `std` (`RF-Wrapper`), and a name the host must supply is a host hook.
+  > The **bootstrap** is what gets a first implementation off the ground before Level 1 can run: primitive type formers and minimal encoding helpers.
+  > The **floor** is what code that cannot name `std` needs (Level-1 architectures, ABIs, OSes, formats, and builds that do not import `std` at all):
+  > - **Direct ECRS access (`compiler.attributes.*`):** attribute IDs, point reads/writes, and zero-allocation flat-slice queries (`AT-Query`, `AT-Core`) — allowing Level-1 formats (`format.elf_dwarf.doir`, `format.pdb.doir`) and `std`-free towers to query `Location`, `Flags`, `PhysicalRegister`, `CodeSpan`, `LinkerMetadata`, and `ExceptionPersonality` without violating `L-Mono`.
+  > - **The canonical Builder Interface (`compiler.builder.*`):** programmatic IR construction, mutation, and block cloning (`IR-Build`, `IR-Invariants`, `IR-Clone`) — allowing Level-1 passes, `I-Language` frontends, C embedders, and `std`-free builds to construct and rewrite DOIR directly in ECRS.
+  > - **Tower, pass, query & frontend binding (`compiler.levels.*`):** `make`, `this_file`, `lower_to`, `check`, `bind_pass`, `bind_query`, `bind_frontend`, `set_host`, `bundle`, `jit_backend`.
+  > - **Output, FFI & build floor:** `compiler.sections.*`, `compiler.symbols.*`, `compiler.relocations.*`, `compiler.artifacts.*`, `compiler.build.*`, `compiler.load_library`/`load_from_library`/`set_symbol_name`, `compiler.assembler.*`, `compiler.paste_file`, and `compiler.mark_terminator`.
   >
-  > A build without `std` keeps the floor and loses `std`'s unification: the portable `std.*` contract every machine implements (`I-Extern`), the optional-feature checks (`T-Optional`), and every hook over entities and source values — reflection, attributes, packs, diagnostics, and per-declaration targeting (`std.targets.compile_for`).
-  > It can still paste in files (`compiler.paste_file`), build types, and emit bytes.
+  > Every other name is either a minimal `HostServices` hook (`reference/host.doir`) or ordinary DOIR code in `std` (`RF-Wrapper`).
   >
-  > The test for a new name: *does code that cannot name `std` need it?*
-  > If yes, it is `compiler`.
-  > Otherwise, *could a JIT target implement it?*
-  > If yes, it is a host hook.
-  > If it only makes sense while the compiler is still building itself, it is `compiler`, as bootstrap debt.
+  > A build without `std` keeps the entire core power of DOIR: ECRS queries (`compiler.attributes`), programmatic IR building (`compiler.builder`), custom levels/checks/passes/queries/frontends (`compiler.levels`), 4-layer targets, sections, and build scripts — losing only `std`'s portable library contract (`STD-Machine`, `I-Extern`, `T-Optional`, `std.os`).
+  >
+  > The test for a new name: *does Level-1 code (a backend/format) or a `std`-free build need it?*
+  > If yes, it belongs in `compiler` (floor).
+  > Otherwise, *can it be written in DOIR over `compiler.attributes` and `compiler.builder`?*
+  > If yes, it belongs in a DOIR library (`std` or a user package) — **never** in host D code.
+  > Only irreducible comptime-host operations (comptime memory, native FFI, imports, diagnostics) belong in `HostServices`.
 
-  |     | `compiler` | host hooks |
-  | --- | --- | --- |
-  | How it runs | implemented by the compiler itself, interpreted or jitted | a `HostServices` entry, reached by a mizu instruction or a JIT call |
-  | Available from | level 0: before level 1 can run, and without `std` | the level that declares the prototype |
-  | Goal | as small as possible | the whole metaprogramming interface |
-  | Examples | `compiler.emit`, `compiler.base_type`, `compiler.levels.lower_to`, `compiler.levels.check`, `compiler.assembler.*`, `compiler.paste_file` | `std.meta.entity_of`, `std.meta.types.field_offset_bits`, `std.import` |
+  |     | `compiler` (Level-0 Floor) | `HostServices` (`reference/host.doir`) | DOIR Libraries (`std` & Packages) |
+  | --- | --- | --- | --- |
+  | How it runs | Implemented by the tiny core (direct native call / Mizu opcode) | C-ABI entry looked up by name + revision (`H-ABI`) | Ordinary DOIR code, JIT-compiled to native speed (`L-Bind`) |
+  | Available from | Level 0: everywhere, including Level-1 backends/formats and `std`-free builds | Level declaring the prototype (`std` and above) | Any level importing the library |
+  | Goal | Tiny, policy-free substrate | Minimal host bridge (~20 core families) | Everything else (`std.meta.*`, `defer`, loops, `optimize.pipelines.standard`, DWARF, GC, exceptions, coroutines, sanitizers) |
+  | Examples | `compiler.attributes.*`, `compiler.builder.*`, `compiler.levels.*`, `compiler.sections.*`, `compiler.build.*`, `compiler.mark_terminator` | `import`, `diagnostics.*`, `static.*`, `stack.*`, `os.heap.*`, comptime numeric/vector/atomic ops | `std.attributes`, `std.meta.*`, `std.defer`, `std.for`, `std/optimize.doir`, `format.elf_dwarf`, `coroutines`, `garbage_collector`, `exceptions` |
 
-  Some names are floor rather than debt.
-  `compiler.library`, `compiler.load_library`, `compiler.load_from_library` and `compiler.set_symbol_name` are floor because the operating system pasted into a backend binds its C library below `std` (`OS-Target`); they are the same `HostServices` entries as `std.load_library`, `std.functions.load_from_library` and `std.functions.set_symbol_name`, under a second name, and `std.library` aliases `compiler.library`.
-  The output builtins are floor too: sections, emission, fixups, `compiler.emit_artifact`, `compiler.assembler.bit_order`, `compiler.levels.bundle` and the `compiler.sections`, `compiler.symbols`, `compiler.relocations` and `compiler.artifacts` accessors, because the machine encoders and the format writers that use them are written below `std` (`O-Format`).
-  `compiler.entity` lives at level 0 because the `compiler_impl` hooks need it below `std`, and `compiler.argument_count` and `compiler.argument` let `compiler_impl.pass_arguments` and bridge calls (`T-Bridge`) inspect call arguments without violating `L-Mono`; `compiler.paste_file` is how a build without `std` brings in files, by pasting them; `std.import`, which compiles a file separately, is not its twin but a different operation above level 0.
-  One debt is visible: `compiler.entity` pins the entity type to the host word the bootstrap invented.
-  And every name in Part I §7 is still called, by this repository or by the Mizu level Phase 7 ports (`mizu.doir`, `tree/D`); the legacy names nothing called (`always_comptime`, `indicate_yield`, `debug_print`, `current_entity`, `assembler.yield_register`) are retired, as is `share_body_across_values`, which `C-RuntimeParam` made the default, and a port that meets one replaces it with its `std` counterpart.
+  `compiler.entity` lives at Level 0 because `compiler.attributes`, `compiler.builder`, and `compiler_impl` hooks take entity handles below `std` (`L-Mono`); `std.meta.entity` aliases `compiler.entity`, `std.attributes` wraps `compiler.attributes`, and `std.meta.builder` wraps `compiler.builder`.
 - **[H-Host] Comptime Host Selection:**  
   $$
   \frac{\text{cmp}(E) \text{ for target } \tau}{\text{executes in the compiler's process on its comptime host } h\text{, never on a target of the build}}
   $$
-  > **In Plain English:** Compile-time metaprogramming runs inside the compiler.
-  > The bootstrap (`H-Boot`) is implemented by the compiler itself; every other body runs on a host the compiler embeds, the Mizu VM or a native JIT, which reaches hooks through `HostServices` (`H-Services`).
-  > An implementation with an intrinsic target (`T-Intrinsic`) may use its own JIT as the host, so comptime code runs as the same native code the program would.
+  > **In Plain English:** Compile-time metaprogramming and bound passes (`L-Bind`) run inside the compiler's process.
+  > The core bakes in **Mizu** as its universal portable execution host (supporting every OS, ARM64, and `wasm32-wasi`, plus `libffi` closures for native `address_of` callbacks) and runs **plugin-free DOIR-source native JIT** directly through `format.jit.doir` + `os.comptime.doir` (selectable via `compiler.jit_backend(level)`) with zero hand-written native machine encoders.
   > The host belongs to the compiler, not to the tower: a build whose targets are x86 and SPIR-V still evaluates its comptime on the compiler's host, computing with $\tau$'s layouts (`H-Target`), and which host runs it never changes an answer (`H-Det`).
 - **[H-Target] Target Layout on Host Machine:**  
   $$
@@ -1402,14 +1448,16 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
 
 ---
 
-## 12. Attributes and Meta-Reflection
+## 12. Direct ECRS Attributes, Builder Interface, and Meta-Reflection
+
+Every attribute and core compiler component lives in one `libECRS` store accessed through the Level-0 floor `compiler.attributes` (wrapped by `std.attributes` above Level 0) and constructed/rewritten through the canonical Level-0 `compiler.builder` (wrapped by `std.meta.builder`).
 
 - **[AT-Type] Attributes Are Types:**  
   $$
   \frac{A : \text{TypeDefinition}}{\text{A} \text{ is an attribute id, and } C_A(v) \text{ is a component any entity may hold}}
   $$
   $$
-  \mathrm{std.attributes.has}(v, A) \iff C_A(v) \text{ is defined}
+  \mathrm{compiler.attributes.has}(e, \mathrm{id}(A)) \iff \mathrm{std.attributes.has}(v, A) \iff C_A(v) \text{ is defined}
   $$
   > **In Plain English:** Custom metadata is not a bag of string keys; it is a set of types.
   > Declaring a type registers the component named after it, and any entity in the database can then hold that component.
@@ -1431,19 +1479,78 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   > An attribute value outlives the level that set it, so it may not hold a pointer into comptime memory (`MEM-Escape`).
 - **[AT-Id] Numeric Attribute Ids:**  
   $$
-  \mathrm{std.attributes.id\_of\_type}(A) = \text{id}(A) \qquad \mathrm{std.types.set\_attribute\_id}(A, n) \rightsquigarrow \text{id}(A) := n
+  \mathrm{compiler.attributes.id\_of\_type}(A) = \text{id}(A) \qquad \mathrm{compiler.attributes.set\_attribute\_id}(A, n) \rightsquigarrow \text{id}(A) := n
   $$
   > **In Plain English:** Every attribute type has a numeric id, the host's handle for its component.
-  > `set_attribute_id` pins it to a known number so the host can recognize a core attribute it must fill in (`std.meta.source_location.location` is 1); pinning an id another type already holds is ill-formed.
-  > `id_of_name` returns the id of the attribute type with that fully qualified name.
-  > Ids are for the host; programs name attributes by their types.
+  > `set_attribute_id` pins it to a known number so the core and libraries agree on reserved core components (`1..63`, starting with `std.meta.source_location.location = 1`); pinning an id another type already holds is ill-formed.
+  > User-defined attribute types auto-allocate starting at `64`.
+  > `id_of_name` returns the id of the attribute type with that fully qualified name; `std.attributes.id_of_type` and `id_of_name` wrap `compiler.attributes`.
 - **[AT-Source] Source Locations:**  
   $$
-  \mathrm{std.meta.source\_location.get}(e) = C_{\text{location}}(e)
+  \mathrm{std.meta.source\_location.get}(e) = C_{\text{location}}(e) \quad (\text{pinned id } 1)
   $$
-  > **In Plain English:** The host stamps every declaration with a `location` attribute: its file and byte range.
-  > A source annotation at the end of a declaration (`<file:line:column>`, `<"file":l1-l2:c1-c2>`) replaces the parsed range with the one written, converting lines and columns to bytes in the named file; this is how generated DOIR points diagnostics back at the source it came from.
+  > **In Plain English:** The parser or `compiler.builder.set_source_location` stamps declarations with a `location` attribute (file and byte range).
+  > A source annotation at the end of a declaration (`<file:line:column>`, `<"file":l1-l2:c1-c2>`) replaces the parsed range with the one written, converting lines and columns to bytes in the named file; this is how generated DOIR and `I-Language` frontends point diagnostics and DWARF back at their source.
   > `start_line` and its siblings convert back.
+- **[AT-Query] Direct Zero-Allocation ECS Store Queries:**  
+  $$
+  \mathrm{compiler.attributes.query}(S, A_1, \dots, A_k) = \langle\, e \in \mathrm{scope}(S) \mid \forall i \in \{1,\dots,k\}.\ C_{A_i}(e) \text{ is defined} \,\rangle
+  $$
+  > **In Plain English:** `compiler.attributes` (and `std.attributes` above Level 0) provides direct, zero-allocation flat-slice query access to `libECRS` (`query_count(scope, attribute_id)` and `query_at(scope, attribute_id, index)`, with multi-component intersections written in DOIR over them).
+  > `scope` may be a block, function, level, or `compiler.invalid_entity` (the entire active store), honoring `C-Order`, `L-Freeze`, and `QueryDemand` read tracking (`Q-Library`).
+  > Because it lives at Level 0, Level-1 formats (`format.elf_dwarf.doir`, `format.pdb.doir`), backends, `std` passes, and user libraries all query ECRS directly with zero bespoke compiler indexing hooks.
+- **[AT-Core] Pinned-ID Compiler Components & Pipeline Lifecycle:**  
+  $$
+  \forall K \in \mathcal{C}_{\text{core}},\ \text{id}(K) \in \{1,\dots,63\} \implies \mathrm{compiler.attributes}.\{\mathtt{has}, \mathtt{get}, \mathtt{query}\}(e, \text{id}(K)) \text{ accesses } K_{\tau}(e) \text{ for active target } \tau = \mathrm{compiler.attributes.active\_target}()
+  $$
+  > **In Plain English:** Core compiler components live directly in ECRS under reserved pinned IDs (`1..21`, `22..63` reserved; declared at Level 0 in `compiler.attributes.core`, aliased as `std.meta.core`, with full field layouts in [`docs/minimal-core-spec.md`](docs/minimal-core-spec.md)), automatically selecting the active target $\tau$ for target-keyed components (`T-Split`).
+  > Because the component struct types live at Level 0 alongside `compiler.field_of` (which projects a field directly out of a comptime aggregate without storing `AlwaysComptime` handles in memory, preserving `MEM-Escape`), Level-1 formats and `std`-free builds can read every core component without violating `L-Mono`.
+  > Each component has a well-defined pipeline stage and mutability:
+
+  | Pinned Component(s) | Available From | Mutability | Target-Keyed |
+  | --- | --- | --- | --- |
+  | `Location` (1), `Name` (3), `Parent` (5), `Block` (6), `Flags` (2) | Parse / `compiler.builder` | Read (`Location`/`Flags` via builder/modifiers) | No |
+  | `SymbolName` (4), `LinkerMetadata` (19), `BlockPasses` (18), `ExceptionPersonality` (20) | Ascent (before level freeze) | Read/Write (`M-Freeze` enforced) | No |
+  | `TypeOf` (7), `TypeDefinition` (8), `PointerInformation` (9), `CallInformation` (10), `FunctionSignature` (11), `ComptimeValue` (12), `FieldLayout` (21) | Semantic evaluation (on demand) | Read-only (mutations via `compiler.builder`) | `TypeOf`, `ComptimeValue`, `FieldLayout` yes |
+  | `LoweredFrom` (13), `EffectEdge` (14) | Flat lowering | Read-only | Per lowered IR |
+  | `ExtraSuccessor` (15) | Pre-`assign_registers` | Read/Write by lowering & `OPT-Block` passes | Per lowered IR |
+  | `PhysicalRegister` (16) | Post-`assign_registers` | Read-only | Yes ($\tau$) |
+  | `CodeSpan` (17) | Post-`lower_functions` / `place_sections` | Read-only | Yes ($\tau$) |
+
+  > Reading a post-register-allocation or post-placement component before that stage has run returns absent (`has == 0`), never stale memory.
+  > Because these components are queryable at Level 0, DWARF/PDB writers, precise GC stackmap writers, zero-cost exception table writers, and custom analyzers all live as pure DOIR libraries with zero bespoke core hooks.
+- **[IR-Build] Canonical Programmatic Builder Interface (`compiler.builder`):**  
+  $$
+  \text{The DOIR parser, } \mathrm{I\text{-}Language} \text{ frontends, C/host embedders, and DOIR passes all construct ECRS graphs through } \mathtt{compiler.builder}
+  $$
+  > **In Plain English:** DOIR is **builder-first**, not text-first: DOIR source syntax is merely one frontend calling `compiler.builder`.
+  > Every one of the eight declaration forms in Part I §1 is directly constructible through `compiler.builder` (wrapped as `std.meta.builder` above Level 0):
+  > - **Scopes & declarations:** `create_block`, `create_namespace`, `create_type`, `create_function_type`, `create_parameter`, `create_function`, `create_valueless`, `create_alias`.
+  > - **Values & calls:** `create_integer_constant`, `create_float_constant`, `create_byte_constant`, `create_call`, `append_argument`.
+  > - **Rewriting & metadata:** `statement_at`, `argument_at`, `parameter_at`, `clone_block`, `replace_callee`, `replace_argument`, `replace_uses`, `move_statement`, `remove_statement`, `apply_flag`, `set_source_location`.
+  >
+  > An external language frontend (`I-Language`, ChocoPy, DSL compiler) or C embedder (`libdoir_core`/`libdoir`) can construct entire modules, types, functions, and calls directly into ECRS without ever formatting or reparsing text.
+- **[IR-Invariants] Builder Structural & Freeze Guarantees:**  
+  $$
+  \forall \text{ builder call } \beta \text{ on target block } B:\quad \text{WF-Par}(B) \;\land\; \text{C-Order}(B) \;\land\; \text{E-Remap} \text{ hold immediately after } \beta;\quad B \text{ frozen (M-Freeze)} \implies \beta \text{ is ill-formed}
+  $$
+  > **In Plain English:** Every `compiler.builder` mutation preserves structural database invariants automatically:
+  > 1. **Bijective parentage (`WF-Par`):** inserting, moving, or removing a declaration atomically keeps `Parent` and `Block` (or `FunctionInputs`) in sync.
+  > 2. **Lexical order keys (`C-Order`):** newly inserted declarations receive order keys strictly ordered between their neighbours without renumbering unrelated declarations.
+  > 3. **Provenance (`AT-Source`, `LoweredFrom`):** created entities carry provenance pointing to the originating entity or explicit `set_source_location`.
+  > 4. **Freeze discipline (`M-Freeze`):** attempting to mutate a frozen or lower-level entity, or mutating IR inside a pure `Q-Library` query or `L-Sema` check, is immediately rejected with a diagnostic.
+  > 5. **Deferred semantic validation:** while a block is mid-construction, semantic rules (`WF-Val`, `WF-Term`, `SSA`, `S-Struct`) are checked on demand once construction finishes, allowing builders to emit statements in any natural order before closing a block with a terminator.
+- **[IR-Determinism] Stable Entity IDs Across Incremental Re-Runs:**  
+  $$
+  \text{Inside a QueryDemand pass or } \mathrm{I\text{-}Language} \text{ frontend } q:\quad \mathrm{id}(\text{created}_i) = \mathrm{stableId}(q, i)
+  $$
+  > **In Plain English:** When a `QueryDemand` pass, check, or `I-Language` frontend re-runs after an unrelated edit, `compiler.builder` hands back the exact same `EntityId` for the $i$-th entity it creates (and evicts entities no longer created), ensuring early cutoff fires cleanly and `E-Remap` stays deterministic.
+- **[IR-Clone] Lexical Block Cloning (`compiler.builder.clone_block`):**  
+  $$
+  \mathrm{clone\_block}(B_{\text{src}}, B_{\text{dst}}, \text{before}) \rightsquigarrow B'_{\text{dst}} \text{ with fresh internal entities } \phi(e) \text{ for } e \in \text{subtree}(B_{\text{src}}) \text{ and external references preserved}
+  $$
+  > **In Plain English:** `clone_block` deep-clones a block (including nested blocks and attributes) into a destination scope, remapping every reference targeting an entity inside `B_src` to its newly created twin while keeping every reference to enclosing bindings intact.
+  > This is the single core primitive powering pure-DOIR `lower_defers` (`B-Defer`), loop unrolling (`OPT-Block`), coroutine splitting, and macro expansion.
 - **[RF-Entity] Reflection Retraction:**  
   $$
   \mathrm{std.meta.from\_entity}(\mathrm{std.meta.entity\_of}(v)) = v \qquad \mathrm{std.meta.entity\_of}(\mathrm{std.meta.from\_entity}(e)) = e
@@ -1454,25 +1561,21 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   $$
   \mathrm{std.meta.argument\_count}(c) = |\text{args}(c)| \qquad \mathrm{std.meta.argument}(c, i) = \text{args}(c)_i \qquad \mathrm{std.meta.call\_being\_inlined}() = \text{the call being inlined or folded}
   $$
-  > **In Plain English:** A macro or compiler primitive can inspect how many arguments were passed to it and read each argument identifier individually.
-  > It gets its own call from `call_being_inlined`, which is defined only in a splice or a folded evaluation, where there is exactly one call; in an emitted body, which many calls share, it is ill-formed.
+  > **In Plain English:** A macro or compiler primitive can inspect how many arguments were passed to it (reading `CallInformation` via `compiler.attributes` + `compiler.builder.argument_at`) and get its own call from `call_being_inlined` (defined only inside a splice or folded evaluation).
 - **[RF-Square] Reflection-Modifier Commutation:**  
   $$
   \mathrm{std.meta.types}.\mu(\mathrm{std.meta.entity\_of}(T)) = \mathrm{std.meta.entity\_of}(\mathrm{std.types}.\mu(T)) \quad \text{for every modifier } \mu \text{ in } \mathtt{std.types}
   $$
   > **In Plain English:** Mutating a type using a reflection handle has the exact same effect as mutating it directly in the source program.
-- **[RF-Wrapper] Value Primitives Wrap Entity Primitives:**  
+- **[RF-Wrapper] Value Primitives Wrap Entity Primitives Over Direct ECRS:**  
   $$
   \mathrm{std.types}.\mu(T) = \mathrm{std.meta.from\_entity}(\mathrm{std.meta.types}.\mu(\mathrm{std.meta.entity\_of}(T))) \quad \text{for every } \mu \in \mathtt{std.types}
   $$
   $$
   \mathrm{std.functions}.\mu(f) = \mathrm{std.meta.from\_entity}(\mathrm{std.meta.functions}.\mu(\mathrm{std.meta.entity\_of}(f))) \quad \text{for every } \mu \in \mathtt{std.functions}
   $$
-  > **In Plain English:** Every `std.types` and `std.functions` entry is an always-inline wrapper written in DOIR over its `std.meta` twin, so each primitive exists twice: once taking source values, once taking stored entities.
-  > A metaprogram holding an entity from `std.meta.entity_of`, `std.meta.member`, or `std.types.field` can only continue through the `std.meta` versions, because the wrappers need a binding to take the entity of.
-  > Results that are types are turned back into names with `std.meta.from_entity`; `std.types.field` returns the field's entity as is, since a field is named by its entity (`RF-Fields`).
-  > `std.numbers` wraps `std.meta.numbers` the same way.
-  > Exceptions: `std.numbers.integer_available` and `std.numbers.float_available` take no type, so they are hooks with no entity form (`T-Optional`); `std.types.self` has no entity form (`TF-Self`); `std.functions.address` and `bind_arguments` are hooks in both namespaces, because their results are values or functions rather than types (`FP-Address`, `FP-Bind`); `std.load_library` takes no type or function, so it is a hook with no entity form (`FP-Library`); `std.pointers.read_only` is a hook with no entity form; `std.functions.create_overload_set` takes nothing, so its wrapper only calls `from_entity` on the new set (`TF-Overload`).
+  > **In Plain English:** Every `std.types`, `std.functions`, `std.numbers`, and `std.attributes` reflection/modifier entry is an always-inline DOIR wrapper over its `std.meta` twin — and those `std.meta` entries themselves are thin DOIR wrappers over `compiler.attributes` (`AT-Core`, `AT-Query`) and `compiler.builder` (`IR-Build`), not bespoke host hooks.
+  > Exceptions that take no type or produce runtime/specialized values directly (`integer_available`, `float_available`, `bfloat_available`, `self`, `field_pointer`, `functions.address`, `bind_arguments`, `load_library`, `pointers.null`, `create_overload_set`) stay direct wrappers or pure DOIR helpers over their respective primitives.
 - **[RF-Fields] Field Enumeration:**  
   $$
   \frac{T : \text{TypeDefinition} \quad \text{Block}(T) = \langle f_1, \dots, f_n \rangle}{\mathrm{std.types.field\_count}(T) = n \quad \mathrm{std.types.field}(T, i) = \mathrm{std.meta.entity\_of}(f_i) \quad \mathrm{std.types.field\_type}(T, i) = \text{TypeOf}(f_i)}
@@ -1500,8 +1603,22 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
 
 ---
 
-## 13. Arithmetic, Comparison, and Conversion
+## 13. The `std` Abstract Machine, Arithmetic, SIMD Vectors, and Conversion *(Standard Library `std` Contract)*
 
+- **[STD-Machine] Infinite-Register Mizu Is `std`'s Abstract Machine (and GPU Subset Mapping):**  
+  $$
+  \mathcal{M}_{\mathtt{std}} = \langle\, \text{unbounded SSA scalar \& 128-bit SIMD vector registers},\ \text{flat byte memory (stack, heap, static, TLS, volatile, C11 atomics)},\ \text{flat CFG + OS threads/channels} \,\rangle
+  $$
+  > **In Plain English:** Core DOIR itself has no intrinsic abstract machine or runtime semantics — a build without `std` defines whatever primitives its levels supply (`H-Boot`, `T-Device`).
+  > To make portable libraries and programs meaningful, **`std` DOIR defines infinite-register Mizu as its formal portable abstract machine**:
+  > - Unbounded SSA scalar values (`u1`, `u8`..`u64`, `i8`..`i64`, `f16`, `bf16`, `f32`, `f64`, with `f64` as Mizu's single scalar floating-point interchange format) and fixed-width SIMD vector values `std.types.vector(element_type, lane_count)` (`SIMD-Vector`).
+  > - Flat byte-addressed memory supporting stack frames (`MEM-Stack`), heap (`MEM-Heap`), static storage (`MEM-Static`), thread-local storage (`MEM-TLS`), volatile accesses (`MEM-Volatile`), and lock-free C11 atomics (`MEM-Atomic`).
+  > - Structured control flow (`std.if`, `std.while`, `std.for`, `std.defer`) lowering onto flat CFG labels, jumps, direct/indirect/tail calls, and `ExtraSuccessor` edges, plus threads and channels (`std.os.threads`, Mizu `parallel`).
+  >
+  > **GPU target mapping (SPIR-V/Vulkan, Metal, CUDA PTX, WebGPU WGSL):** GPUs map onto $\mathcal{M}_{\mathtt{std}}$ as a **checked structured subset + extension level** with zero GPU-specific concepts in the host D core (`T-Device`):
+  > - **1-to-1 match:** SSA scalar values, `f16`/`bf16`/`f32`/`f64`, `vec2`/`vec3`/`vec4` (`std.types.vector`), FMA, atomics, and structured `std.if`/`std.while`/`std.for` (lowering directly to structured merge headers before CFG flattening).
+  > - **Rejected at ascent (`L-Sema` `compiler.levels.check`):** recursion, function pointers / indirect calls, `std.os`/heap/dynamic libraries, raw cross-address-space pointer casts, and unstructured irreducible `jump_to`.
+  > - **Added by GPU libraries & attributes:** address-space attributes (`storage`, `uniform`, `workgroup`, `private`), thread/workgroup builtins & barrier intrinsics, and host-to-device grid dispatch through `T-Bridge` (`compiler_impl.bridges.spirv.call` + `compiler_impl.export_entry`).
 - **[N-Operand] Operand Types:**  
   $$
   \text{arithmetic, bitwise and } \mathtt{max}/\mathtt{min} \text{ take base types}; \quad \text{comparisons also take pointers}; \quad \text{logical operations take } \mathtt{std.u1}
@@ -1538,15 +1655,16 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   > Every comparison with a NaN is 0 except `is_not_equal`, which is 1.
   > `remainder` is the remainder truncated toward zero (C's `fmod`).
   > `max` and `min` return NaN if either operand is NaN.
+  > In addition to `f32` and `f64`, optional 16-bit half-precision storage/conversion formats (`std.numbers.f16` IEEE 754 binary16 and `std.numbers.bf16` bfloat16) convert explicitly to and from `f32`/`f64` via `float_convert`, using hardware conversion instructions where available and `standard.emulated.doir` software conversions otherwise (`T-Optional`).
 - **[N-Limits] Number Classification and Range:**  
   $$
-  \mathrm{std.numbers.is\_integer}(T),\ \mathrm{std.numbers.is\_float}(T),\ \mathrm{std.numbers.is\_signed}(T),\ \mathrm{std.numbers.is\_unsigned}(T) \in \{0,1\}
+  \mathrm{std.numbers.is\_integer}(T),\ \mathrm{std.numbers.is\_float}(T),\ \mathrm{std.numbers.is\_bfloat}(T),\ \mathrm{std.numbers.is\_signed}(T),\ \mathrm{std.numbers.is\_unsigned}(T) \in \{0,1\}
   $$
   $$
   \mathrm{std.numbers.min\_value}(T) = \min T \qquad \mathrm{std.numbers.max\_value}(T) = \max T \qquad \mathrm{std.numbers.not\_a\_number}(T) = \text{NaN} \qquad \mathrm{std.numbers.infinity}(T) = +\infty
   $$
   $$
-  \mathrm{std.numbers.bits\_excluding\_sign}(T) = \begin{cases} \text{size\_bits}(T) & \text{unsigned} \\ \text{size\_bits}(T) - 1 & \text{signed} \end{cases} \qquad \mathrm{std.numbers.integer\_available}(b, s) \iff \text{the target provides the } b\text{-bit integer of signedness } s \qquad \mathrm{std.numbers.float\_available}(b) \iff \text{the target provides the } b\text{-bit float (T-Optional)}
+  \mathrm{std.numbers.bits\_excluding\_sign}(T) = \begin{cases} \text{size\_bits}(T) & \text{unsigned} \\ \text{size\_bits}(T) - 1 & \text{signed} \end{cases} \qquad \mathrm{std.numbers.integer\_available}(b, s),\ \mathrm{float\_available}(b),\ \mathrm{bfloat\_available}(b) \in \{0,1\}
   $$
   > **In Plain English:** A checked-arithmetic library needs the range of a type, and a parameter line can only name a type, not constrain it.
   > These are the `std::numeric_limits` and `std::is_signed_v` equivalents: `min_value` and `max_value` return values of the queried type, and `bits_excluding_sign` counts value bits, excluding the sign bit of a signed type.
@@ -1574,10 +1692,24 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   $$
   > **In Plain English:** Every arithmetic primitive that can leave its type's range has a twin in `std.would_overflow` that answers only "would this overflow?": `add`, `subtract`, `multiply`, `divide` (a zero divisor, or the most negative value over −1), `remainder`, `negate`, `shift_left` (bits shifted out, or a shift at least the width), and `truncate` (the value does not fit the destination).
   > They read the operand type's signedness, fold like any call, and pair with the unchecked primitive (§13), which a backend fuses into one flag-setting instruction.
+- **[SIMD-Vector] Fixed-Width SIMD Vector Types & Portable Operations:**  
+  $$
+  \frac{T \text{ scalar numeric } (\text{Integer} \lor \text{Float}) \quad n \in \{2, 3, 4, 8, 16, 32, 64\}}{\mathrm{std.types.vector}(T, n) \rightsquigarrow V \text{ with } \text{Flags}(V) \supseteq \{\text{Vector}\},\ \text{PointerInformation}(V) = \langle \text{vector}, T, n \rangle,\ \text{size}(V) = n \cdot \text{size}(T)}
+  $$
+  > **In Plain English:** `std.types.vector(element_type, lane_count)` builds a memoized (`TF-Memo`), fixed-width SIMD vector type structurally distinct from `std.types.array(element_type, lane_count)` and structs (`S-Struct`).
+  > `std.types.is_vector(T)`, `std.types.vector_lane_count(T)`, and `std.types.element(T)` inspect vector types (`RF-Fields`), and `D-Assert` peels `std.types.vector(element_type, lane_count)` identically to `array`.
+  > `std.vector.*` supplies 28 portable lane-wise operations (`splat`, `extract_lane`, `insert_lane`, `shuffle_bytes`, `lane_bitmask`, `bitwise_and`, `bitwise_or`, `bitwise_xor`, `select_bits`, `add`, `subtract`, `multiply`, `divide`, `fused_multiply_add`, `square_root`, `maximum`, `minimum`, `shift_left`, `shift_right`, `is_equal`, `is_less`, `add_would_overflow`, `subtract_would_overflow`, `multiply_would_overflow`, `shift_left_would_overflow`, `convert_lanes`, `promote_lanes`, `pack_lanes`).
+  > Every `std.vector.*` operation is total and deterministic — shift counts mask modulo lane width (while `shift_left_would_overflow` flags any non-zero lane at or above lane width, matching `N-Overflow`), lane indices mask modulo `lane_count`, and float-to-integer lane conversions saturate rather than invoking `UB` — folds identically at comptime (`H-Det`), and maps directly onto concrete Mizu's 32 × 128-bit vector bank (`Registers.v(0..31)`, `mizu.vector.*`, 50 stateful-width instructions: 31 integer/overflow + 19 floating-point).
+- **[SIMD-Legalize] Vector Register Classes, Width Legalization & Scalar Fallback:**  
+  $$
+  \text{vector width } > W_{\text{hw}}(\tau) \implies \text{pure-DOIR legalization splits into } W_{\text{hw}}(\tau)\text{-bit chunks (L-Bind)}; \qquad W_{\text{hw}}(\tau) = 0 \implies \mathtt{standard.emulated.doir} \text{ scalar loop (I-Extern)}
+  $$
+  > **In Plain English:** Architectures with SIMD hardware declare vector register ranges via `compiler.assembler.vector_{caller_saved, callee_saved, argument, scratch}_registers` (`REG-Phys`) and override `std.vector.*` (`I-Extern`): `mizu.vector.*` on Mizu (`v0..v31`), SSE2/AVX2/FMA/F16C on x86-64, NEON on ARM64, and native `vec2`/`vec3`/`vec4` on GPU targets.
+  > Vectors wider than the target's hardware register width (such as 256- or 512-bit vectors on 128-bit Mizu/SSE2/NEON) are split into legal hardware-width chunks by a pure-DOIR lowering pass (`L-Bind`), while architectures without SIMD hardware inherit lane-wise scalar implementations from `std/standard.emulated.doir` (`I-Extern`).
 
 ---
 
-## 14. Memory: Stack, Heap, and Static Storage
+## 14. Memory: Stack, Heap, Atomics, TLS, and Static Storage *(Standard Library `std` Contract)*
 
 - **[UB] Undefined Behavior:**  
   $$
@@ -1627,10 +1759,27 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   \mathrm{std.static.allocate\_read\_only}(x) \rightsquigarrow v \quad \text{Flags}(v) \supseteq \{\text{Comptime}\} \quad v \text{ points to read-only static storage initialized with } x
   $$
   > **In Plain English:** Each `std.static.allocate` call owns one slot of static storage, so a module can hold mutable state — a pluggable allocator, a counter.
-  > `std.static.allocate_read_only` allocates an initialized read-only static slot in `object.read_only` for a comptime value or string literal (`MEM-String`).
+  > `std.static.allocate_read_only` allocates an initialized read-only static slot in `object.read_only`: for an ordinary comptime value of type `T` it returns a static `pointer(T)`, and for a comptime string literal (`std.c_string`) it copies the UTF-8 bytes and zero terminator into `object.read_only` and returns a static `std.c_string` (`MEM-String`).
   > A slot belongs to the call entity and `T`: a splice or a specialization copies the call (`C-Inline`, `TF-Local`), so each copy has a slot of its own, while every folded run of one body with the same `T` shares one.
   > Its address is known before the program runs, like a function's (`FP-Address`), so the pointer is comptime and may be converted to runtime freely.
   > Stores to a writable slot during comptime write its initial contents; stores at runtime change it from there.
+- **[MEM-TLS] Thread-Local Storage:**  
+  $$
+  \mathrm{std.static.allocate\_thread\_local}(T) \rightsquigarrow v \quad \text{each OS/Mizu thread receives an independent zero-initialized (or comptime-initialized) instance of } T
+  $$
+  > **In Plain English:** `std.static.allocate_thread_local(T)` allocates a slot placed in the target's TLS sections (`object.thread_local_data` / `object.thread_local_zero`, e.g. ELF `PT_TLS` `.tdata`/`.tbss` accessed via `%fs:tpoff` or `R_X86_64_GOTTPOFF`, or Mizu's per-thread `tlsBase`).
+  > At runtime, converting the handle yields the address of the calling thread's private copy; taking its address does not alias any other thread's copy.
+- **[MEM-Volatile] Volatile Memory Access:**  
+  $$
+  \mathrm{std.pointers.load\_volatile}(p) : T, \quad \mathrm{std.pointers.store\_volatile}(p, v : T) \quad \text{carry } \mathrm{EffectKind.volatile\_io} \text{ on } \text{EffectEdge}
+  $$
+  > **In Plain English:** Volatile loads and stores are observable side effects for MMIO, device registers, and signal/interrupt boundaries: no pass may eliminate, hoist, sink, merge, or reorder a volatile access relative to another volatile access or observable OS effect.
+- **[MEM-Atomic] Lock-Free Atomic Memory Operations:**  
+  $$
+  \mathrm{std.atomics}.\{\mathtt{fence}, \mathtt{load}, \mathtt{store}, \mathtt{exchange}, \mathtt{compare\_exchange\_strong}, \mathtt{compare\_exchange\_weak}, \mathtt{compare\_exchange\_128}, \mathtt{fetch\_add}, \mathtt{fetch\_subtract}, \mathtt{fetch\_and}, \mathtt{fetch\_or}, \mathtt{fetch\_xor}\}
+  $$
+  > **In Plain English:** `std.atomics` provides portable C11-memory-model lock-free atomic operations parameterized by an always-comptime memory ordering type (`std.atomics.ordering`, aliased to Level-0 `compiler.atomic_ordering`: `relaxed`, `acquire`, `release`, `acquire_release`, `sequentially_consistent`) over 8-, 16-, 32-, and 64-bit integer/pointer types, plus double-width 128-bit compare-and-swap (`compare_exchange_128`, generic over its 64-bit half word `Tword` so 32-bit targets without optional `u64` remain valid, lowering to `lock cmpxchg16b` on x86-64 and matching atomic opcodes on Mizu).
+  > Every atomic operation threads through `EffectEdge`, lowering to native hardware instructions in `architecture.x86.doir`, Mizu VM atomic opcodes in `architecture.mizu.doir`, and host atomics in `DOIRcore`.
 - **[MEM-String] String Literal Storage:**  
   $$
   \langle c : \tau = \texttt{"..."} \rangle \rightsquigarrow c \text{ is a comptime pointer to read-only comptime memory holding the UTF-8 bytes and a zero byte}; \qquad \mathrm{std.comptime\_to\_runtime}(c) \text{ is ill-formed}
@@ -1655,7 +1804,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
 
 ---
 
-## 15. Diagnostics and Assertions
+## 15. Diagnostics and Assertions *(Standard Library `std` Contract)*
 
 - **[DG-Assert] Assertions Fold or Emit a Check:**  
   $$
@@ -1736,7 +1885,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   > A file brought in by `std.import` joins the level that imports it, once in each level that does (`I-Import`); one pasted by `compiler.paste_file` becomes part of the block it is pasted into (`I-Paste`).
   > Neither starts a level.
   > An entity the compiler makes while running $E$'s comptime belongs to $E$, even if it specializes a function of a lower level, so it is not caught by that level's freeze (`M-Freeze`).
-  > How a build names its files is the driver's business; [`reference/compiler.doir`](reference/compiler.doir) is the builtin block, and [`reference/backends.doir`](reference/backends.doir) makes a level of [`reference/machine.doir`](reference/machine.doir) and lowers `std` onto it.
+  > How a build names its files is the driver's business (`O-Build`); [`reference/compiler.doir`](reference/compiler.doir) is the builtin block, and a target namespace pastes its four orthogonal layers (`reference/architecture.doir`, `reference/abi.doir`, `reference/operating_system.doir`, `reference/format.doir`) and lowers `std` onto it (`OS-Target`).
 - **[L-Scan] The Tower Is Found Before Ascent:**  
   $$
   \text{before any } \text{sema}(E)\text{, the scan reads every call written } \mathrm{compiler.levels.make}(b),\ \mathrm{compiler.levels.this\_file}() \text{ or } \mathrm{compiler.levels.lower\_to}(f, t, s) \text{ and resolves } b, f, t \text{ by name alone}
@@ -1820,13 +1969,20 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   \frac{e \vdash s \Downarrow \nu}{\langle c = \mathrm{compiler.levels.bind\_pass}(f, s) \rangle \rightsquigarrow \nu \text{ names the function } f \text{ as a check (L-Sema) or pass (L-Lower) build-wide} \quad (\text{Alias}(c) := f)}
   $$
   $$
-  \text{ill-formed if such a call is not at level scope or is in an imported file; if } f \text{ is not a function; if } \nu \text{ is a name the compiler provides or another bound function's; or if } \nu \text{ is named by a check on } T \text{ with } \text{LevelOf}(f) \notin \text{Below}(T)\text{, or in the passes of an edge } F \to T \text{ with } \text{LevelOf}(f) \notin \{T\} \cup \text{Below}(T)
+  \text{ill-formed if such a call is not at level scope; if } f \text{ is not a function; if } \nu \text{ is a name the compiler provides or another bound function's; or if } \nu \text{ is named by a check on } T \text{ with } \text{LevelOf}(f) \notin \text{Below}(T)\text{, or in the passes of an edge } F \to T \text{ with } \text{LevelOf}(f) \notin \{T\} \cup \text{Below}(T)
   $$
-  > **In Plain English:** `bind_pass(f, name)`, whose first parameter `T` is deduced from `f` and so never written (`D-Deduce`), binds `name` the way the compiler binds the checks and passes it provides: a `check` or `lower_to` may name it in any file, and cannot tell it from a builtin one.
+  > **In Plain English:** `bind_pass(f, name)` (and `bind_query` / `bind_frontend`), whose first parameter `T` is deduced from `f` and so never written (`D-Deduce`), binds `name` the way the compiler binds the checks and passes it provides: a `check`, `lower_to`, or `block_passes` attribute may name it in any file, and cannot tell it from a builtin one.
   > A bound function is comptime of its own level, so that level must already be frozen when it runs (`L-Freeze`): below the level a check analyses, and at or below the head of the edge a pass lowers along.
   > A backend that lowers `std` onto itself writes the pass in its own level, which cannot name `std.meta` (`L-Mono`), so `bind_pass` is a floor name (`H-Boot`).
-  > Like a `check` call, it is found without running anything: written at level scope, with the callee spelled out, not in an imported file, and with a name that folds without its level's own comptime.
-  > Because it runs once per entity or over the whole store, the compiler is expected to compile a bound function for the machine it runs on and call it directly rather than interpret it (`H-Hook`); that changes its speed, never its result.
+  > Unlike `make` and `lower_to` (`L-Scan`), `bind_pass`, `bind_query`, and `bind_frontend` do not shape the tower, so they are **permitted at level scope inside imported library files** (`I-Import`, such as `std/optimize.doir`, coroutine libraries, or `I-Language` frontends), joining the importer's level once the import finishes; calling them inside a function body or runtime block remains ill-formed.
+  > Because it runs once per entity or over the whole store, the compiler compiles bound functions to native machine code through its DOIR-source JIT host (`H-Host`) and calls them directly over flat-slice ECRS queries (`AT-Query`) so library passes execute at native speed without changing semantics (`H-Det`).
+- **[OPT-Block] Library-Supplied & Block-Level Optimization Passes:**  
+  $$
+  \frac{B : \text{Block} \quad C_{\text{BlockPasses}}(B) = \langle \nu_1, \dots, \nu_k \rangle}{\text{descent runs bound passes } \nu_1, \dots, \nu_k \text{ (L-Bind) scoped strictly to } B\text{'s IR subgraph before } \mathtt{assign\_registers}}
+  $$
+  > **In Plain English:** Optimization is not an opaque hardcoded CLI flag like `-O2`: optimization suites live in importable DOIR libraries such as `std/optimize.doir` (`optimize.pipelines.{none, basic, standard, aggressive, size, constant_time}` passed to level-scope `compiler.levels.lower_to`, `L-Scan`, `O-Build`), or custom domain-specific/sanitizer libraries.
+  > In addition, any library or program can attach the pinned `block_passes` attribute (ID 18) to an individual block entity via `optimize.attach`, `optimize.{none, basic, standard, aggressive, size, constant_time, unroll}`, or `std.attributes.set` (`AT-Core`).
+  > During descent, the pass runner queries blocks carrying `block_passes` and runs each attached pass strictly on that block's IR subgraph — enabling per-block optimization policies (hot-loop unrolling, domain-specific algebraic fusion, GC write-barrier elision, or disabling transforms on security-critical blocks) with zero hardcoded optimization logic in the compiler core.
 - **[L-Mono] Downward References Only:**  
   $$
   \forall e' \in \text{refs}(e), \quad \text{LevelOf}(e') \in \{\text{LevelOf}(e), \varepsilon\} \cup \text{Below}(\text{LevelOf}(e)) \qquad (\text{so } \text{Rank}(e') \le \text{Rank}(e))
@@ -1910,7 +2066,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   > A build with no target gets one by default, supplied by the compiler with that backend's own passes: the backend native to the machine the compiler runs on, paired with the operating system the compiler runs on (`OS-Target`), or Mizu with the freestanding one if the compiler cannot tell what they are.
   > The default backend is the intrinsic host target when the implementation has one (`T-Intrinsic`), and its passes are the implementation's own.
   > Whatever would have lowered straight onto `builtin` lowers onto it instead, and it is the host.
-  > Where this specification indexes descent by $\tau$ (`Lowered`, `VirtualReg`$_\tau$, `T-Live`, `T-Bridge`), $\tau$ ranges over the targets.
+  > Where this specification indexes descent by $\tau$ (`Lowered`, `VirtualRegister`$_\tau$, `T-Live`, `T-Bridge`), $\tau$ ranges over the targets.
 - **[T-Live] Declarations Are Live for a Target Set:**  
   $$
   \frac{e \vdash a \Downarrow d \quad e \vdash s \Downarrow \sigma}{\langle c : \_ = \mathrm{std.targets.compile\_for}(a, s) \rangle \rightsquigarrow \text{On}(d) := \text{On}(d) \cup \{\sigma\}; \quad \text{Alias}(c) := d}
@@ -1935,7 +2091,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   $$
   > **In Plain English:** A level over several targets is parsed once, but its compile-time answers depend on the target's widths and byte order (`H-Target`), so its comptime evaluation is keyed by target as well as by entity and position, and lookup sees a different set of levels under each (`R-Unqual`).
   > An evaluation whose recorded dependencies include no entity of a target cannot depend on which one it runs for, so one memo answers every target's key and the evaluation runs once; only evaluations that read a target run per target.
-  > Source declarations are never copied per target: one entity serves them all, with one `Parent` (`WF-Par`) and one name (`WF-Unique`), and what differs per target is its comptime answers (keyed above), whether it is lowered (`T-Live`) and its descent components (`VirtualReg`$_\tau$, `PhysicalReg`$_\tau$, and whether $\tau \in$ `Lowered`).
+  > Source declarations are never copied per target: one entity serves them all, with one `Parent` (`WF-Par`) and one name (`WF-Unique`), and what differs per target is its comptime answers (keyed above), whether it is lowered (`T-Live`) and its descent components (`VirtualRegister`$_\tau$, `PhysicalRegister`$_\tau$, and whether $\tau \in$ `Lowered`).
   > Layout-dependent type constructors (`pointer`, `array`, `function_pointer`) are memoized per layout equivalence class under `TF-Memo`, sharing type entities among targets with identical pointer widths and alignments.
   > An entity created while running `cmp` belongs to the level and the target that created it.
 - **[T-Device] A Target Is a Backend, Not a Device Class:**  
@@ -2002,8 +2158,7 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   | `machine.byte_order`                 | `compiler.pointer_sized` constant: `0` little-endian, `1` big-endian; the byte order of every value in memory, comptime memory included (`H-Target`). |
   | `compiler_impl.prologue`, `epilogue`, `pass_arguments`, `call`, `emit_return` | The calling-convention hooks below, declared as the root `compiler_impl` namespace.                  |
 
-  Functions that are not inlined or evaluated away at comptime are emitted through five hooks in the `compiler_impl` namespace.
-  The contract is written out in [`reference/machine.doir`](reference/machine.doir).
+  Functions that are not inlined or evaluated away at comptime are emitted through the calling-convention hooks in `compiler_impl`, specified in [`reference/abi.doir`](reference/abi.doir) (paired with the ISA primitives of [`reference/architecture.doir`](reference/architecture.doir)).
   `function` and `call` are `compiler.entity` handles; deduced parameters are omitted at call sites (`D-Deduce`).
 
   | Primitive                       | Signature                                                     | Semantics                                                                                                                         |
@@ -2012,6 +2167,9 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   | `compiler_impl.epilogue`        | `(function: compiler.entity)`                                 | Frame teardown below `function`'s exit label, ending in the return to the caller.                                                 |
   | `compiler_impl.pass_arguments`  | `(call: compiler.entity, i: machine.pointer_sized)`           | Places argument `i` of `call` where the calling convention assigns it.                                                            |
   | `compiler_impl.call`            | `(function: compiler.entity, call: compiler.entity)`          | Passes every argument of `call`, then transfers to `function`'s entry label, recording the return address.                        |
+  | `compiler_impl.call_indirect`   | `(target_register: compiler.assembler.register, call: compiler.entity)` | Indirect call through a runtime function pointer in `target_register` (`FP-Call`).                                                |
+  | `compiler_impl.tail_call`       | `(function: compiler.entity, call: compiler.entity)`          | O(1)-stack sibling jump after running defers and frame teardown (`B-Tail`).                                                       |
+  | `compiler_impl.tail_call_indirect` | `(target_register: compiler.assembler.register, call: compiler.entity)` | O(1)-stack indirect sibling jump after frame teardown (`B-Tail`, `FP-Call`).                                                 |
   | `compiler_impl.emit_return`     | `(T: deduced type, value: T, function: compiler.entity)`      | Jumps to `function`'s exit label, routing all exit paths through a single epilogue, with `value` in the return register.          |
 
   A backend in a build with more than one target also supplies the bridge hooks of `T-Bridge`: `compiler_impl.export_entry(function)`, with the signature of `prologue`, which emits a function other targets can call, if any other target calls into it, and `compiler_impl.bridges.`$\sigma$`.call(function, call)`, with the signature of `call`, which replaces `compiler_impl.call` for a callee that lives only on target $\sigma$, for each target $\sigma$ it calls into.
@@ -2021,62 +2179,57 @@ where $\pi^{*}$ applies $\pi$ to every entity id inside a component value (`Pare
   The compiler calls the `compiler_impl` hooks itself while lowering a function.
   Their signatures name only `compiler` and `machine` entities, so `L-Mono` holds: the entity handle they take is `compiler.entity`, which `std.meta.entity` aliases.
 
-  Beyond the table a backend supplies the body of every `standard.doir` prototype that is neither a host hook (`H-Hook`) nor given a software body by `standard.emulated.doir` (`I-Extern`), and its physical register classes (`REG-Phys`, Part I §7), which are calls into the builtin block.
-  It may define an emulated one too, and its definition then replaces the software body for every operand type that operation takes; the operations over both integers and floats have one prototype per kind (`N-Kind`), so a backend replaces the integer and float bodies separately.
+  Beyond the table, the architecture layer ([`reference/architecture.doir`](reference/architecture.doir)) supplies the body of every minimal `std` primitive not given a software body by `standard.emulated.doir` (`I-Extern`), and the ABI layer ([`reference/abi.doir`](reference/abi.doir)) declares its physical register classes (`REG-Phys`, Part I §7).
+  An architecture may define an emulated operation too, replacing the software body for every operand type that operation takes; the operations over both integers and floats have one prototype per kind (`N-Kind`), so an architecture replaces the integer and float bodies separately.
   Its descent passes are not in the namespace: they are the passes of its edge onto `compiler.levels.builtin` (`L-Lower`).
-  `reference/machine.doir` states the whole contract as declarations.
-  The same namespace also holds an operating system, which supplies `std.os` and the heap, and a format, which supplies the sections and the writer; those parts of the signature are `OS-Sig`'s and `O-Format`'s.
-- **[T-Intrinsic] A Target May Be Built Into the Implementation:**  
+  The same target namespace pastes an operating system ([`reference/operating_system.doir`](reference/operating_system.doir), `OS-Sig`) and a format ([`reference/format.doir`](reference/format.doir), `O-Format`).
+- **[T-Intrinsic] Baked-In Portable Target (Mizu) & Plugin-Free Native JIT:**  
   $$
-  \frac{D \text{ provides } \text{sig}(\mathtt{std}) \text{ (T-Sig)} \land \text{sig}(\mathtt{std.os}) \text{ (OS-Sig)} \text{ as native code}}{D \text{ is an intrinsic target: it is a target like any backend namespace, and no program can tell the two apart}}
+  \frac{D \text{ is baked-in Mizu (or a caller-supplied DOIR-source target lowered through } \mathtt{format.jit.doir}\text{)}}{D \text{ satisfies } \text{sig}(\mathtt{std}) \text{ (T-Sig)} \land \text{sig}(\mathtt{std.os}) \text{ (OS-Sig)}\text{, and no program can tell it apart from a file-emitting target}}
   $$
-  $$
-  \text{an intrinsic } \mathtt{std} \text{ binds every prototype of } \mathtt{standard.doir} \text{ to a native body, ahead of a backend's and } \mathtt{standard.emulated.doir}\text{'s (I-Extern)}
-  $$
-  > **In Plain English:** An implementation may build a target in, rather than read it from DOIR source: its machine types, `compiler_impl` hooks, register classes and descent are the implementation's own code, for the machine it runs on.
-  > A built-in target must still satisfy `reference/machine.doir` and `reference/operating_system.doir` exactly, so a program sees the same names, layouts and answers as it would over a backend namespace with the same signature.
-  > It may build `std` in as well: each prototype of `standard.doir` and `standard.os.doir` is bound to a native body, which comes first under `I-Extern`, so neither a backend's body nor `standard.emulated.doir` is read.
-  > `standard.doir` stays the interface: a native body has its prototype's type (`S-Struct`) and the semantics of the rules it implements (§13, §14, `N-Convert`, `N-FloatConvert`, `N-Overflow`), bit for bit for floats, NaN payloads aside.
-  > An intrinsic target is what the core profile runs on (`P-Core`), and the default target of an implementation that has one (`T-Value`).
-  > A target written in DOIR remains how the full profile adds every other machine, so adding a machine still means writing a backend, not editing the compiler.
+  > **In Plain English:** DOIR ships **zero hand-written native machine encoders** and **zero embedded `.doir` files** in `libdoir_core`:
+  > - **Baked-in Mizu** is the one universal intrinsic target built directly into the core (running on Linux, Windows, macOS, ARM64, and `wasm32-wasi`, with `libffi` closures for trap-safe native `address_of` callbacks).
+  > - **Native JIT execution** (x86-64, ARM64) compiles through the real 4-layer DOIR-source backend paired with `os.comptime.doir` and `format.jit.doir` (`compiler.jit_backend`), rather than duplicating encoders in host code.
+  > - Under `P-Core` (`libdoir_core`), the embedder supplies `std` and any native DOIR-source backend via disk paths, precompiled `.bin.doir` bytes, or a VFS callback.
 - **[T-Optional] Optional Target Features:**  
   $$
   \frac{n \in \text{opt}(\mathtt{std}) \quad S \text{ does not provide } n}{\text{every alias of } n \text{ is absent: declaring it is well-formed, using it is ill-formed (A-Res)}}
   $$
-  > **In Plain English:** Some names are optional: a machine may provide them or not, and `std` aliases them either way.
+  > **In Plain English:** Some names are optional: an architecture may provide them or not, and `std` aliases them either way.
   > This needs no special rule: an alias is only resolved where it is used (`A-Res`), so code that names an absent one fails where it uses it, with a diagnostic naming the missing feature.
   > Code that wants to adapt asks first with `std.numbers.integer_available` or `std.numbers.float_available`, which fold, and puts the use in a branch `C-Splice` discards.
-  > `reference/machine.doir` gives the exact shape each optional name must have when it is provided.
+  > [`reference/architecture.doir`](reference/architecture.doir) gives the exact shape each optional name must have when it is provided.
 
   | Optional name | Shape |
   | ------------- | ----- |
   | `machine.u16`, `machine.u32`, `machine.u64` (those not required above) | `compiler.base_type(n, n)` |
   | `machine.i8`, `machine.i16`, `machine.i32`, `machine.i64` | `compiler.signed_base_type(n, n)`; the one as wide as a pointer is `machine.pointer_difference` |
-  | `machine.f32`, `machine.f64` | `compiler.float_base_type(n, n)`; `std.square_root`, `std.is_not_a_number`, `std.is_infinite`, `std.numbers.float_convert` apply to them |
+  | `machine.f16`, `machine.f32`, `machine.f64` | `compiler.float_base_type(n, n)` (queried via `std.numbers.float_available`); `std.numbers.float_convert` and IEEE 754 operations |
+  | `machine.bf16` | `compiler.bfloat_base_type(16, 16)` (distinct discriminator `ν_bfloat`, `Flags.Float | Flags.BFloat`, queried via `std.numbers.bfloat_available`) |
 
 ---
 
 ## 18. Internal Register Management: Virtual to Physical
 
-Both registers are components on the binding's own entity, indexed per target $\tau$ during descent (`T-Value`): `VirtualReg`$_\tau(e)$ and `PhysicalReg`$_\tau(e)$.
+Both registers are components on the binding's own entity, indexed per target $\tau$ during descent (`T-Value`): `VirtualRegister`$_\tau(e)$ and `PhysicalRegister`$_\tau(e)$.
 
 - **[REG-Virt] Internal Virtual Register Assignment:**  
   $$
-  \frac{e : \text{TypeOf} \quad \tau \in \text{Live}(e) \quad \text{Valueless} \notin \text{Flags}(e) \quad \text{Comptime} \notin \text{Flags}(e) \quad \text{size}_\tau(\text{TypeOf}(e)) > 0 \quad \text{VirtualReg}_\tau(e) = \bot}{\text{VirtualReg}_\tau(e) := \text{freshVReg}_\tau()}
+  \frac{e : \text{TypeOf} \quad \tau \in \text{Live}(e) \quad \text{Valueless} \notin \text{Flags}(e) \quad \text{Comptime} \notin \text{Flags}(e) \quad \text{size}_\tau(\text{TypeOf}(e)) > 0 \quad \text{VirtualRegister}_\tau(e) = \bot}{\text{VirtualRegister}_\tau(e) := \text{freshVirtualRegister}_\tau()}
   $$
   > **In Plain English:** If a value is needed at runtime under target $\tau$ (meaning it is not completely calculated and thrown away during compilation) and occupies any bits, the compiler automatically assigns it a unique virtual register for that target.
   > In a multi-target build, virtual registers are allocated independently per target, so x86 and SPIR-V temporaries never collide.
   > Aliases never receive one of their own (they have no `TypeOf`); they share their referent's (`A-Transparent`).
 - **[REG-Share] Virtual Register Sharing (`compiler.assembler.share_register`):**  
   $$
-  \frac{e \vdash a \Downarrow e_1 \quad e \vdash b \Downarrow e_2 \quad v_1 = \text{VirtualReg}_\tau(e_1) \quad v_2 = \text{VirtualReg}_\tau(e_2)}{\mathrm{compiler.assembler.share\_register}(a, b) \rightsquigarrow \forall e' : \text{VirtualReg}_\tau(e') = v_1 \Rightarrow \text{VirtualReg}_\tau(e') := v_2}
+  \frac{e \vdash a \Downarrow e_1 \quad e \vdash b \Downarrow e_2 \quad v_1 = \text{VirtualRegister}_\tau(e_1) \quad v_2 = \text{VirtualRegister}_\tau(e_2)}{\mathrm{compiler.assembler.share\_register}(a, b) \rightsquigarrow \forall e' : \text{VirtualRegister}_\tau(e') = v_1 \Rightarrow \text{VirtualRegister}_\tau(e') := v_2}
   $$
   > **In Plain English:** This unsafe intrinsic forces two distinct runtime values of one type to share the exact same virtual register within target $\tau$.
   > Everything already sharing either register joins the merged one, so sharing is transitive.
   > It is unsafe because nothing checks that the two values are never live with different contents at once; if they are, the behavior is undefined (`UB`).
 - **[REG-Phys] Physical Register Mapping:**  
   $$
-  \frac{e : \text{VirtualReg}_\tau \quad v = \text{VirtualReg}_\tau(e)}{\text{PhysicalReg}_\tau(e) := \text{allocate}_\tau(v) \in \mathcal{R}_{\text{phys},\tau} \cup \text{SpillSlots}_\tau}
+  \frac{e : \text{VirtualRegister}_\tau \quad v = \text{VirtualRegister}_\tau(e)}{\text{PhysicalRegister}_\tau(e) := \text{allocate}_\tau(v) \in \mathcal{R}_{\text{phys},\tau} \cup \text{SpillSlots}_\tau}
   $$
   > **In Plain English:** The register allocator for target $\tau$ maps each virtual register to a real target register (like `RAX` on x86 or `R0` on ARM), or to a stack spill slot when registers run out, and records the result on every entity holding that virtual register under target $\tau$.
   > Because `allocate` depends only on $v$, values joined by `REG-Share` share the exact same CPU register.
@@ -2084,22 +2237,23 @@ Both registers are components on the binding's own entity, indexed per target $\
 
 ---
 
-## 19. The Operating System
+## 19. The Operating System *(Standard Library `std` Contract)*
 
 `std` is to RISC-V what `std.os` is to POSIX: a small portable core that a target supplies, with software bodies for what can be written over it.
-`standard.os.doir` declares it and `standard.doir` pastes it into `std` (`I-Paste`); [`reference/operating_system.doir`](reference/operating_system.doir) states what an operating system must supply, as `reference/machine.doir` does for a machine.
+`standard.os.doir` declares it and `standard.doir` pastes it into `std` (`I-Paste`); [`reference/operating_system.doir`](reference/operating_system.doir) states what an operating system must supply, as [`reference/architecture.doir`](reference/architecture.doir) and [`reference/abi.doir`](reference/abi.doir) do for an architecture and ABI.
 
-- **[OS-Target] A Target Is a Machine, an Operating System and a Format:**  
+- **[OS-Target] A Target Is Four Orthogonal Layers (Architecture, ABI, OS, Format):**  
   $$
-  \text{a backend namespace } N \text{ that pastes a machine file, an operating-system file and a format file supplies } \mathrm{sig}(\mathtt{std}) \cup \mathrm{sig}(\mathtt{std.os}) \cup \mathrm{sig}(\text{format})\text{; their } \mathtt{std} \text{ and } \mathtt{compiler\_impl} \text{ namespaces merge (R-Merge)}
+  \text{a backend namespace } N \text{ pasting an architecture, an ABI, an OS, and a format supplies } \mathrm{sig}(\mathtt{std}) \cup \mathrm{sig}(\text{abi}) \cup \mathrm{sig}(\mathtt{std.os}) \cup \mathrm{sig}(\text{format})\text{; their } \mathtt{std},\ \mathtt{machine}\text{, and } \mathtt{compiler\_impl} \text{ namespaces merge (R-Merge)}
   $$
-  > **In Plain English:** A target is not a machine alone: x86 with Linux, RISC-V with Linux, x86 with Windows and Mizu with nothing are four targets.
-  > Nor is the file it writes part of the operating system: freestanding x86 can be a flat image, an Intel HEX file or an ELF, so the format is a third file, chosen apart from the other two (`O-Format`).
-  > The backend namespace pastes both files, so the machine's `std` (its primitives) and the operating system's `std` (its `std.os` bodies) are one namespace, and `std`'s prototypes bind to both through `I-Extern`, with no new mechanism: a namespace made a level adds no prefix (`R-Mangle`), so the operating system's `open` in `std.os.files` has the symbol `std.os.files.open`.
-  > An operating system is written at level 1, beside the machine, so it names the machine's `std` and the floor but not `std`'s own declarations (`L-Mono`); it restates the values of `std.os.errors` and `std.os.files.flags` it returns.
-  > It is written over the system's C library, which it loads with the floor's `compiler.load_library`, renaming each C prototype to its C symbol (`compiler.set_symbol_name`, `M-SymbolName`) and binding it with `compiler.load_from_library` (`FP-Library`, `FP-Load`, `H-Boot`).
-  > The C library's namespace sits at the backend's root, so the levels above see it like any backend member (`R-Unqual`), as a platform extension.
-  > A target pastes one operating system and one format; two would define each `std.os` or `object` name twice (`WF-Unique`).
+  > **In Plain English:** A target is composed of four independent `.doir` files pasted into one backend namespace:
+  > 1. **Architecture (`reference/architecture.doir`):** ISA instruction encodings, registers, arithmetic, memory, bitfields, volatile, and atomic primitives (e.g. `architecture.x86.doir`, `architecture.mizu.doir`).
+  > 2. **ABI (`reference/abi.doir`):** calling convention, register classes, aggregate pass/return classification, C variadics, `call`/`call_indirect`/`tail_call`, and function prologues/epilogues (e.g. `abi.x86_64.sysv.doir`, `abi.x86_64.win64.doir`, `abi.mizu.doir`).
+  > 3. **Operating System (`reference/operating_system.doir`):** `std.os` bodies over native C/OS libraries (e.g. `os.linux.doir`, `os.windows.doir`, `os.freestanding.doir`, `os.comptime.doir`).
+  > 4. **Format (`reference/format.doir`):** sections, linking/visibility tables, debug/unwind emission, and artifact writers (e.g. `format.elf.doir`, `format.pe.doir`, `format.mizu.doir`, `format.jit.doir`).
+  >
+  > None of the four layers names another; pasting all four into a target namespace merges their `std`, `machine`, and `compiler_impl` namespaces so any compatible combination works out of the box (e.g. `x86` + `sysv` + `linux` + `elf`, or `x86` + `sysv` + `comptime` + `jit`, or `x86` + `win64` + `windows` + `pe`).
+  > A target pastes one file per layer; pasting two of the same layer collides under `WF-Unique`.
 - **[OS-Sig] Operating-System Signature Satisfaction:**  
   $$
   \frac{\text{target } S \quad n \in \mathrm{sig}(\mathtt{std.os})}{S \text{ provides } n}
@@ -2137,7 +2291,7 @@ Both registers are components on the binding's own entity, indexed per target $\
 
 What descent emits is not one stream of bytes but a set of sections, which a format then writes as a file.
 The three parts of a target each own one step: the machine encodes instructions into sections by role, the compiler keeps each function's contribution and places them, and the format writes the container, in DOIR, at comptime.
-[`reference/format.doir`](reference/format.doir) states what a format must supply, as `reference/machine.doir` does for a machine.
+[`reference/format.doir`](reference/format.doir) states what a format must supply, as [`reference/architecture.doir`](reference/architecture.doir), [`reference/abi.doir`](reference/abi.doir), and [`reference/operating_system.doir`](reference/operating_system.doir) do for the other three backend layers.
 
 - **[O-Section] Output Goes to Sections:**  
   $$
@@ -2145,8 +2299,8 @@ The three parts of a target each own one step: the machine encodes instructions 
   $$
   > **In Plain English:** A section is an always-comptime handle, like a level, so it never reaches runtime (`MEM-Escape`).
   > `compiler.emit`, `emit_bytes`, `emit_bits` and `reserve` append to the section they are given; there is no output without one.
-  > A format makes its sections under its own names (`.text`, `.rdata`, an address range) and gives each of four roles one of them: `object.code`, `object.read_only`, `object.data` and `object.zero`.
-  > A machine's encoders write only to the roles, which resolve to the format's sections because the three files share one backend namespace (`R-Merge`), so the same encoder serves every format.
+  > A format makes its sections under its own names (`.text`, `.rdata`, `.tdata`, an address range) and assigns each of the six roles (`object.code`, `object.read_only`, `object.data`, `object.zero`, `object.thread_local_data`, `object.thread_local_zero`).
+  > An architecture's encoders write only to the roles, which resolve to the format's sections because the four backend layers share one target namespace (`R-Merge`, `OS-Target`), so the same encoder serves every format.
   > Static storage is placed the same way: a writable slot comptime stored to goes in `object.data` with those contents, one never stored to in `object.zero`, and an explicit `std.static.allocate_read_only` slot (or level-1 read-only emission) in `object.read_only` (`MEM-Static`, `MEM-String`).
   > A zero-filled section holds a size and no bytes: `reserve` grows it, and any other write is ill-formed, with a diagnostic that annotates the write and the section's `make` and a hint to use `reserve`.
   > Placement places the sections made before it runs; a section a writer makes is scratch space for a file it is building, never placed, and reaches disk only through `compiler.emit_artifact` (`O-Artifact`).
@@ -2175,7 +2329,7 @@ The three parts of a target each own one step: the machine encodes instructions 
   > `position` is the offset of the cursor within the current contribution, and `patch` overwrites a byte already in it, which is how a backend resolves a forward jump to a label (`B-Label`): emit a placeholder, remember its position, and patch it when the label is placed.
   > Patching outside the contribution is ill-formed, since another function's bytes are another query's value; the diagnostic annotates the patch and gives the contribution's size.
   > An address that is not known until placement is a relocation: `relocate` records that the bytes at `offset` must hold `target`'s address plus `addend`, where `target` is a function, a static or a library prototype (`FP-Load`).
-  > The kinds are neutral (`absolute_64`, `absolute_32`, `pc_relative_32`), so the encoder never names a format's own relocation types.
+  > The kinds are neutral (`absolute_64`, `absolute_32`, `pc_relative_32`, `thread_local_offset_32`, `thread_local_indirect_offset_32`), so the encoder never names a format's own relocation types.
   > Placement resolves every relocation whose target the object defines; the rest, the imports, go to the writer, which encodes each as its format does (an ELF dynamic relocation through the PLT, an entry in PE's import table).
   > A partial byte at any of these points is reported at the call that left it, with the number of bits still missing.
 - **[O-Artifact] Sections Become Files:**  
@@ -2191,7 +2345,7 @@ The three parts of a target each own one step: the machine encodes instructions 
   > Each path is written once in a build; the diagnostic for a second annotates both calls, with a hint to name one of them differently.
   > The file holds the section as it is when the build ends, a placed section's placed bytes, or a writer's scratch section once it has finished filling it, so a call may come before the last write.
   > Nothing is written by a build that fails, so a failed build never leaves half its files behind.
-  > With no backend at all, as in Phase 6, comptime makes a section, emits into it and writes it out itself (`test_string.doir`).
+  > With no backend at all, comptime can still make a section, emit into it, and write it out directly.
   > Under a bundled target the file is not written but kept as a thin artifact of its slice, for the bundle's writer to read (`O-Bundle`).
 - **[O-Format] The Format Writes the Files:**  
   $$
@@ -2200,10 +2354,10 @@ The three parts of a target each own one step: the machine encodes instructions 
   > **In Plain English:** Each function's bytes per section, with its patches and relocations, are the value of its own query (`emit_function`), so an edit re-emits only the functions it changes.
   > `place_sections` then joins the contributions of each section in declaration order, aligns them, gives every section an address (its own, if the format fixed one with `compiler.sections.set_address`), and resolves the relocations it can.
   > Last, the compiler calls the format's `compiler_impl.write_object`, a DOIR function whose arguments are all comptime, so it runs in the compiler and is never emitted (`C-Call`).
-  > It reads the placed object through the floor's `compiler.sections`, `compiler.symbols` and `compiler.relocations` (`H-Boot`), since it cannot name `std.meta` (`L-Mono`).
+  > It reads the placed object through the floor's `compiler.sections`, `compiler.symbols`, `compiler.relocations`, and `compiler.attributes` (`H-Boot`, `AT-Query`, `AT-Core`), since Level-1 formats cannot name `std` (`L-Mono`).
   > It builds each file in a scratch section of its own, the headers emitted and the placed sections appended with `compiler.sections.copy`, which needs no loop over their bytes, and writes it with `compiler.emit_artifact`; a format with no header, such as flat, writes its placed section directly.
-  > The format names no machine and no operating system, and neither names it.
-  > What it needs from them, such as ELF's `e_machine`, `EI_OSABI` and interpreter path, PE's machine and subsystem, and the path of each file, is a name the format reads but does not declare, which the backends file defines beside the three pastes, so a missing one fails where it is used (`A-Res`).
+  > The format names no architecture, ABI, or operating system, and none names it.
+  > What it needs from them, such as ELF's `e_machine`, `EI_OSABI` and interpreter path, PE's machine and subsystem, and the path of each file, is a name the format reads but does not declare, which the target namespace defines beside the four pastes, so a missing one fails where it is used (`A-Res`).
   > A pairing the format cannot write is a diagnostic, not a new rule: a format with `object.dynamic_imports` of 0 (flat, hex) cannot hold a symbol imported from a library, so an object with one is ill-formed, and the diagnostic annotates the `load_from_library` that made the import and the format's `dynamic_imports`, with a hint to choose a format that links dynamically.
 - **[O-Bundle] Alternative Targets Share One File:**  
   $$
@@ -2221,6 +2375,29 @@ The three parts of a target each own one step: the machine encodes instructions 
   > The bundle's `compiler_impl.write_bundle` reads the thin artifacts through `compiler.artifacts`, slice by slice in the order the bundle names them, with each one's slice and path, builds the file in a scratch section and writes it with `compiler.emit_artifact`.
   > It names no target: a universal writer takes each slice's `cputype` and `cpusubtype` from bytes 4 to 11 of the slice's own Mach-O header, and its alignment from the `cputype` (2^14 for arm64, 2^12 for x86_64), then writes `fat_header`, one `fat_arch` per slice and the slices.
   > The same mechanism serves any container of several thin images; an image that holds code for two architectures inside it, such as an ELF with a GPU binary embedded, is one target bridging to another instead.
+- **[O-Build] Top-Level DOIR Build Scripts:**  
+  $$
+  \mathrm{compiler.build}.\{\mathtt{executable}, \mathtt{native\_library}, \mathtt{object\_file}, \mathtt{module}\}(\text{source}, [\text{target}], \text{output\_path})
+  $$
+  > **In Plain English:** Every build is described in DOIR rather than by an external build system or a sprawling CLI flag surface.
+  > A single `build.doir` file may call `compiler.build.*` any number of times — passing either a file path or `compiler.levels.this_file()` / a namespace — to produce executables (PIE), shared libraries (`.so`/`.dll`/`.dylib`), relocatable objects (`.o`/`.obj`), and `.bin.doir` library modules in one invocation, sharing the compiler's module cache and prelude.
+  > Running `doir hello.doir` on a plain program file is equivalent to executing a minimal default build script calling `compiler.build.executable` for the host target.
+  > A build script that emits artifacts without running its own root as an executable needs no root terminator (`WF-Term`).
+- **[O-Visibility] `export`-Driven Native Symbol Visibility:**  
+  $$
+  \text{root } \text{Export} \in \text{Flags}(s) \implies \text{STB\_GLOBAL} + \text{STV\_DEFAULT}; \qquad \text{otherwise} \implies \text{STB\_LOCAL} \text{ (omitted from } \mathtt{.dynsym}\text{)}
+  $$
+  > **In Plain English:** Because DOIR compiles a library's `std.import` graph together as one build, the existing `export` keyword (`Flags.Export`, exposed to formats via `compiler.symbols.is_exported(sym)`) directly governs native symbol visibility for ~99% of declarations:
+  > - Non-`export` declarations (and `export` declarations on internal imported modules not re-exported by the build root) emit as local/internal symbols (`STB_LOCAL`, never exposed in `.dynsym` / `.edata` and called PC-relative without PLT overhead).
+  > - Root `export` declarations emit as public global symbols (`STB_GLOBAL`, `STV_DEFAULT`) in `.o`, `.so`, and `.dll` outputs.
+  > - Lightweight optional comptime modifiers beside `set_symbol_name` (`std.functions.set_weak`, `set_visibility`, `set_symbol_version`, plus `set_section_group`, `set_initialization_priority`, and `set_exception_personality` over `compiler.attributes.core.linker_metadata` / `exception_personality`) cover the system-linker concepts `export` cannot express (`STB_WEAK`, mixed-C `.o` `hidden`/`protected` visibility, ELF symbol versions `@GLIBC_*`, COMDAT groups, `.init_array`/`.fini_array`, and `.eh_frame` personality pointers).
+- **[O-Linker] Format-Owned Linker Sections, Debug & Unwind Tables:**  
+  $$
+  \text{formats query ECRS (AT-Query, AT-Core) and emit } \mathtt{.init\_array}/\mathtt{.fini\_array},\ \mathtt{.text.*}/\text{COMDAT},\ \mathtt{.eh\_frame},\ \text{DWARF/PDB, and custom section layouts via } \mathtt{compiler.sections}
+  $$
+  > **In Plain English:** Advanced linker features, unwind tables, and debug containers are written in DOIR format files rather than hardcoded in the core compiler:
+  > - Format writers read `Location`, `CodeSpan`, `PhysicalRegister`, `Flags`, and user/library attributes (such as function initializer/finalizer tags, weak/COMDAT group tags, or `.eh_frame` CIE personality pointers) directly from ECRS.
+  > - Section splitting (per-function `.text.<sym>` / `.data.<sym>` + `SHT_GROUP` COMDAT for `--gc-sections`), `.init_array`/`.fini_array`, custom freestanding memory maps (`compiler.sections.set_address`), `.eh_frame`, and DWARF/PDB all compose through `compiler.sections` and `compiler.emit_artifact`.
 
 ---
 
@@ -2228,11 +2405,12 @@ The three parts of a target each own one step: the machine encodes instructions 
 
 Implementation behavior that deliberately contradicts this specification is recorded here, with the rule tag it breaks and the reason.
 Anything not listed is a bug in the implementation.
-The entries below describe the legacy compiler (`tree/D`) and the references extracted from it; they are not licence for the query-driven compiler to copy them.
+The entries below describe the legacy compiler (`tree/D`) and temporary `query-prototype` gaps tracked in [`roadmap.md`](roadmap.md); they are not licence to keep them permanently.
 
 | Rule | Divergence | Reason |
 | ---- | ---------- | ------ |
-| [AT-Set] | `std.attributes.mark` stores a fresh opaque marker and offers no way to store a chosen entity. | Hook attributes must name a function, so attributes were redesigned as types (`AT-Type`, `AT-Set`). |
+| [AT-Set] | Legacy `tree/D`: `std.attributes.mark` stores a fresh opaque marker and offers no way to store a chosen entity. | Hook attributes must name a function, so attributes were redesigned as types (`AT-Type`, `AT-Set`). |
+| [AT-Query], [AT-Core], [IR-Build], [IR-Clone], [Q-Library], [OPT-Block], [CFG-Edge], [WF-Term], [B-Defer], [SIMD-Vector], [SIMD-Legalize], [S-Numeric] (`bfloat`), [MEM-Volatile], [MEM-Atomic], [MEM-TLS], [O-Build], [O-Visibility], [O-Linker], [I-Language] | Normative specification and [`docs/minimal-core-spec.md`](docs/minimal-core-spec.md) have been backported ahead of `query-prototype` compiler implementation; `DOIR/mizu` already implements the 50-op 128-bit SIMD bank (`mizu.vector.*`) and scalar `f16`/`bf16` interchange ops. | Scheduled into `roadmap.md` Phase 15.5 (and Phases 16–20) with their open implementation questions recorded there. |
 
 ### Core profile
 
@@ -2240,4 +2418,4 @@ Shortcuts a core-profile implementation (`P-Core`) takes are recorded here again
 
 | Rule | Divergence | Reason |
 | ---- | ---------- | ------ |
-| [P-Core] | The core's check driver (`core/bin/doir-core`) parses `reference/compiler.doir` as the builtin block and `standard.doir` from source as a prelude to each case, with the host machine as DOIR text the core supplies (`doir.core.machine`). | The builtin block and `std` are built into the core only in `roadmap.md` Phase 10; until then the prelude stands in for them, through the same entry points the full profile loads them with. |
+| [P-Core] | The core's check driver (`core/bin/doir-core`) parses `reference/compiler.doir` as the builtin block and `standard.doir` from source as a prelude to each case, with the host machine as DOIR text the core supplies (`doir.core.machine`). | Zero-embedded-source design keeps the prelude external on disk, in memory, or via `.bin.doir` snapshots (`roadmap.md` Phase 13). |

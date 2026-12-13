@@ -2,7 +2,7 @@
 // A Mizu binary's header carries `table_hash`, and Mizu refuses a binary whose table differs from its own (`mizu.serialize.fromBinary`).
 // Each id is named after its instruction in snake_case, in the namespace of its module; `architecture.mizu.doir` pastes this file.
 
-table_hash : compiler.pointer_sized = 0xdc5311cce281ff51
+table_hash : compiler.pointer_sized = 0x6313e9ef7c7f63da
 format_version : compiler.pointer_sized = 0x1
 
 core : namespace = {
@@ -195,25 +195,88 @@ overflow : namespace = {
 	convert_to_u8_would_overflow : compiler.pointer_sized = 0xa5
 }
 
+f16 : namespace = {
+	convert_f16_to_f64 : compiler.pointer_sized = 0xa6
+	convert_f64_to_f16 : compiler.pointer_sized = 0xa7
+}
+
+bf16 : namespace = {
+	convert_bf16_to_f64 : compiler.pointer_sized = 0xa8
+	convert_f64_to_bf16 : compiler.pointer_sized = 0xa9
+}
+
+vector : namespace = {
+	set_element_width : compiler.pointer_sized = 0xaa
+	stack_load : compiler.pointer_sized = 0xab
+	stack_store : compiler.pointer_sized = 0xac
+	pointer_load : compiler.pointer_sized = 0xad
+	pointer_store : compiler.pointer_sized = 0xae
+	splat : compiler.pointer_sized = 0xaf
+	extract_lane : compiler.pointer_sized = 0xb0
+	insert_lane : compiler.pointer_sized = 0xb1
+	shuffle_bytes : compiler.pointer_sized = 0xb2
+	lane_bitmask : compiler.pointer_sized = 0xb3
+	bitwise_and : compiler.pointer_sized = 0xb4
+	bitwise_or : compiler.pointer_sized = 0xb5
+	bitwise_xor : compiler.pointer_sized = 0xb6
+	select_bits : compiler.pointer_sized = 0xb7
+	add : compiler.pointer_sized = 0xb8
+	subtract : compiler.pointer_sized = 0xb9
+	multiply : compiler.pointer_sized = 0xba
+	shift_left : compiler.pointer_sized = 0xbb
+	shift_right_logical : compiler.pointer_sized = 0xbc
+	shift_right_arithmetic : compiler.pointer_sized = 0xbd
+	set_if_equal : compiler.pointer_sized = 0xbe
+	set_if_less : compiler.pointer_sized = 0xbf
+	set_if_less_signed : compiler.pointer_sized = 0xc0
+	add_would_overflow : compiler.pointer_sized = 0xc1
+	add_would_overflow_signed : compiler.pointer_sized = 0xc2
+	subtract_would_overflow : compiler.pointer_sized = 0xc3
+	subtract_would_overflow_signed : compiler.pointer_sized = 0xc4
+	multiply_would_overflow : compiler.pointer_sized = 0xc5
+	multiply_would_overflow_signed : compiler.pointer_sized = 0xc6
+	shift_left_would_overflow : compiler.pointer_sized = 0xc7
+	shift_left_would_overflow_signed : compiler.pointer_sized = 0xc8
+	add_float : compiler.pointer_sized = 0xc9
+	subtract_float : compiler.pointer_sized = 0xca
+	multiply_float : compiler.pointer_sized = 0xcb
+	divide_float : compiler.pointer_sized = 0xcc
+	fused_multiply_add_float : compiler.pointer_sized = 0xcd
+	square_root_float : compiler.pointer_sized = 0xce
+	max_float : compiler.pointer_sized = 0xcf
+	min_float : compiler.pointer_sized = 0xd0
+	set_if_equal_float : compiler.pointer_sized = 0xd1
+	set_if_less_float : compiler.pointer_sized = 0xd2
+	convert_to_float : compiler.pointer_sized = 0xd3
+	convert_signed_to_float : compiler.pointer_sized = 0xd4
+	convert_from_float : compiler.pointer_sized = 0xd5
+	convert_signed_from_float : compiler.pointer_sized = 0xd6
+	promote_f32_to_f64 : compiler.pointer_sized = 0xd7
+	pack_f64_to_f32 : compiler.pointer_sized = 0xd8
+	promote_f16_to_f32 : compiler.pointer_sized = 0xd9
+	pack_f32_to_f16 : compiler.pointer_sized = 0xda
+	pack_f32_to_bf16 : compiler.pointer_sized = 0xdb
+}
+
 ffi : namespace = {
-	push_type_void : compiler.pointer_sized = 0xa6
-	push_type_pointer : compiler.pointer_sized = 0xa7
-	push_type_i32 : compiler.pointer_sized = 0xa8
-	push_type_u32 : compiler.pointer_sized = 0xa9
-	push_type_i64 : compiler.pointer_sized = 0xaa
-	push_type_u64 : compiler.pointer_sized = 0xab
-	push_type_f32 : compiler.pointer_sized = 0xac
-	push_type_f64 : compiler.pointer_sized = 0xad
-	clear_type_stack : compiler.pointer_sized = 0xae
-	create_interface : compiler.pointer_sized = 0xaf
-	free_interface : compiler.pointer_sized = 0xb0
-	call : compiler.pointer_sized = 0xb1
-	call_with_return : compiler.pointer_sized = 0xb2
-	load_library : compiler.pointer_sized = 0xb3
-	load_first_found : compiler.pointer_sized = 0xb4
-	load_library_function : compiler.pointer_sized = 0xb5
-	push_type_i8 : compiler.pointer_sized = 0xb6
-	push_type_u8 : compiler.pointer_sized = 0xb7
-	push_type_i16 : compiler.pointer_sized = 0xb8
-	push_type_u16 : compiler.pointer_sized = 0xb9
+	push_type_void : compiler.pointer_sized = 0xdc
+	push_type_pointer : compiler.pointer_sized = 0xdd
+	push_type_i32 : compiler.pointer_sized = 0xde
+	push_type_u32 : compiler.pointer_sized = 0xdf
+	push_type_i64 : compiler.pointer_sized = 0xe0
+	push_type_u64 : compiler.pointer_sized = 0xe1
+	push_type_f32 : compiler.pointer_sized = 0xe2
+	push_type_f64 : compiler.pointer_sized = 0xe3
+	clear_type_stack : compiler.pointer_sized = 0xe4
+	create_interface : compiler.pointer_sized = 0xe5
+	free_interface : compiler.pointer_sized = 0xe6
+	call : compiler.pointer_sized = 0xe7
+	call_with_return : compiler.pointer_sized = 0xe8
+	load_library : compiler.pointer_sized = 0xe9
+	load_first_found : compiler.pointer_sized = 0xea
+	load_library_function : compiler.pointer_sized = 0xeb
+	push_type_i8 : compiler.pointer_sized = 0xec
+	push_type_u8 : compiler.pointer_sized = 0xed
+	push_type_i16 : compiler.pointer_sized = 0xee
+	push_type_u16 : compiler.pointer_sized = 0xef
 }

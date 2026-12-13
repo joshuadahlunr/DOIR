@@ -60,21 +60,24 @@ private bool describe(ref fp.string.String text) {
 	return ok && fp.string.concatenate(text, "}\n");
 }
 
-// The namespace an instruction's ids go in: its module's last name, or `ffi` for the foreign-function instructions.
+// The namespace an instruction's ids go in: its module's last name, `ffi` for foreign-function instructions, or `vector` for SIMD instructions.
 private const(char)[] namespaceOf(const(char)[] name) {
 	const module_ = mizu.lookup.moduleOfName(name);
 	if (fp.string.startsWith(module_, "mizu.ffi.")) return "ffi";
+	if (fp.string.startsWith(module_, "mizu.instructions.vector.")) return "vector";
 	size_t start = module_.length;
 	while (start > 0 && module_[start - 1] != '.') --start;
 	return module_[start .. $];
 }
 
-// Appends `indent`, `name` in snake_case, and ` : compiler.pointer_sized = <value>`; false on refusal.
+// Appends `indent`, `name` in snake_case (keeping acronyms like `BF16` intact), and ` : compiler.pointer_sized = <value>`; false on refusal.
 private bool putNumber(ref fp.string.String text, const(char)[] name, ulong value, const(char)[] indent) {
 	if (!fp.string.concatenate(text, indent)) return false;
-	foreach (character; name) {
+	foreach (i, character; name) {
 		immutable upper = character >= 'A' && character <= 'Z';
-		if (upper && !fp.string.concatenate(text, "_")) return false;
+		immutable prevUpper = i > 0 && name[i - 1] >= 'A' && name[i - 1] <= 'Z';
+		immutable nextLower = i + 1 < name.length && name[i + 1] >= 'a' && name[i + 1] <= 'z';
+		if (upper && i > 0 && (!prevUpper || nextLower) && !fp.string.concatenate(text, "_")) return false;
 		immutable lowered = upper ? cast(char) (character - 'A' + 'a') : character;
 		if (!fp.string.concatenate(text, (&lowered)[0 .. 1])) return false;
 	}

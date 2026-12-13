@@ -34,6 +34,10 @@ export machine : namespace = {
 	//   f32 : type = compiler.float_base_type(%32, %32)
 	//   f64 : type = compiler.float_base_type(%64, %64)
 
+	// Optional half-precision float types (`T-Optional`, `S-Numeric`):
+	//   f16 : type = compiler.float_base_type(%16, %16)
+	//   bf16 : type = compiler.bfloat_base_type(%16, %16)
+
 	// Byte order of every value in memory, comptime memory included (`T-Sig`, `H-Target`): 0 little-endian, 1 big-endian.
 	byte_order : compiler.pointer_sized = 0
 
@@ -170,3 +174,16 @@ export std : namespace = {
 
 // Optional shift, bitwise, and logical operations:
 //   shift_left, shift_right, bitwise_xor, bitwise_or, logical_not, logical_and, logical_or
+
+// Optional SIMD vector lane and bitwise overrides (`SIMD-Vector`, `SIMD-Legalize`):
+//   vector.splat, extract_lane, insert_lane, shuffle_bytes, lane_bitmask, bitwise_and, bitwise_or, bitwise_xor, select_bits
+
+// Optional SIMD vector arithmetic overrides (`SIMD-Vector`, `SIMD-Legalize`):
+//   vector.add, subtract, multiply, divide, fused_multiply_add, square_root, maximum, minimum
+
+// Optional SIMD vector shift, comparison, overflow, and conversion overrides (`SIMD-Vector`, `SIMD-Legalize`):
+//   vector.shift_left, shift_right, is_equal, is_less, add_would_overflow, subtract_would_overflow, multiply_would_overflow, shift_left_would_overflow
+//   vector.convert_lanes, promote_lanes, pack_lanes
+
+// Planned Phase 15.5b hardware hooks (`MEM-Volatile`, `MEM-Atomic`, `MEM-TLS`):
+//   pointers.load_volatile, pointers.store_volatile, atomics.*, compiler_impl.load_thread_local_address

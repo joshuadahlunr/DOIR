@@ -54,6 +54,7 @@ dub build --config=simulate --build=unittest --compiler=ldc2 && bin/doir-simulat
 | `source/doir/simulation.d` | Randomized property-based simulation harness |
 | `source/doir/lsp/` | LSP server (`server.d`, `session.d`, `store.d`, `positions.d`, `tokens.d`) and 14 feature handlers under `features/` |
 | `core/` | `doir-core`: embeddable waterfall JIT, lexer, parser, and standard library |
-| `mizu/` | Mizu VM submodule |
+| `docs/` | Profiling guide (`profiling.md`) and companion minimal-core blueprint (`minimal-core-spec.md`) |
+| `mizu/` | Mizu VM submodule (with 32 × 128-bit SIMD `mizu.vector.*` and scalar `f16`/`bf16`) |
 | `tests/` | Unit test runner (`runner.d`), doctest runner, conformance, differential parse, float, and LSP integration suites |
 | `tools/` | `lint.py`, `coverage.py`, `gen_tables.py`, `doir_doc.py`, `gen_textmate.py` |
