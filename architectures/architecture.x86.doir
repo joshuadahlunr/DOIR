@@ -95,8 +95,8 @@ export machine : namespace = {
 	// Multi-byte immediates and displacements emit least-significant byte first (`O-Bits`).
 	_ : compiler.pointer_sized = compiler.assembler.bit_order(compiler.assembler.least_significant_first)
 
-	// Lowering pass schedules run on edges onto and out of this machine (`L-Lower`).
-	std_schedule : compiler.byte_pointer = "inline_functions"
+	// Lowering pass schedules run on edges onto and out of this machine (`L-Lower`, `B-Defer`).
+	std_schedule : compiler.byte_pointer = "sequential(lower_defers, inline_functions)"
 	schedule : compiler.byte_pointer = "sequential(assign_registers, materialize_immediates, materialize_labels, lower_functions, place_sections, write_object)"
 }
 

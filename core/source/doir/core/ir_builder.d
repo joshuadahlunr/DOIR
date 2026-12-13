@@ -544,6 +544,9 @@ ecrs.registry.EntityId createCall(ref doir.core.evaluation.Evaluation evaluation
 		evaluation.refused = true;
 		return ecrs.registry.invalidEntity;
 	}
+	if ((insertBefore != ecrs.registry.invalidEntity && ecrs.context.hasComponent!(doir.core.components.semantics.Runtime)(*evaluation.store, insertBefore))
+		|| (evaluation.program != ecrs.registry.invalidEntity && block == evaluation.program))
+		if (!setOwned(evaluation, entity, doir.core.components.semantics.Runtime.init)) return ecrs.registry.invalidEntity;
 	return entity;
 }
 
@@ -702,8 +705,8 @@ ecrs.registry.EntityId cloneBlock(ref doir.core.evaluation.Evaluation evaluation
 	scope(exit) fp.dynarray.free(map);
 	immutable clonedRoot = allocateCloneSubtree(evaluation, site, sourceBlock, targetParent, insertBefore, map, 0);
 	if (clonedRoot == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
-	foreach (pair; fp.dynarray.slice(map))
-		if (!copyClonedComponents(evaluation, pair.source, pair.clone, fp.dynarray.slice(map)))
+	foreach (i, pair; fp.dynarray.slice(map))
+		if (!copyClonedComponents(evaluation, pair.source, pair.clone, fp.dynarray.slice(map), i == 0 ? CloneRoot.root : CloneRoot.child))
 			return ecrs.registry.invalidEntity;
 	++evaluation.storeMutations;
 	return clonedRoot;
@@ -1524,10 +1527,14 @@ private ecrs.registry.EntityId allocateCloneSubtree(ref doir.core.evaluation.Eva
 	return clone;
 }
 
-private bool copyClonedComponents(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId source, ecrs.registry.EntityId clone, const(ClonePair)[] map) {
+private enum CloneRoot : ubyte { child, root }
+
+private bool copyClonedComponents(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId source, ecrs.registry.EntityId clone, const(ClonePair)[] map, CloneRoot role) {
 	auto store = evaluation.store;
-	if (const name = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, source))
-		if (!setOwned(evaluation, clone, *name)) return false;
+	if (role != CloneRoot.root) {
+		if (const name = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, source))
+			if (!setOwned(evaluation, clone, *name)) return false;
+	}
 	if (const typeOf = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, source))
 		if (!setOwned(evaluation, clone, doir.core.components.ast.TypeOf([remapClone(map, typeOf.type)]))) return false;
 	if (const alias_ = ecrs.context.findComponent!(doir.core.components.ast.Alias)(*store, source))
@@ -1555,6 +1562,8 @@ private bool copyClonedExtraComponents(ref doir.core.evaluation.Evaluation evalu
 		copy.entity = remapClone(map, copy.entity);
 		if (!setOwned(evaluation, clone, copy)) return false;
 	}
+	if (ecrs.context.hasComponent!(doir.core.components.semantics.Runtime)(*store, source))
+		if (!setOwned(evaluation, clone, doir.core.components.semantics.Runtime.init)) return false;
 	if (const lookup = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, source))
 		if (!setOwned(evaluation, clone, *lookup)) return false;
 	if (const lookup = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(*store, source))

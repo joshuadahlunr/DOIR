@@ -1362,7 +1362,7 @@ private doir.core.host.HookResult pointerAt(ref Fold fold) {
 		&& doir.core.evaluation.wrote!(doir.core.components.types.SectionPointer)(*fold.evaluation, entity)
 		&& doir.core.evaluation.wrote!(doir.core.components.semantics.MadeFor)(*fold.evaluation, entity);
 	if (!made) {
-		if (entity != ecrs.registry.invalidEntity && fold.evaluation.createHook is null) ecrs.context.removeEntity(*store, entity);
+		if (entity != ecrs.registry.invalidEntity && fold.evaluation.demand.createEntity is null) ecrs.context.removeEntity(*store, entity);
 		return refuse(fold);
 	}
 	*fold.result = doir.core.components.semantics.Comptime([entity], offset.get, doir.core.components.semantics.ComptimeKind.staticPointer);
@@ -1929,6 +1929,11 @@ private size_t findObjectSection(ref doir.core.evaluation.Evaluation evaluation,
 		foreach (member; fp.dynarray.slice(nsBlock.related)) {
 			const memberName = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, member);
 			if (memberName is null || doir.core.strings.text(*evaluation.strings, memberName.value) != roleName) continue;
+			immutable directTarget = doir.core.types.through(*evaluation.store, member);
+			if (const directValue = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, directTarget)) {
+				if (directValue.kind == doir.core.components.semantics.ComptimeKind.integer && directValue.bits < fp.dynarray.size(emission.sections))
+					return cast(size_t) directValue.bits;
+			}
 			const resolved = doir.core.resolution.alpha(evaluation, member, member, null);
 			immutable targetEntity = resolved.outcome == doir.core.resolution.Outcome.found ? doir.core.types.demandThrough(evaluation, resolved.entity) : doir.core.types.demandThrough(evaluation, member);
 			const foundValue = doir.core.folding.valueOf(evaluation, targetEntity);

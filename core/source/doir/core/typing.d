@@ -773,8 +773,8 @@ Typed typeCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Ent
 	if (doir.core.modifiers.isOverloadSet(*store, callee)) {
 		const pos = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*store, declaration);
 		immutable at = pos is null ? doir.core.positions.end : pos.at;
-		immutable picked = evaluation.resolveOverloadHook !is null
-			? evaluation.resolveOverloadHook(evaluation.resolveOverloadContext, declaration, callee, at)
+		immutable picked = evaluation.demand.resolveOverload !is null
+			? evaluation.demand.resolveOverload(evaluation.demand.context, declaration, callee, at)
 			: selectOverload(evaluation, declaration, callee, at);
 		final switch (picked.status) {
 			case doir.core.evaluation.OverloadStatus.failed: return Typed.failed;

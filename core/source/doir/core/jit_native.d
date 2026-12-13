@@ -270,13 +270,13 @@ bool exportDefaultBackendBytes(ref const doir.core.evaluation.Evaluation evaluat
 private bool spliceComptimeTargetBytes(ref doir.core.evaluation.Evaluation evaluation, const(ubyte)[] payload, const(char)[] virtualPath, ref ecrs.registry.EntityId targetRoot) @trusted {
 	doir.core.evaluation.WriteLog* savedWrites = null;
 	std.algorithm.mutation.swap(savedWrites, evaluation.writes);
-	immutable savedCreateHook = evaluation.createHook;
+	immutable savedCreateHook = evaluation.demand.createEntity;
 	immutable savedPendingAt = evaluation.pendingAt;
 	immutable savedReason = evaluation.pendingReason;
-	evaluation.createHook = null;
+	evaluation.demand.createEntity = null;
 	scope(exit) {
 		std.algorithm.mutation.swap(savedWrites, evaluation.writes);
-		evaluation.createHook = savedCreateHook;
+		evaluation.demand.createEntity = savedCreateHook;
 		evaluation.pendingAt = savedPendingAt;
 		evaluation.pendingReason = savedReason;
 	}
@@ -402,6 +402,10 @@ private bool compileDefaultBackendToBytes(ref const doir.core.evaluation.Evaluat
 	if (targetNs == ecrs.registry.invalidEntity) return false;
 	cast(void) doir.core.semantics.evaluate(evaluation, targetNs, null);
 	if (!doir.core.evaluation.evaluateFile!((ref state, declaration) => doir.core.semantics.evaluate(state, declaration, null))(evaluation, targetNs))
+		return false;
+	immutable objectNs = findNamedChild(evaluation, targetNs, "object");
+	if (objectNs != ecrs.registry.invalidEntity
+		&& !doir.core.evaluation.evaluateFile!((ref state, declaration) => doir.core.semantics.evaluate(state, declaration, null))(evaluation, objectNs))
 		return false;
 
 	fp.dynarray.DynamicArray!(doir.core.modules.PastedInput) pasted;
@@ -1640,9 +1644,10 @@ private bool seedRuntimeEmission(ref NativeJitRuntime runtime, ref doir.core.eva
 		foreach (k, fieldName; names) {
 			immutable member = findNamedChild(evaluation, objNs, fieldName);
 			if (member == ecrs.registry.invalidEntity) continue;
-			const found = doir.core.folding.valueOf(evaluation, member);
-			if (!found.isNull && found.get.kind == doir.core.components.semantics.ComptimeKind.integer && found.get.bits < 64) {
-				indices[k] = cast(size_t) found.get.bits;
+			immutable resolved = doir.core.types.through(*evaluation.store, member);
+			const found = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, resolved);
+			if (found !is null && found.kind == doir.core.components.semantics.ComptimeKind.integer && found.bits < 64) {
+				indices[k] = cast(size_t) found.bits;
 				if (indices[k] > maxIndex) maxIndex = indices[k];
 			}
 		}
@@ -1781,6 +1786,23 @@ private void* nativeCreateLazyStub(void* raw, size_t slot) @trusted {
 	return slotStubAddress(runtime.slab, slot);
 }
 
+private bool placeNativeSlot(ref NativeJitRuntime runtime, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId symEntity, ref doir.core.emission.Contribution contribution, ref doir.core.emission.PlacedObject placed) @trusted {
+	doir.core.emission.PlacedContribution[1] items = [doir.core.emission.PlacedContribution(symEntity, &contribution)];
+	immutable savedBuiltinHook = evaluation.builtinHook;
+	void* savedBuiltinContext;
+	savedBuiltinContext = evaluation.builtinContext;
+	immutable savedEnsureEvaluated = evaluation.demand.ensureEvaluated;
+	evaluation.builtinHook = &backendBuildFold;
+	evaluation.builtinContext = &runtime.emission;
+	evaluation.demand.ensureEvaluated = null;
+	scope(exit) {
+		evaluation.builtinHook = savedBuiltinHook;
+		evaluation.builtinContext = savedBuiltinContext;
+		evaluation.demand.ensureEvaluated = savedEnsureEvaluated;
+	}
+	return doir.core.emission.placeSections(evaluation, runtime.emission, runtime.targetRoot, symEntity, items[], null, placed);
+}
+
 private bool nativeCompileSlot(void* raw, size_t slot, ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.lowering.LoweredFunction lowered, const(doir.core.regalloc.AllocationResult)* allocation, const(doir.core.regalloc.RegisterProfile)* profile, ref doir.core.jit.JitCompiledSlot output) @trusted {
 	auto runtime = cast(NativeJitRuntime*) raw;
 	if (runtime is null || allocation is null || profile is null || slot >= fp.dynarray.size(runtime.slots))
@@ -1827,10 +1849,9 @@ private bool nativeCompileSlot(void* raw, size_t slot, ref doir.core.evaluation.
 	immutable emitted = doir.core.emit.emitStandaloneFunction(runtime.emitState, evaluation, runtime.emission, runtime.targetRoot, lowered.source, symEntity, lowered, *allocation, *profile, contribution, &hooks);
 	if (emitted != doir.core.lowering.Lowered.done) return false;
 
-	doir.core.emission.PlacedContribution[1] items = [doir.core.emission.PlacedContribution(symEntity, &contribution)];
 	doir.core.emission.PlacedObject placed;
 	scope(exit) doir.core.emission.free(placed);
-	if (!doir.core.emission.placeSections(evaluation, runtime.emission, runtime.targetRoot, symEntity, items[], null, placed))
+	if (!placeNativeSlot(*runtime, evaluation, symEntity, contribution, placed))
 		return false;
 
 	doir.core.jit_loader.LoadedImage image;

@@ -729,8 +729,8 @@ private ecrs.registry.EntityId tryLoadFreshCache(ref ModuleCache cache, ref doir
 private ecrs.registry.EntityId compileAndStoreModule(ref ModuleCache cache, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(char)[] canonical, fp.string.String sourceText, ulong sourceHash, size_t level) {
 	doir.core.evaluation.WriteLog* savedWrites;
 	savedWrites = evaluation.writes;
-	immutable savedCreate = evaluation.createHook;
-	immutable savedDemand = evaluation.demandHook;
+	immutable savedCreate = evaluation.demand.createEntity;
+	immutable savedDemand = evaluation.demand.ensureEvaluated;
 	immutable savedOwner = evaluation.logOwner;
 	immutable savedProgram = evaluation.program;
 	immutable savedPendingAt = evaluation.pendingAt;
@@ -738,8 +738,8 @@ private ecrs.registry.EntityId compileAndStoreModule(ref ModuleCache cache, ref 
 	immutable savedSensitivity = evaluation.targetSensitivity;
 	immutable savedSensSite = evaluation.sensitivitySite;
 	evaluation.writes = null;
-	evaluation.createHook = null;
-	evaluation.demandHook = null;
+	evaluation.demand.createEntity = null;
+	evaluation.demand.ensureEvaluated = null;
 	evaluation.logOwner = ecrs.registry.invalidEntity;
 	evaluation.program = ecrs.registry.invalidEntity;
 	evaluation.pendingAt = ecrs.registry.invalidEntity;
@@ -749,8 +749,8 @@ private ecrs.registry.EntityId compileAndStoreModule(ref ModuleCache cache, ref 
 	bool importedNonPortable = false;
 	scope(exit) {
 		evaluation.writes = savedWrites;
-		evaluation.createHook = savedCreate;
-		evaluation.demandHook = savedDemand;
+		evaluation.demand.createEntity = savedCreate;
+		evaluation.demand.ensureEvaluated = savedDemand;
 		evaluation.logOwner = savedOwner;
 		evaluation.program = savedProgram;
 		evaluation.pendingAt = savedPendingAt;

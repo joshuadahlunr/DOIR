@@ -35,7 +35,10 @@ static import doir.core.components.semantics;
 static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.host;
+static import doir.core.limits;
+static import doir.core.profile;
 static import doir.core.strings;
+static import doir.core.types;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
@@ -114,10 +117,9 @@ struct Tower {
 }
 
 /// The checks and passes the compiler provides (`H-Boot`, `L-Sema`, `L-Lower`), which `bind_pass` may not rebind.
-static immutable string[25] providedNames = [
-	"nameReuse", "functionArity", "foldBaseTypes", "typeCheck", "computeTypeProperties", "runSchedule", "runRegisteredSchedules", "sort", "pinRegisters",
-	"computeAllocatorInputs", "assignTemporaries", "computeCompilerNamespace", "materializeImmediates", "materializeLabels", "monomorphizeFunctions", "inlineFunctions",
-	"inline_functions", "assign_registers", "materialize_immediates", "materialize_labels", "lower_functions", "place_sections", "write_object", "jit_load_memory", "function_arity",
+static immutable string[11] providedNames = [
+	"nameReuse", "functionArity", "function_arity",
+	"inline_functions", "assign_registers", "materialize_immediates", "materialize_labels", "lower_functions", "place_sections", "write_object", "jit_load_memory",
 ];
 
 /// What every target `std` sits over provides (`T-Sig`), relative to its backend namespace; one of `machine.u32` and `machine.u64` too.
@@ -553,6 +555,70 @@ doir.core.host.HookResult fold(ref const Tower tower, ref doir.core.evaluation.E
 	}
 	*result = doir.core.components.semantics.Comptime([arguments[0].entity], 0, doir.core.components.semantics.ComptimeKind.entity);
 	return doir.core.host.HookResult.done;
+}
+
+// bounded: `doir.core.limits.maxNesting`, the maximum namespace nesting depth
+/// Registers every resolved `compiler.levels.bind_pass` call inside a spliced `.bin.doir` module rooted at `root` into `tower.bound`.
+///
+/// Params:
+///   tower = Tower whose `bound` list receives discovered passes.
+///   evaluation = Active evaluation holding the spliced entities.
+///   root = Root block entity of the spliced `.bin.doir` module.
+///   levelIndex = Tower level index owning `root`.
+///   depth = Current recursion depth (bounded by `doir.core.limits.maxNesting`).
+///
+/// Returns: True on success, false on allocation refusal.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// Tower tower;
+/// scope(exit) free(tower);
+/// immutable root = ecrs.context.addEntity(store);
+/// assert(scanCachedBoundPasses(tower, evaluation, root, 0));
+/// ---
+bool scanCachedBoundPasses(ref Tower tower, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId root, size_t levelIndex, size_t depth = 0) {
+	if (depth >= doir.core.limits.maxNesting || evaluation.store is null) return true;
+	auto store = evaluation.store;
+	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, root);
+	if (entries is null) return true;
+	foreach (entity; fp.dynarray.slice(entries.related)) {
+		if (!recordCachedBoundPass(tower, evaluation, entity, levelIndex)) return false;
+		const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, entity);
+		if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Namespace) != 0
+			&& ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, entity)) {
+			if (!scanCachedBoundPasses(tower, evaluation, entity, levelIndex, depth + 1)) return false;
+		}
+	}
+	return true;
+}
+
+private bool recordCachedBoundPass(ref Tower tower, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, size_t levelIndex) {
+	auto store = evaluation.store;
+	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, entity);
+	if (call is null) return true;
+	immutable callee = doir.core.types.through(*store, call.callee);
+	char[128] pathBuf;
+	if (doir.core.profile.builtinPath(evaluation, callee, pathBuf) != "levels.bind_pass") return true;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, entity);
+	if (inputs is null || fp.dynarray.size(inputs.related) != 2) return true;
+	immutable targetFn = doir.core.types.through(*store, inputs.related[0]);
+	immutable nameDecl = doir.core.types.through(*store, inputs.related[1]);
+	if (!doir.core.evaluation.hasBody(*store, targetFn)) return true;
+	doir.core.strings.StringId nameId = doir.core.strings.unnamed;
+	if (const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, nameDecl)) {
+		if (folded.kind == doir.core.components.semantics.ComptimeKind.bytes) nameId = doir.core.strings.StringId(cast(uint) folded.bits);
+	} else if (const literal = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*store, nameDecl)) {
+		if (literal.kind == doir.core.components.ast.ConstantVal.Kind.bytes) nameId = literal.bytesValue;
+	}
+	if (nameId == doir.core.strings.unnamed) return true;
+	foreach (ref existing; fp.dynarray.slice(tower.bound))
+		if (existing.name == nameId) return true;
+	return fp.dynarray.pushBack(tower.bound, Named([entity, targetFn], nameId, levelIndex));
 }
 
 

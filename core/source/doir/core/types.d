@@ -67,8 +67,8 @@ void demand(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Entity
 	if (entity == ecrs.registry.invalidEntity) return;
 	if (doir.core.evaluation.stateOf(evaluation, entity, doir.core.evaluation.Question.value) != doir.core.evaluation.State.unasked) return;
 	// A caller that memoizes each declaration's answer evaluates it, so the writes and reads are that answer's.
-	if (evaluation.demandHook !is null && evaluation.demandHook(evaluation.hookContext, entity)) return;
-	if (evaluation.demandHook is null) cast(void) doir.core.semantics.evaluate(evaluation, entity, null); // a failure is reported there
+	if (evaluation.demand.ensureEvaluated !is null && evaluation.demand.ensureEvaluated(evaluation.demand.context, entity)) return;
+	if (evaluation.demand.ensureEvaluated is null) cast(void) doir.core.semantics.evaluate(evaluation, entity, null); // a failure is reported there
 }
 
 /// What `t` stands for once every `Alias` on the chain is followed, bounded by `IL-Chain`.
@@ -781,7 +781,7 @@ ecrs.registry.EntityId constructed(ref doir.core.evaluation.Evaluation evaluatio
 	auto results = built ? ecrs.context.ensureComponent!FormerResults(*store, former) : null;
 	if (results !is null && fp.dynarray.pushBack(results.entries, entry) && doir.core.evaluation.wrote!FormerResults(evaluation, former)) return made;
 	entry.finalize();
-	if (made != ecrs.registry.invalidEntity && evaluation.createHook is null) ecrs.context.removeEntity(*store, made);
+	if (made != ecrs.registry.invalidEntity && evaluation.demand.createEntity is null) ecrs.context.removeEntity(*store, made);
 	evaluation.refused = true;
 	return ecrs.registry.invalidEntity;
 }

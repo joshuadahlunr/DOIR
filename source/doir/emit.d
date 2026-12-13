@@ -1315,7 +1315,25 @@ private size_t countTopLevelRuntime(ref doir.core.evaluation.Evaluation evaluati
 	return count;
 }
 
-private bool hasTopLevelRuntime(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId program) {
+/// Returns true when `program` has at least one top-level `Runtime` statement.
+///
+/// Params:
+///   evaluation = Active evaluation holding the store.
+///   program = Program root block entity.
+///
+/// Returns: True if `program` contains any top-level `Runtime` statement.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = ecrs.context.addEntity(store);
+/// assert(!hasTopLevelRuntime(evaluation, root));
+/// ---
+package(doir) bool hasTopLevelRuntime(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId program) {
 	return countTopLevelRuntime(evaluation, program) != 0;
 }
 

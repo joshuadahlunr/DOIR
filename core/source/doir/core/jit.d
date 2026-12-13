@@ -1155,7 +1155,7 @@ private bool lowerAndAllocateSlot(
 ) {
 	auto evaluation = jit.evaluation;
 	jit.lastCompilePending = false;
-	immutable savedCreateHook = evaluation.createHook;
+	immutable savedCreateHook = evaluation.demand.createEntity;
 	immutable savedExternalHook = evaluation.externalHook;
 	void* savedExternalContext;
 	savedExternalContext = evaluation.externalContext;
@@ -1164,12 +1164,12 @@ private bool lowerAndAllocateSlot(
 		evaluation.externalHook = &jitExternalPredicate;
 		evaluation.externalContext = &jit;
 	}
-	evaluation.createHook = null;
+	evaluation.demand.createEntity = null;
 	std.algorithm.mutation.swap(savedWrites, evaluation.writes);
 	scope(exit) {
 		evaluation.externalHook = savedExternalHook;
 		evaluation.externalContext = savedExternalContext;
-		evaluation.createHook = savedCreateHook;
+		evaluation.demand.createEntity = savedCreateHook;
 		std.algorithm.mutation.swap(savedWrites, evaluation.writes);
 	}
 	immutable loweredOutcome = isProgramRoot

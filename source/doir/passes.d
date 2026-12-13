@@ -124,6 +124,7 @@ struct PassContext {
 	size_t fromLevel = 0; /// Source level index of the active edge `F -> T`.
 	size_t toLevel = 0; /// Destination level index of the active edge `F -> T`.
 	size_t targetIndex = 0; /// Per-target component index.
+	bool hasRuntimeCode = true; /// False when lowering a pure-comptime program across `std -> target` with no runtime statements or exports.
 }
 
 
@@ -415,7 +416,7 @@ bool registerCompilerCheck(ref PassRegistry registry, const(char)[] name, Compil
 	return false;
 }
 
-/// Registers every compiler-provided built-in semantic check (`functionArity`, `function_arity`, `nameReuse`, and legacy check aliases) in `registry`.
+/// Registers every compiler-provided built-in semantic check (`functionArity`, `function_arity`, `nameReuse`) in `registry`.
 /// Returns false on allocation refusal.
 ///
 /// Params:
@@ -433,15 +434,7 @@ bool registerCompilerCheck(ref PassRegistry registry, const(char)[] name, Compil
 bool registerBuiltinChecks(ref PassRegistry registry) {
 	if (!registerCompilerCheck(registry, "functionArity", &builtinFunctionArityCheck)) return false;
 	if (!registerCompilerCheck(registry, "function_arity", &builtinFunctionArityCheck)) return false;
-	if (!registerCompilerCheck(registry, "nameReuse", &builtinNoopCheck)) return false;
-	static immutable string[13] legacyChecks = [
-		"foldBaseTypes", "typeCheck", "computeTypeProperties", "runSchedule", "runRegisteredSchedules",
-		"sort", "pinRegisters", "computeAllocatorInputs", "assignTemporaries", "computeCompilerNamespace",
-		"materializeImmediates", "materializeLabels", "monomorphizeFunctions",
-	];
-	foreach (name; legacyChecks)
-		if (!registerCompilerCheck(registry, name, &builtinNoopCheck)) return false;
-	return true;
+	return registerCompilerCheck(registry, "nameReuse", &builtinNoopCheck);
 }
 
 /// Registers every `compiler.levels.bind_pass` function recorded in `tower.bound` into `registry`.
@@ -542,11 +535,12 @@ bool validateBoundSignature(ref doir.core.evaluation.Evaluation evaluation, ecrs
 	return false;
 }
 
-/// Checks whether a pass entry `entry` is visible to run on lowering edge `F -> toLevel` (`L-Bind`: `LevelOf(f) ∈ {toLevel} ∪ Below(toLevel)`).
+/// Checks whether a pass entry `entry` is visible to run on lowering edge `fromLevel -> toLevel` (`L-Bind`: `LevelOf(f) ∈ {fromLevel, toLevel} ∪ Below(fromLevel) ∪ Below(toLevel)`).
 ///
 /// Params:
 ///   tower = Finished tower.
 ///   entry = Registered pass entry.
+///   fromLevel = Source level index `F` of edge `F -> T`.
 ///   toLevel = Destination level index `T` of edge `F -> T`.
 ///
 /// Returns: True if `entry` is permitted to run on edge `F -> T`.
@@ -556,12 +550,14 @@ bool validateBoundSignature(ref doir.core.evaluation.Evaluation evaluation, ecrs
 /// doir.tower.Tower tower;
 /// PassEntry entry;
 /// entry.kind = PassKind.compilerPass;
-/// assert(visibleForEdge(tower, entry, 0));
+/// assert(visibleForEdge(tower, entry, 0, 0));
 /// ---
-bool visibleForEdge(ref const doir.tower.Tower tower, ref const PassEntry entry, size_t toLevel) {
+bool visibleForEdge(ref const doir.tower.Tower tower, ref const PassEntry entry, size_t fromLevel, size_t toLevel) {
 	if (entry.kind != PassKind.boundFunction) return true;
-	if (toLevel >= fp.dynarray.size(tower.levels)) return false;
-	return entry.level == toLevel || (entry.level < 64 && (tower.levels[toLevel].below & (1UL << entry.level)) != 0);
+	immutable count = fp.dynarray.size(tower.levels);
+	if (toLevel >= count || fromLevel >= count) return false;
+	if (entry.level == toLevel || entry.level == fromLevel) return true;
+	return entry.level < 64 && (((tower.levels[toLevel].below | tower.levels[fromLevel].below) & (1UL << entry.level)) != 0);
 }
 
 /// Checks whether a check entry `entry` is visible to analyse level `checkedLevel` (`L-Bind`: `LevelOf(f) ∈ Below(checkedLevel)`).
@@ -831,11 +827,12 @@ private PassOutcome executePass(ref const PassRegistry registry, ref PassContext
 		case PassKind.compilerCheck:
 			return PassOutcome.done;
 		case PassKind.boundFunction:
-			if (context.tower !is null && !visibleForEdge(*context.tower, *entry, context.toLevel)) {
-				immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([entry.site], "bound here, outside the destination level and those beneath it")];
-				cast(void) doir.core.evaluation.report(*context.evaluation, context.edgeSite, diagnose.Kind.error, "L-Bind: pass function is not declared in the destination level or beneath it", "define and bind this lowering pass in the target level or a level beneath it", related[]);
+			if (context.tower !is null && !visibleForEdge(*context.tower, *entry, context.fromLevel, context.toLevel)) {
+				immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([entry.site], "bound here, outside the lowering edge's levels and those beneath them")];
+				cast(void) doir.core.evaluation.report(*context.evaluation, context.edgeSite, diagnose.Kind.error, "L-Bind: pass function is not declared in the lowering edge's levels or beneath them", "define and bind this lowering pass in the source or destination level or beneath them", related[]);
 				return PassOutcome.failed;
 			}
+			if (!context.hasRuntimeCode) return PassOutcome.done;
 			immutable entity = mode == WalkMode.singleEntity ? targetEntity
 				: (context.activeRoot != ecrs.registry.invalidEntity ? context.activeRoot : context.program);
 			return runBoundPassEntity(context, *entry, entity, changed);

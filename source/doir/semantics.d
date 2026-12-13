@@ -130,17 +130,16 @@ bool attach(ref Semantics semantics, ref doir.query.QueryEngine engine, const(ec
 	semantics.revision = engine.revision;
 	semantics.evaluation = doir.core.evaluation.Evaluation(engine.store, engine.strings, &engine.positions);
 	semantics.evaluation.profile = doir.core.profile.Profile.full;
-	semantics.evaluation.demandHook = &demandValue;
-	semantics.evaluation.createHook = &createOwned;
-	semantics.evaluation.hookContext = &semantics;
-	semantics.evaluation.overloadsHook = &readOverloadsAt;
-	semantics.evaluation.overloadsContext = &semantics;
-	semantics.evaluation.resolveOverloadHook = &resolveOverloadCallback;
-	semantics.evaluation.resolveOverloadContext = &semantics;
-	semantics.evaluation.blockCheckHook = &checkBlockTermCallback;
-	semantics.evaluation.blockCheckContext = &semantics;
-	semantics.evaluation.indexBlockHook = &indexBlockCallback;
-	semantics.evaluation.indexBlockContext = &semantics;
+	semantics.evaluation.demand = doir.core.evaluation.DemandHooks(
+		&semantics,
+		&demandValue,
+		&createOwned,
+		&recordQueryRead,
+		&readOverloadsAt,
+		&resolveOverloadCallback,
+		&checkBlockTermCallback,
+		&indexBlockCallback,
+	);
 	foreach (root; levels)
 		if (!doir.core.evaluation.addLevel(semantics.evaluation, root)) return false;
 	engine.semantics = &semantics;
@@ -631,10 +630,10 @@ struct ResolveOverload {
 		auto semantics = cast(Semantics*) engine.semantics;
 		assert(semantics !is null, "a semantic query with no semantics attached");
 		auto evaluation = &semantics.evaluation;
-		immutable savedHook = evaluation.resolveOverloadHook;
+		immutable savedHook = evaluation.demand.resolveOverload;
 		immutable reported = fp.dynarray.size(evaluation.diagnostics);
-		evaluation.resolveOverloadHook = null;
-		scope(exit) evaluation.resolveOverloadHook = savedHook;
+		evaluation.demand.resolveOverload = null;
+		scope(exit) evaluation.demand.resolveOverload = savedHook;
 		immutable picked = doir.core.typing.selectOverload(*evaluation, key.call, key.set, key.at);
 		reportThrough(engine, *evaluation, reported);
 		if (evaluation.refused) {
@@ -921,7 +920,13 @@ private bool checkBlockTermOwned(ref Semantics semantics, ecrs.registry.EntityId
 	return !evaluation.refused && valid;
 }
 
-private bool checkBlockTermCallback(void* rawContext, ecrs.registry.EntityId block) {
+private bool recordQueryRead(void* rawContext, ecrs.registry.EntityId entity) {
+	auto semantics = cast(Semantics*) rawContext;
+	if (doir.query.runtime.runsNoQuery(*semantics.engine)) return true;
+	return doir.query.read(*semantics.engine, entity);
+}
+
+private bool checkBlockTermCallback(void* rawContext, ref doir.core.evaluation.Evaluation, ecrs.registry.EntityId block) {
 	auto semantics = cast(Semantics*) rawContext;
 	const checked = doir.query.query!CheckBlockTerm(*semantics.engine, CheckBlockTerm.Key([block]));
 	return checked !is null;

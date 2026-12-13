@@ -1,0 +1,156 @@
+// Mizu end-to-end test for pure-DOIR `std.passes.lower_defers` (`B-Defer`, `WF-Term`, `IR-Clone`).
+// expect: u64 = 1,
+// expect: u64 = 1234,
+// expect: u64 = 77,
+// expect: u64 = 789,
+// expect: u64 = 55,
+// expect: u64 = 659,
+// expect: u64 = 121212,
+
+u64_ptr : type = std.types.pointer(std.numbers.u64)
+
+push_digit : (acc: u64_ptr, d: std.numbers.u64) -> void = {
+	ten_c : std.numbers.u64 = 10
+	ten : std.numbers.u64 = std.comptime_to_runtime(ten_c)
+	cur : std.numbers.u64 = std.pointers.load(acc)
+	scaled : std.numbers.u64 = std.integer.multiply(cur, ten)
+	next : std.numbers.u64 = std.integer.add(scaled, d)
+	_ : std.numbers.u64 = std.pointers.store(acc, next)
+	_ : _ = std.return(std.nothing)
+}
+
+test_lifo_and_nested : (acc: u64_ptr) -> std.numbers.u64 = {
+	c1 : std.numbers.u64 = 1
+	c2 : std.numbers.u64 = 2
+	c3 : std.numbers.u64 = 3
+	c4 : std.numbers.u64 = 4
+	d1 : std.numbers.u64 = std.comptime_to_runtime(c1)
+	d2 : std.numbers.u64 = std.comptime_to_runtime(c2)
+	d3 : std.numbers.u64 = std.comptime_to_runtime(c3)
+	d4 : std.numbers.u64 = std.comptime_to_runtime(c4)
+	defer1 : block = {
+		_ : void = push_digit(acc, d4)
+		_ : _ = std.block_result(std.nothing)
+	}
+	defer2 : block = {
+		inner : block = {
+			_ : void = push_digit(acc, d3)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.defer(inner)
+		_ : void = push_digit(acc, d2)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.defer(defer1)
+	_ : void = std.defer(defer2)
+	_ : void = push_digit(acc, d1)
+	snap : std.numbers.u64 = std.pointers.load(acc)
+	_ : _ = std.return(snap)
+}
+
+test_scopes : (acc: u64_ptr, take_early: std.u1) -> std.numbers.u64 = {
+	c5 : std.numbers.u64 = 5
+	c6 : std.numbers.u64 = 6
+	c7 : std.numbers.u64 = 7
+	c8 : std.numbers.u64 = 8
+	c9 : std.numbers.u64 = 9
+	c55 : std.numbers.u64 = 55
+	c77 : std.numbers.u64 = 77
+	d5 : std.numbers.u64 = std.comptime_to_runtime(c5)
+	d6 : std.numbers.u64 = std.comptime_to_runtime(c6)
+	d7 : std.numbers.u64 = std.comptime_to_runtime(c7)
+	d8 : std.numbers.u64 = std.comptime_to_runtime(c8)
+	d9 : std.numbers.u64 = std.comptime_to_runtime(c9)
+	r55 : std.numbers.u64 = std.comptime_to_runtime(c55)
+	r77 : std.numbers.u64 = std.comptime_to_runtime(c77)
+	outer_d : block = {
+		_ : void = push_digit(acc, d9)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.defer(outer_d)
+	then_b : block = {
+		inner_d : block = {
+			_ : void = push_digit(acc, d8)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.defer(inner_d)
+		_ : void = push_digit(acc, d7)
+		_ : _ = std.return(r77)
+	}
+	else_b : block = {
+		jump_d : block = {
+			_ : void = push_digit(acc, d6)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.defer(jump_d)
+		_ : std.byte_pointer = std.jump_to(after_lbl)
+	}
+	_ : void = std.if(take_early, then_b, else_b)
+	after_lbl : std.label = std.place_label()
+	_ : void = push_digit(acc, d5)
+	_ : _ = std.return(r55)
+}
+
+test_loop : (acc: u64_ptr) -> void = {
+	c0 : std.numbers.u64 = 0
+	c1 : std.numbers.u64 = 1
+	c2 : std.numbers.u64 = 2
+	c3 : std.numbers.u64 = 3
+	z : std.numbers.u64 = std.comptime_to_runtime(c0)
+	one : std.numbers.u64 = std.comptime_to_runtime(c1)
+	two : std.numbers.u64 = std.comptime_to_runtime(c2)
+	lim : std.numbers.u64 = std.comptime_to_runtime(c3)
+	i_cell : u64_ptr = std.stack.allocate(std.numbers.u64)
+	_ : std.numbers.u64 = std.pointers.store(i_cell, z)
+	cond : block = {
+		i : std.numbers.u64 = std.pointers.load(i_cell)
+		ok : std.u1 = std.integer.is_less(i, lim)
+		_ : _ = std.block_result(ok)
+	}
+	body : block = {
+		iter_d : block = {
+			_ : void = push_digit(acc, two)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.defer(iter_d)
+		_ : void = push_digit(acc, one)
+		i : std.numbers.u64 = std.pointers.load(i_cell)
+		ni : std.numbers.u64 = std.integer.add(i, one)
+		_ : std.numbers.u64 = std.pointers.store(i_cell, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(cond, body)
+	_ : _ = std.return(std.nothing)
+}
+
+z_c : std.numbers.u64 = 0
+z : std.numbers.u64 = std.comptime_to_runtime(z_c)
+t_c : std.u1 = 1
+f_c : std.u1 = 0
+rt_t : std.u1 = std.comptime_to_runtime(t_c)
+rt_f : std.u1 = std.comptime_to_runtime(f_c)
+
+acc : u64_ptr = std.stack.allocate(std.numbers.u64)
+_ : std.numbers.u64 = std.pointers.store(acc, z)
+r1 : std.numbers.u64 = test_lifo_and_nested(acc)
+t1 : std.numbers.u64 = std.pointers.load(acc)
+_ : _ = mizu.debug_print(r1)
+_ : _ = mizu.debug_print(t1)
+
+_ : std.numbers.u64 = std.pointers.store(acc, z)
+r2 : std.numbers.u64 = test_scopes(acc, rt_t)
+t2 : std.numbers.u64 = std.pointers.load(acc)
+_ : _ = mizu.debug_print(r2)
+_ : _ = mizu.debug_print(t2)
+
+_ : std.numbers.u64 = std.pointers.store(acc, z)
+r3 : std.numbers.u64 = test_scopes(acc, rt_f)
+t3 : std.numbers.u64 = std.pointers.load(acc)
+_ : _ = mizu.debug_print(r3)
+_ : _ = mizu.debug_print(t3)
+
+_ : std.numbers.u64 = std.pointers.store(acc, z)
+_ : void = test_loop(acc)
+t4 : std.numbers.u64 = std.pointers.load(acc)
+_ : _ = mizu.debug_print(t4)
+_ : _ = std.halt()

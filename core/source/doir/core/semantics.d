@@ -44,7 +44,7 @@ static import fp.string;
 
 /// The rule tags whose every case the core decides, for `tests/conformance.py --profile core`; a reject case for any other tag that the core passes is pending.
 /// The parser decides `I-Language`, since no frontend is registered; resolution decides the rules of names, aliases and pastes.
-static immutable string[] decidedTags = ["I-Language", "R-Unqual", "R-Qual", "R-Param", "R-Merge", "A-Res", "WF-Unique", "WF-Order", "WF-Term", "B-Tail", "I-Paste", "I-Import", "I-Export", "I-ExportPath", "I-ExportNS", "M-Freeze", "Q-Cycle", "TF-Self", "V-Literal", "S-Assign", "S-Numeric", "TF-Construct", "D-Deduce", "D-Return", "D-Assert", "F-Default", "P-Core", "M-SymbolName", "TF-Overload", "FP-Address"];
+static immutable string[] decidedTags = ["I-Language", "R-Unqual", "R-Qual", "R-Param", "R-Merge", "A-Res", "WF-Unique", "WF-Order", "WF-Term", "B-Tail", "B-Defer", "I-Paste", "I-Import", "I-Export", "I-ExportPath", "I-ExportNS", "M-Freeze", "Q-Cycle", "TF-Self", "V-Literal", "S-Assign", "S-Numeric", "TF-Construct", "D-Deduce", "D-Return", "D-Assert", "F-Default", "P-Core", "M-SymbolName", "TF-Overload", "FP-Address"];
 
 /// Whether `evaluation.program`'s root block is required to end with a terminator (`L-Entry`, `WF-Term`).
 enum EntryTerminator : ubyte {
@@ -141,6 +141,45 @@ private bool checkTailReturnType(ref doir.core.evaluation.Evaluation evaluation,
 		"B-Tail: this tail call's return type does not match its enclosing function's return type",
 		"match the callee's return type to the enclosing function, or drop `tail` to make it a plain call", related[]);
 	return false;
+}
+
+// Checks `B-Defer`: a block registered with `std.defer(body)` must yield `std.nothing` (`void`).
+private bool checkDeferBlock(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, doir.core.evaluation.ReadLog* log) {
+	auto store = evaluation.store;
+	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, declaration);
+	if (call is null) return true;
+	immutable callee = doir.core.types.through(*store, call.callee);
+	char[256] pathBuf;
+	if (doir.core.folding.stdPath(evaluation, callee, pathBuf) != "defer") return true;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, declaration);
+	if (inputs is null || fp.dynarray.size(inputs.related) != 1) return true;
+	immutable deferredBlock = doir.core.types.demandThrough(evaluation, inputs.related[0]);
+	if (deferredBlock == ecrs.registry.invalidEntity || !doir.core.evaluation.read(evaluation, log, deferredBlock)) return !evaluation.refused;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, deferredBlock);
+	if (block is null) return true;
+	immutable voidType = doir.core.resolution.builtinNamed(evaluation, "void");
+	foreach (statement; fp.dynarray.slice(block.related)) {
+		if (!doir.core.evaluation.read(evaluation, log, statement)) return false;
+		doir.core.types.demand(evaluation, statement);
+		const stmtCall = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, statement);
+		if (stmtCall is null) continue;
+		immutable stmtCallee = doir.core.types.through(*store, stmtCall.callee);
+		char[256] stmtStdBuf;
+		char[128] stmtBuiltinBuf;
+		immutable isResult = doir.core.folding.stdPath(evaluation, stmtCallee, stmtStdBuf) == "block_result"
+			|| doir.core.profile.builtinPath(evaluation, stmtCallee, stmtBuiltinBuf) == "block_result";
+		if (!isResult) continue;
+		const stmtTypeComp = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
+		if (stmtTypeComp is null) continue;
+		immutable yielded = doir.core.types.demandThrough(evaluation, stmtTypeComp.type);
+		if (yielded == ecrs.registry.invalidEntity || yielded == voidType) continue;
+		immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([statement], "this deferred block yields a value here instead of `std.nothing`")];
+		cast(void) doir.core.evaluation.report(evaluation, declaration, diagnose.Kind.error,
+			"B-Defer: a deferred block must yield `std.nothing`",
+			"end the deferred block with `_ : _ = std.block_result(std.nothing)`", related[]);
+		return false;
+	}
+	return !evaluation.refused;
 }
 
 // Whether `first` appears strictly before `second` inside `parentBlock`.
@@ -445,16 +484,15 @@ bool checkBlockTermination(ref doir.core.evaluation.Evaluation evaluation, ecrs.
 	return false;
 }
 
-private bool blockCheckWaterfallHook(void* context, ecrs.registry.EntityId block) {
-	auto evaluation = cast(doir.core.evaluation.Evaluation*) context;
-	cast(void) checkBlockTermination(*evaluation, block, null);
+private bool blockCheckWaterfallHook(void*, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block) {
+	cast(void) checkBlockTermination(evaluation, block, null);
 	return !evaluation.refused;
 }
 
 /// Installs the waterfall `WF-Term` block-termination hook on `evaluation` and configures whether `program`'s root must end with a terminator (`L-Entry`).
 ///
 /// Params:
-///   evaluation = The evaluation state (must not move while the hook is active).
+///   evaluation = The evaluation state.
 ///   entry = Whether `evaluation.program`'s root requires a terminator.
 /// Examples:
 /// ---
@@ -471,8 +509,7 @@ private bool blockCheckWaterfallHook(void* context, ecrs.registry.EntityId block
 void enableTerminatorChecks(ref doir.core.evaluation.Evaluation evaluation, EntryTerminator entry = EntryTerminator.optional) {
 	evaluation.checkTerminators = true;
 	evaluation.requireEntryTerminator = entry == EntryTerminator.required;
-	evaluation.blockCheckHook = &blockCheckWaterfallHook;
-	evaluation.blockCheckContext = &evaluation;
+	evaluation.demand.checkBlock = &blockCheckWaterfallHook;
 }
 
 // Whether `declaration` needs no further evaluation beyond resolution and typing (namespace, type, alias, prototype, field, parameter, or constructed pointer).
@@ -602,6 +639,7 @@ private bool evaluateDeclaration(ref doir.core.evaluation.Evaluation evaluation,
 		case doir.core.typing.Typed.typed:
 			if (!checkCallOrder(evaluation, declaration, log)) return false;
 			if (!checkTailReturnType(evaluation, declaration, log)) return false;
+			if (!checkDeferBlock(evaluation, declaration, log)) return false;
 			return foldTypedCall(evaluation, declaration);
 		case doir.core.typing.Typed.failed: return false;
 		case doir.core.typing.Typed.perSpecialization:

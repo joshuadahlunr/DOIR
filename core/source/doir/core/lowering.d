@@ -206,7 +206,7 @@ bool isIntrinsicPrimitive(const(char)[] path) {
 Lowered lowerFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId routine, const(KeyEntry)[] specializationKey, ref LoweredFunction lowered, ecrs.registry.EntityId targetHost = ecrs.registry.invalidEntity, doir.core.evaluation.ReadLog* reads = null, LowerMode mode = LowerMode.runtime) {
 	assert(evaluation.store !is null, "evaluation must have a store");
 
-	if (evaluation.createHook is null) free(*evaluation.store, lowered);
+	if (evaluation.demand.createEntity is null) free(*evaluation.store, lowered);
 	else freeArrays(lowered);
 	auto store = evaluation.store;
 	if (!doir.core.evaluation.read(evaluation, reads, routine)) return Lowered.failed;
@@ -275,7 +275,7 @@ Lowered lowerFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.regis
 Lowered lowerProgram(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId program, ref LoweredFunction lowered, ecrs.registry.EntityId targetHost = ecrs.registry.invalidEntity, doir.core.evaluation.ReadLog* reads = null) {
 	assert(evaluation.store !is null, "evaluation must have a store");
 
-	if (evaluation.createHook is null) free(*evaluation.store, lowered);
+	if (evaluation.demand.createEntity is null) free(*evaluation.store, lowered);
 	else freeArrays(lowered);
 	auto store = evaluation.store;
 	if (!doir.core.evaluation.read(evaluation, reads, program)) return Lowered.failed;
@@ -597,7 +597,7 @@ private Lowered refuseLowering(ref doir.core.evaluation.Evaluation evaluation) {
 }
 
 private Lowered abortLowering(ref doir.core.evaluation.Evaluation evaluation, ref LoweredFunction lowered, Lowered outcome = Lowered.failed) {
-	if (evaluation.createHook is null) free(*evaluation.store, lowered);
+	if (evaluation.demand.createEntity is null) free(*evaluation.store, lowered);
 	else freeArrays(lowered);
 	return outcome;
 }
@@ -705,7 +705,7 @@ private ecrs.registry.EntityId createDetached(ref State state, ecrs.registry.Ent
 	auto store = state.evaluation.store;
 	immutable entity = doir.core.evaluation.createEntity(*state.evaluation, source);
 	if (entity == ecrs.registry.invalidEntity || !fp.dynarray.pushBack(state.lowered.created, entity)) {
-		if (entity != ecrs.registry.invalidEntity && state.evaluation.createHook is null) ecrs.context.removeEntity(*store, entity);
+		if (entity != ecrs.registry.invalidEntity && state.evaluation.demand.createEntity is null) ecrs.context.removeEntity(*store, entity);
 		state.evaluation.refused = true;
 		return ecrs.registry.invalidEntity;
 	}

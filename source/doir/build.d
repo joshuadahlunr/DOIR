@@ -73,13 +73,13 @@ enum builtinText = import("compiler.doir");
 enum builtinFile = "reference/compiler.doir";
 
 /// The rule tags whose every case a build decides, for `tests/conformance.py --profile full`; a reject case for any other tag that it passes is pending.
-static immutable string[40] decidedTags = [
+static immutable string[41] decidedTags = [
 	"O-Section", "O-Bits", "O-Fixup", "O-Reloc", "O-Artifact", "O-Format", "O-Bundle",
 	"L-Scan", "L-Lower", "L-Tower", "L-Sema", "L-Bind", "L-Mono",
 	"T-Value", "OS-Target", "T-Sig", "T-Optional", "T-Live", "T-Bridge", "T-Order", "T-Split", "T-Device",
 	"TF-Overload", "I-Extern", "N-Kind", "OS-Sig", "OS-Comptime", "OS-Unsupported", "FP-Address", "IL-Steps",
 	"I-Import", "I-Export", "I-ExportPath", "I-ExportNS", "R-Merge", "M-Freeze", "Q-Cycle",
-	"WF-Term", "WF-Order", "B-Tail",
+	"WF-Term", "WF-Order", "B-Tail", "B-Defer",
 ];
 
 /// The default backend a build with no target gets (`T-Value`): Mizu with the freestanding operating system and Mizu's portable binary, as `reference/backends.doir` pairs them, read as if it were `reference/default_backend.doir`.
@@ -1154,8 +1154,12 @@ private bool loadCachedStandard(ref Build build, size_t evalLevelIndex) {
 	immutable loaded = doir.core.modules.loadModuleInterface(*evaluation, ecrs.registry.invalidEntity, fp.dynarray.slice(build.cachedStdBytes), fp.string.slice(build.standardPath), evalLevelIndex);
 	if (loaded == ecrs.registry.invalidEntity) return false;
 	evaluation.levels[evalLevelIndex] = loaded;
-	if (build.tower.standard < fp.dynarray.size(build.tower.levels))
+	if (build.tower.standard < fp.dynarray.size(build.tower.levels)) {
 		build.tower.levels[build.tower.standard].root = loaded;
+		if (!doir.tower.scanCachedBoundPasses(build.tower, *evaluation, loaded, build.tower.standard))
+			return false;
+		build.passesReady = false;
+	}
 	if (!doir.semantics.freezeLevel(build.semantics, evalLevelIndex)) return false;
 	++build.moduleCache.stdCacheHits;
 	return true;
@@ -1309,6 +1313,9 @@ private doir.core.lowering.Lowered runDescentPipeline(ref Build build, ref doir.
 		context.edgeSite = edge.site != ecrs.registry.invalidEntity ? edge.site : target;
 		context.fromLevel = edge.from;
 		context.toLevel = edge.to;
+		context.hasRuntimeCode = edge.from != build.tower.standard
+			|| doir.emit.hasTopLevelRuntime(*evaluation, program)
+			|| build.emit.exportedEntries.length > 0;
 		bool changed;
 		changed = false;
 		immutable outcome = doir.passes.runSchedule(build.passes, context, schedule, changed);

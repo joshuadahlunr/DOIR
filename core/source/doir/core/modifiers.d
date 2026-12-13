@@ -338,7 +338,7 @@ ecrs.registry.EntityId createOverloadSet(ref doir.core.evaluation.Evaluation eva
 		}
 	}
 	if (made) return fresh;
-	if (evaluation.createHook is null) ecrs.context.removeEntity(*store, fresh);
+	if (evaluation.demand.createEntity is null) ecrs.context.removeEntity(*store, fresh);
 	evaluation.refused = true;
 	return ecrs.registry.invalidEntity;
 }
@@ -444,8 +444,8 @@ private bool appendUnique(ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) 
 /// ---
 bool overloadsAt(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId setEntity, doir.core.positions.Position at, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) outMembers) {
 	immutable targetSet = doir.core.types.through(*evaluation.store, setEntity);
-	if (evaluation.overloadsHook !is null)
-		return evaluation.overloadsHook(evaluation.overloadsContext, targetSet, at, outMembers);
+	if (evaluation.demand.readOverloads !is null)
+		return evaluation.demand.readOverloads(evaluation.demand.context, targetSet, at, outMembers);
 	if (const frozen = ecrs.context.findComponent!(doir.core.components.effects.Overloads)(*evaluation.store, targetSet)) {
 		foreach (member; fp.dynarray.slice(frozen.related))
 			if (!appendUnique(outMembers, member)) {

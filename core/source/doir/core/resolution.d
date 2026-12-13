@@ -235,7 +235,7 @@ private bool buildIndex(ref doir.core.evaluation.Evaluation evaluation, ecrs.reg
 }
 
 // bounded: the nesting of merged namespaces, which `IL-Nest` bounds
-/// Builds `block`'s `NameIndex` and checks duplicate declarations (`WF-Unique`, `R-Merge`) without going through `evaluation.indexBlockHook`.
+/// Builds `block`'s `NameIndex` and checks duplicate declarations (`WF-Unique`, `R-Merge`) without going through `evaluation.demand.indexBlock`.
 /// Returns false on allocation refusal.
 ///
 /// Params:
@@ -307,8 +307,8 @@ bool buildBlockIndex(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 const(ecrs.registry.EntityId)[] indexOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block, size_t depth = 0) {
 	assert(depth <= doir.core.limits.maxNesting + 1, "namespaces merged deeper than IL-Nest allows");
 	auto store = evaluation.store;
-	if (evaluation.indexBlockHook !is null) {
-		if (!evaluation.indexBlockHook(evaluation.indexBlockContext, block, depth)) {
+	if (evaluation.demand.indexBlock !is null) {
+		if (!evaluation.demand.indexBlock(evaluation.demand.context, block, depth)) {
 			evaluation.refused = true;
 			return null;
 		}

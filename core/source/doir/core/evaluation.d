@@ -213,10 +213,26 @@ struct OverloadSelection {
 alias ResolveOverloadHook = OverloadSelection function(void* context, ecrs.registry.EntityId call, ecrs.registry.EntityId setEntity, doir.core.positions.Position at) @nogc nothrow;
 
 /// Callback validating termination of an evaluated block (`WF-Term`, `L-Entry`); returns false only on allocation refusal.
-alias BlockCheckHook = bool function(void* context, ecrs.registry.EntityId block) @nogc nothrow;
+alias BlockCheckHook = bool function(void* context, ref Evaluation evaluation, ecrs.registry.EntityId block) @nogc nothrow;
 
 /// Callback ensuring `block`'s `NameIndex` is built and checked (`WF-Unique`, `R-Merge`); returns false on refusal.
 alias IndexBlockHook = bool function(void* context, ecrs.registry.EntityId block, size_t depth) @nogc nothrow;
+
+/// Callback recording an entity read for memoized queries (`Q-Library`); returns false on allocation refusal.
+alias ReadEntityHook = bool function(void* context, ecrs.registry.EntityId entity) @nogc nothrow;
+
+/// Thin demand-hook table separating zero-overhead `DOIRcore` (`WaterfallDemand`, all hooks null)
+/// from memoized incremental `DOIR` (`QueryDemand`, backed by `doir.semantics.Semantics`).
+struct DemandHooks {
+	void* context = null; /// Borrowed demand-engine context forwarded to every non-null hook.
+	DemandHook ensureEvaluated = null; /// Evaluates another declaration on demand (`R-Order`, `Q-Cycle`).
+	CreateHook createEntity = null; /// Creates a query-owned entity derived from an origin (`IR-Determinism`).
+	ReadEntityHook recordRead = null; /// Records an entity read into the active memoized query (`Q-Library`).
+	OverloadsHook readOverloads = null; /// Collects visible overload-set members at a position (`TF-Overload`).
+	ResolveOverloadHook resolveOverload = null; /// Resolves an overload-set call at `(call, position)` (`TF-Overload`).
+	BlockCheckHook checkBlock = null; /// Validates block termination (`WF-Term`, `L-Entry`).
+	IndexBlockHook indexBlock = null; /// Builds and checks a block's `NameIndex` (`WF-Unique`, `R-Merge`).
+}
 
 /// A memoized aggregate layout in bits for an entity read at `doir.core.positions.end`.
 struct CachedLayout {
@@ -262,9 +278,7 @@ struct Evaluation {
 	doir.core.host.Hook comptimeHook = null; /// Runs a call of a function whose body the core cannot fold, on a comptime host (`C-Interpret`, `roadmap.md` Phase 7d); null leaves it pending.
 	void* comptimeContext = null; /// Borrowed context forwarded to `comptimeHook`, or null.
 	WriteLog* writes = null; /// Where the components written go, or null when the core owns what it writes.
-	DemandHook demandHook = null; /// Evaluates another declaration on demand in place of the core, or null.
-	CreateHook createHook = null; /// Creates the entities the core makes, or null to add them to the store.
-	void* hookContext = null; /// What `demandHook` and `createHook` work on, borrowed.
+	DemandHooks demand; /// Unified demand-hook table (`WaterfallDemand` when null; `QueryDemand` in `DOIR`).
 	TypeHook typeHook = null; /// Resolves a formal type parameter during specialized folding, or null.
 	void* typeContext = null; /// What `typeHook` works on, borrowed.
 	ImportHook importHook = null; /// Optional loader/cache hook for `std.import`, or null to load and evaluate files directly in the core.
@@ -294,14 +308,6 @@ struct Evaluation {
 	void* readFileContext = null; /// Borrowed context passed to `readFileHook`, or null.
 	ExternalSymbolHook externalHook = null; /// Optional predicate recognizing embedder-supplied external host functions (`I-Extern`, `L-Embed`).
 	void* externalContext = null; /// Borrowed context passed to `externalHook`, or null.
-	OverloadsHook overloadsHook = null; /// Optional query-tracked reader for overload set members visible at a position (`TF-Overload`).
-	void* overloadsContext = null; /// Borrowed context passed to `overloadsHook`, or null.
-	ResolveOverloadHook resolveOverloadHook = null; /// Optional query-backed resolver keyed by `(call, position)` (`TF-Overload`).
-	void* resolveOverloadContext = null; /// Borrowed context passed to `resolveOverloadHook`, or null.
-	BlockCheckHook blockCheckHook = null; /// Optional post-block termination validator invoked by `evaluateFile` (`WF-Term`).
-	void* blockCheckContext = null; /// Borrowed context passed to `blockCheckHook`, or null.
-	IndexBlockHook indexBlockHook = null; /// Optional query-backed block name indexer (`WF-Unique`, `R-Merge`).
-	void* indexBlockContext = null; /// Borrowed context passed to `indexBlockHook`, or null.
 	bool checkTerminators = false; /// When true, executable blocks must end with a `Flags.Terminator` or `Flags.Tail` call (`WF-Term`).
 	bool requireEntryTerminator = false; /// When true alongside `checkTerminators`, `program`'s root block must also end with a terminator (`L-Entry`).
 	uint nameIndexEpoch = 0; /// Monotonic epoch bumped whenever `std.import`, `paste`, or `ir_builder` invalidates a block's `NameIndex` mid-revision.
@@ -968,7 +974,7 @@ bool wroteWith(ref Evaluation evaluation, ecrs.registry.EntityId entity, size_t 
 	return false;
 }
 
-/// Creates an entity the evaluation makes while evaluating, derived from `origin`: through `createHook` when a caller owns what it creates, else in the store.
+/// Creates an entity the evaluation makes while evaluating, derived from `origin`: through `demand.createEntity` when a caller owns what it creates, else in the store.
 /// Returns `invalidEntity` on a refused allocation, which sets `refused`.
 ///
 /// Params:
@@ -987,9 +993,35 @@ bool wroteWith(ref Evaluation evaluation, ecrs.registry.EntityId entity, size_t 
 /// assert(createEntity(evaluation, ecrs.registry.invalidEntity) != ecrs.registry.invalidEntity);
 /// ---
 ecrs.registry.EntityId createEntity(ref Evaluation evaluation, ecrs.registry.EntityId origin) {
-	immutable made = evaluation.createHook is null ? ecrs.context.addEntity(*evaluation.store) : evaluation.createHook(evaluation.hookContext, origin);
+	immutable made = evaluation.demand.createEntity is null ? ecrs.context.addEntity(*evaluation.store) : evaluation.demand.createEntity(evaluation.demand.context, origin);
 	if (made == ecrs.registry.invalidEntity) evaluation.refused = true;
 	return made;
+}
+
+/// Records an entity read through `evaluation.demand.recordRead` when active (`Q-Library`).
+///
+/// Params:
+///   evaluation = The evaluation state.
+///   entity = Entity inspected by a memoized query.
+///
+/// Returns: True on success, false on allocation refusal (which sets `evaluation.refused`).
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = Evaluation(&store);
+/// scope(exit) free(evaluation);
+/// assert(recordRead(evaluation, ecrs.registry.invalidEntity));
+/// ---
+bool recordRead(ref Evaluation evaluation, ecrs.registry.EntityId entity) {
+	if (evaluation.demand.recordRead is null || entity == ecrs.registry.invalidEntity) return true;
+	if (!evaluation.demand.recordRead(evaluation.demand.context, entity)) {
+		evaluation.refused = true;
+		return false;
+	}
+	return true;
 }
 
 
@@ -1367,8 +1399,8 @@ private bool evaluateBlock(ref Evaluation evaluation, ecrs.registry.EntityId blo
 			continue;
 		if (!evaluateBlock(evaluation, pendingBlock, depth + 1, answer)) return false;
 	}
-	if (evaluation.checkTerminators && evaluation.blockCheckHook !is null)
-		if (!evaluation.blockCheckHook(evaluation.blockCheckContext, block)) return false;
+	if (evaluation.checkTerminators && evaluation.demand.checkBlock !is null)
+		if (!evaluation.demand.checkBlock(evaluation.demand.context, evaluation, block)) return false;
 	return !evaluation.refused;
 }
 

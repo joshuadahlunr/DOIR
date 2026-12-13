@@ -586,7 +586,7 @@ private StandaloneScope pushStandaloneScope(ref EmitCore state, ref doir.core.ev
 	saved.builtinContext = evaluation.builtinContext;
 	saved.comptimeHook = evaluation.comptimeHook;
 	saved.comptimeContext = evaluation.comptimeContext;
-	saved.createHook = evaluation.createHook;
+	saved.createHook = evaluation.demand.createEntity;
 	saved.writes = evaluation.writes;
 	saved.pendingAt = evaluation.pendingAt;
 	saved.pendingReason = evaluation.pendingReason;
@@ -608,7 +608,7 @@ private StandaloneScope pushStandaloneScope(ref EmitCore state, ref doir.core.ev
 	evaluation.builtinContext = &foldContext;
 	evaluation.comptimeHook = null;
 	evaluation.comptimeContext = null;
-	evaluation.createHook = null;
+	evaluation.demand.createEntity = null;
 	evaluation.writes = null;
 	evaluation.pendingAt = ecrs.registry.invalidEntity;
 	evaluation.profile = doir.core.profile.Profile.full;
@@ -628,7 +628,7 @@ private void popStandaloneScope(ref EmitCore state, ref doir.core.evaluation.Eva
 	evaluation.builtinContext = saved.builtinContext;
 	evaluation.comptimeHook = saved.comptimeHook;
 	evaluation.comptimeContext = saved.comptimeContext;
-	evaluation.createHook = saved.createHook;
+	evaluation.demand.createEntity = saved.createHook;
 	evaluation.writes = saved.writes;
 	evaluation.pendingAt = saved.pendingAt;
 	evaluation.pendingReason = saved.pendingReason;

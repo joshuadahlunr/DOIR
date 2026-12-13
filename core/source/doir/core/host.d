@@ -203,7 +203,7 @@ private extern(C) HookResult distinctCopy(void* host, ecrs.registry.EntityId sit
 	immutable flags = doir.core.types.flagsAt(*evaluation, typeEntity, positionOf(*evaluation, site));
 	made = made && (flags == 0 || (ecrs.context.setComponent!(doir.core.components.ast.Flags)(*store, copy, doir.core.components.ast.Flags(flags)) && doir.core.evaluation.wrote!(doir.core.components.ast.Flags)(*evaluation, copy)));
 	if (made) return answer(result, doir.core.components.semantics.Comptime([copy], 0, doir.core.components.semantics.ComptimeKind.entity));
-	if (copy != ecrs.registry.invalidEntity && evaluation.createHook is null) ecrs.context.removeEntity(*store, copy);
+	if (copy != ecrs.registry.invalidEntity && evaluation.demand.createEntity is null) ecrs.context.removeEntity(*store, copy);
 	evaluation.refused = true;
 	return HookResult.failed;
 }
@@ -420,7 +420,7 @@ HookResult loadLibrary(ref doir.core.evaluation.Evaluation evaluation, ecrs.regi
 		result = doir.core.components.semantics.Comptime([libEntity], 0, doir.core.components.semantics.ComptimeKind.entity);
 		return HookResult.done;
 	}
-	if (libEntity != ecrs.registry.invalidEntity && evaluation.createHook is null) ecrs.context.removeEntity(*store, libEntity);
+	if (libEntity != ecrs.registry.invalidEntity && evaluation.demand.createEntity is null) ecrs.context.removeEntity(*store, libEntity);
 	evaluation.refused = true;
 	return HookResult.failed;
 }
@@ -704,7 +704,7 @@ private HookResult createStaticSlot(
 		result = doir.core.components.semantics.Comptime([slotEntity], 0, doir.core.components.semantics.ComptimeKind.staticPointer);
 		return HookResult.done;
 	}
-	if (slotEntity != ecrs.registry.invalidEntity && evaluation.createHook is null) ecrs.context.removeEntity(*store, slotEntity);
+	if (slotEntity != ecrs.registry.invalidEntity && evaluation.demand.createEntity is null) ecrs.context.removeEntity(*store, slotEntity);
 	evaluation.refused = true;
 	return HookResult.failed;
 }

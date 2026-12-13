@@ -521,7 +521,9 @@ private bool isFrozenTarget(ref const doir.core.evaluation.Evaluation evaluation
 }
 
 private doir.core.positions.Position readPositionFor(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target) {
-	return isFrozenTarget(evaluation, site, target) ? doir.core.positions.end : positionOf(evaluation, site);
+	if (evaluation.rewriteRoot != ecrs.registry.invalidEntity || evaluation.readOnlyIr || isFrozenTarget(evaluation, site, target))
+		return doir.core.positions.end;
+	return positionOf(evaluation, site);
 }
 
 private bool entryVisible(ref const doir.core.evaluation.Evaluation evaluation, doir.core.positions.Position entryAt, doir.core.positions.Position readAt) {
