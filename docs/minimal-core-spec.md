@@ -2,7 +2,7 @@
 
 > **Guiding Principle:** DOIR is a tiny, data-oriented compiler core where targets, ABIs, object formats, debug info, runtimes, frontends, and even `-O2` are all just imported libraries.
 
-This companion document to [`../doir.spec.md`](../doir.spec.md) and [`../roadmap.md`](../roadmap.md) specifies the concrete ECRS component schema, unified `Demand` engine boundary, Level-0 `compiler.attributes` + `compiler.builder` floor, `[STD-Machine]` (infinite-register Mizu + GPU mapping), `[SIMD-Vector]` / `[SIMD-Legalize]`, `Q-Library` memoized analysis queries, C99 builder/JIT API, and worked pure-DOIR library designs for the `minimal-core` branch.
+This companion document to [`../doir.spec.md`](../doir.spec.md) and [`../roadmap.md`](../roadmap.md) specifies the concrete ECRS component schema, unified `Demand` engine boundary, Level-0 `compiler.attributes` + `compiler.builder` floor, `[STD-Machine]` (infinite-register Mizu + GPU mapping), `[SIMD-Vector]` / `[SIMD-Legalize]`, `Q-Library` memoized analysis queries, C99 builder/JIT API, and worked pure-DOIR library designs for incremental convergence on `query-prototype` (replacing a clean-slate rewrite on the `minimal-core` branch).
 
 ---
 
@@ -10,7 +10,9 @@ This companion document to [`../doir.spec.md`](../doir.spec.md) and [`../roadmap
 
 Everything in the host compiler reduces to **six small, policy-free subsystems** in `doir.core.*`, plus thin `QueryDemand` / LSP / CLI wrappers in `doir.*`:
 
-1. **`libECRS` Store + Target-Keyed Schema:** One entity store holding all AST, semantic, lowering, register, emission, and user-attribute components (`E-Remap` via `ecrs.relation.Relates`). Target-indexed components (`Alias_τ`, `TypeOf_τ`, `Comptime_τ`, `VirtualRegister_τ`, `PhysicalRegister_τ`, `CodeSpan_τ`) store target `0` inline as a zero-overhead fast path and index extra targets `τ >= 1` lazily (`T-Split`).
+1. **`libECRS` Store + Target-Keyed Schema:** One entity store holding all AST, semantic, lowering, register, emission, and user-attribute components (`E-Remap` via `ecrs.relation.Relates`).
+   Target-indexed components (`Alias_τ`, `TypeOf_τ`, `Comptime_τ`, `FieldLayout_τ`, `VirtualRegister_τ`, `PhysicalRegister_τ`, `CodeSpan_τ`) use ordinary static ECRS components for target `0` as a zero-overhead fast path and index extra targets `τ >= 1` lazily via `perTargetComponent!C(τ)` (`T-Split`).
+   Comptime values wider than 64 bits (`ComptimeKind.vector`, future aggregates) store `entity = valueType` and `bits = StringId` into `doir.core.strings.Strings` (`bc.interner`), keeping `Comptime` POD across `HostServices`, O(1) hashable for early cutoff, and remapped automatically by `.bin.doir` `LocalTables`.
 2. **Canonical Builder (`compiler.builder`) + Parser + `.bin.doir` Codec:** One programmatic builder (`IR-Build`, `IR-Invariants`, `IR-Determinism`, `IR-Clone`) shared identically by the DOIR text parser, `I-Language` frontends (`bind_frontend`), C embedders (`doir_builder_*`), and DOIR passes (`std.meta.builder`), paired with path-hash reparse matching and binary `.bin.doir` serialization.
 3. **Unified `Demand`-Parameterized Semantic Engine:** Resolution, structural typing (`S-Struct`, `D-Deduce`, `TF-Memo`, `TF-Overload`), positioned effect logs (`C-Order`, `L-Freeze`), `C-Splice`, semantic `WF-Term` (`Flags.Terminator`), comptime folding, and library-defined memoized queries (`Q-Library`) — written **once** over a thin `Demand` interface:
    ```d
@@ -63,7 +65,9 @@ Every core compiler component lives at Level 0 (`compiler.attributes.core`, alia
 | `20` | `exception_personality` | Ascent | R/W (`M-Freeze`) | No | `{ personality_function: entity }` | `.eh_frame` CIE personality routine for zero-cost exceptions |
 | `21` | `field_layout` | Sema (`S-Field`) | Read | Yes (`τ`) | `{ offset_bits: pointer_sized }` | `std.meta.types.field_offset_bits`, `field_pointer`, DWARF `DW_AT_data_member_location` |
 
-*IDs `22..63` are reserved for future core components. Reading a post-register-allocation or post-placement component before that stage has run returns absent (`has == 0`); mutating a read-only component or a frozen level produces an `M-Freeze` diagnostic.*
+*IDs `22..63` are reserved for future core components.
+Reading a post-register-allocation or post-placement component before that stage has run returns absent (`has == 0`); mutating a read-only component or a frozen level produces an `M-Freeze` diagnostic.
+For pinned core IDs `1..21`, `compiler.attributes.get(target, id)` returns a zero-allocation POD virtual handle (`ComptimeKind.coreAttribute`, `{ entity: target, bits: id | (τ << 32) }`) and `compiler.field_of` reads directly from `libECRS`; user-defined struct attributes (`id >= 64`) store a `RelatesEach` `ComptimeAggregate` so `entity`-typed fields remap under `E-Remap` without entering comptime memory (`MEM-Escape`).*
 
 ---
 
@@ -140,7 +144,7 @@ Because `bind_pass`, `bind_query`, and `bind_frontend` functions are JIT-compile
   - Structured control flow (`std.if`, `std.while`, `std.for`, `std.defer`) lowering onto flat CFG labels, jumps, direct/indirect/tail calls, and `extra_successor` edges, plus OS threads/channels (`std.os.threads`, Mizu `parallel`).
 - **Concrete Mizu SIMD Architecture (`DOIR/mizu`, Implemented & Verified):**
   - Concrete Mizu provides **32 × 128-bit vector registers** (`Registers.v(0..31)` at indices `256..287`, disjoint from scalar `0..255`, backed by `memory[256..319]`) and the `mizu.vector.*` namespace (`mizu.instructions.vector.{integer, floating}` — 50 stateful-width instructions parameterized by `environment.vectorElementWidth` via `setElementWidth`: 31 integer/memory/lane/shuffle/bitmask/bitwise/wrapping/shift/`setIf*`/`*WouldOverflow*` ops and 19 `f32`/`f64`/`f16`/`bf16` arithmetic, FMA, `squareRootFloat`, `maxFloat`/`minFloat`, `setIf*Float`, saturating int↔float conversion, `f32↔f64`, and `f16`/`bf16` promote/pack ops with zero CISC micro-kernels, plus 4 scalar `f16`/`bf16` `f64`-interchange ops).
-  - Portable `std.vector.*` lowers directly to `mizu.vector.*` on Mizu, to SSE2/AVX2/FMA/F16C on x86-64, to NEON on ARM64, to `vec2`/`vec3`/`vec4` on SPIR-V/WGSL, and to lane-wise loops in `std/standard.emulated.doir` on targets without SIMD hardware (`SIMD-Legalize`).
+  - Portable `std.vector.*` (28 operations, with single-table `shuffle_bytes(table, indices)` writing zero when index `>= byte_size` or bit 7 is set, and `vec3` layout using spec size `3 * size(T)` with power-of-two alignment `min(nextPow2(size), 128b)`) lowers directly to `mizu.vector.*` on Mizu, to universal x86-64 SSE2 plus opt-in comptime feature flags (`SSSE3`/`SSE4.1`/`AVX2`/`FMA`/`F16C`) on x86-64, to NEON on ARM64, to `vec2`/`vec3`/`vec4` on SPIR-V/WGSL, and to lane-wise loops in `std/standard.emulated.doir` on targets without SIMD hardware (`SIMD-Legalize`).
 - **GPU Target Mapping (SPIR-V / Vulkan, Metal, CUDA PTX, WebGPU WGSL):**
   - GPUs map cleanly as a **checked structured subset + extension level** over `std`'s abstract machine without adding any GPU-specific concepts to the host D core (`T-Device`):
     - **1-to-1 match:** SSA values, `f16`/`bf16`/`f32`/`f64`, `vec2`/`vec3`/`vec4` (`std.types.vector`), FMA, atomics, and structured `std.if`/`std.while`/`std.for` (lowering directly to SPIR-V structured merge headers before CFG flattening).
@@ -245,10 +249,11 @@ Implemented directly in [`../std/standard.passes.doir`](../std/standard.passes.d
 
 ---
 
-## 6. Verification Gates per Stage
+## 6. Verification Gates per Slice
 
-Every stage in [`../roadmap.md`](../roadmap.md) must keep the full stack green:
+Every merged slice in [`../roadmap.md`](../roadmap.md) Phase 15.5 must keep the full stack green:
 1. `python3 tools/sync_shared.py --check`
 2. `uv run DOIR/tools/doir_doc.py --check`
 3. `PATH="/home/j/Dev/Packages/ldc/build/install/bin:$PATH" python3 tools/test_all.py --wasi`
-4. Line-count tracking against the ~18k–22k host D budget (`wc -l DOIR/core/source/doir/core/**/*.d DOIR/source/doir/**/*.d`) so core bloat never creeps back in.
+4. `python3 DOIR/core/tests/jit_budget.py` and `DOIR/bin/doir-simulate`
+5. Wave-boundary SLOC tracking of the irreducible compiler core separately from LSP, generated `tables.d`, printer/formatter, C99 `capi`, and docstrings so core bloat never creeps back in.
