@@ -855,7 +855,7 @@ version(unittest) {
 @system unittest { // ComptimeRunner drives NativeEngine overrides through installComptimeHook and maps traps cleanly
 	enum testBuiltin = "type : type = {}\nblock : type = {}\nvoid : type = {}\ndeduced_type : type = {}\npack : type = {}\nalias : type = {}\nnamespace : type = {}\n_ : type = {}\n"
 		~ "compiler : namespace = {\n"
-		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
+		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tbfloat_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
 		~ "\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n"
 		~ "\tentity : type = comptime_base_type(%64, %64)\n\tnever_comptime : (T: type) -> type\n}\n";
 	enum testStd = "std : namespace = {\n"

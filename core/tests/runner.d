@@ -32,6 +32,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"doir.core.bootstrap",
 	"doir.core.primitives",
 	"doir.core.std.numbers",
+	"doir.core.std.vector",
 	"doir.core.std.memory",
 	"doir.core.std.os",
 	"doir.core.typing",

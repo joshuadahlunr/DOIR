@@ -159,7 +159,7 @@ struct LoweredFunction {
 /// ---
 bool isIntrinsicPrimitive(const(char)[] path) {
 	if (path.length == 0) return false;
-	if (fp.string.startsWith(path, "integer.") || fp.string.startsWith(path, "float.") || fp.string.startsWith(path, "would_overflow."))
+	if (fp.string.startsWith(path, "integer.") || fp.string.startsWith(path, "float.") || fp.string.startsWith(path, "would_overflow.") || fp.string.startsWith(path, "vector."))
 		return true;
 	if (fp.string.startsWith(path, "pointers.") || fp.string.startsWith(path, "stack."))
 		return path != "pointers.read_only";
@@ -1987,7 +1987,7 @@ version(unittest) {
 
 	private enum testBuiltin = "type : type = {}\nblock : type = {}\nvoid : type = {}\ndeduced_type : type = {}\npack : type = {}\nalias : type = {}\nnamespace : type = {}\n_ : type = {}\n"
 		~ "compiler : namespace = {\n"
-		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
+		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tbfloat_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
 		~ "\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n"
 		~ "\tentity : type = comptime_base_type(%64, %64)\n"
 		~ "\tpointer : (T: type) -> type\n\talways_inline : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n"

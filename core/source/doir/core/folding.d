@@ -26,6 +26,7 @@ static import doir.core.host_names;
 static import doir.core.limits;
 static import doir.core.modifiers;
 static import doir.core.positions;
+static import doir.core.primitives;
 static import doir.core.profile;
 static import doir.core.resolution;
 static import doir.core.std.memory;
@@ -186,9 +187,15 @@ private std.typecons.Nullable!(doir.core.components.semantics.Comptime) valueIn(
 
 // --- what a callee is --------------------------------------------------------
 
-// A float literal's value as the type it is declared with: rounded to binary32 for a 32-bit float (V-Literal).
+// A float literal's value as the type it is declared with: rounded to binary16, bfloat16, binary32, or binary64 (V-Literal).
 private doir.core.components.semantics.Comptime floatLiteral(ref const ecrs.context.Context store, ecrs.registry.EntityId type, double value) @trusted {
 	const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(store, type);
+	if (definition !is null && definition.size == 16) {
+		const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(store, type);
+		immutable bool isBFloat = flags !is null && (flags.flags & doir.core.components.ast.Flags.BFloat) != 0;
+		immutable ulong encoded = doir.core.primitives.encodeFloatBits(doir.core.primitives.Number(16, false, true, isBFloat), value);
+		return doir.core.components.semantics.Comptime([type], encoded, doir.core.components.semantics.ComptimeKind.float_);
+	}
 	if (definition !is null && definition.size == 32) {
 		float narrowed = cast(float) value;
 		return doir.core.components.semantics.Comptime([type], *cast(uint*) &narrowed, doir.core.components.semantics.ComptimeKind.float_);
@@ -496,7 +503,7 @@ private Folding foldAggregateConstructor(ref doir.core.evaluation.Evaluation eva
 
 // A number a hook handed back untyped takes the type `declaration` declares, so a primitive reading its width can use it (C-Interpret).
 private void typeByDestination(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, ref doir.core.components.semantics.Comptime value) {
-	immutable number = value.kind == doir.core.components.semantics.ComptimeKind.integer || value.kind == doir.core.components.semantics.ComptimeKind.float_;
+	immutable number = value.kind == doir.core.components.semantics.ComptimeKind.integer || value.kind == doir.core.components.semantics.ComptimeKind.float_ || value.kind == doir.core.components.semantics.ComptimeKind.vector;
 	if (!number || value.entity != ecrs.registry.invalidEntity) return;
 	auto declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, declaration);
 	if (declared !is null) {
@@ -546,7 +553,7 @@ private bool bindDeducedParameters(ref doir.core.evaluation.Evaluation evaluatio
 		foreach (ref blockEntity; fp.dynarray.slice(frame.bound)) {
 			const typed = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, blockEntity.entity);
 			if (typed is null || through(*store, typed.type) != parameter) continue;
-			if ((blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.integer || blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.float_ || blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.pointer) && blockEntity.value.entity != ecrs.registry.invalidEntity)
+			if ((blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.integer || blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.float_ || blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.pointer || blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.vector) && blockEntity.value.entity != ecrs.registry.invalidEntity)
 				deducedType = blockEntity.value.entity;
 			else if (blockEntity.source != ecrs.registry.invalidEntity)
 				if (const sourceType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, blockEntity.source))
@@ -714,7 +721,7 @@ private bool isTargetAvailabilityCall(ref doir.core.evaluation.Evaluation evalua
 	if (call is null) return false;
 	char[256] buffer;
 	const path = pathBelowStd(evaluation, through(*evaluation.store, call.callee), buffer);
-	return path == "numbers.integer_available" || path == "numbers.float_available";
+	return path == "numbers.integer_available" || path == "numbers.float_available" || path == "numbers.bfloat_available";
 }
 
 /// Folds the call `declaration` holds where it is declared, if every argument is a comptime value (`C-Call`), writing its value as its `Comptime` and making it an alias of a type or function it hands back (`A-Bind`).

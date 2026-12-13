@@ -30,6 +30,7 @@ static import doir.core.modifiers;
 static import doir.core.positions;
 static import doir.core.primitives;
 static import doir.core.resolution;
+static import doir.core.std.vector;
 static import doir.core.strings;
 static import doir.core.types;
 static import ecrs.context;
@@ -143,7 +144,8 @@ private extern(C) HookResult fromEntityHook(void* host, ecrs.registry.EntityId, 
 			|| folded.kind == doir.core.components.semantics.ComptimeKind.float_
 			|| folded.kind == doir.core.components.semantics.ComptimeKind.bytes
 			|| folded.kind == doir.core.components.semantics.ComptimeKind.pointer
-			|| folded.kind == doir.core.components.semantics.ComptimeKind.staticPointer)
+			|| folded.kind == doir.core.components.semantics.ComptimeKind.staticPointer
+			|| folded.kind == doir.core.components.semantics.ComptimeKind.vector)
 			return answer(result, *folded);
 	}
 	return answer(result, given[0]);
@@ -338,7 +340,7 @@ private extern(C) HookResult compileForHook(void* host, ecrs.registry.EntityId s
 // --- type queries ------------------------------------------------------------
 
 /// What a type query of `meta.types` asks.
-private enum Query : ubyte { size, alignment, stride, isType, isPointer, isArray, hasFields, isUnion, isPacked, pointee, length, fieldCount, isInteger, isFloat, isSigned, isUnsigned }
+private enum Query : ubyte { size, alignment, stride, isType, isPointer, isArray, isVector, hasFields, isUnion, isPacked, pointee, length, vectorLaneCount, fieldCount, isInteger, isFloat, isBFloat, isSigned, isUnsigned }
 
 // Whether `typeEntity`'s size or alignment depends on the target's pointer width (pointers, `pointer_sized`, `pointer_difference`, or aggregates/arrays containing them).
 // bounded: `doir.core.limits.maxNesting`, the maximum type nesting depth
@@ -372,6 +374,7 @@ private HookResult answerNumericFlag(Query query, bool numeric, ulong flags, doi
 	bool matches = false;
 	if (query == Query.isInteger) matches = numeric && (flags & doir.core.components.ast.Flags.Integer) != 0;
 	else if (query == Query.isFloat) matches = numeric && (flags & doir.core.components.ast.Flags.Float) != 0;
+	else if (query == Query.isBFloat) matches = numeric && (flags & doir.core.components.ast.Flags.BFloat) != 0;
 	else if (query == Query.isSigned) matches = numeric && (flags & doir.core.components.ast.Flags.Signed) != 0;
 	else if (query == Query.isUnsigned) matches = numeric && (flags & doir.core.components.ast.Flags.Integer) != 0 && (flags & doir.core.components.ast.Flags.Signed) == 0;
 	return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], matches, doir.core.components.semantics.ComptimeKind.integer));
@@ -403,17 +406,19 @@ private HookResult ask(void* host, ecrs.registry.EntityId site, const(doir.core.
 		case Query.isType: assert(false, "answered above");
 		case Query.isPointer: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], pointer !is null && pointer.kind == doir.core.components.types.PointerKind.pointer, doir.core.components.semantics.ComptimeKind.integer));
 		case Query.isArray: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], pointer !is null && pointer.kind == doir.core.components.types.PointerKind.array, doir.core.components.semantics.ComptimeKind.integer));
+		case Query.isVector: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], pointer !is null && pointer.kind == doir.core.components.types.PointerKind.vector, doir.core.components.semantics.ComptimeKind.integer));
 		case Query.hasFields: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], shape == doir.core.types.Shape.aggregate, doir.core.components.semantics.ComptimeKind.integer));
 		case Query.isUnion: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], (flags & doir.core.components.ast.Flags.Union) != 0, doir.core.components.semantics.ComptimeKind.integer));
 		case Query.isPacked: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], (flags & doir.core.components.ast.Flags.Packed) != 0, doir.core.components.semantics.ComptimeKind.integer));
 		case Query.pointee: return pointer is null ? HookResult.pending : answer(result, doir.core.components.semantics.Comptime([pointer.pointee], 0, doir.core.components.semantics.ComptimeKind.entity));
 		case Query.length: return pointer is null ? HookResult.pending : answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], pointer.elementCount, doir.core.components.semantics.ComptimeKind.integer));
+		case Query.vectorLaneCount: return (pointer !is null && pointer.kind == doir.core.components.types.PointerKind.vector) ? answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], pointer.elementCount, doir.core.components.semantics.ComptimeKind.integer)) : HookResult.pending;
 		case Query.fieldCount:
 			fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
 			scope(exit) fp.dynarray.free(fields);
 			if (!doir.core.types.fieldsOf(*evaluation, typeEntity, fields)) return HookResult.failed;
 			return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], fp.dynarray.size(fields), doir.core.components.semantics.ComptimeKind.integer));
-		case Query.isInteger, Query.isFloat, Query.isSigned, Query.isUnsigned:
+		case Query.isInteger, Query.isFloat, Query.isBFloat, Query.isSigned, Query.isUnsigned:
 			return answerNumericFlag(query, numeric, flags, result);
 	}
 }
@@ -955,7 +960,7 @@ private doir.core.primitives.Number numberOf(ref doir.core.evaluation.Evaluation
 	auto layout = doir.core.types.layoutOf(evaluation, typeEntity);
 	if (layout.isNull || doir.core.types.shapeOf(*evaluation.store, typeEntity) != doir.core.types.Shape.base || layout.get.size == 0 || layout.get.size > 64) return doir.core.primitives.Number.init;
 	immutable flags = doir.core.types.flagsAt(evaluation, typeEntity, doir.core.positions.end);
-	return doir.core.primitives.Number(layout.get.size, (flags & doir.core.components.ast.Flags.Signed) != 0, (flags & doir.core.components.ast.Flags.Float) != 0);
+	return doir.core.primitives.Number(layout.get.size, (flags & doir.core.components.ast.Flags.Signed) != 0, (flags & doir.core.components.ast.Flags.Float) != 0, (flags & doir.core.components.ast.Flags.BFloat) != 0);
 }
 
 // The type `prototype` returns, through its aliases: what a comparison's 0 or 1 is.
@@ -1059,6 +1064,7 @@ static immutable Entry[] entries = [
 	Entry("meta.types.is_type", &askHook!(Query.isType)),
 	Entry("meta.types.set_attribute_id", &doir.core.host_reflection.setAttributeIdHook),
 	Entry("meta.types.array", &constructHook!(true, doir.core.components.ast.ReservedUnique.structural)),
+	Entry("meta.types.vector", &doir.core.std.vector.vectorTypeHook),
 	Entry("meta.types.pointer", &constructHook!(false, doir.core.components.ast.ReservedUnique.structural)),
 	Entry("meta.types.function_pointer", &constructHook!(false, doir.core.components.ast.ReservedUnique.functionPointer)),
 	Entry("meta.types.always_comptime", &modifyHook!(doir.core.components.ast.Flags.AlwaysComptime)),
@@ -1068,12 +1074,12 @@ static immutable Entry[] entries = [
 	Entry("meta.types.distinct_copy", &distinctCopy),
 	Entry("meta.types.size_bits", &askHook!(Query.size)), Entry("meta.types.align_bits", &askHook!(Query.alignment)), Entry("meta.types.stride_bits", &askHook!(Query.stride)),
 	Entry("meta.types.is_same_type", &isSameType), Entry("meta.types.converts_implicitly", &doir.core.host_reflection.convertsImplicitlyHook),
-	Entry("meta.types.is_pointer", &askHook!(Query.isPointer)), Entry("meta.types.is_array", &askHook!(Query.isArray)), Entry("meta.types.has_fields", &askHook!(Query.hasFields)),
+	Entry("meta.types.is_pointer", &askHook!(Query.isPointer)), Entry("meta.types.is_array", &askHook!(Query.isArray)), Entry("meta.types.is_vector", &askHook!(Query.isVector)), Entry("meta.types.has_fields", &askHook!(Query.hasFields)),
 	Entry("meta.types.is_union", &askHook!(Query.isUnion)), Entry("meta.types.is_packed", &askHook!(Query.isPacked)), Entry("meta.types.pointed_to_type", &askHook!(Query.pointee)), Entry("meta.types.element", &askHook!(Query.pointee)),
-	Entry("meta.types.array_size", &askHook!(Query.length)), Entry("meta.types.field_count", &askHook!(Query.fieldCount)),
+	Entry("meta.types.array_size", &askHook!(Query.length)), Entry("meta.types.vector_lane_count", &askHook!(Query.vectorLaneCount)), Entry("meta.types.field_count", &askHook!(Query.fieldCount)),
 	Entry("meta.types.field", &doir.core.host_reflection.fieldHook), Entry("meta.types.field_type", &doir.core.host_reflection.fieldTypeHook),
 	Entry("meta.types.field_offset_bits", &fieldOffset), Entry("meta.types.field_pointer", &doir.core.host_reflection.fieldPointerHook),
-	Entry("meta.numbers.is_integer", &askHook!(Query.isInteger)), Entry("meta.numbers.is_float", &askHook!(Query.isFloat)), Entry("meta.numbers.is_signed", &askHook!(Query.isSigned)), Entry("meta.numbers.is_unsigned", &askHook!(Query.isUnsigned)),
+	Entry("meta.numbers.is_integer", &askHook!(Query.isInteger)), Entry("meta.numbers.is_float", &askHook!(Query.isFloat)), Entry("meta.numbers.is_bfloat", &askHook!(Query.isBFloat)), Entry("meta.numbers.is_signed", &askHook!(Query.isSigned)), Entry("meta.numbers.is_unsigned", &askHook!(Query.isUnsigned)),
 	Entry("meta.numbers.min_value", &doir.core.host_reflection.minValueHook), Entry("meta.numbers.max_value", &doir.core.host_reflection.maxValueHook),
 	Entry("meta.numbers.not_a_number", &doir.core.host_reflection.notANumberLimitHook), Entry("meta.numbers.infinity", &doir.core.host_reflection.infinityLimitHook),
 	Entry("meta.numbers.bits_excluding_sign", &doir.core.host_reflection.bitsExcludingSignHook),
@@ -1109,6 +1115,7 @@ static immutable Entry[] entries = [
 	Entry("meta.ir.remove_statement", &doir.core.host_ir.irRemoveStatementHook),
 	Entry("numbers.integer_available", &doir.core.host_reflection.integerAvailableHook),
 	Entry("numbers.float_available", &doir.core.host_reflection.floatAvailableHook),
+	Entry("numbers.bfloat_available", &doir.core.host_reflection.bfloatAvailableHook),
 	Entry("numbers.widen", &convertHook!(Conversion.widen)), Entry("numbers.truncate", &convertHook!(Conversion.truncate)), Entry("numbers.float_convert", &convertHook!(Conversion.floatConvert)),
 	Entry("would_overflow.add", &primitiveHook!(doir.core.primitives.Operation.add, Family.overflow)),
 	Entry("would_overflow.subtract", &primitiveHook!(doir.core.primitives.Operation.subtract, Family.overflow)),
@@ -1153,6 +1160,34 @@ static immutable Entry[] entries = [
 	Entry("pointers.null", &doir.core.host_memory.pointersNullHook),
 	Entry("pointers.load_field", &doir.core.host_memory.pointersLoadFieldHook),
 	Entry("pointers.store_field", &doir.core.host_memory.pointersStoreFieldHook),
+	Entry("vector.splat", &doir.core.std.vector.vectorSplatHook),
+	Entry("vector.extract_lane", &doir.core.std.vector.vectorExtractLaneHook),
+	Entry("vector.insert_lane", &doir.core.std.vector.vectorInsertLaneHook),
+	Entry("vector.shuffle_bytes", &doir.core.std.vector.vectorShuffleBytesHook),
+	Entry("vector.lane_bitmask", &doir.core.std.vector.vectorLaneBitmaskHook),
+	Entry("vector.bitwise_and", &doir.core.std.vector.vectorBitwiseHook!(doir.core.std.vector.VectorBitwiseOp.and_)),
+	Entry("vector.bitwise_or", &doir.core.std.vector.vectorBitwiseHook!(doir.core.std.vector.VectorBitwiseOp.or_)),
+	Entry("vector.bitwise_xor", &doir.core.std.vector.vectorBitwiseHook!(doir.core.std.vector.VectorBitwiseOp.xor_)),
+	Entry("vector.select_bits", &doir.core.std.vector.vectorSelectBitsHook),
+	Entry("vector.add", &doir.core.std.vector.vectorBinaryHook!(doir.core.std.vector.VectorBinaryOp.add)),
+	Entry("vector.subtract", &doir.core.std.vector.vectorBinaryHook!(doir.core.std.vector.VectorBinaryOp.subtract)),
+	Entry("vector.multiply", &doir.core.std.vector.vectorBinaryHook!(doir.core.std.vector.VectorBinaryOp.multiply)),
+	Entry("vector.divide", &doir.core.std.vector.vectorBinaryHook!(doir.core.std.vector.VectorBinaryOp.divide)),
+	Entry("vector.fused_multiply_add", &doir.core.std.vector.vectorFusedMultiplyAddHook),
+	Entry("vector.square_root", &doir.core.std.vector.vectorSquareRootHook),
+	Entry("vector.maximum", &doir.core.std.vector.vectorBinaryHook!(doir.core.std.vector.VectorBinaryOp.maximum)),
+	Entry("vector.minimum", &doir.core.std.vector.vectorBinaryHook!(doir.core.std.vector.VectorBinaryOp.minimum)),
+	Entry("vector.shift_left", &doir.core.std.vector.vectorShiftHook!false),
+	Entry("vector.shift_right", &doir.core.std.vector.vectorShiftHook!true),
+	Entry("vector.is_equal", &doir.core.std.vector.vectorCompareHook!false),
+	Entry("vector.is_less", &doir.core.std.vector.vectorCompareHook!true),
+	Entry("vector.add_would_overflow", &doir.core.std.vector.vectorOverflowHook!(doir.core.std.vector.VectorOverflowOp.add)),
+	Entry("vector.subtract_would_overflow", &doir.core.std.vector.vectorOverflowHook!(doir.core.std.vector.VectorOverflowOp.subtract)),
+	Entry("vector.multiply_would_overflow", &doir.core.std.vector.vectorOverflowHook!(doir.core.std.vector.VectorOverflowOp.multiply)),
+	Entry("vector.shift_left_would_overflow", &doir.core.std.vector.vectorOverflowHook!(doir.core.std.vector.VectorOverflowOp.shiftLeft)),
+	Entry("vector.convert_lanes", &doir.core.std.vector.vectorConvertLanesHook),
+	Entry("vector.promote_lanes", &doir.core.std.vector.vectorPromoteLanesHook),
+	Entry("vector.pack_lanes", &doir.core.std.vector.vectorPackLanesHook),
 	Entry("reinterpret_bits", &doir.core.host_reflection.reinterpretBitsHook),
 	Entry("copy", &doir.core.host_reflection.copyHook),
 	Entry("integer.is_equal", &primitiveHook!(doir.core.primitives.Operation.isEqual, Family.integer)),

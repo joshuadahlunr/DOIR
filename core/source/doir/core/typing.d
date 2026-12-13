@@ -240,7 +240,7 @@ private ecrs.registry.EntityId substitute(ref doir.core.evaluation.Evaluation ev
 
 // Reports that `argument`'s type `actual` is not `expected`, which `parameter` takes (S-Struct, noting S-Numeric).
 private void reportArgument(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId argument, ecrs.registry.EntityId parameter, ecrs.registry.EntityId expected, ecrs.registry.EntityId actual) {
-	enum numeric = doir.core.components.ast.Flags.Signed | doir.core.components.ast.Flags.Float;
+	enum numeric = doir.core.components.ast.Flags.Signed | doir.core.components.ast.Flags.Float | doir.core.components.ast.Flags.BFloat;
 	immutable differ = (doir.core.types.flagsAt(evaluation, expected, doir.core.positions.end) & numeric) != (doir.core.types.flagsAt(evaluation, actual, doir.core.positions.end) & numeric);
 	static immutable string[6] parts = ["S-Struct: this passes ", "", ", not ", "", ", which its parameter takes", "; signedness and floats are part of a type's identity (S-Numeric)"];
 	immutable ecrs.registry.EntityId[6] entities = [ecrs.registry.invalidEntity, actual, ecrs.registry.invalidEntity, expected, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity];
@@ -476,7 +476,7 @@ private void solveByAssertions(ref doir.core.evaluation.Evaluation evaluation, e
 			if (asserted == ecrs.registry.invalidEntity) continue;
 			if (!isStd(evaluation, asserted, "diagnostics", "assert")) {
 				// The opening is the leading run of assertions and the bindings they name.
-				if (isStd(evaluation, asserted, "types", "is_same_type") || isStd(evaluation, asserted, "types", "pointer") || isStd(evaluation, asserted, "types", "array") || isStd(evaluation, asserted, "types", "function_pointer")) continue;
+				if (isStd(evaluation, asserted, "types", "is_same_type") || isStd(evaluation, asserted, "types", "pointer") || isStd(evaluation, asserted, "types", "array") || isStd(evaluation, asserted, "types", "function_pointer") || isStd(evaluation, asserted, "types", "vector")) continue;
 				break;
 			}
 			if (arguments.length == 0) continue;
@@ -486,7 +486,7 @@ private void solveByAssertions(ref doir.core.evaluation.Evaluation evaluation, e
 			const(ecrs.registry.EntityId)[] built;
 			immutable constructor = calleeOf(evaluation, compared[1], built);
 			if (solved == ecrs.registry.invalidEntity || built.length == 0) continue;
-			static immutable string[3] constructors = ["pointer", "array", "function_pointer"];
+			static immutable string[4] constructors = ["pointer", "array", "function_pointer", "vector"];
 			foreach (name; constructors)
 				if (isStd(evaluation, constructor, "types", name))
 					foreach (parameter; parameters)

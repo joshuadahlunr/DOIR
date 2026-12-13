@@ -518,7 +518,7 @@ doir.core.primitives.Number numberOf(ref doir.core.evaluation.Evaluation evaluat
 	const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*evaluation.store, resolved);
 	if (definition is null || definition.size == 0 || definition.size > 64) return doir.core.primitives.Number(0, false, false);
 	immutable flags = doir.core.types.flagsAt(evaluation, resolved, doir.core.positions.end);
-	return doir.core.primitives.Number(definition.size, (flags & doir.core.components.ast.Flags.Signed) != 0, (flags & doir.core.components.ast.Flags.Float) != 0);
+	return doir.core.primitives.Number(definition.size, (flags & doir.core.components.ast.Flags.Signed) != 0, (flags & doir.core.components.ast.Flags.Float) != 0, (flags & doir.core.components.ast.Flags.BFloat) != 0);
 }
 
 /// Computes the element stride in bytes for a pointer type's pointee (`pointers.element_pointer`), or `1` if unavailable.
@@ -1496,7 +1496,7 @@ version(unittest) {
 
 	private enum testBuiltin = "type : type = {}\nblock : type = {}\nvoid : type = {}\ndeduced_type : type = {}\npack : type = {}\nalias : type = {}\nnamespace : type = {}\n_ : type = {}\n"
 		~ "compiler : namespace = {\n"
-		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
+		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tbfloat_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
 		~ "\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n"
 		~ "\tentity : type = comptime_base_type(%64, %64)\n"
 		~ "\tpointer : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n\tdisable_lowering_provenance : () -> void\n"
@@ -1778,7 +1778,7 @@ version(unittest) {
 	immutable shareStmt = ecrs.context.addEntity(fixture.store);
 	assert(fp.dynarray.pushBack(loweredMixed.created, shareStmt), "tracks synthetic share");
 	immutable compilerNs = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.evaluation.levels[$ - 1]).related[8];
-	immutable asmNs = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, compilerNs).related[11];
+	immutable asmNs = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, compilerNs).related[$ - 1];
 	immutable shareDecl = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, asmNs).related[2];
 	doir.core.components.ast.FunctionInputs shareInputs;
 	assert(fp.dynarray.pushBack(shareInputs.related, loweredMixed.parameters[0]), "adds first share input");

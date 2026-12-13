@@ -7,7 +7,7 @@
 // A hook's value of a deduced type crosses as the entity naming its binding, and so does a `_` result, which the destination aliases (`A-Bind`).
 // A primitive's value of a deduced type crosses as a `compiler.byte_pointer` to its bytes in comptime memory, its type's entity giving the layout, and a result of a deduced type is written through `result`.
 host_services : namespace = {
-	revision : compiler.pointer_sized = 7
+	revision : compiler.pointer_sized = 8
 
 	import : (path: std.c_string) -> std.pointer_sized
 	// Also serves the floor's `compiler.load_library`, as `meta.functions.load_from_library` and `set_symbol_name` serve their `compiler` twins (H-Boot, OS-Target).
@@ -32,6 +32,7 @@ host_services : namespace = {
 			is_type : (e: compiler.entity) -> std.u1
 			set_attribute_id : (e: compiler.entity, attribute_id: std.pointer_sized) -> compiler.entity
 			array : (e: compiler.entity, size: std.pointer_sized) -> compiler.entity
+			vector : (e: compiler.entity, lanes: std.pointer_sized) -> compiler.entity
 			always_comptime : (e: compiler.entity) -> compiler.entity
 			never_comptime : (e: compiler.entity) -> compiler.entity
 			pointer : (e: compiler.entity) -> compiler.entity
@@ -46,12 +47,14 @@ host_services : namespace = {
 			converts_implicitly : (a: compiler.entity, b: compiler.entity) -> std.u1
 			is_pointer : (e: compiler.entity) -> std.u1
 			is_array : (e: compiler.entity) -> std.u1
+			is_vector : (e: compiler.entity) -> std.u1
 			has_fields : (e: compiler.entity) -> std.u1
 			is_union : (e: compiler.entity) -> std.u1
 			is_packed : (e: compiler.entity) -> std.u1
 			pointed_to_type : (e: compiler.entity) -> compiler.entity
 			element : (e: compiler.entity) -> compiler.entity
 			array_size : (e: compiler.entity) -> std.pointer_sized
+			vector_lane_count : (e: compiler.entity) -> std.pointer_sized
 			field_count : (e: compiler.entity) -> std.pointer_sized
 			field : (e: compiler.entity, index: std.pointer_sized) -> compiler.entity
 			field_type : (e: compiler.entity, index: std.pointer_sized) -> compiler.entity
@@ -62,6 +65,7 @@ host_services : namespace = {
 		numbers : namespace = {
 			is_integer : (e: compiler.entity) -> std.u1
 			is_float : (e: compiler.entity) -> std.u1
+			is_bfloat : (e: compiler.entity) -> std.u1
 			is_signed : (e: compiler.entity) -> std.u1
 			is_unsigned : (e: compiler.entity) -> std.u1
 			min_value : (e: compiler.entity) -> compiler.entity
@@ -123,10 +127,11 @@ host_services : namespace = {
 		bind_arguments : (T: compiler.entity, function: compiler.entity, arguments: compiler.entity) -> compiler.entity
 	}
 
-	// The two that fold, so code can ask before naming an optional type (T-Optional).
+	// The target capability queries that fold, so code can ask before naming an optional type (`T-Optional`).
 	numbers : namespace = {
 		integer_available : (bits: std.pointer_sized, signed: std.u1) -> std.u1
 		float_available : (bits: std.pointer_sized) -> std.u1
+		bfloat_available : (bits: std.pointer_sized) -> std.u1
 
 		widen : (Tout: compiler.entity, Tin: compiler.entity, v: compiler.byte_pointer, result: compiler.byte_pointer)
 		truncate : (Tout: compiler.entity, Tin: compiler.entity, v: compiler.byte_pointer, result: compiler.byte_pointer)
@@ -206,6 +211,38 @@ host_services : namespace = {
 		null : (Tptr: compiler.entity) -> std.byte_pointer
 		load_field : (Tptr: compiler.entity, Tvalue: compiler.entity, object: std.byte_pointer, field: compiler.entity, result: compiler.byte_pointer)
 		store_field : (Tptr: compiler.entity, Tvalue: compiler.entity, object: std.byte_pointer, field: compiler.entity, value: compiler.byte_pointer, result: compiler.byte_pointer)
+	}
+
+	// Fixed-width SIMD vector operations (`SIMD-Vector`, `N-Wrap`, `N-Float`, `N-Overflow`).
+	vector : namespace = {
+		splat : (vector_type: compiler.entity, element_type: compiler.entity, value: compiler.byte_pointer, result: compiler.byte_pointer)
+		extract_lane : (element_type: compiler.entity, vector_type: compiler.entity, vector: compiler.byte_pointer, lane_index: std.pointer_sized, result: compiler.byte_pointer)
+		insert_lane : (vector_type: compiler.entity, element_type: compiler.entity, vector: compiler.byte_pointer, value: compiler.byte_pointer, lane_index: std.pointer_sized, result: compiler.byte_pointer)
+		shuffle_bytes : (vector_type: compiler.entity, table: compiler.byte_pointer, indices: compiler.byte_pointer, result: compiler.byte_pointer)
+		lane_bitmask : (vector_type: compiler.entity, vector: compiler.byte_pointer) -> std.pointer_sized
+		bitwise_and : (vector_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
+		bitwise_or : (vector_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
+		bitwise_xor : (vector_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
+		select_bits : (vector_type: compiler.entity, mask: compiler.byte_pointer, when_true: compiler.byte_pointer, when_false: compiler.byte_pointer, result: compiler.byte_pointer)
+		add : (vector_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
+		subtract : (vector_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
+		multiply : (vector_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
+		divide : (vector_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
+		fused_multiply_add : (vector_type: compiler.entity, accumulator: compiler.byte_pointer, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
+		square_root : (vector_type: compiler.entity, value: compiler.byte_pointer, result: compiler.byte_pointer)
+		maximum : (vector_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
+		minimum : (vector_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
+		shift_left : (vector_type: compiler.entity, value: compiler.byte_pointer, shift_amount: std.pointer_sized, result: compiler.byte_pointer)
+		shift_right : (vector_type: compiler.entity, value: compiler.byte_pointer, shift_amount: std.pointer_sized, result: compiler.byte_pointer)
+		is_equal : (vector_type: compiler.entity, mask_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
+		is_less : (vector_type: compiler.entity, mask_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
+		add_would_overflow : (vector_type: compiler.entity, mask_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
+		subtract_would_overflow : (vector_type: compiler.entity, mask_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
+		multiply_would_overflow : (vector_type: compiler.entity, mask_type: compiler.entity, left: compiler.byte_pointer, right: compiler.byte_pointer, result: compiler.byte_pointer)
+		shift_left_would_overflow : (vector_type: compiler.entity, mask_type: compiler.entity, value: compiler.byte_pointer, shift_amount: std.pointer_sized, result: compiler.byte_pointer)
+		convert_lanes : (output_type: compiler.entity, input_type: compiler.entity, value: compiler.byte_pointer, result: compiler.byte_pointer)
+		promote_lanes : (output_type: compiler.entity, input_type: compiler.entity, value: compiler.byte_pointer, result: compiler.byte_pointer)
+		pack_lanes : (output_type: compiler.entity, input_type: compiler.entity, low: compiler.byte_pointer, high: compiler.byte_pointer, result: compiler.byte_pointer)
 	}
 
 	reinterpret_bits : (Tin: compiler.entity, in: compiler.byte_pointer, Tout: compiler.entity, result: compiler.byte_pointer)

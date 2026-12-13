@@ -16,6 +16,7 @@ static import doir.core.modifiers;
 static import doir.core.positions;
 static import doir.core.resolution;
 static import doir.core.std.numbers;
+static import doir.core.std.vector;
 static import doir.core.strings;
 static import doir.core.types;
 static import ecrs.context;
@@ -65,7 +66,7 @@ private doir.core.std.numbers.Number numberOf(ref doir.core.evaluation.Evaluatio
 	if (layout.isNull || doir.core.types.shapeOf(*evaluation.store, typeEntity) != doir.core.types.Shape.base || layout.get.size == 0 || layout.get.size > 64)
 		return doir.core.std.numbers.Number.init;
 	immutable flags = doir.core.types.flagsAt(evaluation, typeEntity, doir.core.positions.end);
-	return doir.core.std.numbers.Number(layout.get.size, (flags & doir.core.components.ast.Flags.Signed) != 0, (flags & doir.core.components.ast.Flags.Float) != 0);
+	return doir.core.std.numbers.Number(layout.get.size, (flags & doir.core.components.ast.Flags.Signed) != 0, (flags & doir.core.components.ast.Flags.Float) != 0, (flags & doir.core.components.ast.Flags.BFloat) != 0);
 }
 
 private ecrs.registry.EntityId returnTypeOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId prototype) {
@@ -120,10 +121,15 @@ private const(char)[] integerFeaturePath(ulong bits, bool signed) {
 
 private const(char)[] floatFeaturePath(ulong bits) {
 	switch (bits) {
+		case 16: return "machine.f16";
 		case 32: return "machine.f32";
 		case 64: return "machine.f64";
 		default: return null;
 	}
+}
+
+private const(char)[] bfloatFeaturePath(ulong bits) {
+	return bits == 16 ? "machine.bf16" : null;
 }
 
 private struct MachineFeatureCheck {
@@ -181,6 +187,24 @@ package(doir.core) extern(C) doir.core.host.HookResult floatAvailableHook(void* 
 		available = check.hasMachine ? check.available : doir.core.std.numbers.floatAvailable(given[0].bits);
 	} else {
 		available = doir.core.std.numbers.floatAvailable(given[0].bits);
+	}
+	return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], available ? 1 : 0, doir.core.components.semantics.ComptimeKind.integer));
+}
+
+/// Package-internal `HostServices` hook `bfloatAvailableHook`.
+package(doir.core) extern(C) doir.core.host.HookResult bfloatAvailableHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	const given = argumentsOf(arguments, count);
+	if (given.length != 1 || given[0].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	bool available;
+	if (host !is null) {
+		auto evaluation = &evaluationOf(host);
+		doir.core.evaluation.recordTargetSensitivity(*evaluation, doir.core.evaluation.TargetSensitivity.pointerWidth, site);
+		immutable check = targetMachineFeatureAvailable(*evaluation, site, bfloatFeaturePath(given[0].bits));
+		if (evaluation.refused) return doir.core.host.HookResult.failed;
+		available = check.hasMachine ? check.available : doir.core.std.numbers.bfloatAvailable(given[0].bits);
+	} else {
+		available = doir.core.std.numbers.bfloatAvailable(given[0].bits);
 	}
 	return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], available ? 1 : 0, doir.core.components.semantics.ComptimeKind.integer));
 }
@@ -276,11 +300,35 @@ package(doir.core) extern(C) doir.core.host.HookResult reinterpretBitsHook(void*
 	}
 	immutable flags = doir.core.types.flagsAt(*evaluation, toType, doir.core.positions.end);
 	immutable shape = doir.core.types.shapeOf(*evaluation.store, toType);
+	const toPtr = shape == doir.core.types.Shape.pointer ? ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, toType) : null;
+	immutable toIsVector = toPtr !is null && toPtr.kind == doir.core.components.types.PointerKind.vector;
+	if (toIsVector && given[0].kind == doir.core.components.semantics.ComptimeKind.vector)
+		return answer(result, doir.core.components.semantics.Comptime([toType], given[0].bits, doir.core.components.semantics.ComptimeKind.vector));
+	if (toIsVector && (given[0].kind == doir.core.components.semantics.ComptimeKind.integer || given[0].kind == doir.core.components.semantics.ComptimeKind.float_)) {
+		immutable size_t byteWidth = cast(size_t) ((toLayout.get.size + 7) / 8);
+		if (byteWidth > 8) return doir.core.host.HookResult.pending;
+		ubyte[8] raw;
+		foreach (i; 0 .. byteWidth) raw[i] = cast(ubyte) ((given[0].bits >> (i * 8)) & 0xFF);
+		doir.core.components.semantics.Comptime packed;
+		if (!doir.core.std.vector.writeVectorValue(*evaluation, toType, raw[0 .. byteWidth], packed))
+			return doir.core.host.HookResult.failed;
+		return answer(result, packed);
+	}
 	auto kind = doir.core.components.semantics.ComptimeKind.integer;
 	if (shape == doir.core.types.Shape.base && (flags & doir.core.components.ast.Flags.Float) != 0)
 		kind = doir.core.components.semantics.ComptimeKind.float_;
-	else if (shape == doir.core.types.Shape.pointer)
+	else if (shape == doir.core.types.Shape.pointer && !toIsVector)
 		kind = given[0].kind == doir.core.components.semantics.ComptimeKind.staticPointer ? doir.core.components.semantics.ComptimeKind.staticPointer : doir.core.components.semantics.ComptimeKind.pointer;
+	if (given[0].kind == doir.core.components.semantics.ComptimeKind.vector) {
+		immutable size_t byteWidth = cast(size_t) ((toLayout.get.size + 7) / 8);
+		if (byteWidth > 8) return doir.core.host.HookResult.pending;
+		ubyte[8] raw;
+		if (!doir.core.std.vector.readVectorBytes(*evaluation, given[0], raw[0 .. byteWidth]))
+			return doir.core.host.HookResult.pending;
+		ulong unpacked = 0;
+		foreach (i; 0 .. byteWidth) unpacked |= cast(ulong) raw[i] << (i * 8);
+		return answer(result, doir.core.components.semantics.Comptime([toType], unpacked, kind));
+	}
 	return answer(result, doir.core.components.semantics.Comptime([toType], given[0].bits, kind));
 }
 

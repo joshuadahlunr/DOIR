@@ -1,6 +1,6 @@
 /// The comptime bodies of the machine primitives (`C-Interpret`): arithmetic, comparisons, bitwise and logical operations, conversions and overflow tests, with the semantics of §13 at the target's widths (`H-Target`), whatever the host's.
 /// Integers wrap at their width (`N-Wrap`), read as two's complement when `Signed`; a division or remainder by zero and a shift by at least the width are undefined (`N-Undefined`), which a comptime evaluation reports (`C-Interpret`).
-/// Floats are IEEE 754 binary32 and binary64, rounding to nearest, ties to even (`N-Float`); conversions extend, truncate or round (`N-Convert`, `N-FloatConvert`), and an overflow test says whether the exact result leaves the type's range (`N-Overflow`).
+/// Floats are IEEE 754 binary16 (`f16`), brain float16 (`bf16`), binary32 (`f32`), and binary64 (`f64`), rounding to nearest, ties to even (`N-Float`); conversions extend, truncate or round (`N-Convert`, `N-FloatConvert`), and an overflow test says whether the exact result leaves the type's range (`N-Overflow`).
 /// Values cross as their bits in a `ulong`, low bits first.
 ///
 /// Examples:
@@ -11,6 +11,9 @@
 /// ---
 module doir.core.primitives;
 
+static import mizu.instructions.bf16;
+static import mizu.instructions.f16;
+
 version(unittest) static import fp.algorithms;
 
 @nogc nothrow:
@@ -18,11 +21,12 @@ version(unittest) static import fp.algorithms;
 
 // --- types -------------------------------------------------------------------
 
-/// What a primitive's operands are: an integer of `width` bits, `signed` or not, or a float of `width` bits.
+/// What a primitive's operands are: an integer of `width` bits, `signed` or not, or a float of `width` bits (`f16`, `bf16`, `f32`, or `f64`).
 struct Number {
 	ulong width; /// Bits, 1 to 64.
 	bool signed; /// Read as two's complement.
-	bool float_; /// An IEEE 754 binary float, of 32 or 64 bits.
+	bool float_; /// An IEEE 754 binary float (`f16`, `bf16`, `f32`, or `f64`).
+	bool bfloat = false; /// True for brain floating-point (`bf16`), false for standard IEEE binary formats.
 }
 
 /// The primitives.
@@ -170,9 +174,111 @@ private F floatOf(F)(ulong bits) @trusted {
 	} else return *cast(double*) &bits;
 }
 
+/// Reports whether `numberType` describes a supported float format (`f16`, `bf16`, `f32`, or `f64`).
+///
+/// Params:
+///   numberType = Numeric type descriptor.
+///
+/// Returns: True when `numberType.float_` is a supported binary float format.
+///
+/// Examples:
+/// ---
+/// assert(isSupportedFloat(Number(16, false, true, false)));
+/// assert(isSupportedFloat(Number(16, false, true, true)));
+/// assert(!isSupportedFloat(Number(32, false, true, true)));
+/// ---
+bool isSupportedFloat(Number numberType) {
+	if (!numberType.float_) return false;
+	if (numberType.bfloat) return numberType.width == 16;
+	return numberType.width == 16 || numberType.width == 32 || numberType.width == 64;
+}
+
+/// Decodes a supported float bit pattern (`f16`, `bf16`, `f32`, or `f64`) losslessly into a `double`.
+///
+/// Params:
+///   numberType = Supported floating-point descriptor.
+///   bits = Raw bit pattern of the float.
+///
+/// Returns: Exact `double` value corresponding to `bits`.
+///
+/// Examples:
+/// ---
+/// assert(decodeFloat64(Number(16, false, true, false), 0x3E00) == 1.5);
+/// assert(decodeFloat64(Number(16, false, true, true), 0x3FC0) == 1.5);
+/// ---
+double decodeFloat64(Number numberType, ulong bits) {
+	if (numberType.width == 16)
+		return numberType.bfloat ? mizu.instructions.bf16.bf16ToF64(cast(ushort) bits) : mizu.instructions.f16.f16ToF64(cast(ushort) bits);
+	if (numberType.width == 32) return cast(double) floatOf!float(bits);
+	return floatOf!double(bits);
+}
+
+/// Encodes `value` into the raw bit pattern of supported float format `numberType` using round-to-nearest-ties-to-even.
+///
+/// Params:
+///   numberType = Supported floating-point descriptor.
+///   value = Double-precision floating-point value to encode.
+///
+/// Returns: Encoded IEEE 754 or `bf16` bit pattern in the low bits.
+///
+/// Examples:
+/// ---
+/// assert(encodeFloatBits(Number(16, false, true, false), 1.5) == 0x3E00);
+/// assert(encodeFloatBits(Number(16, false, true, true), 1.5) == 0x3FC0);
+/// ---
+ulong encodeFloatBits(Number numberType, double value) {
+	if (numberType.width == 16)
+		return numberType.bfloat ? mizu.instructions.bf16.f64ToBF16(value) : mizu.instructions.f16.f64ToF16(value);
+	if (numberType.width == 32) return bitsOf(cast(float) value);
+	return bitsOf(value);
+}
+
+// Rounds an integer to double using round-to-odd when bits below the 53-bit significand are discarded, preventing double-rounding on narrow targets (`bf16`, `f16`, `f32`).
+private double integerToDoubleSticky(bool signed, ulong width, ulong inputBits) {
+	immutable ulong masked = inputBits & maskOf(width);
+	if (!signed) {
+		immutable double direct = cast(double) masked;
+		if (width <= 53 || masked <= (1UL << 53) || cast(ulong) direct == masked) return direct;
+		return floatOf!double(bitsOf(direct) | 1UL);
+	}
+	immutable long signedValue = signedOf(masked, width);
+	immutable double direct = cast(double) signedValue;
+	if (width <= 54) return direct;
+	immutable ulong magnitude = signedValue < 0 ? (0UL - cast(ulong) signedValue) : cast(ulong) signedValue;
+	if (magnitude <= (1UL << 53) || cast(ulong) (signedValue < 0 ? -direct : direct) == magnitude) return direct;
+	return floatOf!double(bitsOf(direct) | 1UL);
+}
+
+// Evaluates 16-bit binary16 or bfloat16 operations in double precision (53 > 2*11 + 2), guaranteeing exact single rounding.
+private Answer floatOperation16(Operation operation, Number numberType, ulong leftBits, ulong rightBits) {
+	immutable double leftValue = decodeFloat64(numberType, leftBits);
+	immutable double rightValue = decodeFloat64(numberType, rightBits);
+	immutable bool nan = leftValue != leftValue || rightValue != rightValue;
+	immutable ulong quietNaN = numberType.bfloat ? 0x7FC0UL : 0x7E00UL;
+	switch (operation) {
+		case Operation.add: return Answer(encodeFloatBits(numberType, leftValue + rightValue));
+		case Operation.subtract: return Answer(encodeFloatBits(numberType, leftValue - rightValue));
+		case Operation.multiply: return Answer(encodeFloatBits(numberType, leftValue * rightValue));
+		case Operation.divide: return Answer(encodeFloatBits(numberType, leftValue / rightValue));
+		case Operation.remainder: return Answer(encodeFloatBits(numberType, leftValue % rightValue));
+		case Operation.negate: return Answer((leftBits ^ 0x8000UL) & 0xFFFFUL);
+		case Operation.max: return Answer(nan ? quietNaN : encodeFloatBits(numberType, leftValue > rightValue ? leftValue : rightValue));
+		case Operation.min: return Answer(nan ? quietNaN : encodeFloatBits(numberType, leftValue < rightValue ? leftValue : rightValue));
+		case Operation.isEqual: return Answer(leftValue == rightValue);
+		case Operation.isNotEqual: return Answer(leftValue != rightValue);
+		case Operation.isLess: return Answer(leftValue < rightValue);
+		case Operation.isLessEqual: return Answer(leftValue <= rightValue);
+		case Operation.isGreater: return Answer(leftValue > rightValue);
+		case Operation.isGreaterEqual: return Answer(leftValue >= rightValue);
+		case Operation.isNegative: return Answer(leftValue < 0.0);
+		case Operation.isPositive: return Answer(leftValue > 0.0);
+		default: return Answer(0, Status.unsupported);
+	}
+}
+
 
 /// `operation` on `a` and `b`, of type `t` (`C-Interpret`); a unary one ignores `b`.
-/// Returns `Status.undefined` where the spec leaves it undefined (`N-Undefined`), and `Status.unsupported` for a float of a width other than 32 or 64 bits, or a bit or logical operation on a float.
+/// Returns `Status.undefined` where the spec leaves it undefined (`N-Undefined`), and `Status.unsupported` for an unsupported float width or a bit or logical operation on a float.
 ///
 /// Params:
 ///   operation = The primitive operation to evaluate.
@@ -188,9 +294,10 @@ private F floatOf(F)(ulong bits) @trusted {
 /// ---
 Answer evaluate(Operation operation, Number numberType, ulong leftBits, ulong rightBits) {
 	if (numberType.float_) {
+		if (!isSupportedFloat(numberType)) return Answer(0, Status.unsupported);
+		if (numberType.width == 16) return floatOperation16(operation, numberType, leftBits, rightBits);
 		if (numberType.width == 32) return floatOperation!float(operation, floatOf!float(leftBits), floatOf!float(rightBits));
-		if (numberType.width == 64) return floatOperation!double(operation, floatOf!double(leftBits), floatOf!double(rightBits));
-		return Answer(0, Status.unsupported);
+		return floatOperation!double(operation, floatOf!double(leftBits), floatOf!double(rightBits));
 	}
 	if (numberType.width == 0 || numberType.width > 64) return Answer(0, Status.unsupported);
 	final switch (operation) {
@@ -207,7 +314,7 @@ Answer evaluate(Operation operation, Number numberType, ulong leftBits, ulong ri
 // --- conversions -------------------------------------------------------------
 
 /// `v` of type `from` as type `to`: an integer sign- or zero-extended, by `from`'s signedness, or truncated to `to`'s width (`N-Convert`); through a float, rounded to nearest or truncated toward zero (`N-FloatConvert`).
-/// Returns `Status.undefined` for a float out of the integer's range or not a number, and `Status.unsupported` for a float of a width other than 32 or 64 bits.
+/// Returns `Status.undefined` for a float out of the integer's range or not a number, and `Status.unsupported` for an unsupported float format.
 ///
 /// Params:
 ///   from = The starting offset or source type.
@@ -223,8 +330,8 @@ Answer evaluate(Operation operation, Number numberType, ulong leftBits, ulong ri
 Answer convert(Number from, Number to, ulong inputBits) {
 	if ((!from.float_ && (from.width == 0 || from.width > 64)) || (!to.float_ && (to.width == 0 || to.width > 64))) return Answer(0, Status.unsupported);
 	if (!from.float_ && !to.float_) return Answer((from.signed ? cast(ulong) signedOf(inputBits, from.width) : inputBits & maskOf(from.width)) & maskOf(to.width));
-	if ((from.float_ && from.width != 32 && from.width != 64) || (to.float_ && to.width != 32 && to.width != 64)) return Answer(0, Status.unsupported);
-	immutable double value = from.float_ ? (from.width == 32 ? floatOf!float(inputBits) : floatOf!double(inputBits)) : 0;
+	if ((from.float_ && !isSupportedFloat(from)) || (to.float_ && !isSupportedFloat(to))) return Answer(0, Status.unsupported);
+	immutable double value = from.float_ ? decodeFloat64(from, inputBits) : 0.0;
 	if (!to.float_) {
 		if (value != value) return Answer(0, Status.undefined);
 		// The range of the integer, as doubles: a value at or past either end does not fit.
@@ -234,19 +341,22 @@ Answer convert(Number from, Number to, ulong inputBits) {
 		return Answer((to.signed ? cast(ulong) cast(long) value : cast(ulong) value) & maskOf(to.width));
 	}
 	if (!from.float_) {
+		if (to.width == 16)
+			return Answer(encodeFloatBits(to, integerToDoubleSticky(from.signed, from.width, inputBits)));
 		if (to.width == 32) {
 			float rounded = from.signed ? cast(float) signedOf(inputBits, from.width) : cast(float) (inputBits & maskOf(from.width));
-			return Answer(*(() @trusted => cast(uint*) &rounded)());
+			return Answer(bitsOf(rounded));
 		}
 		double rounded = from.signed ? cast(double) signedOf(inputBits, from.width) : cast(double) (inputBits & maskOf(from.width));
-		return Answer(*(() @trusted => cast(ulong*) &rounded)());
+		return Answer(bitsOf(rounded));
 	}
-	if (to.width == 32) {
-		float narrowed = cast(float) value;
-		return Answer(*(() @trusted => cast(uint*) &narrowed)());
+	if (from.width == to.width && from.bfloat == to.bfloat)
+		return Answer(inputBits & maskOf(to.width));
+	if (from.width == 32 && to.width == 16) {
+		immutable float source32 = floatOf!float(inputBits);
+		return Answer(to.bfloat ? mizu.instructions.bf16.f32ToBF16(source32) : mizu.instructions.f16.f32ToF16(source32));
 	}
-	double widened = value;
-	return Answer(*(() @trusted => cast(ulong*) &widened)());
+	return Answer(encodeFloatBits(to, value));
 }
 
 
@@ -370,7 +480,24 @@ Answer wouldOverflow(Operation operation, Number numberType, ulong leftBits, ulo
 	assert(evaluate(Operation.isNotEqual, f64, nanBits, nanBits) == Answer(1), "evaluate(Operation.isNotEqual, f64, nanBits, nanBits) == Answ...");
 
 	assert(evaluate(Operation.bitwiseAnd, f64, oneBits, oneBits).status == Status.unsupported, "evaluate(Operation.bitwiseAnd, f64, oneBits, oneBits).status ...");
-	assert(evaluate(Operation.add, Number(16, false, true), 0, 0).status == Status.unsupported, "evaluate(Operation.add, Number(16, false, true), 0, 0).status...");
+	assert(evaluate(Operation.add, Number(8, false, true), 0, 0).status == Status.unsupported, "8-bit float is unsupported");
+	assert(evaluate(Operation.add, Number(32, false, true, true), 0, 0).status == Status.unsupported, "32-bit bfloat is unsupported");
+
+	// f16 (binary16) and bf16 (bfloat16) arithmetic, comparisons, and conversions.
+	immutable f16 = Number(16, false, true, false), bf16 = Number(16, false, true, true);
+	immutable ulong f16One = 0x3C00, f16Half = 0x3800, f16OneHalf = 0x3E00;
+	immutable ulong bf16One = 0x3F80, bf16Half = 0x3F00, bf16OneHalf = 0x3FC0;
+	assert(evaluate(Operation.add, f16, f16One, f16Half) == Answer(f16OneHalf), "f16 1.0 + 0.5 == 1.5");
+	assert(evaluate(Operation.multiply, f16, f16OneHalf, 0x4000) == Answer(0x4200), "f16 1.5 * 2.0 == 3.0");
+	assert(evaluate(Operation.negate, f16, f16OneHalf, 0) == Answer(0xBE00), "f16 -1.5 flips sign bit");
+	assert(evaluate(Operation.isLess, f16, f16Half, f16One) == Answer(1), "f16 0.5 < 1.0");
+	assert(evaluate(Operation.add, bf16, bf16One, bf16Half) == Answer(bf16OneHalf), "bf16 1.0 + 0.5 == 1.5");
+	assert(evaluate(Operation.multiply, bf16, bf16OneHalf, 0x4000) == Answer(0x4040), "bf16 1.5 * 2.0 == 3.0");
+	assert(evaluate(Operation.negate, bf16, bf16OneHalf, 0) == Answer(0xBFC0), "bf16 -1.5 flips sign bit");
+	assert(convert(f16, bf16, f16OneHalf) == Answer(bf16OneHalf), "f16 1.5 converts to bf16 1.5");
+	assert(convert(bf16, f16, bf16OneHalf) == Answer(f16OneHalf), "bf16 1.5 converts to f16 1.5");
+	assert(convert(f16, Number(8, true, false), 0xC200) == Answer(0xFD), "f16 -3.0 converts to i8 -3");
+	assert(convert(Number(8, true, false), bf16, 0xFD) == Answer(0xC040), "i8 -3 converts to bf16 -3.0");
 
 	assert(convert(f64, Number(8, false, false), nanBits).status == Status.undefined, "convert(f64, Number(8, false, false), nanBits).status == Stat...");
 

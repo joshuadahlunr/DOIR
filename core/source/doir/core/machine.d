@@ -27,6 +27,8 @@ private enum string common =
 	"\ti16 : type = compiler.signed_base_type(%16, %16)\n" ~
 	"\ti32 : type = compiler.signed_base_type(%32, %32)\n" ~
 	"\ti64 : type = compiler.signed_base_type(%64, %64)\n" ~
+	"\tf16 : type = compiler.float_base_type(%16, %16)\n" ~
+	"\tbf16 : type = compiler.bfloat_base_type(%16, %16)\n" ~
 	"\tf32 : type = compiler.float_base_type(%32, %32)\n" ~
 	"\tf64 : type = compiler.float_base_type(%64, %64)\n";
 

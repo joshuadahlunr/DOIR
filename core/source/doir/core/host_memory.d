@@ -10,6 +10,7 @@ static import doir.core.evaluation;
 static import doir.core.host;
 static import doir.core.positions;
 static import doir.core.std.memory;
+static import doir.core.std.vector;
 static import doir.core.strings;
 static import doir.core.types;
 static import ecrs.context;
@@ -219,11 +220,22 @@ package(doir.core) extern(C) doir.core.host.HookResult stackLoadHook(void* host,
 	const given = argumentsOf(arguments, count);
 	if (given.length != 1 || given[0].kind != doir.core.components.semantics.ComptimeKind.integer) return doir.core.host.HookResult.pending;
 	immutable destType = destinationType(*evaluation, call);
-	immutable bytes = scalarByteWidth(*evaluation, destType);
-	if (bytes == 0) return doir.core.host.HookResult.pending;
 	auto memory = &memoryOf(*evaluation);
 	const top = doir.core.std.memory.stackTop(*memory);
 	const target = top is null ? null : top + cast(size_t) given[0].bits;
+	doir.core.std.vector.VectorDescriptor vecDesc;
+	if (doir.core.std.vector.describeVector(*evaluation, destType, vecDesc)) {
+		ubyte[doir.core.std.vector.maxVectorBytes] raw;
+		immutable size_t byteLength = cast(size_t) vecDesc.totalBytes;
+		doir.core.std.memory.resetFault(*memory);
+		if (!doir.core.std.memory.checkedLoad(*memory, target, raw.ptr, byteLength)) return reportMemoryFault(*evaluation, site);
+		doir.core.components.semantics.Comptime loadedVec;
+		if (!doir.core.std.vector.writeVectorValue(*evaluation, vecDesc.vectorType, raw[0 .. byteLength], loadedVec))
+			return doir.core.host.HookResult.failed;
+		return answer(result, loadedVec);
+	}
+	immutable bytes = scalarByteWidth(*evaluation, destType);
+	if (bytes == 0) return doir.core.host.HookResult.pending;
 	ulong loaded;
 	loaded = 0;
 	doir.core.std.memory.resetFault(*memory);
@@ -236,11 +248,21 @@ package(doir.core) extern(C) doir.core.host.HookResult stackStoreHook(void* host
 	auto evaluation = &evaluationOf(host);
 	const given = argumentsOf(arguments, count);
 	if (given.length != 2 || given[1].kind != doir.core.components.semantics.ComptimeKind.integer) return doir.core.host.HookResult.pending;
-	immutable bytes = scalarByteWidth(*evaluation, given[0].entity);
-	if (bytes == 0) return doir.core.host.HookResult.pending;
 	auto memory = &memoryOf(*evaluation);
 	ubyte* target = doir.core.std.memory.stackTop(*memory);
 	if (target !is null) target += cast(size_t) given[1].bits;
+	if (given[0].kind == doir.core.components.semantics.ComptimeKind.vector) {
+		doir.core.std.vector.VectorDescriptor vecDesc;
+		if (!doir.core.std.vector.describeVector(*evaluation, given[0].entity, vecDesc)) return doir.core.host.HookResult.pending;
+		ubyte[doir.core.std.vector.maxVectorBytes] raw;
+		immutable size_t byteLength = cast(size_t) vecDesc.totalBytes;
+		if (!doir.core.std.vector.readVectorBytes(*evaluation, given[0], raw[0 .. byteLength])) return doir.core.host.HookResult.pending;
+		doir.core.std.memory.resetFault(*memory);
+		if (!doir.core.std.memory.checkedStore(*memory, target, raw.ptr, byteLength)) return reportMemoryFault(*evaluation, site);
+		return answer(result, given[0]);
+	}
+	immutable bytes = scalarByteWidth(*evaluation, given[0].entity);
+	if (bytes == 0) return doir.core.host.HookResult.pending;
 	doir.core.std.memory.resetFault(*memory);
 	if (!doir.core.std.memory.checkedStoreScalar(*memory, target, bytes, given[0].bits)) return reportMemoryFault(*evaluation, site);
 	return answer(result, given[0]);
@@ -323,9 +345,20 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersLoadHook(void* ho
 	ubyte* address = null;
 	if (!resolveAddress(*evaluation, given[0], address)) return doir.core.host.HookResult.pending;
 	immutable destType = destinationType(*evaluation, call);
+	auto memory = &memoryOf(*evaluation);
+	doir.core.std.vector.VectorDescriptor vecDesc;
+	if (doir.core.std.vector.describeVector(*evaluation, destType, vecDesc)) {
+		ubyte[doir.core.std.vector.maxVectorBytes] raw;
+		immutable size_t byteLength = cast(size_t) vecDesc.totalBytes;
+		doir.core.std.memory.resetFault(*memory);
+		if (!doir.core.std.memory.checkedLoad(*memory, address, raw.ptr, byteLength)) return reportMemoryFault(*evaluation, site);
+		doir.core.components.semantics.Comptime loadedVec;
+		if (!doir.core.std.vector.writeVectorValue(*evaluation, vecDesc.vectorType, raw[0 .. byteLength], loadedVec))
+			return doir.core.host.HookResult.failed;
+		return answer(result, loadedVec);
+	}
 	immutable bytes = scalarByteWidth(*evaluation, destType);
 	if (bytes == 0) return doir.core.host.HookResult.pending;
-	auto memory = &memoryOf(*evaluation);
 	ulong loaded;
 	loaded = 0;
 	doir.core.std.memory.resetFault(*memory);
@@ -340,9 +373,19 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersStoreHook(void* h
 	if (given.length != 2) return doir.core.host.HookResult.pending;
 	ubyte* address = null;
 	if (!resolveAddress(*evaluation, given[0], address)) return doir.core.host.HookResult.pending;
+	auto memory = &memoryOf(*evaluation);
+	if (given[1].kind == doir.core.components.semantics.ComptimeKind.vector) {
+		doir.core.std.vector.VectorDescriptor vecDesc;
+		if (!doir.core.std.vector.describeVector(*evaluation, given[1].entity, vecDesc)) return doir.core.host.HookResult.pending;
+		ubyte[doir.core.std.vector.maxVectorBytes] raw;
+		immutable size_t byteLength = cast(size_t) vecDesc.totalBytes;
+		if (!doir.core.std.vector.readVectorBytes(*evaluation, given[1], raw[0 .. byteLength])) return doir.core.host.HookResult.pending;
+		doir.core.std.memory.resetFault(*memory);
+		if (!doir.core.std.memory.checkedStore(*memory, address, raw.ptr, byteLength)) return reportMemoryFault(*evaluation, site);
+		return answer(result, given[1]);
+	}
 	immutable bytes = scalarByteWidth(*evaluation, given[1].entity);
 	if (bytes == 0) return doir.core.host.HookResult.pending;
-	auto memory = &memoryOf(*evaluation);
 	doir.core.std.memory.resetFault(*memory);
 	if (!doir.core.std.memory.checkedStoreScalar(*memory, address, bytes, given[1].bits)) return reportMemoryFault(*evaluation, site);
 	return answer(result, given[1]);

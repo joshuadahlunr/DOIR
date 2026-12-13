@@ -11,7 +11,7 @@
 module doir.core.std.numbers;
 
 static import core.math;
-public import doir.core.primitives : Answer, convert, evaluate, maskOf, Number, Operation, Status, wouldOverflow;
+public import doir.core.primitives : Answer, convert, decodeFloat64, encodeFloatBits, evaluate, isSupportedFloat, maskOf, Number, Operation, Status, wouldOverflow;
 
 version(unittest) static import fp.algorithms;
 
@@ -54,28 +54,45 @@ bool integerAvailable(ulong width, Signedness signedness) {
 /// Params:
 ///   width = Requested float bit width.
 ///
-/// Returns: True for 32-bit and 64-bit IEEE floats.
+/// Returns: True for 16-bit, 32-bit, and 64-bit IEEE binary floats.
 ///
 /// Examples:
 /// ---
+/// assert(floatAvailable(16));
 /// assert(floatAvailable(32));
 /// assert(floatAvailable(64));
-/// assert(!floatAvailable(16));
+/// assert(!floatAvailable(8));
 /// ---
 bool floatAvailable(ulong width) {
-	return width == 32 || width == 64;
+	return width == 16 || width == 32 || width == 64;
+}
+
+/// Reports whether the native host supports a brain float (`bf16`) of `width` bits (`T-Optional`).
+///
+/// Params:
+///   width = Requested brain float bit width.
+///
+/// Returns: True for 16-bit `bf16`.
+///
+/// Examples:
+/// ---
+/// assert(bfloatAvailable(16));
+/// assert(!bfloatAvailable(32));
+/// ---
+bool bfloatAvailable(ulong width) {
+	return width == 16;
 }
 
 
 // --- floating-point predicates and square root -------------------------------
 
-/// Computes the IEEE 754 square root of `inputBits` at `numberType`'s precision (32 or 64 bits).
+/// Computes the IEEE 754 square root of `inputBits` at `numberType`'s precision (`f16`, `bf16`, `f32`, or `f64`).
 ///
 /// Params:
 ///   numberType = Floating-point number descriptor.
-///   inputBits = Operand IEEE 754 bit pattern.
+///   inputBits = Operand IEEE 754 or `bf16` bit pattern.
 ///
-/// Returns: `Answer` with the IEEE square root bits, or `Status.unsupported` for non-floats or unsupported widths.
+/// Returns: `Answer` with the square root bits, or `Status.unsupported` for non-floats or unsupported widths.
 ///
 /// Examples:
 /// ---
@@ -84,25 +101,26 @@ bool floatAvailable(ulong width) {
 /// assert(squareRoot(Number(32, false, false), 9).status == Status.unsupported);
 /// ---
 Answer squareRoot(Number numberType, ulong inputBits) @trusted {
-	if (!numberType.float_) return Answer(0, Status.unsupported);
+	if (!isSupportedFloat(numberType)) return Answer(0, Status.unsupported);
+	if (numberType.width == 16) {
+		immutable double root = core.math.sqrt(decodeFloat64(numberType, inputBits));
+		return Answer(encodeFloatBits(numberType, root));
+	}
 	if (numberType.width == 32) {
 		immutable float value = floatOf32(inputBits);
 		immutable float root = core.math.sqrt(value);
 		return Answer(bitsOf32(root));
 	}
-	if (numberType.width == 64) {
-		immutable double value = floatOf64(inputBits);
-		immutable double root = core.math.sqrt(value);
-		return Answer(bitsOf64(root));
-	}
-	return Answer(0, Status.unsupported);
+	immutable double value = floatOf64(inputBits);
+	immutable double root = core.math.sqrt(value);
+	return Answer(bitsOf64(root));
 }
 
-/// Reports whether `inputBits` represents positive or negative infinity for IEEE float `numberType`.
+/// Reports whether `inputBits` represents positive or negative infinity for float `numberType` (`f16`, `bf16`, `f32`, or `f64`).
 ///
 /// Params:
 ///   numberType = Floating-point number descriptor.
-///   inputBits = Operand IEEE 754 bit pattern.
+///   inputBits = Operand bit pattern.
 ///
 /// Returns: `Answer(1)` if infinite, `Answer(0)` otherwise, or `Status.unsupported` for non-floats or unsupported widths.
 ///
@@ -114,17 +132,20 @@ Answer squareRoot(Number numberType, ulong inputBits) @trusted {
 /// assert(isInfinite(f32, 0x7FC0_0000UL) == Answer(0));
 /// ---
 Answer isInfinite(Number numberType, ulong inputBits) {
-	if (!numberType.float_) return Answer(0, Status.unsupported);
+	if (!isSupportedFloat(numberType)) return Answer(0, Status.unsupported);
+	if (numberType.width == 16) {
+		immutable uint infinityBits = numberType.bfloat ? 0x7F80u : 0x7C00u;
+		return Answer(((cast(uint) inputBits) & 0x7FFFu) == infinityBits);
+	}
 	if (numberType.width == 32) return Answer(((cast(uint) inputBits) & 0x7FFF_FFFFu) == 0x7F80_0000u);
-	if (numberType.width == 64) return Answer((inputBits & 0x7FFF_FFFF_FFFF_FFFFUL) == 0x7FF0_0000_0000_0000UL);
-	return Answer(0, Status.unsupported);
+	return Answer((inputBits & 0x7FFF_FFFF_FFFF_FFFFUL) == 0x7FF0_0000_0000_0000UL);
 }
 
-/// Reports whether `inputBits` represents any IEEE 754 NaN (quiet or signaling) for float `numberType`.
+/// Reports whether `inputBits` represents any NaN (quiet or signaling) for float `numberType` (`f16`, `bf16`, `f32`, or `f64`).
 ///
 /// Params:
 ///   numberType = Floating-point number descriptor.
-///   inputBits = Operand IEEE 754 bit pattern.
+///   inputBits = Operand bit pattern.
 ///
 /// Returns: `Answer(1)` if NaN, `Answer(0)` otherwise, or `Status.unsupported` for non-floats or unsupported widths.
 ///
@@ -135,10 +156,13 @@ Answer isInfinite(Number numberType, ulong inputBits) {
 /// assert(isNotANumber(f64, 0x7FF0_0000_0000_0000UL) == Answer(0));
 /// ---
 Answer isNotANumber(Number numberType, ulong inputBits) {
-	if (!numberType.float_) return Answer(0, Status.unsupported);
+	if (!isSupportedFloat(numberType)) return Answer(0, Status.unsupported);
+	if (numberType.width == 16) {
+		immutable uint infinityBits = numberType.bfloat ? 0x7F80u : 0x7C00u;
+		return Answer(((cast(uint) inputBits) & 0x7FFFu) > infinityBits);
+	}
 	if (numberType.width == 32) return Answer(((cast(uint) inputBits) & 0x7FFF_FFFFu) > 0x7F80_0000u);
-	if (numberType.width == 64) return Answer((inputBits & 0x7FFF_FFFF_FFFF_FFFFUL) > 0x7FF0_0000_0000_0000UL);
-	return Answer(0, Status.unsupported);
+	return Answer((inputBits & 0x7FFF_FFFF_FFFF_FFFFUL) > 0x7FF0_0000_0000_0000UL);
 }
 
 
@@ -191,9 +215,10 @@ Answer wouldOverflowTruncate(Number from, Number to, ulong inputBits) {
 /// ---
 Answer minValue(Number numberType) {
 	if (numberType.float_) {
+		if (!isSupportedFloat(numberType)) return Answer(0, Status.unsupported);
+		if (numberType.width == 16) return Answer(numberType.bfloat ? 0xFF7FUL : 0xFBFFUL);
 		if (numberType.width == 32) return Answer(0xFF7F_FFFFUL);
-		if (numberType.width == 64) return Answer(0xFFEF_FFFF_FFFF_FFFFUL);
-		return Answer(0, Status.unsupported);
+		return Answer(0xFFEF_FFFF_FFFF_FFFFUL);
 	}
 	if (numberType.width == 0 || numberType.width > 64) return Answer(0, Status.unsupported);
 	if (!numberType.signed) return Answer(0);
@@ -214,16 +239,17 @@ Answer minValue(Number numberType) {
 /// ---
 Answer maxValue(Number numberType) {
 	if (numberType.float_) {
+		if (!isSupportedFloat(numberType)) return Answer(0, Status.unsupported);
+		if (numberType.width == 16) return Answer(numberType.bfloat ? 0x7F7FUL : 0x7BFFUL);
 		if (numberType.width == 32) return Answer(0x7F7F_FFFFUL);
-		if (numberType.width == 64) return Answer(0x7FEF_FFFF_FFFF_FFFFUL);
-		return Answer(0, Status.unsupported);
+		return Answer(0x7FEF_FFFF_FFFF_FFFFUL);
 	}
 	if (numberType.width == 0 || numberType.width > 64) return Answer(0, Status.unsupported);
 	if (!numberType.signed) return Answer(maskOf(numberType.width));
 	return Answer(numberType.width == 1 ? 0UL : (1UL << (numberType.width - 1)) - 1);
 }
 
-/// Returns the canonical quiet NaN bit pattern for IEEE float `numberType` (`meta.numbers.not_a_number`).
+/// Returns the canonical quiet NaN bit pattern for float `numberType` (`meta.numbers.not_a_number`).
 ///
 /// Params:
 ///   numberType = Floating-point number descriptor.
@@ -236,13 +262,13 @@ Answer maxValue(Number numberType) {
 /// assert(notANumber(Number(64, false, true)) == Answer(0x7FF8_0000_0000_0000UL));
 /// ---
 Answer notANumber(Number numberType) {
-	if (!numberType.float_) return Answer(0, Status.unsupported);
+	if (!isSupportedFloat(numberType)) return Answer(0, Status.unsupported);
+	if (numberType.width == 16) return Answer(numberType.bfloat ? 0x7FC0UL : 0x7E00UL);
 	if (numberType.width == 32) return Answer(0x7FC0_0000UL);
-	if (numberType.width == 64) return Answer(0x7FF8_0000_0000_0000UL);
-	return Answer(0, Status.unsupported);
+	return Answer(0x7FF8_0000_0000_0000UL);
 }
 
-/// Returns the positive infinity bit pattern for IEEE float `numberType` (`meta.numbers.infinity`).
+/// Returns the positive infinity bit pattern for float `numberType` (`meta.numbers.infinity`).
 ///
 /// Params:
 ///   numberType = Floating-point number descriptor.
@@ -255,10 +281,10 @@ Answer notANumber(Number numberType) {
 /// assert(infinity(Number(64, false, true)) == Answer(0x7FF0_0000_0000_0000UL));
 /// ---
 Answer infinity(Number numberType) {
-	if (!numberType.float_) return Answer(0, Status.unsupported);
+	if (!isSupportedFloat(numberType)) return Answer(0, Status.unsupported);
+	if (numberType.width == 16) return Answer(numberType.bfloat ? 0x7F80UL : 0x7C00UL);
 	if (numberType.width == 32) return Answer(0x7F80_0000UL);
-	if (numberType.width == 64) return Answer(0x7FF0_0000_0000_0000UL);
-	return Answer(0, Status.unsupported);
+	return Answer(0x7FF0_0000_0000_0000UL);
 }
 
 /// Returns how many value bits `numberType` has excluding any sign bit (`meta.numbers.bits_excluding_sign`).
@@ -276,7 +302,7 @@ Answer infinity(Number numberType) {
 /// ---
 Answer bitsExcludingSign(Number numberType) {
 	if (numberType.float_) {
-		if (numberType.width == 32 || numberType.width == 64) return Answer(numberType.width - 1);
+		if (isSupportedFloat(numberType)) return Answer(numberType.width - 1);
 		return Answer(0, Status.unsupported);
 	}
 	if (numberType.width == 0 || numberType.width > 64) return Answer(0, Status.unsupported);
@@ -417,8 +443,8 @@ extern(C) ubyte doirCoreWouldOverflowTruncate(ulong fromWidth, ubyte fromSigned,
 /// ---
 extern(C) ubyte doirCoreConvert(ulong fromWidth, ubyte fromFlags, ulong toWidth, ubyte toFlags, ulong inputBits, ulong* output) @trusted {
 	if (output is null) return Status.unsupported;
-	immutable from = Number(fromWidth, (fromFlags & 1) != 0, (fromFlags & 2) != 0);
-	immutable to = Number(toWidth, (toFlags & 1) != 0, (toFlags & 2) != 0);
+	immutable from = Number(fromWidth, (fromFlags & 1) != 0, (fromFlags & 2) != 0, (fromFlags & 4) != 0);
+	immutable to = Number(toWidth, (toFlags & 1) != 0, (toFlags & 2) != 0, (toFlags & 4) != 0);
 	immutable answer = convert(from, to, inputBits);
 	*output = answer.bits;
 	return cast(ubyte) answer.status;
@@ -456,6 +482,8 @@ private double floatOf64(ulong bits) @trusted {
 // --- tests -------------------------------------------------------------------
 
 @system unittest {
+	immutable f16 = Number(16, false, true, false);
+	immutable bf16 = Number(16, false, true, true);
 	immutable f32 = Number(32, false, true);
 	immutable f64 = Number(64, false, true);
 
@@ -463,11 +491,16 @@ private double floatOf64(ulong bits) @trusted {
 	assert(integerAvailable(64, Signedness.signed), "64-bit signed integer is available");
 	assert(!integerAvailable(0, Signedness.unsigned), "0-bit integer is unavailable");
 	assert(!integerAvailable(65, Signedness.signed), "65-bit integer is unavailable");
+	assert(floatAvailable(16), "16-bit binary16 float is available");
 	assert(floatAvailable(32), "32-bit float is available");
 	assert(floatAvailable(64), "64-bit float is available");
-	assert(!floatAvailable(16), "16-bit float is unavailable");
+	assert(!floatAvailable(8), "8-bit float is unavailable");
+	assert(bfloatAvailable(16), "16-bit bfloat is available");
+	assert(!bfloatAvailable(32), "32-bit bfloat is unavailable");
 
-	// Square root, NaN, infinity, and remainder checks on f32 and f64.
+	// Square root, NaN, infinity, and remainder checks on f16, bf16, f32, and f64.
+	assert(squareRoot(f16, 0x4880UL) == Answer(0x4200UL), "f16 sqrt(9.0) == 3.0");
+	assert(squareRoot(bf16, 0x4110UL) == Answer(0x4040UL), "bf16 sqrt(9.0) == 3.0");
 	assert(squareRoot(f32, 0x4110_0000UL) == Answer(0x4040_0000UL), "sqrt(9.0f) == 3.0f");
 	assert(squareRoot(f64, 0x4022_0000_0000_0000UL) == Answer(0x4008_0000_0000_0000UL), "sqrt(9.0) == 3.0");
 	assert(isNotANumber(f32, squareRoot(f32, 0xBF80_0000UL).bits) == Answer(1), "sqrt(-1.0f) is NaN");
@@ -475,7 +508,18 @@ private double floatOf64(ulong bits) @trusted {
 	assert(squareRoot(f32, 0x7F80_0000UL) == Answer(0x7F80_0000UL), "sqrt(+inf f32) == +inf");
 	assert(squareRoot(f64, 0x8000_0000_0000_0000UL) == Answer(0x8000_0000_0000_0000UL), "sqrt(-0.0) == -0.0");
 	assert(squareRoot(Number(32, false, false), 4).status == Status.unsupported, "integer squareRoot is unsupported");
-	assert(squareRoot(Number(16, false, true), 0).status == Status.unsupported, "f16 squareRoot is unsupported");
+	assert(squareRoot(Number(8, false, true), 0).status == Status.unsupported, "8-bit float squareRoot is unsupported");
+
+	assert(isInfinite(f16, infinity(f16).bits) == Answer(1), "+inf f16 is infinite");
+	assert(isInfinite(bf16, infinity(bf16).bits) == Answer(1), "+inf bf16 is infinite");
+	assert(isNotANumber(f16, notANumber(f16).bits) == Answer(1), "canonical f16 NaN is NaN");
+	assert(isNotANumber(bf16, notANumber(bf16).bits) == Answer(1), "canonical bf16 NaN is NaN");
+	assert(minValue(f16) == Answer(0xFBFFUL), "f16 min_value is -65504");
+	assert(maxValue(f16) == Answer(0x7BFFUL), "f16 max_value is 65504");
+	assert(minValue(bf16) == Answer(0xFF7FUL), "bf16 min_value is -max");
+	assert(maxValue(bf16) == Answer(0x7F7FUL), "bf16 max_value is max");
+	assert(bitsExcludingSign(f16) == Answer(15), "f16 has 15 bits excluding sign");
+	assert(bitsExcludingSign(bf16) == Answer(15), "bf16 has 15 bits excluding sign");
 
 	assert(isInfinite(f32, infinity(f32).bits) == Answer(1), "+inf f32 is infinite");
 	assert(isInfinite(f32, infinity(f32).bits | 0x8000_0000UL) == Answer(1), "-inf f32 is infinite");

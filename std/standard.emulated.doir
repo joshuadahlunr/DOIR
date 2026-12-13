@@ -5,14 +5,14 @@
 //
 // Bodies reach one another only through the `std` prototypes, so a backend's replacement serves them too.
 // They form no cycle: every chain of calls ends at a primitive, so a backend that supplies only the primitives still binds every name.
-// `reference/machine.doir` lists those primitives, and every body here is written over them.
+// `reference/architecture.doir` and `reference/abi.doir` list those primitives, and every body here is written over them.
 //
 // Comptime never runs these bodies: the host runs a prototype with the semantics the specification gives it (rule C-Interpret), so emulation changes only emitted code.
 // Every constant a body hands a prototype is converted to runtime first (rule WF-ToRuntime), and every `std.if` on a type's shape or on a comptime parameter folds (rule C-Splice).
 //
 // The operations over both kinds have a body per kind, in `integer` and `float` (rule N-Kind), so a backend with integer instructions and no float unit gets every float operation in software.
 // The software floats work on the float's bits as an unsigned integer as wide, so a machine with a float type also needs that integer, or defines the float operations itself.
-// They are binary32 and binary64, rounding to nearest, ties to even (rule N-Float); `tests/software_float.py` models each step for step and checks it against IEEE 754, since nothing runs them yet.
+// They support `f16` (binary16), `bf16` (bfloat16), `f32` (binary32) and `f64` (binary64), rounding to nearest, ties to even (rules N-Float, N-FloatConvert).
 // Their exponents are biased fields held in that integer and read as two's complement, so one below 1 marks a subnormal result, or one that rounds to zero.
 emulated : namespace = {
 	binary_t : type = (T: deduced type, a: T, b: T) -> T
@@ -59,8 +59,8 @@ emulated : namespace = {
 		available : std.u1 = std.numbers.integer_available(bits, signed)
 		message : std.c_string = "emulating this operation needs an unsigned integer as wide as its operands; define the operation in the backend instead (I-Extern)"
 		_ : void = std.diagnostics.assert(available, message)
-		bits_host : compiler.pointer_sized = std.numbers.widen(bits)
-		alignment_host : compiler.pointer_sized = std.numbers.widen(alignment)
+		bits_host : compiler.pointer_sized = resize(bits)
+		alignment_host : compiler.pointer_sized = resize(alignment)
 		out : type = compiler.base_type(bits_host, alignment_host)
 		_ : _ = std.return(out)
 	}
@@ -169,7 +169,7 @@ emulated : namespace = {
 		one : T = 1
 		one_runtime : T = std.comptime_to_runtime(one)
 		width_bits : std.pointer_sized = std.types.size_bits(T)
-		width : T = std.numbers.truncate(width_bits)
+		width : T = resize(width_bits)
 		width_runtime : T = std.comptime_to_runtime(width)
 		kept : T = std.subtract(width_runtime, b)
 		first_source : T = std.shift_left(one_runtime, b)
@@ -241,7 +241,7 @@ emulated : namespace = {
 		bits : std.pointer_sized = std.types.size_bits(U)
 		one_bit : std.pointer_sized = 1
 		top : std.pointer_sized = std.subtract(bits, one_bit)
-		top_index : U = std.numbers.truncate(top)
+		top_index : U = resize(top)
 		unit : U = 1
 		top_bit : U = std.shift_left(unit, top_index)
 		top_bit_runtime : U = std.comptime_to_runtime(top_bit)
@@ -514,33 +514,52 @@ emulated : namespace = {
 		_ : _ = std.functions.set_symbol_name(is_positive, is_positive_symbol)
 	}
 
-	// The width of the exponent field of a float as wide as `U`; only the two widths a machine can provide have one (rule T-Optional).
-	format_width_t : type = (U: type) -> std.pointer_sized
+	// The width of the exponent field of float type `F`: `f16` (5), `bf16` (8), `f32` (8), or `f64` (11) (rules N-Float, S-Numeric, T-Optional).
+	format_width_t : type = (F: type) -> std.pointer_sized
 	_ : type = std.types.always_comptime(format_width_t)
 	exponent_width : format_width_t = {
-		bits : std.pointer_sized = std.types.size_bits(U)
+		bits : std.pointer_sized = std.types.size_bits(F)
+		is_bf : std.u1 = std.numbers.is_bfloat(F)
+		not_bf : std.u1 = std.logical_not(is_bf)
+		sixteen : std.pointer_sized = 16
 		thirty_two : std.pointer_sized = 32
 		sixty_four : std.pointer_sized = 64
-		is_single : std.u1 = std.is_equal(bits, thirty_two)
-		is_double : std.u1 = std.is_equal(bits, sixty_four)
-		known : std.u1 = std.logical_or(is_single, is_double)
-		message : std.c_string = "a software float is binary32 or binary64, the float types a machine can provide (N-Float, T-Optional)"
+		is_16 : std.u1 = std.is_equal(bits, sixteen)
+		is_half : std.u1 = std.logical_and(is_16, not_bf)
+		is_bf16 : std.u1 = std.logical_and(is_16, is_bf)
+		is_32 : std.u1 = std.is_equal(bits, thirty_two)
+		is_single : std.u1 = std.logical_and(is_32, not_bf)
+		is_64 : std.u1 = std.is_equal(bits, sixty_four)
+		is_double : std.u1 = std.logical_and(is_64, not_bf)
+		half_or_bf : std.u1 = std.logical_or(is_half, is_bf16)
+		single_or_double : std.u1 = std.logical_or(is_single, is_double)
+		known : std.u1 = std.logical_or(half_or_bf, single_or_double)
+		message : std.c_string = "a software float is f16, bf16, f32 or f64 (N-Float, T-Optional)"
 		_ : void = std.diagnostics.assert(known, message)
-		single : block = {
-			eight : std.pointer_sized = 8
-			_ : _ = std.block_result(eight)
+		half_exp : block = {
+			five : std.pointer_sized = 5
+			_ : _ = std.block_result(five)
 		}
-		double : block = {
-			eleven : std.pointer_sized = 11
-			_ : _ = std.block_result(eleven)
+		wider_exp : block = {
+			is_eight : std.u1 = std.logical_or(is_bf16, is_single)
+			eight_exp : block = {
+				eight : std.pointer_sized = 8
+				_ : _ = std.block_result(eight)
+			}
+			eleven_exp : block = {
+				eleven : std.pointer_sized = 11
+				_ : _ = std.block_result(eleven)
+			}
+			w : std.pointer_sized = std.if(is_eight, eight_exp, eleven_exp)
+			_ : _ = std.block_result(w)
 		}
-		out : std.pointer_sized = std.if(is_single, single, double)
+		out : std.pointer_sized = std.if(is_half, half_exp, wider_exp)
 		_ : _ = std.return(out)
 	}
 
 	fraction_width : format_width_t = {
-		bits : std.pointer_sized = std.types.size_bits(U)
-		exponent : std.pointer_sized = exponent_width(U)
+		bits : std.pointer_sized = std.types.size_bits(F)
+		exponent : std.pointer_sized = exponent_width(F)
 		one : std.pointer_sized = 1
 		above_fraction : std.pointer_sized = std.add(exponent, one)
 		out : std.pointer_sized = std.subtract(bits, above_fraction)
@@ -549,14 +568,14 @@ emulated : namespace = {
 
 	// The bits below the rounding point while an operation runs: a working significand has its top bit at `width - 2`, one below where a carry lands.
 	guard_width : format_width_t = {
-		exponent : std.pointer_sized = exponent_width(U)
+		exponent : std.pointer_sized = exponent_width(F)
 		one : std.pointer_sized = 1
 		out : std.pointer_sized = std.subtract(exponent, one)
 		_ : _ = std.return(out)
 	}
 
 	bias_of : format_width_t = {
-		exponent : std.pointer_sized = exponent_width(U)
+		exponent : std.pointer_sized = exponent_width(F)
 		one : std.pointer_sized = 1
 		top : std.pointer_sized = std.subtract(exponent, one)
 		power : std.pointer_sized = std.shift_left(one, top)
@@ -584,10 +603,10 @@ emulated : namespace = {
 		_ : _ = std.return(out)
 	}
 
-	// Constants of the format as wide as `U`, as bits of `U`.
-	format_bits_t : type = (U: type) -> U
-	_ : type = std.types.always_comptime(format_bits_t)
-	top_index : format_bits_t = {
+	// Width-only integer bit constants for unsigned twin `U`.
+	width_bits_t : type = (U: type) -> U
+	_ : type = std.types.always_comptime(width_bits_t)
+	top_index : width_bits_t = {
 		bits : std.pointer_sized = std.types.size_bits(U)
 		one : std.pointer_sized = 1
 		top : std.pointer_sized = std.subtract(bits, one)
@@ -596,35 +615,39 @@ emulated : namespace = {
 	}
 
 	// The sign bit of a float, and the top bit of an integer.
-	top_bit : format_bits_t = {
+	top_bit : width_bits_t = {
 		index : U = top_index(U)
 		unit : U = 1
 		out : U = std.shift_left(unit, index)
 		_ : _ = std.return(out)
 	}
 
+	// Format-specific constants for float type `F` represented in unsigned twin `U`.
+	format_bits_t : type = (F: type, U: type) -> U
+	_ : type = std.types.always_comptime(format_bits_t)
+
 	fraction_index : format_bits_t = {
-		fraction : std.pointer_sized = fraction_width(U)
+		fraction : std.pointer_sized = fraction_width(F)
 		out : U = resize(fraction)
 		_ : _ = std.return(out)
 	}
 
 	guard_index : format_bits_t = {
-		guard : std.pointer_sized = guard_width(U)
+		guard : std.pointer_sized = guard_width(F)
 		out : U = resize(guard)
 		_ : _ = std.return(out)
 	}
 
 	// The bit just above the fraction, which a normal float's significand has and its bits leave out.
 	implicit_bit : format_bits_t = {
-		index : U = fraction_index(U)
+		index : U = fraction_index(F, U)
 		unit : U = 1
 		out : U = std.shift_left(unit, index)
 		_ : _ = std.return(out)
 	}
 
 	fraction_mask : format_bits_t = {
-		implicit : U = implicit_bit(U)
+		implicit : U = implicit_bit(F, U)
 		one : U = 1
 		out : U = std.subtract(implicit, one)
 		_ : _ = std.return(out)
@@ -633,14 +656,14 @@ emulated : namespace = {
 	// Every exponent bit set, which is also the bits of positive infinity.
 	exponent_mask : format_bits_t = {
 		sign : U = top_bit(U)
-		implicit : U = implicit_bit(U)
+		implicit : U = implicit_bit(F, U)
 		out : U = std.subtract(sign, implicit)
 		_ : _ = std.return(out)
 	}
 
 	// The top fraction bit, which marks a NaN quiet.
 	quiet_bit : format_bits_t = {
-		implicit : U = implicit_bit(U)
+		implicit : U = implicit_bit(F, U)
 		one : U = 1
 		out : U = std.shift_right(implicit, one)
 		_ : _ = std.return(out)
@@ -648,15 +671,15 @@ emulated : namespace = {
 
 	// The NaN an invalid operation gives; N-Float fixes no payload, so any NaN would do.
 	default_nan : format_bits_t = {
-		exponent : U = exponent_mask(U)
-		quiet : U = quiet_bit(U)
+		exponent : U = exponent_mask(F, U)
+		quiet : U = quiet_bit(F, U)
 		out : U = std.bitwise_or(exponent, quiet)
 		_ : _ = std.return(out)
 	}
 
 	// The weight of half a unit in the last place, among the guard bits of a working significand.
 	round_half : format_bits_t = {
-		guard : std.pointer_sized = guard_width(U)
+		guard : std.pointer_sized = guard_width(F)
 		one : std.pointer_sized = 1
 		below : std.pointer_sized = std.subtract(guard, one)
 		index : U = resize(below)
@@ -666,7 +689,7 @@ emulated : namespace = {
 	}
 
 	bias_bits : format_bits_t = {
-		bias : std.pointer_sized = bias_of(U)
+		bias : std.pointer_sized = bias_of(F)
 		out : U = resize(bias)
 		_ : _ = std.return(out)
 	}
@@ -737,19 +760,19 @@ emulated : namespace = {
 		_ : _ = std.return(out)
 	}
 
-	pack_t : type = (U: deduced type, sign: U, d: U, sig: U) -> U
+	pack_t : type = (U: deduced type, F: type, sign: U, d: U, sig: U) -> U
 
 	// Rounds away the guard bits of `sig`, to nearest, ties to even, and adds in the sign and the field `d`: a carry out of the significand raises the field, as it should.
 	pack_rounded : pack_t = {
-		half : U = round_half(U)
+		half : U = round_half(F, U)
 		half_runtime : U = std.comptime_to_runtime(half)
 		low : U = std.add(half, half)
 		one : U = 1
 		low_mask : U = std.subtract(low, one)
 		low_mask_runtime : U = std.comptime_to_runtime(low_mask)
-		guard : U = guard_index(U)
+		guard : U = guard_index(F, U)
 		guard_runtime : U = std.comptime_to_runtime(guard)
-		fraction : U = fraction_index(U)
+		fraction : U = fraction_index(F, U)
 		fraction_runtime : U = std.comptime_to_runtime(fraction)
 		top : U = top_index(U)
 		top_runtime : U = std.comptime_to_runtime(top)
@@ -778,18 +801,18 @@ emulated : namespace = {
 		subnormal : block = {
 			distance : U = std.subtract(zero_runtime, d)
 			shifted : U = shift_right_sticky(sig, distance)
-			packed : U = pack_rounded(sign, zero_runtime, shifted)
+			packed : U = pack_rounded(F, sign, zero_runtime, shifted)
 			_ : _ = std.block_result(packed)
 		}
 		normal : block = {
-			exponent : std.pointer_sized = exponent_width(U)
+			exponent : std.pointer_sized = exponent_width(F)
 			unit : std.pointer_sized = 1
 			fields : std.pointer_sized = std.shift_left(unit, exponent)
 			three : std.pointer_sized = 3
 			largest : std.pointer_sized = std.subtract(fields, three)
 			edge : U = resize(largest)
 			edge_runtime : U = std.comptime_to_runtime(edge)
-			half : U = round_half(U)
+			half : U = round_half(F, U)
 			half_runtime : U = std.comptime_to_runtime(half)
 			beyond : std.u1 = std.is_less(edge_runtime, d)
 			at_edge : std.u1 = std.is_equal(d, edge_runtime)
@@ -800,14 +823,14 @@ emulated : namespace = {
 			infinite : block = {
 				index : U = top_index(U)
 				index_runtime : U = std.comptime_to_runtime(index)
-				infinity : U = exponent_mask(U)
+				infinity : U = exponent_mask(F, U)
 				infinity_runtime : U = std.comptime_to_runtime(infinity)
 				sign_part : U = std.shift_left(sign, index_runtime)
 				signed_infinity : U = std.bitwise_or(sign_part, infinity_runtime)
 				_ : _ = std.block_result(signed_infinity)
 			}
 			finite : block = {
-				packed : U = pack_rounded(sign, d, sig)
+				packed : U = pack_rounded(F, sign, d, sig)
 				_ : _ = std.block_result(packed)
 			}
 			answer : U = std.if(overflows, infinite, finite)
@@ -828,14 +851,14 @@ emulated : namespace = {
 		lower : block = {
 			raised : U = std.add(d, one_runtime)
 			halved : U = shift_right_sticky(sig, one_runtime)
-			packed : U = round_pack(sign, raised, halved)
+			packed : U = round_pack(F, sign, raised, halved)
 			_ : _ = std.block_result(packed)
 		}
 		raise : block = {
 			distance : U = std.subtract(zeros, one_runtime)
 			lowered : U = std.subtract(d, distance)
 			moved : U = std.shift_left(sig, distance)
-			packed : U = round_pack(sign, lowered, moved)
+			packed : U = round_pack(F, sign, lowered, moved)
 			_ : _ = std.block_result(packed)
 		}
 		out : U = std.if(carried, lower, raise)
@@ -871,11 +894,13 @@ emulated : namespace = {
 		_ : _ = std.return(out)
 	}
 
+	fmt_unary_t : type = (U: deduced type, F: type, x: U) -> U
+
 	// The biased exponent field of `x`.
-	field_of : bits_unary_t = {
-		exponent : U = exponent_mask(U)
+	field_of : fmt_unary_t = {
+		exponent : U = exponent_mask(F, U)
 		exponent_runtime : U = std.comptime_to_runtime(exponent)
-		fraction : U = fraction_index(U)
+		fraction : U = fraction_index(F, U)
 		fraction_runtime : U = std.comptime_to_runtime(fraction)
 		masked : U = std.bitwise_and(x, exponent_runtime)
 		out : U = std.shift_right(masked, fraction_runtime)
@@ -883,10 +908,10 @@ emulated : namespace = {
 	}
 
 	// The field that scales `x`'s significand: a subnormal's field is 0, but it scales like 1.
-	field_or_one : bits_unary_t = {
+	field_or_one : fmt_unary_t = {
 		zero : U = 0
 		zero_runtime : U = std.comptime_to_runtime(zero)
-		field : U = field_of(x)
+		field : U = field_of(F, x)
 		subnormal : std.u1 = std.is_equal(field, zero_runtime)
 		bump : U = std.numbers.widen(subnormal)
 		out : U = std.add(field, bump)
@@ -894,15 +919,15 @@ emulated : namespace = {
 	}
 
 	// The fraction of `x` with the implicit bit when `x` is normal, its place unmoved.
-	raw_significand : bits_unary_t = {
+	raw_significand : fmt_unary_t = {
 		zero : U = 0
 		zero_runtime : U = std.comptime_to_runtime(zero)
-		fraction : U = fraction_mask(U)
+		fraction : U = fraction_mask(F, U)
 		fraction_runtime : U = std.comptime_to_runtime(fraction)
-		index : U = fraction_index(U)
+		index : U = fraction_index(F, U)
 		index_runtime : U = std.comptime_to_runtime(index)
 		fraction_bits : U = std.bitwise_and(x, fraction_runtime)
-		field : U = field_of(x)
+		field : U = field_of(F, x)
 		normal : std.u1 = std.is_not_equal(field, zero_runtime)
 		normal_wide : U = std.numbers.widen(normal)
 		implicit : U = std.shift_left(normal_wide, index_runtime)
@@ -911,24 +936,24 @@ emulated : namespace = {
 	}
 
 	// `raw_significand` raised by the guard bits, so its top bit is at `width - 2` when `x` is normal: the form `round_pack` takes.
-	aligned_significand : bits_unary_t = {
-		guard : U = guard_index(U)
+	aligned_significand : fmt_unary_t = {
+		guard : U = guard_index(F, U)
 		guard_runtime : U = std.comptime_to_runtime(guard)
-		raw : U = raw_significand(x)
+		raw : U = raw_significand(F, x)
 		out : U = std.shift_left(raw, guard_runtime)
 		_ : _ = std.return(out)
 	}
 
 	// How far a subnormal `x`'s fraction moves up to reach the implicit bit, or 0 for a normal `x`; `x` is finite and not 0.
-	subnormal_shift : bits_unary_t = {
+	subnormal_shift : fmt_unary_t = {
 		zero : U = 0
 		zero_runtime : U = std.comptime_to_runtime(zero)
-		field : U = field_of(x)
+		field : U = field_of(F, x)
 		subnormal : std.u1 = std.is_equal(field, zero_runtime)
 		moved : block = {
-			fraction : U = fraction_mask(U)
+			fraction : U = fraction_mask(F, U)
 			fraction_runtime : U = std.comptime_to_runtime(fraction)
-			exponent_bits : std.pointer_sized = exponent_width(U)
+			exponent_bits : std.pointer_sized = exponent_width(F)
 			exponent : U = resize(exponent_bits)
 			exponent_runtime : U = std.comptime_to_runtime(exponent)
 			fraction_bits : U = std.bitwise_and(x, fraction_runtime)
@@ -942,24 +967,24 @@ emulated : namespace = {
 	}
 
 	// The significand of the finite nonzero `x` with its top bit at the implicit bit, a subnormal's moved up.
-	significand : bits_unary_t = {
-		raw : U = raw_significand(x)
-		distance : U = subnormal_shift(x)
+	significand : fmt_unary_t = {
+		raw : U = raw_significand(F, x)
+		distance : U = subnormal_shift(F, x)
 		out : U = std.shift_left(raw, distance)
 		_ : _ = std.return(out)
 	}
 
 	// The biased exponent `significand` is scaled by, below 1 for a subnormal.
-	exponent_of : bits_unary_t = {
-		scale : U = field_or_one(x)
-		distance : U = subnormal_shift(x)
+	exponent_of : fmt_unary_t = {
+		scale : U = field_or_one(F, x)
+		distance : U = subnormal_shift(F, x)
 		out : U = std.subtract(scale, distance)
 		_ : _ = std.return(out)
 	}
 
 	// An exponent of all ones and a fraction that is not 0.
-	is_nan_bits : (U: deduced type, x: U) -> std.u1 = {
-		infinity : U = exponent_mask(U)
+	is_nan_bits : (U: deduced type, F: type, x: U) -> std.u1 = {
+		infinity : U = exponent_mask(F, U)
 		infinity_runtime : U = std.comptime_to_runtime(infinity)
 		size : U = magnitude(x)
 		out : std.u1 = std.is_less(infinity_runtime, size)
@@ -967,19 +992,20 @@ emulated : namespace = {
 	}
 
 	bits_binary_t : type = (U: deduced type, a: U, b: U) -> U
+	fmt_binary_t : type = (U: deduced type, F: type, a: U, b: U) -> U
 
 	// The first NaN operand, made quiet, as IEEE 754 recommends.
-	propagate_nan : bits_binary_t = {
-		quiet : U = quiet_bit(U)
+	propagate_nan : fmt_binary_t = {
+		quiet : U = quiet_bit(F, U)
 		quiet_runtime : U = std.comptime_to_runtime(quiet)
-		a_nan : std.u1 = is_nan_bits(a)
+		a_nan : std.u1 = is_nan_bits(F, a)
 		first : U = select(a_nan, a, b)
 		out : U = std.bitwise_or(first, quiet_runtime)
 		_ : _ = std.return(out)
 	}
 
 	// The sum of two finite floats: the smaller magnitude's significand is lined up under the larger's, keeping what it loses as a sticky bit, then added or subtracted.
-	add_finite : bits_binary_t = {
+	add_finite : fmt_binary_t = {
 		zero : U = 0
 		zero_runtime : U = std.comptime_to_runtime(zero)
 		one : U = 1
@@ -995,10 +1021,10 @@ emulated : namespace = {
 		a_sign : U = sign_of(a)
 		b_sign : U = sign_of(b)
 		same_sign : std.u1 = std.is_equal(a_sign, b_sign)
-		big_sig : U = aligned_significand(big)
-		small_unaligned : U = aligned_significand(small)
-		big_scale : U = field_or_one(big)
-		small_scale : U = field_or_one(small)
+		big_sig : U = aligned_significand(F, big)
+		small_unaligned : U = aligned_significand(F, small)
+		big_scale : U = field_or_one(F, big)
+		small_scale : U = field_or_one(F, small)
 		distance : U = std.subtract(big_scale, small_scale)
 		small_sig : U = shift_right_sticky(small_unaligned, distance)
 		sum : U = std.add(big_sig, small_sig)
@@ -1013,17 +1039,17 @@ emulated : namespace = {
 		}
 		rounded : block = {
 			d : U = std.subtract(big_scale, one_runtime)
-			packed : U = normalize_round_pack(big_sign, d, sig)
+			packed : U = normalize_round_pack(F, big_sign, d, sig)
 			_ : _ = std.block_result(packed)
 		}
 		out : U = std.if(cancelled, zero_result, rounded)
 		_ : _ = std.return(out)
 	}
 
-	add_bits : bits_binary_t = {
-		infinity : U = exponent_mask(U)
+	add_bits : fmt_binary_t = {
+		infinity : U = exponent_mask(F, U)
 		infinity_runtime : U = std.comptime_to_runtime(infinity)
-		nan : U = default_nan(U)
+		nan : U = default_nan(F, U)
 		nan_runtime : U = std.comptime_to_runtime(nan)
 		a_size : U = magnitude(a)
 		b_size : U = magnitude(b)
@@ -1038,14 +1064,14 @@ emulated : namespace = {
 		b_sign : U = sign_of(b)
 		opposite : std.u1 = std.is_not_equal(a_sign, b_sign)
 		cancel : std.u1 = std.logical_and(both_infinite, opposite)
-		nan_result : U = propagate_nan(a, b)
+		nan_result : U = propagate_nan(F, a, b)
 		infinite_result : U = select(a_infinite, a, b)
 		cancel_result : U = select(cancel, nan_runtime, infinite_result)
 		special_result : U = select(either_nan, nan_result, cancel_result)
 		special : std.u1 = std.logical_or(either_nan, either_infinite)
 		on_special : block = { _ : _ = std.block_result(special_result) ; }
 		on_finite : block = {
-			sum : U = add_finite(a, b)
+			sum : U = add_finite(F, a, b)
 			_ : _ = std.block_result(sum)
 		}
 		out : U = std.if(special, on_special, on_finite)
@@ -1093,36 +1119,36 @@ emulated : namespace = {
 		_ : _ = std.return(out)
 	}
 
-	signed_binary_t : type = (U: deduced type, a: U, b: U, sign: U) -> U
+	signed_binary_t : type = (U: deduced type, F: type, a: U, b: U, sign: U) -> U
 
 	// The product of two finite nonzero floats, `sign` already chosen: significands normalized so the product loses nothing it needs to the low half.
 	multiply_finite : signed_binary_t = {
-		guard : U = guard_index(U)
+		guard : U = guard_index(F, U)
 		guard_runtime : U = std.comptime_to_runtime(guard)
 		one : U = 1
 		one_runtime : U = std.comptime_to_runtime(one)
-		bias : U = bias_bits(U)
+		bias : U = bias_bits(F, U)
 		bias_runtime : U = std.comptime_to_runtime(bias)
-		a_normalized : U = significand(a)
-		b_normalized : U = significand(b)
+		a_normalized : U = significand(F, a)
+		b_normalized : U = significand(F, b)
 		a_sig : U = std.shift_left(a_normalized, guard_runtime)
 		b_up : U = std.shift_left(b_normalized, guard_runtime)
 		b_sig : U = std.shift_left(b_up, one_runtime)
-		a_exponent : U = exponent_of(a)
-		b_exponent : U = exponent_of(b)
+		a_exponent : U = exponent_of(F, a)
+		b_exponent : U = exponent_of(F, b)
 		total : U = std.add(a_exponent, b_exponent)
 		d : U = std.subtract(total, bias_runtime)
 		high : U = multiply_high(a_sig, b_sig)
-		out : U = normalize_round_pack(sign, d, high)
+		out : U = normalize_round_pack(F, sign, d, high)
 		_ : _ = std.return(out)
 	}
 
-	multiply_bits : bits_binary_t = {
+	multiply_bits : fmt_binary_t = {
 		zero : U = 0
 		zero_runtime : U = std.comptime_to_runtime(zero)
-		infinity : U = exponent_mask(U)
+		infinity : U = exponent_mask(F, U)
 		infinity_runtime : U = std.comptime_to_runtime(infinity)
-		nan : U = default_nan(U)
+		nan : U = default_nan(F, U)
 		nan_runtime : U = std.comptime_to_runtime(nan)
 		top : U = top_index(U)
 		top_runtime : U = std.comptime_to_runtime(top)
@@ -1142,7 +1168,7 @@ emulated : namespace = {
 		b_zero : std.u1 = std.is_equal(b_size, zero_runtime)
 		either_zero : std.u1 = std.logical_or(a_zero, b_zero)
 		invalid : std.u1 = std.logical_and(either_infinite, either_zero)
-		nan_result : U = propagate_nan(a, b)
+		nan_result : U = propagate_nan(F, a, b)
 		infinite_result : U = select(invalid, nan_runtime, signed_infinity)
 		extreme_result : U = select(either_infinite, infinite_result, signed_zero)
 		special_result : U = select(either_nan, nan_result, extreme_result)
@@ -1150,7 +1176,7 @@ emulated : namespace = {
 		special : std.u1 = std.logical_or(either_nan, extreme)
 		on_special : block = { _ : _ = std.block_result(special_result) ; }
 		on_finite : block = {
-			product : U = multiply_finite(a, b, sign)
+			product : U = multiply_finite(F, a, b, sign)
 			_ : _ = std.block_result(product)
 		}
 		out : U = std.if(special, on_special, on_finite)
@@ -1211,30 +1237,30 @@ emulated : namespace = {
 	// The quotient of two finite nonzero floats, `sign` already chosen: a dividend significand below the divisor's is doubled first, so the quotient's top bit lands at `width - 2`.
 	divide_finite : signed_binary_t = {
 		one : U = 1
-		bias : U = bias_bits(U)
+		bias : U = bias_bits(F, U)
 		bias_below : U = std.subtract(bias, one)
 		bias_below_runtime : U = std.comptime_to_runtime(bias_below)
-		a_normalized : U = significand(a)
-		b_sig : U = significand(b)
+		a_normalized : U = significand(F, a)
+		b_sig : U = significand(F, b)
 		smaller : std.u1 = std.is_less(a_normalized, b_sig)
 		smaller_wide : U = std.numbers.widen(smaller)
 		a_sig : U = std.shift_left(a_normalized, smaller_wide)
-		a_exponent : U = exponent_of(a)
-		b_exponent : U = exponent_of(b)
+		a_exponent : U = exponent_of(F, a)
+		b_exponent : U = exponent_of(F, b)
 		a_adjusted : U = std.subtract(a_exponent, smaller_wide)
 		difference : U = std.subtract(a_adjusted, b_exponent)
 		d : U = std.add(difference, bias_below_runtime)
 		quotient : U = quotient_bits(a_sig, b_sig)
-		out : U = normalize_round_pack(sign, d, quotient)
+		out : U = normalize_round_pack(F, sign, d, quotient)
 		_ : _ = std.return(out)
 	}
 
-	divide_bits : bits_binary_t = {
+	divide_bits : fmt_binary_t = {
 		zero : U = 0
 		zero_runtime : U = std.comptime_to_runtime(zero)
-		infinity : U = exponent_mask(U)
+		infinity : U = exponent_mask(F, U)
 		infinity_runtime : U = std.comptime_to_runtime(infinity)
-		nan : U = default_nan(U)
+		nan : U = default_nan(F, U)
 		nan_runtime : U = std.comptime_to_runtime(nan)
 		top : U = top_index(U)
 		top_runtime : U = std.comptime_to_runtime(top)
@@ -1259,13 +1285,13 @@ emulated : namespace = {
 		by_infinity : U = select(b_infinite, signed_zero, zero_or_by_zero)
 		infinite_dividend : U = select(b_infinite, nan_runtime, signed_infinity)
 		extreme_result : U = select(a_infinite, infinite_dividend, by_infinity)
-		nan_result : U = propagate_nan(a, b)
+		nan_result : U = propagate_nan(F, a, b)
 		special_result : U = select(either_nan, nan_result, extreme_result)
 		extreme : std.u1 = std.logical_or(either_infinite, either_zero)
 		special : std.u1 = std.logical_or(either_nan, extreme)
 		on_special : block = { _ : _ = std.block_result(special_result) ; }
 		on_finite : block = {
-			quotient : U = divide_finite(a, b, sign)
+			quotient : U = divide_finite(F, a, b, sign)
 			_ : _ = std.block_result(quotient)
 		}
 		out : U = std.if(special, on_special, on_finite)
@@ -1273,20 +1299,20 @@ emulated : namespace = {
 	}
 
 	// `a` less a whole number of `b`, truncated toward zero, which is always exact: one shift and subtraction per unit of exponent difference.
-	remainder_finite : bits_binary_t = {
+	remainder_finite : fmt_binary_t = {
 		Cell : type = std.types.pointer(U)
 		zero : U = 0
 		zero_runtime : U = std.comptime_to_runtime(zero)
 		one : U = 1
 		one_runtime : U = std.comptime_to_runtime(one)
-		guard : U = guard_index(U)
+		guard : U = guard_index(F, U)
 		guard_runtime : U = std.comptime_to_runtime(guard)
 		top : U = top_index(U)
 		top_runtime : U = std.comptime_to_runtime(top)
-		a_sig : U = significand(a)
-		b_sig : U = significand(b)
-		a_exponent : U = exponent_of(a)
-		b_exponent : U = exponent_of(b)
+		a_sig : U = significand(F, a)
+		b_sig : U = significand(F, b)
+		a_exponent : U = exponent_of(F, a)
+		b_exponent : U = exponent_of(F, b)
 		steps : U = std.subtract(a_exponent, b_exponent)
 		rest_cell : Cell = std.stack.allocate(U)
 		count_cell : Cell = std.stack.allocate(U)
@@ -1327,19 +1353,19 @@ emulated : namespace = {
 		packed_result : block = {
 			d : U = std.subtract(b_exponent, one_runtime)
 			aligned : U = std.shift_left(final, guard_runtime)
-			packed : U = normalize_round_pack(sign, d, aligned)
+			packed : U = normalize_round_pack(F, sign, d, aligned)
 			_ : _ = std.block_result(packed)
 		}
 		out : U = std.if(vanished, zero_result, packed_result)
 		_ : _ = std.return(out)
 	}
 
-	remainder_bits : bits_binary_t = {
+	remainder_bits : fmt_binary_t = {
 		zero : U = 0
 		zero_runtime : U = std.comptime_to_runtime(zero)
-		infinity : U = exponent_mask(U)
+		infinity : U = exponent_mask(F, U)
 		infinity_runtime : U = std.comptime_to_runtime(infinity)
-		nan : U = default_nan(U)
+		nan : U = default_nan(F, U)
 		nan_runtime : U = std.comptime_to_runtime(nan)
 		a_size : U = magnitude(a)
 		b_size : U = magnitude(b)
@@ -1351,14 +1377,14 @@ emulated : namespace = {
 		invalid : std.u1 = std.logical_or(a_infinite, b_zero)
 		// A dividend smaller than the divisor is its own remainder, which covers a zero dividend and an infinite divisor.
 		kept : std.u1 = std.is_less(a_size, b_size)
-		nan_result : U = propagate_nan(a, b)
+		nan_result : U = propagate_nan(F, a, b)
 		extreme_result : U = select(invalid, nan_runtime, a)
 		special_result : U = select(either_nan, nan_result, extreme_result)
 		extreme : std.u1 = std.logical_or(invalid, kept)
 		special : std.u1 = std.logical_or(either_nan, extreme)
 		on_special : block = { _ : _ = std.block_result(special_result) ; }
 		on_finite : block = {
-			rest : U = remainder_finite(a, b)
+			rest : U = remainder_finite(F, a, b)
 			_ : _ = std.block_result(rest)
 		}
 		out : U = std.if(special, on_special, on_finite)
@@ -1366,7 +1392,7 @@ emulated : namespace = {
 	}
 
 	// The square root of a finite positive float, one root bit per step from pairs of significand bits, with three bits below the result and a sticky bit, so it rounds correctly.
-	square_root_finite : bits_unary_t = {
+	square_root_finite : fmt_unary_t = {
 		Cell : type = std.types.pointer(U)
 		zero : U = 0
 		zero_runtime : U = std.comptime_to_runtime(zero)
@@ -1375,8 +1401,8 @@ emulated : namespace = {
 		two : U = 2
 		two_runtime : U = std.comptime_to_runtime(two)
 		width_bits : std.pointer_sized = std.types.size_bits(U)
-		fraction_bits : std.pointer_sized = fraction_width(U)
-		bias_word : std.pointer_sized = bias_of(U)
+		fraction_bits : std.pointer_sized = fraction_width(F)
+		bias_word : std.pointer_sized = bias_of(F)
 		unit : std.pointer_sized = 1
 		three : std.pointer_sized = 3
 		// An odd fraction width can leave the top pair 0, so it takes one step more to keep three bits below the result.
@@ -1407,8 +1433,8 @@ emulated : namespace = {
 		lower_word : std.pointer_sized = std.subtract(steps_and_fraction, pairs)
 		lower : U = resize(lower_word)
 		lower_runtime : U = std.comptime_to_runtime(lower)
-		normalized : U = significand(x)
-		exponent : U = exponent_of(x)
+		normalized : U = significand(F, x)
+		exponent : U = exponent_of(F, x)
 		scaled : U = std.add(exponent, scale_offset_runtime)
 		odd : U = std.bitwise_and(scaled, one_runtime)
 		sig : U = std.shift_left(normalized, odd)
@@ -1461,18 +1487,18 @@ emulated : namespace = {
 		half_scale : U = std.shift_right(even_scale, one_runtime)
 		raised : U = std.add(half_scale, raise_runtime)
 		d : U = std.subtract(raised, lower_runtime)
-		out : U = normalize_round_pack(zero_runtime, d, jammed)
+		out : U = normalize_round_pack(F, zero_runtime, d, jammed)
 		_ : _ = std.return(out)
 	}
 
-	square_root_bits : bits_unary_t = {
+	square_root_bits : fmt_unary_t = {
 		zero : U = 0
 		zero_runtime : U = std.comptime_to_runtime(zero)
-		infinity : U = exponent_mask(U)
+		infinity : U = exponent_mask(F, U)
 		infinity_runtime : U = std.comptime_to_runtime(infinity)
-		nan : U = default_nan(U)
+		nan : U = default_nan(F, U)
 		nan_runtime : U = std.comptime_to_runtime(nan)
-		quiet : U = quiet_bit(U)
+		quiet : U = quiet_bit(F, U)
 		quiet_runtime : U = std.comptime_to_runtime(quiet)
 		top : U = top_bit(U)
 		top_runtime : U = std.comptime_to_runtime(top)
@@ -1491,21 +1517,21 @@ emulated : namespace = {
 		special : std.u1 = std.logical_or(unordered_or_zero, extreme)
 		on_special : block = { _ : _ = std.block_result(special_result) ; }
 		on_finite : block = {
-			root : U = square_root_finite(x)
+			root : U = square_root_finite(F, x)
 			_ : _ = std.block_result(root)
 		}
 		out : U = std.if(special, on_special, on_finite)
 		_ : _ = std.return(out)
 	}
 
-	bits_compare_t : type = (U: deduced type, a: U, b: U) -> std.u1
+	bits_compare_t : type = (U: deduced type, F: type, a: U, b: U) -> std.u1
 
 	// Equal bits, or two zeros of either sign; a NaN is equal to nothing (rule N-Float).
 	is_equal_bits : bits_compare_t = {
 		zero : U = 0
 		zero_runtime : U = std.comptime_to_runtime(zero)
-		a_nan : std.u1 = is_nan_bits(a)
-		b_nan : std.u1 = is_nan_bits(b)
+		a_nan : std.u1 = is_nan_bits(F, a)
+		b_nan : std.u1 = is_nan_bits(F, b)
 		either_nan : std.u1 = std.logical_or(a_nan, b_nan)
 		ordered : std.u1 = std.logical_not(either_nan)
 		same : std.u1 = std.is_equal(a, b)
@@ -1521,8 +1547,8 @@ emulated : namespace = {
 	is_less_bits : bits_compare_t = {
 		zero : U = 0
 		zero_runtime : U = std.comptime_to_runtime(zero)
-		a_nan : std.u1 = is_nan_bits(a)
-		b_nan : std.u1 = is_nan_bits(b)
+		a_nan : std.u1 = is_nan_bits(F, a)
+		b_nan : std.u1 = is_nan_bits(F, b)
 		either_nan : std.u1 = std.logical_or(a_nan, b_nan)
 		ordered : std.u1 = std.logical_not(either_nan)
 		a_sign : U = sign_of(a)
@@ -1548,7 +1574,7 @@ emulated : namespace = {
 			U : type = unsigned_twin(T)
 			a_bits : U = std.reinterpret_bits(a)
 			b_bits : U = std.reinterpret_bits(b)
-			sum : U = add_bits(a_bits, b_bits)
+			sum : U = add_bits(T, a_bits, b_bits)
 			out : T = std.reinterpret_bits(sum)
 			_ : _ = std.return(out)
 		}
@@ -1559,7 +1585,7 @@ emulated : namespace = {
 			U : type = unsigned_twin(T)
 			a_bits : U = std.reinterpret_bits(a)
 			b_bits : U = std.reinterpret_bits(b)
-			product : U = multiply_bits(a_bits, b_bits)
+			product : U = multiply_bits(T, a_bits, b_bits)
 			out : T = std.reinterpret_bits(product)
 			_ : _ = std.return(out)
 		}
@@ -1570,7 +1596,7 @@ emulated : namespace = {
 			U : type = unsigned_twin(T)
 			a_bits : U = std.reinterpret_bits(a)
 			b_bits : U = std.reinterpret_bits(b)
-			quotient : U = divide_bits(a_bits, b_bits)
+			quotient : U = divide_bits(T, a_bits, b_bits)
 			out : T = std.reinterpret_bits(quotient)
 			_ : _ = std.return(out)
 		}
@@ -1582,7 +1608,7 @@ emulated : namespace = {
 			U : type = unsigned_twin(T)
 			a_bits : U = std.reinterpret_bits(a)
 			b_bits : U = std.reinterpret_bits(b)
-			rest : U = remainder_bits(a_bits, b_bits)
+			rest : U = remainder_bits(T, a_bits, b_bits)
 			out : T = std.reinterpret_bits(rest)
 			_ : _ = std.return(out)
 		}
@@ -1593,7 +1619,7 @@ emulated : namespace = {
 			U : type = unsigned_twin(T)
 			a_bits : U = std.reinterpret_bits(a)
 			b_bits : U = std.reinterpret_bits(b)
-			out : std.u1 = is_equal_bits(a_bits, b_bits)
+			out : std.u1 = is_equal_bits(T, a_bits, b_bits)
 			_ : _ = std.return(out)
 		}
 		is_equal_symbol : std.c_string = "std.float.is_equal"
@@ -1603,7 +1629,7 @@ emulated : namespace = {
 			U : type = unsigned_twin(T)
 			a_bits : U = std.reinterpret_bits(a)
 			b_bits : U = std.reinterpret_bits(b)
-			out : std.u1 = is_less_bits(a_bits, b_bits)
+			out : std.u1 = is_less_bits(T, a_bits, b_bits)
 			_ : _ = std.return(out)
 		}
 		is_less_symbol : std.c_string = "std.float.is_less"
@@ -1713,27 +1739,27 @@ emulated : namespace = {
 	square_root : unary_t = {
 		U : type = unsigned_twin(T)
 		bits : U = std.reinterpret_bits(v)
-		root : U = square_root_bits(bits)
+		root : U = square_root_bits(T, bits)
 		out : T = std.reinterpret_bits(root)
 		_ : _ = std.return(out)
 	}
 	square_root_symbol : std.c_string = "std.square_root"
 	_ : _ = std.functions.set_symbol_name(square_root, square_root_symbol)
 
-	convert_bits_t : type = (Uout: deduced type, Uin: deduced type, x: Uin) -> Uout
+	convert_floats_t : type = (Uout: deduced type, Uin: deduced type, Fout: type, Fin: type, x: Uin) -> Uout
 
-	// Between float widths: the working significand moves to the other width, wider by a shift, narrower by a sticky shift, and the field is rebiased.
-	float_to_float_finite : convert_bits_t = {
+	// Between float formats (`f16`, `bf16`, `f32`, `f64`): the working significand moves to the other width, wider by a shift, narrower by a sticky shift, and the field is rebiased.
+	float_to_float_finite : convert_floats_t = {
 		in_bits : std.pointer_sized = std.types.size_bits(Uin)
 		out_bits : std.pointer_sized = std.types.size_bits(Uout)
-		in_bias_word : std.pointer_sized = bias_of(Uin)
-		out_bias_word : std.pointer_sized = bias_of(Uout)
+		in_bias_word : std.pointer_sized = bias_of(Fin)
+		out_bias_word : std.pointer_sized = bias_of(Fout)
 		unit : std.pointer_sized = 1
 		out_bias_below_word : std.pointer_sized = std.subtract(out_bias_word, unit)
 		in_sign : Uin = sign_of(x)
 		sign : Uout = resize(in_sign)
-		sig : Uin = aligned_significand(x)
-		scale : Uin = field_or_one(x)
+		sig : Uin = aligned_significand(Fin, x)
+		scale : Uin = field_or_one(Fin, x)
 		widening : std.u1 = std.is_less(in_bits, out_bits)
 		wider : block = {
 			gap_word : std.pointer_sized = std.subtract(out_bits, in_bits)
@@ -1748,7 +1774,7 @@ emulated : namespace = {
 			wide_scale : Uout = resize(scale)
 			rebiased : Uout = std.add(wide_scale, out_bias_below_runtime)
 			d : Uout = std.subtract(rebiased, in_bias_runtime)
-			packed : Uout = normalize_round_pack(sign, d, out_sig)
+			packed : Uout = normalize_round_pack(Fout, sign, d, out_sig)
 			_ : _ = std.block_result(packed)
 		}
 		narrower : block = {
@@ -1764,21 +1790,21 @@ emulated : namespace = {
 			rebiased : Uin = std.add(scale, out_bias_below_runtime)
 			in_d : Uin = std.subtract(rebiased, in_bias_runtime)
 			d : Uout = resize(in_d)
-			packed : Uout = normalize_round_pack(sign, d, out_sig)
+			packed : Uout = normalize_round_pack(Fout, sign, d, out_sig)
 			_ : _ = std.block_result(packed)
 		}
 		out : Uout = std.if(widening, wider, narrower)
 		_ : _ = std.return(out)
 	}
 
-	float_to_float_bits : convert_bits_t = {
+	float_to_float_bits : convert_floats_t = {
 		zero : Uin = 0
 		zero_runtime : Uin = std.comptime_to_runtime(zero)
-		in_infinity : Uin = exponent_mask(Uin)
+		in_infinity : Uin = exponent_mask(Fin, Uin)
 		in_infinity_runtime : Uin = std.comptime_to_runtime(in_infinity)
-		out_infinity : Uout = exponent_mask(Uout)
+		out_infinity : Uout = exponent_mask(Fout, Uout)
 		out_infinity_runtime : Uout = std.comptime_to_runtime(out_infinity)
-		out_nan : Uout = default_nan(Uout)
+		out_nan : Uout = default_nan(Fout, Uout)
 		out_nan_runtime : Uout = std.comptime_to_runtime(out_nan)
 		out_top : Uout = top_index(Uout)
 		out_top_runtime : Uout = std.comptime_to_runtime(out_top)
@@ -1797,14 +1823,14 @@ emulated : namespace = {
 		special : std.u1 = std.logical_or(unordered, extreme)
 		on_special : block = { _ : _ = std.block_result(special_result) ; }
 		on_finite : block = {
-			converted : Uout = float_to_float_finite(x)
+			converted : Uout = float_to_float_finite(Fout, Fin, x)
 			_ : _ = std.block_result(converted)
 		}
 		out : Uout = std.if(special, on_special, on_finite)
 		_ : _ = std.return(out)
 	}
 
-	from_integer_t : type = (Uout: deduced type, Uin: deduced type, x: Uin, negative: std.u1) -> Uout
+	from_integer_t : type = (Uout: deduced type, Uin: deduced type, Fout: type, x: Uin, negative: std.u1) -> Uout
 
 	// The float nearest the nonzero integer magnitude `x`, negated when `negative`: the magnitude's top bit is moved to the top, then the bits below the float's width are kept as sticky.
 	integer_to_float_bits : from_integer_t = {
@@ -1834,7 +1860,7 @@ emulated : namespace = {
 			_ : _ = std.block_result(moved)
 		}
 		sig : Uout = std.if(narrowing, narrowed, widened)
-		bias_word : std.pointer_sized = bias_of(Uout)
+		bias_word : std.pointer_sized = bias_of(Fout)
 		biased_width : std.pointer_sized = std.add(bias_word, in_bits)
 		base_word : std.pointer_sized = std.subtract(biased_width, two)
 		base : Uout = resize(base_word)
@@ -1842,21 +1868,23 @@ emulated : namespace = {
 		out_zeros : Uout = resize(zeros)
 		d : Uout = std.subtract(base_runtime, out_zeros)
 		sign : Uout = std.numbers.widen(negative)
-		out : Uout = round_pack(sign, d, sig)
+		out : Uout = round_pack(Fout, sign, d, sig)
 		_ : _ = std.return(out)
 	}
 
+	to_integer_t : type = (Uout: deduced type, Uin: deduced type, Fin: type, x: Uin) -> Uout
+
 	// The magnitude of a float at least 1, truncated toward zero, at the integer's width; one that does not fit is undefined, so it is not checked (rule N-FloatConvert).
-	float_to_integer_bits : convert_bits_t = {
-		bias : Uin = bias_bits(Uin)
+	float_to_integer_bits : to_integer_t = {
+		bias : Uin = bias_bits(Fin, Uin)
 		bias_runtime : Uin = std.comptime_to_runtime(bias)
-		fraction : Uin = fraction_index(Uin)
+		fraction : Uin = fraction_index(Fin, Uin)
 		fraction_runtime : Uin = std.comptime_to_runtime(fraction)
-		implicit : Uin = implicit_bit(Uin)
+		implicit : Uin = implicit_bit(Fin, Uin)
 		implicit_runtime : Uin = std.comptime_to_runtime(implicit)
-		fraction_bits : Uin = fraction_mask(Uin)
+		fraction_bits : Uin = fraction_mask(Fin, Uin)
 		fraction_bits_runtime : Uin = std.comptime_to_runtime(fraction_bits)
-		field : Uin = field_of(x)
+		field : Uin = field_of(Fin, x)
 		unbiased : Uin = std.subtract(field, bias_runtime)
 		bare : Uin = std.bitwise_and(x, fraction_bits_runtime)
 		sig : Uin = std.bitwise_or(bare, implicit_runtime)
@@ -1879,7 +1907,7 @@ emulated : namespace = {
 	}
 
 	numbers : namespace = {
-		// Integer to float, float to integer truncating toward zero, or between float widths, each over the unsigned twins (rule N-FloatConvert).
+		// Integer to float, float to integer truncating toward zero, or between float formats (`f16`, `bf16`, `f32`, `f64`), each over the unsigned twins (rule N-FloatConvert).
 		float_convert : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout = {
 			in_float : std.u1 = std.numbers.is_float(Tin)
 			out_float : std.u1 = std.numbers.is_float(Tout)
@@ -1888,7 +1916,7 @@ emulated : namespace = {
 			between_floats : std.u1 = std.logical_and(in_float, out_float)
 			floats : block = {
 				x : Uin = std.reinterpret_bits(v)
-				bits : Uout = float_to_float_bits(x)
+				bits : Uout = float_to_float_bits(Tout, Tin, x)
 				converted : Tout = std.reinterpret_bits(bits)
 				_ : _ = std.block_result(converted)
 			}
@@ -1905,7 +1933,7 @@ emulated : namespace = {
 					_ : _ = std.block_result(none_runtime)
 				}
 				nearest : block = {
-					rounded : Uout = integer_to_float_bits(x, negative)
+					rounded : Uout = integer_to_float_bits(Tout, x, negative)
 					_ : _ = std.block_result(rounded)
 				}
 				bits : Uout = std.if(is_zero, positive_zero, nearest)
@@ -1914,9 +1942,9 @@ emulated : namespace = {
 			}
 			to_integer : block = {
 				x : Uin = std.reinterpret_bits(v)
-				bias : Uin = bias_bits(Uin)
+				bias : Uin = bias_bits(Tin, Uin)
 				bias_runtime : Uin = std.comptime_to_runtime(bias)
-				field : Uin = field_of(x)
+				field : Uin = field_of(Tin, x)
 				below_one : std.u1 = std.is_less(field, bias_runtime)
 				truncated_away : block = {
 					none : Uout = 0
@@ -1924,7 +1952,7 @@ emulated : namespace = {
 					_ : _ = std.block_result(none_runtime)
 				}
 				whole : block = {
-					truncated : Uout = float_to_integer_bits(x)
+					truncated : Uout = float_to_integer_bits(Tin, x)
 					_ : _ = std.block_result(truncated)
 				}
 				size_bits : Uout = std.if(below_one, truncated_away, whole)
@@ -2065,7 +2093,7 @@ emulated : namespace = {
 		// A shift by a negative amount or by at least the width, or one that does not shift back to `a`.
 		shift_left : compare_t = {
 			width_bits : std.pointer_sized = std.types.size_bits(T)
-			width : T = std.numbers.truncate(width_bits)
+			width : T = resize(width_bits)
 			width_runtime : T = std.comptime_to_runtime(width)
 			within : std.u1 = std.is_less(b, width_runtime)
 			too_far : std.u1 = std.logical_not(within)
@@ -2167,8 +2195,8 @@ emulated : namespace = {
 	_ : _ = std.functions.set_symbol_name(if, if_symbol)
 
 	// Iteration over a backward jump (rules B-Loop, B-Label).
-	// A body yielding values runs as a loop yielding nothing whose body also stores each value: into a pushed array for an `array(τ, n)` destination, or into a growing heap block for a `pointer(τ)` one.
-	// A refused heap allocation leaves the block null, after which the loop runs on, storing nothing, and yields null (rules B-Loop, MEM-Heap).
+	// A body yielding values runs as a loop yielding nothing whose body also stores each value: into a zero-length array for `while` (`array(τ, 0)`), or into a growing heap block for a `pointer(τ)` destination.
+	// A refused heap allocation or capacity overflow leaves the block null, after which the loop runs on, storing nothing, and yields null (rules B-Loop, MEM-Heap).
 	while : (Tret: deduced type, condition: block, body: block) -> Tret = {
 		yields_nothing : std.u1 = std.types.is_same_type(Tret, void)
 		effects : block = {
@@ -2181,57 +2209,37 @@ emulated : namespace = {
 			done : std.label = std.place_label()
 			_ : _ = std.block_result(std.nothing)
 		}
+		// `std.while` has no `step`, so its comptime count exists only when `n == 0` and `condition` is false (`B-Loop`).
 		into_array : block = {
-			Element : type = std.types.element(Tret)
-			Elements : type = std.types.pointer(Element)
-			Storage : type = std.types.pointer(Tret)
-			array_bits : std.pointer_sized = std.types.stride_bits(Tret)
-			array_bytes : std.pointer_sized = bytes_for_bits(array_bits)
-			array_bytes_runtime : std.pointer_sized = std.comptime_to_runtime(array_bytes)
-			array_alignment_bits : std.pointer_sized = std.types.align_bits(Tret)
-			array_alignment : std.pointer_sized = bytes_for_bits(array_alignment_bits)
-			array_alignment_runtime : std.pointer_sized = std.comptime_to_runtime(array_alignment)
-			index_bits : std.pointer_sized = std.types.stride_bits(std.pointer_sized)
-			index_bytes : std.pointer_sized = bytes_for_bits(index_bits)
-			index_bytes_runtime : std.pointer_sized = std.comptime_to_runtime(index_bytes)
-			index_alignment_bits : std.pointer_sized = std.types.align_bits(std.pointer_sized)
-			index_alignment : std.pointer_sized = bytes_for_bits(index_alignment_bits)
-			index_alignment_runtime : std.pointer_sized = std.comptime_to_runtime(index_alignment)
+			expected : std.pointer_sized = std.types.array_size(Tret)
 			zero : std.pointer_sized = 0
+			is_zero_len : std.u1 = std.is_equal(expected, zero)
+			len_msg : std.c_string = "std.while into array(T, n) requires n == 0 because while has no step for a comptime trip count; use std.for or pointer(T) (B-Loop)"
+			_ : void = std.diagnostics.assert(is_zero_len, len_msg)
+			runs : std.u1 = std.run_block(condition)
+			never_runs : std.u1 = std.logical_not(runs)
+			run_msg : std.c_string = "std.while into array(T, 0) must execute zero iterations (B-Loop)"
+			_ : void = std.diagnostics.assert(never_runs, run_msg)
+			Storage : type = std.types.pointer(Tret)
+			alignment_bits : std.pointer_sized = std.types.align_bits(Tret)
+			alignment : std.pointer_sized = bytes_for_bits(alignment_bits)
+			alignment_runtime : std.pointer_sized = std.comptime_to_runtime(alignment)
 			zero_runtime : std.pointer_sized = std.comptime_to_runtime(zero)
-			one : std.pointer_sized = 1
-			one_runtime : std.pointer_sized = std.comptime_to_runtime(one)
-			array_raw : std.byte_pointer = std.stack.push(array_bytes_runtime, array_alignment_runtime)
-			release_array : block = {
-				_ : std.byte_pointer = std.stack.pop(array_bytes_runtime)
+			raw : std.byte_pointer = std.stack.push(zero_runtime, alignment_runtime)
+			release : block = {
+				_ : std.byte_pointer = std.stack.pop(zero_runtime)
 				_ : _ = std.block_result(std.nothing)
 			}
-			_ : void = std.defer(release_array)
-			index_raw : std.byte_pointer = std.stack.push(index_bytes_runtime, index_alignment_runtime)
-			release_index : block = {
-				_ : std.byte_pointer = std.stack.pop(index_bytes_runtime)
-				_ : _ = std.block_result(std.nothing)
-			}
-			_ : void = std.defer(release_index)
-			elements : Elements = std.reinterpret_bits(array_raw)
-			index_cell : std.pointer_sized_pointer = std.reinterpret_bits(index_raw)
-			_ : std.pointer_sized = std.pointers.store(index_cell, zero_runtime)
-			store_each : block = {
-				value : Element = std.run_block(body)
-				index : std.pointer_sized = std.pointers.load(index_cell)
-				slot : Elements = std.pointers.element_pointer(elements, index)
-				_ : Element = std.pointers.store(slot, value)
-				next : std.pointer_sized = std.add(index, one_runtime)
-				_ : std.pointer_sized = std.pointers.store(index_cell, next)
-				_ : _ = std.block_result(std.nothing)
-			}
-			_ : void = std.while(condition, store_each)
-			storage : Storage = std.reinterpret_bits(array_raw)
+			_ : void = std.defer(release)
+			storage : Storage = std.reinterpret_bits(raw)
 			values : Tret = std.pointers.load(storage)
 			_ : _ = std.block_result(values)
 		}
 		// One pushed cell of three words, size, capacity and block address, so the deferred release pops it on every exit.
 		into_heap : block = {
+			valid_ptr : std.u1 = std.types.is_pointer(Tret)
+			ptr_msg : std.c_string = "a value-yielding loop destination must be void, array(T, n), or pointer(T) (B-Loop)"
+			_ : void = std.diagnostics.assert(valid_ptr, ptr_msg)
 			Element : type = std.types.element(Tret)
 			element_bits : std.pointer_sized = std.types.stride_bits(Element)
 			element_bytes : std.pointer_sized = bytes_for_bits(element_bits)
@@ -2295,23 +2303,37 @@ emulated : namespace = {
 				full : std.u1 = std.is_equal(size, capacity)
 				must_grow : std.u1 = std.logical_and(present, full)
 				grow : block = {
+					ov_cap : std.u1 = std.would_overflow.add(capacity, capacity)
 					doubled : std.pointer_sized = std.add(capacity, capacity)
+					ov_mul : std.u1 = std.would_overflow.multiply(doubled, element_bytes_runtime)
 					element_total : std.pointer_sized = std.multiply(doubled, element_bytes_runtime)
+					ov_tot : std.u1 = std.would_overflow.add(header_runtime, element_total)
 					total : std.pointer_sized = std.add(header_runtime, element_total)
-					moved : std.byte_pointer = std.os.heap.reallocate(held, total, alignment_runtime)
-					refused : std.u1 = std.pointers.is_null(moved)
-					give_up : block = {
+					ov_any1 : std.u1 = std.logical_or(ov_cap, ov_mul)
+					ov_any : std.u1 = std.logical_or(ov_any1, ov_tot)
+					overflowed : block = {
 						_ : void = std.os.heap.free(held)
 						_ : std.pointer_sized = std.pointers.store(block_slot, null_bits)
 						_ : _ = std.block_result(std.nothing)
 					}
-					adopt : block = {
-						moved_bits : std.pointer_sized = std.reinterpret_bits(moved)
-						_ : std.pointer_sized = std.pointers.store(block_slot, moved_bits)
-						_ : std.pointer_sized = std.pointers.store(capacity_slot, doubled)
+					try_realloc : block = {
+						moved : std.byte_pointer = std.os.heap.reallocate(held, total, alignment_runtime)
+						refused : std.u1 = std.pointers.is_null(moved)
+						give_up : block = {
+							_ : void = std.os.heap.free(held)
+							_ : std.pointer_sized = std.pointers.store(block_slot, null_bits)
+							_ : _ = std.block_result(std.nothing)
+						}
+						adopt : block = {
+							moved_bits : std.pointer_sized = std.reinterpret_bits(moved)
+							_ : std.pointer_sized = std.pointers.store(block_slot, moved_bits)
+							_ : std.pointer_sized = std.pointers.store(capacity_slot, doubled)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(refused, give_up, adopt)
 						_ : _ = std.block_result(std.nothing)
 					}
-					_ : void = std.if(refused, give_up, adopt)
+					_ : void = std.if(ov_any, overflowed, try_realloc)
 					_ : _ = std.block_result(std.nothing)
 				}
 				room : block = { _ : _ = std.block_result(std.nothing) ; }
@@ -2364,7 +2386,7 @@ emulated : namespace = {
 	while_symbol : std.c_string = "std.while"
 	_ : _ = std.functions.set_symbol_name(while, while_symbol)
 
-	// `init`, then a `while` whose body runs `body` and then `step`, yielding what `body` yields (rule B-Loop).
+	// `init`, then iteration running `body` and `step`, yielding `void`, a bounds-checked `array(T, n)` matching `n` iterations, or a heap `pointer(T)` (rule B-Loop).
 	for : (Tret: deduced type, init: block, condition: block, step: block, body: block) -> Tret = {
 		_ : void = std.run_block(init)
 		yields_nothing : std.u1 = std.types.is_same_type(Tret, void)
@@ -2377,7 +2399,69 @@ emulated : namespace = {
 			_ : void = std.while(condition, each)
 			_ : _ = std.block_result(std.nothing)
 		}
-		collect : block = {
+		into_array : block = {
+			Element : type = std.types.element(Tret)
+			Elements : type = std.types.pointer(Element)
+			Storage : type = std.types.pointer(Tret)
+			expected_count : std.pointer_sized = std.types.array_size(Tret)
+			expected_runtime : std.pointer_sized = std.comptime_to_runtime(expected_count)
+			array_bits : std.pointer_sized = std.types.stride_bits(Tret)
+			array_bytes : std.pointer_sized = bytes_for_bits(array_bits)
+			array_bytes_runtime : std.pointer_sized = std.comptime_to_runtime(array_bytes)
+			array_alignment_bits : std.pointer_sized = std.types.align_bits(Tret)
+			array_alignment : std.pointer_sized = bytes_for_bits(array_alignment_bits)
+			array_alignment_runtime : std.pointer_sized = std.comptime_to_runtime(array_alignment)
+			index_bits : std.pointer_sized = std.types.stride_bits(std.pointer_sized)
+			index_bytes : std.pointer_sized = bytes_for_bits(index_bits)
+			index_bytes_runtime : std.pointer_sized = std.comptime_to_runtime(index_bytes)
+			index_alignment_bits : std.pointer_sized = std.types.align_bits(std.pointer_sized)
+			index_alignment : std.pointer_sized = bytes_for_bits(index_alignment_bits)
+			index_alignment_runtime : std.pointer_sized = std.comptime_to_runtime(index_alignment)
+			zero : std.pointer_sized = 0
+			zero_runtime : std.pointer_sized = std.comptime_to_runtime(zero)
+			one : std.pointer_sized = 1
+			one_runtime : std.pointer_sized = std.comptime_to_runtime(one)
+			array_raw : std.byte_pointer = std.stack.push(array_bytes_runtime, array_alignment_runtime)
+			release_array : block = {
+				_ : std.byte_pointer = std.stack.pop(array_bytes_runtime)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.defer(release_array)
+			index_raw : std.byte_pointer = std.stack.push(index_bytes_runtime, index_alignment_runtime)
+			release_index : block = {
+				_ : std.byte_pointer = std.stack.pop(index_bytes_runtime)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.defer(release_index)
+			elements : Elements = std.reinterpret_bits(array_raw)
+			index_cell : std.pointer_sized_pointer = std.reinterpret_bits(index_raw)
+			_ : std.pointer_sized = std.pointers.store(index_cell, zero_runtime)
+			store_each : block = {
+				value : Element = std.run_block(body)
+				_ : void = std.run_block(step)
+				index : std.pointer_sized = std.pointers.load(index_cell)
+				in_bounds : std.u1 = std.is_less(index, expected_runtime)
+				overflow_msg : std.c_string = "std.for exceeded array(T, n) length (B-Loop)"
+				_ : void = std.diagnostics.assert(in_bounds, overflow_msg)
+				slot : Elements = std.pointers.element_pointer(elements, index)
+				_ : Element = std.pointers.store(slot, value)
+				next : std.pointer_sized = std.add(index, one_runtime)
+				_ : std.pointer_sized = std.pointers.store(index_cell, next)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(condition, store_each)
+			final_index : std.pointer_sized = std.pointers.load(index_cell)
+			exact_count : std.u1 = std.is_equal(final_index, expected_runtime)
+			count_msg : std.c_string = "std.for iteration count did not match array(T, n) length (B-Loop)"
+			_ : void = std.diagnostics.assert(exact_count, count_msg)
+			storage : Storage = std.reinterpret_bits(array_raw)
+			values : Tret = std.pointers.load(storage)
+			_ : _ = std.block_result(values)
+		}
+		into_heap : block = {
+			valid_ptr : std.u1 = std.types.is_pointer(Tret)
+			ptr_msg : std.c_string = "a value-yielding loop destination must be void, array(T, n), or pointer(T) (B-Loop)"
+			_ : void = std.diagnostics.assert(valid_ptr, ptr_msg)
 			Element : type = std.types.element(Tret)
 			each : block = {
 				value : Element = std.run_block(body)
@@ -2385,6 +2469,11 @@ emulated : namespace = {
 				_ : _ = std.block_result(value)
 			}
 			values : Tret = std.while(condition, each)
+			_ : _ = std.block_result(values)
+		}
+		yields_array : std.u1 = std.types.is_array(Tret)
+		collect : block = {
+			values : Tret = std.if(yields_array, into_array, into_heap)
 			_ : _ = std.block_result(values)
 		}
 		out : Tret = std.if(yields_nothing, effects, collect)

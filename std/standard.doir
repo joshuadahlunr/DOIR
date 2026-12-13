@@ -44,6 +44,17 @@ std : namespace = {
 			_ : _ = std.return(out)
 		}
 
+		// Fixed-width SIMD vector type with `lane_count` lanes of scalar numeric `element_type` (`SIMD-Vector`).
+		vector_t : type = (element_type: type, lane_count: pointer_sized) -> type
+		_ : type = always_comptime(vector_t)
+		_ : type = functions.always_inline(vector_t)
+		export vector : vector_t = {
+			element_entity : meta.entity = meta.entity_of(element_type)
+			out_entity : meta.entity = meta.types.vector(element_entity, lane_count)
+			out : type = meta.from_entity(out_entity)
+			_ : _ = std.return(out)
+		}
+
 		export always_comptime : modifier_t = {
 			entity : meta.entity = meta.entity_of(in)
 			out_entity : meta.entity = meta.types.always_comptime(entity)
@@ -150,6 +161,12 @@ std : namespace = {
 			_ : _ = std.return(out)
 		}
 
+		export is_vector : shape_t = {
+			entity : meta.entity = meta.entity_of(T)
+			out : u1 = meta.types.is_vector(entity)
+			_ : _ = std.return(out)
+		}
+
 		export has_fields : shape_t = {
 			entity : meta.entity = meta.entity_of(T)
 			out : u1 = meta.types.has_fields(entity)
@@ -195,6 +212,13 @@ std : namespace = {
 		export array_size : array_size_t = {
 			entity : meta.entity = meta.entity_of(T)
 			out : pointer_sized = meta.types.array_size(entity)
+			_ : _ = std.return(out)
+		}
+
+		// The lane count of a SIMD vector type built by `vector`; ill-formed otherwise (`SIMD-Vector`).
+		export vector_lane_count : array_size_t = {
+			entity : meta.entity = meta.entity_of(T)
+			out : pointer_sized = meta.types.vector_lane_count(entity)
 			_ : _ = std.return(out)
 		}
 
@@ -368,6 +392,7 @@ std : namespace = {
 			array_t : type = (e: entity, size: pointer_sized) -> entity
 			_ : type = std.types.always_comptime(array_t)
 			export array : array_t
+			export vector : array_t
 
 			export always_comptime : modifier_t
 			export never_comptime : modifier_t
@@ -392,6 +417,7 @@ std : namespace = {
 			_ : type = std.types.always_comptime(shape_t)
 			export is_pointer : shape_t
 			export is_array : shape_t
+			export is_vector : shape_t
 			export has_fields : shape_t
 			export is_union : shape_t
 			export is_packed : shape_t
@@ -403,10 +429,11 @@ std : namespace = {
 			// The element entity of an array entity, or the pointee of a pointer entity.
 			export element : inner_type_t
 
-			// The element count of an array entity built by `array`; ill-formed otherwise.
+			// The element count of an array entity built by `array`, or lane count of a vector entity built by `vector`.
 			array_size_t : type = (e: entity) -> pointer_sized
 			_ : type = std.types.always_comptime(array_size_t)
 			export array_size : array_size_t
+			export vector_lane_count : array_size_t
 
 			// Field enumeration over the type's block (rule RF-Fields).
 			field_count_t : type = (e: entity) -> pointer_sized
@@ -438,6 +465,7 @@ std : namespace = {
 			_ : type = std.types.always_comptime(shape_t)
 			export is_integer : shape_t
 			export is_float : shape_t
+			export is_bfloat : shape_t
 			export is_signed : shape_t
 			export is_unsigned : shape_t
 
@@ -697,6 +725,9 @@ std : namespace = {
 		export i16 : alias = machine.i16
 		export i32 : alias = machine.i32
 		export i64 : alias = machine.i64
+		// Optional 16-bit half-precision float formats (`T-Optional`, `N-Float`, `S-Numeric`): IEEE binary16 (`f16`) and brain float16 (`bf16`).
+		export f16 : alias = machine.f16
+		export bf16 : alias = machine.bf16
 		// The operands of `square_root`, `is_not_a_number` and `is_infinite`.
 		export f32 : alias = machine.f32
 		export f64 : alias = machine.f64
@@ -713,6 +744,12 @@ std : namespace = {
 		export is_float : shape_t = {
 			entity : std.meta.entity = std.meta.entity_of(T)
 			out : std.u1 = std.meta.numbers.is_float(entity)
+			_ : _ = std.return(out)
+		}
+
+		export is_bfloat : shape_t = {
+			entity : std.meta.entity = std.meta.entity_of(T)
+			out : std.u1 = std.meta.numbers.is_bfloat(entity)
 			_ : _ = std.return(out)
 		}
 
@@ -777,6 +814,8 @@ std : namespace = {
 		float_available_t : type = (bits: std.pointer_sized) -> std.u1
 		_ : type = std.types.always_comptime(float_available_t)
 		export float_available : float_available_t
+
+		export bfloat_available : float_available_t
 
 		// Width changes (rule N-Convert): `widen` fills the new bits by the source's signedness, `truncate` keeps the low bits.
 		// The destination type is the binding's (rule D-Deduce).
@@ -1314,6 +1353,62 @@ std : namespace = {
 
 	export is_infinite : (T: deduced type, v: T) -> u1 // Emulated over `float.is_equal` and `logical_or` (rule I-Extern).
 	export is_not_a_number : (T: deduced type, v: T) -> u1 // Emulated over `float.is_not_equal` (rule I-Extern).
+
+	// Fixed-width SIMD vector operations (`SIMD-Vector`, `N-Wrap`, `N-Float`, `N-Overflow`).
+	vector : namespace = {
+		binary_t : type = (Tvector: deduced type, left: Tvector, right: Tvector) -> Tvector
+		unary_t : type = (Tvector: deduced type, value: Tvector) -> Tvector
+		shift_t : type = (Tvector: deduced type, value: Tvector, shift_amount: pointer_sized) -> Tvector
+		compare_t : type = (Tmask: deduced type, Tvector: deduced type, left: Tvector, right: Tvector) -> Tmask
+		convert_unary_t : type = (Toutput: deduced type, Tinput: deduced type, value: Tinput) -> Toutput
+		convert_binary_t : type = (Toutput: deduced type, Tinput: deduced type, low: Tinput, high: Tinput) -> Toutput
+
+		// Broadcasts scalar `value` into every lane of the deduced destination vector type (`SIMD-Vector`).
+		export splat : (Tvector: deduced type, Telement: deduced type, value: Telement) -> Tvector
+		// Reads lane `lane_index` (masked modulo `vector_lane_count`) from `vector` into a scalar (`SIMD-Vector`).
+		export extract_lane : (Telement: deduced type, Tvector: deduced type, vector: Tvector, lane_index: pointer_sized) -> Telement
+		// Returns a copy of `vector` with lane `lane_index` (masked modulo `vector_lane_count`) replaced by `value` (`SIMD-Vector`).
+		export insert_lane : (Tvector: deduced type, Telement: deduced type, vector: Tvector, value: Telement, lane_index: pointer_sized) -> Tvector
+		// Selects bytes from `table` using per-byte indices in `indices`, writing zero when bit 7 of an index byte is set or out of range (`SIMD-Vector`).
+		export shuffle_bytes : binary_t
+		// Packs the sign bit of each lane of `vector` into the low bits of a `pointer_sized` bitmask (`SIMD-Vector`).
+		export lane_bitmask : (Tvector: deduced type, vector: Tvector) -> pointer_sized
+
+		// Bitwise operations and per-bit selection across all vector bits (`SIMD-Vector`).
+		export bitwise_and : binary_t
+		export bitwise_or : binary_t
+		export bitwise_xor : binary_t
+		export select_bits : (Tvector: deduced type, mask: Tvector, when_true: Tvector, when_false: Tvector) -> Tvector
+
+		// Lane-wise wrapping integer or IEEE 754 floating-point arithmetic, fused multiply-add, square root, and lane extrema (`SIMD-Vector`).
+		export add : binary_t
+		export subtract : binary_t
+		export multiply : binary_t
+		export divide : binary_t
+		export fused_multiply_add : (Tvector: deduced type, accumulator: Tvector, left: Tvector, right: Tvector) -> Tvector
+		export square_root : unary_t
+		export maximum : binary_t
+		export minimum : binary_t
+
+		// Lane-wise shifts with shift amount masked modulo lane width (`SIMD-Vector`).
+		export shift_left : shift_t
+		export shift_right : shift_t
+
+		// Lane-wise comparisons producing an all-ones or all-zeros bitmask lane per comparison (`SIMD-Vector`).
+		export is_equal : compare_t
+		export is_less : compare_t
+
+		// Lane-wise integer overflow predicates mirroring `std.would_overflow`, setting overflowing lanes to all-ones (`SIMD-Vector`, `N-Overflow`).
+		export add_would_overflow : compare_t
+		export subtract_would_overflow : compare_t
+		export multiply_would_overflow : compare_t
+		export shift_left_would_overflow : (Tmask: deduced type, Tvector: deduced type, value: Tvector, shift_amount: pointer_sized) -> Tmask
+
+		// Same-width integer-float conversion and linear float precision promote/pack (`SIMD-Vector`).
+		export convert_lanes : convert_unary_t
+		export promote_lanes : convert_unary_t
+		export pack_lanes : convert_binary_t
+	}
 
 	// Software bodies for the prototypes above that can be written over a few primitives, as the private namespace `std.emulated` (rule I-Extern).
 	// Pasted rather than imported, since those bodies call `std` and an imported file cannot see its importer (rules I-Paste, I-Import).
