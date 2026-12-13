@@ -153,8 +153,9 @@ std.typecons.Nullable!(doir.core.components.semantics.Comptime) valueOf(ref doir
 	if (type !is null && doir.core.types.shapeOf(*store, through(*store, type.type)) == doir.core.types.Shape.function_) return typeof(return)(doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.entity));
 	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, target);
 	if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Namespace) != 0) return typeof(return)(doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.entity));
-	// `compiler.levels.builtin` is the builtin block as a level (L-Tower, T-Value).
+	// `compiler.levels.builtin` is the builtin block as a level (L-Tower, T-Value); `compiler.invalid_entity` is the empty sentinel handle (`IR-Build`, `AT-Query`).
 	if (isBuiltinLevel(evaluation, target)) return typeof(return)(doir.core.components.semantics.Comptime([fp.dynarray.slice(evaluation.levels)[$ - 1]], 0, doir.core.components.semantics.ComptimeKind.entity));
+	if (isInvalidEntityBuiltin(evaluation, target)) return typeof(return)(doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 0, doir.core.components.semantics.ComptimeKind.entity));
 	return typeof(return).init;
 }
 
@@ -163,6 +164,13 @@ private bool isBuiltinLevel(ref doir.core.evaluation.Evaluation evaluation, ecrs
 	if (fp.dynarray.size(evaluation.levels) == 0 || ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, entity)) return false;
 	char[128] buffer;
 	return doir.core.profile.builtinPath(evaluation, entity, buffer) == "levels.builtin";
+}
+
+// Whether `entity` is the builtin block's valueless `compiler.invalid_entity`.
+private bool isInvalidEntityBuiltin(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
+	if (fp.dynarray.size(evaluation.levels) == 0 || ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, entity)) return false;
+	char[128] buffer;
+	return doir.core.profile.builtinPath(evaluation, entity, buffer) == "invalid_entity";
 }
 
 // The value `e` has in `frame`, an inlined body's bindings, before the value it has anywhere.
@@ -301,7 +309,9 @@ private Folding foldCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, declaration);
 	char[256] pathBuffer;
 	const stdName = pathBelowStd(evaluation, callee, pathBuffer);
-	if (stdName == "meta.entity_of" && inputs !is null && fp.dynarray.size(inputs.related) == 1) {
+	char[128] builtinBuf;
+	const builtinName = stdName.length == 0 ? doir.core.profile.builtinPath(evaluation, callee, builtinBuf) : null;
+	if ((stdName == "meta.entity_of" || builtinName == "entity_of") && inputs !is null && fp.dynarray.size(inputs.related) == 1) {
 		result = doir.core.components.semantics.Comptime([sourceEntityIn(*store, frame, inputs.related[0])], 0, doir.core.components.semantics.ComptimeKind.entity);
 		return Folding.folded;
 	}
@@ -406,15 +416,7 @@ private Folding dispatch(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 		return Folding.folded;
 	}
 	if (doir.core.types.shapeOf(*evaluation.store, callee) == doir.core.types.Shape.aggregate) {
-		fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
-		scope(exit) fp.dynarray.free(fields);
-		if (!doir.core.types.fieldsOf(evaluation, callee, fields)) return Folding.failed;
-		immutable isUnion = (doir.core.types.flagsAt(evaluation, callee, doir.core.positions.end) & doir.core.components.ast.Flags.Union) != 0;
-		immutable expected = isUnion ? (fp.dynarray.size(fields) > 0 ? 1 : 0) : fp.dynarray.size(fields);
-		if (values.length == expected) {
-			result = doir.core.components.semantics.Comptime([declaration], 0, doir.core.components.semantics.ComptimeKind.entity);
-			return Folding.folded;
-		}
+		return foldAggregateConstructor(evaluation, site, declaration, callee, values, depth, result);
 	}
 	immutable lookup = hookOf(evaluation, callee);
 	if (lookup.hook !is null) {
@@ -427,6 +429,15 @@ private Folding dispatch(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	if (lookup.listed) return Folding.pending;
 	immutable inlineBoot = foldInlineBootstrap(evaluation, site, callee, values, result);
 	if (inlineBoot != Folding.notACall) return inlineBoot;
+	char[128] compilerPathBuf;
+	const compilerPath = doir.core.profile.builtinPath(evaluation, callee, compilerPathBuf);
+	if (auto compilerHook = doir.core.host.findCompilerBuiltin(compilerPath)) {
+		final switch (compilerHook(&evaluation, site, declaration, callee, values.ptr, values.length, &result)) {
+			case doir.core.host.HookResult.done: return Folding.folded;
+			case doir.core.host.HookResult.failed: return Folding.failed;
+			case doir.core.host.HookResult.pending: return Folding.pending;
+		}
+	}
 	if (isHookedBuiltin(evaluation, callee)) return foldBuiltin(evaluation, site, declaration, callee, values, result);
 	immutable inlined = inline(evaluation, site, declaration, callee, values, sources, depth + 1, result);
 	// A body the core cannot fold runs whole on the comptime host, once per evaluation, not per nested call (C-Interpret).
@@ -440,6 +451,47 @@ private Folding dispatch(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 		case doir.core.host.HookResult.failed: return Folding.failed;
 		case doir.core.host.HookResult.pending: return Folding.pending;
 	}
+}
+
+// Folds a comptime aggregate constructor, recording field values in `ComptimeAggregate` for `compiler.field_of` and `compiler.attributes.set` (`TF-Construct`, `AT-Core`).
+private Folding foldAggregateConstructor(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId declaration, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)[] values, size_t depth, ref doir.core.components.semantics.Comptime result) {
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
+	scope(exit) fp.dynarray.free(fields);
+	if (!doir.core.types.fieldsOf(evaluation, callee, fields)) return Folding.failed;
+	immutable isUnion = (doir.core.types.flagsAt(evaluation, callee, doir.core.positions.end) & doir.core.components.ast.Flags.Union) != 0;
+	immutable expected = isUnion ? (fp.dynarray.size(fields) > 0 ? 1 : 0) : fp.dynarray.size(fields);
+	if (values.length != expected) return Folding.pending;
+	auto store = evaluation.store;
+	ecrs.registry.EntityId holder = declaration;
+	if (depth > 0) {
+		holder = doir.core.evaluation.createEntity(evaluation, site);
+		if (holder == ecrs.registry.invalidEntity
+			|| !ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, holder, doir.core.components.ast.TypeOf([callee]))
+			|| !ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, holder, doir.core.components.semantics.MadeFor([site]))) {
+			evaluation.refused = true;
+			return Folding.failed;
+		}
+	}
+	doir.core.components.semantics.ComptimeAggregate aggregate;
+	bool ownsAggregate = true;
+	scope(exit) if (ownsAggregate) aggregate.finalize();
+	foreach (item; values) {
+		if (!fp.dynarray.pushBack(aggregate.items, item)) {
+			evaluation.refused = true;
+			return Folding.failed;
+		}
+	}
+	if (!ecrs.context.setComponent!(doir.core.components.semantics.ComptimeAggregate)(*store, holder, aggregate)) {
+		evaluation.refused = true;
+		return Folding.failed;
+	}
+	ownsAggregate = false;
+	if (!doir.core.evaluation.wrote!(doir.core.components.semantics.ComptimeAggregate)(evaluation, holder)) {
+		evaluation.refused = true;
+		return Folding.failed;
+	}
+	result = doir.core.components.semantics.Comptime([holder], 0, doir.core.components.semantics.ComptimeKind.entity);
+	return Folding.folded;
 }
 
 // A number a hook handed back untyped takes the type `declaration` declares, so a primitive reading its width can use it (C-Interpret).

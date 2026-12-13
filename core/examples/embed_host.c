@@ -514,6 +514,33 @@ int main(int argc, char** argv) {
 	CHECK(report != NULL && strstr(report, "broken.doir") != NULL, "Ariadne report contains filename");
 	doir_free_string(report);
 
+	/* 10. Programmatic IR builder (`doir_builder_*`, zero DOIR source parsing) */
+	doir_context_t* builder_ctx = NULL;
+	st = want_core
+		? doir_core_jit_create(&warm_opts, &builder_ctx)
+		: doir_mizu_jit_create(&warm_opts, &builder_ctx);
+	CHECK(st == DOIR_OK && builder_ctx != NULL, "create builder context");
+	doir_entity_t broot = doir_builder_root(builder_ctx);
+	doir_entity_t u64_ty = doir_builder_lookup(builder_ctx, "std.numbers.u64");
+	doir_entity_t add_fn = doir_builder_lookup(builder_ctx, "std.integer.add");
+	doir_entity_t ret_fn = doir_builder_lookup(builder_ctx, "std.return");
+	CHECK(broot != DOIR_INVALID_ENTITY && u64_ty != DOIR_INVALID_ENTITY, "builder root & u64 type");
+	CHECK(add_fn != DOIR_INVALID_ENTITY && ret_fn != DOIR_INVALID_ENTITY, "builder add & return lookup");
+	doir_entity_t fn_ty = doir_builder_create_function_type(builder_ctx, broot, DOIR_INVALID_ENTITY, "sum_t", u64_ty);
+	doir_entity_t pa = doir_builder_create_parameter(builder_ctx, fn_ty, "a", u64_ty);
+	doir_entity_t pb = doir_builder_create_parameter(builder_ctx, fn_ty, "b", u64_ty);
+	doir_entity_t bfn = doir_builder_create_function(builder_ctx, broot, DOIR_INVALID_ENTITY, "builder_sum", fn_ty);
+	doir_entity_t add_call = doir_builder_create_call(builder_ctx, bfn, DOIR_INVALID_ENTITY, u64_ty, add_fn);
+	CHECK(doir_builder_append_argument(builder_ctx, add_call, pa) == add_call, "builder append arg a");
+	CHECK(doir_builder_append_argument(builder_ctx, add_call, pb) == add_call, "builder append arg b");
+	doir_entity_t ret_call = doir_builder_create_call(builder_ctx, bfn, DOIR_INVALID_ENTITY, u64_ty, ret_fn);
+	CHECK(doir_builder_append_argument(builder_ctx, ret_call, add_call) == ret_call, "builder append ret");
+	CHECK(doir_builder_finish(builder_ctx) == DOIR_OK, "builder_finish ok");
+	doir_value_t bargs[2] = { doir_val_u64(19u), doir_val_u64(23u) };
+	CHECK(doir_call(builder_ctx, "builder_sum", bargs, 2u, &res) == DOIR_OK, "call builder_sum");
+	CHECK(res.kind == DOIR_VAL_U64 && res.as.u64 == 42u, "builder_sum(19, 23) == 42");
+	doir_context_destroy(builder_ctx);
+
 	printf("embed_host [%s/%s]: ok (fib20=%llu, pipeline=%llu, vfs_hits=%zu)\n",
 		tier_arg,
 		doir_context_backend_name(ctx),

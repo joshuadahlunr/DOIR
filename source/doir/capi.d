@@ -267,6 +267,9 @@ private static immutable doir.core.capi.ContextOps fullContextOps = doir.core.ca
 	&fullDiagnosticsText,
 	&fullExportStdBin,
 	&fullExportBackendBin,
+	&fullBuilderEvaluation,
+	&fullBuilderRoot,
+	&fullBuilderFinish,
 );
 
 
@@ -932,6 +935,41 @@ private int fullExportBackendBin(doir.core.capi.DoirContext* raw, ubyte** outByt
 	return doir.core.capi.allocCBytes(fp.dynarray.slice(bytes), outBytes, outLen);
 }
 
+// wrapper: ContextOps vtable slot returning FullContext's evaluation for `doir_builder_*`
+private doir.core.evaluation.Evaluation* fullBuilderEvaluation(doir.core.capi.DoirContext* raw) @trusted {
+	return &activeBuild(cast(FullContext*) raw).semantics.evaluation;
+}
+
+private ecrs.registry.EntityId fullBuilderRoot(doir.core.capi.DoirContext* raw) @trusted {
+	auto context = cast(FullContext*) raw;
+	if (!context.customMode && context.activeRoot != ecrs.registry.invalidEntity)
+		return context.activeRoot;
+	if (fullLoadSource(raw, "<builder>", "") != doir.core.capi.DoirStatus.DOIR_OK)
+		return ecrs.registry.invalidEntity;
+	return context.activeRoot;
+}
+
+private int fullBuilderFinish(doir.core.capi.DoirContext* raw) @trusted {
+	auto context = cast(FullContext*) raw;
+	auto build = activeBuild(context);
+	immutable root = context.customMode ? build.semantics.evaluation.program : context.activeRoot;
+	if (root == ecrs.registry.invalidEntity) return doir.core.capi.DoirStatus.DOIR_ERR_INVALID_ARG;
+	clearBuildEvalDiagnostics(build.semantics.evaluation);
+	auto jit = activeJit(context);
+	doir.core.jit.clearLastTrap(*jit);
+	doir.core.jit.invalidateAllSlots(*jit);
+	++context.customRevision;
+	immutable evaluated = !context.customMode
+		? doir.build.evaluateDocument(*build, root)
+		: doir.core.evaluation.evaluateFile!((ref state, declaration) => doir.query.query!(doir.semantics.Evaluate)(*build.activeEngine, doir.semantics.Evaluate.Key([declaration])) !is null)(build.semantics.evaluation, root);
+	collectFullDiagnostics(*context);
+	if (!evaluated) return doir.core.capi.DoirStatus.DOIR_ERR_OOM;
+	foreach (ref item; fp.dynarray.slice(context.diagnostics))
+		if (item.severity == doir.core.capi.DoirDiagSeverity.DOIR_DIAG_ERROR)
+			return doir.core.capi.DoirStatus.DOIR_ERR_SEMANTIC;
+	return doir.core.capi.DoirStatus.DOIR_OK;
+}
+
 
 // --- FullContext diagnostics helpers -----------------------------------------
 
@@ -1094,4 +1132,37 @@ private void collectFullDiagnostics(ref FullContext context) @trusted {
 	alias RunDslFn = extern(C) ulong function(ulong) @nogc nothrow;
 	auto directFn = cast(RunDslFn) direct;
 	assert(directFn(100) == 120, "direct address_of(run_dsl)(100) == 120");
+
+	// 3. Programmatic IR builder (`doir_builder_*`) constructs a function on Full JIT and executes it.
+	static import doir.core.capi_builder;
+	DoirFullOptions builderOpts;
+	doir_full_options_init(&builderOpts);
+	doir.core.capi.DoirContext* builderCtx = null;
+	assert(doir_full_jit_create(&builderOpts, &builderCtx) == doir.core.capi.DoirStatus.DOIR_OK, "creates Full JIT builder context");
+	scope(exit) doir.core.capi.doir_context_destroy(builderCtx);
+	immutable root = doir.core.capi_builder.doir_builder_root(builderCtx);
+	immutable u64Ty = doir.core.capi_builder.doir_builder_lookup(builderCtx, "std.numbers.u64");
+	immutable addFn = doir.core.capi_builder.doir_builder_lookup(builderCtx, "std.integer.add");
+	immutable retFn = doir.core.capi_builder.doir_builder_lookup(builderCtx, "std.return");
+	assert(root != doir.core.capi_builder.invalidEntityHandle, "builder root created");
+	assert(u64Ty != doir.core.capi_builder.invalidEntityHandle, "lookup std.numbers.u64");
+	assert(addFn != doir.core.capi_builder.invalidEntityHandle, "lookup std.integer.add");
+	assert(retFn != doir.core.capi_builder.invalidEntityHandle, "lookup std.return");
+	immutable fnType = doir.core.capi_builder.doir_builder_create_function_type(builderCtx, root, 0, "sum_t", u64Ty);
+	immutable paramA = doir.core.capi_builder.doir_builder_create_parameter(builderCtx, fnType, "a", u64Ty);
+	immutable paramB = doir.core.capi_builder.doir_builder_create_parameter(builderCtx, fnType, "b", u64Ty);
+	immutable sumFn = doir.core.capi_builder.doir_builder_create_function(builderCtx, root, 0, "builder_sum", fnType);
+	immutable addCall = doir.core.capi_builder.doir_builder_create_call(builderCtx, sumFn, 0, u64Ty, addFn);
+	assert(doir.core.capi_builder.doir_builder_append_argument(builderCtx, addCall, paramA) == addCall, "appends paramA");
+	assert(doir.core.capi_builder.doir_builder_append_argument(builderCtx, addCall, paramB) == addCall, "appends paramB");
+	immutable retCall = doir.core.capi_builder.doir_builder_create_call(builderCtx, sumFn, 0, u64Ty, retFn);
+	assert(doir.core.capi_builder.doir_builder_append_argument(builderCtx, retCall, addCall) == retCall, "appends return value");
+	assert(doir.core.capi_builder.doir_builder_finish(builderCtx) == doir.core.capi.DoirStatus.DOIR_OK, "builder_finish succeeds on Full JIT");
+	doir.core.capi.DoirValue[2] sumArgs;
+	sumArgs[0].kind = doir.core.capi.DoirValueKind.DOIR_VAL_U64;
+	sumArgs[0].as.u64 = 19;
+	sumArgs[1].kind = doir.core.capi.DoirValueKind.DOIR_VAL_U64;
+	sumArgs[1].as.u64 = 23;
+	assert(doir.core.capi.doir_call(builderCtx, "builder_sum", sumArgs.ptr, 2, &outVal) == doir.core.capi.DoirStatus.DOIR_OK, "calls builder_sum on Full JIT");
+	assert(outVal.as.u64 == 42, "builder_sum(19, 23) == 42");
 }

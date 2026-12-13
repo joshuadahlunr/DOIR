@@ -503,13 +503,7 @@ std : namespace = {
 		}
 
 		source_location : namespace = {
-			export location : type = {
-				file : c_string
-				start_byte : pointer_sized
-				end_byte : pointer_sized
-			}
-			core_attribute_id : pointer_sized = 1
-			_ : type = std.types.set_attribute_id(location, core_attribute_id)
+			export location : alias = compiler.attributes.core.location
 
 			get_t : type = (e: entity) -> location
 			_ : type = std.types.always_comptime(get_t)

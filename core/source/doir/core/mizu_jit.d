@@ -1268,6 +1268,8 @@ private ulong resolveStaticAddress(ref Emitter emitter, ecrs.registry.EntityId s
 
 private ulong comptimeBitsOf(ref Emitter emitter, ref const doir.core.components.semantics.Comptime constant) {
 	if (constant.kind == doir.core.components.semantics.ComptimeKind.entity) return cast(ulong) constant.entity;
+	if (constant.kind == doir.core.components.semantics.ComptimeKind.coreAttribute)
+		return cast(ulong) constant.entity | ((constant.bits & 0xFFFF_FFFFUL) << 32);
 	if (constant.kind == doir.core.components.semantics.ComptimeKind.staticPointer)
 		return resolveStaticAddress(emitter, constant.entity, constant.bits);
 	return constant.bits;

@@ -19,25 +19,389 @@ _ : type = {}	// the placeholder `_` in type position: one shared entity, replac
 
 compiler : namespace = {
 	// Primitive type constructors.
-	// `pointer_sized` and `byte` are the only two the builtin block itself builds; everything else is a layout the machine level asks for.
+	// `base_type` and `signed_base_type` stamp `Flags.Integer`; `float_base_type` stamps `Flags.Float`; `bfloat_base_type` stamps `Flags.Float | Flags.BFloat` (`S-Numeric`).
 	base_type_t : type = (size_bits: pointer_sized, align_bits: pointer_sized) -> type	// Comptime
 	base_type : base_type_t
-	comptime_base_type : base_type_t	// as base_type, but AlwaysComptime with a fresh discriminator
-	// As base_type, carrying Signed or Float and its reserved discriminator (S-Numeric), so signed, unsigned and float types of one layout are three types.
+	comptime_base_type : base_type_t	// as base_type, without Integer, carrying AlwaysComptime and a fresh discriminator
+	// As base_type, carrying Integer | Signed and the reserved signed discriminator (S-Numeric), so signed, unsigned and float types of one layout are three types.
 	// Needed before level 1 runs: a backend declares its integer and float types with them (H-Boot).
 	signed_base_type : base_type_t
 	float_base_type : base_type_t
+	// Brain floating-point constructor (`bf16`): carries Float | BFloat and a reserved discriminator distinct from IEEE binary floats (`S-Numeric`, `N-Float`).
+	bfloat_base_type : base_type_t
 
-	%64 : pointer_sized = 64
-	pointer_sized : type = base_type(%64, %64)
-
+	%1 : pointer_sized = 1
 	%8 : pointer_sized = 8
+	%16 : pointer_sized = 16
+	%32 : pointer_sized = 32
+	%64 : pointer_sized = 64
+
+	// Host fixed-width scalar types shared by Level-0 floor contracts and pinned ECRS component layouts (`AT-Core`).
+	bit : type = base_type(%1, %1)
 	byte : type = base_type(%8, %8)
+	u16 : type = base_type(%16, %16)
+	u32 : type = base_type(%32, %32)
+	i32 : type = signed_base_type(%32, %32)
+	u64 : type = base_type(%64, %64)
+	i64 : type = signed_base_type(%64, %64)
+	pointer_sized : type = base_type(%64, %64)
 	byte_pointer : type = pointer(byte)
 
-	// The entity handle (E-Remap): host-word layout, a reserved discriminator, and AlwaysComptime, so an id never reaches runtime or memory (MEM-Escape).
-	// `std.meta.entity` aliases it; it is here because `compiler_impl` needs it (L-Mono).
+	// Always-comptime core handles shared across Level 0, Level 1, and `std` (`L-Mono`, `E-Remap`, `MEM-Escape`).
+	// `std.meta.entity` aliases `entity`; it is here because `compiler_impl` needs it (L-Mono).
 	entity : type = comptime_base_type(%64, %64)
+	// Sentinel empty entity handle: appends at end of a block in `builder.*` (`IR-Build`) and selects the whole active store in `attributes.query_*` (`AT-Query`).
+	invalid_entity : entity
+	label : type = comptime_base_type(%64, %64)
+	atomic_ordering : type = comptime_base_type(%8, %8)
+
+	// Level-0 entity handle conversion, comptime aggregate field projection, and cross-width comptime string retyping (`RF-Entity`, `AT-Core`, `MEM-Escape`).
+	entity_of_t : type = (T: deduced type, binding: T) -> entity	// Comptime
+	entity_of : entity_of_t
+	from_entity_t : type = (target: entity) -> _	// Comptime
+	from_entity : from_entity_t
+	// Projects `field` directly out of a comptime aggregate value without storing it in memory, preserving `MEM-Escape` for `AlwaysComptime` fields and enabling Level-1 ECRS reads (`L-Mono`, `AT-Core`).
+	field_of_t : type = (T: deduced type, value: T, field: entity) -> _	// Comptime
+	field_of : field_of_t
+	// Converts a comptime pointer to UTF-8 bytes between host `compiler.byte_pointer` and target `std.c_string` without losing comptime provenance across 32/64-bit host/target boundaries (`H-Target`).
+	retype_string_t : type = (Toutput: deduced type, Tinput: deduced type, text: Tinput) -> Toutput	// Comptime
+	retype_string : retype_string_t
+	// Identity equality for Level-0 always-comptime handles (`entity`, `section`, `label`, `level`, `library`, `atomic_ordering`, `assembler.register`) without requiring `Flags.Integer` (`AT-Core`, `N-Kind`, `L-Mono`).
+	handle_equal_t : type = (T: deduced type, left: T, right: T) -> bit	// Comptime
+	handle_equal : handle_equal_t
+
+	// Direct ECRS attribute access, pinned core component schemas, and zero-allocation flat-slice store queries at Level 0 (`AT-Query`, `AT-Core`, `L-Mono`).
+	// Level-1 formats (`format.elf_dwarf.doir`), backends, and `std`-free builds call `compiler.attributes` directly; `std.attributes` and `std.meta.*` wrap it above Level 0.
+	attributes : namespace = {
+		id_of_type_t : type = (attribute_type: entity) -> pointer_sized	// Comptime
+		id_of_type : id_of_type_t
+		id_of_name_t : type = (name: byte_pointer) -> pointer_sized	// Comptime
+		id_of_name : id_of_name_t
+		set_attribute_id_t : type = (attribute_type: entity, attribute_id: pointer_sized) -> entity	// Comptime
+		set_attribute_id : set_attribute_id_t
+		has_t : type = (target: entity, attribute_id: pointer_sized) -> bit	// Comptime
+		has : has_t
+		mark_t : type = (target: entity, attribute_id: pointer_sized) -> entity	// Comptime
+		mark : mark_t
+		set_t : type = (T: deduced type, target: entity, attribute_id: pointer_sized, value: T) -> T	// Comptime
+		set : set_t
+		get_t : type = (target: entity, attribute_id: pointer_sized) -> _	// Comptime
+		get : get_t
+		query_count_t : type = (scope: entity, attribute_id: pointer_sized) -> pointer_sized	// Comptime
+		query_count : query_count_t
+		query_at_t : type = (scope: entity, attribute_id: pointer_sized, index: pointer_sized) -> entity	// Comptime
+		query_at : query_at_t
+		active_target_t : type = () -> pointer_sized	// Comptime
+		active_target : active_target_t
+
+		// Bit positions for `core.flags.bits` and `builder.apply_flag` (`AT-Core`, `M-Flag`, `SIMD-Vector`).
+		flag_bits : namespace = {
+			valueless : u64 = 1
+			namespace_flag : u64 = 2
+			export_flag : u64 = 4
+			comptime_flag : u64 = 8
+			always_comptime : u64 = 16
+			never_comptime : u64 = 32
+			union_flag : u64 = 64
+			packed_flag : u64 = 128
+			signed_flag : u64 = 256
+			float_flag : u64 = 512
+			bfloat_flag : u64 = 1024
+			read_only : u64 = 2048
+			inline_flag : u64 = 4096
+			never_inline : u64 = 8192
+			flatten_flag : u64 = 16384
+			tail_flag : u64 = 32768
+			terminator : u64 = 65536
+			pure : u64 = 131072
+			integer : u64 = 262144
+			vector : u64 = 524288
+		}
+
+		// Discriminants for `core.pointer_information.kind` keeping pointers, zero-length arrays, function pointers, and SIMD vectors distinct (`AT-Core`, `B-Loop`, `SIMD-Vector`).
+		pointer_kind : namespace = {
+			pointer : byte = 0
+			array : byte = 1
+			function_pointer : byte = 2
+			vector : byte = 3
+		}
+
+		// Payload discriminants for `core.comptime_value.kind` (`AT-Core`).
+		comptime_kind : namespace = {
+			integer : byte = 0
+			float_value : byte = 1
+			bytes : byte = 2
+			entity_handle : byte = 3
+			aggregate : byte = 4
+		}
+
+		// Provenance roles for `core.lowered_from.role` (`AT-Core`).
+		region_role : namespace = {
+			direct : byte = 0
+			branch_then : byte = 1
+			branch_else : byte = 2
+			loop_condition : byte = 3
+			loop_body : byte = 4
+			defer_cleanup : byte = 5
+			inline_splice : byte = 6
+		}
+
+		// Ordering categories for `core.effect_edge.kind` (`T-Order`, `MEM-Volatile`, `MEM-Atomic`).
+		effect_kind : namespace = {
+			memory : byte = 0
+			volatile_io : byte = 1
+			atomic : byte = 2
+			os_effect : byte = 3
+			bridge : byte = 4
+		}
+
+		// Storage kinds for `core.physical_register.kind` (`REG-Phys`).
+		register_storage_kind : namespace = {
+			register : byte = 0
+			spill_slot : byte = 1
+		}
+
+		// Symbol bindings for `core.linker_metadata.binding` (`O-Visibility`, `O-Linker`).
+		linker_binding : namespace = {
+			default_binding : byte = 0
+			weak : byte = 1
+		}
+
+		// Symbol visibilities for `core.linker_metadata.visibility` (`O-Visibility`, `O-Linker`).
+		linker_visibility : namespace = {
+			default_visibility : byte = 0
+			hidden : byte = 1
+			protected : byte = 2
+		}
+
+		// Reserved pinned-ID core ECRS component schemas (`AT-Core`, IDs 1..21; IDs 22..63 reserved; user attributes start at 64).
+		// Defined at Level 0 so Level-1 formats (`format.elf_dwarf.doir`), backends, `std`, and user libraries all share one schema (`L-Mono`).
+		core : namespace = {
+			id_location : pointer_sized = 1
+			id_flags : pointer_sized = 2
+			id_name : pointer_sized = 3
+			id_symbol_name : pointer_sized = 4
+			id_parent : pointer_sized = 5
+			id_block : pointer_sized = 6
+			id_type_of : pointer_sized = 7
+			id_type_definition : pointer_sized = 8
+			id_pointer_information : pointer_sized = 9
+			id_call_information : pointer_sized = 10
+			id_function_signature : pointer_sized = 11
+			id_comptime_value : pointer_sized = 12
+			id_lowered_from : pointer_sized = 13
+			id_effect_edge : pointer_sized = 14
+			id_extra_successor : pointer_sized = 15
+			id_physical_register : pointer_sized = 16
+			id_code_span : pointer_sized = 17
+			id_block_passes : pointer_sized = 18
+			id_linker_metadata : pointer_sized = 19
+			id_exception_personality : pointer_sized = 20
+			id_field_layout : pointer_sized = 21
+
+			location : type = {
+				file : byte_pointer
+				byte_start : pointer_sized
+				byte_end : pointer_sized
+			}
+			location_entity : entity = entity_of(location)
+			_ : entity = set_attribute_id(location_entity, id_location)
+
+			flags : type = {
+				bits : u64
+			}
+			flags_entity : entity = entity_of(flags)
+			_ : entity = set_attribute_id(flags_entity, id_flags)
+
+			name : type = {
+				text : byte_pointer
+			}
+			name_entity : entity = entity_of(name)
+			_ : entity = set_attribute_id(name_entity, id_name)
+
+			symbol_name : type = {
+				text : byte_pointer
+			}
+			symbol_name_entity : entity = entity_of(symbol_name)
+			_ : entity = set_attribute_id(symbol_name_entity, id_symbol_name)
+
+			parent : type = {
+				block : entity
+			}
+			parent_entity : entity = entity_of(parent)
+			_ : entity = set_attribute_id(parent_entity, id_parent)
+
+			block : type = {
+				count : pointer_sized
+			}
+			block_entity : entity = entity_of(block)
+			_ : entity = set_attribute_id(block_entity, id_block)
+
+			type_of : type = {
+				type_entity : entity
+			}
+			type_of_entity : entity = entity_of(type_of)
+			_ : entity = set_attribute_id(type_of_entity, id_type_of)
+
+			type_definition : type = {
+				size_bits : pointer_sized
+				alignment_bits : pointer_sized
+				stride_bits : pointer_sized
+				unique_discriminator : u64
+			}
+			type_definition_entity : entity = entity_of(type_definition)
+			_ : entity = set_attribute_id(type_definition_entity, id_type_definition)
+
+			pointer_information : type = {
+				kind : byte
+				pointee : entity
+				element_count : pointer_sized
+			}
+			pointer_information_entity : entity = entity_of(pointer_information)
+			_ : entity = set_attribute_id(pointer_information_entity, id_pointer_information)
+
+			call_information : type = {
+				callee : entity
+				argument_count : pointer_sized
+			}
+			call_information_entity : entity = entity_of(call_information)
+			_ : entity = set_attribute_id(call_information_entity, id_call_information)
+
+			function_signature : type = {
+				parameter_count : pointer_sized
+				return_type : entity
+			}
+			function_signature_entity : entity = entity_of(function_signature)
+			_ : entity = set_attribute_id(function_signature_entity, id_function_signature)
+
+			comptime_value : type = {
+				kind : byte
+				bits : u64
+				entity_reference : entity
+			}
+			comptime_value_entity : entity = entity_of(comptime_value)
+			_ : entity = set_attribute_id(comptime_value_entity, id_comptime_value)
+
+			lowered_from : type = {
+				source : entity
+				role : byte
+			}
+			lowered_from_entity : entity = entity_of(lowered_from)
+			_ : entity = set_attribute_id(lowered_from_entity, id_lowered_from)
+
+			effect_edge : type = {
+				previous : entity
+				kind : byte
+			}
+			effect_edge_entity : entity = entity_of(effect_edge)
+			_ : entity = set_attribute_id(effect_edge_entity, id_effect_edge)
+
+			// Multi-label extra CFG successors (`CFG-Edge`); read individual labels via `builder.extra_successor_at`.
+			extra_successor : type = {
+				count : pointer_sized
+			}
+			extra_successor_entity : entity = entity_of(extra_successor)
+			_ : entity = set_attribute_id(extra_successor_entity, id_extra_successor)
+
+			physical_register : type = {
+				kind : byte
+				register_index : u32
+				frame_offset : i32
+			}
+			physical_register_entity : entity = entity_of(physical_register)
+			_ : entity = set_attribute_id(physical_register_entity, id_physical_register)
+
+			code_span : type = {
+				section : compiler.section
+				start_offset : pointer_sized
+				end_offset : pointer_sized
+			}
+			code_span_entity : entity = entity_of(code_span)
+			_ : entity = set_attribute_id(code_span_entity, id_code_span)
+
+			block_passes : type = {
+				pass_names : byte_pointer
+			}
+			block_passes_entity : entity = entity_of(block_passes)
+			_ : entity = set_attribute_id(block_passes_entity, id_block_passes)
+
+			linker_metadata : type = {
+				binding : byte
+				visibility : byte
+				section_group : byte_pointer
+				symbol_version : byte_pointer
+				initialization_priority : i32
+			}
+			linker_metadata_entity : entity = entity_of(linker_metadata)
+			_ : entity = set_attribute_id(linker_metadata_entity, id_linker_metadata)
+
+			exception_personality : type = {
+				personality_function : entity
+			}
+			exception_personality_entity : entity = entity_of(exception_personality)
+			_ : entity = set_attribute_id(exception_personality_entity, id_exception_personality)
+
+			// Aggregate field bit offset stamped during `S-Field` layout, read directly by `std.meta.types.field_offset_bits` and Level-1 DWARF emitters (`AT-Core`, `RF-Fields`).
+			field_layout : type = {
+				offset_bits : pointer_sized
+			}
+			field_layout_entity : entity = entity_of(field_layout)
+			_ : entity = set_attribute_id(field_layout_entity, id_field_layout)
+		}
+	}
+
+	// Canonical programmatic IR builder at Level 0 (`IR-Build`, `IR-Invariants`, `IR-Determinism`, `IR-Clone`).
+	// Used identically by the DOIR parser, `I-Language` frontends, C embedders, Level-1 passes, and `std.meta.builder`.
+	builder : namespace = {
+		create_scope_t : type = (parent: entity, insert_before: entity, name: byte_pointer) -> entity	// Comptime
+		create_block : create_scope_t
+		create_namespace : create_scope_t
+		create_type : create_scope_t
+		create_function_type_t : type = (parent: entity, insert_before: entity, name: byte_pointer, return_type: entity) -> entity	// Comptime
+		create_function_type : create_function_type_t
+		create_parameter_t : type = (function_type: entity, name: byte_pointer, parameter_type: entity) -> entity	// Comptime
+		create_parameter : create_parameter_t
+		create_function_t : type = (parent: entity, insert_before: entity, name: byte_pointer, function_type: entity) -> entity	// Comptime
+		create_function : create_function_t
+		create_valueless_t : type = (parent: entity, insert_before: entity, name: byte_pointer, declaration_type: entity) -> entity	// Comptime
+		create_valueless : create_valueless_t
+		create_alias_t : type = (parent: entity, insert_before: entity, name: byte_pointer, target: entity) -> entity	// Comptime
+		create_alias : create_alias_t
+		create_integer_constant_t : type = (block: entity, insert_before: entity, type_entity: entity, bits: u64) -> entity	// Comptime
+		create_integer_constant : create_integer_constant_t
+		create_float_constant : create_integer_constant_t
+		create_byte_constant_t : type = (block: entity, insert_before: entity, type_entity: entity, data: byte_pointer, length: pointer_sized) -> entity	// Comptime
+		create_byte_constant : create_byte_constant_t
+		create_call_t : type = (block: entity, insert_before: entity, result_type: entity, callee: entity) -> entity	// Comptime
+		create_call : create_call_t
+		append_argument_t : type = (call: entity, argument: entity) -> entity	// Comptime
+		append_argument : append_argument_t
+		indexed_t : type = (owner: entity, index: pointer_sized) -> entity	// Comptime
+		statement_at : indexed_t
+		argument_at : indexed_t
+		parameter_at : indexed_t
+		clone_block_t : type = (source_block: entity, target_parent: entity, insert_before: entity) -> entity	// Comptime
+		clone_block : clone_block_t
+		replace_callee_t : type = (call: entity, new_callee: entity) -> entity	// Comptime
+		replace_callee : replace_callee_t
+		replace_argument_t : type = (call: entity, index: pointer_sized, new_argument: entity) -> entity	// Comptime
+		replace_argument : replace_argument_t
+		replace_uses_t : type = (old_entity: entity, new_entity: entity) -> pointer_sized	// Comptime
+		replace_uses : replace_uses_t
+		move_statement_t : type = (statement: entity, target_block: entity, insert_before: entity) -> bit	// Comptime
+		move_statement : move_statement_t
+		remove_statement_t : type = (block: entity, statement: entity) -> bit	// Comptime
+		remove_statement : remove_statement_t
+		apply_flag_t : type = (target: entity, flag_bit: u64) -> entity	// Comptime
+		apply_flag : apply_flag_t
+		set_source_location_t : type = (target: entity, file: byte_pointer, byte_start: pointer_sized, byte_end: pointer_sized) -> entity	// Comptime
+		set_source_location : set_source_location_t
+		// Attaches and reads out-of-band CFG successor labels on a statement (`CFG-Edge`).
+		add_extra_successor_t : type = (statement: entity, target_label: entity) -> entity	// Comptime
+		add_extra_successor : add_extra_successor_t
+		extra_successor_at_t : type = (statement: entity, index: pointer_sized) -> entity	// Comptime
+		extra_successor_at : extra_successor_at_t
+	}
 
 	// Call introspection primitives for compiler_impl hooks (L-Mono, T-Bridge).
 	argument_count_t : type = (call: entity) -> pointer_sized	// Comptime
@@ -218,6 +582,7 @@ compiler : namespace = {
 	indicate_return : return_t
 
 	return_value_t : type = (T: deduced type, value: T) -> T
+	_ : type = mark_terminator(return_value_t)
 	return : return_value_t
 	block_result : return_value_t
 
@@ -226,9 +591,12 @@ compiler : namespace = {
 	pointer : pointer_t
 
 	modifier_t : type = (T: type) -> type	// Comptime
+	always_comptime : modifier_t
 	always_inline : modifier_t
 	// Whether a call may be folded is a property of its callee, so the flag has to be reachable on a type from the level that declares it.
 	never_comptime : modifier_t
+	// Marks a function type as a block terminator (`WF-Term`, `B-Defer`).
+	mark_terminator : modifier_t
 
 	// Disables recording `LoweredFrom` provenance links and releases detached lowered IR blocks after codegen, trading correspondence and provenance-guided optimizations for smaller store and output sizes.
 	disable_lowering_provenance_t : type = () -> void	// Comptime

@@ -37,6 +37,8 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"doir.core.typing",
 	"doir.core.host_names",
 	"doir.core.host_ir",
+	"doir.core.attributes",
+	"doir.core.ir_builder",
 	"doir.core.host",
 	"doir.core.folding",
 	"doir.core.profile",
@@ -51,6 +53,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"doir.core.jit_native",
 	"doir.core.comptime",
 	"doir.core.capi",
+	"doir.core.capi_builder",
 );
 
 private int runEveryTest() {

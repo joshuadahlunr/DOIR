@@ -1099,6 +1099,10 @@ private doir.core.lowering.Lowered tryEmitComptimeToRuntimeConstant(ref ActiveFu
 			handled = true;
 			return emitComptimeIntToRuntime(active, evaluation, statement, constant.entity);
 		}
+		if (constant.kind == doir.core.components.semantics.ComptimeKind.coreAttribute) {
+			handled = true;
+			return emitComptimeIntToRuntime(active, evaluation, statement, cast(ulong) constant.entity | ((constant.bits & 0xFFFF_FFFFUL) << 32));
+		}
 	}
 	if (constant.kind == doir.core.components.semantics.ComptimeKind.pointer) {
 		handled = true;
@@ -1266,6 +1270,8 @@ private doir.core.lowering.Lowered pushComptimeHookOperand(ref ActiveFunction ac
 			bits = constant.bits;
 		else if (constant.kind == doir.core.components.semantics.ComptimeKind.entity)
 			bits = constant.entity;
+		else if (constant.kind == doir.core.components.semantics.ComptimeKind.coreAttribute)
+			bits = cast(ulong) constant.entity | ((constant.bits & 0xFFFF_FFFFUL) << 32);
 		else if ((constant.kind == doir.core.components.semantics.ComptimeKind.staticPointer || constant.kind == doir.core.components.semantics.ComptimeKind.bytes)
 			&& active.standalone.registerComptimeConstant !is null) {
 			if (!active.standalone.registerComptimeConstant(active.standalone.context, *constant, evaluation, bits))
@@ -1567,7 +1573,9 @@ private doir.core.lowering.Lowered executeLine(ref BodyRunner runner, ecrs.regis
 
 	char[256] pathBuf;
 	const path = doir.core.folding.stdPath(*evaluation, callee, pathBuf);
-	if (path == "meta.entity_of" && rawArgs.length == 1) {
+	char[128] builtinBuf;
+	const builtinName = path.length == 0 ? doir.core.profile.builtinPath(*evaluation, callee, builtinBuf) : null;
+	if ((path == "meta.entity_of" || builtinName == "entity_of") && rawArgs.length == 1) {
 		ecrs.registry.EntityId reflected = doir.core.types.through(*store, rawArgs[0]);
 		if (const found = findRunnerBinding(runner, rawArgs[0])) {
 			if (found.value.kind == doir.core.components.semantics.ComptimeKind.entity && found.value.entity != ecrs.registry.invalidEntity)
@@ -1593,9 +1601,9 @@ private doir.core.lowering.Lowered executeLine(ref BodyRunner runner, ecrs.regis
 		}
 		values[i] = found.get.value;
 	}
-	char[128] builtinBuf;
-	immutable isReturnOp = path == "return" || (path.length == 0 && doir.core.profile.builtinPath(*evaluation, callee, builtinBuf) == "return");
-	if (isReturnOp || path == "block_result") {
+	immutable isReturnOp = path == "return" || (path.length == 0 && builtinName == "return");
+	immutable isBlockResultOp = path == "block_result" || (path.length == 0 && builtinName == "block_result");
+	if (isReturnOp || isBlockResultOp) {
 		yield.yielded = true;
 		yield.returned = isReturnOp;
 		if (rawArgs.length == 1) yield.value = values[0];
@@ -1710,6 +1718,8 @@ private doir.core.host.HookResult materializeConstantInScratch(ref ActiveFunctio
 	ulong bits = constant.bits;
 	if (constant.kind == doir.core.components.semantics.ComptimeKind.entity) {
 		bits = constant.entity;
+	} else if (constant.kind == doir.core.components.semantics.ComptimeKind.coreAttribute) {
+		bits = cast(ulong) constant.entity | ((constant.bits & 0xFFFF_FFFFUL) << 32);
 	} else if (constant.kind == doir.core.components.semantics.ComptimeKind.staticPointer
 		|| constant.kind == doir.core.components.semantics.ComptimeKind.bytes) {
 		if (active.standalone is null || active.standalone.registerComptimeConstant is null

@@ -1001,8 +1001,10 @@ private Lowered lowerLine(ref State state, ecrs.registry.EntityId line, size_t d
 	if (argumentCount == fp.pointer.notFound)
 		return failLowering(*evaluation, line, "L-Lower: this call passes more arguments than core lowering binds", "pass at most sixteen arguments");
 	const arguments = argumentBuf[0 .. argumentCount];
-	if ((path == "meta.entity_of" || path == "meta.from_entity") && arguments.length == 1) {
-		immutable reflected = lowerMetaReflection(state, line, path, arguments[0]);
+	char[128] builtinBuf;
+	const builtinName = path.length == 0 ? doir.core.profile.builtinPath(*evaluation, callee, builtinBuf) : null;
+	if (isMetaReflectionOp(path, builtinName) && arguments.length == 1) {
+		immutable reflected = lowerMetaReflection(state, line, path == "meta.from_entity" || builtinName == "from_entity", arguments[0]);
 		if (reflected != Lowered.pending) return reflected;
 	}
 	Binding[maxArguments] given;
@@ -1016,22 +1018,31 @@ private Lowered lowerLine(ref State state, ecrs.registry.EntityId line, size_t d
 		given[i] = found.get;
 		hasRuntime |= given[i].kind != BindingKind.comptime;
 	}
-	if (path == "place_label") return placePrecreatedLabel(state, line);
-	char[128] builtinBuf;
-	immutable isReturnOp = path == "return" || (path.length == 0 && doir.core.profile.builtinPath(*evaluation, callee, builtinBuf) == "return");
-	if (isReturnOp || path == "block_result") return lowerTerminator(state, line, isReturnOp, given[0 .. arguments.length], yield);
-	if (path == "run_block" && arguments.length == 1) return spliceBlock(state, line, given[0], depth, RegionMode.directSplice, yield);
-	if (path == "if" && arguments.length == 3) return lowerIf(state, line, given[0 .. 3], depth, yield);
-	if (path == "while" && arguments.length == 2) return lowerWhile(state, line, given[0 .. 2], depth);
-	if (path == "for" && arguments.length == 4) return lowerFor(state, line, given[0 .. 4], depth);
-	if (path == "comptime_to_runtime" && arguments.length == 1) return lowerToRuntime(state, line, callee, given[0]);
-	return lowerCallOrFold(state, line, callee, path, given[0 .. arguments.length], hasRuntime, depth, mode);
+	return dispatchLoweredCall(state, line, callee, path, builtinName, given[0 .. arguments.length], hasRuntime, depth, mode, yield);
 }
 
-private Lowered lowerMetaReflection(ref State state, ecrs.registry.EntityId line, const(char)[] path, ecrs.registry.EntityId argument) {
+private bool isMetaReflectionOp(const(char)[] path, const(char)[] builtinName) {
+	return path == "meta.entity_of" || path == "meta.from_entity" || builtinName == "entity_of" || builtinName == "from_entity";
+}
+
+// bounded: `maxDepth`, through `lowerCallOrFold` / `spliceBlock` / `lowerIf` / `lowerWhile` / `lowerFor`
+private Lowered dispatchLoweredCall(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(char)[] builtinName, const(Binding)[] given, bool hasRuntime, size_t depth, RegionMode mode, ref Yield yield) {
+	if (path == "place_label") return placePrecreatedLabel(state, line);
+	immutable isReturnOp = path == "return" || (path.length == 0 && builtinName == "return");
+	immutable isBlockResultOp = path == "block_result" || (path.length == 0 && builtinName == "block_result");
+	if (isReturnOp || isBlockResultOp) return lowerTerminator(state, line, isReturnOp, given, yield);
+	if (path == "run_block" && given.length == 1) return spliceBlock(state, line, given[0], depth, RegionMode.directSplice, yield);
+	if (path == "if" && given.length == 3) return lowerIf(state, line, given[0 .. 3], depth, yield);
+	if (path == "while" && given.length == 2) return lowerWhile(state, line, given[0 .. 2], depth);
+	if (path == "for" && given.length == 4) return lowerFor(state, line, given[0 .. 4], depth);
+	if (path == "comptime_to_runtime" && given.length == 1) return lowerToRuntime(state, line, callee, given[0]);
+	return lowerCallOrFold(state, line, callee, path, given, hasRuntime, depth, mode);
+}
+
+private Lowered lowerMetaReflection(ref State state, ecrs.registry.EntityId line, bool isFromEntity, ecrs.registry.EntityId argument) {
 	auto evaluation = state.evaluation;
 	auto store = evaluation.store;
-	if (path == "meta.from_entity") {
+	if (isFromEntity) {
 		const found = lookUpOperand(state, argument);
 		if (!found.isNull && found.get.kind == BindingKind.runtime)
 			return pushBinding(state, Binding(line, found.get.loweredEntity, resolvedLineType(state, line), doir.core.components.semantics.Comptime.init, BindingKind.runtime)) ? Lowered.done : Lowered.failed;

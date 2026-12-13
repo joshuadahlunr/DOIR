@@ -472,6 +472,10 @@ private extern(C) bool dispatchStatementHook(
 				session.hookPending = true;
 				return false;
 			}
+			if (folded.kind == doir.core.components.semantics.ComptimeKind.coreAttribute) {
+				*resultBits = cast(ulong) folded.entity | ((folded.bits & 0xFFFF_FFFFUL) << 32);
+				return true;
+			}
 			*resultBits = folded.kind == doir.core.components.semantics.ComptimeKind.entity ? cast(ulong) folded.entity : folded.bits;
 			return true;
 		case doir.core.folding.Folding.pending:
@@ -494,6 +498,12 @@ private doir.core.components.semantics.Comptime reconstructOperand(
 	if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, operand))
 		return *constant;
 	immutable type = declaredTypeOf(evaluation, operand);
+	if (isCoreAttributeStructType(evaluation, type)) {
+		immutable meta = bits >> 32;
+		if (meta != 0)
+			return doir.core.components.semantics.Comptime([cast(ecrs.registry.EntityId) (bits & 0xFFFF_FFFFUL)], meta, doir.core.components.semantics.ComptimeKind.coreAttribute);
+		return doir.core.components.semantics.Comptime([cast(ecrs.registry.EntityId) bits], 0, doir.core.components.semantics.ComptimeKind.entity);
+	}
 	if (isEntityType(evaluation, type))
 		return doir.core.components.semantics.Comptime([cast(ecrs.registry.EntityId) bits], 0, doir.core.components.semantics.ComptimeKind.entity);
 	if (doir.core.types.shapeOf(*store, type) == doir.core.types.Shape.pointer) {
@@ -547,7 +557,10 @@ private bool splitCallArguments(
 			if (output.runtimeArgCount >= output.runtimeArgs.length) return false;
 			output.argClasses[output.runtimeArgCount] = kindOf(evaluation, valueTypeOf(evaluation, boundValue, paramType)) == doir.core.components.semantics.ComptimeKind.float_
 				? doir.core.regalloc.RegisterClass.floating : doir.core.regalloc.RegisterClass.general;
-			output.runtimeArgs[output.runtimeArgCount++] = boundValue.kind == doir.core.components.semantics.ComptimeKind.entity ? cast(ulong) boundValue.entity : boundValue.bits;
+			if (boundValue.kind == doir.core.components.semantics.ComptimeKind.coreAttribute)
+				output.runtimeArgs[output.runtimeArgCount++] = cast(ulong) boundValue.entity | ((boundValue.bits & 0xFFFF_FFFFUL) << 32);
+			else
+				output.runtimeArgs[output.runtimeArgCount++] = boundValue.kind == doir.core.components.semantics.ComptimeKind.entity ? cast(ulong) boundValue.entity : boundValue.bits;
 		}
 	}
 	if (nextValue != values.length) return false;
@@ -634,7 +647,10 @@ private doir.core.host.HookResult writeReturnValue(
 			result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 0, doir.core.components.semantics.ComptimeKind.none);
 			return doir.core.host.HookResult.done;
 		case ReturnCategory.entity:
-			result = doir.core.components.semantics.Comptime([cast(ecrs.registry.EntityId) rawResult], 0, doir.core.components.semantics.ComptimeKind.entity);
+			if (isCoreAttributeStructType(evaluation, returnKind.type) && (rawResult >> 32) != 0)
+				result = doir.core.components.semantics.Comptime([cast(ecrs.registry.EntityId) (rawResult & 0xFFFF_FFFFUL)], rawResult >> 32, doir.core.components.semantics.ComptimeKind.coreAttribute);
+			else
+				result = doir.core.components.semantics.Comptime([cast(ecrs.registry.EntityId) rawResult], 0, doir.core.components.semantics.ComptimeKind.entity);
 			return doir.core.host.HookResult.done;
 		case ReturnCategory.pointer:
 			immutable owned = rawResult != 0 && memory !is null && doir.core.std.memory.ownsAddress(*memory, cast(const(ubyte)*) cast(size_t) rawResult);
@@ -662,13 +678,24 @@ private ecrs.registry.EntityId valueTypeOf(ref doir.core.evaluation.Evaluation e
 	return fallback;
 }
 
+private bool isCoreAttributeStructType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type) {
+	if (type == ecrs.registry.invalidEntity) return false;
+	const attrId = ecrs.context.findComponent!(doir.core.components.types.AttributeId)(*evaluation.store, type);
+	return attrId !is null && attrId.value >= doir.core.components.types.CoreAttributeId.location
+		&& attrId.value <= doir.core.components.types.CoreAttributeId.fieldLayout;
+}
+
 private bool isEntityType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type) {
 	if (type == ecrs.registry.invalidEntity) return false;
+	if (isCoreAttributeStructType(evaluation, type)) return true;
 	char[128] builtinBuffer;
+	const builtinName = doir.core.profile.builtinPath(evaluation, type, builtinBuffer);
 	char[256] stdBuffer;
 	const stdName = doir.core.folding.stdPath(evaluation, type, stdBuffer);
 	return type == doir.core.resolution.builtinNamed(evaluation, "type")
-		|| doir.core.profile.builtinPath(evaluation, type, builtinBuffer) == "entity"
+		|| builtinName == "entity"
+		|| builtinName == "label"
+		|| builtinName == "atomic_ordering"
 		|| stdName == "meta.entity"
 		|| stdName == "meta.source_location.location";
 }

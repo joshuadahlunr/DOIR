@@ -424,6 +424,172 @@ DOIR_API doir_status_t doir_export_backend_bin(
 
 DOIR_API void doir_free_bytes(uint8_t* bytes);
 
+/* --- programmatic IR builder (`IR-Build`, `IR-Clone`, `CFG-Edge`) -------- */
+
+typedef uint32_t doir_entity_t;
+#define DOIR_INVALID_ENTITY ((doir_entity_t) 0u)
+
+DOIR_API doir_entity_t doir_builder_root(doir_context_t* ctx);
+DOIR_API doir_entity_t doir_builder_lookup(doir_context_t* ctx, const char* path);
+DOIR_API doir_status_t doir_builder_finish(doir_context_t* ctx);
+
+DOIR_API doir_entity_t doir_builder_create_block(
+	doir_context_t* ctx,
+	doir_entity_t parent,
+	doir_entity_t insert_before,
+	const char* name
+);
+DOIR_API doir_entity_t doir_builder_create_namespace(
+	doir_context_t* ctx,
+	doir_entity_t parent,
+	doir_entity_t insert_before,
+	const char* name
+);
+DOIR_API doir_entity_t doir_builder_create_type(
+	doir_context_t* ctx,
+	doir_entity_t parent,
+	doir_entity_t insert_before,
+	const char* name
+);
+DOIR_API doir_entity_t doir_builder_create_function_type(
+	doir_context_t* ctx,
+	doir_entity_t parent,
+	doir_entity_t insert_before,
+	const char* name,
+	doir_entity_t return_type
+);
+DOIR_API doir_entity_t doir_builder_create_parameter(
+	doir_context_t* ctx,
+	doir_entity_t function_type,
+	const char* name,
+	doir_entity_t parameter_type
+);
+DOIR_API doir_entity_t doir_builder_create_function(
+	doir_context_t* ctx,
+	doir_entity_t parent,
+	doir_entity_t insert_before,
+	const char* name,
+	doir_entity_t function_type
+);
+DOIR_API doir_entity_t doir_builder_create_valueless(
+	doir_context_t* ctx,
+	doir_entity_t parent,
+	doir_entity_t insert_before,
+	const char* name,
+	doir_entity_t declaration_type
+);
+DOIR_API doir_entity_t doir_builder_create_alias(
+	doir_context_t* ctx,
+	doir_entity_t parent,
+	doir_entity_t insert_before,
+	const char* name,
+	doir_entity_t target
+);
+DOIR_API doir_entity_t doir_builder_create_integer_constant(
+	doir_context_t* ctx,
+	doir_entity_t block,
+	doir_entity_t insert_before,
+	doir_entity_t type_entity,
+	uint64_t bits
+);
+DOIR_API doir_entity_t doir_builder_create_float_constant(
+	doir_context_t* ctx,
+	doir_entity_t block,
+	doir_entity_t insert_before,
+	doir_entity_t type_entity,
+	uint64_t bits
+);
+DOIR_API doir_entity_t doir_builder_create_byte_constant(
+	doir_context_t* ctx,
+	doir_entity_t block,
+	doir_entity_t insert_before,
+	doir_entity_t type_entity,
+	const char* data,
+	size_t length
+);
+DOIR_API doir_entity_t doir_builder_create_call(
+	doir_context_t* ctx,
+	doir_entity_t block,
+	doir_entity_t insert_before,
+	doir_entity_t result_type,
+	doir_entity_t callee
+);
+DOIR_API doir_entity_t doir_builder_append_argument(
+	doir_context_t* ctx,
+	doir_entity_t call,
+	doir_entity_t argument
+);
+DOIR_API doir_entity_t doir_builder_statement_at(
+	const doir_context_t* ctx,
+	doir_entity_t block,
+	size_t index
+);
+DOIR_API doir_entity_t doir_builder_argument_at(
+	const doir_context_t* ctx,
+	doir_entity_t call,
+	size_t index
+);
+DOIR_API doir_entity_t doir_builder_parameter_at(
+	const doir_context_t* ctx,
+	doir_entity_t function_type,
+	size_t index
+);
+DOIR_API doir_entity_t doir_builder_clone_block(
+	doir_context_t* ctx,
+	doir_entity_t source_block,
+	doir_entity_t target_parent,
+	doir_entity_t insert_before
+);
+DOIR_API doir_entity_t doir_builder_replace_callee(
+	doir_context_t* ctx,
+	doir_entity_t call,
+	doir_entity_t new_callee
+);
+DOIR_API doir_entity_t doir_builder_replace_argument(
+	doir_context_t* ctx,
+	doir_entity_t call,
+	size_t index,
+	doir_entity_t new_argument
+);
+DOIR_API size_t doir_builder_replace_uses(
+	doir_context_t* ctx,
+	doir_entity_t old_entity,
+	doir_entity_t new_entity
+);
+DOIR_API bool doir_builder_move_statement(
+	doir_context_t* ctx,
+	doir_entity_t statement,
+	doir_entity_t target_block,
+	doir_entity_t insert_before
+);
+DOIR_API bool doir_builder_remove_statement(
+	doir_context_t* ctx,
+	doir_entity_t block,
+	doir_entity_t statement
+);
+DOIR_API doir_entity_t doir_builder_apply_flag(
+	doir_context_t* ctx,
+	doir_entity_t target,
+	uint64_t flag_bit
+);
+DOIR_API doir_entity_t doir_builder_set_source_location(
+	doir_context_t* ctx,
+	doir_entity_t target,
+	const char* file,
+	size_t byte_start,
+	size_t byte_end
+);
+DOIR_API doir_entity_t doir_builder_add_extra_successor(
+	doir_context_t* ctx,
+	doir_entity_t statement,
+	doir_entity_t target_label
+);
+DOIR_API doir_entity_t doir_builder_extra_successor_at(
+	const doir_context_t* ctx,
+	doir_entity_t statement,
+	size_t index
+);
+
 #ifdef __cplusplus
 }
 #endif

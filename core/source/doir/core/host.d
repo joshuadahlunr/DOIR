@@ -11,6 +11,7 @@
 module doir.core.host;
 
 static import diagnose;
+static import doir.core.attributes;
 static import doir.core.components.ast;
 static import doir.core.components.effects;
 static import doir.core.components.semantics;
@@ -23,6 +24,7 @@ static import doir.core.host_memory;
 static import doir.core.host_names;
 static import doir.core.host_reflection;
 static import doir.core.imports;
+static import doir.core.ir_builder;
 static import doir.core.limits;
 static import doir.core.modifiers;
 static import doir.core.positions;
@@ -1201,6 +1203,71 @@ static immutable Entry[] entries = [
 
 /// The table `doir.core.folding` calls through.
 static immutable HostServices table = HostServices(doir.core.host_names.hostRevision, entries);
+
+/// Level-0 core compiler builtins implemented directly in `doir.core` (`compiler.attributes.*`, `compiler.builder.*`, `compiler.field_of`, `compiler.retype_string`, `compiler.handle_equal`, `AT-Core`, `IR-Build`).
+static immutable Entry[] compilerEntries = [
+	Entry("entity_of", &doir.core.attributes.compilerEntityOfHook),
+	Entry("from_entity", &doir.core.attributes.compilerFromEntityHook),
+	Entry("field_of", &doir.core.attributes.compilerFieldOfHook),
+	Entry("retype_string", &doir.core.attributes.compilerRetypeStringHook),
+	Entry("handle_equal", &doir.core.attributes.compilerHandleEqualHook),
+	Entry("attributes.id_of_type", &doir.core.attributes.compilerAttributesIdOfTypeHook),
+	Entry("attributes.id_of_name", &doir.core.attributes.compilerAttributesIdOfNameHook),
+	Entry("attributes.set_attribute_id", &doir.core.attributes.compilerAttributesSetAttributeIdHook),
+	Entry("attributes.has", &doir.core.attributes.compilerAttributesHasHook),
+	Entry("attributes.mark", &doir.core.attributes.compilerAttributesMarkHook),
+	Entry("attributes.set", &doir.core.attributes.compilerAttributesSetHook),
+	Entry("attributes.get", &doir.core.attributes.compilerAttributesGetHook),
+	Entry("attributes.query_count", &doir.core.attributes.compilerAttributesQueryCountHook),
+	Entry("attributes.query_at", &doir.core.attributes.compilerAttributesQueryAtHook),
+	Entry("attributes.active_target", &doir.core.attributes.compilerAttributesActiveTargetHook),
+	Entry("builder.create_block", &doir.core.ir_builder.builderCreateBlockHook),
+	Entry("builder.create_namespace", &doir.core.ir_builder.builderCreateNamespaceHook),
+	Entry("builder.create_type", &doir.core.ir_builder.builderCreateTypeHook),
+	Entry("builder.create_function_type", &doir.core.ir_builder.builderCreateFunctionTypeHook),
+	Entry("builder.create_parameter", &doir.core.ir_builder.builderCreateParameterHook),
+	Entry("builder.create_function", &doir.core.ir_builder.builderCreateFunctionHook),
+	Entry("builder.create_valueless", &doir.core.ir_builder.builderCreateValuelessHook),
+	Entry("builder.create_alias", &doir.core.ir_builder.builderCreateAliasHook),
+	Entry("builder.create_integer_constant", &doir.core.ir_builder.builderCreateIntegerConstantHook),
+	Entry("builder.create_float_constant", &doir.core.ir_builder.builderCreateFloatConstantHook),
+	Entry("builder.create_byte_constant", &doir.core.ir_builder.builderCreateByteConstantHook),
+	Entry("builder.create_call", &doir.core.ir_builder.builderCreateCallHook),
+	Entry("builder.append_argument", &doir.core.ir_builder.builderAppendArgumentHook),
+	Entry("builder.statement_at", &doir.core.ir_builder.builderStatementAtHook),
+	Entry("builder.argument_at", &doir.core.ir_builder.builderArgumentAtHook),
+	Entry("builder.parameter_at", &doir.core.ir_builder.builderParameterAtHook),
+	Entry("builder.clone_block", &doir.core.ir_builder.builderCloneBlockHook),
+	Entry("builder.replace_callee", &doir.core.ir_builder.builderReplaceCalleeHook),
+	Entry("builder.replace_argument", &doir.core.ir_builder.builderReplaceArgumentHook),
+	Entry("builder.replace_uses", &doir.core.ir_builder.builderReplaceUsesHook),
+	Entry("builder.move_statement", &doir.core.ir_builder.builderMoveStatementHook),
+	Entry("builder.remove_statement", &doir.core.ir_builder.builderRemoveStatementHook),
+	Entry("builder.apply_flag", &doir.core.ir_builder.builderApplyFlagHook),
+	Entry("builder.set_source_location", &doir.core.ir_builder.builderSetSourceLocationHook),
+	Entry("builder.add_extra_successor", &doir.core.ir_builder.builderAddExtraSuccessorHook),
+	Entry("builder.extra_successor_at", &doir.core.ir_builder.builderExtraSuccessorAtHook),
+];
+
+/// Looks up a Level-0 core compiler builtin hook by its path below `compiler` (such as `"attributes.get"` or `"builder.create_call"`), or returns null if `path` is not a core Level-0 hook.
+///
+/// Params:
+///   path = Path relative to the `compiler` namespace.
+///
+/// Returns: The hook implementation, or null.
+///
+/// Examples:
+/// ---
+/// assert(findCompilerBuiltin("attributes.get") !is null);
+/// assert(findCompilerBuiltin("builder.create_call") !is null);
+/// assert(findCompilerBuiltin("missing_builtin") is null);
+/// ---
+Hook findCompilerBuiltin(const(char)[] path) {
+	if (path.length == 0) return null;
+	foreach (ref entry; compilerEntries)
+		if (entry.name == path) return entry.hook;
+	return null;
+}
 
 
 @system unittest { // every entry is named in reference/host.doir, once (H-Services)

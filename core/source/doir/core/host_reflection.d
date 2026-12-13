@@ -649,11 +649,28 @@ package(doir.core) extern(C) doir.core.host.HookResult sourceLocationGetHook(voi
 
 private enum LocationPart : ubyte { startLine, startColumn, endLine, endColumn }
 
+private bool locationValueOf(ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.components.semantics.Comptime operand, ref doir.core.components.types.SourceLocationValue output) {
+	if (operand.kind == doir.core.components.semantics.ComptimeKind.entity) {
+		const stored = ecrs.context.findComponent!(doir.core.components.types.SourceLocationValue)(*evaluation.store, operand.entity);
+		if (stored is null) return false;
+		output = *stored;
+		return true;
+	}
+	if (operand.kind == doir.core.components.semantics.ComptimeKind.coreAttribute && (operand.bits & 0xFFUL) == doir.core.components.types.CoreAttributeId.location) {
+		if (const stored = ecrs.context.findComponent!(doir.core.components.types.SourceLocationValue)(*evaluation.store, operand.entity)) {
+			output = *stored;
+			return true;
+		}
+		return resolveLocationValue(evaluation, operand.entity, output);
+	}
+	return false;
+}
+
 private doir.core.host.HookResult locationPart(void* host, const(doir.core.components.semantics.Comptime)[] given, LocationPart part, doir.core.components.semantics.Comptime* result) {
 	auto evaluation = &evaluationOf(host);
-	if (given.length != 1 || given[0].kind != doir.core.components.semantics.ComptimeKind.entity) return doir.core.host.HookResult.pending;
-	const value = ecrs.context.findComponent!(doir.core.components.types.SourceLocationValue)(*evaluation.store, given[0].entity);
-	if (value is null) return doir.core.host.HookResult.pending;
+	if (given.length != 1) return doir.core.host.HookResult.pending;
+	doir.core.components.types.SourceLocationValue value;
+	if (!locationValueOf(*evaluation, given[0], value)) return doir.core.host.HookResult.pending;
 	ulong number = 0;
 	final switch (part) {
 		case LocationPart.startLine:
@@ -705,7 +722,9 @@ private doir.core.host.HookResult reportDiagnostic(void* host, ecrs.registry.Ent
 	const message = rawMessage.length != 0 ? rawMessage : "DG-Report: diagnostic reported by comptime code";
 	const help = rawHelp.length != 0 ? rawHelp : "check the diagnostic reported by comptime code";
 	ecrs.registry.EntityId target = site;
-	if (given[2].kind == doir.core.components.semantics.ComptimeKind.entity) {
+	if (given[2].kind == doir.core.components.semantics.ComptimeKind.coreAttribute && (given[2].bits & 0xFFUL) == doir.core.components.types.CoreAttributeId.location) {
+		target = given[2].entity;
+	} else if (given[2].kind == doir.core.components.semantics.ComptimeKind.entity) {
 		if (const locVal = ecrs.context.findComponent!(doir.core.components.types.SourceLocationValue)(*evaluation.store, given[2].entity)) {
 			const file = doir.core.strings.text(*evaluation.strings, locVal.file);
 			auto range = diagnose.LineColumnRange(file, diagnose.LineColumn(locVal.startLine, locVal.startColumn), diagnose.LineColumn(locVal.endLine, locVal.endColumn));

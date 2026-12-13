@@ -84,6 +84,8 @@ def build_static(sources, import_paths, release):
 	"""Builds a self-contained static archive bundling DOIRcore and every D dependency."""
 	os.makedirs(BIN_DIR, exist_ok=True)
 	output = static_name(release)
+	if os.path.exists(output):
+		os.remove(output)
 	command = [
 		COMPILER,
 		"-betterC",
@@ -131,6 +133,8 @@ def build_wasi(sources, import_paths, threads, release):
 	"""Builds a `wasm32-unknown-wasi` static archive `bin/wasi/libdoir_core.a` for C99 WASI embedders."""
 	os.makedirs(WASI_DIR, exist_ok=True)
 	output = os.path.join(WASI_DIR, "libdoir_core-release.a" if release else "libdoir_core.a")
+	if os.path.exists(output):
+		os.remove(output)
 	features = "+tail-call,+atomics,+bulk-memory" if threads else "+tail-call"
 	command = [
 		COMPILER,

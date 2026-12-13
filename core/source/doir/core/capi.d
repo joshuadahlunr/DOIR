@@ -13,6 +13,7 @@ module doir.core.capi;
 
 static import diagnose;
 static import diagnose.render;
+static import doir.core.builders;
 static import doir.core.components.ast;
 static import doir.core.components.source;
 static import doir.core.comptime;
@@ -235,6 +236,9 @@ struct ContextOps {
 	char* function(const(DoirContext)* context, diagnose.render.ColorMode colorMode) @nogc nothrow diagnosticsText; /// Renders Ariadne diagnostic report.
 	int function(DoirContext* context, ubyte** outBytes, size_t* outLen) @nogc nothrow exportStdBin; /// Exports warm `std` `.bin.doir` bytes.
 	int function(DoirContext* context, ubyte** outBytes, size_t* outLen) @nogc nothrow exportBackendBin; /// Exports warm `x64_comptime_jit` `.bin.doir` bytes.
+	doir.core.evaluation.Evaluation* function(DoirContext* context) @nogc nothrow builderEvaluation; /// Returns the active `Evaluation*` for `doir_builder_*`.
+	ecrs.registry.EntityId function(DoirContext* context) @nogc nothrow builderRoot; /// Returns or creates the active program root block for `doir_builder_*`.
+	int function(DoirContext* context) @nogc nothrow builderFinish; /// Evaluates programmatically constructed IR and refreshes JIT slots.
 }
 
 /// Opaque C handle prefix embedded at offset 0 by every concrete DOIR context implementation (`doir_context_t`).
@@ -1230,6 +1234,9 @@ private static immutable ContextOps coreContextOps = ContextOps(
 	&coreDiagnosticsText,
 	&coreExportStdBin,
 	&coreExportBackendBin,
+	&coreBuilderEvaluation,
+	&coreBuilderRoot,
+	&coreBuilderFinish,
 );
 
 private int createCoreContext(int requestedTier, const(DoirOptions)* opts, DoirContext** outContext) @trusted {
@@ -1784,6 +1791,38 @@ private int coreExportBackendBin(DoirContext* raw, ubyte** outBytes, size_t* out
 	if (!doir.core.jit_native.exportDefaultBackendBytes(context.evaluation, dir, null, bytes))
 		return DoirStatus.DOIR_ERR_IO;
 	return allocCBytes(fp.dynarray.slice(bytes), outBytes, outLen);
+}
+
+// wrapper: ContextOps vtable slot returning CoreContext's evaluation for `doir_builder_*`
+private doir.core.evaluation.Evaluation* coreBuilderEvaluation(DoirContext* raw) @trusted {
+	return &(cast(CoreContext*) raw).evaluation;
+}
+
+private ecrs.registry.EntityId coreBuilderRoot(DoirContext* raw) @trusted {
+	auto context = cast(CoreContext*) raw;
+	if (context.hasProgramLevel && context.evaluation.program != ecrs.registry.invalidEntity)
+		return context.evaluation.program;
+	immutable root = doir.core.builders.createRoot(context.store).block;
+	if (root == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	if (!doir.core.evaluation.addFile(context.evaluation, root, "<builder>", fp.string.String.init)
+		|| !prependLevel(context.evaluation, root))
+		return ecrs.registry.invalidEntity;
+	context.hasProgramLevel = true;
+	context.evaluation.program = root;
+	return root;
+}
+
+private int coreBuilderFinish(DoirContext* raw) @trusted {
+	auto context = cast(CoreContext*) raw;
+	if (!context.hasProgramLevel || context.evaluation.program == ecrs.registry.invalidEntity)
+		return DoirStatus.DOIR_ERR_INVALID_ARG;
+	clearEvaluationDiagnostics(context.evaluation);
+	doir.core.jit.clearLastTrap(context.jit);
+	doir.core.jit.invalidateAllSlots(context.jit);
+	immutable evaluated = evaluateLevel(context.evaluation, context.evaluation.program);
+	if (!evaluated && !hasAnyDiagnosticError(context.evaluation)) return DoirStatus.DOIR_ERR_OOM;
+	collectEvaluationDiagnostics(context.evaluation, context.diagnostics);
+	return hasAnyDiagnosticError(context.evaluation) ? DoirStatus.DOIR_ERR_SEMANTIC : DoirStatus.DOIR_OK;
 }
 
 

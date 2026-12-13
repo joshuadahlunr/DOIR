@@ -1,0 +1,1181 @@
+/// Level-0 direct ECRS attribute gateway, pinned core component projection (`AT-Core`, IDs `1..21`), and zero-allocation flat-slice store queries (`AT-Query`, `AT-Id`, `AT-Set`, `MEM-Escape`, `L-Mono`).
+/// For pinned core IDs `1..21`, `getAttribute` returns a zero-allocation POD virtual handle (`ComptimeKind.coreAttribute`) whose fields project directly from `libECRS`; user-defined struct attributes (`id >= 64`) store a `ComptimeAggregate` so `entity`-typed fields remap under `E-Remap` without entering comptime memory.
+///
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// immutable packed = packCoreHandle(ecrs.registry.EntityId(7), 9, 2);
+/// immutable decoded = unpackCoreHandle(packed);
+/// assert(decoded.target == 7);
+/// assert(decoded.coreId == 9);
+/// assert(decoded.targetIndex == 2);
+/// ---
+module doir.core.attributes;
+
+static import diagnose;
+static import doir.core.components.ast;
+static import doir.core.components.effects;
+static import doir.core.components.lowering;
+static import doir.core.components.semantics;
+static import doir.core.components.source;
+static import doir.core.components.types;
+static import doir.core.diagnostics;
+static import doir.core.evaluation;
+static import doir.core.host;
+static import doir.core.limits;
+static import doir.core.locations;
+static import doir.core.logs;
+static import doir.core.modifiers;
+static import doir.core.positions;
+static import doir.core.strings;
+static import doir.core.types;
+static import ecrs.context;
+static import ecrs.registry;
+static import ecrs.relation;
+static import ecrs.storage;
+static import fp.dynarray;
+static import fp.pointer;
+static import fp.string;
+
+version(unittest) static import fp.testing;
+
+@nogc nothrow:
+
+
+// --- public types ------------------------------------------------------------
+
+/// Decoded zero-allocation Level-0 core attribute virtual handle (`ComptimeKind.coreAttribute`, `AT-Core`).
+struct CoreHandle {
+	ecrs.registry.EntityId target = ecrs.registry.invalidEntity; /// Entity whose core component is being viewed.
+	uint targetIndex = 0; /// Zero-based target index for target-keyed core components (`T-Split`).
+	ubyte coreId = 0; /// Pinned core attribute id in `1..21`.
+}
+
+
+// --- virtual handle packing --------------------------------------------------
+
+/// Packs `(target, coreId, targetIndex)` into a single 64-bit register word for zero-allocation JIT/VM passing (`AT-Core`).
+///
+/// Params:
+///   target = Entity id being viewed.
+///   coreId = Pinned core attribute id (`1..21`).
+///   targetIndex = Zero-based target index (fits in 24 bits).
+///
+/// Returns: Packed 64-bit handle word.
+///
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// immutable word = packCoreHandle(ecrs.registry.EntityId(12), 16, 1);
+/// assert(unpackCoreHandle(word).target == 12);
+/// assert(unpackCoreHandle(word).coreId == 16);
+/// assert(unpackCoreHandle(word).targetIndex == 1);
+/// ---
+ulong packCoreHandle(ecrs.registry.EntityId target, ubyte coreId, uint targetIndex) {
+	return cast(ulong) target | (cast(ulong) coreId << 32) | ((cast(ulong) targetIndex & 0xFF_FFFFUL) << 40);
+}
+
+/// Unpacks a 64-bit `ComptimeKind.coreAttribute` register word back into its `CoreHandle` fields (`AT-Core`).
+///
+/// Params:
+///   packed = 64-bit packed handle word returned by `packCoreHandle`.
+///
+/// Returns: Decoded `CoreHandle`.
+///
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// immutable handle = unpackCoreHandle(packCoreHandle(ecrs.registry.EntityId(3), 2, 0));
+/// assert(handle.target == 3);
+/// assert(handle.coreId == 2);
+/// assert(handle.targetIndex == 0);
+/// ---
+CoreHandle unpackCoreHandle(ulong packed) {
+	return CoreHandle(cast(ecrs.registry.EntityId) (packed & 0xFFFF_FFFFUL), cast(uint) ((packed >> 40) & 0xFF_FFFFUL), cast(ubyte) ((packed >> 32) & 0xFFUL));
+}
+
+/// Reports whether `attributeId` is one of the 21 pinned Level-0 core component IDs (`AT-Core`).
+///
+/// Params:
+///   attributeId = Positive attribute id.
+///
+/// Returns: True when `1 <= attributeId <= 21`.
+///
+/// Examples:
+/// ---
+/// assert(isCoreAttributeId(1));
+/// assert(isCoreAttributeId(21));
+/// assert(!isCoreAttributeId(0));
+/// assert(!isCoreAttributeId(64));
+/// ---
+bool isCoreAttributeId(ulong attributeId) {
+	return attributeId >= doir.core.components.types.CoreAttributeId.location && attributeId <= doir.core.components.types.CoreAttributeId.fieldLayout;
+}
+
+
+// --- core ECRS queries -------------------------------------------------------
+
+/// Reports whether `target` currently has pinned core component `coreId` visible at `at` (`AT-Core`).
+///
+/// Params:
+///   evaluation = Active evaluation owning the store and active target index.
+///   target = Entity id to inspect.
+///   coreId = Pinned core attribute id (`1..21`).
+///   at = Lexical position for positioned flags/attributes (`doir.core.positions.end` for frozen reads).
+///
+/// Returns: True when `target` carries core component `coreId`.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.ast;
+/// static import doir.core.components.types;
+/// static import doir.core.evaluation;
+/// static import doir.core.positions;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable entity = ecrs.context.addEntity(store);
+/// ecrs.context.addComponent!(doir.core.components.ast.Flags)(store, entity).flags = doir.core.components.ast.Flags.Export;
+/// assert(hasCoreAttribute(evaluation, entity, doir.core.components.types.CoreAttributeId.flags, doir.core.positions.end));
+/// assert(!hasCoreAttribute(evaluation, entity, doir.core.components.types.CoreAttributeId.block, doir.core.positions.end));
+/// ---
+bool hasCoreAttribute(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ulong coreId, doir.core.positions.Position at) {
+	if (target == ecrs.registry.invalidEntity || !isCoreAttributeId(coreId)) return false;
+	auto store = evaluation.store;
+	if (coreId <= doir.core.components.types.CoreAttributeId.typeOf)
+		return hasCoreAstAttribute(evaluation, target, coreId, at);
+	if (coreId <= doir.core.components.types.CoreAttributeId.comptimeValue || coreId == doir.core.components.types.CoreAttributeId.fieldLayout)
+		return hasCoreTypeAttribute(evaluation, target, coreId, at);
+	return hasCoreLoweringAttribute(*store, target, coreId, evaluation.activeTarget);
+}
+
+/// Counts entities inside `scopeEntity` (or the whole store when `scopeEntity == invalidEntity`) carrying `attributeId`, with zero heap allocation (`AT-Query`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for lexical position visibility.
+///   scopeEntity = Enclosing scope entity, or `invalidEntity` for the whole store.
+///   attributeId = Positive pinned core or user attribute id.
+///
+/// Returns: Number of matching entities.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.ast;
+/// static import doir.core.components.types;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable entity = ecrs.context.addEntity(store);
+/// ecrs.context.addComponent!(doir.core.components.ast.Block)(store, entity);
+/// assert(queryCount(evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, doir.core.components.types.CoreAttributeId.block) == 1);
+/// ---
+size_t queryCount(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId scopeEntity, ulong attributeId) {
+	if (attributeId == 0) return 0;
+	return scanAttribute(evaluation, site, scopeEntity, attributeId, size_t.max).count;
+}
+
+/// Returns the `index`-th entity inside `scopeEntity` (or the whole store when `scopeEntity == invalidEntity`) carrying `attributeId`, or `invalidEntity` if out of range, with zero heap allocation (`AT-Query`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for lexical position visibility.
+///   scopeEntity = Enclosing scope entity, or `invalidEntity` for the whole store.
+///   attributeId = Positive pinned core or user attribute id.
+///   index = Zero-based match index.
+///
+/// Returns: Matching entity id, or `invalidEntity` if `index` is out of range.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.ast;
+/// static import doir.core.components.types;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable entity = ecrs.context.addEntity(store);
+/// ecrs.context.addComponent!(doir.core.components.ast.Block)(store, entity);
+/// assert(queryAt(evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, doir.core.components.types.CoreAttributeId.block, 0) == entity);
+/// assert(queryAt(evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, doir.core.components.types.CoreAttributeId.block, 1) == ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId queryAt(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId scopeEntity, ulong attributeId, size_t index) {
+	if (attributeId == 0) return ecrs.registry.invalidEntity;
+	return scanAttribute(evaluation, site, scopeEntity, attributeId, index).found;
+}
+
+/// Projects `fieldEntity` out of comptime aggregate value `aggregateValue` (`compiler.field_of`, `AT-Core`, `MEM-Escape`).
+/// For `ComptimeKind.coreAttribute` handles, reads directly from `libECRS` with zero allocations; for `ComptimeAggregate` entities, reads the indexed comptime field directly.
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for error reporting and lexical visibility.
+///   aggregateValue = Comptime core attribute handle or aggregate value entity.
+///   fieldEntity = Field declaration entity inside the aggregate type.
+///   outValue = Destination receiving the projected field's `Comptime` value.
+///
+/// Returns: `HookResult.done` on success, `HookResult.failed` on error, or `HookResult.pending` if unresolved.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.semantics;
+/// static import doir.core.evaluation;
+/// static import doir.core.host;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// doir.core.components.semantics.Comptime value;
+/// assert(projectField(evaluation, ecrs.registry.invalidEntity, doir.core.components.semantics.Comptime.init, ecrs.registry.invalidEntity, value) == doir.core.host.HookResult.pending);
+/// ---
+doir.core.host.HookResult projectField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, doir.core.components.semantics.Comptime aggregateValue, ecrs.registry.EntityId fieldEntity, ref doir.core.components.semantics.Comptime outValue) {
+	if (fieldEntity == ecrs.registry.invalidEntity) return doir.core.host.HookResult.pending;
+	immutable field = doir.core.types.demandThrough(evaluation, fieldEntity);
+	if (aggregateValue.kind == doir.core.components.semantics.ComptimeKind.coreAttribute)
+		return projectCoreField(evaluation, site, aggregateValue, field, outValue);
+	if (aggregateValue.kind != doir.core.components.semantics.ComptimeKind.entity || aggregateValue.entity == ecrs.registry.invalidEntity)
+		return doir.core.host.HookResult.pending;
+	return projectAggregateEntityField(evaluation, site, aggregateValue.entity, field, outValue);
+}
+
+
+// --- package helpers & Level-0 HostServices hooks ----------------------------
+
+/// Package-internal Level-0 `compiler.entity_of` hook.
+package(doir.core) extern(C) doir.core.host.HookResult compilerEntityOfHook(void*, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	if (count != 1 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	*result = arguments[0];
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal Level-0 `compiler.from_entity` hook.
+package(doir.core) extern(C) doir.core.host.HookResult compilerFromEntityHook(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 1 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	if (const folded = doir.core.components.lowering.findPerTarget!(doir.core.components.semantics.Comptime)(*evaluation.store, arguments[0].entity, evaluation.activeTarget)) {
+		if (folded.kind != doir.core.components.semantics.ComptimeKind.none) {
+			*result = *folded;
+			return doir.core.host.HookResult.done;
+		}
+	}
+	*result = arguments[0];
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal Level-0 `compiler.field_of` hook (`AT-Core`, `MEM-Escape`).
+package(doir.core) extern(C) doir.core.host.HookResult compilerFieldOfHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 2 || arguments is null || arguments[1].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	return projectField(*evaluation, site, arguments[0], arguments[1].entity, *result);
+}
+
+/// Package-internal Level-0 `compiler.retype_string` hook (`H-Target`).
+package(doir.core) extern(C) doir.core.host.HookResult compilerRetypeStringHook(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 1 || arguments is null) return doir.core.host.HookResult.pending;
+	if (arguments[0].kind != doir.core.components.semantics.ComptimeKind.bytes && arguments[0].kind != doir.core.components.semantics.ComptimeKind.pointer)
+		return doir.core.host.HookResult.pending;
+	ecrs.registry.EntityId outType = ecrs.registry.invalidEntity;
+	if (const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, call))
+		outType = doir.core.types.demandThrough(*evaluation, declared.type);
+	*result = doir.core.components.semantics.Comptime([outType], arguments[0].bits, arguments[0].kind);
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal Level-0 `compiler.handle_equal` hook (`AT-Core`, `L-Mono`).
+package(doir.core) extern(C) doir.core.host.HookResult compilerHandleEqualHook(void*, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	if (count != 2 || arguments is null) return doir.core.host.HookResult.pending;
+	immutable left = arguments[0];
+	immutable right = arguments[1];
+	bool equal = false;
+	if (left.kind == doir.core.components.semantics.ComptimeKind.entity && right.kind == doir.core.components.semantics.ComptimeKind.entity)
+		equal = left.entity == right.entity;
+	else if (left.kind == right.kind)
+		equal = left.entity == right.entity && left.bits == right.bits;
+	*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], equal ? 1UL : 0UL, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal Level-0 `compiler.attributes.id_of_type` hook.
+package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesIdOfTypeHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 1 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	immutable typeEntity = doir.core.types.demandThrough(*evaluation, arguments[0].entity);
+	if (doir.core.types.shapeOf(*evaluation.store, typeEntity) == doir.core.types.Shape.none) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "AT-Id: `compiler.attributes.id_of_type` expects a type entity", "pass an entity naming a type");
+		return doir.core.host.HookResult.failed;
+	}
+	if (const existing = ecrs.context.findComponent!(doir.core.components.types.AttributeId)(*evaluation.store, typeEntity)) {
+		*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], existing.value, doir.core.components.semantics.ComptimeKind.integer);
+		return doir.core.host.HookResult.done;
+	}
+	immutable fresh = allocateUserAttributeId(*evaluation);
+	if (!ecrs.context.setComponent!(doir.core.components.types.AttributeId)(*evaluation.store, typeEntity, doir.core.components.types.AttributeId(fresh))
+		|| !doir.core.evaluation.wrote!(doir.core.components.types.AttributeId)(*evaluation, typeEntity)) {
+		evaluation.refused = true;
+		return doir.core.host.HookResult.failed;
+	}
+	*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], fresh, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal Level-0 `compiler.attributes.id_of_name` hook.
+package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesIdOfNameHook(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 1 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.bytes)
+		return doir.core.host.HookResult.pending;
+	immutable nameId = doir.core.strings.StringId(cast(uint) arguments[0].bits);
+	foreach (ref item; fp.dynarray.slice(evaluation.namedAttributeIds))
+		if (item.name == nameId) {
+			*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], item.id, doir.core.components.semantics.ComptimeKind.integer);
+			return doir.core.host.HookResult.done;
+		}
+	immutable fresh = allocateUserAttributeId(*evaluation);
+	if (!fp.dynarray.pushBack(evaluation.namedAttributeIds, doir.core.evaluation.NamedAttributeId(nameId, fresh))) {
+		evaluation.refused = true;
+		return doir.core.host.HookResult.failed;
+	}
+	*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], fresh, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal Level-0 `compiler.attributes.set_attribute_id` hook.
+package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesSetAttributeIdHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 2 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity || arguments[1].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	immutable typeEntity = doir.core.types.demandThrough(*evaluation, arguments[0].entity);
+	immutable wanted = arguments[1].bits;
+	if (wanted == 0) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "AT-Id: attribute id must be non-zero", "choose a positive attribute id");
+		return doir.core.host.HookResult.failed;
+	}
+	if (const existing = ecrs.context.findComponent!(doir.core.components.types.AttributeId)(*evaluation.store, typeEntity)) {
+		if (existing.value == wanted) {
+			*result = doir.core.components.semantics.Comptime([typeEntity], 0, doir.core.components.semantics.ComptimeKind.entity);
+			return doir.core.host.HookResult.done;
+		}
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "AT-Id: type already has a different attribute id", "pin a type's attribute id at most once");
+		return doir.core.host.HookResult.failed;
+	}
+	if (isAttributeIdTaken(*evaluation, wanted, typeEntity)) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "AT-Id: attribute id is already taken by another type or name", "choose an unused positive attribute id");
+		return doir.core.host.HookResult.failed;
+	}
+	if (!ecrs.context.setComponent!(doir.core.components.types.AttributeId)(*evaluation.store, typeEntity, doir.core.components.types.AttributeId(wanted))
+		|| !doir.core.evaluation.wrote!(doir.core.components.types.AttributeId)(*evaluation, typeEntity)) {
+		evaluation.refused = true;
+		return doir.core.host.HookResult.failed;
+	}
+	*result = doir.core.components.semantics.Comptime([typeEntity], 0, doir.core.components.semantics.ComptimeKind.entity);
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal Level-0 `compiler.attributes.has` hook (`AT-Core`, `AT-Type`).
+package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesHasHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 2 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity || arguments[1].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	immutable target = doir.core.types.demandThrough(*evaluation, arguments[0].entity);
+	immutable attrId = arguments[1].bits;
+	immutable at = readPositionFor(*evaluation, site, target);
+	immutable present = isCoreAttributeId(attrId)
+		? hasCoreAttribute(*evaluation, target, attrId, at)
+		: hasUserAttributeById(*evaluation, target, attrId, at);
+	*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], present ? 1UL : 0UL, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal Level-0 `compiler.attributes.get` hook (`AT-Core`, `AT-Set`).
+package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesGetHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 2 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity || arguments[1].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	immutable target = doir.core.types.demandThrough(*evaluation, arguments[0].entity);
+	immutable attrId = arguments[1].bits;
+	immutable at = readPositionFor(*evaluation, site, target);
+	if (isCoreAttributeId(attrId)) {
+		if (!hasCoreAttribute(*evaluation, target, attrId, at)) {
+			cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "AT-Core: entity does not carry this core attribute", "check `compiler.attributes.has` before calling `compiler.attributes.get`");
+			return doir.core.host.HookResult.failed;
+		}
+		immutable packedMeta = (attrId & 0xFFUL) | ((cast(ulong) evaluation.activeTarget & 0xFF_FFFFUL) << 8);
+		*result = doir.core.components.semantics.Comptime([target], packedMeta, doir.core.components.semantics.ComptimeKind.coreAttribute);
+		return doir.core.host.HookResult.done;
+	}
+	return readUserAttributeById(*evaluation, site, target, attrId, at, *result);
+}
+
+/// Package-internal Level-0 `compiler.attributes.mark` hook (`AT-Set`, `M-Freeze`).
+package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesMarkHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 2 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity || arguments[1].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	immutable target = doir.core.types.demandThrough(*evaluation, arguments[0].entity);
+	immutable attrId = arguments[1].bits;
+	if (!checkWritable(*evaluation, site, target, attrId, true)) return doir.core.host.HookResult.failed;
+	immutable attrType = findTypeForAttributeId(*evaluation, attrId);
+	if (attrType == ecrs.registry.invalidEntity) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "AT-Set: unknown attribute id passed to `compiler.attributes.mark`", "obtain an attribute id via `compiler.attributes.id_of_type`");
+		return doir.core.host.HookResult.failed;
+	}
+	if (!appendAttributeLog(*evaluation, site, target, attrType, ecrs.registry.invalidEntity))
+		return doir.core.host.HookResult.failed;
+	*result = doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.entity);
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal Level-0 `compiler.attributes.set` hook (`AT-Core`, `AT-Set`, `M-Freeze`).
+package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesSetHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 3 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity || arguments[1].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	immutable target = doir.core.types.demandThrough(*evaluation, arguments[0].entity);
+	immutable attrId = arguments[1].bits;
+	if (!checkWritable(*evaluation, site, target, attrId, false)) return doir.core.host.HookResult.failed;
+	if (isCoreAttributeId(attrId)) {
+		if (!writeCoreAttribute(*evaluation, site, target, attrId, arguments[2])) return doir.core.host.HookResult.failed;
+		*result = arguments[2];
+		return doir.core.host.HookResult.done;
+	}
+	return writeUserAttribute(*evaluation, site, target, attrId, arguments[2], *result);
+}
+
+/// Package-internal Level-0 `compiler.attributes.query_count` hook (`AT-Query`).
+package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesQueryCountHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 2 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity || arguments[1].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	immutable matched = queryCount(*evaluation, site, arguments[0].entity, arguments[1].bits);
+	*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], matched, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal Level-0 `compiler.attributes.query_at` hook (`AT-Query`).
+package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesQueryAtHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 3 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| arguments[1].kind != doir.core.components.semantics.ComptimeKind.integer
+		|| arguments[2].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	immutable entity = queryAt(*evaluation, site, arguments[0].entity, arguments[1].bits, cast(size_t) arguments[2].bits);
+	*result = doir.core.components.semantics.Comptime([entity], 0, doir.core.components.semantics.ComptimeKind.entity);
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal Level-0 `compiler.attributes.active_target` hook (`T-Split`).
+package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesActiveTargetHook(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)*, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	if (count != 0) return doir.core.host.HookResult.pending;
+	auto evaluation = evaluationOf(host);
+	*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], evaluation.activeTarget, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
+}
+
+
+// --- helpers -----------------------------------------------------------------
+
+private doir.core.evaluation.Evaluation* evaluationOf(void* host) @trusted {
+	assert(host !is null, "Level-0 attribute hook called without an evaluation");
+	return cast(doir.core.evaluation.Evaluation*) host;
+}
+
+private doir.core.positions.Position positionOf(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site) {
+	if (site == ecrs.registry.invalidEntity) return doir.core.positions.end;
+	const key = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*evaluation.store, site);
+	return key is null ? doir.core.positions.end : key.at;
+}
+
+private bool isFrozenTarget(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target) {
+	if (site == ecrs.registry.invalidEntity) return false;
+	immutable siteRoot = doir.core.modifiers.rootOf(*evaluation.store, site);
+	immutable targetRoot = doir.core.modifiers.rootOf(*evaluation.store, target);
+	if (targetRoot == ecrs.registry.invalidEntity || siteRoot == targetRoot) return false;
+	if (ecrs.context.hasComponent!(doir.core.components.effects.FrozenRoot)(*evaluation.store, targetRoot)) return true;
+	if (siteRoot == ecrs.registry.invalidEntity) return false;
+	immutable siteLevel = doir.core.evaluation.levelOf(evaluation, siteRoot);
+	immutable targetLevel = doir.core.evaluation.levelOf(evaluation, targetRoot);
+	return siteLevel != fp.pointer.notFound && targetLevel != fp.pointer.notFound && targetLevel > siteLevel;
+}
+
+private doir.core.positions.Position readPositionFor(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target) {
+	return isFrozenTarget(evaluation, site, target) ? doir.core.positions.end : positionOf(evaluation, site);
+}
+
+private bool entryVisible(ref const doir.core.evaluation.Evaluation evaluation, doir.core.positions.Position entryAt, doir.core.positions.Position readAt) {
+	if (evaluation.positions is null || readAt == doir.core.positions.end) return true;
+	return doir.core.positions.compare(*evaluation.positions, entryAt, readAt) <= 0;
+}
+
+private bool isAttributeIdTaken(ref const doir.core.evaluation.Evaluation evaluation, ulong wanted, ecrs.registry.EntityId excluding) {
+	immutable compId = ecrs.registry.componentId!(doir.core.components.types.AttributeId)();
+	auto storage = compId == fp.pointer.notFound ? null : ecrs.context.getStorage(*evaluation.store, compId);
+	if (storage !is null) {
+		foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
+			if (owner == ecrs.registry.invalidEntity || owner == excluding) continue;
+			if (ecrs.context.getComponent!(doir.core.components.types.AttributeId)(*evaluation.store, owner).value == wanted) return true;
+		}
+	}
+	foreach (ref item; fp.dynarray.slice(evaluation.namedAttributeIds))
+		if (item.id == wanted) return true;
+	return false;
+}
+
+private ulong allocateUserAttributeId(ref doir.core.evaluation.Evaluation evaluation) {
+	if (evaluation.nextAttributeId < doir.core.components.types.firstUserAttributeId)
+		evaluation.nextAttributeId = doir.core.components.types.firstUserAttributeId;
+	while (isAttributeIdTaken(evaluation, evaluation.nextAttributeId, ecrs.registry.invalidEntity))
+		++evaluation.nextAttributeId;
+	return evaluation.nextAttributeId++;
+}
+
+private ecrs.registry.EntityId findTypeForAttributeId(ref const doir.core.evaluation.Evaluation evaluation, ulong attrId) {
+	immutable compId = ecrs.registry.componentId!(doir.core.components.types.AttributeId)();
+	auto storage = compId == fp.pointer.notFound ? null : ecrs.context.getStorage(*evaluation.store, compId);
+	if (storage is null) return ecrs.registry.invalidEntity;
+	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
+		if (owner == ecrs.registry.invalidEntity) continue;
+		if (ecrs.context.getComponent!(doir.core.components.types.AttributeId)(*evaluation.store, owner).value == attrId)
+			return owner;
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+private bool hasCoreAstAttribute(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ulong coreId, doir.core.positions.Position at) {
+	auto store = evaluation.store;
+	alias Core = doir.core.components.types.CoreAttributeId;
+	if (coreId == Core.location)
+		return ecrs.context.hasComponent!(doir.core.components.source.SourceSpan)(*store, target)
+			|| ecrs.context.hasComponent!(doir.core.components.types.SourceLocationValue)(*store, target);
+	if (coreId == Core.flags)
+		return doir.core.types.flagsAt(evaluation, target, at) != 0
+			|| ecrs.context.hasComponent!(doir.core.components.ast.Flags)(*store, target)
+			|| ecrs.context.hasComponent!(doir.core.components.effects.FrozenFlags)(*store, target);
+	if (coreId == Core.name) return ecrs.context.hasComponent!(doir.core.components.ast.Name)(*store, target);
+	if (coreId == Core.symbolName) return ecrs.context.hasComponent!(doir.core.components.types.SymbolName)(*store, target);
+	if (coreId == Core.parent) return ecrs.context.hasComponent!(doir.core.components.ast.Parent)(*store, target);
+	if (coreId == Core.block) return ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, target);
+	if (coreId == Core.typeOf)
+		return doir.core.components.lowering.findPerTarget!(doir.core.components.ast.TypeOf)(*store, target, evaluation.activeTarget) !is null;
+	return false;
+}
+
+private bool hasCoreTypeAttribute(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ulong coreId, doir.core.positions.Position at) {
+	auto store = evaluation.store;
+	alias Core = doir.core.components.types.CoreAttributeId;
+	if (coreId == Core.typeDefinition) return ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(*store, target);
+	if (coreId == Core.pointerInformation) return ecrs.context.hasComponent!(doir.core.components.types.PointerInformation)(*store, target);
+	if (coreId == Core.callInformation) return ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, target);
+	if (coreId == Core.functionSignature)
+		return ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(*store, target)
+			&& ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(*store, target)
+			&& !ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, target);
+	if (coreId == Core.comptimeValue)
+		return doir.core.components.lowering.findPerTarget!(doir.core.components.semantics.Comptime)(*store, target, evaluation.activeTarget) !is null;
+	if (coreId == Core.fieldLayout) {
+		if (doir.core.components.lowering.findPerTarget!(doir.core.components.types.FieldLayout)(*store, target, evaluation.activeTarget) !is null)
+			return true;
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, target);
+		if (parent is null) return false;
+		return !doir.core.types.fieldOffsetOf(evaluation, parent.parent, target, at).isNull;
+	}
+	return false;
+}
+
+private bool hasCoreLoweringAttribute(ref const ecrs.context.Context store, ecrs.registry.EntityId target, ulong coreId, uint activeTarget) {
+	alias Core = doir.core.components.types.CoreAttributeId;
+	if (coreId == Core.loweredFrom) return ecrs.context.hasComponent!(doir.core.components.lowering.LoweredFrom)(store, target);
+	if (coreId == Core.effectEdge) return ecrs.context.hasComponent!(doir.core.components.lowering.EffectEdge)(store, target);
+	if (coreId == Core.extraSuccessor) return ecrs.context.hasComponent!(doir.core.components.lowering.ExtraSuccessor)(store, target);
+	if (coreId == Core.physicalRegister)
+		return doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(store, target, activeTarget) !is null;
+	if (coreId == Core.codeSpan)
+		return doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.CodeSpan)(store, target, activeTarget) !is null;
+	if (coreId == Core.blockPasses) return ecrs.context.hasComponent!(doir.core.components.types.BlockPasses)(store, target);
+	if (coreId == Core.linkerMetadata) return ecrs.context.hasComponent!(doir.core.components.types.LinkerMetadata)(store, target);
+	if (coreId == Core.exceptionPersonality) return ecrs.context.hasComponent!(doir.core.components.types.ExceptionPersonality)(store, target);
+	return false;
+}
+
+private bool hasUserAttributeById(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ulong attrId, doir.core.positions.Position at) {
+	const log = ecrs.context.findComponent!(doir.core.components.effects.AttributesLog)(*evaluation.store, target);
+	if (log is null) return false;
+	foreach (ref entry; fp.dynarray.slice(log.entries)) {
+		if (!entryVisible(evaluation, entry.at, at)) continue;
+		const idComp = ecrs.context.findComponent!(doir.core.components.types.AttributeId)(*evaluation.store, entry.effect.related[0]);
+		if (idComp !is null && idComp.value == attrId) return true;
+	}
+	return false;
+}
+
+private doir.core.host.HookResult readUserAttributeById(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target, ulong attrId, doir.core.positions.Position at, ref doir.core.components.semantics.Comptime outValue) {
+	const log = ecrs.context.findComponent!(doir.core.components.effects.AttributesLog)(*evaluation.store, target);
+	ecrs.registry.EntityId latestValue = ecrs.registry.invalidEntity;
+	bool found = false;
+	if (log !is null) {
+		foreach (ref entry; fp.dynarray.slice(log.entries)) {
+			if (!entryVisible(evaluation, entry.at, at)) continue;
+			const idComp = ecrs.context.findComponent!(doir.core.components.types.AttributeId)(*evaluation.store, entry.effect.related[0]);
+			if (idComp !is null && idComp.value == attrId) {
+				found = true;
+				latestValue = entry.effect.related[1];
+			}
+		}
+	}
+	if (!found || latestValue == ecrs.registry.invalidEntity) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "AT-Set: entity does not carry a value for this attribute", "check `compiler.attributes.has` before calling `compiler.attributes.get`");
+		return doir.core.host.HookResult.failed;
+	}
+	if (const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, latestValue)) {
+		if (!ecrs.context.hasComponent!(doir.core.components.semantics.ComptimeAggregate)(*evaluation.store, latestValue)) {
+			outValue = *folded;
+			return doir.core.host.HookResult.done;
+		}
+	}
+	outValue = doir.core.components.semantics.Comptime([latestValue], 0, doir.core.components.semantics.ComptimeKind.entity);
+	return doir.core.host.HookResult.done;
+}
+
+private bool checkWritable(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target, ulong attrId, bool isMark) {
+	if (evaluation.readOnlyIr) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-Freeze: cannot mutate attributes inside a read-only check or query", "perform attribute mutations during ascent or a lowering pass");
+		return false;
+	}
+	if (isFrozenTarget(evaluation, site, target)) {
+		immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([target], "declared in a frozen level or imported file here")];
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-Freeze: cannot modify attributes on a frozen entity", "attach attributes inside the level that declares the entity", related[]);
+		return false;
+	}
+	if (!isCoreAttributeId(attrId)) return true;
+	alias Core = doir.core.components.types.CoreAttributeId;
+	immutable writable = !isMark && (attrId == Core.symbolName || attrId == Core.blockPasses || attrId == Core.linkerMetadata || attrId == Core.exceptionPersonality);
+	if (writable) return true;
+	cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-Freeze: this pinned core attribute is read-only", "use `compiler.builder` or language modifiers instead of `compiler.attributes.set`");
+	return false;
+}
+
+private bool appendAttributeLog(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target, ecrs.registry.EntityId attrType, ecrs.registry.EntityId valueEntity) {
+	auto store = evaluation.store;
+	auto log = ecrs.context.ensureComponent!(doir.core.components.effects.AttributesLog)(*store, target);
+	if (log is null) {
+		evaluation.refused = true;
+		return false;
+	}
+	immutable owner = evaluation.logOwner != ecrs.registry.invalidEntity ? evaluation.logOwner : site;
+	ecrs.relation.Relation!2 pair;
+	pair.related = [attrType, valueEntity];
+	immutable entry = doir.core.logs.Entry!(ecrs.relation.Relation!2)([owner], positionOf(evaluation, site), pair);
+	if (!fp.dynarray.pushBack(log.entries, entry)
+		|| !doir.core.evaluation.wrote!(doir.core.components.effects.AttributesLog)(evaluation, target)) {
+		evaluation.refused = true;
+		return false;
+	}
+	++evaluation.storeMutations;
+	return true;
+}
+
+private const(doir.core.components.semantics.Comptime)[] aggregateFieldsOf(ref const ecrs.context.Context store, doir.core.components.semantics.Comptime value) {
+	if (value.kind != doir.core.components.semantics.ComptimeKind.entity || value.entity == ecrs.registry.invalidEntity)
+		return null;
+	if (const agg = ecrs.context.findComponent!(doir.core.components.semantics.ComptimeAggregate)(store, value.entity))
+		return fp.dynarray.slice(agg.items);
+	return null;
+}
+
+private bool writeCoreAttribute(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target, ulong coreId, doir.core.components.semantics.Comptime value) {
+	auto store = evaluation.store;
+	alias Core = doir.core.components.types.CoreAttributeId;
+	const fields = aggregateFieldsOf(*store, value);
+	if (coreId == Core.symbolName) {
+		doir.core.strings.StringId textId = doir.core.strings.unnamed;
+		if (value.kind == doir.core.components.semantics.ComptimeKind.bytes) textId = doir.core.strings.StringId(cast(uint) value.bits);
+		else if (fields.length >= 1 && fields[0].kind == doir.core.components.semantics.ComptimeKind.bytes) textId = doir.core.strings.StringId(cast(uint) fields[0].bits);
+		else return reportCoreWriteError(evaluation, site, "symbol_name");
+		return writeOwnedComponent(evaluation, target, doir.core.components.types.SymbolName(textId));
+	}
+	if (coreId == Core.blockPasses) {
+		doir.core.strings.StringId textId = doir.core.strings.unnamed;
+		if (value.kind == doir.core.components.semantics.ComptimeKind.bytes) textId = doir.core.strings.StringId(cast(uint) value.bits);
+		else if (fields.length >= 1 && fields[0].kind == doir.core.components.semantics.ComptimeKind.bytes) textId = doir.core.strings.StringId(cast(uint) fields[0].bits);
+		else return reportCoreWriteError(evaluation, site, "block_passes");
+		return writeOwnedComponent(evaluation, target, doir.core.components.types.BlockPasses(textId));
+	}
+	if (coreId == Core.exceptionPersonality) {
+		ecrs.registry.EntityId fnEntity = ecrs.registry.invalidEntity;
+		if (fields.length >= 1 && fields[0].kind == doir.core.components.semantics.ComptimeKind.entity) fnEntity = fields[0].entity;
+		else if (value.kind == doir.core.components.semantics.ComptimeKind.entity) fnEntity = value.entity;
+		else return reportCoreWriteError(evaluation, site, "exception_personality");
+		return writeOwnedComponent(evaluation, target, doir.core.components.types.ExceptionPersonality([fnEntity]));
+	}
+	if (coreId == Core.linkerMetadata && fields.length >= 5) {
+		doir.core.components.types.LinkerMetadata metadata;
+		metadata.binding = cast(doir.core.components.types.LinkerBinding) fields[0].bits;
+		metadata.visibility = cast(doir.core.components.types.LinkerVisibility) fields[1].bits;
+		metadata.sectionGroup = fields[2].kind == doir.core.components.semantics.ComptimeKind.bytes ? doir.core.strings.StringId(cast(uint) fields[2].bits) : doir.core.strings.unnamed;
+		metadata.symbolVersion = fields[3].kind == doir.core.components.semantics.ComptimeKind.bytes ? doir.core.strings.StringId(cast(uint) fields[3].bits) : doir.core.strings.unnamed;
+		metadata.initializationPriority = cast(int) fields[4].bits;
+		return writeOwnedComponent(evaluation, target, metadata);
+	}
+	return reportCoreWriteError(evaluation, site, "linker_metadata");
+}
+
+private bool writeOwnedComponent(C)(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, C component) {
+	if (!ecrs.context.setComponent!C(*evaluation.store, target, component)
+		|| !doir.core.evaluation.wrote!C(evaluation, target)) {
+		evaluation.refused = true;
+		return false;
+	}
+	++evaluation.storeMutations;
+	return true;
+}
+
+private bool reportCoreWriteError(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(char)[] name) {
+	cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "AT-Core: invalid value payload for pinned core attribute", name);
+	return false;
+}
+
+private doir.core.host.HookResult writeUserAttribute(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target, ulong attrId, doir.core.components.semantics.Comptime value, ref doir.core.components.semantics.Comptime outResult) {
+	immutable attrType = findTypeForAttributeId(evaluation, attrId);
+	if (attrType == ecrs.registry.invalidEntity) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "AT-Set: unknown attribute id passed to `compiler.attributes.set`", "obtain an attribute id via `compiler.attributes.id_of_type`");
+		return doir.core.host.HookResult.failed;
+	}
+	ecrs.registry.EntityId storedEntity = ecrs.registry.invalidEntity;
+	if (value.kind == doir.core.components.semantics.ComptimeKind.entity && value.entity != ecrs.registry.invalidEntity) {
+		storedEntity = value.entity;
+	} else {
+		storedEntity = doir.core.evaluation.createEntity(evaluation, site);
+		if (storedEntity == ecrs.registry.invalidEntity
+			|| !ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, storedEntity, doir.core.components.ast.TypeOf([attrType]))
+			|| !ecrs.context.setComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, storedEntity, value)) {
+			evaluation.refused = true;
+			return doir.core.host.HookResult.failed;
+		}
+	}
+	if (!appendAttributeLog(evaluation, site, target, attrType, storedEntity))
+		return doir.core.host.HookResult.failed;
+	outResult = value;
+	return doir.core.host.HookResult.done;
+}
+
+private bool isWithinScope(ref const ecrs.context.Context store, ecrs.registry.EntityId entity, ecrs.registry.EntityId scopeEntity) {
+	if (scopeEntity == ecrs.registry.invalidEntity) return true;
+	ecrs.registry.EntityId cursor = entity;
+	foreach (climb; 0 .. 2 * doir.core.limits.maxChain) {
+		if (cursor == scopeEntity) return true;
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(store, cursor);
+		if (parent is null) return false;
+		cursor = parent.parent;
+	}
+	return false;
+}
+
+private size_t storageComponentIdForCore(ulong coreId, uint activeTarget) {
+	alias Core = doir.core.components.types.CoreAttributeId;
+	if (coreId == Core.location) return ecrs.registry.componentId!(doir.core.components.source.SourceSpan)();
+	if (coreId == Core.flags) return ecrs.registry.componentId!(doir.core.components.ast.Flags)();
+	if (coreId == Core.name) return ecrs.registry.componentId!(doir.core.components.ast.Name)();
+	if (coreId == Core.symbolName) return ecrs.registry.componentId!(doir.core.components.types.SymbolName)();
+	if (coreId == Core.parent) return ecrs.registry.componentId!(doir.core.components.ast.Parent)();
+	if (coreId == Core.block) return ecrs.registry.componentId!(doir.core.components.ast.Block)();
+	if (coreId == Core.typeOf) return doir.core.components.lowering.perTargetComponent!(doir.core.components.ast.TypeOf)(activeTarget);
+	if (coreId == Core.typeDefinition) return ecrs.registry.componentId!(doir.core.components.ast.TypeDefinition)();
+	if (coreId == Core.pointerInformation) return ecrs.registry.componentId!(doir.core.components.types.PointerInformation)();
+	if (coreId == Core.callInformation) return ecrs.registry.componentId!(doir.core.components.ast.Call)();
+	if (coreId == Core.functionSignature) return ecrs.registry.componentId!(doir.core.components.ast.FunctionInputs)();
+	if (coreId == Core.comptimeValue) return doir.core.components.lowering.perTargetComponent!(doir.core.components.semantics.Comptime)(activeTarget);
+	if (coreId == Core.loweredFrom) return ecrs.registry.componentId!(doir.core.components.lowering.LoweredFrom)();
+	if (coreId == Core.effectEdge) return ecrs.registry.componentId!(doir.core.components.lowering.EffectEdge)();
+	if (coreId == Core.extraSuccessor) return ecrs.registry.componentId!(doir.core.components.lowering.ExtraSuccessor)();
+	if (coreId == Core.physicalRegister) return doir.core.components.lowering.perTargetComponent!(doir.core.components.lowering.PhysicalReg)(activeTarget);
+	if (coreId == Core.codeSpan) return doir.core.components.lowering.perTargetComponent!(doir.core.components.lowering.CodeSpan)(activeTarget);
+	if (coreId == Core.blockPasses) return ecrs.registry.componentId!(doir.core.components.types.BlockPasses)();
+	if (coreId == Core.linkerMetadata) return ecrs.registry.componentId!(doir.core.components.types.LinkerMetadata)();
+	if (coreId == Core.exceptionPersonality) return ecrs.registry.componentId!(doir.core.components.types.ExceptionPersonality)();
+	if (coreId == Core.fieldLayout) return doir.core.components.lowering.perTargetComponent!(doir.core.components.types.FieldLayout)(activeTarget);
+	return fp.pointer.notFound;
+}
+
+private struct ScanResult {
+	size_t count = 0;
+	ecrs.registry.EntityId found = ecrs.registry.invalidEntity;
+}
+
+private ScanResult scanAttribute(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId scopeEntity, ulong attributeId, size_t wantedIndex) {
+	ScanResult scan;
+	auto store = evaluation.store;
+	immutable compId = isCoreAttributeId(attributeId)
+		? storageComponentIdForCore(attributeId, evaluation.activeTarget)
+		: ecrs.registry.componentId!(doir.core.components.effects.AttributesLog)();
+	auto storage = compId == fp.pointer.notFound ? null : ecrs.context.getStorage(*store, compId);
+	if (storage is null) return scan;
+	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
+		if (owner == ecrs.registry.invalidEntity || !isWithinScope(*store, owner, scopeEntity)) continue;
+		immutable at = readPositionFor(evaluation, site, owner);
+		immutable matched = isCoreAttributeId(attributeId)
+			? hasCoreAttribute(evaluation, owner, attributeId, at)
+			: hasUserAttributeById(evaluation, owner, attributeId, at);
+		if (!matched) continue;
+		if (scan.count == wantedIndex) {
+			scan.found = owner;
+			return scan;
+		}
+		++scan.count;
+	}
+	return scan;
+}
+
+private doir.core.host.HookResult projectCoreField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, doir.core.components.semantics.Comptime handle, ecrs.registry.EntityId field, ref doir.core.components.semantics.Comptime outValue) {
+	if (evaluation.strings is null) return doir.core.host.HookResult.pending;
+	const fieldNameComp = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, field);
+	if (fieldNameComp is null) return doir.core.host.HookResult.pending;
+	const fieldName = doir.core.strings.text(*evaluation.strings, fieldNameComp.value);
+	immutable coreId = handle.bits & 0xFFUL;
+	immutable targetIndex = cast(uint) ((handle.bits >> 8) & 0xFF_FFFFUL);
+	immutable at = readPositionFor(evaluation, site, handle.entity);
+	if (coreId <= doir.core.components.types.CoreAttributeId.typeOf)
+		return projectCoreAstField(evaluation, handle.entity, coreId, targetIndex, at, fieldName, outValue);
+	if (coreId <= doir.core.components.types.CoreAttributeId.comptimeValue || coreId == doir.core.components.types.CoreAttributeId.fieldLayout)
+		return projectCoreTypeField(evaluation, handle.entity, coreId, targetIndex, at, fieldName, outValue);
+	return projectCoreLoweringField(*evaluation.store, handle.entity, coreId, targetIndex, fieldName, outValue);
+}
+
+private doir.core.host.HookResult projectCoreAstField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ulong coreId, uint targetIndex, doir.core.positions.Position at, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+	auto store = evaluation.store;
+	alias Core = doir.core.components.types.CoreAttributeId;
+	if (coreId == Core.location) return projectLocationField(evaluation, target, fieldName, outValue);
+	if (coreId == Core.flags && fieldName == "bits") {
+		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], doir.core.types.flagsAt(evaluation, target, at), doir.core.components.semantics.ComptimeKind.integer);
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.name && fieldName == "text") {
+		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, target);
+		if (named is null) return doir.core.host.HookResult.pending;
+		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], named.value.value, doir.core.components.semantics.ComptimeKind.bytes);
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.symbolName && fieldName == "text") {
+		const sym = ecrs.context.findComponent!(doir.core.components.types.SymbolName)(*store, target);
+		if (sym is null) return doir.core.host.HookResult.pending;
+		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], sym.value.value, doir.core.components.semantics.ComptimeKind.bytes);
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.parent && fieldName == "block") {
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, target);
+		if (parent is null) return doir.core.host.HookResult.pending;
+		outValue = doir.core.components.semantics.Comptime([parent.parent], 0, doir.core.components.semantics.ComptimeKind.entity);
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.block && fieldName == "count") {
+		const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, target);
+		if (block is null) return doir.core.host.HookResult.pending;
+		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], fp.dynarray.size(block.related), doir.core.components.semantics.ComptimeKind.integer);
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.typeOf && fieldName == "type_entity") {
+		const typeOf = doir.core.components.lowering.findPerTarget!(doir.core.components.ast.TypeOf)(*store, target, targetIndex);
+		if (typeOf is null) return doir.core.host.HookResult.pending;
+		outValue = doir.core.components.semantics.Comptime([doir.core.types.demandThrough(evaluation, typeOf.type)], 0, doir.core.components.semantics.ComptimeKind.entity);
+		return doir.core.host.HookResult.done;
+	}
+	return doir.core.host.HookResult.pending;
+}
+
+private doir.core.host.HookResult projectLocationField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+	if (const locVal = ecrs.context.findComponent!(doir.core.components.types.SourceLocationValue)(*evaluation.store, target)) {
+		if (fieldName == "file") {
+			outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], locVal.file.value, doir.core.components.semantics.ComptimeKind.bytes);
+			return doir.core.host.HookResult.done;
+		}
+		if (fieldName == "byte_start" || fieldName == "start_byte") {
+			outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], locVal.startByte, doir.core.components.semantics.ComptimeKind.integer);
+			return doir.core.host.HookResult.done;
+		}
+		if (fieldName == "byte_end" || fieldName == "end_byte") {
+			outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], locVal.endByte, doir.core.components.semantics.ComptimeKind.integer);
+			return doir.core.host.HookResult.done;
+		}
+	}
+	const range = doir.core.locations.rootRange(*evaluation.store, target);
+	if (range.isNull) return doir.core.host.HookResult.pending;
+	const file = doir.core.evaluation.fileOf(evaluation, range.get.root);
+	if (file is null) return doir.core.host.HookResult.pending;
+	if (fieldName == "file") {
+		immutable fileId = doir.core.strings.intern(*evaluation.strings, fp.string.slice(file.path));
+		if (fileId == doir.core.strings.refused) {
+			evaluation.refused = true;
+			return doir.core.host.HookResult.failed;
+		}
+		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], fileId.value, doir.core.components.semantics.ComptimeKind.bytes);
+		return doir.core.host.HookResult.done;
+	}
+	if (fieldName == "byte_start" || fieldName == "start_byte") {
+		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], range.get.start, doir.core.components.semantics.ComptimeKind.integer);
+		return doir.core.host.HookResult.done;
+	}
+	if (fieldName == "byte_end" || fieldName == "end_byte") {
+		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], range.get.end, doir.core.components.semantics.ComptimeKind.integer);
+		return doir.core.host.HookResult.done;
+	}
+	return doir.core.host.HookResult.pending;
+}
+
+private doir.core.host.HookResult projectTypeDefinitionField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, doir.core.positions.Position at, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+	const def = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*evaluation.store, target);
+	const layout = doir.core.types.layoutOf(evaluation, target, at);
+	if (def is null || layout.isNull) return doir.core.host.HookResult.pending;
+	ulong word = 0;
+	if (fieldName == "size_bits") word = layout.get.size;
+	else if (fieldName == "alignment_bits") word = layout.get.alignment;
+	else if (fieldName == "stride_bits") word = doir.core.types.stride(layout.get);
+	else if (fieldName == "unique_discriminator") word = def.unique;
+	else return doir.core.host.HookResult.pending;
+	outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], word, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
+}
+
+private doir.core.host.HookResult projectPointerInfoField(ref const ecrs.context.Context store, ecrs.registry.EntityId target, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+	const info = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(store, target);
+	if (info is null) return doir.core.host.HookResult.pending;
+	if (fieldName == "kind") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) info.kind, doir.core.components.semantics.ComptimeKind.integer);
+	else if (fieldName == "pointee") outValue = doir.core.components.semantics.Comptime([info.pointee], 0, doir.core.components.semantics.ComptimeKind.entity);
+	else if (fieldName == "element_count") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], info.elementCount, doir.core.components.semantics.ComptimeKind.integer);
+	else return doir.core.host.HookResult.pending;
+	return doir.core.host.HookResult.done;
+}
+
+private doir.core.host.HookResult projectCoreTypeField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ulong coreId, uint targetIndex, doir.core.positions.Position at, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+	auto store = evaluation.store;
+	alias Core = doir.core.components.types.CoreAttributeId;
+	if (coreId == Core.typeDefinition) return projectTypeDefinitionField(evaluation, target, at, fieldName, outValue);
+	if (coreId == Core.pointerInformation) return projectPointerInfoField(*store, target, fieldName, outValue);
+	if (coreId == Core.callInformation) {
+		const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, target);
+		if (call is null) return doir.core.host.HookResult.pending;
+		if (fieldName == "callee") outValue = doir.core.components.semantics.Comptime([doir.core.types.through(*store, call.callee)], 0, doir.core.components.semantics.ComptimeKind.entity);
+		else if (fieldName == "argument_count") {
+			const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, target);
+			outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], inputs is null ? 0UL : fp.dynarray.size(inputs.related), doir.core.components.semantics.ComptimeKind.integer);
+		} else return doir.core.host.HookResult.pending;
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.functionSignature) {
+		const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, target);
+		if (inputs is null) return doir.core.host.HookResult.pending;
+		if (fieldName == "parameter_count") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], fp.dynarray.size(inputs.related), doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "return_type") {
+			const returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*store, target);
+			outValue = doir.core.components.semantics.Comptime([returned is null ? ecrs.registry.invalidEntity : doir.core.types.demandThrough(evaluation, returned.type)], 0, doir.core.components.semantics.ComptimeKind.entity);
+		} else return doir.core.host.HookResult.pending;
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.comptimeValue) {
+		const folded = doir.core.components.lowering.findPerTarget!(doir.core.components.semantics.Comptime)(*store, target, targetIndex);
+		if (folded is null) return doir.core.host.HookResult.pending;
+		if (fieldName == "kind") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], comptimeKindCode(folded.kind), doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "bits") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], folded.bits, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "entity_reference") outValue = doir.core.components.semantics.Comptime([folded.entity], 0, doir.core.components.semantics.ComptimeKind.entity);
+		else return doir.core.host.HookResult.pending;
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.fieldLayout && fieldName == "offset_bits") {
+		if (const layout = doir.core.components.lowering.findPerTarget!(doir.core.components.types.FieldLayout)(*store, target, targetIndex)) {
+			outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], layout.offsetBits, doir.core.components.semantics.ComptimeKind.integer);
+			return doir.core.host.HookResult.done;
+		}
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, target);
+		const offset = parent is null ? typeof(doir.core.types.fieldOffsetOf(evaluation, target, target, at)).init : doir.core.types.fieldOffsetOf(evaluation, parent.parent, target, at);
+		if (offset.isNull) return doir.core.host.HookResult.pending;
+		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], offset.get, doir.core.components.semantics.ComptimeKind.integer);
+		return doir.core.host.HookResult.done;
+	}
+	return doir.core.host.HookResult.pending;
+}
+
+private ulong comptimeKindCode(doir.core.components.semantics.ComptimeKind kind) {
+	alias Kind = doir.core.components.semantics.ComptimeKind;
+	final switch (kind) {
+		case Kind.integer, Kind.none: return 0;
+		case Kind.float_: return 1;
+		case Kind.bytes, Kind.vector: return 2;
+		case Kind.entity, Kind.staticPointer, Kind.pointer: return 3;
+		case Kind.coreAttribute: return 4;
+	}
+}
+
+private doir.core.host.HookResult projectCoreLoweringField(ref const ecrs.context.Context store, ecrs.registry.EntityId target, ulong coreId, uint targetIndex, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+	alias Core = doir.core.components.types.CoreAttributeId;
+	if (coreId == Core.loweredFrom) {
+		const prov = ecrs.context.findComponent!(doir.core.components.lowering.LoweredFrom)(store, target);
+		if (prov is null) return doir.core.host.HookResult.pending;
+		if (fieldName == "source") outValue = doir.core.components.semantics.Comptime([prov.source], 0, doir.core.components.semantics.ComptimeKind.entity);
+		else if (fieldName == "role") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) prov.role, doir.core.components.semantics.ComptimeKind.integer);
+		else return doir.core.host.HookResult.pending;
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.effectEdge) {
+		const edge = ecrs.context.findComponent!(doir.core.components.lowering.EffectEdge)(store, target);
+		if (edge is null) return doir.core.host.HookResult.pending;
+		if (fieldName == "previous") outValue = doir.core.components.semantics.Comptime([edge.previous], 0, doir.core.components.semantics.ComptimeKind.entity);
+		else if (fieldName == "kind") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) edge.kind, doir.core.components.semantics.ComptimeKind.integer);
+		else return doir.core.host.HookResult.pending;
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.extraSuccessor && fieldName == "count") {
+		const extra = ecrs.context.findComponent!(doir.core.components.lowering.ExtraSuccessor)(store, target);
+		if (extra is null) return doir.core.host.HookResult.pending;
+		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], fp.dynarray.size(extra.related), doir.core.components.semantics.ComptimeKind.integer);
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.physicalRegister) {
+		const reg = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(store, target, targetIndex);
+		if (reg is null) return doir.core.host.HookResult.pending;
+		if (fieldName == "kind") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) reg.kind, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "register_index") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], reg.kind == doir.core.components.lowering.PhysicalReg.Kind.register ? reg.value : 0UL, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "frame_offset") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], reg.kind == doir.core.components.lowering.PhysicalReg.Kind.spill ? cast(ulong) cast(long) cast(int) reg.value : 0UL, doir.core.components.semantics.ComptimeKind.integer);
+		else return doir.core.host.HookResult.pending;
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.codeSpan) {
+		const span = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.CodeSpan)(store, target, targetIndex);
+		if (span is null) return doir.core.host.HookResult.pending;
+		if (fieldName == "section") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], span.section, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "start_offset") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], span.startOffset, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "end_offset") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], span.endOffset, doir.core.components.semantics.ComptimeKind.integer);
+		else return doir.core.host.HookResult.pending;
+		return doir.core.host.HookResult.done;
+	}
+	return projectCoreMetadataField(store, target, coreId, fieldName, outValue);
+}
+
+private doir.core.host.HookResult projectCoreMetadataField(ref const ecrs.context.Context store, ecrs.registry.EntityId target, ulong coreId, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+	alias Core = doir.core.components.types.CoreAttributeId;
+	if (coreId == Core.blockPasses && fieldName == "pass_names") {
+		const passes = ecrs.context.findComponent!(doir.core.components.types.BlockPasses)(store, target);
+		if (passes is null) return doir.core.host.HookResult.pending;
+		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], passes.passNames.value, doir.core.components.semantics.ComptimeKind.bytes);
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.linkerMetadata) {
+		const meta = ecrs.context.findComponent!(doir.core.components.types.LinkerMetadata)(store, target);
+		if (meta is null) return doir.core.host.HookResult.pending;
+		if (fieldName == "binding") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) meta.binding, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "visibility") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) meta.visibility, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "section_group") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], meta.sectionGroup.value, doir.core.components.semantics.ComptimeKind.bytes);
+		else if (fieldName == "symbol_version") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], meta.symbolVersion.value, doir.core.components.semantics.ComptimeKind.bytes);
+		else if (fieldName == "initialization_priority") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) cast(long) meta.initializationPriority, doir.core.components.semantics.ComptimeKind.integer);
+		else return doir.core.host.HookResult.pending;
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.exceptionPersonality && fieldName == "personality_function") {
+		const personality = ecrs.context.findComponent!(doir.core.components.types.ExceptionPersonality)(store, target);
+		if (personality is null) return doir.core.host.HookResult.pending;
+		outValue = doir.core.components.semantics.Comptime([personality.personalityFunction], 0, doir.core.components.semantics.ComptimeKind.entity);
+		return doir.core.host.HookResult.done;
+	}
+	return doir.core.host.HookResult.pending;
+}
+
+private doir.core.host.HookResult projectAggregateEntityField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId valueEntity, ecrs.registry.EntityId field, ref doir.core.components.semantics.Comptime outValue) {
+	auto store = evaluation.store;
+	if (ecrs.context.hasComponent!(doir.core.components.types.SourceLocationValue)(*store, valueEntity)) {
+		const fieldNameComp = evaluation.strings is null ? null : ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, field);
+		if (fieldNameComp is null) return doir.core.host.HookResult.pending;
+		return projectLocationField(evaluation, valueEntity, doir.core.strings.text(*evaluation.strings, fieldNameComp.value), outValue);
+	}
+	const agg = ecrs.context.findComponent!(doir.core.components.semantics.ComptimeAggregate)(*store, valueEntity);
+	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, valueEntity);
+	if (agg is null || declared is null) return doir.core.host.HookResult.pending;
+	immutable aggType = doir.core.types.demandThrough(evaluation, declared.type);
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
+	scope(exit) fp.dynarray.free(fields);
+	if (!doir.core.types.fieldsOf(evaluation, aggType, fields)) return doir.core.host.HookResult.failed;
+	foreach (index, candidate; fp.dynarray.slice(fields)) {
+		if (candidate != field) continue;
+		if (index >= fp.dynarray.size(agg.items)) return doir.core.host.HookResult.pending;
+		outValue = agg.items[index];
+		return doir.core.host.HookResult.done;
+	}
+	cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "AT-Core: field does not belong to this comptime aggregate", "pass a field declared on the aggregate's type");
+	return doir.core.host.HookResult.failed;
+}
+
+
+// --- tests -------------------------------------------------------------------
+
+@system unittest { // zero-allocation core attribute reads, field projection, and flat-slice queries (AT-Core, AT-Query)
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+	scope(exit) doir.core.evaluation.free(evaluation);
+
+	immutable scopeBlock = ecrs.context.addEntity(store);
+	immutable target = ecrs.context.addEntity(store);
+	immutable pointee = ecrs.context.addEntity(store);
+	ecrs.context.addComponent!(doir.core.components.ast.Block)(store, scopeBlock);
+	ecrs.context.addComponent!(doir.core.components.ast.Parent)(store, target).parent = scopeBlock;
+	*ecrs.context.addComponent!(doir.core.components.types.PointerInformation)(store, target) = doir.core.components.types.PointerInformation([pointee], 4, doir.core.components.types.PointerKind.vector);
+	assert(doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.PhysicalReg)(store, target, 0, doir.core.components.lowering.PhysicalReg(7, doir.core.components.lowering.PhysicalReg.Kind.register)), "sets target 0 register");
+	assert(doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.PhysicalReg)(store, target, 1, doir.core.components.lowering.PhysicalReg(16, doir.core.components.lowering.PhysicalReg.Kind.spill)), "sets target 1 spill");
+
+	immutable kindField = ecrs.context.addEntity(store);
+	immutable countField = ecrs.context.addEntity(store);
+	immutable pointeeField = ecrs.context.addEntity(store);
+	immutable regIndexField = ecrs.context.addEntity(store);
+	immutable frameOffsetField = ecrs.context.addEntity(store);
+	ecrs.context.addComponent!(doir.core.components.ast.Name)(store, kindField).value = doir.core.strings.intern(strings, "kind");
+	ecrs.context.addComponent!(doir.core.components.ast.Name)(store, countField).value = doir.core.strings.intern(strings, "element_count");
+	ecrs.context.addComponent!(doir.core.components.ast.Name)(store, pointeeField).value = doir.core.strings.intern(strings, "pointee");
+	ecrs.context.addComponent!(doir.core.components.ast.Name)(store, regIndexField).value = doir.core.strings.intern(strings, "register_index");
+	ecrs.context.addComponent!(doir.core.components.ast.Name)(store, frameOffsetField).value = doir.core.strings.intern(strings, "frame_offset");
+
+	// Zero-allocation queries and field projection under a 0-allocation budget.
+	auto previous = fp.testing.limitAllocations(0);
+	scope(exit) fp.testing.restoreAllocator(previous);
+
+	assert(queryCount(evaluation, ecrs.registry.invalidEntity, scopeBlock, doir.core.components.types.CoreAttributeId.pointerInformation) == 1, "queryCount finds vector in scope");
+	assert(queryAt(evaluation, ecrs.registry.invalidEntity, scopeBlock, doir.core.components.types.CoreAttributeId.pointerInformation, 0) == target, "queryAt returns target");
+
+	immutable doir.core.components.semantics.Comptime[2] getArgs = [
+		doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.entity),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], doir.core.components.types.CoreAttributeId.pointerInformation, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	doir.core.components.semantics.Comptime handle;
+	assert(compilerAttributesGetHook(&evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, getArgs.ptr, 2, &handle) == doir.core.host.HookResult.done, "gets core attribute handle with zero allocations");
+	assert(handle.kind == doir.core.components.semantics.ComptimeKind.coreAttribute, "handle uses coreAttribute virtual kind");
+
+	doir.core.components.semantics.Comptime projected;
+	assert(projectField(evaluation, ecrs.registry.invalidEntity, handle, kindField, projected) == doir.core.host.HookResult.done, "projects kind");
+	assert(projected.bits == cast(ulong) doir.core.components.types.PointerKind.vector, "kind matches vector");
+	assert(projectField(evaluation, ecrs.registry.invalidEntity, handle, countField, projected) == doir.core.host.HookResult.done, "projects element_count");
+	assert(projected.bits == 4, "element_count matches 4");
+	assert(projectField(evaluation, ecrs.registry.invalidEntity, handle, pointeeField, projected) == doir.core.host.HookResult.done, "projects pointee");
+	assert(projected.entity == pointee, "pointee matches");
+
+	// Target-keyed projection respects `activeTarget`.
+	evaluation.activeTarget = 1;
+	immutable doir.core.components.semantics.Comptime[2] regArgs = [
+		doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.entity),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], doir.core.components.types.CoreAttributeId.physicalRegister, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	doir.core.components.semantics.Comptime regHandle;
+	assert(compilerAttributesGetHook(&evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, regArgs.ptr, 2, &regHandle) == doir.core.host.HookResult.done, "gets target 1 physical register handle");
+	assert(projectField(evaluation, ecrs.registry.invalidEntity, regHandle, frameOffsetField, projected) == doir.core.host.HookResult.done, "projects target 1 spill offset");
+	assert(projected.bits == 16, "target 1 spill offset is 16");
+}

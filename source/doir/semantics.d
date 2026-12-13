@@ -46,6 +46,7 @@ static import doir.core.types;
 static import doir.core.typing;
 static import doir.effects;
 static import doir.query;
+static import doir.query.runtime;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
@@ -710,6 +711,8 @@ private bool demandValue(void* context, ecrs.registry.EntityId declaration) {
 // An entity the core makes, owned by the running query, so its re-run hands back the same id.
 private ecrs.registry.EntityId createOwned(void* context, ecrs.registry.EntityId origin) {
 	auto semantics = cast(Semantics*) context;
+	if (doir.query.runtime.runsNoQuery(*semantics.engine))
+		return ecrs.context.addEntity(*semantics.engine.store);
 	return doir.query.createEntity(*semantics.engine, origin);
 }
 

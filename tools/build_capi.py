@@ -91,6 +91,8 @@ def build_static(sources, import_paths, string_import_paths, release):
 	"""Builds self-contained static `libdoir.a`."""
 	os.makedirs(BIN_DIR, exist_ok=True)
 	output = static_name(release)
+	if os.path.exists(output):
+		os.remove(output)
 	command = [
 		COMPILER,
 		"-betterC",

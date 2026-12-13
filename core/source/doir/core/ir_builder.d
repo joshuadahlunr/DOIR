@@ -1,0 +1,1600 @@
+/// Canonical programmatic IR builder (`IR-Build`, `IR-Invariants`, `IR-Determinism`, `IR-Clone`, `CFG-Edge`).
+/// Powers Level-0 `compiler.builder.*`, pure-DOIR lowering/optimization passes (`std.meta.builder`), and the C99 `doir_builder_*` embedding API while maintaining atomic `WF-Par` parent/block synchronization, `C-Order` lexical position keys, and `M-Freeze` / `readOnlyIr` checks.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import doir.core.positions;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// doir.core.positions.Positions positions;
+/// scope(exit) doir.core.positions.free(positions);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// immutable block = createBlock(evaluation, root, root, ecrs.registry.invalidEntity, "body");
+/// assert(block != ecrs.registry.invalidEntity);
+/// assert(statementAt(store, root, 0) == block);
+/// ---
+module doir.core.ir_builder;
+
+static import diagnose;
+static import doir.core.builders;
+static import doir.core.components.ast;
+static import doir.core.components.effects;
+static import doir.core.components.lowering;
+static import doir.core.components.semantics;
+static import doir.core.components.source;
+static import doir.core.components.types;
+static import doir.core.diagnostics;
+static import doir.core.evaluation;
+static import doir.core.host;
+static import doir.core.limits;
+static import doir.core.modifiers;
+static import doir.core.positions;
+static import doir.core.resolution;
+static import doir.core.strings;
+static import doir.core.types;
+static import ecrs.context;
+static import ecrs.registry;
+static import ecrs.storage;
+static import fp.dynarray;
+static import fp.pointer;
+static import std.traits;
+
+version(unittest) static import fp.testing;
+
+@nogc nothrow:
+
+
+// --- declaration & scope creation --------------------------------------------
+
+/// Creates a new `block` declaration inside `parent` before `insertBefore` (or appended when `invalidEntity`) (`IR-Build`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks and diagnostics.
+///   parent = Enclosing block or namespace entity.
+///   insertBefore = Existing child entity in `parent`, or `invalidEntity` to append.
+///   name = Optional declaration name (empty for `_`).
+///
+/// Returns: Newly created block entity id, or `invalidEntity` on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// assert(createBlock(evaluation, root, root, ecrs.registry.invalidEntity, "blk") != ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId createBlock(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId parent, ecrs.registry.EntityId insertBefore, const(char)[] name) {
+	immutable entity = allocateChild(evaluation, site, parent, insertBefore, name);
+	if (entity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	immutable blockType = doir.core.resolution.builtinNamed(evaluation, "block");
+	if (blockType != ecrs.registry.invalidEntity && !setOwned(evaluation, entity, doir.core.components.ast.TypeOf([blockType])))
+		return ecrs.registry.invalidEntity;
+	if (!ensureOwnedBlock(evaluation, entity)) return ecrs.registry.invalidEntity;
+	return entity;
+}
+
+/// Creates a new `namespace` declaration inside `parent` before `insertBefore` (`IR-Build`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks and diagnostics.
+///   parent = Enclosing block or namespace entity.
+///   insertBefore = Existing child entity in `parent`, or `invalidEntity` to append.
+///   name = Optional namespace name.
+///
+/// Returns: Newly created namespace entity id, or `invalidEntity` on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// assert(createNamespace(evaluation, root, root, ecrs.registry.invalidEntity, "ns") != ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId createNamespace(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId parent, ecrs.registry.EntityId insertBefore, const(char)[] name) {
+	immutable entity = allocateChild(evaluation, site, parent, insertBefore, name);
+	if (entity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	immutable nsType = doir.core.resolution.builtinNamed(evaluation, "namespace");
+	if (nsType != ecrs.registry.invalidEntity && !setOwned(evaluation, entity, doir.core.components.ast.TypeOf([nsType])))
+		return ecrs.registry.invalidEntity;
+	if (!ensureOwnedBlock(evaluation, entity) || !addOwnedFlags(evaluation, entity, doir.core.components.ast.Flags.Namespace))
+		return ecrs.registry.invalidEntity;
+	return entity;
+}
+
+/// Creates a new aggregate `type` declaration inside `parent` before `insertBefore` (`IR-Build`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks and diagnostics.
+///   parent = Enclosing block or namespace entity.
+///   insertBefore = Existing child entity in `parent`, or `invalidEntity` to append.
+///   name = Optional type name.
+///
+/// Returns: Newly created aggregate type entity id, or `invalidEntity` on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// assert(createType(evaluation, root, root, ecrs.registry.invalidEntity, "point") != ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId createType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId parent, ecrs.registry.EntityId insertBefore, const(char)[] name) {
+	immutable entity = allocateChild(evaluation, site, parent, insertBefore, name);
+	if (entity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	immutable typeBuiltin = doir.core.resolution.builtinNamed(evaluation, "type");
+	if (typeBuiltin != ecrs.registry.invalidEntity && !setOwned(evaluation, entity, doir.core.components.ast.TypeOf([typeBuiltin])))
+		return ecrs.registry.invalidEntity;
+	if (!ensureOwnedBlock(evaluation, entity) || !setOwned(evaluation, entity, doir.core.components.ast.TypeDefinition.init))
+		return ecrs.registry.invalidEntity;
+	return entity;
+}
+
+/// Creates a new function-type declaration inside `parent` returning `returnType` (or `void` if `invalidEntity`) (`IR-Build`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks and diagnostics.
+///   parent = Enclosing block or namespace entity.
+///   insertBefore = Existing child entity in `parent`, or `invalidEntity` to append.
+///   name = Optional function type name.
+///   returnType = Return type entity id, or `invalidEntity` for `void`.
+///
+/// Returns: Newly created function type entity id, or `invalidEntity` on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// assert(createFunctionType(evaluation, root, root, ecrs.registry.invalidEntity, "fn_t", ecrs.registry.invalidEntity) != ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId createFunctionType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId parent, ecrs.registry.EntityId insertBefore, const(char)[] name, ecrs.registry.EntityId returnType) {
+	immutable entity = allocateChild(evaluation, site, parent, insertBefore, name);
+	if (entity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	immutable typeBuiltin = doir.core.resolution.builtinNamed(evaluation, "type");
+	if (typeBuiltin != ecrs.registry.invalidEntity && !setOwned(evaluation, entity, doir.core.components.ast.TypeOf([typeBuiltin])))
+		return ecrs.registry.invalidEntity;
+	if (!setOwned(evaluation, entity, doir.core.components.ast.TypeDefinition.init)) return ecrs.registry.invalidEntity;
+	if (ecrs.context.ensureComponent!(doir.core.components.ast.FunctionInputs)(*evaluation.store, entity) is null
+		|| !doir.core.evaluation.wrote!(doir.core.components.ast.FunctionInputs)(evaluation, entity)) {
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	if (returnType != ecrs.registry.invalidEntity && !setOwned(evaluation, entity, doir.core.components.ast.FunctionReturn([returnType])))
+		return ecrs.registry.invalidEntity;
+	return entity;
+}
+
+/// Appends a parameter `(name: parameterType)` to `functionType` (`IR-Build`, `WF-Par`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks and diagnostics.
+///   functionType = Target function type entity id.
+///   name = Parameter name (empty for `_`).
+///   parameterType = Parameter type entity id.
+///
+/// Returns: Newly created parameter entity id, or `invalidEntity` on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// immutable fnType = createFunctionType(evaluation, root, root, ecrs.registry.invalidEntity, "fn_t", ecrs.registry.invalidEntity);
+/// immutable ty = ecrs.context.addEntity(store);
+/// immutable parameter = createParameter(evaluation, root, fnType, "x", ty);
+/// assert(parameterAt(store, fnType, 0) == parameter);
+/// ---
+ecrs.registry.EntityId createParameter(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId functionType, const(char)[] name, ecrs.registry.EntityId parameterType) {
+	if (!checkMutationAllowed(evaluation, site, functionType)) return ecrs.registry.invalidEntity;
+	immutable parameter = doir.core.evaluation.createEntity(evaluation, site);
+	if (parameter == ecrs.registry.invalidEntity) {
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	if (!attachOptionalName(evaluation, parameter, name)) return ecrs.registry.invalidEntity;
+	if (!setOwned(evaluation, parameter, doir.core.components.ast.Parent([functionType]))
+		|| !setOwned(evaluation, parameter, doir.core.components.ast.TypeOf([parameterType]))
+		|| !addOwnedFlags(evaluation, parameter, doir.core.components.ast.Flags.Valueless))
+		return ecrs.registry.invalidEntity;
+	auto inputs = ecrs.context.ensureComponent!(doir.core.components.ast.FunctionInputs)(*evaluation.store, functionType);
+	if (inputs is null || !fp.dynarray.pushBack(inputs.related, parameter)
+		|| !doir.core.evaluation.wrote!(doir.core.components.ast.FunctionInputs)(evaluation, functionType)) {
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	++evaluation.storeMutations;
+	return parameter;
+}
+
+/// Creates a function declaration with body `Block` inside `parent` before `insertBefore` (`IR-Build`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks and diagnostics.
+///   parent = Enclosing block or namespace entity.
+///   insertBefore = Existing child entity in `parent`, or `invalidEntity` to append.
+///   name = Function name.
+///   functionType = Function type entity id.
+///
+/// Returns: Newly created function entity id, or `invalidEntity` on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// immutable fnType = createFunctionType(evaluation, root, root, ecrs.registry.invalidEntity, "fn_t", ecrs.registry.invalidEntity);
+/// assert(createFunction(evaluation, root, root, ecrs.registry.invalidEntity, "add", fnType) != ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId createFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId parent, ecrs.registry.EntityId insertBefore, const(char)[] name, ecrs.registry.EntityId functionType) {
+	immutable entity = allocateChild(evaluation, site, parent, insertBefore, name);
+	if (entity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	if (!setOwned(evaluation, entity, doir.core.components.ast.TypeOf([functionType])) || !ensureOwnedBlock(evaluation, entity))
+		return ecrs.registry.invalidEntity;
+	if (const returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*evaluation.store, functionType))
+		if (!setOwned(evaluation, entity, *returned)) return ecrs.registry.invalidEntity;
+	return entity;
+}
+
+/// Creates a valueless declaration (`name : declarationType`, e.g. aggregate field or prototype) inside `parent` (`IR-Build`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks and diagnostics.
+///   parent = Enclosing block, aggregate type, or namespace entity.
+///   insertBefore = Existing child entity in `parent`, or `invalidEntity` to append.
+///   name = Declaration name.
+///   declarationType = Type entity id.
+///
+/// Returns: Newly created declaration entity id, or `invalidEntity` on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// immutable ty = ecrs.context.addEntity(store);
+/// assert(createValueless(evaluation, root, root, ecrs.registry.invalidEntity, "field", ty) != ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId createValueless(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId parent, ecrs.registry.EntityId insertBefore, const(char)[] name, ecrs.registry.EntityId declarationType) {
+	immutable entity = allocateChild(evaluation, site, parent, insertBefore, name);
+	if (entity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	if (!setOwned(evaluation, entity, doir.core.components.ast.TypeOf([declarationType]))
+		|| !addOwnedFlags(evaluation, entity, doir.core.components.ast.Flags.Valueless))
+		return ecrs.registry.invalidEntity;
+	return entity;
+}
+
+/// Creates an alias declaration (`name : alias = target`) inside `parent` (`IR-Build`, `A-Res`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks and diagnostics.
+///   parent = Enclosing block or namespace entity.
+///   insertBefore = Existing child entity in `parent`, or `invalidEntity` to append.
+///   name = Alias name.
+///   target = Aliased target entity id.
+///
+/// Returns: Newly created alias entity id, or `invalidEntity` on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// immutable target = ecrs.context.addEntity(store);
+/// assert(createAlias(evaluation, root, root, ecrs.registry.invalidEntity, "a", target) != ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId createAlias(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId parent, ecrs.registry.EntityId insertBefore, const(char)[] name, ecrs.registry.EntityId target) {
+	immutable entity = allocateChild(evaluation, site, parent, insertBefore, name);
+	if (entity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	immutable aliasBuiltin = doir.core.resolution.builtinNamed(evaluation, "alias");
+	if (aliasBuiltin != ecrs.registry.invalidEntity && !setOwned(evaluation, entity, doir.core.components.ast.TypeOf([aliasBuiltin])))
+		return ecrs.registry.invalidEntity;
+	if (!setOwned(evaluation, entity, doir.core.components.ast.Alias([target])))
+		return ecrs.registry.invalidEntity;
+	return entity;
+}
+
+
+// --- constants & calls -------------------------------------------------------
+
+/// Creates an integer constant declaration inside `block` before `insertBefore` (`IR-Build`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks and diagnostics.
+///   block = Enclosing block entity.
+///   insertBefore = Existing statement in `block`, or `invalidEntity` to append.
+///   typeEntity = Scalar integer type entity.
+///   bits = Raw 64-bit integer bit pattern.
+///
+/// Returns: Newly created constant entity id, or `invalidEntity` on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// immutable ty = ecrs.context.addEntity(store);
+/// assert(createIntegerConstant(evaluation, root, root, ecrs.registry.invalidEntity, ty, 42) != ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId createIntegerConstant(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId block, ecrs.registry.EntityId insertBefore, ecrs.registry.EntityId typeEntity, ulong bits) {
+	immutable entity = allocateChild(evaluation, site, block, insertBefore, null);
+	if (entity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	if (!setOwned(evaluation, entity, doir.core.components.ast.TypeOf([typeEntity]))
+		|| !setOwned(evaluation, entity, doir.core.components.ast.integerConstant(bits))
+		|| !setOwned(evaluation, entity, doir.core.components.semantics.Comptime([typeEntity], bits, doir.core.components.semantics.ComptimeKind.integer))
+		|| !addOwnedFlags(evaluation, entity, doir.core.components.ast.Flags.Comptime))
+		return ecrs.registry.invalidEntity;
+	return entity;
+}
+
+/// Creates a floating-point constant declaration inside `block` before `insertBefore` (`IR-Build`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks and diagnostics.
+///   block = Enclosing block entity.
+///   insertBefore = Existing statement in `block`, or `invalidEntity` to append.
+///   typeEntity = Floating-point type entity.
+///   bits = IEEE-754 `double` bit pattern.
+///
+/// Returns: Newly created constant entity id, or `invalidEntity` on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// immutable ty = ecrs.context.addEntity(store);
+/// assert(createFloatConstant(evaluation, root, root, ecrs.registry.invalidEntity, ty, 0x3FF0_0000_0000_0000UL) != ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId createFloatConstant(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId block, ecrs.registry.EntityId insertBefore, ecrs.registry.EntityId typeEntity, ulong bits) @trusted {
+	immutable entity = allocateChild(evaluation, site, block, insertBefore, null);
+	if (entity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	double asDouble;
+	asDouble = *cast(const(double)*) &bits;
+	if (!setOwned(evaluation, entity, doir.core.components.ast.TypeOf([typeEntity]))
+		|| !setOwned(evaluation, entity, doir.core.components.ast.floatConstant(asDouble))
+		|| !setOwned(evaluation, entity, doir.core.components.semantics.Comptime([typeEntity], bits, doir.core.components.semantics.ComptimeKind.float_))
+		|| !addOwnedFlags(evaluation, entity, doir.core.components.ast.Flags.Comptime))
+		return ecrs.registry.invalidEntity;
+	return entity;
+}
+
+/// Creates a byte-string constant declaration inside `block` before `insertBefore` (`IR-Build`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks and diagnostics.
+///   block = Enclosing block entity.
+///   insertBefore = Existing statement in `block`, or `invalidEntity` to append.
+///   typeEntity = Byte-pointer / string type entity.
+///   bytes = UTF-8 or raw byte slice to intern.
+///
+/// Returns: Newly created constant entity id, or `invalidEntity` on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// immutable ty = ecrs.context.addEntity(store);
+/// assert(createByteConstant(evaluation, root, root, ecrs.registry.invalidEntity, ty, "hi") != ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId createByteConstant(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId block, ecrs.registry.EntityId insertBefore, ecrs.registry.EntityId typeEntity, const(char)[] bytes) {
+	if (evaluation.strings is null) return ecrs.registry.invalidEntity;
+	immutable textId = doir.core.strings.intern(*evaluation.strings, bytes);
+	if (textId == doir.core.strings.refused) {
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	immutable entity = allocateChild(evaluation, site, block, insertBefore, null);
+	if (entity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	if (!setOwned(evaluation, entity, doir.core.components.ast.TypeOf([typeEntity]))
+		|| !setOwned(evaluation, entity, doir.core.components.ast.bytesConstant(textId))
+		|| !setOwned(evaluation, entity, doir.core.components.semantics.Comptime([typeEntity], textId.value, doir.core.components.semantics.ComptimeKind.bytes))
+		|| !addOwnedFlags(evaluation, entity, doir.core.components.ast.Flags.Comptime))
+		return ecrs.registry.invalidEntity;
+	return entity;
+}
+
+/// Creates a call statement inside `block` before `insertBefore` with result type `resultType` and callee `callee` (`IR-Build`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks and diagnostics.
+///   block = Enclosing block entity.
+///   insertBefore = Existing statement in `block`, or `invalidEntity` to append.
+///   resultType = Declared result type entity id.
+///   callee = Callee function entity id.
+///
+/// Returns: Newly created call entity id, or `invalidEntity` on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// immutable ty = ecrs.context.addEntity(store), fn = ecrs.context.addEntity(store);
+/// assert(createCall(evaluation, root, root, ecrs.registry.invalidEntity, ty, fn) != ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId createCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId block, ecrs.registry.EntityId insertBefore, ecrs.registry.EntityId resultType, ecrs.registry.EntityId callee) {
+	immutable entity = allocateChild(evaluation, site, block, insertBefore, null);
+	if (entity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	if (!setOwned(evaluation, entity, doir.core.components.ast.TypeOf([resultType]))
+		|| !setOwned(evaluation, entity, doir.core.components.ast.Call([callee])))
+		return ecrs.registry.invalidEntity;
+	if (ecrs.context.ensureComponent!(doir.core.components.ast.FunctionInputs)(*evaluation.store, entity) is null
+		|| !doir.core.evaluation.wrote!(doir.core.components.ast.FunctionInputs)(evaluation, entity)) {
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	return entity;
+}
+
+/// Appends `argument` to `call`'s `FunctionInputs` list (`IR-Build`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks and diagnostics.
+///   call = Target call entity id.
+///   argument = Argument entity id to append.
+///
+/// Returns: `call` on success, or `invalidEntity` on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// immutable ty = ecrs.context.addEntity(store), fn = ecrs.context.addEntity(store), arg = ecrs.context.addEntity(store);
+/// immutable call = createCall(evaluation, root, root, ecrs.registry.invalidEntity, ty, fn);
+/// assert(appendArgument(evaluation, root, call, arg) == call);
+/// assert(argumentAt(store, call, 0) == arg);
+/// ---
+ecrs.registry.EntityId appendArgument(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId argument) {
+	if (!checkMutationAllowed(evaluation, site, call)) return ecrs.registry.invalidEntity;
+	auto inputs = ecrs.context.ensureComponent!(doir.core.components.ast.FunctionInputs)(*evaluation.store, call);
+	if (inputs is null || !fp.dynarray.pushBack(inputs.related, argument)
+		|| !doir.core.evaluation.wrote!(doir.core.components.ast.FunctionInputs)(evaluation, call)) {
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	++evaluation.storeMutations;
+	return call;
+}
+
+
+// --- indexed inspection ------------------------------------------------------
+
+/// Returns the `index`-th child declaration of `block`, or `invalidEntity` if absent or out of range (`IR-Build`).
+///
+/// Params:
+///   store = Entity store.
+///   block = Block, namespace, or aggregate type entity id.
+///   index = Zero-based child index.
+///
+/// Returns: Child entity id, or `invalidEntity`.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// assert(statementAt(store, ecrs.context.addEntity(store), 0) == ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId statementAt(ref const ecrs.context.Context store, ecrs.registry.EntityId block, size_t index) {
+	const children = ecrs.context.findComponent!(doir.core.components.ast.Block)(store, block);
+	if (children is null || index >= fp.dynarray.size(children.related)) return ecrs.registry.invalidEntity;
+	return children.related[index];
+}
+
+/// Returns the `index`-th argument of `call`, or `invalidEntity` if absent or out of range (`IR-Build`).
+///
+/// Params:
+///   store = Entity store.
+///   call = Call entity id.
+///   index = Zero-based argument index.
+///
+/// Returns: Argument entity id, or `invalidEntity`.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// assert(argumentAt(store, ecrs.context.addEntity(store), 0) == ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId argumentAt(ref const ecrs.context.Context store, ecrs.registry.EntityId call, size_t index) {
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.Call)(store, call)) return ecrs.registry.invalidEntity;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(store, call);
+	if (inputs is null || index >= fp.dynarray.size(inputs.related)) return ecrs.registry.invalidEntity;
+	return inputs.related[index];
+}
+
+/// Returns the `index`-th parameter of `functionType`, or `invalidEntity` if absent or out of range (`IR-Build`).
+///
+/// Params:
+///   store = Entity store.
+///   functionType = Function type entity id.
+///   index = Zero-based parameter index.
+///
+/// Returns: Parameter entity id, or `invalidEntity`.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// assert(parameterAt(store, ecrs.context.addEntity(store), 0) == ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId parameterAt(ref const ecrs.context.Context store, ecrs.registry.EntityId functionType, size_t index) {
+	if (ecrs.context.hasComponent!(doir.core.components.ast.Call)(store, functionType)) return ecrs.registry.invalidEntity;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(store, functionType);
+	if (inputs is null || index >= fp.dynarray.size(inputs.related)) return ecrs.registry.invalidEntity;
+	return inputs.related[index];
+}
+
+
+// --- deep cloning & rewriting ------------------------------------------------
+
+/// Deeply clones `sourceBlock` and all nested declarations into `targetParent` before `insertBefore`, remapping internal references to cloned entities while leaving external references intact (`IR-Clone`, `B-Defer`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks and diagnostics.
+///   sourceBlock = Existing block entity to clone.
+///   targetParent = Destination enclosing block entity.
+///   insertBefore = Existing child in `targetParent`, or `invalidEntity` to append.
+///
+/// Returns: Cloned block entity id, or `invalidEntity` on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// immutable sourceBlock = createBlock(evaluation, root, root, ecrs.registry.invalidEntity, null);
+/// immutable ty = ecrs.context.addEntity(store);
+/// immutable lit = createIntegerConstant(evaluation, root, sourceBlock, ecrs.registry.invalidEntity, ty, 7);
+/// immutable cloned = cloneBlock(evaluation, root, sourceBlock, root, ecrs.registry.invalidEntity);
+/// assert(cloned != ecrs.registry.invalidEntity);
+/// assert(cloned != sourceBlock);
+/// assert(statementAt(store, cloned, 0) != lit);
+/// ---
+ecrs.registry.EntityId cloneBlock(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId sourceBlock, ecrs.registry.EntityId targetParent, ecrs.registry.EntityId insertBefore) {
+	if (!checkMutationAllowed(evaluation, site, targetParent)) return ecrs.registry.invalidEntity;
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, sourceBlock)) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "IR-Clone: `clone_block` source must be a block entity", "pass a block entity created by the parser or `compiler.builder.create_block`");
+		return ecrs.registry.invalidEntity;
+	}
+	fp.dynarray.DynamicArray!ClonePair map;
+	scope(exit) fp.dynarray.free(map);
+	immutable clonedRoot = allocateCloneSubtree(evaluation, site, sourceBlock, targetParent, insertBefore, map, 0);
+	if (clonedRoot == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	foreach (pair; fp.dynarray.slice(map))
+		if (!copyClonedComponents(evaluation, pair.source, pair.clone, fp.dynarray.slice(map)))
+			return ecrs.registry.invalidEntity;
+	++evaluation.storeMutations;
+	return clonedRoot;
+}
+
+/// Replaces `call`'s callee with `newCallee` (`IR-Build`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks.
+///   call = Target call entity.
+///   newCallee = Replacement callee entity.
+///
+/// Returns: `call` on success, or `invalidEntity` on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// immutable ty = ecrs.context.addEntity(store), fnA = ecrs.context.addEntity(store), fnB = ecrs.context.addEntity(store);
+/// immutable call = createCall(evaluation, root, root, ecrs.registry.invalidEntity, ty, fnA);
+/// assert(replaceCallee(evaluation, root, call, fnB) == call);
+/// ---
+ecrs.registry.EntityId replaceCallee(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId newCallee) {
+	if (!checkMutationAllowed(evaluation, site, call)) return ecrs.registry.invalidEntity;
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.Call)(*evaluation.store, call)) return ecrs.registry.invalidEntity;
+	if (!setOwned(evaluation, call, doir.core.components.ast.Call([newCallee]))) return ecrs.registry.invalidEntity;
+	++evaluation.storeMutations;
+	return call;
+}
+
+/// Replaces argument `index` of `call` with `newArgument` (`IR-Build`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks.
+///   call = Target call entity.
+///   index = Zero-based argument index.
+///   newArgument = Replacement argument entity.
+///
+/// Returns: `call` on success, or `invalidEntity` on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// immutable ty = ecrs.context.addEntity(store), fn = ecrs.context.addEntity(store), a = ecrs.context.addEntity(store), b = ecrs.context.addEntity(store);
+/// immutable call = createCall(evaluation, root, root, ecrs.registry.invalidEntity, ty, fn);
+/// assert(appendArgument(evaluation, root, call, a) == call);
+/// assert(replaceArgument(evaluation, root, call, 0, b) == call);
+/// assert(argumentAt(store, call, 0) == b);
+/// ---
+ecrs.registry.EntityId replaceArgument(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, size_t index, ecrs.registry.EntityId newArgument) {
+	if (!checkMutationAllowed(evaluation, site, call)) return ecrs.registry.invalidEntity;
+	auto inputs = ecrs.context.findForWriting!(doir.core.components.ast.FunctionInputs)(*evaluation.store, call);
+	if (inputs is null || index >= fp.dynarray.size(inputs.related)) return ecrs.registry.invalidEntity;
+	inputs.related[index] = newArgument;
+	if (!doir.core.evaluation.wrote!(doir.core.components.ast.FunctionInputs)(evaluation, call)) {
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	++evaluation.storeMutations;
+	return call;
+}
+
+/// Replaces all argument and alias references to `oldEntity` inside `oldEntity`'s enclosing level with `newEntity` (`IR-Build`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks.
+///   oldEntity = Entity id whose uses are rewritten.
+///   newEntity = Replacement entity id.
+///
+/// Returns: Number of uses replaced, or `fp.pointer.notFound` on error/refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// immutable ty = ecrs.context.addEntity(store), fn = ecrs.context.addEntity(store);
+/// immutable first = createIntegerConstant(evaluation, root, root, ecrs.registry.invalidEntity, ty, 1);
+/// immutable second = createIntegerConstant(evaluation, root, root, ecrs.registry.invalidEntity, ty, 2);
+/// immutable call = createCall(evaluation, root, root, ecrs.registry.invalidEntity, ty, fn);
+/// assert(appendArgument(evaluation, root, call, first) == call);
+/// assert(replaceUses(evaluation, root, first, second) == 1);
+/// assert(argumentAt(store, call, 0) == second);
+/// ---
+size_t replaceUses(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId oldEntity, ecrs.registry.EntityId newEntity) {
+	if (!checkMutationAllowed(evaluation, site, oldEntity)) return fp.pointer.notFound;
+	if (oldEntity == newEntity) return 0;
+	auto store = evaluation.store;
+	immutable root = doir.core.modifiers.rootOf(*store, oldEntity);
+	size_t replaced = 0;
+	immutable inputsId = ecrs.registry.componentId!(doir.core.components.ast.FunctionInputs)();
+	if (auto storage = inputsId == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, inputsId)) {
+		foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
+			if (owner == ecrs.registry.invalidEntity || !ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, owner)) continue;
+			if (root != ecrs.registry.invalidEntity && doir.core.modifiers.rootOf(*store, owner) != root) continue;
+			auto inputs = ecrs.context.findForWriting!(doir.core.components.ast.FunctionInputs)(*store, owner);
+			bool touched = false;
+			foreach (ref argument; fp.dynarray.slice(inputs.related)) {
+				if (argument == oldEntity) {
+					argument = newEntity;
+					++replaced;
+					touched = true;
+				}
+			}
+			if (touched && !doir.core.evaluation.wrote!(doir.core.components.ast.FunctionInputs)(evaluation, owner)) {
+				evaluation.refused = true;
+				return fp.pointer.notFound;
+			}
+		}
+	}
+	if (replaced > 0) ++evaluation.storeMutations;
+	return replaced;
+}
+
+/// Moves `statement` from its current parent block into `targetBlock` before `insertBefore`, updating `Parent`, `Block`, and `LexicalPosition` atomically (`IR-Build`, `WF-Par`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks.
+///   statement = Existing statement entity to move.
+///   targetBlock = Destination block entity.
+///   insertBefore = Existing child in `targetBlock`, or `invalidEntity` to append.
+///
+/// Returns: True on success, false on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// immutable firstBlock = createBlock(evaluation, root, root, ecrs.registry.invalidEntity, null);
+/// immutable secondBlock = createBlock(evaluation, root, root, ecrs.registry.invalidEntity, null);
+/// immutable ty = ecrs.context.addEntity(store);
+/// immutable stmt = createIntegerConstant(evaluation, root, firstBlock, ecrs.registry.invalidEntity, ty, 3);
+/// assert(moveStatement(evaluation, root, stmt, secondBlock, ecrs.registry.invalidEntity));
+/// assert(statementAt(store, secondBlock, 0) == stmt);
+/// ---
+bool moveStatement(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId statement, ecrs.registry.EntityId targetBlock, ecrs.registry.EntityId insertBefore) {
+	if (!checkMutationAllowed(evaluation, site, statement) || !checkMutationAllowed(evaluation, site, targetBlock))
+		return false;
+	if (statement == targetBlock || !ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, targetBlock))
+		return false;
+	if (const oldParent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*evaluation.store, statement)) {
+		if (!detachFromBlock(evaluation, oldParent.parent, statement)) return false;
+	}
+	if (!insertIntoBlock(evaluation, targetBlock, statement, insertBefore)) return false;
+	++evaluation.storeMutations;
+	return true;
+}
+
+/// Removes `statement` from `block`'s child list and clears its `Parent` (`IR-Build`, `WF-Par`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks.
+///   block = Enclosing block entity.
+///   statement = Statement entity to remove.
+///
+/// Returns: True if `statement` was removed, false otherwise.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// immutable ty = ecrs.context.addEntity(store);
+/// immutable stmt = createIntegerConstant(evaluation, root, root, ecrs.registry.invalidEntity, ty, 5);
+/// assert(removeStatement(evaluation, root, root, stmt));
+/// assert(statementAt(store, root, 0) == ecrs.registry.invalidEntity);
+/// ---
+bool removeStatement(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId block, ecrs.registry.EntityId statement) {
+	if (!checkMutationAllowed(evaluation, site, block)) return false;
+	if (!detachFromBlock(evaluation, block, statement)) return false;
+	if (ecrs.context.hasComponent!(doir.core.components.ast.Parent)(*evaluation.store, statement))
+		cast(void) ecrs.context.removeComponent!(doir.core.components.ast.Parent)(*evaluation.store, statement);
+	++evaluation.storeMutations;
+	return true;
+}
+
+/// Applies 64-bit `flagBit` (`Flags.*` / `compiler.attributes.flag_bits`) to `target` (`IR-Build`, `M-Flag`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks.
+///   target = Target entity id.
+///   flagBit = Flag bit mask to set.
+///
+/// Returns: `target` on success, or `invalidEntity` on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.ast;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable entity = ecrs.context.addEntity(store);
+/// assert(applyFlag(evaluation, entity, entity, doir.core.components.ast.Flags.Terminator) == entity);
+/// assert((ecrs.context.getComponent!(doir.core.components.ast.Flags)(store, entity).flags & doir.core.components.ast.Flags.Terminator) != 0);
+/// ---
+ecrs.registry.EntityId applyFlag(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target, ulong flagBit) {
+	if (!checkMutationAllowed(evaluation, site, target)) return ecrs.registry.invalidEntity;
+	if (flagBit != 0 && (flagBit & doir.core.modifiers.modifierFlags) == flagBit && (flagBit & (flagBit - 1)) == 0
+		&& site != ecrs.registry.invalidEntity && site != target) {
+		return doir.core.modifiers.apply(evaluation, site, target, flagBit) ? target : ecrs.registry.invalidEntity;
+	}
+	if (!addOwnedFlags(evaluation, target, flagBit)) return ecrs.registry.invalidEntity;
+	++evaluation.storeMutations;
+	return target;
+}
+
+/// Attaches a synthetic source location `(file, byteStart, byteEnd)` onto `target` (`IR-Build`, `AT-Source`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks.
+///   target = Target entity id.
+///   file = Source file path text.
+///   byteStart = Start byte offset.
+///   byteEnd = End byte offset.
+///
+/// Returns: `target` on success, or `invalidEntity` on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.types;
+/// static import doir.core.evaluation;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable entity = ecrs.context.addEntity(store);
+/// assert(setSourceLocation(evaluation, entity, entity, "gen.doir", 4, 12) == entity);
+/// assert(ecrs.context.getComponent!(doir.core.components.types.SourceLocationValue)(store, entity).endByte == 12);
+/// ---
+ecrs.registry.EntityId setSourceLocation(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target, const(char)[] file, size_t byteStart, size_t byteEnd) {
+	if (!checkMutationAllowed(evaluation, site, target) || evaluation.strings is null) return ecrs.registry.invalidEntity;
+	immutable fileId = doir.core.strings.intern(*evaluation.strings, file);
+	if (fileId == doir.core.strings.refused) {
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	doir.core.components.types.SourceLocationValue location;
+	location.file = fileId;
+	location.startByte = byteStart;
+	location.endByte = byteEnd;
+	if (!setOwned(evaluation, target, location)) return ecrs.registry.invalidEntity;
+	++evaluation.storeMutations;
+	return target;
+}
+
+/// Appends an out-of-band CFG successor label `targetLabel` onto `statement` (`CFG-Edge`, `AT-Core` ID 15).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///   site = Call site for freeze checks.
+///   statement = Statement or call entity id.
+///   targetLabel = Label entity id reachable via the extra edge.
+///
+/// Returns: `statement` on success, or `invalidEntity` on error or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable stmt = ecrs.context.addEntity(store), label = ecrs.context.addEntity(store);
+/// assert(addExtraSuccessor(evaluation, stmt, stmt, label) == stmt);
+/// assert(extraSuccessorAt(store, stmt, 0) == label);
+/// ---
+ecrs.registry.EntityId addExtraSuccessor(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId statement, ecrs.registry.EntityId targetLabel) {
+	if (!checkMutationAllowed(evaluation, site, statement)) return ecrs.registry.invalidEntity;
+	auto extra = ecrs.context.ensureComponent!(doir.core.components.lowering.ExtraSuccessor)(*evaluation.store, statement);
+	if (extra is null || !fp.dynarray.pushBack(extra.related, targetLabel)
+		|| !doir.core.evaluation.wrote!(doir.core.components.lowering.ExtraSuccessor)(evaluation, statement)) {
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	++evaluation.storeMutations;
+	return statement;
+}
+
+/// Returns the `index`-th out-of-band CFG successor label attached to `statement`, or `invalidEntity` if out of range (`CFG-Edge`).
+///
+/// Params:
+///   store = Entity store.
+///   statement = Statement or call entity id.
+///   index = Zero-based successor index.
+///
+/// Returns: Target label entity id, or `invalidEntity`.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// assert(extraSuccessorAt(store, ecrs.context.addEntity(store), 0) == ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId extraSuccessorAt(ref const ecrs.context.Context store, ecrs.registry.EntityId statement, size_t index) {
+	const extra = ecrs.context.findComponent!(doir.core.components.lowering.ExtraSuccessor)(store, statement);
+	if (extra is null || index >= fp.dynarray.size(extra.related)) return ecrs.registry.invalidEntity;
+	return extra.related[index];
+}
+
+
+// --- package Level-0 HostServices hooks (`compiler.builder.*`) ---------------
+
+// wrapper: C-ABI hook forwarding to `createBlock`
+/// Package-internal Level-0 `compiler.builder.create_block` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderCreateBlockHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	return scopeHook!createBlock(host, site, arguments, count, result);
+}
+
+// wrapper: C-ABI hook forwarding to `createNamespace`
+/// Package-internal Level-0 `compiler.builder.create_namespace` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderCreateNamespaceHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	return scopeHook!createNamespace(host, site, arguments, count, result);
+}
+
+// wrapper: C-ABI hook forwarding to `createType`
+/// Package-internal Level-0 `compiler.builder.create_type` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderCreateTypeHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	return scopeHook!createType(host, site, arguments, count, result);
+}
+
+/// Package-internal Level-0 `compiler.builder.create_function_type` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderCreateFunctionTypeHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 4 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| args[1].kind != doir.core.components.semantics.ComptimeKind.entity || args[3].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	immutable made = createFunctionType(*evaluation, site, args[0].entity, args[1].entity, bytesOf(*evaluation, args[2]), args[3].entity);
+	return entityAnswer(made, result);
+}
+
+/// Package-internal Level-0 `compiler.builder.create_parameter` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderCreateParameterHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 3 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity || args[2].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	immutable made = createParameter(*evaluation, site, args[0].entity, bytesOf(*evaluation, args[1]), args[2].entity);
+	return entityAnswer(made, result);
+}
+
+/// Package-internal Level-0 `compiler.builder.create_function` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderCreateFunctionHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 4 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| args[1].kind != doir.core.components.semantics.ComptimeKind.entity || args[3].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	immutable made = createFunction(*evaluation, site, args[0].entity, args[1].entity, bytesOf(*evaluation, args[2]), args[3].entity);
+	return entityAnswer(made, result);
+}
+
+/// Package-internal Level-0 `compiler.builder.create_valueless` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderCreateValuelessHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 4 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| args[1].kind != doir.core.components.semantics.ComptimeKind.entity || args[3].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	immutable made = createValueless(*evaluation, site, args[0].entity, args[1].entity, bytesOf(*evaluation, args[2]), args[3].entity);
+	return entityAnswer(made, result);
+}
+
+/// Package-internal Level-0 `compiler.builder.create_alias` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderCreateAliasHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 4 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| args[1].kind != doir.core.components.semantics.ComptimeKind.entity || args[3].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	immutable made = createAlias(*evaluation, site, args[0].entity, args[1].entity, bytesOf(*evaluation, args[2]), args[3].entity);
+	return entityAnswer(made, result);
+}
+
+/// Package-internal Level-0 `compiler.builder.create_integer_constant` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderCreateIntegerConstantHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 4 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| args[1].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| args[2].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| args[3].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	return entityAnswer(createIntegerConstant(*evaluation, site, args[0].entity, args[1].entity, args[2].entity, args[3].bits), result);
+}
+
+/// Package-internal Level-0 `compiler.builder.create_float_constant` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderCreateFloatConstantHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 4 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| args[1].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| args[2].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| (args[3].kind != doir.core.components.semantics.ComptimeKind.integer && args[3].kind != doir.core.components.semantics.ComptimeKind.float_))
+		return doir.core.host.HookResult.pending;
+	return entityAnswer(createFloatConstant(*evaluation, site, args[0].entity, args[1].entity, args[2].entity, args[3].bits), result);
+}
+
+/// Package-internal Level-0 `compiler.builder.create_byte_constant` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderCreateByteConstantHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 5 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| args[1].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| args[2].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| args[4].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	const full = bytesOf(*evaluation, args[3]);
+	immutable wantedLen = cast(size_t) args[4].bits;
+	const clipped = wantedLen <= full.length ? full[0 .. wantedLen] : full;
+	return entityAnswer(createByteConstant(*evaluation, site, args[0].entity, args[1].entity, args[2].entity, clipped), result);
+}
+
+/// Package-internal Level-0 `compiler.builder.create_call` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderCreateCallHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 4 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| args[1].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| args[2].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| args[3].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	return entityAnswer(createCall(*evaluation, site, args[0].entity, args[1].entity, args[2].entity, args[3].entity), result);
+}
+
+/// Package-internal Level-0 `compiler.builder.append_argument` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderAppendArgumentHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 2 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity || args[1].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	return entityAnswer(appendArgument(*evaluation, site, args[0].entity, args[1].entity), result);
+}
+
+// wrapper: C-ABI hook forwarding to `statementAt`
+/// Package-internal Level-0 `compiler.builder.statement_at` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderStatementAtHook(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	return indexedHook!statementAt(host, arguments, count, result);
+}
+
+// wrapper: C-ABI hook forwarding to `argumentAt`
+/// Package-internal Level-0 `compiler.builder.argument_at` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderArgumentAtHook(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	return indexedHook!argumentAt(host, arguments, count, result);
+}
+
+// wrapper: C-ABI hook forwarding to `parameterAt`
+/// Package-internal Level-0 `compiler.builder.parameter_at` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderParameterAtHook(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	return indexedHook!parameterAt(host, arguments, count, result);
+}
+
+/// Package-internal Level-0 `compiler.builder.clone_block` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderCloneBlockHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 3 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| args[1].kind != doir.core.components.semantics.ComptimeKind.entity || args[2].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	return entityAnswer(cloneBlock(*evaluation, site, args[0].entity, args[1].entity, args[2].entity), result);
+}
+
+/// Package-internal Level-0 `compiler.builder.replace_callee` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderReplaceCalleeHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 2 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity || args[1].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	return entityAnswer(replaceCallee(*evaluation, site, args[0].entity, args[1].entity), result);
+}
+
+/// Package-internal Level-0 `compiler.builder.replace_argument` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderReplaceArgumentHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 3 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| args[1].kind != doir.core.components.semantics.ComptimeKind.integer || args[2].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	return entityAnswer(replaceArgument(*evaluation, site, args[0].entity, cast(size_t) args[1].bits, args[2].entity), result);
+}
+
+/// Package-internal Level-0 `compiler.builder.replace_uses` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderReplaceUsesHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 2 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity || args[1].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	immutable replaced = replaceUses(*evaluation, site, args[0].entity, args[1].entity);
+	if (replaced == fp.pointer.notFound) return doir.core.host.HookResult.failed;
+	*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], replaced, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal Level-0 `compiler.builder.move_statement` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderMoveStatementHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 3 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| args[1].kind != doir.core.components.semantics.ComptimeKind.entity || args[2].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	immutable moved = moveStatement(*evaluation, site, args[0].entity, args[1].entity, args[2].entity);
+	if (!moved && evaluation.refused) return doir.core.host.HookResult.failed;
+	*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], moved ? 1UL : 0UL, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal Level-0 `compiler.builder.remove_statement` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderRemoveStatementHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 2 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity || args[1].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	immutable removed = removeStatement(*evaluation, site, args[0].entity, args[1].entity);
+	if (!removed && evaluation.refused) return doir.core.host.HookResult.failed;
+	*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], removed ? 1UL : 0UL, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal Level-0 `compiler.builder.apply_flag` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderApplyFlagHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 2 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity || args[1].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	return entityAnswer(applyFlag(*evaluation, site, args[0].entity, args[1].bits), result);
+}
+
+/// Package-internal Level-0 `compiler.builder.set_source_location` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderSetSourceLocationHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 4 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity
+		|| args[2].kind != doir.core.components.semantics.ComptimeKind.integer || args[3].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	return entityAnswer(setSourceLocation(*evaluation, site, args[0].entity, bytesOf(*evaluation, args[1]), cast(size_t) args[2].bits, cast(size_t) args[3].bits), result);
+}
+
+/// Package-internal Level-0 `compiler.builder.add_extra_successor` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderAddExtraSuccessorHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 2 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity || args[1].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	return entityAnswer(addExtraSuccessor(*evaluation, site, args[0].entity, args[1].entity), result);
+}
+
+// wrapper: C-ABI hook forwarding to `extraSuccessorAt`
+/// Package-internal Level-0 `compiler.builder.extra_successor_at` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderExtraSuccessorAtHook(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	return indexedHook!extraSuccessorAt(host, arguments, count, result);
+}
+
+
+// --- helpers -----------------------------------------------------------------
+
+private struct ClonePair {
+	ecrs.registry.EntityId source;
+	ecrs.registry.EntityId clone;
+}
+
+private doir.core.evaluation.Evaluation* evaluationOf(void* host) @trusted {
+	assert(host !is null, "Level-0 builder hook called without an evaluation");
+	return cast(doir.core.evaluation.Evaluation*) host;
+}
+
+private const(char)[] bytesOf(ref const doir.core.evaluation.Evaluation evaluation, doir.core.components.semantics.Comptime value) {
+	if (value.kind != doir.core.components.semantics.ComptimeKind.bytes || evaluation.strings is null) return null;
+	immutable id = doir.core.strings.StringId(cast(uint) value.bits);
+	if (id == doir.core.strings.unnamed || id == doir.core.strings.refused) return null;
+	return doir.core.strings.text(*evaluation.strings, id);
+}
+
+private doir.core.host.HookResult entityAnswer(ecrs.registry.EntityId entity, doir.core.components.semantics.Comptime* result) @trusted {
+	if (entity == ecrs.registry.invalidEntity) return doir.core.host.HookResult.failed;
+	*result = doir.core.components.semantics.Comptime([entity], 0, doir.core.components.semantics.ComptimeKind.entity);
+	return doir.core.host.HookResult.done;
+}
+
+private doir.core.host.HookResult scopeHook(alias builderFn)(void* host, ecrs.registry.EntityId site, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 3 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity || arguments[1].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	return entityAnswer(builderFn(*evaluation, site, arguments[0].entity, arguments[1].entity, bytesOf(*evaluation, arguments[2])), result);
+}
+
+private doir.core.host.HookResult indexedHook(alias queryFn)(void* host, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 2 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity || arguments[1].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	immutable entity = queryFn(*evaluation.store, arguments[0].entity, cast(size_t) arguments[1].bits);
+	*result = doir.core.components.semantics.Comptime([entity], 0, doir.core.components.semantics.ComptimeKind.entity);
+	return doir.core.host.HookResult.done;
+}
+
+private bool checkMutationAllowed(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target) {
+	if (evaluation.readOnlyIr) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-Freeze: `compiler.builder` mutations are forbidden inside a read-only check or query", "perform IR mutations inside a lowering pass or mutable build phase");
+		return false;
+	}
+	if (target == ecrs.registry.invalidEntity) return false;
+	immutable targetRoot = doir.core.modifiers.rootOf(*evaluation.store, target);
+	if (evaluation.rewriteRoot != ecrs.registry.invalidEntity) {
+		if (targetRoot != evaluation.rewriteRoot && targetRoot != ecrs.registry.invalidEntity) {
+			cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-Freeze: `compiler.builder` cannot mutate an entity outside the active rewrite level", "only mutate entities inside the level being lowered");
+			return false;
+		}
+		return true;
+	}
+	if (targetRoot != ecrs.registry.invalidEntity && ecrs.context.hasComponent!(doir.core.components.effects.FrozenRoot)(*evaluation.store, targetRoot)) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-Freeze: `compiler.builder` cannot mutate a frozen level or imported module", "mutate only unfrozen declarations in the active level");
+		return false;
+	}
+	return true;
+}
+
+private bool setOwned(C)(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, C value) {
+	alias Mutable = std.traits.Unqual!C;
+	Mutable mutableValue = value;
+	if (!ecrs.context.setComponent!Mutable(*evaluation.store, entity, mutableValue) || !doir.core.evaluation.wrote!Mutable(evaluation, entity)) {
+		evaluation.refused = true;
+		return false;
+	}
+	return true;
+}
+
+private bool ensureOwnedBlock(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
+	if (ecrs.context.ensureComponent!(doir.core.components.ast.Block)(*evaluation.store, entity) is null
+		|| !doir.core.evaluation.wrote!(doir.core.components.ast.Block)(evaluation, entity)) {
+		evaluation.refused = true;
+		return false;
+	}
+	return true;
+}
+
+private bool addOwnedFlags(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, ulong flags) {
+	if (!doir.core.builders.addFlags(*evaluation.store, entity, flags)
+		|| !doir.core.evaluation.wrote!(doir.core.components.ast.Flags)(evaluation, entity)) {
+		evaluation.refused = true;
+		return false;
+	}
+	return true;
+}
+
+private bool attachOptionalName(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, const(char)[] name) {
+	if (name.length == 0 || name == "_" || evaluation.strings is null) return true;
+	immutable id = doir.core.strings.intern(*evaluation.strings, name);
+	if (id == doir.core.strings.refused) {
+		evaluation.refused = true;
+		return false;
+	}
+	return setOwned(evaluation, entity, doir.core.components.ast.Name(id));
+}
+
+private ecrs.registry.EntityId allocateChild(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId parent, ecrs.registry.EntityId insertBefore, const(char)[] name) {
+	if (!checkMutationAllowed(evaluation, site, parent)) return ecrs.registry.invalidEntity;
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, parent)) return ecrs.registry.invalidEntity;
+	immutable entity = doir.core.evaluation.createEntity(evaluation, site);
+	if (entity == ecrs.registry.invalidEntity) {
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	if (!attachOptionalName(evaluation, entity, name) || !insertIntoBlock(evaluation, parent, entity, insertBefore))
+		return ecrs.registry.invalidEntity;
+	++evaluation.storeMutations;
+	return entity;
+}
+
+private bool insertIntoBlock(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId parent, ecrs.registry.EntityId child, ecrs.registry.EntityId insertBefore) {
+	auto store = evaluation.store;
+	auto block = ecrs.context.findForWriting!(doir.core.components.ast.Block)(*store, parent);
+	if (block is null) return false;
+	auto existing = fp.dynarray.slice(block.related);
+	size_t insertAt = existing.length;
+	if (insertBefore != ecrs.registry.invalidEntity) {
+		foreach (i, item; existing)
+			if (item == insertBefore) {
+				insertAt = i;
+				break;
+			}
+	}
+	if (!fp.dynarray.pushBack(block.related, child)) {
+		evaluation.refused = true;
+		return false;
+	}
+	auto updated = fp.dynarray.slice(block.related);
+	for (size_t i = updated.length; i-- > insertAt + 1;)
+		updated[i] = updated[i - 1];
+	updated[insertAt] = child;
+	if (!setOwned(evaluation, child, doir.core.components.ast.Parent([parent]))
+		|| !doir.core.evaluation.wrote!(doir.core.components.ast.Block)(evaluation, parent))
+		return false;
+	if (ecrs.context.hasComponent!(doir.core.components.semantics.NameIndex)(*store, parent))
+		cast(void) ecrs.context.removeComponent!(doir.core.components.semantics.NameIndex)(*store, parent);
+	return assignLexicalPosition(evaluation, parent, updated, insertAt, child);
+}
+
+private bool assignLexicalPosition(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId parent, const(ecrs.registry.EntityId)[] siblings, size_t insertAt, ecrs.registry.EntityId child) {
+	if (evaluation.positions is null) return true;
+	auto store = evaluation.store;
+	doir.core.positions.Position parentPos = doir.core.positions.root;
+	if (const pPos = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*store, parent))
+		parentPos = pPos.at;
+	doir.core.positions.Position before = doir.core.positions.end;
+	if (insertAt > 0) {
+		if (const prevPos = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*store, siblings[insertAt - 1]))
+			before = prevPos.at;
+	}
+	doir.core.positions.Position after = doir.core.positions.end;
+	if (insertAt + 1 < siblings.length) {
+		if (const nextPos = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*store, siblings[insertAt + 1]))
+			after = nextPos.at;
+	}
+	immutable pos = doir.core.positions.between(*evaluation.positions, parentPos, before, after);
+	if (pos == doir.core.positions.refused) {
+		evaluation.refused = true;
+		return false;
+	}
+	return setOwned(evaluation, child, doir.core.components.source.LexicalPosition(pos));
+}
+
+private bool detachFromBlock(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId blockEntity, ecrs.registry.EntityId statement) {
+	auto block = ecrs.context.findForWriting!(doir.core.components.ast.Block)(*evaluation.store, blockEntity);
+	if (block is null) return false;
+	auto items = fp.dynarray.slice(block.related);
+	size_t found = items.length;
+	foreach (i, item; items)
+		if (item == statement) {
+			found = i;
+			break;
+		}
+	if (found == items.length) return false;
+	for (size_t i = found; i + 1 < items.length; ++i)
+		items[i] = items[i + 1];
+	cast(void) fp.dynarray.removeLast(block.related);
+	if (ecrs.context.hasComponent!(doir.core.components.semantics.NameIndex)(*evaluation.store, blockEntity))
+		cast(void) ecrs.context.removeComponent!(doir.core.components.semantics.NameIndex)(*evaluation.store, blockEntity);
+	return doir.core.evaluation.wrote!(doir.core.components.ast.Block)(evaluation, blockEntity);
+}
+
+private ecrs.registry.EntityId remapClone(const(ClonePair)[] map, ecrs.registry.EntityId entity) {
+	foreach (pair; map)
+		if (pair.source == entity) return pair.clone;
+	return entity;
+}
+
+// bounded: `doir.core.limits.maxNesting`, checked at entry
+private ecrs.registry.EntityId allocateCloneSubtree(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId source, ecrs.registry.EntityId parent, ecrs.registry.EntityId insertBefore, ref fp.dynarray.DynamicArray!ClonePair map, size_t depth) {
+	if (depth >= doir.core.limits.maxNesting) return ecrs.registry.invalidEntity;
+	immutable clone = allocateChild(evaluation, site, parent, insertBefore, null);
+	if (clone == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	if (!fp.dynarray.pushBack(map, ClonePair(source, clone))) {
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	if (const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, source)) {
+		if (!ensureOwnedBlock(evaluation, clone)) return ecrs.registry.invalidEntity;
+		immutable childCount = fp.dynarray.size(block.related);
+		foreach (i; 0 .. childCount) {
+			immutable child = ecrs.context.getComponent!(doir.core.components.ast.Block)(*evaluation.store, source).related[i];
+			if (allocateCloneSubtree(evaluation, site, child, clone, ecrs.registry.invalidEntity, map, depth + 1) == ecrs.registry.invalidEntity)
+				return ecrs.registry.invalidEntity;
+		}
+	}
+	return clone;
+}
+
+private bool copyClonedComponents(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId source, ecrs.registry.EntityId clone, const(ClonePair)[] map) {
+	auto store = evaluation.store;
+	if (const name = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, source))
+		if (!setOwned(evaluation, clone, *name)) return false;
+	if (const typeOf = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, source))
+		if (!setOwned(evaluation, clone, doir.core.components.ast.TypeOf([remapClone(map, typeOf.type)]))) return false;
+	if (const alias_ = ecrs.context.findComponent!(doir.core.components.ast.Alias)(*store, source))
+		if (!setOwned(evaluation, clone, doir.core.components.ast.Alias([remapClone(map, alias_.target)]))) return false;
+	if (const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, source))
+		if (!setOwned(evaluation, clone, doir.core.components.ast.Call([remapClone(map, call.callee)]))) return false;
+	if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, source)) {
+		auto outInputs = ecrs.context.ensureComponent!(doir.core.components.ast.FunctionInputs)(*store, clone);
+		if (outInputs is null) { evaluation.refused = true; return false; }
+		foreach (item; fp.dynarray.slice(inputs.related))
+			if (!fp.dynarray.pushBack(outInputs.related, remapClone(map, item))) { evaluation.refused = true; return false; }
+		if (!doir.core.evaluation.wrote!(doir.core.components.ast.FunctionInputs)(evaluation, clone)) { evaluation.refused = true; return false; }
+	}
+	if (const constant = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*store, source))
+		if (!setOwned(evaluation, clone, *constant)) return false;
+	if (const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, source))
+		if (!setOwned(evaluation, clone, *flags)) return false;
+	return copyClonedExtraComponents(evaluation, source, clone, map);
+}
+
+private bool copyClonedExtraComponents(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId source, ecrs.registry.EntityId clone, const(ClonePair)[] map) {
+	auto store = evaluation.store;
+	if (const comptime = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, source)) {
+		doir.core.components.semantics.Comptime copy = *comptime;
+		copy.entity = remapClone(map, copy.entity);
+		if (!setOwned(evaluation, clone, copy)) return false;
+	}
+	if (const lookup = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, source))
+		if (!setOwned(evaluation, clone, *lookup)) return false;
+	if (const lookup = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(*store, source))
+		if (!setOwned(evaluation, clone, *lookup)) return false;
+	if (const lookup = ecrs.context.findComponent!(doir.core.components.ast.LookupValue)(*store, source))
+		if (!setOwned(evaluation, clone, *lookup)) return false;
+	if (const location = ecrs.context.findComponent!(doir.core.components.types.SourceLocationValue)(*store, source))
+		if (!setOwned(evaluation, clone, *location)) return false;
+	if (const extra = ecrs.context.findComponent!(doir.core.components.lowering.ExtraSuccessor)(*store, source)) {
+		auto outExtra = ecrs.context.ensureComponent!(doir.core.components.lowering.ExtraSuccessor)(*store, clone);
+		if (outExtra is null) { evaluation.refused = true; return false; }
+		foreach (label; fp.dynarray.slice(extra.related))
+			if (!fp.dynarray.pushBack(outExtra.related, remapClone(map, label))) { evaluation.refused = true; return false; }
+		if (!doir.core.evaluation.wrote!(doir.core.components.lowering.ExtraSuccessor)(evaluation, clone)) { evaluation.refused = true; return false; }
+	}
+	return true;
+}
+
+
+// --- tests -------------------------------------------------------------------
+
+@system unittest { // programmatic IR construction, clone_block internal remapping, move/remove, and M-Freeze enforcement (IR-Build, IR-Clone, CFG-Edge)
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	doir.core.positions.Positions positions;
+	scope(exit) doir.core.positions.free(positions);
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
+	scope(exit) doir.core.evaluation.free(evaluation);
+
+	immutable root = doir.core.builders.createRoot(store).block;
+	immutable u64Type = ecrs.context.addEntity(store);
+	immutable addFn = ecrs.context.addEntity(store);
+	immutable srcBlock = createBlock(evaluation, root, root, ecrs.registry.invalidEntity, "src");
+	immutable litA = createIntegerConstant(evaluation, root, srcBlock, ecrs.registry.invalidEntity, u64Type, 10);
+	immutable litB = createIntegerConstant(evaluation, root, srcBlock, ecrs.registry.invalidEntity, u64Type, 20);
+	immutable call = createCall(evaluation, root, srcBlock, ecrs.registry.invalidEntity, u64Type, addFn);
+	assert(appendArgument(evaluation, root, call, litA) == call, "appends first argument");
+	assert(appendArgument(evaluation, root, call, litB) == call, "appends second argument");
+	assert(addExtraSuccessor(evaluation, root, call, litA) == call, "adds extra CFG successor");
+
+	// Deep clone remaps internal arguments & extra successors while keeping external callee/types intact.
+	immutable cloned = cloneBlock(evaluation, root, srcBlock, root, srcBlock);
+	assert(cloned != ecrs.registry.invalidEntity, "clones block");
+	assert(statementAt(store, root, 0) == cloned, "insertBefore placed clone ahead of srcBlock");
+	immutable clonedLitA = statementAt(store, cloned, 0);
+	immutable clonedLitB = statementAt(store, cloned, 1);
+	immutable clonedCall = statementAt(store, cloned, 2);
+	assert(clonedLitA != litA, "cloned constant is fresh entity");
+	assert(argumentAt(store, clonedCall, 0) == clonedLitA, "cloned call remaps internal arg 0");
+	assert(argumentAt(store, clonedCall, 1) == clonedLitB, "cloned call remaps internal arg 1");
+	assert(ecrs.context.getComponent!(doir.core.components.ast.Call)(store, clonedCall).callee == addFn, "cloned call keeps external callee");
+	assert(extraSuccessorAt(store, clonedCall, 0) == clonedLitA, "cloned extra successor remaps internal entity");
+
+	// Lexical positions strictly order cloned ahead of srcBlock (C-Order).
+	immutable clonedPos = ecrs.context.getComponent!(doir.core.components.source.LexicalPosition)(store, cloned).at;
+	immutable srcPos = ecrs.context.getComponent!(doir.core.components.source.LexicalPosition)(store, srcBlock).at;
+	assert(doir.core.positions.compare(positions, clonedPos, srcPos) < 0, "cloned block precedes srcBlock in lexical order");
+
+	// Read-only mode blocks mutations with M-Freeze.
+	evaluation.readOnlyIr = true;
+	assert(createBlock(evaluation, root, root, ecrs.registry.invalidEntity, "bad") == ecrs.registry.invalidEntity, "readOnlyIr refuses builder mutation");
+	assert(fp.dynarray.size(evaluation.diagnostics) > 0, "readOnlyIr records M-Freeze diagnostic");
+}
