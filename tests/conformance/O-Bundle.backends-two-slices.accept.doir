@@ -2,10 +2,14 @@
 a_backend : namespace = {
 	path : compiler.byte_pointer = "../../reference/machine.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(path)
+	os_path : compiler.byte_pointer = "../../os/os.freestanding.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
 }
 b_backend : namespace = {
 	path : compiler.byte_pointer = "../../reference/machine.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(path)
+	os_path : compiler.byte_pointer = "../../os/os.freestanding.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
 }
 // Concatenates the slices, standing in for a universal writer's `fat_header` and `fat_arch` table.
 joined : namespace = {

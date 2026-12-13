@@ -1,5 +1,5 @@
 // The Linux operating system for a target, over glibc (rules OS-Target, OS-Sig): a backend namespace pastes this file beside its machine, and their `std` namespaces merge (rule R-Merge).
-// Written for the LP64 Linux ABIs (x86-64, AArch64, RISC-V 64): the layouts of `timespec` and `dirent` and the flag values below are theirs, and the machine must provide `i32` and `u32` (rule T-Optional).
+// Parameterized by `machine.pointer_sized`'s bit width for both LP64 (`x86_64`, AArch64, RISC-V 64) and ILP32 (`x86_32`) Linux ABIs (`dirent.d_name` offset 19 vs 11, word size 8 vs 4, `malloc` alignment 16 vs 8); the machine must provide `i32` and `u32` (rule T-Optional).
 // The C library is loaded at comptime too (rules FP-Library, FP-Load), so this is also the native operating system that serves comptime calls on a Linux host (rule OS-Comptime).
 // The level cannot name `std`'s own declarations (rule L-Mono), so the values of `std.os.errors` and `std.os.files.flags` are restated here.
 
@@ -18,7 +18,16 @@ instant_pointer : type = compiler.pointer(instant)
 nothing : void = void()
 yes : machine.u1 = 1
 no : machine.u1 = 0
-word_bytes : machine.pointer_difference = 8
+ptr_bits_entity : compiler.entity = std.meta.entity_of(machine.pointer_sized)
+ptr_bits : compiler.pointer_sized = std.meta.types.size_bits(ptr_bits_entity)
+eight_bits : compiler.pointer_sized = 8
+word_bytes_host : compiler.pointer_sized = std.integer.divide(ptr_bits, eight_bits)
+word_bytes : machine.pointer_difference = std.numbers.truncate(word_bytes_host)
+word_bytes_unsigned : machine.pointer_sized = std.numbers.truncate(word_bytes_host)
+two_words : machine.pointer_difference = std.integer.add(word_bytes, word_bytes)
+three_bytes : machine.pointer_difference = 3
+dirent_name_offset : machine.pointer_difference = std.integer.add(two_words, three_bytes)
+malloc_alignment_bytes : machine.pointer_sized = std.integer.add(word_bytes_unsigned, word_bytes_unsigned)
 
 // The values of `std.os.errors`.
 error_unsupported : machine.pointer_difference = 1
@@ -365,10 +374,9 @@ copy_name : (source: compiler.byte_pointer, buffer: compiler.byte_pointer, capac
 	_ : _ = std.return(out)
 }
 
-// Whether the `dirent` at `entry` is `.` or `..`, which `std.os.directories.next` skips; `d_name` is at byte 19.
+// Whether the `dirent` at `entry` is `.` or `..`, which `std.os.directories.next` skips; `d_name` sits at `dirent_name_offset` (19 on LP64, 11 on ILP32).
 is_dot_entry : (entry: compiler.byte_pointer) -> machine.u1 = {
-	name_offset : machine.pointer_difference = 19
-	name_offset_runtime : machine.pointer_difference = std.comptime_to_runtime(name_offset)
+	name_offset_runtime : machine.pointer_difference = std.comptime_to_runtime(dirent_name_offset)
 	one : machine.pointer_difference = 1
 	one_runtime : machine.pointer_difference = std.comptime_to_runtime(one)
 	two : machine.pointer_difference = 2
@@ -627,8 +635,7 @@ export std : namespace = {
 			}
 			// `readdir` returns null both at the end and on failure, so `errno` is cleared first to tell them apart.
 			next : (h: machine.pointer_difference, buffer: compiler.byte_pointer, capacity: machine.pointer_sized) -> machine.pointer_difference = {
-				name_offset : machine.pointer_difference = 19
-				name_offset_runtime : machine.pointer_difference = std.comptime_to_runtime(name_offset)
+				name_offset_runtime : machine.pointer_difference = std.comptime_to_runtime(dirent_name_offset)
 				zero : c_int = 0
 				zero_runtime : c_int = std.comptime_to_runtime(zero)
 				no : machine.u1 = 0
@@ -967,8 +974,7 @@ export std : namespace = {
 		// `posix_memalign` needs an alignment of at least a pointer, and `realloc` keeps only `malloc`'s 16, so a stricter `reallocate` moves the block itself.
 		heap : namespace = {
 			allocate : (size: machine.pointer_sized, alignment: machine.pointer_sized) -> compiler.byte_pointer = {
-				word : machine.pointer_sized = 8
-				word_runtime : machine.pointer_sized = std.comptime_to_runtime(word)
+				word_runtime : machine.pointer_sized = std.comptime_to_runtime(word_bytes_unsigned)
 				zero : c_int = 0
 				zero_runtime : c_int = std.comptime_to_runtime(zero)
 				nowhere : compiler.byte_pointer = std.pointers.null()
@@ -986,8 +992,7 @@ export std : namespace = {
 				_ : _ = std.return(out)
 			}
 			reallocate : (p: compiler.byte_pointer, size: machine.pointer_sized, alignment: machine.pointer_sized) -> compiler.byte_pointer = {
-				malloc_alignment : machine.pointer_sized = 16
-				malloc_alignment_runtime : machine.pointer_sized = std.comptime_to_runtime(malloc_alignment)
+				malloc_alignment_runtime : machine.pointer_sized = std.comptime_to_runtime(malloc_alignment_bytes)
 				empty : machine.u1 = std.pointers.is_null(p)
 				fresh : block = {
 					q : compiler.byte_pointer = std.os.heap.allocate(size, alignment)

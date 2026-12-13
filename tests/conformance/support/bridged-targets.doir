@@ -3,7 +3,7 @@
 b_backend : namespace = {
 	arch_path : compiler.byte_pointer = "../../../architectures/architecture.x86.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
-	abi_path : compiler.byte_pointer = "../../../abis/abi.x86.win64.doir"
+	abi_path : compiler.byte_pointer = "../../../abis/abi.x86_64.win64.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
 	os_path : compiler.byte_pointer = "../../../os/os.freestanding.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(os_path)
@@ -14,7 +14,7 @@ b_backend : namespace = {
 a_backend : namespace = {
 	arch_path : compiler.byte_pointer = "../../../architectures/architecture.x86.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
-	abi_path : compiler.byte_pointer = "../../../abis/abi.x86.sysv.doir"
+	abi_path : compiler.byte_pointer = "../../../abis/abi.x86_64.sysv.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
 	os_path : compiler.byte_pointer = "../../../os/os.linux.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(os_path)

@@ -32,13 +32,11 @@ static import doir.core.strings;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
-static import ecrs.tree;
 static import fp.dynarray;
 static import fp.io;
 static import fp.lifecycle;
 static import fp.pointer;
 static import fp.string;
-static import fp.tree;
 static import std.typecons;
 
 version(unittest) static import fp.algorithms;
@@ -193,6 +191,26 @@ alias ReadFileHook = std.typecons.Nullable!(fp.string.String) function(void* con
 /// Predicate reporting whether a bodyless function prototype is bound to an embedder-supplied external C callback (`I-Extern`, `L-Embed`).
 alias ExternalSymbolHook = bool function(void* context, ecrs.registry.EntityId callee) @nogc nothrow;
 
+/// Callback collecting overload set members visible at `at` in position order, deduplicated (`TF-Overload`, `C-Order`).
+alias OverloadsHook = bool function(void* context, ecrs.registry.EntityId setEntity, doir.core.positions.Position at, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) members) @nogc nothrow;
+
+/// Status returned by `ResolveOverloadHook` (`TF-Overload`).
+enum OverloadStatus : ubyte {
+	resolved, /// A single winning member was chosen.
+	failed, /// Ambiguous or zero viable members (diagnostic already reported), or allocation refused.
+	perSpecialization, /// An argument has a generic enclosing type parameter (`C-Specialize`).
+	pending, /// An argument type or candidate signature is not ready yet.
+}
+
+/// Result returned by `selectOverload` and `ResolveOverloadHook` (`TF-Overload`).
+struct OverloadSelection {
+	ecrs.registry.EntityId chosen = ecrs.registry.invalidEntity; /// Winning member function entity, or `invalidEntity`.
+	OverloadStatus status = OverloadStatus.failed; /// Resolution status.
+}
+
+/// Callback resolving a call to overload set `setEntity` at `(call, at)`, returning the winning member and status (`TF-Overload`).
+alias ResolveOverloadHook = OverloadSelection function(void* context, ecrs.registry.EntityId call, ecrs.registry.EntityId setEntity, doir.core.positions.Position at) @nogc nothrow;
+
 /// A memoized aggregate layout in bits for an entity read at `doir.core.positions.end`.
 struct CachedLayout {
 	ulong size; /// Aggregate size in bits.
@@ -263,10 +281,15 @@ struct Evaluation {
 	uint targetSensitivity = TargetSensitivity.none; /// Bitmask of `TargetSensitivity` reads observed while evaluating the current module.
 	ecrs.registry.EntityId sensitivitySite = ecrs.registry.invalidEntity; /// First entity where a target-specific comptime read was observed, for `--strict-portable` diagnostics.
 	ulong targetFingerprint = 0; /// Deterministic 64-bit hash of the active target's machine/OS/defines configuration.
+	ulong targetPointerBits = size_t.sizeof * 8; /// Active target pointer width in bits (`H-Target`: 32 for 32-bit targets, 64 for 64-bit targets).
 	ReadFileHook readFileHook = null; /// Optional stateful file reader invoked before `readFile` (e.g. LSP open-document shadowing).
 	void* readFileContext = null; /// Borrowed context passed to `readFileHook`, or null.
 	ExternalSymbolHook externalHook = null; /// Optional predicate recognizing embedder-supplied external host functions (`I-Extern`, `L-Embed`).
 	void* externalContext = null; /// Borrowed context passed to `externalHook`, or null.
+	OverloadsHook overloadsHook = null; /// Optional query-tracked reader for overload set members visible at a position (`TF-Overload`).
+	void* overloadsContext = null; /// Borrowed context passed to `overloadsHook`, or null.
+	ResolveOverloadHook resolveOverloadHook = null; /// Optional query-backed resolver keyed by `(call, position)` (`TF-Overload`).
+	void* resolveOverloadContext = null; /// Borrowed context passed to `resolveOverloadHook`, or null.
 }
 
 /// Reads `path` through `evaluation.readFileHook` when installed, falling back to `evaluation.readFile`.
@@ -1210,7 +1233,129 @@ void end(ref Evaluation evaluation, ecrs.registry.EntityId entity, Question ques
 	assert(set, "begin made room for every state end sets");
 }
 
-/// Calls `answer(evaluation, e)` with every declaration below `root`, in lexical order: preorder, each block's entries in source order (`C-Order`).
+private ecrs.registry.EntityId followAliases(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	foreach (hop; 0 .. doir.core.limits.maxChain) {
+		const alias_ = ecrs.context.findComponent!(doir.core.components.ast.Alias)(store, entity);
+		if (alias_ is null) return entity;
+		entity = alias_.target;
+	}
+	return entity;
+}
+
+// Whether `entity` is a `block`-typed value (`x : block = { ... }`), whose body may be skipped by comptime `std.if` (`C-Splice`).
+private bool isBlockValue(ref const Evaluation evaluation, ecrs.registry.EntityId entity) {
+	auto store = evaluation.store;
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, entity)) return false;
+	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, entity);
+	if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Namespace) != 0) return false;
+	const typed = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, entity);
+	if (typed is null) return false;
+	immutable typeEntity = followAliases(*store, typed.type);
+	if (ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(*store, typeEntity)) return false;
+	if (evaluation.strings is null) return false;
+	const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, typeEntity);
+	return named !is null && doir.core.strings.text(*evaluation.strings, named.value) == "block";
+}
+
+private bool isStdIfCallee(ref const Evaluation evaluation, ecrs.registry.EntityId callee) {
+	if (evaluation.strings is null) return false;
+	auto store = evaluation.store;
+	immutable target = followAliases(*store, callee);
+	const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, target);
+	if (named is null || doir.core.strings.text(*evaluation.strings, named.value) != "if") return false;
+	const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, target);
+	if (parent is null) return false;
+	const stdName = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, parent.parent);
+	if (stdName is null || doir.core.strings.text(*evaluation.strings, stdName.value) != "std") return false;
+	const stdParent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, parent.parent);
+	return stdParent !is null && levelOf(evaluation, stdParent.parent) != fp.pointer.notFound;
+}
+
+private struct SpliceChoice {
+	bool comptime = false;
+	ecrs.registry.EntityId taken = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId untaken = ecrs.registry.invalidEntity;
+}
+
+// If `entity` is a `std.if(cond, then_blk, else_blk)` with a known comptime integer condition, returns `(taken, untaken)` (`C-Splice`).
+private SpliceChoice comptimeIfChoice(ref const Evaluation evaluation, ecrs.registry.EntityId entity) {
+	auto store = evaluation.store;
+	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, entity);
+	if (call is null || !isStdIfCallee(evaluation, call.callee)) return SpliceChoice.init;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, entity);
+	if (inputs is null || fp.dynarray.size(inputs.related) != 3) return SpliceChoice.init;
+	immutable condEntity = followAliases(*store, inputs.related[0]);
+	ulong condBits = 0;
+	bool known = false;
+	if (const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, condEntity)) {
+		if (folded.kind == doir.core.components.semantics.ComptimeKind.integer) {
+			condBits = folded.bits;
+			known = true;
+		}
+	} else if (const literal = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*store, condEntity)) {
+		if (literal.kind == doir.core.components.ast.ConstantVal.Kind.integer || literal.kind == doir.core.components.ast.ConstantVal.Kind.negativeInteger) {
+			condBits = literal.integerValue;
+			known = true;
+		}
+	}
+	if (!known) return SpliceChoice.init;
+	immutable thenBlock = followAliases(*store, inputs.related[1]);
+	immutable elseBlock = followAliases(*store, inputs.related[2]);
+	return SpliceChoice(true, condBits != 0 ? thenBlock : elseBlock, condBits != 0 ? elseBlock : thenBlock);
+}
+
+private bool containsEntity(const(ecrs.registry.EntityId)[] items, ecrs.registry.EntityId target) {
+	foreach (item; items) {
+		if (item == target) return true;
+	}
+	return false;
+}
+
+// bounded: `doir.core.limits.maxNesting`, checked on entry
+private bool evaluateBlock(ref Evaluation evaluation, ecrs.registry.EntityId block, size_t depth, scope bool delegate(ref Evaluation, ecrs.registry.EntityId) @nogc nothrow answer) {
+	if (depth > doir.core.limits.maxNesting) return false;
+	auto store = evaluation.store;
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, block)) return true;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) deferred;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) walked;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) skipped;
+	scope(exit) {
+		fp.dynarray.free(deferred);
+		fp.dynarray.free(walked);
+		fp.dynarray.free(skipped);
+	}
+	for (size_t i = 0; ; ++i) {
+		const blockComponent = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, block);
+		if (blockComponent is null || i >= fp.dynarray.size(blockComponent.related)) break;
+		immutable entity = blockComponent.related[i];
+		cast(void) answer(evaluation, entity); // a failure is reported by `answer`
+		if (evaluation.refused) return false;
+		if (isBlockValue(evaluation, entity)) {
+			if (!fp.dynarray.pushBack(deferred, entity)) { evaluation.refused = true; return false; }
+			continue;
+		}
+		if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, entity)) {
+			if (!evaluateBlock(evaluation, entity, depth + 1, answer)) return false;
+			continue;
+		}
+		immutable choice = comptimeIfChoice(evaluation, entity);
+		if (!choice.comptime) continue;
+		if (choice.untaken != ecrs.registry.invalidEntity && !containsEntity(fp.dynarray.slice(skipped), choice.untaken))
+			if (!fp.dynarray.pushBack(skipped, choice.untaken)) { evaluation.refused = true; return false; }
+		if (choice.taken != ecrs.registry.invalidEntity && !containsEntity(fp.dynarray.slice(walked), choice.taken)) {
+			if (!fp.dynarray.pushBack(walked, choice.taken)) { evaluation.refused = true; return false; }
+			if (!evaluateBlock(evaluation, choice.taken, depth + 1, answer)) return false;
+		}
+	}
+	foreach (pendingBlock; fp.dynarray.slice(deferred)) {
+		if (containsEntity(fp.dynarray.slice(walked), pendingBlock) || containsEntity(fp.dynarray.slice(skipped), pendingBlock))
+			continue;
+		if (!evaluateBlock(evaluation, pendingBlock, depth + 1, answer)) return false;
+	}
+	return !evaluation.refused;
+}
+
+/// Calls `answer(evaluation, e)` with every declaration below `root`, in lexical order: preorder, each block's entries in source order (`C-Order`), skipping untaken branches of comptime `std.if` (`C-Splice`).
 /// `answer` begins and ends `Question.value` itself, so a declaration a forward reference already evaluated is answered at once (`R-Order`).
 /// Returns false if blocks nest deeper than `IL-Nest` allows, which no parse builds, or if `evaluation.refused` is set when it ends; a declaration that fails is reported by `answer`, not here.
 ///
@@ -1239,14 +1384,11 @@ void end(ref Evaluation evaluation, ecrs.registry.EntityId entity, Question ques
 bool evaluateFile(alias answer)(ref Evaluation evaluation, ecrs.registry.EntityId root) {
 	assert(validateInvariants(evaluation), "evaluation invariants must hold before evaluateFile");
 
-	alias Tree = ecrs.tree.View!(doir.core.components.ast.Block, doir.core.limits.maxNesting + 1);
-	auto declarations = fp.tree.nodes!(fp.tree.Order.preorder)(Tree(evaluation.store), root);
-	foreach (entity; declarations)
-		if (entity != root) cast(void) answer(evaluation, entity); // a failure is reported by `answer`
+	immutable ok = evaluateBlock(evaluation, root, 0, (ref Evaluation state, ecrs.registry.EntityId entity) => answer(state, entity));
 
 	assert(validateInvariants(evaluation), "evaluation invariants must hold after evaluateFile");
 	assert(fp.dynarray.size(evaluation.stack) == 0, "an answer left a question running");
-	return declarations.walk.status == fp.tree.Status.ok && !evaluation.refused;
+	return ok && !evaluation.refused;
 }
 
 

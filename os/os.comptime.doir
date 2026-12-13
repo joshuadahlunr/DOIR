@@ -1,8 +1,73 @@
 // Comptime sandbox OS layer (`C-Interpret`, `MEM-*`, `N-Undefined`, `IL-Steps`, `H-Hook`, `OS-Target`).
-// Pairs with `architectures/architecture.x86.doir`, `abis/abi.x86.sysv.doir`, and `formats/format.jit.doir` to run comptime DOIR functions through the full native x86-64 compiler pipeline while routing checked memory, undefined arithmetic checks, overflow predicates, deadline polling, and host/OS hooks through the virtual `"doir-comptime"` library resolved in memory by `doir.core.jit_loader`.
+// Pairs with `architectures/architecture.x86.doir`, `abis/abi.x86_64.sysv.doir`, and `formats/format.jit.doir` to run comptime DOIR functions through the full native x86-64 compiler pipeline while routing checked memory, undefined arithmetic checks, overflow predicates, deadline polling, and host/OS hooks through the virtual `"doir-comptime"` library resolved in memory by `doir.core.jit_loader`.
+
+// Comptime OS-Sig prototypes; calls dispatch in memory through `doir_ct_dispatch` (`OS-Comptime`).
+ct_instant : type = {
+	seconds : machine.pointer_sized
+	nanoseconds : machine.pointer_sized
+}
+ct_instant_pointer : type = compiler.pointer(ct_instant)
 
 export std : namespace = {
-	export os : namespace = {}
+	export os : namespace = {
+		files : namespace = {
+			standard_input : () -> machine.pointer_difference
+			standard_output : () -> machine.pointer_difference
+			standard_error : () -> machine.pointer_difference
+			open : (path: compiler.byte_pointer, flags: machine.pointer_sized, permissions: machine.pointer_sized) -> machine.pointer_difference
+			close : (h: machine.pointer_difference) -> machine.pointer_difference
+			read : (h: machine.pointer_difference, buffer: compiler.byte_pointer, length: machine.pointer_sized) -> machine.pointer_difference
+			write : (h: machine.pointer_difference, buffer: compiler.byte_pointer, length: machine.pointer_sized) -> machine.pointer_difference
+			seek : (h: machine.pointer_difference, offset: machine.pointer_difference, origin: machine.pointer_sized) -> machine.pointer_difference
+			remove : (path: compiler.byte_pointer) -> machine.pointer_difference
+			rename : (from: compiler.byte_pointer, to: compiler.byte_pointer) -> machine.pointer_difference
+		}
+		directories : namespace = {
+			create : (path: compiler.byte_pointer, permissions: machine.pointer_sized) -> machine.pointer_difference
+			remove : (path: compiler.byte_pointer) -> machine.pointer_difference
+			open : (path: compiler.byte_pointer) -> machine.pointer_difference
+			next : (h: machine.pointer_difference, buffer: compiler.byte_pointer, capacity: machine.pointer_sized) -> machine.pointer_difference
+			close : (h: machine.pointer_difference) -> machine.pointer_difference
+			current : (buffer: compiler.byte_pointer, capacity: machine.pointer_sized) -> machine.pointer_difference
+			change : (path: compiler.byte_pointer) -> machine.pointer_difference
+		}
+		process : namespace = {
+			exit : (status: machine.u8) -> void
+			argument_count : () -> machine.pointer_sized
+			argument : (index: machine.pointer_sized, buffer: compiler.byte_pointer, capacity: machine.pointer_sized) -> machine.pointer_difference
+			environment : (name: compiler.byte_pointer, buffer: compiler.byte_pointer, capacity: machine.pointer_sized) -> machine.pointer_difference
+		}
+		memory : namespace = {
+			page_size : () -> machine.pointer_sized
+			map : (length: machine.pointer_sized, protection: machine.pointer_sized) -> compiler.byte_pointer
+			unmap : (address: compiler.byte_pointer, length: machine.pointer_sized) -> machine.pointer_difference
+			protect : (address: compiler.byte_pointer, length: machine.pointer_sized, protection: machine.pointer_sized) -> machine.pointer_difference
+		}
+		time : namespace = {
+			monotonic : (out: ct_instant_pointer) -> machine.pointer_difference
+			wall_clock : (out: ct_instant_pointer) -> machine.pointer_difference
+			sleep : (seconds: machine.pointer_sized, nanoseconds: machine.pointer_sized) -> machine.pointer_difference
+		}
+		threads : namespace = {
+			start : (entry_address: compiler.byte_pointer, argument: compiler.byte_pointer) -> machine.pointer_difference
+			join : (thread: machine.pointer_difference) -> machine.pointer_difference
+			yield : () -> machine.pointer_difference
+			create_lock : () -> compiler.byte_pointer
+			free_lock : (object: compiler.byte_pointer) -> void
+			acquire : (object: compiler.byte_pointer) -> void
+			release : (object: compiler.byte_pointer) -> void
+			create_condition : () -> compiler.byte_pointer
+			free_condition : (object: compiler.byte_pointer) -> void
+			wait : (condition: compiler.byte_pointer, lock: compiler.byte_pointer) -> void
+			wake_one : (object: compiler.byte_pointer) -> void
+			wake_all : (object: compiler.byte_pointer) -> void
+		}
+		heap : namespace = {
+			allocate : (size: machine.pointer_sized, alignment: machine.pointer_sized) -> compiler.byte_pointer
+			reallocate : (p: compiler.byte_pointer, size: machine.pointer_sized, alignment: machine.pointer_sized) -> compiler.byte_pointer
+			free : (p: compiler.byte_pointer) -> void
+		}
+	}
 }
 
 export comptime_impl : namespace = {

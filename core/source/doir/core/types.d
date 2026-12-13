@@ -362,7 +362,22 @@ std.typecons.Nullable!Layout layoutOf(ref doir.core.evaluation.Evaluation evalua
 	final switch (shapeOf(*store, typeEntity)) {
 		case Shape.none: return typeof(return).init;
 		case Shape.function_: return typeof(return)(Layout(0, 0));
-		case Shape.base, Shape.pointer:
+		case Shape.base:
+			auto definition = ecrs.context.getComponent!(doir.core.components.ast.TypeDefinition)(*store, typeEntity);
+			return typeof(return)(Layout(definition.size, definition.alignment));
+		case Shape.pointer:
+			auto pointer = ecrs.context.getComponent!(doir.core.components.types.Pointer)(*store, typeEntity);
+			if (pointer.length == 0) {
+				immutable bits = evaluation.targetPointerBits != 0 ? evaluation.targetPointerBits : size_t.sizeof * 8;
+				return typeof(return)(Layout(bits, bits));
+			}
+			auto pointee = layoutOf(evaluation, pointer.pointee, at);
+			if (!pointee.isNull) {
+				immutable elemStride = stride(pointee.get);
+				immutable elemAlign = storedAlignment(pointee.get);
+				if (pointer.length == 0 || elemStride <= ulong.max / pointer.length)
+					return typeof(return)(Layout(elemStride * pointer.length, elemAlign));
+			}
 			auto definition = ecrs.context.getComponent!(doir.core.components.ast.TypeDefinition)(*store, typeEntity);
 			return typeof(return)(Layout(definition.size, definition.alignment));
 		case Shape.aggregate: break;
@@ -491,6 +506,26 @@ private bool sameTypes(ref doir.core.evaluation.Evaluation evaluation, const(ecr
 	return true;
 }
 
+// The parameter types of two function types, compared in order with alpha-equivalence for parameters referencing earlier parameters of the same function (`S-Struct`).
+// bounded: `IL-Chain`, the pairs `assumed` holds
+private bool sameFunctionInputs(ref doir.core.evaluation.Evaluation evaluation, const(ecrs.registry.EntityId)[] firstParams, const(ecrs.registry.EntityId)[] secondParams, ref fp.dynarray.DynamicArray!Assumed assumed) {
+	if (firstParams.length != secondParams.length) return false;
+	auto store = evaluation.store;
+	foreach (i; 0 .. firstParams.length) {
+		auto firstLayout = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, firstParams[i]);
+		auto secondLayout = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, secondParams[i]);
+		if (firstLayout is null || secondLayout is null) return false;
+		immutable firstRef = fp.algorithms.find(firstParams, firstLayout.type);
+		immutable secondRef = fp.algorithms.find(secondParams, secondLayout.type);
+		if (firstRef != fp.pointer.notFound || secondRef != fp.pointer.notFound) {
+			if (firstRef != secondRef) return false;
+			continue;
+		}
+		if (!compare(evaluation, firstLayout.type, secondLayout.type, assumed)) return false;
+	}
+	return true;
+}
+
 // The return types of function types `a` and `b`: the parameter of the same index in each (alpha-equivalence), or else equivalent types.
 // bounded: `IL-Chain`, the pairs `assumed` holds
 private bool sameReturns(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId firstType, ecrs.registry.EntityId secondType, ref fp.dynarray.DynamicArray!Assumed assumed) {
@@ -543,7 +578,7 @@ private bool compare(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 			}
 			return fieldsOf(evaluation, firstType, fieldEntity) && fieldsOf(evaluation, secondType, formerEntity) && sameTypes(evaluation, fp.dynarray.slice(fieldEntity), fp.dynarray.slice(formerEntity), assumed);
 		case Shape.function_:
-			return sameTypes(evaluation, fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(*store, firstType).related), fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(*store, secondType).related), assumed)
+			return sameFunctionInputs(evaluation, fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(*store, firstType).related), fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(*store, secondType).related), assumed)
 				&& sameReturns(evaluation, firstType, secondType, assumed);
 	}
 }

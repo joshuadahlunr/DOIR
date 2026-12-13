@@ -27,6 +27,7 @@ static import doir.core.limits;
 static import doir.core.modifiers;
 static import doir.core.positions;
 static import doir.core.primitives;
+static import doir.core.resolution;
 static import doir.core.strings;
 static import doir.core.types;
 static import ecrs.context;
@@ -164,7 +165,7 @@ private HookResult construct(void* host, ecrs.registry.EntityId site, ecrs.regis
 	auto evaluation = &evaluationOf(host);
 	immutable typeEntity = typeArgument(*evaluation, site, given, 0);
 	if (typeEntity == ecrs.registry.invalidEntity) return HookResult.failed;
-	enum ulong pointerBits = size_t.sizeof * 8;
+	immutable ulong pointerBits = evaluation.targetPointerBits != 0 ? evaluation.targetPointerBits : size_t.sizeof * 8;
 	if (!array) {
 		immutable made = doir.core.types.constructed(*evaluation, prototype, site, typeEntity, 0, unique, doir.core.types.Layout(pointerBits, pointerBits));
 		return made == ecrs.registry.invalidEntity ? HookResult.failed : answer(result, doir.core.components.semantics.Comptime([made], 0, doir.core.components.semantics.ComptimeKind.entity));
@@ -217,6 +218,11 @@ private extern(C) HookResult distinctCopy(void* host, ecrs.registry.EntityId sit
 // A flag modifier, applied from `site` (M-Flag); the result is what it modified.
 private HookResult modify(void* host, ecrs.registry.EntityId site, const(doir.core.components.semantics.Comptime)[] given, uint flag, doir.core.components.semantics.Comptime* result) {
 	auto evaluation = &evaluationOf(host);
+	if (given.length >= 1 && given[0].kind == doir.core.components.semantics.ComptimeKind.entity
+		&& doir.core.modifiers.isOverloadSet(*evaluation.store, given[0].entity)) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "TF-Overload: an overload set is a name, not a function, so it cannot take function modifiers", "apply function modifiers to an individual member function instead");
+		return HookResult.failed;
+	}
 	immutable typeEntity = typeArgument(*evaluation, site, given, 0);
 	if (typeEntity == ecrs.registry.invalidEntity) return HookResult.failed;
 	return doir.core.modifiers.apply(*evaluation, site, typeEntity, flag) ? answer(result, doir.core.components.semantics.Comptime([typeEntity], 0, doir.core.components.semantics.ComptimeKind.entity)) : HookResult.failed;
@@ -225,6 +231,89 @@ private HookResult modify(void* host, ecrs.registry.EntityId site, const(doir.co
 // wrapper: a table entry, which a host calls through a C function pointer
 private extern(C) HookResult modifyHook(uint flag)(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
 	return modify(host, site, argumentsOf(arguments, count), flag, result);
+}
+
+// meta.functions.create_overload_set: creates a fresh empty overload set (`TF-Overload`).
+private extern(C) HookResult createOverloadSetHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)*, size_t count, doir.core.components.semantics.Comptime* result) {
+	auto evaluation = &evaluationOf(host);
+	if (count != 0) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "TF-Overload: std.functions.create_overload_set takes no arguments", "call std.functions.create_overload_set() with no arguments");
+		return HookResult.failed;
+	}
+	immutable fresh = doir.core.modifiers.createOverloadSet(*evaluation, site);
+	return fresh == ecrs.registry.invalidEntity ? HookResult.failed : answer(result, doir.core.components.semantics.Comptime([fresh], 0, doir.core.components.semantics.ComptimeKind.entity));
+}
+
+// meta.functions.add_overload: appends a member function to an overload set in place (`TF-Overload`).
+private extern(C) HookResult addOverloadHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	auto evaluation = &evaluationOf(host);
+	auto given = argumentsOf(arguments, count);
+	if (given.length != 2 || given[0].kind != doir.core.components.semantics.ComptimeKind.entity || given[1].kind != doir.core.components.semantics.ComptimeKind.entity) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "TF-Overload: std.functions.add_overload expects an overload set and a function", "pass an overload set created by create_overload_set and a function declaration");
+		return HookResult.failed;
+	}
+	if (!doir.core.modifiers.addOverload(*evaluation, site, given[0].entity, given[1].entity))
+		return HookResult.failed;
+	immutable targetSet = doir.core.types.through(*evaluation.store, given[0].entity);
+	return answer(result, doir.core.components.semantics.Comptime([targetSet], 0, doir.core.components.semantics.ComptimeKind.entity));
+}
+
+private bool isGenericFunctionType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId functionType) {
+	auto store = evaluation.store;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, functionType);
+	if (inputs is null) return false;
+	immutable typeBuiltin = doir.core.resolution.builtinNamed(evaluation, "type");
+	immutable deducedBuiltin = doir.core.resolution.builtinNamed(evaluation, "deduced_type");
+	immutable packBuiltin = doir.core.resolution.builtinNamed(evaluation, "pack");
+	foreach (parameter; fp.dynarray.slice(inputs.related)) {
+		const paramType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
+		if (paramType is null) continue;
+		immutable resolved = doir.core.types.through(*store, paramType.type);
+		if (resolved == typeBuiltin || resolved == deducedBuiltin || resolved == packBuiltin)
+			return true;
+	}
+	return false;
+}
+
+// functions.address: takes the runtime code address of a concrete function (`FP-Address`, `FP-Type`).
+private extern(C) HookResult functionAddressHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	auto evaluation = &evaluationOf(host);
+	auto store = evaluation.store;
+	auto given = argumentsOf(arguments, count);
+	if (given.length != 1 || given[0].kind != doir.core.components.semantics.ComptimeKind.entity) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "FP-Address: std.functions.address expects a function declaration", "pass a function name, not a value");
+		return HookResult.failed;
+	}
+	immutable target = doir.core.types.demandThrough(*evaluation, given[0].entity);
+	if (doir.core.modifiers.isOverloadSet(*store, target)) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "TF-Overload: an overload set is a name, not a function, so it has no address", "pass one of the overload set's member functions to std.functions.address instead");
+		return HookResult.failed;
+	}
+	if (!isFunctionDeclaration(*evaluation, target)) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "FP-Address: std.functions.address takes a function declaration, not a value", "pass a declared function to std.functions.address");
+		return HookResult.failed;
+	}
+	immutable fnType = doir.core.types.demandThrough(*evaluation, ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(*store, target).type);
+	if (isGenericFunctionType(*evaluation, fnType)) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "FP-Address: cannot take the address of a generic function directly", "bind its comptime parameters first or pass a concrete function");
+		return HookResult.failed;
+	}
+	const destDecl = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, call);
+	if (destDecl !is null) {
+		immutable destType = doir.core.types.demandThrough(*evaluation, destDecl.type);
+		const ptr = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*store, destType);
+		const def = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*store, destType);
+		immutable isFnPtr = ptr !is null && ptr.length == 0 && def !is null && def.unique == doir.core.components.ast.ReservedUnique.functionPointer;
+		if (!isFnPtr) {
+			cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "FP-Type: std.functions.address requires a std.types.function_pointer destination type", "declare the destination with std.types.function_pointer(...)");
+			return HookResult.failed;
+		}
+		if (!doir.core.types.equivalent(*evaluation, doir.core.types.through(*store, ptr.pointee), fnType)) {
+			cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "FP-Type: function signature does not match the destination function_pointer type", "use a function_pointer whose signature matches the target function");
+			return HookResult.failed;
+		}
+	}
+	return answer(result, doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.staticPointer));
 }
 
 // meta.targets.compile_for: records that `declaration` is live on `target` (`T-Live`).
@@ -558,6 +647,10 @@ HookResult setSymbolName(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	}
 	auto store = evaluation.store;
 	immutable target = doir.core.types.demandThrough(evaluation, given[0].entity);
+	if (doir.core.modifiers.isOverloadSet(*store, target)) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "TF-Overload: an overload set is a name, not a function, so it has no symbol name", "set symbol names on individual member functions instead");
+		return HookResult.failed;
+	}
 	immutable owner = symbolOwnerOf(evaluation, target);
 	if (owner == ecrs.registry.invalidEntity) {
 		immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([target], "this declaration is not a function or static slot")];
@@ -975,8 +1068,11 @@ static immutable Entry[] entries = [
 	Entry("meta.functions.always_inline", &modifyHook!(doir.core.components.ast.Flags.Inline)),
 	Entry("meta.functions.never_inline", &modifyHook!(doir.core.components.ast.Flags.NeverInline)),
 	Entry("meta.functions.always_inline_recursively", &modifyHook!(doir.core.components.ast.Flags.Flatten)),
+	Entry("meta.functions.create_overload_set", &createOverloadSetHook),
+	Entry("meta.functions.add_overload", &addOverloadHook),
 	Entry("meta.functions.load_from_library", &loadFromLibraryHook),
 	Entry("meta.functions.set_symbol_name", &setSymbolNameHook),
+	Entry("functions.address", &functionAddressHook),
 	Entry("meta.targets.compile_for", &compileForHook),
 	Entry("meta.source_location.get", &doir.core.host_reflection.sourceLocationGetHook),
 	Entry("meta.source_location.start_line", &doir.core.host_reflection.sourceStartLineHook),

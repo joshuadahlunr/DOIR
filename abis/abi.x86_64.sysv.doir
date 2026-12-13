@@ -1,6 +1,9 @@
-// System V AMD64 calling convention (`roadmap.md` Phase 14, `T-Sig`, `REG-Phys`).
+// System V AMD64 calling convention (`roadmap.md` Phases 14 & 15, `T-Sig`, `REG-Phys`).
 // Pairs with `architectures/architecture.x86.doir`, an operating system (`os.linux.doir`, `os.freestanding.doir`, or `os.comptime.doir`), and an executable format (`format.elf.doir`, `format.flat.doir`, `format.hex.doir`, or `format.jit.doir`).
-// Supplies register classes, frame prologue/epilogue, spill/stack-argument access, and direct call/return marshaling (`rdi..r9`, `xmm0..xmm7`, 16-byte stack alignment).
+// Pastes `architectures/architecture.x86.64.doir` for 64-bit/SSE2 registers and hardware overrides, and supplies System V AMD64 register classes, frame prologue/epilogue, spill/stack-argument access, and direct call/return marshaling (`rdi..r9`, `xmm0..xmm7`, 16-byte stack alignment).
+
+x86_64_ext_path : compiler.byte_pointer = "../architectures/architecture.x86.64.doir"
+_ : compiler.pointer_sized = compiler.paste_file(x86_64_ext_path)
 
 // System V AMD64 register classes merged into `machine` (`R-Merge`, `REG-Phys`).
 // `rax`, `rsp`, `rbp`, and `xmm15` are reserved outside allocatable banks; `r10..r11` and `xmm13..xmm14` are spill scratch registers.

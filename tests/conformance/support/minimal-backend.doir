@@ -29,6 +29,8 @@ minimal : namespace = {
 		emit_return : emit_return_t
 	}
 	passes : compiler.byte_pointer = ""
+	os_path : compiler.byte_pointer = "../../../reference/operating_system.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
 }
 export targets : namespace = {
 	export minimal : compiler.level = compiler.levels.make(minimal)

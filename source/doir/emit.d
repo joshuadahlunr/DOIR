@@ -1214,8 +1214,36 @@ private doir.lowering.Lowered collectReachable(ref doir.query.QueryEngine engine
 				if (doir.core.emit.functionKeysEqual(existing, calleeKey)) seen = true;
 			if (!seen && !fp.dynarray.pushBack(worklist, calleeKey)) return refuseEmit(evaluation);
 		}
+		if (!enqueueFunctionAddresses(evaluation, lowered.lowered.root, current.target, current.targetIndex, worklist))
+			return refuseEmit(evaluation);
 	}
 	return doir.lowering.Lowered.done;
+}
+
+private bool enqueueFunctionAddresses(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId loweredRoot, ecrs.registry.EntityId target, size_t targetIndex, ref fp.dynarray.DynamicArray!FunctionKey worklist) {
+	if (loweredRoot == ecrs.registry.invalidEntity) return true;
+	auto store = evaluation.store;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, loweredRoot);
+	if (block is null) return true;
+	foreach (statement; fp.dynarray.slice(block.related)) {
+		const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
+		if (inputs is null) continue;
+		foreach (operand; fp.dynarray.slice(inputs.related)) {
+			const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, operand);
+			if (constant is null || constant.kind != doir.core.components.semantics.ComptimeKind.staticPointer) continue;
+			immutable targetFn = constant.entity;
+			if (targetFn == ecrs.registry.invalidEntity || !doir.core.evaluation.hasBody(*store, targetFn)) continue;
+			FunctionKey addrKey;
+			addrKey.routine = targetFn;
+			addrKey.target = target;
+			addrKey.targetIndex = targetIndex;
+			bool seen = false;
+			foreach (ref existing; fp.dynarray.slice(worklist))
+				if (doir.core.emit.functionKeysEqual(existing, addrKey)) { seen = true; break; }
+			if (!seen && !fp.dynarray.pushBack(worklist, addrKey)) return false;
+		}
+	}
+	return true;
 }
 
 /// Runs a bundle level's `compiler_impl.write_bundle` over the build emission's populated `thinArtifacts` (`O-Bundle`).

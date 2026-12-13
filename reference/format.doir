@@ -1,27 +1,28 @@
-// An executable format's contract, everything the compiler and a machine require of one, written as the declarations a format makes (`O-Format`): sig(format), as `machine.doir` is sig(std) and `operating_system.doir` is sig(std.os).
-// A target is a backend namespace into which a machine, an operating system and a format are pasted (`OS-Target`), so any machine and operating system pair with any format: freestanding with flat, hex or ELF, Linux with ELF.
-// `format.flat.doir` is the format this repository has; ELF, Intel HEX, PE and Mach-O follow the roadmap.
-// The format names no machine and no operating system, and neither names it; what its headers need from them (an ELF `e_machine`, a PE subsystem, an interpreter path) and the path of each file it writes, it reads from names the backends file defines beside the pastes, so a missing one fails where it is used (`A-Res`, `reference/backends.doir`).
+// An executable format's starter template (`O-Format`, `O-Section`, `O-Bundle`): the required section roles and writer hook, with optional bundling commented out.
+// Copy this file when adding a new output format, and pair it in a backends file with an architecture (`reference/architecture.doir`), an ABI (`reference/abi.doir`) and an operating system (`reference/operating_system.doir`).
+// Formats in this repository include `format.flat.doir`, `format.hex.doir`, `format.elf.doir`, `format.pe.doir`, `format.mizu.doir` and `format.jit.doir`.
+// A format names no architecture or operating system; format-specific parameters such as `output_path` or `elf_machine` are defined beside the paste in the backends file (`A-Res`).
 // Its signatures name only level-0 entities (`L-Mono`).
 
-// The sections a machine writes to, by role (`O-Section`).
-// A format makes its sections with `compiler.sections.make`, under its own names, and gives each role one of them, as a section or an alias of one; several roles may share a section.
+// The four section roles a machine writes to (`O-Section`); several roles may alias the same section.
 export object : namespace = {
-	// Instructions.
+	// Executable instructions.
 	code : compiler.section
-	// Constants, string literals and other storage the program never writes.
+	// Read-only constants and string literals.
 	read_only : compiler.section
-	// Static storage with an initial value (`MEM-Static`).
+	// Initialized writable static storage (`MEM-Static`).
 	data : compiler.section
-	// Static storage that starts as zeros, written only with `compiler.reserve`.
+	// Zero-initialized static storage, written only with `compiler.reserve`.
 	zero : compiler.section
-	// 1 if the writer can encode a symbol imported from a library (`FP-Load`), 0 if it cannot, which makes an object with one ill-formed (`O-Format`).
+	// 1 if the writer encodes dynamic library imports (`FP-Load`), 0 if it rejects them (`O-Format`).
 	dynamic_imports : compiler.pointer_sized
 }
 
-// The writer (`O-Format`): the compiler calls it once per target, after `place_sections`, and it builds each file in a section of its own and writes it with `compiler.emit_artifact` (`O-Artifact`).
-// It reads the placed sections, the symbols and the relocations placement left through the floor's `compiler.sections`, `compiler.symbols` and `compiler.relocations`, and returns how many files it wrote.
-// Every argument is comptime, so it folds: it runs in the compiler and is never emitted (`C-Call`).
+// Format writer hooks called at comptime after `place_sections` (`O-Format`, `O-Artifact`).
 export compiler_impl : namespace = {
+	// Builds the output image from placed sections, symbols, and relocations, emits it with `compiler.emit_artifact`, and returns the artifact count.
 	write_object : () -> compiler.pointer_sized
+
+	// Optional multi-target bundle writer (`O-Bundle`, used with `compiler.levels.bundle`):
+	//   write_bundle : () -> compiler.pointer_sized
 }

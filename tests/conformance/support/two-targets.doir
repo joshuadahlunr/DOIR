@@ -3,10 +3,14 @@
 a_backend : namespace = {
 	path : compiler.byte_pointer = "../../../reference/machine.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(path)
+	os_path : compiler.byte_pointer = "../../../os/os.freestanding.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
 }
 b_backend : namespace = {
 	path : compiler.byte_pointer = "../../../reference/machine.doir"
 	_ : compiler.pointer_sized = compiler.paste_file(path)
+	os_path : compiler.byte_pointer = "../../../os/os.freestanding.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
 }
 export targets : namespace = {
 	export a : compiler.level = compiler.levels.make(a_backend)

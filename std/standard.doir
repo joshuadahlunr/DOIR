@@ -1324,9 +1324,9 @@ std : namespace = {
 	// Software bodies for the prototypes above that can be written over a few primitives, as the private namespace `std.emulated` (rule I-Extern).
 	// Pasted rather than imported, since those bodies call `std` and an imported file cannot see its importer (rules I-Paste, I-Import).
 	emulated_path : c_string = "standard.emulated.doir"
-	_ : pointer_sized = compiler.paste_file(emulated_path)
+	_ : compiler.pointer_sized = compiler.paste_file(emulated_path)
 
 	// The operating-system interface, `std.os` (rules OS-Sig, OS-Target), pasted like the software bodies so that a target supplies it as it supplies the machine's primitives.
 	os_path : c_string = "standard.os.doir"
-	_ : pointer_sized = compiler.paste_file(os_path)
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
 }

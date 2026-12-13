@@ -1,5 +1,5 @@
 /// Standalone per-function machine body emitter (`roadmap.md` Phase 9, Phase 12 & Phase 13).
-/// Evaluates DOIR-source architecture/ABI emitter bodies (`architectures/architecture.x86.doir`, `abis/abi.x86.sysv.doir`, `os/os.comptime.doir`, `formats/format.jit.doir`, etc.) against detached lowered IR and linear-scan register allocations without requiring a `QueryEngine`, writing bytes and relocations into an isolated `doir.core.emission.Contribution`.
+/// Evaluates DOIR-source architecture/ABI emitter bodies (`architectures/architecture.x86.doir`, `abis/abi.x86_64.sysv.doir`, `os/os.comptime.doir`, `formats/format.jit.doir`, etc.) against detached lowered IR and linear-scan register allocations without requiring a `QueryEngine`, writing bytes and relocations into an isolated `doir.core.emission.Contribution`.
 /// Full `DOIR`'s `doir.emit` wraps this engine inside memoized `LowerFunction`, `AllocateRegisters`, `EmitFunction`, and `PlaceSections` queries.
 ///
 /// Examples:
@@ -542,8 +542,38 @@ private struct StandaloneScope {
 	ecrs.registry.EntityId pendingAt = ecrs.registry.invalidEntity;
 	string pendingReason;
 	size_t savedLevelCount = 0;
+	size_t savedBelowCount = 0;
+	ulong[doir.core.evaluation.maxTowerLevels] savedBelow;
 	bool pushedTargetLevel = false;
 	doir.core.profile.Profile savedProfile = doir.core.profile.Profile.core;
+}
+
+private void pushStandaloneBelow(ref doir.core.evaluation.Evaluation evaluation, ref StandaloneScope saved) {
+	immutable belowCount = fp.dynarray.size(evaluation.below);
+	if (belowCount == 0 || saved.savedLevelCount >= doir.core.evaluation.maxTowerLevels) return;
+	saved.savedBelowCount = belowCount < saved.savedBelow.length ? belowCount : saved.savedBelow.length;
+	foreach (i; 0 .. saved.savedBelowCount) saved.savedBelow[i] = evaluation.below[i];
+	immutable newCount = saved.savedLevelCount + 1;
+	if (fp.dynarray.resize(evaluation.below, newCount) is null) {
+		saved.savedBelowCount = 0;
+		return;
+	}
+	immutable oldBuiltinIdx = saved.savedLevelCount - 1;
+	immutable oldBuiltinBit = 1UL << oldBuiltinIdx;
+	immutable newBuiltinBit = 1UL << saved.savedLevelCount;
+	foreach (i; 0 .. oldBuiltinIdx) {
+		ulong mask = i < belowCount ? saved.savedBelow[i] : ~((2UL << i) - 1);
+		if ((mask & oldBuiltinBit) != 0) mask = (mask & ~oldBuiltinBit) | newBuiltinBit;
+		evaluation.below[i] = mask;
+	}
+	evaluation.below[oldBuiltinIdx] = newBuiltinBit;
+	evaluation.below[saved.savedLevelCount] = 0;
+}
+
+private void popStandaloneBelow(ref doir.core.evaluation.Evaluation evaluation, ref const StandaloneScope saved) {
+	if (saved.savedBelowCount == 0) return;
+	cast(void) fp.dynarray.resize(evaluation.below, saved.savedBelowCount);
+	foreach (i; 0 .. saved.savedBelowCount) evaluation.below[i] = saved.savedBelow[i];
 }
 
 private StandaloneScope pushStandaloneScope(ref EmitCore state, ref doir.core.evaluation.Evaluation evaluation, ref doir.core.emission.Emission emission, ref ActiveFunction active, ref doir.core.emission.Contribution outContribution, ref StandaloneFoldContext foldContext) {
@@ -567,6 +597,7 @@ private StandaloneScope pushStandaloneScope(ref EmitCore state, ref doir.core.ev
 			evaluation.levels[saved.savedLevelCount - 1] = active.key.target;
 			evaluation.levels[saved.savedLevelCount] = builtinLevel;
 			saved.pushedTargetLevel = true;
+			pushStandaloneBelow(evaluation, saved);
 		}
 	}
 	state.emission = &emission;
@@ -585,6 +616,7 @@ private StandaloneScope pushStandaloneScope(ref EmitCore state, ref doir.core.ev
 
 private void popStandaloneScope(ref EmitCore state, ref doir.core.evaluation.Evaluation evaluation, ref doir.core.emission.Emission emission, ref StandaloneScope saved) {
 	if (saved.pushedTargetLevel) {
+		popStandaloneBelow(evaluation, saved);
 		evaluation.levels[saved.savedLevelCount - 1] = evaluation.levels[saved.savedLevelCount];
 		cast(void) fp.dynarray.resize(evaluation.levels, saved.savedLevelCount);
 	}
@@ -1051,36 +1083,53 @@ private bool isCheckedArithPath(const(char)[] path) {
 		|| path == "float.remainder" || fp.string.startsWith(path, "would_overflow.");
 }
 
+private doir.core.lowering.Lowered tryEmitComptimeToRuntimeConstant(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ecrs.registry.EntityId operand, ref bool handled) {
+	const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, operand);
+	if (constant is null) return doir.core.lowering.Lowered.done;
+	if (active.standalone !is null && active.standalone.registerComptimeConstant !is null) {
+		if (constant.kind == doir.core.components.semantics.ComptimeKind.staticPointer || constant.kind == doir.core.components.semantics.ComptimeKind.bytes) {
+			ulong address;
+			address = 0;
+			handled = true;
+			if (!active.standalone.registerComptimeConstant(active.standalone.context, *constant, evaluation, address))
+				return failEmit(evaluation, statement, "MEM-Comptime: failed to register static or string constant", "ensure JIT constant storage is active");
+			return emitComptimeIntToRuntime(active, evaluation, statement, address);
+		}
+		if (constant.kind == doir.core.components.semantics.ComptimeKind.entity) {
+			handled = true;
+			return emitComptimeIntToRuntime(active, evaluation, statement, constant.entity);
+		}
+	}
+	if (constant.kind == doir.core.components.semantics.ComptimeKind.pointer) {
+		handled = true;
+		return emitComptimeIntToRuntime(active, evaluation, statement, constant.bits);
+	}
+	if (constant.kind == doir.core.components.semantics.ComptimeKind.staticPointer) {
+		handled = true;
+		immutable staticHook = findTargetHook(evaluation, active.key.target, "load_static_address");
+		if (staticHook == ecrs.registry.invalidEntity)
+			return emitComptimeIntToRuntime(active, evaluation, statement, constant.bits);
+		prepareStatementDestination(active, evaluation, statement);
+		immutable outReg = assignReturnReg(active);
+		doir.core.components.semantics.Comptime[2] hookArgs = [
+			doir.core.components.semantics.Comptime([constant.entity], 0, doir.core.components.semantics.ComptimeKind.entity),
+			doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], outReg, doir.core.components.semantics.ComptimeKind.integer),
+		];
+		immutable ran = runHook(active, evaluation, statement, staticHook, hookArgs[], ecrs.registry.invalidEntity);
+		return ran == doir.core.lowering.Lowered.done ? finalizeStatementDestination(active, evaluation, statement) : ran;
+	}
+	return doir.core.lowering.Lowered.done;
+}
+
 private doir.core.lowering.Lowered emitPrimitiveStatement(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ecrs.registry.EntityId callee, const(char)[] path, const(ecrs.registry.EntityId)[] operands) {
 	immutable comptimeMode = active.standalone !is null && active.standalone.comptimeMode;
 	immutable hasCtMem = active.standalone !is null && active.standalone.hasComptimeMemory;
 	immutable checkedArith = active.standalone !is null && (active.standalone.comptimeMode || active.standalone.checkedArith);
 	if (path == "comptime_to_runtime" && operands.length == 1) {
-		const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, operands[0]);
-		if (constant !is null && active.standalone !is null && active.standalone.registerComptimeConstant !is null) {
-			if (constant.kind == doir.core.components.semantics.ComptimeKind.staticPointer || constant.kind == doir.core.components.semantics.ComptimeKind.bytes) {
-				ulong address;
-				address = 0;
-				if (!active.standalone.registerComptimeConstant(active.standalone.context, *constant, evaluation, address))
-					return failEmit(evaluation, statement, "MEM-Comptime: failed to register static or string constant", "ensure JIT constant storage is active");
-				return emitComptimeIntToRuntime(active, evaluation, statement, address);
-			}
-			if (constant.kind == doir.core.components.semantics.ComptimeKind.entity)
-				return emitComptimeIntToRuntime(active, evaluation, statement, constant.entity);
-		}
-		if (constant !is null && constant.kind == doir.core.components.semantics.ComptimeKind.staticPointer) {
-			immutable staticHook = findTargetHook(evaluation, active.key.target, "load_static_address");
-			if (staticHook != ecrs.registry.invalidEntity) {
-				prepareStatementDestination(active, evaluation, statement);
-				immutable outReg = assignReturnReg(active);
-				doir.core.components.semantics.Comptime[2] hookArgs = [
-					doir.core.components.semantics.Comptime([constant.entity], 0, doir.core.components.semantics.ComptimeKind.entity),
-					doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], outReg, doir.core.components.semantics.ComptimeKind.integer),
-				];
-				immutable ran = runHook(active, evaluation, statement, staticHook, hookArgs[], ecrs.registry.invalidEntity);
-				return ran == doir.core.lowering.Lowered.done ? finalizeStatementDestination(active, evaluation, statement) : ran;
-			}
-		}
+		bool handled;
+		handled = false;
+		immutable special = tryEmitComptimeToRuntimeConstant(active, evaluation, statement, operands[0], handled);
+		if (handled) return special;
 	}
 	ecrs.registry.EntityId bodyEntity = ecrs.registry.invalidEntity;
 	immutable useComptimeBody = path.length != 0 && (
@@ -1213,7 +1262,7 @@ private doir.core.lowering.Lowered pushComptimeHookOperand(ref ActiveFunction ac
 	}
 	ulong bits = 0;
 	if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, operand)) {
-		if (constant.kind == doir.core.components.semantics.ComptimeKind.integer || constant.kind == doir.core.components.semantics.ComptimeKind.float_)
+		if (constant.kind == doir.core.components.semantics.ComptimeKind.integer || constant.kind == doir.core.components.semantics.ComptimeKind.float_ || constant.kind == doir.core.components.semantics.ComptimeKind.pointer)
 			bits = constant.bits;
 		else if (constant.kind == doir.core.components.semantics.ComptimeKind.entity)
 			bits = constant.entity;
@@ -1459,7 +1508,7 @@ private doir.core.lowering.Lowered bindMachineParams(ref BodyRunner runner, ecrs
 			const written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, typed);
 			if (written is null || written.type != parameter) continue;
 			if (const found = findRunnerBinding(runner, typed)) {
-				if (found.type != ecrs.registry.invalidEntity) solved = found.type;
+				if (found.type != ecrs.registry.invalidEntity && found.type != parameter) solved = found.type;
 			}
 			break;
 		}

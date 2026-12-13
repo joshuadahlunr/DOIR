@@ -17,7 +17,9 @@ error_not_found : machine.pointer_difference = 2
 error_invalid_argument : machine.pointer_difference = 6
 
 // The answer of every call this operating system does not provide (rule OS-Unsupported).
-unsupported : () -> machine.pointer_difference = {
+unsupported_t : type = () -> machine.pointer_difference
+_ : type = compiler.always_inline(unsupported_t)
+unsupported : unsupported_t = {
 	code : machine.pointer_difference = std.integer.negate(error_unsupported)
 	out : machine.pointer_difference = std.comptime_to_runtime(code)
 	_ : _ = std.return(out)

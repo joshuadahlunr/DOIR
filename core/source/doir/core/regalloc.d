@@ -513,7 +513,7 @@ doir.core.primitives.Number numberOf(ref doir.core.evaluation.Evaluation evaluat
 	immutable resolved = doir.core.types.demandThrough(evaluation, typeEntity);
 	immutable shape = doir.core.types.shapeOf(*evaluation.store, resolved);
 	if (shape == doir.core.types.Shape.pointer)
-		return doir.core.primitives.Number(size_t.sizeof * 8, false, false);
+		return doir.core.primitives.Number(evaluation.targetPointerBits != 0 ? evaluation.targetPointerBits : size_t.sizeof * 8, false, false);
 	if (shape != doir.core.types.Shape.base) return doir.core.primitives.Number(0, false, false);
 	const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*evaluation.store, resolved);
 	if (definition is null || definition.size == 0 || definition.size > 64) return doir.core.primitives.Number(0, false, false);

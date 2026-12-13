@@ -1,0 +1,69 @@
+// A calling-convention ABI's starter template (`T-Sig`, `REG-Phys`, `T-Bridge`): register classes, frame setup/teardown, spills, and calls.
+// Copy this file when defining a new calling convention for an ISA, and pair it in a backends file with an architecture (`reference/architecture.doir`), an operating system (`reference/operating_system.doir`) and a format (`reference/format.doir`).
+// Its `machine` and `compiler_impl` namespaces merge with the architecture's (`R-Merge`), and its signatures name only level-0 and `machine` entities (`L-Mono`).
+
+// ABI register classes merged into `machine` (`R-Merge`, `REG-Phys`).
+export machine : namespace = {
+	// General-purpose register classes; omit `argument_registers` on stack-only ABIs such as System V i386.
+	_ : compiler.assembler.register = compiler.assembler.caller_saved_registers(t0, t19)
+	_ : compiler.assembler.register = compiler.assembler.argument_registers(a0, a7)
+	_ : compiler.assembler.register = compiler.assembler.callee_saved_registers(a8, a234)
+
+	// Optional scratch registers reserved for spill reloads/stores (`REG-Phys`):
+	//   _ : compiler.assembler.register = compiler.assembler.scratch_registers(s0, s1)
+
+	// Optional floating-point argument and caller-saved registers (`REG-Phys`):
+	//   _ : compiler.assembler.register = compiler.assembler.float_argument_registers(f0, f7)
+	//   _ : compiler.assembler.register = compiler.assembler.float_caller_saved_registers(f0, f12)
+
+	// Optional floating-point callee-saved and scratch registers (`REG-Phys`):
+	//   _ : compiler.assembler.register = compiler.assembler.float_callee_saved_registers(f13, f15)
+	//   _ : compiler.assembler.register = compiler.assembler.float_scratch_registers(f14, f15)
+
+	// Optional unified positional argument slot numbering (for ABIs like Win64):
+	//   _ : compiler.pointer_sized = compiler.assembler.unified_argument_slots()
+
+	// Closes the register classes (`REG-Phys`); every ABI calls this last.
+	_ : compiler.assembler.register = compiler.assembler.begin_register_allocation()
+}
+
+// Required calling-convention hooks merged into `compiler_impl` (`R-Merge`, `T-Sig`).
+export compiler_impl : namespace = {
+	// Function-frame signature (`NeverComptime` keeps lowering from folding emitter calls).
+	frame_t : type = (function: compiler.entity)
+	_ : type = compiler.never_comptime(frame_t)
+
+	// Frame setup below `function`'s entry label: saves frame pointer, callee-saved registers, and reserves `frame_size`.
+	prologue : frame_t
+	// Frame teardown below `function`'s exit label: restores callee-saved registers and returns to the caller.
+	epilogue : frame_t
+
+	// Moves call arguments into ABI argument registers or stack slots (`T-Sig`).
+	pass_arguments_t : type = (call: compiler.entity, i: machine.pointer_sized)
+	_ : type = compiler.never_comptime(pass_arguments_t)
+	pass_arguments : pass_arguments_t
+
+	// Marshals arguments, transfers control to `function`, cleans caller stack slots, and moves the return value out (`T-Sig`).
+	transfer_t : type = (function: compiler.entity, call: compiler.entity)
+	_ : type = compiler.never_comptime(transfer_t)
+	call : transfer_t
+
+	// Moves `value` into the ABI return register and runs `epilogue` (`WF-Term`).
+	emit_return_t : type = (T: deduced type, value: T, function: compiler.entity)
+	_ : type = compiler.never_comptime(emit_return_t)
+	emit_return : emit_return_t
+
+	// Spill and incoming stack-argument slot signature (`REG-Phys`, `T-Sig`).
+	spill_t : type = (T: type, reg: compiler.assembler.register, offset: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(spill_t)
+	// Loads a spilled scalar from frame slot `offset` into `reg`.
+	load_spill : spill_t
+	// Stores a spilled scalar from `reg` into frame slot `offset`.
+	store_spill : spill_t
+	// Loads incoming stack-passed argument `index` (zero-based past register arguments) into `reg`.
+	load_stack_argument : spill_t
+
+	// Optional cross-target bridge hooks (`T-Bridge`; needed only in multi-target bridged builds):
+	//   export_entry : frame_t
+	//   bridges : namespace = {}
+}

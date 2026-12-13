@@ -18,6 +18,7 @@
 /// ---
 module doir.core.semantics;
 
+static import diagnose;
 static import doir.core.bootstrap;
 static import doir.core.components.ast;
 static import doir.core.components.semantics;
@@ -26,6 +27,7 @@ static import doir.core.folding;
 static import doir.core.positions;
 static import doir.core.profile;
 static import doir.core.resolution;
+static import doir.core.strings;
 static import doir.core.types;
 static import doir.core.typing;
 static import ecrs.context;
@@ -35,7 +37,7 @@ static import ecrs.registry;
 
 /// The rule tags whose every case the core decides, for `tests/conformance.py --profile core`; a reject case for any other tag that the core passes is pending.
 /// The parser decides `I-Language`, since no frontend is registered; resolution decides the rules of names, aliases and pastes.
-static immutable string[] decidedTags = ["I-Language", "R-Unqual", "R-Qual", "R-Param", "R-Merge", "A-Res", "WF-Unique", "I-Paste", "I-Import", "I-Export", "I-ExportPath", "I-ExportNS", "M-Freeze", "Q-Cycle", "TF-Self", "V-Literal", "S-Assign", "S-Numeric", "TF-Construct", "D-Deduce", "D-Return", "D-Assert", "F-Default", "P-Core", "M-SymbolName"];
+static immutable string[] decidedTags = ["I-Language", "R-Unqual", "R-Qual", "R-Param", "R-Merge", "A-Res", "WF-Unique", "I-Paste", "I-Import", "I-Export", "I-ExportPath", "I-ExportNS", "M-Freeze", "Q-Cycle", "TF-Self", "V-Literal", "S-Assign", "S-Numeric", "TF-Construct", "D-Deduce", "D-Return", "D-Assert", "F-Default", "P-Core", "M-SymbolName", "TF-Overload", "FP-Address"];
 
 // Whether `declaration` needs no further evaluation beyond resolution and typing (namespace, type, alias, prototype, field, parameter, or constructed pointer).
 private bool decidedByResolution(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration) {
@@ -58,6 +60,81 @@ private bool decidedByResolution(ref doir.core.evaluation.Evaluation evaluation,
 	immutable enclosing = parent is null ? doir.core.types.Shape.none : doir.core.types.shapeOf(*store, parent.parent);
 	return (type !is null && doir.core.types.shapeOf(*store, type.type) == doir.core.types.Shape.function_)
 		|| enclosing == doir.core.types.Shape.aggregate || enclosing == doir.core.types.Shape.function_;
+}
+
+private enum ValueRefStatus : ubyte { notReference, done, failed }
+
+// Evaluates a value-copy declaration `x : T = y` (`LookupValue`), propagating `Comptime` or `Runtime` and checking `S-Assign`.
+private ValueRefStatus evaluateLookupValue(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, doir.core.evaluation.ReadLog* log) {
+	auto store = evaluation.store;
+	const refVal = ecrs.context.findComponent!(doir.core.components.ast.LookupValue)(*store, declaration);
+	if (refVal is null) return ValueRefStatus.notReference;
+	if (doir.core.folding.isPerCall(evaluation, declaration)) return ValueRefStatus.done;
+	immutable targetFound = doir.core.resolution.lookup(evaluation, declaration, refVal.name, log);
+	if (targetFound.outcome == doir.core.resolution.Outcome.failed) return ValueRefStatus.failed;
+	if (targetFound.outcome != doir.core.resolution.Outcome.found) {
+		doir.core.evaluation.pending(evaluation, declaration, "this value reference names something not yet resolved");
+		return ValueRefStatus.done;
+	}
+	immutable target = doir.core.types.demandThrough(evaluation, targetFound.entity);
+	const destDecl = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, declaration);
+	const targetDecl = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, target);
+	ecrs.registry.EntityId destType = destDecl is null ? ecrs.registry.invalidEntity : doir.core.types.demandThrough(evaluation, destDecl.type);
+	immutable targetType = targetDecl is null ? ecrs.registry.invalidEntity : doir.core.types.demandThrough(evaluation, targetDecl.type);
+	if (destType == ecrs.registry.invalidEntity && targetType != ecrs.registry.invalidEntity) {
+		const written = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, declaration);
+		if (written !is null && evaluation.strings !is null && doir.core.strings.text(*evaluation.strings, written.name) == "_") {
+			if (!ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, declaration, doir.core.components.ast.TypeOf([targetType]))
+				|| !doir.core.evaluation.wroteWhen!(doir.core.components.ast.TypeOf, doir.core.components.ast.LookupTypeOf)(evaluation, declaration)) {
+				evaluation.refused = true;
+				return ValueRefStatus.failed;
+			}
+			destType = targetType;
+		}
+	} else if (destType != ecrs.registry.invalidEntity && targetType != ecrs.registry.invalidEntity
+		&& !doir.core.types.equivalent(evaluation, destType, targetType)) {
+		cast(void) doir.core.evaluation.report(evaluation, declaration, diagnose.Kind.error, "S-Assign: this binding's value does not match its declared type", "declare the binding with a matching type or convert the value explicitly");
+		return ValueRefStatus.failed;
+	}
+	const folded = doir.core.folding.valueOf(evaluation, target);
+	if (!folded.isNull) {
+		doir.core.components.semantics.Comptime copied = folded.get;
+		if ((copied.kind == doir.core.components.semantics.ComptimeKind.integer || copied.kind == doir.core.components.semantics.ComptimeKind.float_)
+			&& destType != ecrs.registry.invalidEntity)
+			copied = doir.core.components.semantics.Comptime([destType], copied.bits, copied.kind);
+		if (!ecrs.context.setComponent!(doir.core.components.semantics.Comptime)(*store, declaration, copied)
+			|| !doir.core.evaluation.wrote!(doir.core.components.semantics.Comptime)(evaluation, declaration)) {
+			evaluation.refused = true;
+			return ValueRefStatus.failed;
+		}
+		return ValueRefStatus.done;
+	}
+	if (evaluation.program != ecrs.registry.invalidEntity && ecrs.context.hasComponent!(doir.core.components.semantics.Runtime)(*store, target)) {
+		if (!ecrs.context.setComponent(*store, declaration, doir.core.components.semantics.Runtime.init)
+			|| !doir.core.evaluation.wrote!(doir.core.components.semantics.Runtime)(evaluation, declaration)) {
+			evaluation.refused = true;
+			return ValueRefStatus.failed;
+		}
+		return ValueRefStatus.done;
+	}
+	doir.core.evaluation.pending(evaluation, declaration, "the core resolves this value reference but does not yet know its value");
+	return ValueRefStatus.done;
+}
+
+private bool foldTypedCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration) {
+	final switch (doir.core.folding.fold(evaluation, declaration)) {
+		case doir.core.folding.Folding.folded: return true;
+		case doir.core.folding.Folding.failed: return false;
+		case doir.core.folding.Folding.notACall, doir.core.folding.Folding.pending:
+			if (doir.core.folding.isPerCall(evaluation, declaration)) return true;
+			if (doir.core.folding.isRuntimeCall(evaluation, declaration)) {
+				if (ecrs.context.setComponent(*evaluation.store, declaration, doir.core.components.semantics.Runtime.init) && doir.core.evaluation.wrote!(doir.core.components.semantics.Runtime)(evaluation, declaration)) return true;
+				evaluation.refused = true;
+				return false;
+			}
+			doir.core.evaluation.pending(evaluation, declaration, "the call is typed, but running it needs a comptime host or code generation");
+			return true;
+	}
 }
 
 // What a declaration means; false if that cannot be worked out, reported.
@@ -84,23 +161,7 @@ private bool evaluateDeclaration(ref doir.core.evaluation.Evaluation evaluation,
 		case doir.core.typing.Typed.notACall: break;
 	}
 	final switch (doir.core.typing.typeCall(evaluation, declaration, log)) {
-		case doir.core.typing.Typed.typed:
-			final switch (doir.core.folding.fold(evaluation, declaration)) {
-				case doir.core.folding.Folding.folded: return true;
-				case doir.core.folding.Folding.failed: return false;
-				case doir.core.folding.Folding.notACall, doir.core.folding.Folding.pending:
-					// A body's line is run per call (C-Inline).
-					if (doir.core.folding.isPerCall(evaluation, declaration)) return true;
-					// A program's line that runs as code is lowered for the host target (L-Entry, L-Lower).
-					if (doir.core.folding.isRuntimeCall(evaluation, declaration)) {
-						if (ecrs.context.setComponent(*evaluation.store, declaration, doir.core.components.semantics.Runtime.init) && doir.core.evaluation.wrote!(doir.core.components.semantics.Runtime)(evaluation, declaration)) return true;
-						evaluation.refused = true;
-						return false;
-					}
-					// Any other call that does not fold here is run by a comptime host (roadmap.md Phase 7d).
-					doir.core.evaluation.pending(evaluation, declaration, "the call is typed, but running it needs a comptime host or code generation");
-					return true;
-			}
+		case doir.core.typing.Typed.typed: return foldTypedCall(evaluation, declaration);
 		case doir.core.typing.Typed.failed: return false;
 		case doir.core.typing.Typed.perSpecialization:
 			if (!doir.core.folding.isPerCall(evaluation, declaration)) doir.core.evaluation.pending(evaluation, declaration, "this call is typed per specialization of its enclosing function");
@@ -109,6 +170,11 @@ private bool evaluateDeclaration(ref doir.core.evaluation.Evaluation evaluation,
 			doir.core.evaluation.pending(evaluation, declaration, "the core cannot type this call yet");
 			return true;
 		case doir.core.typing.Typed.notACall: break;
+	}
+	final switch (evaluateLookupValue(evaluation, declaration, log)) {
+		case ValueRefStatus.done: return true;
+		case ValueRefStatus.failed: return false;
+		case ValueRefStatus.notReference: break;
 	}
 	if (!decidedByResolution(evaluation, declaration)) doir.core.evaluation.pending(evaluation, declaration, "the core resolves this declaration but does not yet evaluate its value");
 	return true;

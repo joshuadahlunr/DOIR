@@ -73,7 +73,7 @@ enum builtinText = import("compiler.doir");
 enum builtinFile = "reference/compiler.doir";
 
 /// The rule tags whose every case a build decides, for `tests/conformance.py --profile full`; a reject case for any other tag that it passes is pending.
-static immutable string[30] decidedTags = ["O-Section", "O-Bits", "O-Fixup", "O-Reloc", "O-Artifact", "O-Format", "O-Bundle", "L-Scan", "L-Lower", "L-Tower", "L-Sema", "L-Bind", "L-Mono", "T-Value", "OS-Target", "T-Sig", "T-Optional", "T-Live", "T-Bridge", "T-Order", "T-Split", "T-Device", "IL-Steps", "I-Import", "I-Export", "I-ExportPath", "I-ExportNS", "R-Merge", "M-Freeze", "Q-Cycle"];
+static immutable string[37] decidedTags = ["O-Section", "O-Bits", "O-Fixup", "O-Reloc", "O-Artifact", "O-Format", "O-Bundle", "L-Scan", "L-Lower", "L-Tower", "L-Sema", "L-Bind", "L-Mono", "T-Value", "OS-Target", "T-Sig", "T-Optional", "T-Live", "T-Bridge", "T-Order", "T-Split", "T-Device", "TF-Overload", "I-Extern", "N-Kind", "OS-Sig", "OS-Comptime", "OS-Unsupported", "FP-Address", "IL-Steps", "I-Import", "I-Export", "I-ExportPath", "I-ExportNS", "R-Merge", "M-Freeze", "Q-Cycle"];
 
 /// The default backend a build with no target gets (`T-Value`): Mizu with the freestanding operating system and Mizu's portable binary, as `reference/backends.doir` pairs them, read as if it were `reference/default_backend.doir`.
 enum defaultBackendText = "// The default backend (T-Value): Mizu, freestanding, writing Mizu's portable binary.\n"
@@ -427,6 +427,8 @@ Outcome evaluate(ref Build build) {
 	if (fp.dynarray.size(build.tower.targets) > 1)
 		return evaluateMultiTarget(build);
 	build.targetStats = doir.multitarget.TargetStats(fp.dynarray.size(build.tower.targets), 0, 0);
+	if (build.tower.host < fp.dynarray.size(build.tower.levels))
+		syncTargetPointerBits(build, build.tower.levels[build.tower.host].root);
 	evaluateAndFreezeLowerLevels(build, subject, true);
 	evaluation.pendingAt = ecrs.registry.invalidEntity;
 	evaluation.targetSensitivity = doir.core.evaluation.TargetSensitivity.none;
@@ -1185,9 +1187,10 @@ private fp.string.String backendsPath(const Prelude prelude, const(char)[] path,
 // Evaluates, checks, freezes, and caches every level below `skipIndex` (lowest first).
 private void evaluateAndFreezeLowerLevels(ref Build build, size_t skipIndex, bool runChecks) {
 	auto evaluation = &build.semantics.evaluation;
-	auto levels = fp.dynarray.slice(evaluation.levels);
-	foreach_reverse (i, root; levels) {
+	immutable levelCount = fp.dynarray.size(evaluation.levels);
+	foreach_reverse (i; 0 .. levelCount) {
 		if (i == skipIndex) continue;
+		immutable root = evaluation.levels[i];
 		if (build.backendsFromCache && root == build.backendsRoot) continue;
 		if (build.standardFromCache && root == standardRoot(build)) {
 			if (!loadCachedStandard(build, i)) evaluation.refused = true;
@@ -1195,16 +1198,19 @@ private void evaluateAndFreezeLowerLevels(ref Build build, size_t skipIndex, boo
 		}
 		if (doir.core.evaluation.fileOf(*evaluation, root) is null) continue;
 		cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, false))(*evaluation, root);
+		if (root == build.backendsRoot && build.tower.host < fp.dynarray.size(build.tower.levels))
+			syncTargetPointerBits(build, build.tower.levels[build.tower.host].root);
 	}
-	levels = fp.dynarray.slice(evaluation.levels);
 	if (runChecks && !evaluation.refused && !reportedError(build))
 		if (!runChecksForEvaluated(build, false)) evaluation.refused = true;
-	foreach_reverse (i, root; levels) {
+	immutable freezeCount = fp.dynarray.size(evaluation.levels);
+	foreach_reverse (i; 0 .. freezeCount) {
 		if (i == skipIndex || doir.semantics.isFrozen(build.semantics, i)) continue;
+		immutable root = evaluation.levels[i];
 		if (!doir.semantics.freezeLevel(build.semantics, i)) evaluation.refused = true;
 		if (!build.backendsFromCache && root == build.backendsRoot && doir.module_cache.isEnabled(build.moduleCache) && fp.dynarray.size(build.tower.targets) <= 1 && !reportedError(build))
 			cast(void) doir.module_cache.saveBackendCache(build.moduleCache, *evaluation, build.emission, build.emit.core, root, fp.string.slice(build.backendsPathOwned), fp.string.slice(build.backendsTextOwned), build.builtinDefinesHash);
-		if (!build.standardFromCache && root == standardRoot(build) && doir.module_cache.isEnabled(build.moduleCache) && fp.dynarray.size(build.tower.targets) <= 1 && !reportedError(build))
+		if (!build.standardFromCache && root == standardRoot(build) && evaluation.targetPointerBits == 64 && doir.module_cache.isEnabled(build.moduleCache) && fp.dynarray.size(build.tower.targets) <= 1 && !reportedError(build))
 			cast(void) doir.module_cache.saveStandardCache(build.moduleCache, *evaluation, root, fp.string.slice(build.standardPath), fp.string.slice(build.standardText));
 	}
 }
@@ -1737,6 +1743,46 @@ private bool isTargetSpecificEntity(void* rawContext, ecrs.registry.EntityId ent
 	return reaches != 0 && reaches != allTargetsMaskOf(build.tower);
 }
 
+// Determines `machine.pointer_sized` width (32 or 64) for `targetRoot` and updates `evaluation.targetPointerBits` (`H-Target`).
+private void syncTargetPointerBits(ref Build build, ecrs.registry.EntityId targetRoot) {
+	auto evaluation = &build.semantics.evaluation;
+	auto store = evaluation.store;
+	if (targetRoot == ecrs.registry.invalidEntity || evaluation.strings is null) return;
+	immutable ptrEntity = findTargetDecl(*evaluation, targetRoot, "machine", "pointer_sized");
+	ulong bits = size_t.sizeof * 8;
+	if (ptrEntity != ecrs.registry.invalidEntity) {
+		immutable resolved = doir.core.types.through(*store, ptrEntity);
+		if (const def = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*store, resolved)) {
+			if (def.size == 32 || def.size == 64) bits = def.size;
+		} else if (const lookup = ecrs.context.findComponent!(doir.core.components.ast.LookupAlias)(*store, resolved)) {
+			const spelled = doir.core.strings.text(*evaluation.strings, lookup.name);
+			if (spelled == "u32" || spelled == "machine.u32") bits = 32;
+			else if (spelled == "u64" || spelled == "machine.u64") bits = 64;
+		}
+	}
+	if (evaluation.targetPointerBits != bits) {
+		evaluation.targetPointerBits = bits;
+		fp.dynarray.clear(evaluation.layouts);
+	}
+}
+
+private ecrs.registry.EntityId findTargetDecl(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId targetRoot, const(char)[] nsName, const(char)[] leafName) {
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, targetRoot);
+	if (block is null) return ecrs.registry.invalidEntity;
+	foreach (entry; fp.dynarray.slice(block.related)) {
+		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, entry);
+		if (named is null || doir.core.strings.text(*evaluation.strings, named.value) != nsName) continue;
+		const inner = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, entry);
+		if (inner is null) continue;
+		foreach (member; fp.dynarray.slice(inner.related)) {
+			const mName = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, member);
+			if (mName !is null && doir.core.strings.text(*evaluation.strings, mName.value) == leafName)
+				return member;
+		}
+	}
+	return ecrs.registry.invalidEntity;
+}
+
 // Filters every evaluation level's visibility mask (`R-Unqual`) so shared levels see only `targetIdx`'s backend branch (`T-Split`).
 private bool configureTargetVisibility(ref Build build, size_t targetIdx) {
 	auto evaluation = &build.semantics.evaluation;
@@ -1761,14 +1807,18 @@ private bool configureTargetVisibility(ref Build build, size_t targetIdx) {
 		}
 		if (!doir.core.evaluation.setBelow(*evaluation, evalIdx, mask)) return false;
 	}
+	const targets = fp.dynarray.slice(build.tower.targets);
+	if (targetIdx < targets.length)
+		syncTargetPointerBits(build, towerLevels[targets[targetIdx]].root);
 	return true;
 }
 
 // Evaluates and freezes every non-shared lower level (`popcount(reaches) <= 1`), routing target-level emission builtins into `build.targetEmissions[k]`.
 private void evaluateNonSharedLevels(ref Build build) {
 	auto evaluation = &build.semantics.evaluation;
-	auto evalLevels = fp.dynarray.slice(evaluation.levels);
-	foreach_reverse (evalIdx, root; evalLevels) {
+	immutable levelCount = fp.dynarray.size(evaluation.levels);
+	foreach_reverse (evalIdx; 0 .. levelCount) {
+		immutable root = evaluation.levels[evalIdx];
 		if (popcountMask(reachesOfRoot(build, root)) > 1) continue;
 		if (doir.core.evaluation.fileOf(*evaluation, root) is null) continue;
 		immutable isSubject = root == build.subject;
@@ -1784,7 +1834,8 @@ private void evaluateNonSharedLevels(ref Build build) {
 			if (targetEmission.bitOrder == doir.core.emission.BitOrder.undeclared)
 				targetEmission.bitOrder = build.emission.bitOrder;
 	}
-	foreach_reverse (evalIdx, root; evalLevels) {
+	foreach_reverse (evalIdx; 0 .. levelCount) {
+		immutable root = evaluation.levels[evalIdx];
 		if (root == build.subject || popcountMask(reachesOfRoot(build, root)) > 1 || doir.semantics.isFrozen(build.semantics, evalIdx))
 			continue;
 		if (!doir.semantics.freezeLevel(build.semantics, evalIdx)) evaluation.refused = true;
@@ -1794,8 +1845,9 @@ private void evaluateNonSharedLevels(ref Build build) {
 // Evaluates shared levels (`popcount(reaches) > 1`, lowest first) under the active target visibility and freezes shared lower levels.
 private void evaluateSharedLevels(ref Build build, bool runChecks) {
 	auto evaluation = &build.semantics.evaluation;
-	auto evalLevels = fp.dynarray.slice(evaluation.levels);
-	foreach_reverse (evalIdx, root; evalLevels) {
+	immutable levelCount = fp.dynarray.size(evaluation.levels);
+	foreach_reverse (evalIdx; 0 .. levelCount) {
+		immutable root = evaluation.levels[evalIdx];
 		if (popcountMask(reachesOfRoot(build, root)) <= 1) continue;
 		if (doir.core.evaluation.fileOf(*evaluation, root) is null) continue;
 		immutable isSubject = root == build.subject;
@@ -1808,7 +1860,8 @@ private void evaluateSharedLevels(ref Build build, bool runChecks) {
 	}
 	if (runChecks && !evaluation.refused && !reportedError(build))
 		if (!runChecksForEvaluated(build, false)) evaluation.refused = true;
-	foreach_reverse (evalIdx, root; evalLevels) {
+	foreach_reverse (evalIdx; 0 .. levelCount) {
+		immutable root = evaluation.levels[evalIdx];
 		if (root == build.subject || popcountMask(reachesOfRoot(build, root)) <= 1 || doir.semantics.isFrozen(build.semantics, evalIdx))
 			continue;
 		if (!doir.semantics.freezeLevel(build.semantics, evalIdx)) evaluation.refused = true;
@@ -2325,14 +2378,13 @@ version(unittest) {
 	assert(!doir.components.lowering.retiredFor(build.engine, target, target).get, "and nothing of the levels beneath");
 }
 
-@system unittest { // a std primitive the host gives no body leaves the build pending at its line; a program with no runtime line writes nothing (L-Lower)
+@system unittest { // an emulated std primitive (`I-Extern` -> `standard.emulated.doir`) builds and emits its specialized body; a program with no runtime line writes nothing (L-Lower)
 	{
 		Build build;
 		scope(exit) free(build);
-		assert(open(build, Prelude.init, "p.doir", "x : std.numbers.u64 = 5\ny : std.numbers.u64 = std.comptime_to_runtime(x)\nz : std.numbers.u64 = std.integer.max(y, y)\n"), "the build opens");
-		assert(evaluate(build) == Outcome.pending, "max is emulated, which lowering does not reach yet");
-		assert(build.semantics.evaluation.pendingAt == entry(build, 2), "pending at its line");
-		assert(artifactsOf(build).length == 0, "nothing is written");
+		assert(open(build, Prelude.init, "p.doir", "x : std.numbers.u64 = 5\ny : std.numbers.u64 = std.comptime_to_runtime(x)\nz : std.numbers.u64 = std.integer.max(y, y)\n_ : _ = std.halt()\n"), "the build opens");
+		assert(evaluate(build) == Outcome.built, "max lowers through standard.emulated.doir via I-Extern");
+		assert(artifactsOf(build).length == 1, "emits one Mizu artifact");
 	}
 	{
 		Build build;
@@ -2866,6 +2918,8 @@ version(unittest) {
 		~ "\t\t\t_ : _ = std.return(one)\n"
 		~ "\t\t}\n"
 		~ "\t}\n"
+		~ "\tos_path : compiler.byte_pointer = \"../reference/operating_system.doir\"\n"
+		~ "\t_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
 		~ "}\n"
 		~ "export targets : namespace = {\n"
 		~ "\texport flat : compiler.level = compiler.levels.make(abstract_target)\n"
@@ -2905,7 +2959,7 @@ version(unittest) {
 version(unittest) {
 	private enum x64FlatBackends = "x64_flat : namespace = {\n"
 		~ "\tarch_path : compiler.byte_pointer = \"../architectures/architecture.x86.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(arch_path)\n"
-		~ "\tabi_path : compiler.byte_pointer = \"../abis/abi.x86.sysv.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(abi_path)\n"
+		~ "\tabi_path : compiler.byte_pointer = \"../abis/abi.x86_64.sysv.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(abi_path)\n"
 		~ "\tos_path : compiler.byte_pointer = \"../os/os.freestanding.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
 		~ "\toutput_path : compiler.byte_pointer = \"x64_prog.bin\"\n"
 		~ "\tformat_path : compiler.byte_pointer = \"../formats/format.flat.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(format_path)\n"
@@ -3052,7 +3106,7 @@ version(unittest) {
 @system unittest { // Slice 8: format.hex.doir writes valid I32HEX records with 04 extended linear addressing, skips .bss, and ends with EOF
 	enum hexBackends = "x64_hex : namespace = {\n"
 		~ "\tarch_path : compiler.byte_pointer = \"../architectures/architecture.x86.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(arch_path)\n"
-		~ "\tabi_path : compiler.byte_pointer = \"../abis/abi.x86.sysv.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(abi_path)\n"
+		~ "\tabi_path : compiler.byte_pointer = \"../abis/abi.x86_64.sysv.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(abi_path)\n"
 		~ "\tos_path : compiler.byte_pointer = \"../os/os.freestanding.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
 		~ "\toutput_path : compiler.byte_pointer = \"image.hex\"\n"
 		~ "\tformat_path : compiler.byte_pointer = \"../formats/format.hex.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(format_path)\n"
@@ -3564,12 +3618,12 @@ version(unittest) {
 		}
 	}
 
-	// 2. Full-path native in-memory JIT via architectures/architecture.x86.doir + abis/abi.x86.sysv.doir + formats/format.jit.doir + jit_load_memory.
+	// 2. Full-path native in-memory JIT via architectures/architecture.x86.doir + abis/abi.x86_64.sysv.doir + formats/format.jit.doir + jit_load_memory.
 	version(Posix) version(X86_64) {
 		static if (fp.pointer.executableMemorySupported) {
 			enum jitBackends = "x64_jit : namespace = {\n"
 				~ "\tarch_path : compiler.byte_pointer = \"../architectures/architecture.x86.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(arch_path)\n"
-		~ "\tabi_path : compiler.byte_pointer = \"../abis/abi.x86.sysv.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(abi_path)\n"
+		~ "\tabi_path : compiler.byte_pointer = \"../abis/abi.x86_64.sysv.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(abi_path)\n"
 				~ "\tos_path : compiler.byte_pointer = \"../os/os.freestanding.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
 				~ "\tformat_path : compiler.byte_pointer = \"../formats/format.jit.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(format_path)\n"
 				~ "\texport host_api : namespace = {\n"

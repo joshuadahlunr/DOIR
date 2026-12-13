@@ -39,9 +39,11 @@ static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.limits;
+static import doir.core.positions;
 static import doir.core.profile;
 static import doir.core.semantics;
 static import doir.core.types;
+static import doir.core.typing;
 static import doir.effects;
 static import doir.query;
 static import ecrs.context;
@@ -128,6 +130,10 @@ bool attach(ref Semantics semantics, ref doir.query.QueryEngine engine, const(ec
 	semantics.evaluation.demandHook = &demandValue;
 	semantics.evaluation.createHook = &createOwned;
 	semantics.evaluation.hookContext = &semantics;
+	semantics.evaluation.overloadsHook = &readOverloadsAt;
+	semantics.evaluation.overloadsContext = &semantics;
+	semantics.evaluation.resolveOverloadHook = &resolveOverloadCallback;
+	semantics.evaluation.resolveOverloadContext = &semantics;
 	foreach (root; levels)
 		if (!doir.core.evaluation.addLevel(semantics.evaluation, root)) return false;
 	engine.semantics = &semantics;
@@ -337,7 +343,26 @@ size_t evictTargetDependent(ref Semantics semantics, const(ecrs.registry.EntityI
 		doir.query.evict!Evaluate(*semantics.engine, Evaluate.Key([item.declaration]));
 		++evicted;
 	}
+	evictOverloadsFor(*semantics.engine, evictedFlags);
 	return evicted;
+}
+
+private void evictOverloadsFor(ref doir.query.QueryEngine engine, const(ubyte)[] evictedFlags) {
+	immutable keyId = ecrs.registry.componentId!(doir.components.query.QueryKey!ResolveOverload)();
+	auto storage = keyId == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *engine.store, keyId);
+	if (storage is null) return;
+	fp.dynarray.DynamicArray!(ResolveOverload.Key) keys;
+	scope(exit) fp.dynarray.free(keys);
+	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
+		if (owner == ecrs.registry.invalidEntity) continue;
+		const key = ecrs.context.findComponent!(doir.components.query.QueryKey!ResolveOverload)(*engine.store, owner);
+		if (key is null) continue;
+		immutable callIdx = cast(size_t) key.key.call;
+		if (callIdx < evictedFlags.length && evictedFlags[callIdx] != 0)
+			cast(void) fp.dynarray.pushBack(keys, key.key);
+	}
+	foreach (key; fp.dynarray.slice(keys))
+		doir.query.evict!ResolveOverload(engine, key);
 }
 
 private bool belongsToAnyLevel(ref const Semantics semantics, ecrs.registry.EntityId entity, const(ecrs.registry.EntityId)[] levelRoots) {
@@ -432,6 +457,61 @@ struct Evaluate {
 		auto semantics = cast(Semantics*) engine.semantics;
 		assert(semantics !is null, "a semantic query with no semantics attached");
 		return evaluateOwned(*semantics, key.related[0]);
+	}
+}
+
+/// Value returned by `ResolveOverload`: the selected member function and status (`TF-Overload`).
+struct ResolvedOverload {
+	mixin ecrs.relation.Relates!"chosen"; /// Winning member function entity, or `invalidEntity`.
+	doir.core.evaluation.OverloadStatus status; /// Resolution status.
+}
+
+/// Resolves an overload-set call at `(call, position)` via positioned `OverloadsLog` / frozen `Overloads` (`TF-Overload`, `C-Order`).
+struct ResolveOverload {
+	/// Query key identifying the call, overload set, and lexical call-site position.
+	struct Key {
+		mixin ecrs.relation.Relates!("call", "set");
+		doir.core.positions.Position at; /// Lexical position of the call site.
+	}
+	alias Value = ResolvedOverload; /// The chosen member and status.
+
+	/// Runs overload resolution under the engine's attached `Semantics`.
+	///
+	/// Params:
+	///   engine = Query engine with semantics attached.
+	///   key = Call, overload set, and position key.
+	///
+	/// Returns: Selected member and status.
+	/// Examples:
+	/// ---
+	/// static import doir.core.positions;
+	/// static import doir.query;
+	/// static import ecrs.context;
+	/// auto store = ecrs.context.create();
+	/// scope(exit) ecrs.context.free(store);
+	/// auto engine = doir.query.create(store);
+	/// scope(exit) doir.query.free(engine);
+	/// Semantics semantics;
+	/// scope(exit) free(semantics);
+	/// assert(attach(semantics, engine, null));
+	/// immutable call = ecrs.context.addEntity(store), set = ecrs.context.addEntity(store);
+	/// assert(doir.query.query!ResolveOverload(engine, ResolveOverload.Key([call, set], doir.core.positions.end)) !is null);
+	/// ---
+	static ResolvedOverload compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
+		auto semantics = cast(Semantics*) engine.semantics;
+		assert(semantics !is null, "a semantic query with no semantics attached");
+		auto evaluation = &semantics.evaluation;
+		immutable savedHook = evaluation.resolveOverloadHook;
+		immutable reported = fp.dynarray.size(evaluation.diagnostics);
+		evaluation.resolveOverloadHook = null;
+		scope(exit) evaluation.resolveOverloadHook = savedHook;
+		immutable picked = doir.core.typing.selectOverload(*evaluation, key.call, key.set, key.at);
+		reportThrough(engine, *evaluation, reported);
+		if (evaluation.refused) {
+			evaluation.refused = false;
+			doir.query.fail(engine);
+		}
+		return ResolvedOverload([picked.chosen], picked.status);
 	}
 }
 
@@ -572,6 +652,37 @@ private bool readsTargetEntity(ref Semantics semantics, const(ecrs.registry.Enti
 		if (cached !is null && cached.value.targetDependent) return true;
 	}
 	return false;
+}
+
+// Reports diagnostics collected in `evaluation` since `from` onto the running query.
+private bool readOverloadsAt(void* rawContext, ecrs.registry.EntityId setEntity, doir.core.positions.Position at, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) outMembers) {
+	auto semantics = cast(Semantics*) rawContext;
+	auto engine = semantics.engine;
+	if (!doir.query.read(*engine, setEntity)) return false;
+	if (const frozen = ecrs.context.findComponent!(doir.core.components.effects.Overloads)(*engine.store, setEntity)) {
+		foreach (member; fp.dynarray.slice(frozen.related)) {
+			bool seen = false;
+			foreach (existing; fp.dynarray.slice(outMembers))
+				if (existing == member) { seen = true; break; }
+			if (!seen && !fp.dynarray.pushBack(outMembers, member)) {
+				semantics.evaluation.refused = true;
+				return false;
+			}
+		}
+		return true;
+	}
+	if (!doir.effects.entitiesAt!(doir.core.components.effects.OverloadsLog)(*engine, setEntity, at, outMembers)) {
+		semantics.evaluation.refused = true;
+		return false;
+	}
+	return true;
+}
+
+private doir.core.evaluation.OverloadSelection resolveOverloadCallback(void* rawContext, ecrs.registry.EntityId call, ecrs.registry.EntityId setEntity, doir.core.positions.Position at) {
+	auto semantics = cast(Semantics*) rawContext;
+	const resolved = doir.query.query!ResolveOverload(*semantics.engine, ResolveOverload.Key([call, setEntity], at));
+	if (resolved is null) return doir.core.evaluation.OverloadSelection.init;
+	return doir.core.evaluation.OverloadSelection(resolved.chosen, resolved.status);
 }
 
 // Moves the diagnostics the core reported since `from` to the running query (Q-Cycle, and every rule the core checks).

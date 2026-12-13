@@ -20,10 +20,12 @@ module doir.core.typing;
 static import diagnose;
 static import doir.core.components.ast;
 static import doir.core.components.semantics;
+static import doir.core.components.source;
 static import doir.core.components.types;
 static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.limits;
+static import doir.core.modifiers;
 static import doir.core.positions;
 static import doir.core.profile;
 static import doir.core.resolution;
@@ -597,8 +599,149 @@ private Typed typeConstruction(ref doir.core.evaluation.Evaluation evaluation, e
 	return Typed.failed;
 }
 
+private enum CandidateFit : ubyte { none, exact, generic, perSpecialization, pending }
+
+private bool hasDefaultValue(ref const ecrs.context.Context store, ecrs.registry.EntityId parameter) {
+	return ecrs.context.hasComponent!(doir.core.components.ast.ConstantVal)(store, parameter)
+		|| ecrs.context.hasComponent!(doir.core.components.ast.LookupValue)(store, parameter);
+}
+
+private bool isPackParameter(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId parameter) {
+	auto store = evaluation.store;
+	immutable pack = doir.core.resolution.builtinNamed(evaluation, "pack");
+	if (const written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter))
+		return pack != ecrs.registry.invalidEntity && through(*store, written.type) == pack;
+	if (const lookup = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, parameter))
+		return evaluation.strings !is null && doir.core.strings.text(*evaluation.strings, lookup.name) == "pack";
+	return false;
+}
+
+private bool namesAnyParameter(const(ecrs.registry.EntityId)[] parameters, ecrs.registry.EntityId writtenType) {
+	foreach (parameter; parameters)
+		if (parameter == writtenType) return true;
+	return false;
+}
+
+private CandidateFit matchOverloadCandidate(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId member, const(ecrs.registry.EntityId)[] passed) {
+	auto store = evaluation.store;
+	immutable functionType = typeOf(evaluation, member);
+	if (functionType == ecrs.registry.invalidEntity) return CandidateFit.pending;
+	doir.core.types.demand(evaluation, functionType);
+	if (doir.core.types.shapeOf(*store, functionType) != doir.core.types.Shape.function_) return CandidateFit.none;
+	auto parameters = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(*store, functionType).related);
+	if (parameters.length > maxParameters) return CandidateFit.pending;
+	ecrs.registry.EntityId[maxParameters] explicit;
+	size_t count = 0;
+	foreach (parameter; parameters) {
+		doir.core.types.demand(evaluation, parameter);
+		if (!deduced(evaluation, parameter)) explicit[count++] = parameter;
+	}
+	immutable hasPack = count > 0 && isPackParameter(evaluation, explicit[count - 1]);
+	immutable fixedCount = hasPack ? count - 1 : count;
+	if (!hasPack && passed.length > fixedCount) return CandidateFit.none;
+	foreach (i; passed.length .. fixedCount)
+		if (!hasDefaultValue(*store, explicit[i])) return CandidateFit.none;
+	Bindings bindings;
+	immutable typeBuiltin = doir.core.resolution.builtinNamed(evaluation, "type");
+	bool isExact = !hasPack;
+	foreach (i; 0 .. fixedCount) {
+		if (i >= passed.length) continue;
+		immutable parameter = explicit[i], argument = passed[i];
+		const written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
+		if (written is null) return CandidateFit.pending;
+		if (namesAnyParameter(parameters, written.type)) isExact = false;
+		if (through(*store, written.type) == typeBuiltin && !bind(bindings, parameter, through(*store, argument)))
+			return CandidateFit.pending;
+		immutable actual = typeOf(evaluation, argument);
+		if (actual == ecrs.registry.invalidEntity) return CandidateFit.pending;
+		if (generic(evaluation, actual)) return CandidateFit.perSpecialization;
+		immutable expected = substitute(evaluation, parameters, bindings, written.type);
+		if (expected == ecrs.registry.invalidEntity) {
+			if (!namesAnyParameter(parameters, written.type) || !bind(bindings, written.type, actual))
+				return CandidateFit.none;
+			continue;
+		}
+		if (!doir.core.types.equivalent(evaluation, expected, actual)) return CandidateFit.none;
+	}
+	return isExact ? CandidateFit.exact : CandidateFit.generic;
+}
+
+private void reportOverloadTie(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, const(ecrs.registry.EntityId)[] winners, bool exactTier) {
+	doir.core.diagnostics.Related[8] related;
+	size_t count = 0;
+	foreach (member; winners)
+		if (count < related.length) related[count++] = doir.core.diagnostics.Related([member], "viable member declared here");
+	const message = exactTier
+		? "TF-Overload: ambiguous call to overload set: multiple exact members match these arguments"
+		: "TF-Overload: ambiguous call to overload set: multiple generic members match these arguments";
+	cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, message, "add a more specific exact overload or call one of the members directly", related[0 .. count]);
+}
+
+/// Selects the unique winning member of overload set `setEntity` for `call` at lexical position `at` (`TF-Overload`).
+/// Reports `TF-Overload` when zero members match or when multiple members tie in the winning tier.
+///
+/// Params:
+///   evaluation = Core evaluation owning the store and diagnostics.
+///   call = Call declaration targeting the overload set.
+///   setEntity = Overload set entity.
+///   at = Lexical position of `call`.
+///
+/// Returns: Selected member function entity and resolution status.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import doir.core.positions;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(selectOverload(evaluation, ecrs.context.addEntity(store), ecrs.context.addEntity(store), doir.core.positions.end).status == doir.core.evaluation.OverloadStatus.failed);
+/// ---
+doir.core.evaluation.OverloadSelection selectOverload(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId setEntity, doir.core.positions.Position at) {
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) members;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) exact;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) genericMatches;
+	scope(exit) {
+		fp.dynarray.free(members);
+		fp.dynarray.free(exact);
+		fp.dynarray.free(genericMatches);
+	}
+	if (!doir.core.modifiers.overloadsAt(evaluation, setEntity, at, members))
+		return doir.core.evaluation.OverloadSelection.init;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*evaluation.store, call);
+	const passed = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	foreach (member; fp.dynarray.slice(members)) {
+		final switch (matchOverloadCandidate(evaluation, member, passed)) {
+			case CandidateFit.none: break;
+			case CandidateFit.perSpecialization: return doir.core.evaluation.OverloadSelection(ecrs.registry.invalidEntity, doir.core.evaluation.OverloadStatus.perSpecialization);
+			case CandidateFit.pending: return doir.core.evaluation.OverloadSelection(ecrs.registry.invalidEntity, doir.core.evaluation.OverloadStatus.pending);
+			case CandidateFit.exact:
+				if (!fp.dynarray.pushBack(exact, member)) { evaluation.refused = true; return doir.core.evaluation.OverloadSelection.init; }
+				break;
+			case CandidateFit.generic:
+				if (!fp.dynarray.pushBack(genericMatches, member)) { evaluation.refused = true; return doir.core.evaluation.OverloadSelection.init; }
+				break;
+		}
+	}
+	if (fp.dynarray.size(exact) == 1)
+		return doir.core.evaluation.OverloadSelection(exact[0], doir.core.evaluation.OverloadStatus.resolved);
+	if (fp.dynarray.size(exact) > 1) {
+		reportOverloadTie(evaluation, call, fp.dynarray.slice(exact), true);
+		return doir.core.evaluation.OverloadSelection.init;
+	}
+	if (fp.dynarray.size(genericMatches) == 1)
+		return doir.core.evaluation.OverloadSelection(genericMatches[0], doir.core.evaluation.OverloadStatus.resolved);
+	if (fp.dynarray.size(genericMatches) > 1) {
+		reportOverloadTie(evaluation, call, fp.dynarray.slice(genericMatches), false);
+		return doir.core.evaluation.OverloadSelection.init;
+	}
+	cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "TF-Overload: no member of this overload set matches the call's arguments", "add a matching member to the overload set above this call");
+	return doir.core.evaluation.OverloadSelection.init;
+}
+
 /// Types the call `declaration` holds, its callee and arguments already resolved: a function call's arguments against its parameters and its result against the destination, deducing what is deduced, or an aggregate's construction against its fields.
-/// A `_` destination is given the call's type.
+/// A `_` destination is given the call's type; an overload-set callee resolves its winning member at the call's lexical position (`TF-Overload`).
 /// Returns `Typed.notACall` for a declaration that calls nothing, `Typed.pending` for what the core does not type yet, such as a pack or a callee that is neither a function nor an aggregate, and `Typed.failed` for a call that does not agree, reported, and on a refused allocation, which sets `evaluation.refused`.
 ///
 /// Params:
@@ -622,9 +765,29 @@ Typed typeCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Ent
 	auto call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, declaration);
 	if (call is null) return Typed.notACall;
 	if (evaluation.strings is null) return Typed.pending;
-	immutable callee = through(*store, call.callee);
+	ecrs.registry.EntityId callee = through(*store, call.callee);
 	if (!doir.core.evaluation.read(evaluation, log, callee)) return Typed.failed;
 	doir.core.types.demand(evaluation, callee);
+	callee = through(*store, callee);
+	if (doir.core.modifiers.isOverloadSet(*store, callee)) {
+		const pos = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*store, declaration);
+		immutable at = pos is null ? doir.core.positions.end : pos.at;
+		immutable picked = evaluation.resolveOverloadHook !is null
+			? evaluation.resolveOverloadHook(evaluation.resolveOverloadContext, declaration, callee, at)
+			: selectOverload(evaluation, declaration, callee, at);
+		final switch (picked.status) {
+			case doir.core.evaluation.OverloadStatus.failed: return Typed.failed;
+			case doir.core.evaluation.OverloadStatus.perSpecialization: return Typed.perSpecialization;
+			case doir.core.evaluation.OverloadStatus.pending: return Typed.pending;
+			case doir.core.evaluation.OverloadStatus.resolved: break;
+		}
+		if (!ecrs.context.setComponent!(doir.core.components.ast.Call)(*store, declaration, doir.core.components.ast.Call([picked.chosen]))
+			|| !doir.core.evaluation.read(evaluation, log, picked.chosen)) {
+			evaluation.refused = true;
+			return Typed.failed;
+		}
+		callee = picked.chosen;
+	}
 	if (doir.core.types.shapeOf(*store, callee) == doir.core.types.Shape.aggregate) return typeConstruction(evaluation, declaration, callee);
 	immutable functionType = typeOf(evaluation, callee);
 	if (functionType == ecrs.registry.invalidEntity) return Typed.pending;

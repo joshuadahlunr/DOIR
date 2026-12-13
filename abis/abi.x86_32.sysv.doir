@@ -1,0 +1,284 @@
+// System V i386 (cdecl) 32-bit x86 calling convention (`roadmap.md` Phase 15, `T-Sig`, `REG-Phys`, `T-Optional`, `I-Extern`).
+// Pairs with `architectures/architecture.x86.doir`, an operating system (`os.linux.doir` or `os.freestanding.doir`), and an executable format (`format.elf.doir`, `format.flat.doir`, or `format.hex.doir`).
+// Sets `machine.x86_bits = 32`, `pointer_sized = u32`, and `pointer_difference = i32`, omits `u64`/`i64`/`f64` and XMM registers, and leaves every optional `std` operation bodyless so `std/standard.emulated.doir` (including software IEEE 754 `f32`) executes on real 32-bit x86 hardware.
+
+// 32-bit x86 pointer-width types and System V i386 register classes merged into `machine` (`R-Merge`, `REG-Phys`).
+// `esp` and `ebp` are frame registers, `eax` and `edx` are reserved spill scratch registers, and all arguments pass on the stack (`cdecl`).
+export machine : namespace = {
+	x86_bits : compiler.pointer_sized = 32
+	pointer_sized : alias = u32
+	pointer_difference : alias = i32
+
+	_ : compiler.assembler.register = compiler.assembler.caller_saved_registers(ecx, ecx)
+	_ : compiler.assembler.register = compiler.assembler.callee_saved_registers(ebx, ebx)
+	_ : compiler.assembler.register = compiler.assembler.callee_saved_registers(esi, edi)
+	_ : compiler.assembler.register = compiler.assembler.scratch_registers(eax, eax)
+	_ : compiler.assembler.register = compiler.assembler.scratch_registers(edx, edx)
+
+	// Closes the register classes (`REG-Phys`).
+	_ : compiler.assembler.register = compiler.assembler.begin_register_allocation()
+}
+
+// System V i386 (cdecl) calling-convention, frame, spill, and stack-argument hooks merged into `compiler_impl` (`R-Merge`, `T-Sig`).
+export compiler_impl : namespace = {
+	frame_t : type = (function: compiler.entity)
+	_ : type = compiler.never_comptime(frame_t)
+
+	// Computes the signed `ebp`-relative displacement of local frame offset `offset` (`-(4*C + frame) + offset`).
+	frame_disp_t : type = (dummy: compiler.entity, offset: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(frame_disp_t)
+	frame_disp : frame_disp_t = {
+		four : compiler.pointer_sized = 4
+		frame : compiler.pointer_sized = compiler.assembler.frame_size(dummy)
+		saved : compiler.pointer_sized = compiler.assembler.callee_saved_count(dummy)
+		saved_bytes : compiler.pointer_sized = std.integer.multiply(saved, four)
+		base : compiler.pointer_sized = std.integer.add(saved_bytes, frame)
+		disp : compiler.pointer_sized = std.integer.subtract(offset, base)
+		_ : _ = std.return(disp)
+	}
+
+	callee_loop_t : type = (function: compiler.entity, i: compiler.pointer_sized, count: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(callee_loop_t)
+
+	// Pushes used 32-bit callee-saved registers in ascending index order.
+	push_callee_saved : callee_loop_t = {
+		more : machine.u1 = std.integer.is_less(i, count)
+		step : block = {
+			reg : compiler.assembler.register = compiler.assembler.callee_saved_at(function, i)
+			_ : compiler.pointer_sized = x64.push_r(reg)
+			one : compiler.pointer_sized = 1
+			next : compiler.pointer_sized = std.integer.add(i, one)
+			_ : void = push_callee_saved(function, next, count)
+		}
+		done : block = {}
+		_ : void = std.if(more, step, done)
+	}
+
+	// Pops used 32-bit callee-saved registers in reverse order via post-order recursion.
+	pop_callee_saved : callee_loop_t = {
+		more : machine.u1 = std.integer.is_less(i, count)
+		step : block = {
+			one : compiler.pointer_sized = 1
+			next : compiler.pointer_sized = std.integer.add(i, one)
+			_ : void = pop_callee_saved(function, next, count)
+			reg : compiler.assembler.register = compiler.assembler.callee_saved_at(function, i)
+			_ : compiler.pointer_sized = x64.pop_r(reg)
+		}
+		done : block = {}
+		_ : void = std.if(more, step, done)
+	}
+
+	// Sets up an `ebp`-anchored, 16-byte-aligned System V i386 stack frame.
+	prologue : frame_t = {
+		zero : compiler.pointer_sized = 0
+		_ : compiler.pointer_sized = x64.push_r(machine.ebp)
+		_ : compiler.pointer_sized = x64.mov_rr(machine.ebp, machine.esp)
+		count : compiler.pointer_sized = compiler.assembler.callee_saved_count(function)
+		_ : void = push_callee_saved(function, zero, count)
+		frame : compiler.pointer_sized = compiler.assembler.frame_size(function)
+		_ : compiler.pointer_sized = x64.sub_rsp(frame)
+		// Align `esp` down to a 16-byte boundary (`and esp, -16`: `83 E4 F0`).
+		a0 : compiler.pointer_sized = 0x83
+		a1 : compiler.pointer_sized = 0xE4
+		a2 : compiler.pointer_sized = 0xF0
+		_ : compiler.pointer_sized = x64.emit_byte(a0)
+		_ : compiler.pointer_sized = x64.emit_byte(a1)
+		_ : compiler.pointer_sized = x64.emit_byte(a2)
+	}
+
+	// Tears down the `ebp`-anchored frame, restores callee-saved registers, and returns.
+	epilogue : frame_t = {
+		zero : compiler.pointer_sized = 0
+		four : compiler.pointer_sized = 4
+		count : compiler.pointer_sized = compiler.assembler.callee_saved_count(function)
+		saved_bytes : compiler.pointer_sized = std.integer.multiply(count, four)
+		neg_saved : compiler.pointer_sized = std.integer.subtract(zero, saved_bytes)
+		_ : compiler.pointer_sized = x64.lea_mem(machine.esp, machine.ebp, neg_saved)
+		_ : void = pop_callee_saved(function, zero, count)
+		_ : compiler.pointer_sized = x64.pop_r(machine.ebp)
+		ret_op : compiler.pointer_sized = 0xC3
+		_ : compiler.pointer_sized = x64.emit_byte(ret_op)
+	}
+
+	// Moves a spilled 32-bit scalar between `[ebp - (4*C + frame) + offset]` and scratch register `reg` (`REG-Phys`).
+	spill_t : type = (T: type, reg: compiler.assembler.register, offset: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(spill_t)
+
+	load_spill : spill_t = {
+		dummy : compiler.entity = std.meta.entity_of(T)
+		disp : compiler.pointer_sized = frame_disp(dummy, offset)
+		_ : compiler.pointer_sized = x64.load64(reg, machine.ebp, disp)
+	}
+
+	store_spill : spill_t = {
+		dummy : compiler.entity = std.meta.entity_of(T)
+		disp : compiler.pointer_sized = frame_disp(dummy, offset)
+		_ : compiler.pointer_sized = x64.store64(machine.ebp, disp, reg)
+	}
+
+	// Loads an incoming cdecl stack argument `index` from `[ebp + 8 + 4*index]` (`T-Sig`).
+	load_stack_argument : spill_t = {
+		eight : compiler.pointer_sized = 8
+		four : compiler.pointer_sized = 4
+		scaled : compiler.pointer_sized = std.integer.multiply(offset, four)
+		disp : compiler.pointer_sized = std.integer.add(eight, scaled)
+		_ : compiler.pointer_sized = x64.load64(reg, machine.ebp, disp)
+	}
+
+	// Pushes all cdecl arguments in reverse order (`count-1` down to `i`) via post-order recursion.
+	push_cdecl_args_t : type = (call: compiler.entity, i: compiler.pointer_sized, count: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(push_cdecl_args_t)
+	push_cdecl_args : push_cdecl_args_t = {
+		one : compiler.pointer_sized = 1
+		more : machine.u1 = std.integer.is_less(i, count)
+		step : block = {
+			next_i : compiler.pointer_sized = std.integer.add(i, one)
+			_ : void = push_cdecl_args(call, next_i, count)
+			arg : compiler.entity = compiler.argument(call, i)
+			reg : compiler.assembler.register = compiler.assembler.register_for(compiler.entity, arg)
+			_ : compiler.pointer_sized = x64.push_r(reg)
+		}
+		done : block = {}
+		_ : void = std.if(more, step, done)
+	}
+
+	// Required by `reference/abi.doir` (`T-Sig`); `call` pushes all cdecl arguments onto the stack.
+	pass_arguments_t : type = (call: compiler.entity, i: machine.pointer_sized)
+	_ : type = compiler.never_comptime(pass_arguments_t)
+	pass_arguments : pass_arguments_t = {
+		count : compiler.pointer_sized = compiler.argument_count(call)
+		idx : compiler.pointer_sized = std.numbers.widen(i)
+		_ : void = push_cdecl_args(call, idx, count)
+	}
+
+	// Emits a System V i386 (cdecl) call with 16-byte stack alignment, right-to-left stack arguments, PC-relative call, caller cleanup, and `eax` result capture.
+	transfer_t : type = (function: compiler.entity, call: compiler.entity)
+	_ : type = compiler.never_comptime(transfer_t)
+	call : transfer_t = {
+		zero : compiler.pointer_sized = 0
+		four : compiler.pointer_sized = 4
+		fifteen : compiler.pointer_sized = 15
+		sixteen : compiler.pointer_sized = 16
+		%32 : compiler.pointer_sized = 32
+		count : compiler.pointer_sized = compiler.argument_count(call)
+		arg_bytes : compiler.pointer_sized = std.integer.multiply(count, four)
+		rem : compiler.pointer_sized = std.bitwise_and(arg_bytes, fifteen)
+		raw_pad : compiler.pointer_sized = std.integer.subtract(sixteen, rem)
+		pad_bytes : compiler.pointer_sized = std.bitwise_and(raw_pad, fifteen)
+		clean_bytes : compiler.pointer_sized = std.integer.add(arg_bytes, pad_bytes)
+		_ : compiler.pointer_sized = x64.sub_rsp(pad_bytes)
+		_ : void = push_cdecl_args(call, zero, count)
+		op_e8 : compiler.pointer_sized = 0xE8
+		neg4 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFFC
+		_ : compiler.pointer_sized = x64.emit_byte(op_e8)
+		pos : compiler.pointer_sized = compiler.position(object.code)
+		_ : compiler.pointer_sized = x64.emit_u32(zero)
+		_ : compiler.pointer_sized = compiler.relocate(object.code, pos, function, compiler.relocations.pc_relative_32, neg4)
+		_ : compiler.pointer_sized = x64.add_rsp(clean_bytes)
+		out : compiler.assembler.register = compiler.assembler.return_register(compiler.pointer_sized)
+		_ : compiler.pointer_sized = x64.mov_rr(out, machine.eax)
+		ret_type : compiler.entity = std.meta.type_of(call)
+		ret_bits : compiler.pointer_sized = std.meta.types.size_bits(ret_type)
+		ret_signed : machine.u1 = std.meta.numbers.is_signed(ret_type)
+		has_bits : machine.u1 = std.integer.is_greater(ret_bits, zero)
+		narrow : machine.u1 = std.integer.is_less(ret_bits, %32)
+		do_norm : machine.u1 = std.logical_and(has_bits, narrow)
+		norm_blk : block = {
+			_ : compiler.pointer_sized = x64.normalize_int(out, ret_bits, ret_signed)
+		}
+		no_norm : block = {}
+		_ : void = std.if(do_norm, norm_blk, no_norm)
+	}
+
+	// Moves `value` into `eax` and runs `epilogue` (`WF-Term`).
+	emit_return_t : type = (T: deduced type, value: T, function: compiler.entity)
+	_ : type = compiler.never_comptime(emit_return_t)
+	emit_return : emit_return_t = {
+		from : compiler.assembler.register = compiler.assembler.register_for(T, value)
+		_ : compiler.pointer_sized = x64.mov_rr(machine.eax, from)
+		_ : void = epilogue(function)
+	}
+
+	// Emits `function` as a callable entry point for cross-target bridges (`T-Bridge`).
+	export_entry : frame_t = {
+		_ : void = prologue(function)
+	}
+	bridges : namespace = {}
+}
+
+// Bodyless prototypes for optional `std` operations (`I-Extern`): every one resolves in software from `std/standard.emulated.doir` while keeping `L-Mono` resolution for operating systems and encoders pasted beside this ABI.
+export std : namespace = {
+	would_overflow : namespace = {
+		add : (T: deduced type, a: T, b: T) -> machine.u1
+		subtract : (T: deduced type, a: T, b: T) -> machine.u1
+		multiply : (T: deduced type, a: T, b: T) -> machine.u1
+		divide : (T: deduced type, a: T, b: T) -> machine.u1
+		remainder : (T: deduced type, a: T, b: T) -> machine.u1
+		shift_left : (T: deduced type, a: T, b: T) -> machine.u1
+		negate : (T: deduced type, v: T) -> machine.u1
+		truncate : (Tout: deduced type, Tin: deduced type, v: Tin) -> machine.u1
+	}
+
+	if : (condition: machine.u1, then: block, else: block) -> _
+	while : (condition: block, body: block) -> _
+	for : (init: block, condition: block, step: block, body: block) -> _
+	loop_size : (Tptr: deduced type, result: Tptr) -> machine.pointer_sized
+	free_loop_result : (Tptr: deduced type, result: Tptr) -> void
+
+	pointers : namespace = {
+		element_pointer : (Tptr: deduced type, pointer: Tptr, index: machine.pointer_sized) -> Tptr
+		difference : (Tptr: deduced type, a: Tptr, b: Tptr) -> machine.pointer_difference
+		is_null : (Tptr: deduced type, pointer: Tptr) -> machine.u1
+	}
+
+	integer : namespace = {
+		is_equal : (T: deduced type, a: T, b: T) -> machine.u1
+		is_not_equal : (T: deduced type, a: T, b: T) -> machine.u1
+		is_less_equal : (T: deduced type, a: T, b: T) -> machine.u1
+		is_greater : (T: deduced type, a: T, b: T) -> machine.u1
+		is_greater_equal : (T: deduced type, a: T, b: T) -> machine.u1
+		subtract : (T: deduced type, a: T, b: T) -> T
+		multiply : (T: deduced type, a: T, b: T) -> T
+		divide : (T: deduced type, a: T, b: T) -> T
+		remainder : (T: deduced type, a: T, b: T) -> T
+		negate : (T: deduced type, v: T) -> T
+		max : (T: deduced type, a: T, b: T) -> T
+		min : (T: deduced type, a: T, b: T) -> T
+		is_negative : (T: deduced type, v: T) -> machine.u1
+		is_positive : (T: deduced type, v: T) -> machine.u1
+	}
+
+	float : namespace = {
+		is_equal : (T: deduced type, a: T, b: T) -> machine.u1
+		is_not_equal : (T: deduced type, a: T, b: T) -> machine.u1
+		is_less : (T: deduced type, a: T, b: T) -> machine.u1
+		is_less_equal : (T: deduced type, a: T, b: T) -> machine.u1
+		is_greater : (T: deduced type, a: T, b: T) -> machine.u1
+		is_greater_equal : (T: deduced type, a: T, b: T) -> machine.u1
+		add : (T: deduced type, a: T, b: T) -> T
+		subtract : (T: deduced type, a: T, b: T) -> T
+		multiply : (T: deduced type, a: T, b: T) -> T
+		divide : (T: deduced type, a: T, b: T) -> T
+		remainder : (T: deduced type, a: T, b: T) -> T
+		negate : (T: deduced type, v: T) -> T
+		max : (T: deduced type, a: T, b: T) -> T
+		min : (T: deduced type, a: T, b: T) -> T
+		is_negative : (T: deduced type, v: T) -> machine.u1
+		is_positive : (T: deduced type, v: T) -> machine.u1
+	}
+
+	numbers : namespace = {
+		float_convert : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout
+	}
+	square_root : (T: deduced type, v: T) -> T
+
+	shift_left : (T: deduced type, a: T, b: T) -> T
+	shift_right : (T: deduced type, a: T, b: T) -> T
+	bitwise_xor : (T: deduced type, a: T, b: T) -> T
+	bitwise_or : (T: deduced type, a: T, b: T) -> T
+	logical_not : (v: machine.u1) -> machine.u1
+	logical_and : (a: machine.u1, b: machine.u1) -> machine.u1
+	logical_or : (a: machine.u1, b: machine.u1) -> machine.u1
+	is_infinite : (T: deduced type, v: T) -> machine.u1
+	is_not_a_number : (T: deduced type, v: T) -> machine.u1
+}

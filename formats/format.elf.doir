@@ -1,7 +1,7 @@
-// The ELF64 executable format (`roadmap.md` Phase 9, rules O-Format, O-Section).
-// It emits a 64-bit ELF executable for the target's byte order, `elf_machine`, `elf_osabi`, `elf_interpreter`, and `elf_reloc_glob_dat`, defined beside the paste in the backends file.
-// When the object imports symbols from dynamic libraries, it emits `PT_PHDR`, `PT_INTERP`, `.hash`, `.dynsym`, `.dynstr`, `.rela.dyn`, `.plt`, `.dynamic`, and `.got`, using `compiler_impl.emit_import_stub` for machine-neutral PLT stubs.
-// When the object has no dynamic imports, it emits a freestanding ELF64 executable with no `PT_INTERP` and no `PT_DYNAMIC`.
+// The parameterized ELF32/ELF64 executable format (`roadmap.md` Phases 9 & 15, rules O-Format, O-Section).
+// Emits a 64-bit (`ELFCLASS64`, `.rela.dyn`) or 32-bit (`ELFCLASS32`, `.rel.dyn`) ELF executable selected from `machine.pointer_sized`'s bit width, for the target's byte order, `elf_machine`, `elf_osabi`, `elf_interpreter`, and `elf_reloc_glob_dat`, defined beside the paste in the backends file.
+// When the object imports symbols from dynamic libraries, it emits `PT_PHDR`, `PT_INTERP`, `.hash`, `.dynsym`, `.dynstr`, `.rela.dyn`/`.rel.dyn`, `.plt`, `.dynamic`, and `.got`, using `compiler_impl.emit_import_stub` for machine-neutral PLT stubs.
+// When the object has no dynamic imports, it emits a freestanding ELF executable with no `PT_INTERP` and no `PT_DYNAMIC`.
 // It writes the executable image to `output_path`, which the backends file defines beside the paste (`O-Artifact`).
 
 export object : namespace = {
@@ -399,21 +399,54 @@ elf_writer : namespace = {
 		_ : _ = std.return(out)
 	}
 
-	// Emits a 64-byte `Elf64_Ehdr` with placeholder zero `e_shoff`, `e_shnum`, and `e_shstrndx`.
-	emit_ehdr : (file: compiler.section, entry_vaddr: compiler.pointer_sized, phnum: compiler.pointer_sized) -> void = {
+	// Chooses between two words by boolean flag.
+	pick_word : (flag: machine.u1, when_true: compiler.pointer_sized, when_false: compiler.pointer_sized) -> compiler.pointer_sized = {
+		t_blk : block = { _ : _ = std.block_result(when_true) ; }
+		f_blk : block = { _ : _ = std.block_result(when_false) ; }
+		chosen : compiler.pointer_sized = std.if(flag, t_blk, f_blk)
+		_ : _ = std.return(chosen)
+	}
+
+	// Emits a 64-bit or 32-bit ELF word according to `is_64` in the target's `machine.byte_order`.
+	emit_word : (sec: compiler.section, is_64: machine.u1, value: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		w64 : block = {
+			_ : void = emit_u64(sec, value)
+			_ : _ = std.block_result(nothing)
+		}
+		w32 : block = {
+			_ : void = emit_u32(sec, value)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(is_64, w64, w32)
+		_ : _ = std.return(nothing)
+	}
+
+	// Emits a 64-byte `Elf64_Ehdr` or 52-byte `Elf32_Ehdr` with placeholder zero `e_shoff`, `e_shnum`, and `e_shstrndx`.
+	emit_ehdr : (file: compiler.section, is_64: machine.u1, entry_vaddr: compiler.pointer_sized, phnum: compiler.pointer_sized) -> void = {
 		zero : compiler.pointer_sized = 0
 		one : compiler.pointer_sized = 1
 		two : compiler.pointer_sized = 2
+		%32 : compiler.pointer_sized = 32
+		%40 : compiler.pointer_sized = 40
+		%52 : compiler.pointer_sized = 52
 		%56 : compiler.pointer_sized = 56
 		%64 : compiler.pointer_sized = 64
 		b_mag0 : compiler.byte = 0x7F
 		b_mag1 : compiler.byte = 0x45
 		b_mag2 : compiler.byte = 0x4C
 		b_mag3 : compiler.byte = 0x46
-		b_class64 : compiler.byte = 2
 		b_ver1 : compiler.byte = 1
-		b_zero : compiler.byte = 0
 		nothing : void = void()
+		cls64 : block = {
+			v : compiler.byte = 2
+			_ : _ = std.block_result(v)
+		}
+		cls32 : block = {
+			v : compiler.byte = 1
+			_ : _ = std.block_result(v)
+		}
+		b_class : compiler.byte = std.if(is_64, cls64, cls32)
 		is_be : machine.u1 = std.integer.is_not_equal(machine.byte_order, zero)
 		be_data : block = {
 			v : compiler.byte = 2
@@ -425,11 +458,14 @@ elf_writer : namespace = {
 		}
 		b_data : compiler.byte = std.if(is_be, be_data, le_data)
 		b_osabi : compiler.byte = std.numbers.truncate(elf_osabi)
+		ehdr_sz : compiler.pointer_sized = pick_word(is_64, %64, %52)
+		phdr_sz : compiler.pointer_sized = pick_word(is_64, %56, %32)
+		shdr_sz : compiler.pointer_sized = pick_word(is_64, %64, %40)
 		_ : compiler.byte = compiler.emit(file, b_mag0)
 		_ : compiler.byte = compiler.emit(file, b_mag1)
 		_ : compiler.byte = compiler.emit(file, b_mag2)
 		_ : compiler.byte = compiler.emit(file, b_mag3)
-		_ : compiler.byte = compiler.emit(file, b_class64)
+		_ : compiler.byte = compiler.emit(file, b_class)
 		_ : compiler.byte = compiler.emit(file, b_data)
 		_ : compiler.byte = compiler.emit(file, b_ver1)
 		_ : compiler.byte = compiler.emit(file, b_osabi)
@@ -439,75 +475,103 @@ elf_writer : namespace = {
 		_ : void = emit_u16(file, two)
 		_ : void = emit_u16(file, elf_machine)
 		_ : void = emit_u32(file, one)
-		_ : void = emit_u64(file, entry_vaddr)
-		_ : void = emit_u64(file, %64)
-		_ : void = emit_u64(file, zero)
+		_ : void = emit_word(file, is_64, entry_vaddr)
+		_ : void = emit_word(file, is_64, ehdr_sz)
+		_ : void = emit_word(file, is_64, zero)
 		_ : void = emit_u32(file, zero)
-		_ : void = emit_u16(file, %64)
-		_ : void = emit_u16(file, %56)
+		_ : void = emit_u16(file, ehdr_sz)
+		_ : void = emit_u16(file, phdr_sz)
 		_ : void = emit_u16(file, phnum)
-		_ : void = emit_u16(file, %64)
+		_ : void = emit_u16(file, shdr_sz)
 		_ : void = emit_u16(file, zero)
 		_ : void = emit_u16(file, zero)
 		_ : _ = std.return(nothing)
 	}
 
-	// Emits one 56-byte `Elf64_Phdr` entry.
-	emit_phdr : (file: compiler.section, p_type: compiler.pointer_sized, p_flags: compiler.pointer_sized, p_offset: compiler.pointer_sized, p_vaddr: compiler.pointer_sized, p_filesz: compiler.pointer_sized, p_memsz: compiler.pointer_sized, p_align: compiler.pointer_sized) -> void = {
+	// Emits one 56-byte `Elf64_Phdr` or 32-byte `Elf32_Phdr` entry (`p_flags` sits after `p_type` in ELF64 and after `p_memsz` in ELF32).
+	emit_phdr : (file: compiler.section, is_64: machine.u1, p_type: compiler.pointer_sized, p_flags: compiler.pointer_sized, p_offset: compiler.pointer_sized, p_vaddr: compiler.pointer_sized, p_filesz: compiler.pointer_sized, p_memsz: compiler.pointer_sized, p_align: compiler.pointer_sized) -> void = {
 		nothing : void = void()
-		_ : void = emit_u32(file, p_type)
-		_ : void = emit_u32(file, p_flags)
-		_ : void = emit_u64(file, p_offset)
-		_ : void = emit_u64(file, p_vaddr)
-		_ : void = emit_u64(file, p_vaddr)
-		_ : void = emit_u64(file, p_filesz)
-		_ : void = emit_u64(file, p_memsz)
-		_ : void = emit_u64(file, p_align)
+		p64 : block = {
+			_ : void = emit_u32(file, p_type)
+			_ : void = emit_u32(file, p_flags)
+			_ : void = emit_u64(file, p_offset)
+			_ : void = emit_u64(file, p_vaddr)
+			_ : void = emit_u64(file, p_vaddr)
+			_ : void = emit_u64(file, p_filesz)
+			_ : void = emit_u64(file, p_memsz)
+			_ : void = emit_u64(file, p_align)
+			_ : _ = std.block_result(nothing)
+		}
+		p32 : block = {
+			_ : void = emit_u32(file, p_type)
+			_ : void = emit_u32(file, p_offset)
+			_ : void = emit_u32(file, p_vaddr)
+			_ : void = emit_u32(file, p_vaddr)
+			_ : void = emit_u32(file, p_filesz)
+			_ : void = emit_u32(file, p_memsz)
+			_ : void = emit_u32(file, p_flags)
+			_ : void = emit_u32(file, p_align)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(is_64, p64, p32)
 		_ : _ = std.return(nothing)
 	}
 
-	// Emits the first 32 bytes of an `Elf64_Shdr` (`sh_name` through `sh_offset`).
-	emit_shdr_head : (file: compiler.section, sh_name: compiler.pointer_sized, sh_type: compiler.pointer_sized, sh_flags: compiler.pointer_sized, sh_addr: compiler.pointer_sized, sh_offset: compiler.pointer_sized) -> void = {
+	// Emits the first half of an `Elf64_Shdr` or `Elf32_Shdr` (`sh_name` through `sh_offset`).
+	emit_shdr_head : (file: compiler.section, is_64: machine.u1, sh_name: compiler.pointer_sized, sh_type: compiler.pointer_sized, sh_flags: compiler.pointer_sized, sh_addr: compiler.pointer_sized, sh_offset: compiler.pointer_sized) -> void = {
 		nothing : void = void()
 		_ : void = emit_u32(file, sh_name)
 		_ : void = emit_u32(file, sh_type)
-		_ : void = emit_u64(file, sh_flags)
-		_ : void = emit_u64(file, sh_addr)
-		_ : void = emit_u64(file, sh_offset)
+		_ : void = emit_word(file, is_64, sh_flags)
+		_ : void = emit_word(file, is_64, sh_addr)
+		_ : void = emit_word(file, is_64, sh_offset)
 		_ : _ = std.return(nothing)
 	}
 
-	// Emits the last 32 bytes of an `Elf64_Shdr` (`sh_size` through `sh_entsize`).
-	emit_shdr_tail : (file: compiler.section, sh_size: compiler.pointer_sized, sh_link: compiler.pointer_sized, sh_info: compiler.pointer_sized, sh_align: compiler.pointer_sized, sh_entsize: compiler.pointer_sized) -> void = {
+	// Emits the second half of an `Elf64_Shdr` or `Elf32_Shdr` (`sh_size` through `sh_entsize`).
+	emit_shdr_tail : (file: compiler.section, is_64: machine.u1, sh_size: compiler.pointer_sized, sh_link: compiler.pointer_sized, sh_info: compiler.pointer_sized, sh_align: compiler.pointer_sized, sh_entsize: compiler.pointer_sized) -> void = {
 		nothing : void = void()
-		_ : void = emit_u64(file, sh_size)
+		_ : void = emit_word(file, is_64, sh_size)
 		_ : void = emit_u32(file, sh_link)
 		_ : void = emit_u32(file, sh_info)
-		_ : void = emit_u64(file, sh_align)
-		_ : void = emit_u64(file, sh_entsize)
+		_ : void = emit_word(file, is_64, sh_align)
+		_ : void = emit_word(file, is_64, sh_entsize)
 		_ : _ = std.return(nothing)
 	}
 
-	// Emits one 16-byte `Elf64_Dyn` entry `(d_tag, d_val)`.
-	emit_dyn : (sec: compiler.section, tag: compiler.pointer_sized, value: compiler.pointer_sized) -> void = {
+	// Emits one 16-byte `Elf64_Dyn` or 8-byte `Elf32_Dyn` entry `(d_tag, d_val)`.
+	emit_dyn : (sec: compiler.section, is_64: machine.u1, tag: compiler.pointer_sized, value: compiler.pointer_sized) -> void = {
 		nothing : void = void()
-		_ : void = emit_u64(sec, tag)
-		_ : void = emit_u64(sec, value)
+		_ : void = emit_word(sec, is_64, tag)
+		_ : void = emit_word(sec, is_64, value)
 		_ : _ = std.return(nothing)
 	}
 
-	// Emits one 24-byte undefined global function `Elf64_Sym` entry.
-	emit_undef_func_sym : (sec: compiler.section, name_off: compiler.pointer_sized) -> void = {
+	// Emits one undefined global function `Elf64_Sym` (24B) or `Elf32_Sym` (16B) entry.
+	emit_undef_func_sym : (sec: compiler.section, is_64: machine.u1, name_off: compiler.pointer_sized) -> void = {
 		zero : compiler.pointer_sized = 0
 		st_info : compiler.byte = 0x12
 		st_other : compiler.byte = 0
 		nothing : void = void()
-		_ : void = emit_u32(sec, name_off)
-		_ : compiler.byte = compiler.emit(sec, st_info)
-		_ : compiler.byte = compiler.emit(sec, st_other)
-		_ : void = emit_u16(sec, zero)
-		_ : void = emit_u64(sec, zero)
-		_ : void = emit_u64(sec, zero)
+		s64 : block = {
+			_ : void = emit_u32(sec, name_off)
+			_ : compiler.byte = compiler.emit(sec, st_info)
+			_ : compiler.byte = compiler.emit(sec, st_other)
+			_ : void = emit_u16(sec, zero)
+			_ : void = emit_u64(sec, zero)
+			_ : void = emit_u64(sec, zero)
+			_ : _ = std.block_result(nothing)
+		}
+		s32 : block = {
+			_ : void = emit_u32(sec, name_off)
+			_ : void = emit_u32(sec, zero)
+			_ : void = emit_u32(sec, zero)
+			_ : compiler.byte = compiler.emit(sec, st_info)
+			_ : compiler.byte = compiler.emit(sec, st_other)
+			_ : void = emit_u16(sec, zero)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(is_64, s64, s32)
 		_ : _ = std.return(nothing)
 	}
 
@@ -599,7 +663,7 @@ elf_writer : namespace = {
 }
 
 export compiler_impl : namespace = {
-	// Writes an ELF64 executable (dynamic when imports exist, freestanding otherwise) to `output_path` (`O-Format`, `O-Artifact`).
+	// Writes an ELF64 or ELF32 executable (dynamic when imports exist, freestanding otherwise) to `output_path` (`O-Format`, `O-Artifact`).
 	write_object : () -> compiler.pointer_sized = {
 		zero : compiler.pointer_sized = 0
 		one : compiler.pointer_sized = 1
@@ -614,10 +678,16 @@ export compiler_impl : namespace = {
 		ten : compiler.pointer_sized = 10
 		eleven : compiler.pointer_sized = 11
 		%16 : compiler.pointer_sized = 16
+		%17 : compiler.pointer_sized = 17
+		%18 : compiler.pointer_sized = 18
+		%19 : compiler.pointer_sized = 19
 		%24 : compiler.pointer_sized = 24
 		%30 : compiler.pointer_sized = 30
 		%32 : compiler.pointer_sized = 32
 		%40 : compiler.pointer_sized = 40
+		%48 : compiler.pointer_sized = 48
+		%50 : compiler.pointer_sized = 50
+		%52 : compiler.pointer_sized = 52
 		%56 : compiler.pointer_sized = 56
 		%60 : compiler.pointer_sized = 60
 		%62 : compiler.pointer_sized = 62
@@ -630,6 +700,24 @@ export compiler_impl : namespace = {
 		b_zero : compiler.byte = 0
 		nothing : void = void()
 		word_ptr : type = compiler.pointer(compiler.pointer_sized)
+
+		// Select ELF64 vs ELF32 table geometries from `machine.pointer_sized`'s bit width.
+		ptr_entity : compiler.entity = std.meta.entity_of(machine.pointer_sized)
+		ptr_bits : compiler.pointer_sized = std.meta.types.size_bits(ptr_entity)
+		is_64 : machine.u1 = std.integer.is_equal(ptr_bits, %64)
+		word_sz : compiler.pointer_sized = elf_writer.pick_word(is_64, eight, four)
+		ehdr_sz : compiler.pointer_sized = elf_writer.pick_word(is_64, %64, %52)
+		phdr_sz : compiler.pointer_sized = elf_writer.pick_word(is_64, %56, %32)
+		dynsym_ent : compiler.pointer_sized = elf_writer.pick_word(is_64, %24, %16)
+		dyn_ent : compiler.pointer_sized = elf_writer.pick_word(is_64, %16, eight)
+		reloc_ent : compiler.pointer_sized = elf_writer.pick_word(is_64, %24, eight)
+		dt_reloc : compiler.pointer_sized = elf_writer.pick_word(is_64, seven, %17)
+		dt_relocsz : compiler.pointer_sized = elf_writer.pick_word(is_64, eight, %18)
+		dt_relocent : compiler.pointer_sized = elf_writer.pick_word(is_64, nine, %19)
+		sht_reloc : compiler.pointer_sized = elf_writer.pick_word(is_64, four, nine)
+		shoff_pos : compiler.pointer_sized = elf_writer.pick_word(is_64, %40, %32)
+		shnum_pos : compiler.pointer_sized = elf_writer.pick_word(is_64, %60, %48)
+		shstrndx_pos : compiler.pointer_sized = elf_writer.pick_word(is_64, %62, %50)
 
 		// Collect placed section geometry and program entry point.
 		entry_sym : compiler.entity = compiler.symbols.entry()
@@ -758,8 +846,8 @@ export compiler_impl : namespace = {
 		ph_base : compiler.pointer_sized = std.integer.add(three, ro_ph)
 		ph_base2 : compiler.pointer_sized = std.integer.add(ph_base, rw_ph)
 		phnum : compiler.pointer_sized = std.integer.add(ph_base2, dyn_ph)
-		phtab_size : compiler.pointer_sized = std.integer.multiply(phnum, %56)
-		after_phdrs : compiler.pointer_sized = std.integer.add(%64, phtab_size)
+		phtab_size : compiler.pointer_sized = std.integer.multiply(phnum, phdr_sz)
+		after_phdrs : compiler.pointer_sized = std.integer.add(ehdr_sz, phtab_size)
 
 		// Populate `.interp`, `.hash`, `.dynsym`, `.plt`, `.dynamic`, `.rela.dyn` when dynamic.
 		interp_off_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
@@ -815,7 +903,7 @@ export compiler_impl : namespace = {
 			_ : void = std.while(more_hc, step_hc)
 
 			// Build `.dynsym` (NULL symbol + `import_count` undefined global functions).
-			_ : compiler.pointer_sized = compiler.reserve(dynsym_sec, %24)
+			_ : compiler.pointer_sized = compiler.reserve(dynsym_sec, dynsym_ent)
 			ds_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
 			_ : compiler.pointer_sized = std.pointers.store(ds_cell, zero)
 			more_ds : block = {
@@ -827,25 +915,25 @@ export compiler_impl : namespace = {
 				k : compiler.pointer_sized = std.pointers.load(ds_cell)
 				slot : compiler.pointer_sized = std.integer.multiply(k, eight)
 				noff : compiler.pointer_sized = elf_writer.read_u64_le(sym_name_offs_sec, slot)
-				_ : void = elf_writer.emit_undef_func_sym(dynsym_sec, noff)
+				_ : void = elf_writer.emit_undef_func_sym(dynsym_sec, is_64, noff)
 				nk : compiler.pointer_sized = std.integer.add(k, one)
 				_ : compiler.pointer_sized = std.pointers.store(ds_cell, nk)
 				_ : _ = std.block_result(nothing)
 			}
 			_ : void = std.while(more_ds, step_ds)
 
-			// Compute offsets inside page 0 for `.interp`, `.hash`, `.dynsym`, `.dynstr`, `.rela.dyn`.
+			// Compute offsets inside page 0 for `.interp`, `.hash`, `.dynsym`, `.dynstr`, `.rela.dyn`/`.rel.dyn`.
 			after_interp : compiler.pointer_sized = std.integer.add(after_phdrs, interp_sz)
-			hash_off : compiler.pointer_sized = elf_writer.align_up(after_interp, eight)
+			hash_off : compiler.pointer_sized = elf_writer.align_up(after_interp, word_sz)
 			hash_sz : compiler.pointer_sized = compiler.sections.size(hash_sec)
 			after_hash : compiler.pointer_sized = std.integer.add(hash_off, hash_sz)
-			dynsym_off : compiler.pointer_sized = elf_writer.align_up(after_hash, eight)
+			dynsym_off : compiler.pointer_sized = elf_writer.align_up(after_hash, word_sz)
 			dynsym_sz : compiler.pointer_sized = compiler.sections.size(dynsym_sec)
 			after_dynsym : compiler.pointer_sized = std.integer.add(dynsym_off, dynsym_sz)
 			dynstr_sz : compiler.pointer_sized = compiler.sections.size(dynstr_sec)
 			after_dynstr : compiler.pointer_sized = std.integer.add(after_dynsym, dynstr_sz)
-			rela_off : compiler.pointer_sized = elf_writer.align_up(after_dynstr, eight)
-			rela_sz : compiler.pointer_sized = std.integer.multiply(import_count, %24)
+			rela_off : compiler.pointer_sized = elf_writer.align_up(after_dynstr, word_sz)
+			rela_sz : compiler.pointer_sized = std.integer.multiply(import_count, reloc_ent)
 			meta_end : compiler.pointer_sized = std.integer.add(rela_off, rela_sz)
 
 			// Build `.dynamic` entries (`lib_count` DT_NEEDED + 10 fixed entries) and place `.got` right after it.
@@ -865,28 +953,28 @@ export compiler_impl : namespace = {
 				k : compiler.pointer_sized = std.pointers.load(li_cell)
 				slot : compiler.pointer_sized = std.integer.multiply(k, eight)
 				loff : compiler.pointer_sized = elf_writer.read_u64_le(lib_offs_sec, slot)
-				_ : void = elf_writer.emit_dyn(dyn_sec, one, loff)
+				_ : void = elf_writer.emit_dyn(dyn_sec, is_64, one, loff)
 				nk : compiler.pointer_sized = std.integer.add(k, one)
 				_ : compiler.pointer_sized = std.pointers.store(li_cell, nk)
 				_ : _ = std.block_result(nothing)
 			}
 			_ : void = std.while(more_li, step_li)
-			_ : void = elf_writer.emit_dyn(dyn_sec, four, hash_vaddr)
-			_ : void = elf_writer.emit_dyn(dyn_sec, five, dynstr_vaddr)
-			_ : void = elf_writer.emit_dyn(dyn_sec, six, dynsym_vaddr)
-			_ : void = elf_writer.emit_dyn(dyn_sec, ten, dynstr_sz)
-			_ : void = elf_writer.emit_dyn(dyn_sec, eleven, %24)
-			_ : void = elf_writer.emit_dyn(dyn_sec, seven, rela_vaddr)
-			_ : void = elf_writer.emit_dyn(dyn_sec, eight, rela_sz)
-			_ : void = elf_writer.emit_dyn(dyn_sec, nine, %24)
-			_ : void = elf_writer.emit_dyn(dyn_sec, %30, eight)
-			_ : void = elf_writer.emit_dyn(dyn_sec, zero, zero)
+			_ : void = elf_writer.emit_dyn(dyn_sec, is_64, four, hash_vaddr)
+			_ : void = elf_writer.emit_dyn(dyn_sec, is_64, five, dynstr_vaddr)
+			_ : void = elf_writer.emit_dyn(dyn_sec, is_64, six, dynsym_vaddr)
+			_ : void = elf_writer.emit_dyn(dyn_sec, is_64, ten, dynstr_sz)
+			_ : void = elf_writer.emit_dyn(dyn_sec, is_64, eleven, dynsym_ent)
+			_ : void = elf_writer.emit_dyn(dyn_sec, is_64, dt_reloc, rela_vaddr)
+			_ : void = elf_writer.emit_dyn(dyn_sec, is_64, dt_relocsz, rela_sz)
+			_ : void = elf_writer.emit_dyn(dyn_sec, is_64, dt_relocent, reloc_ent)
+			_ : void = elf_writer.emit_dyn(dyn_sec, is_64, %30, eight)
+			_ : void = elf_writer.emit_dyn(dyn_sec, is_64, zero, zero)
 
 			dyn_sz : compiler.pointer_sized = compiler.sections.size(dyn_sec)
 			got_vaddr : compiler.pointer_sized = std.integer.add(dyn_vaddr, dyn_sz)
-			got_sz : compiler.pointer_sized = std.integer.multiply(import_count, eight)
+			got_sz : compiler.pointer_sized = std.integer.multiply(import_count, word_sz)
 
-			// Build `.plt` via `compiler_impl.emit_import_stub` and `.rela.dyn` with `elf_reloc_glob_dat`.
+			// Build `.plt` via `compiler_impl.emit_import_stub` and `.rela.dyn`/`.rel.dyn` with `elf_reloc_glob_dat`.
 			pk_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
 			_ : compiler.pointer_sized = std.pointers.store(pk_cell, zero)
 			more_pk : block = {
@@ -898,15 +986,26 @@ export compiler_impl : namespace = {
 				k : compiler.pointer_sized = std.pointers.load(pk_cell)
 				stub_delta : compiler.pointer_sized = std.integer.multiply(k, stub_size)
 				stub_addr : compiler.pointer_sized = std.integer.add(plt_vaddr, stub_delta)
-				got_delta : compiler.pointer_sized = std.integer.multiply(k, eight)
+				got_delta : compiler.pointer_sized = std.integer.multiply(k, word_sz)
 				slot_addr : compiler.pointer_sized = std.integer.add(got_vaddr, got_delta)
 				_ : compiler.pointer_sized = compiler_impl.emit_import_stub(plt_sec, stub_addr, slot_addr)
 				sym_idx : compiler.pointer_sized = std.integer.add(k, one)
-				hi_info : compiler.pointer_sized = std.shift_left(sym_idx, %32)
-				r_info : compiler.pointer_sized = std.bitwise_or(hi_info, elf_reloc_glob_dat)
-				_ : void = elf_writer.emit_u64(rela_sec, slot_addr)
-				_ : void = elf_writer.emit_u64(rela_sec, r_info)
-				_ : void = elf_writer.emit_u64(rela_sec, zero)
+				emit_r64 : block = {
+					hi_info : compiler.pointer_sized = std.shift_left(sym_idx, %32)
+					r_info : compiler.pointer_sized = std.bitwise_or(hi_info, elf_reloc_glob_dat)
+					_ : void = elf_writer.emit_u64(rela_sec, slot_addr)
+					_ : void = elf_writer.emit_u64(rela_sec, r_info)
+					_ : void = elf_writer.emit_u64(rela_sec, zero)
+					_ : _ = std.block_result(nothing)
+				}
+				emit_r32 : block = {
+					hi_info : compiler.pointer_sized = std.shift_left(sym_idx, eight)
+					r_info : compiler.pointer_sized = std.bitwise_or(hi_info, elf_reloc_glob_dat)
+					_ : void = elf_writer.emit_u32(rela_sec, slot_addr)
+					_ : void = elf_writer.emit_u32(rela_sec, r_info)
+					_ : _ = std.block_result(nothing)
+				}
+				_ : void = std.if(is_64, emit_r64, emit_r32)
 				nk : compiler.pointer_sized = std.integer.add(k, one)
 				_ : compiler.pointer_sized = std.pointers.store(pk_cell, nk)
 				_ : _ = std.block_result(nothing)
@@ -992,47 +1091,47 @@ export compiler_impl : namespace = {
 		rela_off : compiler.pointer_sized = std.pointers.load(rela_off_cell)
 		got_vaddr : compiler.pointer_sized = std.pointers.load(got_vaddr_cell)
 
-		// Emit ELF64 header and program headers in specification order.
-		_ : void = elf_writer.emit_ehdr(file, entry_vaddr, phnum)
+		// Emit ELF header and program headers in specification order.
+		_ : void = elf_writer.emit_ehdr(file, is_64, entry_vaddr, phnum)
 
 		emit_pre_phdrs : block = {
-			phdr_vaddr : compiler.pointer_sized = std.integer.add(base_vaddr, %64)
+			phdr_vaddr : compiler.pointer_sized = std.integer.add(base_vaddr, ehdr_sz)
 			interp_vaddr : compiler.pointer_sized = std.integer.add(base_vaddr, interp_off)
-			_ : void = elf_writer.emit_phdr(file, six, four, %64, phdr_vaddr, phtab_size, phtab_size, eight)
-			_ : void = elf_writer.emit_phdr(file, three, four, interp_off, interp_vaddr, interp_sz, interp_sz, one)
+			_ : void = elf_writer.emit_phdr(file, is_64, six, four, ehdr_sz, phdr_vaddr, phtab_size, phtab_size, word_sz)
+			_ : void = elf_writer.emit_phdr(file, is_64, three, four, interp_off, interp_vaddr, interp_sz, interp_sz, one)
 			_ : _ = std.block_result(nothing)
 		}
 		_ : void = std.if(is_dynamic, emit_pre_phdrs, skip_dyn)
 
 		// PT_LOAD for ELF headers and read-only dynamic tables at `base_vaddr`.
-		_ : void = elf_writer.emit_phdr(file, one, four, zero, base_vaddr, meta_end, meta_end, page)
+		_ : void = elf_writer.emit_phdr(file, is_64, one, four, zero, base_vaddr, meta_end, meta_end, page)
 
 		emit_dyn_loads : block = {
-			_ : void = elf_writer.emit_phdr(file, one, five, plt_off, plt_vaddr, plt_sz, plt_sz, page)
-			_ : void = elf_writer.emit_phdr(file, one, six, dyn_off, dyn_vaddr, dyn_seg_sz, dyn_seg_sz, page)
+			_ : void = elf_writer.emit_phdr(file, is_64, one, five, plt_off, plt_vaddr, plt_sz, plt_sz, page)
+			_ : void = elf_writer.emit_phdr(file, is_64, one, six, dyn_off, dyn_vaddr, dyn_seg_sz, dyn_seg_sz, page)
 			_ : _ = std.block_result(nothing)
 		}
 		_ : void = std.if(is_dynamic, emit_dyn_loads, skip_dyn)
 
 		// PT_LOAD for `.text`, optional `.rodata`, and optional `.data`/`.bss`.
-		_ : void = elf_writer.emit_phdr(file, one, five, text_off, text_vaddr, text_size, text_size, page)
+		_ : void = elf_writer.emit_phdr(file, is_64, one, five, text_off, text_vaddr, text_size, text_size, page)
 		emit_ro_phdr : block = {
-			_ : void = elf_writer.emit_phdr(file, one, four, ro_off, ro_vaddr, ro_size, ro_size, page)
+			_ : void = elf_writer.emit_phdr(file, is_64, one, four, ro_off, ro_vaddr, ro_size, ro_size, page)
 			_ : _ = std.block_result(nothing)
 		}
 		_ : void = std.if(has_ro, emit_ro_phdr, skip_dyn)
 		emit_rw_phdr : block = {
-			_ : void = elf_writer.emit_phdr(file, one, six, rw_off, rw_vaddr, data_size, rw_memsz, page)
+			_ : void = elf_writer.emit_phdr(file, is_64, one, six, rw_off, rw_vaddr, data_size, rw_memsz, page)
 			_ : _ = std.block_result(nothing)
 		}
 		_ : void = std.if(has_rw, emit_rw_phdr, skip_dyn)
 
 		emit_post_phdrs : block = {
-			_ : void = elf_writer.emit_phdr(file, two, six, dyn_off, dyn_vaddr, dyn_sz, dyn_sz, eight)
+			_ : void = elf_writer.emit_phdr(file, is_64, two, six, dyn_off, dyn_vaddr, dyn_sz, dyn_sz, word_sz)
 			_ : _ = std.block_result(nothing)
 		}
 		_ : void = std.if(is_dynamic, emit_post_phdrs, skip_dyn)
-		_ : void = elf_writer.emit_phdr(file, pt_gnu_stack, six, zero, zero, zero, zero, %16)
+		_ : void = elf_writer.emit_phdr(file, is_64, pt_gnu_stack, six, zero, zero, zero, zero, %16)
 
 		// Copy page 0 dynamic tables, `.plt`, and `.dynamic` + `.got` when dynamic.
 		copy_dyn_data : block = {
@@ -1114,13 +1213,14 @@ export compiler_impl : namespace = {
 		}
 		_ : void = std.if(is_dynamic, patch_all_relocs, skip_dyn)
 
-		// Build `.shstrtab` and append it plus the aligned ELF64 section header table.
+		// Build `.shstrtab` and append it plus the aligned ELF section header table.
 		_ : compiler.byte = compiler.emit(shstr_sec, b_zero)
 		s_interp : compiler.byte_pointer = ".interp"
 		s_hash : compiler.byte_pointer = ".hash"
 		s_dynsym : compiler.byte_pointer = ".dynsym"
 		s_dynstr : compiler.byte_pointer = ".dynstr"
 		s_rela : compiler.byte_pointer = ".rela.dyn"
+		s_rel : compiler.byte_pointer = ".rel.dyn"
 		s_plt : compiler.byte_pointer = ".plt"
 		s_dynamic : compiler.byte_pointer = ".dynamic"
 		s_got : compiler.byte_pointer = ".got"
@@ -1134,7 +1234,15 @@ export compiler_impl : namespace = {
 		nm_hash : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_hash)
 		nm_dynsym : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_dynsym)
 		nm_dynstr : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_dynstr)
-		nm_rela : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_rela)
+		nm_rel64 : block = {
+			n : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_rela)
+			_ : _ = std.block_result(n)
+		}
+		nm_rel32 : block = {
+			n : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_rel)
+			_ : _ = std.block_result(n)
+		}
+		nm_rela : compiler.pointer_sized = std.if(is_64, nm_rel64, nm_rel32)
 		nm_plt : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_plt)
 		nm_dynamic : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_dynamic)
 		nm_got : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_got)
@@ -1149,17 +1257,17 @@ export compiler_impl : namespace = {
 		_ : compiler.section = compiler.sections.copy(file, shstr_sec)
 
 		after_shstr : compiler.pointer_sized = compiler.sections.size(file)
-		shoff : compiler.pointer_sized = elf_writer.align_up(after_shstr, eight)
+		shoff : compiler.pointer_sized = elf_writer.align_up(after_shstr, word_sz)
 		_ : void = elf_writer.pad_to(file, shoff)
 
 		sh_count_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
 		_ : compiler.pointer_sized = std.pointers.store(sh_count_cell, one)
 
 		// Section 0: SHT_NULL.
-		_ : void = elf_writer.emit_shdr_head(file, zero, zero, zero, zero, zero)
-		_ : void = elf_writer.emit_shdr_tail(file, zero, zero, zero, zero, zero)
+		_ : void = elf_writer.emit_shdr_head(file, is_64, zero, zero, zero, zero, zero)
+		_ : void = elf_writer.emit_shdr_tail(file, is_64, zero, zero, zero, zero, zero)
 
-		// Sections 1..8 (dynamic only): `.interp`, `.hash`, `.dynsym`, `.dynstr`, `.rela.dyn`, `.plt`, `.dynamic`, `.got`.
+		// Sections 1..8 (dynamic only): `.interp`, `.hash`, `.dynsym`, `.dynstr`, `.rela.dyn`/`.rel.dyn`, `.plt`, `.dynamic`, `.got`.
 		emit_dyn_shdrs : block = {
 			interp_vaddr : compiler.pointer_sized = std.integer.add(base_vaddr, interp_off)
 			hash_vaddr : compiler.pointer_sized = std.integer.add(base_vaddr, hash_off)
@@ -1172,29 +1280,29 @@ export compiler_impl : namespace = {
 			rela_sz : compiler.pointer_sized = compiler.sections.size(rela_sec)
 			got_off : compiler.pointer_sized = std.integer.add(dyn_off, dyn_sz)
 
-			_ : void = elf_writer.emit_shdr_head(file, nm_interp, one, two, interp_vaddr, interp_off)
-			_ : void = elf_writer.emit_shdr_tail(file, interp_sz, zero, zero, one, zero)
+			_ : void = elf_writer.emit_shdr_head(file, is_64, nm_interp, one, two, interp_vaddr, interp_off)
+			_ : void = elf_writer.emit_shdr_tail(file, is_64, interp_sz, zero, zero, one, zero)
 
-			_ : void = elf_writer.emit_shdr_head(file, nm_hash, five, two, hash_vaddr, hash_off)
-			_ : void = elf_writer.emit_shdr_tail(file, hash_sz, three, zero, eight, four)
+			_ : void = elf_writer.emit_shdr_head(file, is_64, nm_hash, five, two, hash_vaddr, hash_off)
+			_ : void = elf_writer.emit_shdr_tail(file, is_64, hash_sz, three, zero, word_sz, four)
 
-			_ : void = elf_writer.emit_shdr_head(file, nm_dynsym, eleven, two, dynsym_vaddr, dynsym_off)
-			_ : void = elf_writer.emit_shdr_tail(file, dynsym_sz, four, one, eight, %24)
+			_ : void = elf_writer.emit_shdr_head(file, is_64, nm_dynsym, eleven, two, dynsym_vaddr, dynsym_off)
+			_ : void = elf_writer.emit_shdr_tail(file, is_64, dynsym_sz, four, one, word_sz, dynsym_ent)
 
-			_ : void = elf_writer.emit_shdr_head(file, nm_dynstr, three, two, dynstr_vaddr, dynstr_off)
-			_ : void = elf_writer.emit_shdr_tail(file, dynstr_sz, zero, zero, one, zero)
+			_ : void = elf_writer.emit_shdr_head(file, is_64, nm_dynstr, three, two, dynstr_vaddr, dynstr_off)
+			_ : void = elf_writer.emit_shdr_tail(file, is_64, dynstr_sz, zero, zero, one, zero)
 
-			_ : void = elf_writer.emit_shdr_head(file, nm_rela, four, two, rela_vaddr, rela_off)
-			_ : void = elf_writer.emit_shdr_tail(file, rela_sz, three, zero, eight, %24)
+			_ : void = elf_writer.emit_shdr_head(file, is_64, nm_rela, sht_reloc, two, rela_vaddr, rela_off)
+			_ : void = elf_writer.emit_shdr_tail(file, is_64, rela_sz, three, zero, word_sz, reloc_ent)
 
-			_ : void = elf_writer.emit_shdr_head(file, nm_plt, one, six, plt_vaddr, plt_off)
-			_ : void = elf_writer.emit_shdr_tail(file, plt_sz, zero, zero, %16, stub_size)
+			_ : void = elf_writer.emit_shdr_head(file, is_64, nm_plt, one, six, plt_vaddr, plt_off)
+			_ : void = elf_writer.emit_shdr_tail(file, is_64, plt_sz, zero, zero, %16, stub_size)
 
-			_ : void = elf_writer.emit_shdr_head(file, nm_dynamic, six, three, dyn_vaddr, dyn_off)
-			_ : void = elf_writer.emit_shdr_tail(file, dyn_sz, four, zero, eight, %16)
+			_ : void = elf_writer.emit_shdr_head(file, is_64, nm_dynamic, six, three, dyn_vaddr, dyn_off)
+			_ : void = elf_writer.emit_shdr_tail(file, is_64, dyn_sz, four, zero, word_sz, dyn_ent)
 
-			_ : void = elf_writer.emit_shdr_head(file, nm_got, one, three, got_vaddr, got_off)
-			_ : void = elf_writer.emit_shdr_tail(file, got_sz, zero, zero, eight, eight)
+			_ : void = elf_writer.emit_shdr_head(file, is_64, nm_got, one, three, got_vaddr, got_off)
+			_ : void = elf_writer.emit_shdr_tail(file, is_64, got_sz, zero, zero, word_sz, word_sz)
 
 			c : compiler.pointer_sized = std.pointers.load(sh_count_cell)
 			nc : compiler.pointer_sized = std.integer.add(c, eight)
@@ -1204,16 +1312,16 @@ export compiler_impl : namespace = {
 		_ : void = std.if(is_dynamic, emit_dyn_shdrs, skip_dyn)
 
 		// `.text` section header.
-		_ : void = elf_writer.emit_shdr_head(file, nm_text, one, six, text_vaddr, text_off)
-		_ : void = elf_writer.emit_shdr_tail(file, text_size, zero, zero, %16, zero)
+		_ : void = elf_writer.emit_shdr_head(file, is_64, nm_text, one, six, text_vaddr, text_off)
+		_ : void = elf_writer.emit_shdr_tail(file, is_64, text_size, zero, zero, %16, zero)
 		c_after_text : compiler.pointer_sized = std.pointers.load(sh_count_cell)
 		c_after_text2 : compiler.pointer_sized = std.integer.add(c_after_text, one)
 		_ : compiler.pointer_sized = std.pointers.store(sh_count_cell, c_after_text2)
 
 		// Optional `.rodata`, `.data`, `.bss` section headers.
 		emit_ro_shdr : block = {
-			_ : void = elf_writer.emit_shdr_head(file, nm_rodata, one, two, ro_vaddr, ro_off)
-			_ : void = elf_writer.emit_shdr_tail(file, ro_size, zero, zero, %16, zero)
+			_ : void = elf_writer.emit_shdr_head(file, is_64, nm_rodata, one, two, ro_vaddr, ro_off)
+			_ : void = elf_writer.emit_shdr_tail(file, is_64, ro_size, zero, zero, %16, zero)
 			c : compiler.pointer_sized = std.pointers.load(sh_count_cell)
 			nc : compiler.pointer_sized = std.integer.add(c, one)
 			_ : compiler.pointer_sized = std.pointers.store(sh_count_cell, nc)
@@ -1222,8 +1330,8 @@ export compiler_impl : namespace = {
 		_ : void = std.if(has_ro, emit_ro_shdr, skip_dyn)
 
 		emit_data_shdr : block = {
-			_ : void = elf_writer.emit_shdr_head(file, nm_data, one, three, data_vaddr, rw_off)
-			_ : void = elf_writer.emit_shdr_tail(file, data_size, zero, zero, %16, zero)
+			_ : void = elf_writer.emit_shdr_head(file, is_64, nm_data, one, three, data_vaddr, rw_off)
+			_ : void = elf_writer.emit_shdr_tail(file, is_64, data_size, zero, zero, %16, zero)
 			c : compiler.pointer_sized = std.pointers.load(sh_count_cell)
 			nc : compiler.pointer_sized = std.integer.add(c, one)
 			_ : compiler.pointer_sized = std.pointers.store(sh_count_cell, nc)
@@ -1233,8 +1341,8 @@ export compiler_impl : namespace = {
 
 		emit_bss_shdr : block = {
 			bss_off : compiler.pointer_sized = std.integer.add(rw_off, data_size)
-			_ : void = elf_writer.emit_shdr_head(file, nm_bss, eight, three, zero_vaddr, bss_off)
-			_ : void = elf_writer.emit_shdr_tail(file, zero_size, zero, zero, %16, zero)
+			_ : void = elf_writer.emit_shdr_head(file, is_64, nm_bss, eight, three, zero_vaddr, bss_off)
+			_ : void = elf_writer.emit_shdr_tail(file, is_64, zero_size, zero, zero, %16, zero)
 			c : compiler.pointer_sized = std.pointers.load(sh_count_cell)
 			nc : compiler.pointer_sized = std.integer.add(c, one)
 			_ : compiler.pointer_sized = std.pointers.store(sh_count_cell, nc)
@@ -1244,14 +1352,22 @@ export compiler_impl : namespace = {
 
 		// Final section header: `.shstrtab`.
 		shstrndx : compiler.pointer_sized = std.pointers.load(sh_count_cell)
-		_ : void = elf_writer.emit_shdr_head(file, nm_shstrtab, three, zero, zero, shstr_off)
-		_ : void = elf_writer.emit_shdr_tail(file, shstr_sz, zero, zero, one, zero)
+		_ : void = elf_writer.emit_shdr_head(file, is_64, nm_shstrtab, three, zero, zero, shstr_off)
+		_ : void = elf_writer.emit_shdr_tail(file, is_64, shstr_sz, zero, zero, one, zero)
 		shnum : compiler.pointer_sized = std.integer.add(shstrndx, one)
 
-		// Patch `e_shoff`, `e_shnum`, and `e_shstrndx` in the ELF64 header.
-		_ : void = elf_writer.patch_u64(file, %40, shoff)
-		_ : void = elf_writer.patch_u16(file, %60, shnum)
-		_ : void = elf_writer.patch_u16(file, %62, shstrndx)
+		// Patch `e_shoff`, `e_shnum`, and `e_shstrndx` in the ELF header.
+		patch_shoff64 : block = {
+			_ : void = elf_writer.patch_u64(file, shoff_pos, shoff)
+			_ : _ = std.block_result(nothing)
+		}
+		patch_shoff32 : block = {
+			_ : void = elf_writer.patch_u32(file, shoff_pos, shoff)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(is_64, patch_shoff64, patch_shoff32)
+		_ : void = elf_writer.patch_u16(file, shnum_pos, shnum)
+		_ : void = elf_writer.patch_u16(file, shstrndx_pos, shstrndx)
 
 		_ : compiler.section = compiler.emit_artifact(file, output_path)
 		_ : _ = std.return(one)

@@ -24,6 +24,7 @@ static import doir.core.evaluation;
 static import doir.core.host;
 static import doir.core.host_names;
 static import doir.core.limits;
+static import doir.core.modifiers;
 static import doir.core.positions;
 static import doir.core.profile;
 static import doir.core.resolution;
@@ -70,6 +71,34 @@ private struct Frame {
 	fp.dynarray.DynamicArray!Bound bound;
 }
 
+private struct FrameTypeContext {
+	doir.core.evaluation.Evaluation* evaluation;
+	const(Frame)* frame;
+	doir.core.evaluation.TypeHook savedHook;
+	void* savedContext;
+}
+
+// wrapper: Evaluation.typeHook callback resolving formal type parameters from an inlined comptime `Frame`
+private ecrs.registry.EntityId frameTypeHook(void* context, ecrs.registry.EntityId entity) {
+	auto frameContext = cast(FrameTypeContext*) context;
+	auto store = frameContext.evaluation.store;
+	ecrs.registry.EntityId target = through(*store, entity);
+	foreach (step; 0 .. 8) {
+		bool moved = false;
+		foreach_reverse (ref entry; fp.dynarray.slice(frameContext.frame.bound)) {
+			if (entry.entity != target) continue;
+			if (entry.value.kind == doir.core.components.semantics.ComptimeKind.entity && entry.value.entity != ecrs.registry.invalidEntity && entry.value.entity != target) {
+				target = through(*store, entry.value.entity);
+				moved = true;
+			}
+			break;
+		}
+		if (!moved) break;
+	}
+	if (frameContext.savedHook !is null) return through(*store, frameContext.savedHook(frameContext.savedContext, target));
+	return target;
+}
+
 private ecrs.registry.EntityId through(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
 	foreach (hop; 0 .. doir.core.limits.maxChain) {
 		const alias_ = ecrs.context.findComponent!(doir.core.components.ast.Alias)(store, entity);
@@ -103,7 +132,9 @@ std.typecons.Nullable!(doir.core.components.semantics.Comptime) valueOf(ref doir
 	if (auto literal = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*store, entity)) {
 		// A number carries its type, which a primitive reads its width and kind from (C-Interpret).
 		auto declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, entity);
-		immutable type = declared is null ? ecrs.registry.invalidEntity : through(*store, declared.type);
+		ecrs.registry.EntityId type = declared is null ? ecrs.registry.invalidEntity : through(*store, declared.type);
+		if (type != ecrs.registry.invalidEntity && evaluation.typeHook !is null)
+			type = through(*store, evaluation.typeHook(evaluation.typeContext, type));
 		final switch (literal.kind) {
 			case doir.core.components.ast.ConstantVal.Kind.integer, doir.core.components.ast.ConstantVal.Kind.negativeInteger:
 				return typeof(return)(doir.core.components.semantics.Comptime([type], literal.integerValue, doir.core.components.semantics.ComptimeKind.integer));
@@ -113,9 +144,11 @@ std.typecons.Nullable!(doir.core.components.semantics.Comptime) valueOf(ref doir
 	}
 	immutable typeEntity = through(*store, entity);
 	doir.core.types.demand(evaluation, typeEntity);
-	immutable target = through(*store, typeEntity);
+	ecrs.registry.EntityId target = through(*store, typeEntity);
+	if (evaluation.typeHook !is null) target = through(*store, evaluation.typeHook(evaluation.typeContext, target));
 	if (doir.core.types.shapeOf(*store, target) != doir.core.types.Shape.none) return typeof(return)(doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.entity));
-	// A function, a namespace or a block is named as the binding it is (C-FnType).
+	// A function, a namespace, an overload set, or a block is named as the binding it is (C-FnType, TF-Overload).
+	if (doir.core.modifiers.isOverloadSet(*store, target)) return typeof(return)(doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.entity));
 	auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, target);
 	if (type !is null && doir.core.types.shapeOf(*store, through(*store, type.type)) == doir.core.types.Shape.function_) return typeof(return)(doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.entity));
 	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, target);
@@ -134,9 +167,11 @@ private bool isBuiltinLevel(ref doir.core.evaluation.Evaluation evaluation, ecrs
 
 // The value `e` has in `frame`, an inlined body's bindings, before the value it has anywhere.
 private std.typecons.Nullable!(doir.core.components.semantics.Comptime) valueIn(ref doir.core.evaluation.Evaluation evaluation, const(Frame)* frame, ecrs.registry.EntityId entity) {
-	if (frame !is null)
-		foreach (ref blockEntity; fp.dynarray.slice(frame.bound))
-			if (blockEntity.entity == entity) return typeof(return)(blockEntity.value);
+	if (frame !is null) {
+		immutable resolved = through(*evaluation.store, entity);
+		foreach_reverse (ref blockEntity; fp.dynarray.slice(frame.bound))
+			if (blockEntity.entity == entity || blockEntity.entity == resolved) return typeof(return)(blockEntity.value);
+	}
 	return valueOf(evaluation, entity);
 }
 
@@ -242,13 +277,15 @@ private Folding foldBuiltin(ref doir.core.evaluation.Evaluation evaluation, ecrs
 
 // The binding entity `entity` names in `frame`, for `meta.entity_of`.
 private ecrs.registry.EntityId sourceEntityIn(ref const ecrs.context.Context store, const(Frame)* frame, ecrs.registry.EntityId entity) {
-	if (frame !is null)
-		foreach (ref bound; fp.dynarray.slice(frame.bound))
-			if (bound.entity == entity) {
+	if (frame !is null) {
+		immutable resolved = through(store, entity);
+		foreach_reverse (ref bound; fp.dynarray.slice(frame.bound))
+			if (bound.entity == entity || bound.entity == resolved) {
 				if (bound.value.kind == doir.core.components.semantics.ComptimeKind.entity) return bound.value.entity;
 				if (bound.source != ecrs.registry.invalidEntity) return bound.source;
 				return entity;
 			}
+	}
 	if (const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(store, entity))
 		if (folded.kind == doir.core.components.semantics.ComptimeKind.entity) return folded.entity;
 	return through(store, entity);
@@ -268,7 +305,7 @@ private Folding foldCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 		result = doir.core.components.semantics.Comptime([sourceEntityIn(*store, frame, inputs.related[0])], 0, doir.core.components.semantics.ComptimeKind.entity);
 		return Folding.folded;
 	}
-	immutable entityFirstArg = stdName == "attributes.has" || stdName == "attributes.mark" || stdName == "attributes.set" || stdName == "attributes.get" || stdName == "meta.types.field_pointer" || stdName == "targets.compile_for";
+	immutable entityFirstArg = stdName == "attributes.has" || stdName == "attributes.mark" || stdName == "attributes.set" || stdName == "attributes.get" || stdName == "meta.types.field_pointer" || stdName == "targets.compile_for" || stdName == "functions.address";
 	fp.dynarray.DynamicArray!(doir.core.components.semantics.Comptime) values;
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) sources;
 	scope(exit) fp.dynarray.free(values);
@@ -295,12 +332,70 @@ private Folding foldCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	return outcome;
 }
 
+// Folds bootstrap type constructors (`compiler.base_type`, `signed_base_type`, `float_base_type`, `pointer`) inside a comptime function body (such as `std.emulated.unsigned_twin`).
+private Folding foldInlineBootstrap(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)[] values, ref doir.core.components.semantics.Comptime result) {
+	char[128] builtinBuf;
+	const name = doir.core.profile.builtinPath(evaluation, callee, builtinBuf);
+	if (name == "pointer") {
+		if (values.length != 1 || values[0].kind != doir.core.components.semantics.ComptimeKind.entity) return Folding.pending;
+		immutable pointee = doir.core.types.demandThrough(evaluation, values[0].entity);
+		if (doir.core.types.shapeOf(*evaluation.store, pointee) == doir.core.types.Shape.none) return Folding.pending;
+		immutable bits = evaluation.targetPointerBits != 0 ? evaluation.targetPointerBits : size_t.sizeof * 8;
+		immutable ptr = doir.core.types.constructed(evaluation, callee, site, pointee, 0, doir.core.components.ast.ReservedUnique.structural, doir.core.types.Layout(bits, bits));
+		if (ptr == ecrs.registry.invalidEntity) return Folding.failed;
+		result = doir.core.components.semantics.Comptime([ptr], 0, doir.core.components.semantics.ComptimeKind.entity);
+		return Folding.folded;
+	}
+	uint flags = 0;
+	ulong unique = doir.core.components.ast.ReservedUnique.structural;
+	if (name == "base_type") {
+	} else if (name == "signed_base_type") {
+		flags = doir.core.components.ast.Flags.Signed;
+		unique = doir.core.components.ast.ReservedUnique.signed;
+	} else if (name == "float_base_type") {
+		flags = doir.core.components.ast.Flags.Float;
+		unique = doir.core.components.ast.ReservedUnique.float_;
+	} else {
+		return Folding.notACall;
+	}
+	if (values.length != 2 || values[0].kind != doir.core.components.semantics.ComptimeKind.integer || values[1].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return Folding.pending;
+	immutable size = values[0].bits, alignment = values[1].bits;
+	if (size == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) return Folding.failed;
+	auto store = evaluation.store;
+	immutable fresh = doir.core.evaluation.createEntity(evaluation, site);
+	if (fresh == ecrs.registry.invalidEntity) {
+		evaluation.refused = true;
+		return Folding.failed;
+	}
+	bool made = ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(*store, fresh, doir.core.components.ast.TypeDefinition(cast(size_t) size, cast(size_t) alignment, cast(size_t) unique))
+		&& ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, fresh, doir.core.components.semantics.MadeFor([site]))
+		&& doir.core.evaluation.wrote!(doir.core.components.ast.TypeDefinition)(evaluation, fresh)
+		&& doir.core.evaluation.wrote!(doir.core.components.semantics.MadeFor)(evaluation, fresh);
+	if (made && flags != 0)
+		made = ecrs.context.setComponent!(doir.core.components.ast.Flags)(*store, fresh, doir.core.components.ast.Flags(flags))
+			&& doir.core.evaluation.wrote!(doir.core.components.ast.Flags)(evaluation, fresh);
+	if (!made) {
+		evaluation.refused = true;
+		return Folding.failed;
+	}
+	result = doir.core.components.semantics.Comptime([fresh], 0, doir.core.components.semantics.ComptimeKind.entity);
+	return Folding.folded;
+}
+
 // Runs the call `declaration` holds of `callee` on `values`: a host hook, a builtin, or an inlined body.
 // bounded: `IL-Chain`, the depth `inline` asserts
 private Folding dispatch(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId declaration, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)[] values, const(ecrs.registry.EntityId)[] sources, size_t depth, ref doir.core.components.semantics.Comptime result) {
 	if (++evaluation.steps > doir.core.limits.maxSteps) {
 		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "IL-Steps: this comptime evaluation runs more calls than IL-Steps allows", stepsHint); // a refusal sets `refused`
 		return Folding.failed;
+	}
+	// At the outer call site, a never-comptime callee is never folded (C-Call); inside a folded body, every call runs (C-Interpret).
+	if (depth == 0) {
+		if (auto calleeType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, callee)) {
+			if ((doir.core.types.flagsAt(evaluation, through(*evaluation.store, calleeType.type), doir.core.positions.end) & doir.core.components.ast.Flags.NeverComptime) != 0)
+				return Folding.pending;
+		}
 	}
 	if (callee == doir.core.resolution.builtinNamed(evaluation, "void") && values.length == 0) {
 		result = doir.core.components.semantics.Comptime([callee], 0, doir.core.components.semantics.ComptimeKind.none);
@@ -326,6 +421,8 @@ private Folding dispatch(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 		}
 	}
 	if (lookup.listed) return Folding.pending;
+	immutable inlineBoot = foldInlineBootstrap(evaluation, site, callee, values, result);
+	if (inlineBoot != Folding.notACall) return inlineBoot;
 	if (isHookedBuiltin(evaluation, callee)) return foldBuiltin(evaluation, site, declaration, callee, values, result);
 	immutable inlined = inline(evaluation, site, declaration, callee, values, sources, depth + 1, result);
 	// A body the core cannot fold runs whole on the comptime host, once per evaluation, not per nested call (C-Interpret).
@@ -382,8 +479,41 @@ private bool bindPackParameter(ref doir.core.evaluation.Evaluation evaluation, e
 	return true;
 }
 
+// Binds `callee`'s deduced type parameters from bound arguments and, for return-deduced parameters, `callEntity`'s declared type (`D-Deduce`).
+private bool bindDeducedParameters(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callEntity, ecrs.registry.EntityId functionType, const(ecrs.registry.EntityId)[] parameters, ecrs.registry.EntityId deduced, ref Frame frame) {
+	auto store = evaluation.store;
+	const returnType = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*store, functionType);
+	foreach (parameter; parameters) {
+		auto written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
+		if (written is null || through(*store, written.type) != deduced) continue;
+		ecrs.registry.EntityId deducedType = ecrs.registry.invalidEntity;
+		foreach (ref blockEntity; fp.dynarray.slice(frame.bound)) {
+			const typed = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, blockEntity.entity);
+			if (typed is null || through(*store, typed.type) != parameter) continue;
+			if ((blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.integer || blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.float_ || blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.pointer) && blockEntity.value.entity != ecrs.registry.invalidEntity)
+				deducedType = blockEntity.value.entity;
+			else if (blockEntity.source != ecrs.registry.invalidEntity)
+				if (const sourceType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, blockEntity.source))
+					deducedType = through(*store, sourceType.type);
+			if (deducedType != ecrs.registry.invalidEntity) break;
+		}
+		if (deducedType == ecrs.registry.invalidEntity && returnType !is null && through(*store, returnType.type) == parameter) {
+			if (const callType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, callEntity))
+				deducedType = through(*store, callType.type);
+		}
+		if (deducedType == ecrs.registry.invalidEntity) continue;
+		if (evaluation.typeHook !is null)
+			deducedType = through(*store, evaluation.typeHook(evaluation.typeContext, deducedType));
+		if (!fp.dynarray.pushBack(frame.bound, Bound(parameter, doir.core.components.semantics.Comptime([deducedType], 0, doir.core.components.semantics.ComptimeKind.entity)))) {
+			evaluation.refused = true;
+			return false;
+		}
+	}
+	return true;
+}
+
 // Binds `callee`'s explicit parameters to `values`, in order, in `frame`; false if they do not match.
-private bool bindParameters(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)[] values, const(ecrs.registry.EntityId)[] sources, ref Frame frame) {
+private bool bindParameters(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId callEntity, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)[] values, const(ecrs.registry.EntityId)[] sources, ref Frame frame) {
 	auto store = evaluation.store;
 	auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, callee);
 	if (type is null) return false;
@@ -409,27 +539,7 @@ private bool bindParameters(ref doir.core.evaluation.Evaluation evaluation, ecrs
 			return false;
 		}
 	}
-	// A deduced parameter is the type of the argument bound to the parameter it types (D-Deduce).
-	foreach (parameter; parameters) {
-		auto written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
-		if (written is null || through(*store, written.type) != deduced) continue;
-		foreach (ref blockEntity; fp.dynarray.slice(frame.bound)) {
-			const typed = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, blockEntity.entity);
-			if (typed is null || typed.type != parameter) continue;
-			ecrs.registry.EntityId deducedType = ecrs.registry.invalidEntity;
-			if ((blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.integer || blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.float_ || blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.pointer) && blockEntity.value.entity != ecrs.registry.invalidEntity)
-				deducedType = blockEntity.value.entity;
-			else if (blockEntity.source != ecrs.registry.invalidEntity)
-				if (const sourceType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, blockEntity.source))
-					deducedType = through(*store, sourceType.type);
-			if (deducedType == ecrs.registry.invalidEntity) continue;
-			if (!fp.dynarray.pushBack(frame.bound, Bound(parameter, doir.core.components.semantics.Comptime([deducedType], 0, doir.core.components.semantics.ComptimeKind.entity)))) {
-				evaluation.refused = true;
-				return false;
-			}
-			break;
-		}
-	}
+	if (!bindDeducedParameters(evaluation, callEntity, functionType, parameters, deduced, frame)) return false;
 	return next == values.length;
 }
 
@@ -474,7 +584,14 @@ private Folding runDeclarations(ref doir.core.evaluation.Evaluation evaluation, 
 				typeByDestination(evaluation, entity, value);
 			}
 		} else {
-			const named = valueIn(evaluation, &frame, entity);
+			auto named = valueIn(evaluation, &frame, entity);
+			if (named.isNull) {
+				if (const refVal = ecrs.context.findComponent!(doir.core.components.ast.LookupValue)(*store, entity)) {
+					immutable resolved = doir.core.resolution.lookup(evaluation, entity, refVal.name, null);
+					if (resolved.outcome == doir.core.resolution.Outcome.found)
+						named = valueIn(evaluation, &frame, resolved.entity);
+				}
+			}
 			if (named.isNull) return Folding.pending;
 			value = named.get;
 		}
@@ -501,14 +618,20 @@ private Folding inline(ref doir.core.evaluation.Evaluation evaluation, ecrs.regi
 	Frame frame;
 	scope(exit) fp.dynarray.free(frame.bound);
 	immutable priorDiagnostics = fp.dynarray.size(evaluation.diagnostics);
-	if (!bindParameters(evaluation, site, callee, values, sources, frame)) return (evaluation.refused || fp.dynarray.size(evaluation.diagnostics) > priorDiagnostics) ? Folding.failed : Folding.pending;
+	if (!bindParameters(evaluation, site, callEntity, callee, values, sources, frame)) return (evaluation.refused || fp.dynarray.size(evaluation.diagnostics) > priorDiagnostics) ? Folding.failed : Folding.pending;
 	if (!fp.dynarray.pushBack(evaluation.inlinedCalls, callEntity)) {
 		evaluation.refused = true;
 		return Folding.failed;
 	}
 	auto memory = evaluation.activeComptimeMemory !is null ? evaluation.activeComptimeMemory : &evaluation.comptimeMemory;
 	doir.core.std.memory.enterFrame(*memory);
+	FrameTypeContext typeContext;
+	typeContext = FrameTypeContext(&evaluation, &frame, evaluation.typeHook, evaluation.typeContext);
+	evaluation.typeHook = &frameTypeHook;
+	evaluation.typeContext = &typeContext;
 	scope(exit) {
+		evaluation.typeHook = typeContext.savedHook;
+		evaluation.typeContext = typeContext.savedContext;
 		doir.core.std.memory.exitFrame(*memory);
 		cast(void) fp.dynarray.removeLast(evaluation.inlinedCalls, 1);
 	}
@@ -527,6 +650,15 @@ private bool insideBody(ref doir.core.evaluation.Evaluation evaluation, ecrs.reg
 		if (type !is null && doir.core.types.shapeOf(*store, through(*store, type.type)) == doir.core.types.Shape.function_ && ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, at)) return true;
 	}
 	return false;
+}
+
+// Pure target capability queries (`T-Optional`) fold even inside a function body so `C-Splice` skips untaken branches during semantic evaluation.
+private bool isTargetAvailabilityCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration) {
+	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*evaluation.store, declaration);
+	if (call is null) return false;
+	char[256] buffer;
+	const path = pathBelowStd(evaluation, through(*evaluation.store, call.callee), buffer);
+	return path == "numbers.integer_available" || path == "numbers.float_available";
 }
 
 /// Folds the call `declaration` holds where it is declared, if every argument is a comptime value (`C-Call`), writing its value as its `Comptime` and making it an alias of a type or function it hands back (`A-Bind`).
@@ -551,7 +683,8 @@ private bool insideBody(ref doir.core.evaluation.Evaluation evaluation, ecrs.reg
 Folding fold(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration) {
 	auto store = evaluation.store;
 	if (!ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, declaration)) return Folding.notACall;
-	if (evaluation.strings is null || insideBody(evaluation, declaration)) return Folding.pending;
+	if (evaluation.strings is null) return Folding.pending;
+	if (insideBody(evaluation, declaration) && !isTargetAvailabilityCall(evaluation, declaration)) return Folding.pending;
 	// A never-comptime callee is never folded where the compiler would emit the call (C-Call, C-Interpret).
 	if (calleeFlags(evaluation, declaration) & doir.core.components.ast.Flags.NeverComptime) return Folding.pending;
 	immutable priorSteps = evaluation.steps;
@@ -566,12 +699,13 @@ Folding fold(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Entit
 		return Folding.failed;
 	}
 	if (value.kind != doir.core.components.semantics.ComptimeKind.entity || value.entity == declaration) return Folding.folded;
-	// A type or `_` destination aliases the returned entity (A-Bind); other destinations keep it as a `std.meta.entity` handle.
+	// A type, `_`, or overload_set destination aliases the returned entity (A-Bind, TF-Overload); other destinations keep it as a `std.meta.entity` handle.
 	auto written = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, declaration);
 	auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, declaration);
 	immutable placeholder = written !is null && doir.core.strings.text(*evaluation.strings, written.name) == "_";
 	immutable typed = type !is null && through(*store, type.type) == doir.core.resolution.builtinNamed(evaluation, "type");
-	if (!placeholder && !typed) return Folding.folded;
+	immutable overloadSet = doir.core.modifiers.isOverloadSet(*store, value.entity);
+	if (!placeholder && !typed && !overloadSet) return Folding.folded;
 	if (ecrs.context.setComponent!(doir.core.components.ast.Alias)(*store, declaration, doir.core.components.ast.Alias([value.entity])) && doir.core.evaluation.wrote!(doir.core.components.ast.Alias)(evaluation, declaration)) return Folding.folded;
 	evaluation.refused = true;
 	return Folding.failed;

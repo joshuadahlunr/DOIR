@@ -1,0 +1,22 @@
+// Linux x86-32 dynamic ELF32 backend exercising `standard.emulated.doir` (`roadmap.md` Phase 15).
+x32_linux_elf : namespace = {
+	arch_path : compiler.byte_pointer = "../../architectures/architecture.x86.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "../../abis/abi.x86_32.sysv.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "../../os/os.linux.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	output_path : compiler.byte_pointer = "program32"
+	elf_machine : compiler.pointer_sized = 3
+	elf_osabi : compiler.pointer_sized = 0
+	elf_interpreter : compiler.byte_pointer = "/lib/ld-linux.so.2"
+	elf_reloc_glob_dat : compiler.pointer_sized = 6
+	format_path : compiler.byte_pointer = "../../formats/format.elf.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+}
+
+export targets : namespace = {
+	export linux32 : compiler.level = compiler.levels.make(x32_linux_elf)
+	_ : compiler.level = compiler.levels.lower_to(linux32, compiler.levels.builtin, x32_linux_elf.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, linux32, x32_linux_elf.machine.std_schedule)
+}

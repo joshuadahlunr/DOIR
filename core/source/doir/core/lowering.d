@@ -20,6 +20,7 @@ static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
 static import doir.core.host_names;
+static import doir.core.limits;
 static import doir.core.positions;
 static import doir.core.profile;
 static import doir.core.resolution;
@@ -28,9 +29,11 @@ static import doir.core.types;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
+static import fp.algorithms;
 static import fp.dynarray;
 static import fp.pointer;
 static import fp.string;
+static import std.algorithm.sorting;
 static import std.typecons;
 
 version(unittest) static import fp.testing;
@@ -222,7 +225,7 @@ Lowered lowerFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.regis
 	state.mode = mode;
 	state.recordProvenance = !evaluation.disableLoweringProvenance;
 	state.handles = collectHandles(evaluation);
-	scope(exit) fp.dynarray.free(state.bindings);
+	scope(exit) freeState(state);
 
 	lowered.source = routine;
 	lowered.provenanceRecorded = state.recordProvenance;
@@ -286,7 +289,7 @@ Lowered lowerProgram(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 	state.reads = reads;
 	state.recordProvenance = !evaluation.disableLoweringProvenance;
 	state.handles = collectHandles(evaluation);
-	scope(exit) fp.dynarray.free(state.bindings);
+	scope(exit) freeState(state);
 
 	lowered.source = program;
 	lowered.returnType = doir.core.resolution.builtinNamed(evaluation, "void");
@@ -304,6 +307,15 @@ Lowered lowerProgram(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 		immutable entry = ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, program).related[i];
 		if (!ecrs.context.hasComponent!(doir.core.components.semantics.Runtime)(*store, entry)) continue;
 		if (!doir.core.evaluation.read(evaluation, reads, entry)) return abortLowering(evaluation, lowered);
+		if (!ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, entry)) {
+			const found = lookUpValueOrOperand(state, entry);
+			if (!found.isNull) {
+				Binding bound = found.get;
+				bound.source = entry;
+				if (!pushBinding(state, bound)) return abortLowering(evaluation, lowered);
+			}
+			continue;
+		}
 		Yield yield;
 		immutable loweredLine = lowerLine(state, entry, 0, RegionMode.functionBody, yield);
 		if (loweredLine != Lowered.done) return abortLowering(evaluation, lowered, loweredLine);
@@ -509,6 +521,7 @@ private struct StandardHandles {
 	ecrs.registry.EntityId jumpTo = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId jumpToIf = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId logicalNot = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId bitwiseNot = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId copy = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId shareRegister = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId stackAllocate = ecrs.registry.invalidEntity;
@@ -541,6 +554,16 @@ private struct Yield {
 	Binding value;
 }
 
+private struct ExternSymbolEntry {
+	doir.core.strings.StringId symbol;
+	ecrs.registry.EntityId definition;
+}
+
+private struct ExternLevelCache {
+	ecrs.registry.EntityId root = ecrs.registry.invalidEntity;
+	fp.dynarray.DynamicArray!ExternSymbolEntry entries;
+}
+
 private struct State {
 	doir.core.evaluation.Evaluation* evaluation;
 	LoweredFunction* lowered;
@@ -548,11 +571,19 @@ private struct State {
 	doir.core.evaluation.ReadLog* reads = null;
 	StandardHandles handles;
 	fp.dynarray.DynamicArray!Binding bindings;
+	fp.dynarray.DynamicArray!ExternLevelCache externLevels;
 	size_t dynamicDepth;
 	size_t inlineDepth;
 	InlineReturnTarget* inlineTarget = null;
 	LowerMode mode = LowerMode.runtime;
 	bool recordProvenance = true;
+}
+
+private void freeState(ref State state) {
+	fp.dynarray.free(state.bindings);
+	foreach (ref cache; fp.dynarray.slice(state.externLevels))
+		fp.dynarray.free(cache.entries);
+	fp.dynarray.free(state.externLevels);
 }
 
 private Lowered failLowering(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, string message, string hint) {
@@ -627,6 +658,7 @@ private StandardHandles collectHandles(ref doir.core.evaluation.Evaluation evalu
 	handles.jumpTo = findStd(evaluation, "jump_to");
 	handles.jumpToIf = findStd(evaluation, "jump_to_if");
 	handles.logicalNot = findStd(evaluation, "logical_not");
+	handles.bitwiseNot = findStd(evaluation, "bitwise_not");
 	handles.copy = findStd(evaluation, "copy");
 	handles.shareRegister = findCompiler(evaluation, "assembler", "share_register");
 	handles.stackAllocate = findStd(evaluation, "stack", "allocate");
@@ -934,7 +966,7 @@ private Lowered lowerBlockEntity(ref State state, ecrs.registry.EntityId blockEn
 				if (state.evaluation.pendingAt != ecrs.registry.invalidEntity) return Lowered.pending;
 				return Lowered.failed;
 			}
-			const found = lookUpOperand(state, entry);
+			const found = lookUpValueOrOperand(state, entry);
 			if (!found.isNull) {
 				Binding bound = found.get;
 				bound.source = entry;
@@ -1092,7 +1124,7 @@ private bool isEffectfulHook(const(char)[] path) {
 private bool isPerExecutionPrimitive(const(char)[] path, LowerMode mode) {
 	if (fp.string.startsWith(path, "stack.") || fp.string.startsWith(path, "os.")) return true;
 	if (mode == LowerMode.comptime && (fp.string.startsWith(path, "meta.ir.") || fp.string.startsWith(path, "diagnostics.") || fp.string.startsWith(path, "meta.source_location."))) return true;
-	return mode == LowerMode.runtime && fp.string.startsWith(path, "pointers.") && path != "pointers.read_only";
+	return mode == LowerMode.runtime && fp.string.startsWith(path, "pointers.") && path != "pointers.read_only" && path != "pointers.null";
 }
 
 private bool withinRoot(ref const ecrs.context.Context store, ecrs.registry.EntityId entity, ecrs.registry.EntityId root) {
@@ -1176,37 +1208,237 @@ private bool isMachineEmitterBody(ref doir.core.evaluation.Evaluation evaluation
 	return false;
 }
 
+private std.typecons.Nullable!Binding lookUpValueOrOperand(ref State state, ecrs.registry.EntityId entry) {
+	const direct = lookUpOperand(state, entry);
+	if (!direct.isNull) return direct;
+	if (const refVal = ecrs.context.findComponent!(doir.core.components.ast.LookupValue)(*state.evaluation.store, entry)) {
+		immutable resolved = doir.core.resolution.lookup(*state.evaluation, entry, refVal.name, state.reads);
+		if (resolved.outcome == doir.core.resolution.Outcome.found)
+			return lookUpOperand(state, resolved.entity);
+	}
+	return typeof(return).init;
+}
+
+// Computes the effective `I-Extern` symbol name (`M-SymbolName` or `R-Mangle` relative to `levelRoot`) of `declaration`.
+private doir.core.strings.StringId effectiveSymbolId(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, ecrs.registry.EntityId levelRoot) {
+	auto store = evaluation.store;
+	if (const renamed = ecrs.context.findComponent!(doir.core.components.types.SymbolName)(*store, declaration))
+		return renamed.value;
+	if (evaluation.strings is null) return doir.core.strings.unnamed;
+	ecrs.registry.EntityId[16] chain;
+	size_t depth = 0;
+	ecrs.registry.EntityId cursor = declaration;
+	while (cursor != ecrs.registry.invalidEntity && cursor != levelRoot && depth < chain.length) {
+		chain[depth++] = cursor;
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, cursor);
+		if (parent is null) break;
+		cursor = parent.parent;
+	}
+	if (depth == 0) return doir.core.strings.unnamed;
+	fp.string.String mangled;
+	scope(exit) fp.string.free(mangled);
+	foreach_reverse (i; 0 .. depth) {
+		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, chain[i]);
+		if (named is null) return doir.core.strings.unnamed;
+		if (i + 1 < depth && !fp.string.concatenate(mangled, ".")) return doir.core.strings.unnamed;
+		if (!fp.string.concatenate(mangled, doir.core.strings.text(*evaluation.strings, named.value))) return doir.core.strings.unnamed;
+	}
+	return doir.core.strings.intern(*evaluation.strings, fp.string.slice(mangled));
+}
+
+// bounded: `depth <= 16`, namespace nesting depth
+private bool collectExternDefs(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block, const(char)[] prefix, ref fp.dynarray.DynamicArray!ExternSymbolEntry outEntries, size_t depth) {
+	if (depth > 16 || evaluation.strings is null) return true;
+	auto store = evaluation.store;
+	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, block);
+	if (entries is null) return true;
+	foreach (entry; fp.dynarray.slice(entries.related)) {
+		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, entry);
+		const spelled = named is null ? null : doir.core.strings.text(*evaluation.strings, named.value);
+		const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, entry);
+		immutable isNs = flags !is null && (flags.flags & doir.core.components.ast.Flags.Namespace) != 0;
+		if (isNs && ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, entry)) {
+			fp.string.String nextPrefix;
+			scope(exit) fp.string.free(nextPrefix);
+			if (prefix.length != 0 && (!fp.string.concatenate(nextPrefix, prefix) || !fp.string.concatenate(nextPrefix, ".")))
+				return false;
+			if (spelled.length != 0 && !fp.string.concatenate(nextPrefix, spelled)) return false;
+			if (!collectExternDefs(evaluation, entry, fp.string.slice(nextPrefix), outEntries, depth + 1)) return false;
+			continue;
+		}
+		if (!doir.core.evaluation.hasBody(*store, entry)) continue;
+		doir.core.strings.StringId symId = doir.core.strings.unnamed;
+		if (const renamed = ecrs.context.findComponent!(doir.core.components.types.SymbolName)(*store, entry))
+			symId = renamed.value;
+		else if (spelled.length != 0)
+			symId = prefix.length == 0 ? named.value : internJoined(*evaluation.strings, prefix, spelled);
+		if (symId != doir.core.strings.unnamed && !fp.dynarray.pushBack(outEntries, ExternSymbolEntry(symId, entry)))
+			return false;
+	}
+	return true;
+}
+
+private doir.core.strings.StringId internJoined(ref doir.core.strings.Strings strings, const(char)[] prefix, const(char)[] leaf) {
+	fp.string.String full;
+	scope(exit) fp.string.free(full);
+	if (!fp.string.concatenate(full, prefix) || !fp.string.concatenate(full, ".") || !fp.string.concatenate(full, leaf))
+		return doir.core.strings.unnamed;
+	return doir.core.strings.intern(strings, fp.string.slice(full));
+}
+
+private const(ExternSymbolEntry)[] externEntriesForLevel(ref State state, ecrs.registry.EntityId levelRoot) {
+	foreach (ref cached; fp.dynarray.slice(state.externLevels))
+		if (cached.root == levelRoot) return fp.dynarray.slice(cached.entries);
+	ExternLevelCache fresh;
+	fresh.root = levelRoot;
+	if (!collectExternDefs(*state.evaluation, levelRoot, null, fresh.entries, 0)) {
+		fp.dynarray.free(fresh.entries);
+		state.evaluation.refused = true;
+		return null;
+	}
+	std.algorithm.sorting.sort!((ref firstEntry, ref secondEntry) => firstEntry.symbol.value < secondEntry.symbol.value)(fp.dynarray.slice(fresh.entries));
+	if (!fp.dynarray.pushBack(state.externLevels, fresh)) {
+		fp.dynarray.free(fresh.entries);
+		state.evaluation.refused = true;
+		return null;
+	}
+	return fp.dynarray.slice(state.externLevels[fp.dynarray.size(state.externLevels) - 1].entries);
+}
+
+private enum ExternLookup : ubyte { notFound, bound, failed }
+
+private struct ExternResolution {
+	ExternLookup status = ExternLookup.notFound;
+	ecrs.registry.EntityId definition = ecrs.registry.invalidEntity;
+	bool isEmitter = false;
+}
+
+private ExternResolution verifyExternMatch(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, ecrs.registry.EntityId found, ecrs.registry.EntityId defLevelRoot) {
+	if (!doir.core.evaluation.ensureBodyHydrated(evaluation, found))
+		return ExternResolution(ExternLookup.failed);
+	immutable isEmitter = isMachineEmitterBody(evaluation, found, defLevelRoot);
+	if (!isEmitter) {
+		immutable protoType = functionTypeOf(evaluation, callee);
+		immutable defType = functionTypeOf(evaluation, found);
+		if (protoType != ecrs.registry.invalidEntity && defType != ecrs.registry.invalidEntity
+			&& !doir.core.types.equivalent(evaluation, protoType, defType)) {
+			cast(void) failLowering(evaluation, line, "I-Extern: the definition bound to this prototype does not have an equivalent function type (S-Struct)", "give the definition the exact parameter and return types of the prototype");
+			return ExternResolution(ExternLookup.failed);
+		}
+	}
+	return ExternResolution(ExternLookup.bound, found, isEmitter);
+}
+
+// The enclosing level root in `evaluation.levels` that owns `entity` (stopping at nested namespaces promoted via `compiler.levels.make`), or `invalidEntity`.
+private ecrs.registry.EntityId owningLevelRoot(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
+	auto store = evaluation.store;
+	foreach (climb; 0 .. 2 * doir.core.limits.maxChain) {
+		if (doir.core.evaluation.levelOf(evaluation, entity) != fp.pointer.notFound) return entity;
+		if (auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, entity)) entity = parent.parent;
+		else if (auto made = ecrs.context.findComponent!(doir.core.components.semantics.MadeFor)(*store, entity)) entity = made.declaration;
+		else return ecrs.registry.invalidEntity;
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+// Binds bodyless prototype `callee` to the lowest-ranked definition with the same `SymbolName` in `LevelOf(callee)` or `View_τ(LevelOf(callee))` (`I-Extern`).
+private ExternResolution resolveExternDefinition(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee) {
+	auto evaluation = state.evaluation;
+	immutable calleeRoot = owningLevelRoot(*evaluation, callee);
+	immutable calleeLevel = calleeRoot == ecrs.registry.invalidEntity ? fp.pointer.notFound : doir.core.evaluation.levelOf(*evaluation, calleeRoot);
+	immutable symId = effectiveSymbolId(*evaluation, callee, calleeRoot);
+	if (symId == doir.core.strings.unnamed || calleeLevel == fp.pointer.notFound) return ExternResolution.init;
+	const levels = fp.dynarray.slice(evaluation.levels);
+	if (levels.length == 0) return ExternResolution.init;
+	immutable levelCount = levels.length;
+	immutable builtinIndex = levelCount - 1;
+	for (size_t index = levelCount; index-- > calleeLevel;) {
+		if (index == builtinIndex && calleeLevel != builtinIndex) continue;
+		if (index != calleeLevel && !doir.core.evaluation.sees(*evaluation, calleeLevel, index)) continue;
+		const entries = externEntriesForLevel(state, levels[index]);
+		if (evaluation.refused) return ExternResolution(ExternLookup.failed);
+		immutable at = fp.algorithms.lowerBound!((ref const ExternSymbolEntry item, uint id) => item.symbol.value < id)(entries, symId.value);
+		size_t matches = 0;
+		ecrs.registry.EntityId found = ecrs.registry.invalidEntity;
+		for (size_t k = at; k < entries.length && entries[k].symbol == symId; ++k) {
+			if (entries[k].definition == callee) continue;
+			found = entries[k].definition;
+			++matches;
+		}
+		if (matches > 1) {
+			cast(void) failLowering(*evaluation, line, "I-Extern: ambiguous binding — multiple definitions at the same level share this prototype's symbol name", "keep one definition per symbol at each level or move one to a lower level");
+			return ExternResolution(ExternLookup.failed);
+		}
+		if (matches == 1)
+			return verifyExternMatch(*evaluation, line, callee, found, levels[index]);
+	}
+	return resolveStdEmulatedFallback(state, line, callee, calleeRoot, calleeLevel, symId);
+}
+
+private bool levelDeclaresStd(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId root) {
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, root);
+	if (block is null || evaluation.strings is null) return false;
+	foreach (entry; fp.dynarray.slice(block.related)) {
+		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, entry);
+		if (named !is null && doir.core.strings.text(*evaluation.strings, named.value) == "std") return true;
+	}
+	return false;
+}
+
+// Falls back to `std`'s emulated definition when a target-level `std.*` prototype has no hardware body (`I-Extern`).
+private ExternResolution resolveStdEmulatedFallback(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, ecrs.registry.EntityId calleeRoot, size_t calleeLevel, doir.core.strings.StringId symId) {
+	auto evaluation = state.evaluation;
+	if (calleeRoot != state.targetHost || evaluation.strings is null) return ExternResolution.init;
+	if (!fp.string.startsWith(doir.core.strings.text(*evaluation.strings, symId), "std.")) return ExternResolution.init;
+	const levels = fp.dynarray.slice(evaluation.levels);
+	for (size_t index = calleeLevel; index-- > 0;) {
+		if (!doir.core.evaluation.sees(*evaluation, index, calleeLevel)) continue;
+		if (!levelDeclaresStd(*evaluation, levels[index])) continue;
+		const entries = externEntriesForLevel(state, levels[index]);
+		if (evaluation.refused) return ExternResolution(ExternLookup.failed);
+		immutable at = fp.algorithms.lowerBound!((ref const ExternSymbolEntry item, uint id) => item.symbol.value < id)(entries, symId.value);
+		size_t matches = 0;
+		ecrs.registry.EntityId found = ecrs.registry.invalidEntity;
+		for (size_t k = at; k < entries.length && entries[k].symbol == symId; ++k) {
+			if (entries[k].definition == callee) continue;
+			found = entries[k].definition;
+			++matches;
+		}
+		if (matches == 1)
+			return verifyExternMatch(*evaluation, line, callee, found, levels[index]);
+	}
+	return ExternResolution.init;
+}
+
 // bounded: `maxDepth`, through `inlineUserCall`
 private Lowered lowerTargetCall(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(Binding)[] given, size_t depth, RegionMode mode) {
 	auto evaluation = state.evaluation;
 	auto store = evaluation.store;
-	if (path.length != 0) {
-		immutable targetDef = findTargetStd(*evaluation, state.targetHost, path);
-		if (targetDef != ecrs.registry.invalidEntity) {
-			if (isMachineEmitterBody(*evaluation, targetDef, state.targetHost))
-				return emitFlatPrimitive(state, line, callee, path, given);
-			if (shouldInlineCallee(state, targetDef, given))
-				return inlineUserCall(state, line, targetDef, given, depth, mode);
-			return emitDirectUserCall(state, line, targetDef, given);
-		}
-		if (!doir.core.evaluation.hasBody(*store, callee)) {
-			doir.core.evaluation.pending(*evaluation, line, "the host target gives this callee no body to lower it with yet");
-			return Lowered.pending;
-		}
-		return inlineUserCall(state, line, callee, given, depth, mode);
-	}
 	if (ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*store, callee))
 		return emitDirectUserCall(state, line, callee, given);
-	if (doir.core.evaluation.hasBody(*store, callee) && isMachineEmitterBody(*evaluation, callee, state.targetHost))
-		return emitFlatPrimitive(state, line, callee, path, given);
-	if (!doir.core.evaluation.hasBody(*store, callee)) {
-		if (evaluation.externalHook !is null && evaluation.externalHook(evaluation.externalContext, callee))
-			return emitFlatCall(state, line, callee, given);
-		doir.core.evaluation.pending(*evaluation, line, "core lowering cannot lower a call to an external prototype without a body");
-		return Lowered.pending;
+	if (doir.core.evaluation.hasBody(*store, callee)) {
+		immutable defRoot = owningLevelRoot(*evaluation, callee);
+		if (defRoot != ecrs.registry.invalidEntity && isMachineEmitterBody(*evaluation, callee, defRoot))
+			return emitFlatPrimitive(state, line, callee, path, given);
+		if (shouldInlineCallee(state, callee, given)) return inlineUserCall(state, line, callee, given, depth, mode);
+		return emitDirectUserCall(state, line, callee, given);
 	}
-	if (shouldInlineCallee(state, callee, given)) return inlineUserCall(state, line, callee, given, depth, mode);
-	return emitDirectUserCall(state, line, callee, given);
+	immutable bound = resolveExternDefinition(state, line, callee);
+	final switch (bound.status) {
+		case ExternLookup.failed: return Lowered.failed;
+		case ExternLookup.bound:
+			if (bound.isEmitter) return emitFlatPrimitive(state, line, callee, path, given);
+			if (shouldInlineCallee(state, bound.definition, given))
+				return inlineUserCall(state, line, bound.definition, given, depth, mode);
+			return emitDirectUserCall(state, line, bound.definition, given);
+		case ExternLookup.notFound: break;
+	}
+	if (evaluation.externalHook !is null && evaluation.externalHook(evaluation.externalContext, callee))
+		return emitFlatCall(state, line, callee, given);
+	doir.core.evaluation.pending(*evaluation, line, path.length != 0
+		? "the host target gives this callee no body to lower it with yet"
+		: "core lowering cannot lower a call to an external prototype without a body");
+	return Lowered.pending;
 }
 
 // bounded: `maxDepth`, through `inlineUserCall`
@@ -1224,8 +1456,12 @@ private Lowered lowerCallOrFold(ref State state, ecrs.registry.EntityId line, ec
 	immutable deferHook = state.dynamicDepth > 0 && isEffectfulHook(path);
 	immutable isHostExternal = path.length == 0 && !doir.core.evaluation.hasBody(*store, callee)
 		&& evaluation.externalHook !is null && evaluation.externalHook(evaluation.externalContext, callee);
-	immutable neverComptime = (doir.core.folding.calleeFlags(*evaluation, line) & doir.core.components.ast.Flags.NeverComptime) != 0;
-	if (!hasRuntime && !deferHook && !neverComptime && !isHostExternal && !isPerExecutionPrimitive(path, state.mode)) {
+	immutable flags = doir.core.folding.calleeFlags(*evaluation, line);
+	immutable neverComptime = (flags & doir.core.components.ast.Flags.NeverComptime) != 0;
+	immutable inlineBody = state.mode == LowerMode.runtime && (flags & doir.core.components.ast.Flags.Inline) != 0
+		&& (flags & doir.core.components.ast.Flags.AlwaysComptime) == 0 && doir.core.evaluation.hasBody(*store, callee)
+		&& !isIntrinsicPrimitive(path);
+	if (!hasRuntime && !deferHook && !neverComptime && !inlineBody && !isHostExternal && !isPerExecutionPrimitive(path, state.mode)) {
 		immutable folded = foldCallLine(state, line, given, false);
 		if (folded != Lowered.pending) return folded;
 	}
@@ -1399,7 +1635,8 @@ private Lowered finalizeIfJoin(ref State state, ecrs.registry.EntityId line, boo
 
 private ecrs.registry.EntityId emitStackCell(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId elementType) {
 	if (state.handles.stackAllocate == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
-	immutable pointerType = doir.core.types.constructed(*state.evaluation, state.handles.stackAllocate, line, elementType, 0, doir.core.components.ast.ReservedUnique.structural, doir.core.types.Layout(size_t.sizeof * 8, size_t.sizeof * 8));
+	immutable ptrBits = state.evaluation.targetPointerBits != 0 ? state.evaluation.targetPointerBits : size_t.sizeof * 8;
+	immutable pointerType = doir.core.types.constructed(*state.evaluation, state.handles.stackAllocate, line, elementType, 0, doir.core.components.ast.ReservedUnique.structural, doir.core.types.Layout(ptrBits, ptrBits));
 	if (pointerType == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
 	immutable typeHolder = createComptimeHolder(state, line, doir.core.resolution.builtinNamed(*state.evaluation, "type"), doir.core.components.semantics.Comptime([elementType], 0, doir.core.components.semantics.ComptimeKind.entity));
 	if (typeHolder == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
@@ -1430,9 +1667,16 @@ private Lowered lowerFor(ref State state, ecrs.registry.EntityId line, const(Bin
 	return lowerLoopCore(state, line, ecrs.registry.invalidEntity, given[1], given[2].value.entity, given[3], depth);
 }
 
+private ecrs.registry.EntityId conditionNotHandle(ref State state) {
+	if (state.targetHost == ecrs.registry.invalidEntity || findTargetStd(*state.evaluation, state.targetHost, "logical_not") != ecrs.registry.invalidEntity)
+		return state.handles.logicalNot;
+	return state.handles.bitwiseNot != ecrs.registry.invalidEntity ? state.handles.bitwiseNot : state.handles.logicalNot;
+}
+
 // bounded: `maxDepth`, through `lowerBlockEntries`
 private Lowered lowerLoopCore(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId, ref const Binding condBlock, ecrs.registry.EntityId stepEntity, ref const Binding bodyBlock, size_t depth) {
-	if (state.handles.placeLabel == ecrs.registry.invalidEntity || state.handles.jumpTo == ecrs.registry.invalidEntity || state.handles.jumpToIf == ecrs.registry.invalidEntity || state.handles.logicalNot == ecrs.registry.invalidEntity) {
+	immutable notOp = conditionNotHandle(state);
+	if (state.handles.placeLabel == ecrs.registry.invalidEntity || state.handles.jumpTo == ecrs.registry.invalidEntity || state.handles.jumpToIf == ecrs.registry.invalidEntity || notOp == ecrs.registry.invalidEntity) {
 		doir.core.evaluation.pending(*state.evaluation, line, "lowering loops requires `std.place_label`, `std.jump_to`, `std.jump_to_if`, and `std.logical_not`");
 		return Lowered.pending;
 	}
@@ -1454,7 +1698,7 @@ private Lowered lowerLoopCore(ref State state, ecrs.registry.EntityId line, ecrs
 	}
 	if (condYield.value.kind != BindingKind.comptime) {
 		ecrs.registry.EntityId[1] notArg = [condYield.value.loweredEntity];
-		immutable stopping = emitCallStatement(state, line, state.handles.logicalNot, state.handles.u1Type, notArg[]);
+		immutable stopping = emitCallStatement(state, line, notOp, state.handles.u1Type, notArg[]);
 		if (stopping == ecrs.registry.invalidEntity) return Lowered.failed;
 		ecrs.registry.EntityId[2] exitArgs = [stopping, exitLabel];
 		if (emitCallStatement(state, line, state.handles.jumpToIf, state.handles.voidType, exitArgs[]) == ecrs.registry.invalidEntity) return Lowered.failed;
@@ -1541,7 +1785,8 @@ private bool shouldInlineCallee(ref State state, ecrs.registry.EntityId callee, 
 	auto evaluation = state.evaluation;
 	auto store = evaluation.store;
 	char[256] buffer;
-	if (doir.core.folding.stdPath(*evaluation, callee, buffer).length != 0) return true;
+	const stdName = doir.core.folding.stdPath(*evaluation, callee, buffer);
+	if (stdName.length != 0 && !fp.string.startsWith(stdName, "emulated.") && !fp.string.startsWith(stdName, "os.")) return true;
 	immutable fnType = functionTypeOf(*evaluation, callee);
 	if (fnType == ecrs.registry.invalidEntity) return true;
 	immutable flags = doir.core.types.flagsAt(*evaluation, fnType, doir.core.positions.end);

@@ -273,6 +273,201 @@ bool applyTarget(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.E
 }
 
 
+// --- overload sets -----------------------------------------------------------
+
+/// Whether `entity` (followed through aliases) is an overload set created by `std.functions.create_overload_set` (`TF-Overload`).
+///
+/// Params:
+///   store = The ECRS store.
+///   entity = Entity id to test.
+///
+/// Returns: True when `entity` names an overload set.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// assert(!isOverloadSet(store, ecrs.context.addEntity(store)));
+/// ---
+bool isOverloadSet(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	immutable resolved = doir.core.types.through(store, entity);
+	return ecrs.context.hasComponent!(doir.core.components.effects.OverloadsLog)(store, resolved)
+		|| ecrs.context.hasComponent!(doir.core.components.effects.Overloads)(store, resolved);
+}
+
+/// Creates a fresh empty overload set owned by `site`'s level (`TF-Overload`).
+/// Returns `invalidEntity` on allocation refusal, setting `evaluation.refused`.
+///
+/// Params:
+///   evaluation = Core evaluation owning the store.
+///   site = Call declaration creating the overload set.
+///
+/// Returns: The newly created overload set entity id, or `invalidEntity`.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable set = createOverloadSet(evaluation, ecrs.context.addEntity(store));
+/// assert(set != ecrs.registry.invalidEntity);
+/// assert(isOverloadSet(store, set));
+/// ---
+ecrs.registry.EntityId createOverloadSet(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site) {
+	auto store = evaluation.store;
+	immutable fresh = doir.core.evaluation.createEntity(evaluation, site);
+	if (fresh == ecrs.registry.invalidEntity) {
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	bool made = ecrs.context.ensureComponent!(doir.core.components.effects.OverloadsLog)(*store, fresh) !is null
+		&& ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, fresh, doir.core.components.semantics.MadeFor([site]))
+		&& doir.core.evaluation.wrote!(doir.core.components.effects.OverloadsLog)(evaluation, fresh)
+		&& doir.core.evaluation.wrote!(doir.core.components.semantics.MadeFor)(evaluation, fresh);
+	if (made) {
+		if (const siteType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, site)) {
+			immutable setType = doir.core.types.through(*store, siteType.type);
+			if (setType != ecrs.registry.invalidEntity) {
+				made = ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, fresh, doir.core.components.ast.TypeOf([setType]))
+					&& doir.core.evaluation.wrote!(doir.core.components.ast.TypeOf)(evaluation, fresh);
+			}
+		}
+	}
+	if (made) return fresh;
+	if (evaluation.createHook is null) ecrs.context.removeEntity(*store, fresh);
+	evaluation.refused = true;
+	return ecrs.registry.invalidEntity;
+}
+
+/// Appends function `member` to overload set `setEntity` at `site`'s lexical position (`TF-Overload`, `M-Lexical`, `M-Freeze`).
+/// Returns false on diagnostic failure or allocation refusal.
+///
+/// Params:
+///   evaluation = Core evaluation owning the store and positions.
+///   site = Call declaration invoking `add_overload`.
+///   setEntity = Target overload set entity.
+///   member = Function entity to add to the set.
+///
+/// Returns: True on success, false on diagnostic failure or refusal.
+/// Examples:
+/// ---
+/// static import doir.core.components.ast;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable site = ecrs.context.addEntity(store), fnType = ecrs.context.addEntity(store), fn = ecrs.context.addEntity(store);
+/// ecrs.context.addComponent!(doir.core.components.ast.TypeDefinition)(store, fnType);
+/// ecrs.context.addComponent!(doir.core.components.ast.FunctionInputs)(store, fnType);
+/// ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(store, fn, doir.core.components.ast.TypeOf([fnType]));
+/// immutable set = createOverloadSet(evaluation, site);
+/// assert(addOverload(evaluation, site, set, fn));
+/// ---
+bool addOverload(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId setEntity, ecrs.registry.EntityId member) {
+	auto store = evaluation.store;
+	immutable targetSet = doir.core.types.through(*store, setEntity);
+	immutable targetMember = doir.core.types.through(*store, member);
+	if (!isOverloadSet(*store, targetSet)) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "TF-Overload: first argument to std.functions.add_overload is not an overload set", "create an overload set with std.functions.create_overload_set first");
+		return false;
+	}
+	doir.core.types.demand(evaluation, targetMember);
+	const memberType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, targetMember);
+	immutable resolvedType = memberType is null ? ecrs.registry.invalidEntity : doir.core.types.demandThrough(evaluation, memberType.type);
+	if (isOverloadSet(*store, targetMember) || resolvedType == ecrs.registry.invalidEntity
+		|| doir.core.types.shapeOf(*store, resolvedType) != doir.core.types.Shape.function_) {
+		immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([targetMember], "this is not a function declaration")];
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "TF-Overload: std.functions.add_overload expects a function member", "pass a function declaration, not a value or another overload set", related[]);
+		return false;
+	}
+	immutable ownRoot = rootOf(*store, site), setRoot = rootOf(*store, targetSet);
+	immutable own = ownRoot == ecrs.registry.invalidEntity ? fp.pointer.notFound : doir.core.evaluation.levelOf(evaluation, ownRoot);
+	immutable setLevel = setRoot == ecrs.registry.invalidEntity ? fp.pointer.notFound : doir.core.evaluation.levelOf(evaluation, setRoot);
+	if (own != fp.pointer.notFound && setLevel != fp.pointer.notFound && setLevel > own) {
+		reportFrozen(evaluation, site, targetSet, false);
+		return false;
+	}
+	if (setRoot != ecrs.registry.invalidEntity && setRoot != ownRoot && ecrs.context.hasComponent!(doir.core.components.effects.FrozenRoot)(*store, setRoot)) {
+		reportFrozen(evaluation, site, targetSet, true);
+		return false;
+	}
+	const key = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*store, site);
+	immutable at = key is null ? doir.core.positions.end : key.at;
+	immutable owner = evaluation.logOwner == ecrs.registry.invalidEntity ? site : evaluation.logOwner;
+	auto log = ecrs.context.ensureComponent!(doir.core.components.effects.OverloadsLog)(*store, targetSet);
+	alias Entry = doir.core.logs.Entry!(ecrs.relation.Relation!1);
+	if (log !is null && (evaluation.positions is null ? fp.dynarray.pushBack(log.entries, Entry([owner], at, ecrs.relation.Relation!1([targetMember])))
+		: doir.core.logs.insertInOrder(*evaluation.positions, log.entries, Entry([owner], at, ecrs.relation.Relation!1([targetMember]))))
+		&& doir.core.evaluation.wroteWith(evaluation, targetSet, ecrs.registry.componentId!(doir.core.components.effects.OverloadsLog)(), &doir.core.logs.removeOwnerEntries!(doir.core.components.effects.OverloadsLog), &doir.core.logs.ownerHash!(doir.core.components.effects.OverloadsLog))) {
+		return true;
+	}
+	evaluation.refused = true;
+	return false;
+}
+
+private bool appendUnique(ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) items, ecrs.registry.EntityId entity) {
+	foreach (existing; fp.dynarray.slice(items))
+		if (existing == entity) return true;
+	return fp.dynarray.pushBack(items, entity);
+}
+
+/// Collects the member functions of overload set `setEntity` visible at `at`, in lexical order, deduplicated (`TF-Overload`, `M-Lexical`).
+///
+/// Params:
+///   evaluation = Core evaluation owning the store and optional query hook.
+///   setEntity = Overload set entity.
+///   at = Lexical position of the call site.
+///   outMembers = Appends visible member function entities here.
+///
+/// Returns: True on success, false on allocation refusal.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import doir.core.positions;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// static import fp.dynarray;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// fp.dynarray.DynamicArray!(ecrs.registry.EntityId) members;
+/// scope(exit) fp.dynarray.free(members);
+/// assert(overloadsAt(evaluation, ecrs.context.addEntity(store), doir.core.positions.end, members));
+/// assert(fp.dynarray.size(members) == 0);
+/// ---
+bool overloadsAt(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId setEntity, doir.core.positions.Position at, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) outMembers) {
+	immutable targetSet = doir.core.types.through(*evaluation.store, setEntity);
+	if (evaluation.overloadsHook !is null)
+		return evaluation.overloadsHook(evaluation.overloadsContext, targetSet, at, outMembers);
+	if (const frozen = ecrs.context.findComponent!(doir.core.components.effects.Overloads)(*evaluation.store, targetSet)) {
+		foreach (member; fp.dynarray.slice(frozen.related))
+			if (!appendUnique(outMembers, member)) {
+				evaluation.refused = true;
+				return false;
+			}
+		return true;
+	}
+	bool ok = true;
+	if (evaluation.positions !is null) {
+		doir.core.logs.fold!(doir.core.components.effects.OverloadsLog, ecrs.relation.Relation!1)(*evaluation.store, *evaluation.positions, targetSet, at, (ref const ecrs.relation.Relation!1 added) {
+			if (ok && !appendUnique(outMembers, added.related[0])) ok = false;
+		});
+	} else if (at == doir.core.positions.end) {
+		if (const log = ecrs.context.findComponent!(doir.core.components.effects.OverloadsLog)(*evaluation.store, targetSet))
+			foreach (ref entry; fp.dynarray.slice(log.entries))
+				if (ok && !appendUnique(outMembers, entry.effect.related[0])) ok = false;
+	}
+	if (!ok) evaluation.refused = true;
+	return ok;
+}
+
+
 // --- freezing ----------------------------------------------------------------
 
 /// Folds the flags log of every entity of the level rooted at `root` into its `FrozenFlags`, the flags with every modifier applied, which readers across levels read by entity alone (`L-Freeze`, `M-Freeze`).
@@ -300,16 +495,32 @@ bool freeze(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Entity
 		evaluation.refused = true;
 		return false;
 	}
-	immutable id = ecrs.registry.componentId!(doir.core.components.effects.FlagsLog)();
-	auto storage = id == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, id);
-	if (storage is null) return true;
-	// Every entity with a log, former results included, which have no place in the tree but a level all the same.
-	foreach (entity; ecrs.storage.slotOwnersOf(*storage)) {
-		if (entity == ecrs.registry.invalidEntity || rootOf(*store, entity) != root) continue;
-		immutable flags = doir.core.types.flagsAt(evaluation, entity, doir.core.positions.end);
-		if (!ecrs.context.setComponent!(doir.core.components.effects.FrozenFlags)(*store, entity, doir.core.components.effects.FrozenFlags(flags)) || !doir.core.evaluation.wrote!(doir.core.components.effects.FrozenFlags)(evaluation, entity)) {
-			evaluation.refused = true;
-			return false;
+	immutable flagsId = ecrs.registry.componentId!(doir.core.components.effects.FlagsLog)();
+	if (auto storage = flagsId == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, flagsId)) {
+		// Every entity with a log, former results included, which have no place in the tree but a level all the same.
+		foreach (entity; ecrs.storage.slotOwnersOf(*storage)) {
+			if (entity == ecrs.registry.invalidEntity || rootOf(*store, entity) != root) continue;
+			immutable flags = doir.core.types.flagsAt(evaluation, entity, doir.core.positions.end);
+			if (!ecrs.context.setComponent!(doir.core.components.effects.FrozenFlags)(*store, entity, doir.core.components.effects.FrozenFlags(flags)) || !doir.core.evaluation.wrote!(doir.core.components.effects.FrozenFlags)(evaluation, entity)) {
+				evaluation.refused = true;
+				return false;
+			}
+		}
+	}
+	immutable overloadsId = ecrs.registry.componentId!(doir.core.components.effects.OverloadsLog)();
+	if (auto storage = overloadsId == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, overloadsId)) {
+		foreach (entity; ecrs.storage.slotOwnersOf(*storage)) {
+			if (entity == ecrs.registry.invalidEntity || rootOf(*store, entity) != root) continue;
+			doir.core.components.effects.Overloads frozen;
+			bool owned = true;
+			scope(exit) if (owned) frozen.finalize();
+			if (!overloadsAt(evaluation, entity, doir.core.positions.end, frozen.related)) return false;
+			if (!ecrs.context.setComponent!(doir.core.components.effects.Overloads)(*store, entity, frozen)
+				|| !doir.core.evaluation.wrote!(doir.core.components.effects.Overloads)(evaluation, entity)) {
+				evaluation.refused = true;
+				return false;
+			}
+			owned = false;
 		}
 	}
 	return true;

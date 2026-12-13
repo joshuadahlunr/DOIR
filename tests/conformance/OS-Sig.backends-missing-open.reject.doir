@@ -1,0 +1,12 @@
+// OS-Sig: std.os sits over this target, and pasting no operating system leaves `std.os.*` missing.
+no_os_backend : namespace = {
+	machine_path : compiler.byte_pointer = "../../reference/machine.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(machine_path)
+	format_path : compiler.byte_pointer = "../../reference/format.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+}
+export targets : namespace = {
+	export no_os : compiler.level = compiler.levels.make(no_os_backend)
+	_ : compiler.level = compiler.levels.lower_to(no_os, compiler.levels.builtin, no_os_backend.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, no_os, no_os_backend.machine.schedule)
+}

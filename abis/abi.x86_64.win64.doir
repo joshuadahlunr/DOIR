@@ -1,6 +1,9 @@
-// Microsoft x64 (Win64) calling convention (`roadmap.md` Phase 14, `T-Sig`, `REG-Phys`).
+// Microsoft x64 (Win64) calling convention (`roadmap.md` Phases 14 & 15, `T-Sig`, `REG-Phys`).
 // Pairs with `architectures/architecture.x86.doir`, an operating system (`os.windows.doir` or `os.freestanding.doir`), and an executable format (`format.pe.doir`, `format.flat.doir`, or `format.hex.doir`).
-// Supplies Win64 register classes, unified positional argument slots (`rcx/xmm0`, `rdx/xmm1`, `r8/xmm2`, `r9/xmm3`), 32-byte shadow space, GPR + XMM6..12 callee-saved register preservation, and 16-byte stack alignment.
+// Pastes `architectures/architecture.x86.64.doir` for 64-bit/SSE2 registers and hardware overrides, and supplies Win64 register classes, unified positional argument slots (`rcx/xmm0`..`r9/xmm3`), 32-byte shadow space, GPR + XMM6..12 callee-saved register preservation, and 16-byte stack alignment.
+
+x86_64_ext_path : compiler.byte_pointer = "../architectures/architecture.x86.64.doir"
+_ : compiler.pointer_sized = compiler.paste_file(x86_64_ext_path)
 
 // Microsoft x64 register classes merged into `machine` (`R-Merge`, `REG-Phys`).
 // `rax`, `rsp`, `rbp`, and `xmm15` are reserved outside allocatable banks; `r10..r11` and `xmm13..xmm14` are spill scratch registers.

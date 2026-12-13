@@ -573,21 +573,24 @@ Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/
 - **Verification:** Full-profile conformance (`47/47`, including `T-Live`, `T-Bridge`, `T-Order`, `T-Split`, `T-Device`, `O-Bundle` accept/reject cases) and `tests/multitarget_run.py` (5/5: `O-Bundle` x86-64 ELF + Mizu unpacked, executed natively + via `doir run`, and byte-for-byte identical to single-target builds; executable System V ELF → 6-argument Win64 flat-binary kernel `T-Bridge` + `T-Order` memory barrier + `T-Device` running natively on Linux x86-64; dual-target Linux ELF + Windows PE32+ verified with native execution + `llvm-readobj`/`llvm-objdump`; `O-Artifact` cross-target collision rejection; diagnostic verification), wired into `tools/test_all.py`.
   (macOS `os.macos.doir`, `format.macho.doir`, `format.universal.doir`, and `architectures/architecture.arm64.doir` follow in Phase 18.)
 
-### Phase 15: Standard Library (`std`) Integration
+### Phase 15: Standard Library (`std`) Integration — **Complete**
 - **Goal:** Self-contained `standard.doir` compiled over multiple machine targets.
   DOIR compiles `standard.doir` from source over its DOIR-source backends, and the core's native `std` (Phase 10) is the reference their results are checked against.
-- **Reference:** `standard.doir`; port `test_standard.doir` from `tree/D` (not yet in this repository).
-- **Deliverables:**
-  - A second CPU backend: a 32-bit variant of the Mizu backend, which provides `machine.u32` as its pointer width and lacks `machine.u64`.
-  - `standard.doir` compiled in one build over the Mizu target and that variant's (Phase 14), with an optional name (`T-Optional`) one provides and the other lacks, used behind `std.numbers.integer_available` so `C-Splice` drops it where it is absent.
-  - Every `std` prototype that is not a host hook bound to a body on both backends (`I-Extern`), checked against `reference/machine.doir`: the backend's own, or the software body `standard.emulated.doir` gives `std`, which the lowest-ranked definition replaces.
-    The 32-bit variant defines only the primitives of `reference/machine.doir`'s first `std` block, so the emulation is what it runs.
-    It also declares `machine.f32` but defines nothing in `std.float` (`N-Kind`), so its binary32 arithmetic is the software floats, whose steps `tests/software_float.py` already checks.
-  - Overload sets (`TF-Overload`): the `std.meta.functions.create_overload_set` and `add_overload` hooks, and call resolution as a query keyed by ⟨call, position⟩ that picks the one viable exact member, else the one viable generic one.
-  - The operating system (Part II §19): each backend pastes a machine and an operating system (`OS-Target`), Mizu with `os.freestanding.doir` and a native one with `os.linux.doir` or `os.windows.doir`, and every `std.os` prototype binds on both targets, checked against `reference/operating_system.doir` (`OS-Sig`).
-    That needs the floor's `compiler.library`, `load_library`, `load_from_library` and `set_symbol_name` (`H-Boot`) on the `HostServices` entries `std`'s twins use, and the comptime host serving `std.os` from the native operating system, evaluated for comptime alone when the target's is another (`OS-Comptime`).
-- **Verification:** `test_standard.doir` compiles and passes verification without errors on both targets, and gives the same results on the variant, which emulates, as on Mizu, which does not: bit for bit for floats, NaN payloads aside.
-  A program over `std.os` prints, reads back a file it wrote and joins a thread on the native target, gets `errors.unsupported` on freestanding Mizu, and reads the build machine's page size at comptime on both.
+- **Status (Complete):**
+  - **Parameterized 32/64-bit x86 architecture, 32-bit `x86_32` emulated backend, and 4-layer starter templates:**
+    - Parameterized `architectures/architecture.x86.doir` (with `architectures/architecture.x86.64.doir` alias), renamed 64-bit ABIs to `abis/abi.x86_64.sysv.doir` and `abis/abi.x86_64.win64.doir`, and added 32-bit `abis/abi.x86_32.sysv.doir` (System V i386 / cdecl, `pointer_bits = 32`, lacking `u64`/`i64`/`f64`, defining only minimal `std` primitives so integer operations and IEEE-754 `f32` arithmetic run 100% through `std/standard.emulated.doir`).
+    - Parameterized `formats/format.elf.doir` (ELF32 + ELF64) and `os/os.linux.doir` (ILP32 + LP64 struct layouts, `stat`, `time`, `pthread_mutex_t`, `pthread_cond_t`).
+    - Added minimal + commented optional 4-layer backend starter templates in `reference/architecture.doir`, `reference/abi.doir`, refreshed `reference/operating_system.doir` and `reference/format.doir` (with `reference/machine.doir` kept as a backwards-compatible overview).
+  - **Target-aware `T-Optional`, `C-Splice`, `TF-Overload`, `I-Extern`, `std.functions.address`, and strict `OS-Sig`:**
+    - `std.numbers.{integer_available, float_available}` inspect the active target's `machine.*` namespace (`T-Optional`, `H-Target`), and `doir.core.evaluation` implements `C-Splice` skipping untaken comptime `std.if` branches so absent optional types (`u64`/`i64`/`f64` on `x86_32`) are parsed but never resolved, typed, or evaluated.
+    - Implemented `TF-Overload` (`std.meta.functions.{create_overload_set, add_overload}`, lexical-order query-backed resolution preferring the unique viable exact match, else the unique viable generic match) and `std.functions.address`.
+    - Implemented general `I-Extern` symbol binding, lazy specialized lowering of `std/standard.emulated.doir` and `std/standard.os.doir`'s `os.emulated`, `targetPointerBits` propagation across target switches, comptime `std.pointers.null()` folding in runtime bodies, and strict `OS-Sig` validation against `reference/operating_system.doir` (while keeping comptime `std.os.*` served by the native build host via `doir.core.std.os`, `OS-Comptime`).
+    - Upgraded `architectures/architecture.mizu.doir` with sub-64-bit integer normalization (`mizu.normalize`) and IEEE-754 `-0.0`/`NaN`-compliant `float.{negate, is_negative, is_positive}`.
+- **Verification:** `tests/std_run.py` (4/4, wired into `tools/test_all.py`) verifies:
+  1. One 3-target `O-Bundle` compiling `tests/test_standard.doir` over `x86_64` (ELF64 hardware SSE2), `x86_32` (ELF32 minimal primitives + software-emulated integers & IEEE-754 `f32`, `u64`/`i64`/`f64` dropped via `T-Optional` `C-Splice`), and `mizu`, with exact four-way bit-for-bit `f32` parity across `x86_64`, `x86_32`, `mizu`, `DOIRcore` native `std`, and Python's IEEE-754 oracle (`20f686ba`).
+  2. Dual-target live Linux `std.os` on both `x86_64` and `x86_32` (`OS-Comptime` `page_size()`, `files.{print, open, write_all, size, seek, read_all, close, remove}`, `heap.{allocate, reallocate, free}`, and `threads.{create_lock, create, acquire, release, join, free_lock}` via `std.functions.address`).
+  3. Freestanding Mizu `std.os` (`OS-Comptime` host `page_size()` + runtime `-errors.unsupported` / null heap).
+  4. Windows x86-64 PE32+ cross-compile over `os/os.windows.doir` + `abis/abi.x86_64.win64.doir` + `formats/format.pe.doir` inspected with `llvm-readobj --coff-imports`.
 
 ### Phase 16: Graphics Target Backend (Chapter 6)
 - **Goal:** Prove that a target is ordinary library code and that the same source runs on two targets.

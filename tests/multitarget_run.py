@@ -10,7 +10,7 @@ Verifies:
    `T-Device` helper level), mutating host stack memory across the bridge barrier
    and verifying native execution on Linux x86-64 (`exit == 42`).
 3. Dual-target Linux x86-64 ELF + Windows x86-64 PE32+ (`format.pe.doir` +
-   `abi.x86.win64.doir` + `os.windows.doir`): executes Linux ELF natively and
+   `abi.x86_64.win64.doir` + `os.windows.doir`): executes Linux ELF natively and
    verifies the PE32+ executable with `llvm-readobj`, `llvm-objdump`, and
    structural PE/COFF checks (headers, sections, `.thunk`, `.idata`, `kernel32.dll!ExitProcess`).
 4. `O-Artifact` cross-target output path collision rejection.
@@ -133,7 +133,7 @@ def test_o_bundle_elf_and_mizu() -> None:
 	with tempfile.TemporaryDirectory(prefix="doir_bundle_") as raw_tmp:
 		tmp = pathlib.Path(raw_tmp)
 		r_x86 = rel(ROOT / "architectures/architecture.x86.doir", tmp)
-		r_sysv = rel(ROOT / "abis/abi.x86.sysv.doir", tmp)
+		r_sysv = rel(ROOT / "abis/abi.x86_64.sysv.doir", tmp)
 		r_linux = rel(ROOT / "os/os.linux.doir", tmp)
 		r_elf = rel(ROOT / "formats/format.elf.doir", tmp)
 		r_mizu = rel(ROOT / "architectures/architecture.mizu.doir", tmp)
@@ -370,8 +370,8 @@ def test_executable_cross_abi_bridge_and_t_order() -> None:
 	with tempfile.TemporaryDirectory(prefix="doir_bridge_") as raw_tmp:
 		tmp = pathlib.Path(raw_tmp)
 		r_x86 = rel(ROOT / "architectures/architecture.x86.doir", tmp)
-		r_sysv = rel(ROOT / "abis/abi.x86.sysv.doir", tmp)
-		r_win64 = rel(ROOT / "abis/abi.x86.win64.doir", tmp)
+		r_sysv = rel(ROOT / "abis/abi.x86_64.sysv.doir", tmp)
+		r_win64 = rel(ROOT / "abis/abi.x86_64.win64.doir", tmp)
 		r_linux = rel(ROOT / "os/os.linux.doir", tmp)
 		r_free = rel(ROOT / "os/os.freestanding.doir", tmp)
 		r_elf = rel(ROOT / "formats/format.elf.doir", tmp)
@@ -487,7 +487,7 @@ export targets : namespace = {{
 
 		(tmp / "prog_bridge.doir").write_text("""// backends: backends_bridge.doir
 i64_ptr : type = std.types.pointer(std.numbers.i64)
-// Compiled with Win64 ABI (`abi.x86.win64.doir`), taking 4 reg args + 2 stack args at `[rbp+48]`/`[rbp+56]`.
+// Compiled with Win64 ABI (`abi.x86_64.win64.doir`), taking 4 reg args + 2 stack args at `[rbp+48]`/`[rbp+56]`.
 mutate_and_sum : (cell: i64_ptr, a: std.numbers.i64, b: std.numbers.i64, c: std.numbers.i64, d: std.numbers.i64, e: std.numbers.i64) -> std.numbers.i64 = {
 	s1 : std.numbers.i64 = std.integer.add(a, b)
 	s2 : std.numbers.i64 = std.integer.add(s1, c)
@@ -547,8 +547,8 @@ def test_dual_target_linux_elf_and_windows_pe() -> None:
 	with tempfile.TemporaryDirectory(prefix="doir_elf_pe_") as raw_tmp:
 		tmp = pathlib.Path(raw_tmp)
 		r_x86 = rel(ROOT / "architectures/architecture.x86.doir", tmp)
-		r_sysv = rel(ROOT / "abis/abi.x86.sysv.doir", tmp)
-		r_win64 = rel(ROOT / "abis/abi.x86.win64.doir", tmp)
+		r_sysv = rel(ROOT / "abis/abi.x86_64.sysv.doir", tmp)
+		r_win64 = rel(ROOT / "abis/abi.x86_64.win64.doir", tmp)
 		r_linux = rel(ROOT / "os/os.linux.doir", tmp)
 		r_windows = rel(ROOT / "os/os.windows.doir", tmp)
 		r_elf = rel(ROOT / "formats/format.elf.doir", tmp)
@@ -707,8 +707,8 @@ def test_o_artifact_cross_target_collision() -> None:
 	with tempfile.TemporaryDirectory(prefix="doir_collide_") as raw_tmp:
 		tmp = pathlib.Path(raw_tmp)
 		r_x86 = rel(ROOT / "architectures/architecture.x86.doir", tmp)
-		r_sysv = rel(ROOT / "abis/abi.x86.sysv.doir", tmp)
-		r_win64 = rel(ROOT / "abis/abi.x86.win64.doir", tmp)
+		r_sysv = rel(ROOT / "abis/abi.x86_64.sysv.doir", tmp)
+		r_win64 = rel(ROOT / "abis/abi.x86_64.win64.doir", tmp)
 		r_free = rel(ROOT / "os/os.freestanding.doir", tmp)
 		r_flat = rel(ROOT / "formats/format.flat.doir", tmp)
 

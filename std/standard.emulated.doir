@@ -59,7 +59,9 @@ emulated : namespace = {
 		available : std.u1 = std.numbers.integer_available(bits, signed)
 		message : std.c_string = "emulating this operation needs an unsigned integer as wide as its operands; define the operation in the backend instead (I-Extern)"
 		_ : void = std.diagnostics.assert(available, message)
-		out : type = compiler.base_type(bits, alignment)
+		bits_host : compiler.pointer_sized = std.numbers.widen(bits)
+		alignment_host : compiler.pointer_sized = std.numbers.widen(alignment)
+		out : type = compiler.base_type(bits_host, alignment_host)
 		_ : _ = std.return(out)
 	}
 

@@ -155,7 +155,8 @@ private Folded foldPointer(ref doir.core.evaluation.Evaluation evaluation, ecrs.
 		cast(void) doir.core.evaluation.report(evaluation, declaration, diagnose.Kind.error, "M-Ctor: a pointer is made from one type", "pass the type the pointer points to"); // a refusal sets `refused`
 		return Folded.failed;
 	}
-	immutable pointer = doir.core.types.constructed(evaluation, callee, declaration, arguments[0], 0, doir.core.components.ast.ReservedUnique.structural, doir.core.types.Layout(pointerBits, pointerBits));
+	immutable bits = evaluation.targetPointerBits != 0 ? evaluation.targetPointerBits : pointerBits;
+	immutable pointer = doir.core.types.constructed(evaluation, callee, declaration, arguments[0], 0, doir.core.components.ast.ReservedUnique.structural, doir.core.types.Layout(bits, bits));
 	if (pointer == ecrs.registry.invalidEntity) return Folded.failed;
 	if (ecrs.context.setComponent!(doir.core.components.ast.Alias)(*store, declaration, doir.core.components.ast.Alias([pointer])) && doir.core.evaluation.wrote!(doir.core.components.ast.Alias)(evaluation, declaration)) return Folded.folded;
 	evaluation.refused = true;

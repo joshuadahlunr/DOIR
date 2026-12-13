@@ -124,6 +124,23 @@ static immutable string[25] providedNames = [
 static immutable string[10] requiredNames = ["machine.u1", "machine.u8", "machine.pointer_sized", "machine.pointer_difference", "machine.byte_order",
 	"compiler_impl.prologue", "compiler_impl.epilogue", "compiler_impl.pass_arguments", "compiler_impl.call", "compiler_impl.emit_return"];
 
+/// What every target `std.os` sits over provides (`OS-Sig`, `reference/operating_system.doir`), relative to its backend namespace.
+static immutable string[43] requiredOsNames = [
+	"std.os.files.standard_input", "std.os.files.standard_output", "std.os.files.standard_error",
+	"std.os.files.open", "std.os.files.close", "std.os.files.read", "std.os.files.write",
+	"std.os.files.seek", "std.os.files.remove", "std.os.files.rename",
+	"std.os.directories.create", "std.os.directories.remove", "std.os.directories.open",
+	"std.os.directories.next", "std.os.directories.close", "std.os.directories.current", "std.os.directories.change",
+	"std.os.process.exit", "std.os.process.argument_count", "std.os.process.argument", "std.os.process.environment",
+	"std.os.memory.page_size", "std.os.memory.map", "std.os.memory.unmap", "std.os.memory.protect",
+	"std.os.time.monotonic", "std.os.time.wall_clock", "std.os.time.sleep",
+	"std.os.threads.start", "std.os.threads.join", "std.os.threads.yield",
+	"std.os.threads.create_lock", "std.os.threads.free_lock", "std.os.threads.acquire", "std.os.threads.release",
+	"std.os.threads.create_condition", "std.os.threads.free_condition",
+	"std.os.threads.wait", "std.os.threads.wake_one", "std.os.threads.wake_all",
+	"std.os.heap.allocate", "std.os.heap.reallocate", "std.os.heap.free",
+];
+
 /// How to fix a tower call written below level scope (`L-Scan`, `L-Sema`, `L-Bind`).
 enum levelScopeHint = "write it at level scope, in a file's root or a namespace, never in a function body, a block or a branch, since the tower is read before anything runs";
 
@@ -1395,15 +1412,20 @@ private bool targetProvides(ref Scan scan, size_t target, const(char)[] name) {
 	return false;
 }
 
-// Each target std sits over provides sig(std) (T-Sig), checked once per target across the target and its `T-Device` lower levels.
+// Each target std sits over provides sig(std) (`T-Sig`) and sig(std.os) (`OS-Sig`), checked once per target across the target and its `T-Device` lower levels.
 private bool signatures(ref Scan scan) {
 	if (scan.tower.standard == fp.pointer.notFound) return true;
+	immutable checkOs = scan.findPath(scan.tower.levels[scan.tower.standard].root, "std.os").declaration != ecrs.registry.invalidEntity;
 	foreach (target; fp.dynarray.slice(scan.tower.targets)) {
 		if (!(scan.tower.levels[scan.tower.standard].below & (1UL << target))) continue;
 		immutable at = scan.tower.levels[target].site != ecrs.registry.invalidEntity ? scan.tower.levels[target].site : scan.tower.levels[target].root;
 		foreach (name; requiredNames)
 			if (!scan.targetProvides(target, name) && !scan.failMissing(at, name)) return false;
 		if (!scan.targetProvides(target, "machine.u32") && !scan.targetProvides(target, "machine.u64") && !scan.failMissing(at, "machine.u32` or `machine.u64")) return false;
+		if (checkOs) {
+			foreach (osName; requiredOsNames)
+				if (!scan.targetProvides(target, osName) && !scan.failMissingOs(at, osName)) return false;
+		}
 	}
 	return true;
 }
@@ -1413,6 +1435,13 @@ private bool failMissing(ref Scan scan, ecrs.registry.EntityId at, const(char)[]
 	if (message.isNull) return false;
 	scope(exit) fp.string.free(message.get);
 	return scan.fail(at, fp.string.slice(message.get), "declare it in the backend namespace with the shape reference/machine.doir gives it");
+}
+
+private bool failMissingOs(ref Scan scan, ecrs.registry.EntityId at, const(char)[] name) {
+	auto message = fp.string.joined("OS-Sig: std.os sits over this target, and its backend does not provide `", name, "`, which std.os requires of every operating system");
+	if (message.isNull) return false;
+	scope(exit) fp.string.free(message.get);
+	return scan.fail(at, fp.string.slice(message.get), "paste an operating system such as os/os.freestanding.doir or os/os.linux.doir matching reference/operating_system.doir");
 }
 
 // A bound function a check or pass names is frozen before it runs (L-Bind).

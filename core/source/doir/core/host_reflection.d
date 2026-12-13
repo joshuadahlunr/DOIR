@@ -98,15 +98,72 @@ package(doir.core) extern(C) doir.core.host.HookResult isComptimeEvaluationHook(
 	return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], flag, doir.core.components.semantics.ComptimeKind.integer));
 }
 
+private const(char)[] integerFeaturePath(ulong bits, bool signed) {
+	if (signed) {
+		switch (bits) {
+			case 8: return "machine.i8";
+			case 16: return "machine.i16";
+			case 32: return "machine.i32";
+			case 64: return "machine.i64";
+			default: return null;
+		}
+	}
+	switch (bits) {
+		case 1: return "machine.u1";
+		case 8: return "machine.u8";
+		case 16: return "machine.u16";
+		case 32: return "machine.u32";
+		case 64: return "machine.u64";
+		default: return null;
+	}
+}
+
+private const(char)[] floatFeaturePath(ulong bits) {
+	switch (bits) {
+		case 32: return "machine.f32";
+		case 64: return "machine.f64";
+		default: return null;
+	}
+}
+
+private struct MachineFeatureCheck {
+	bool hasMachine;
+	bool available;
+}
+
+private MachineFeatureCheck targetMachineFeatureAvailable(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(char)[] featurePath) {
+	if (evaluation.strings is null) return MachineFeatureCheck.init;
+	immutable machineId = doir.core.strings.find(*evaluation.strings, "machine");
+	if (machineId == doir.core.strings.unnamed) return MachineFeatureCheck.init;
+	if (doir.core.resolution.lookup(evaluation, site, machineId, null).outcome != doir.core.resolution.Outcome.found)
+		return MachineFeatureCheck.init;
+	if (featurePath.length == 0) return MachineFeatureCheck(true, false);
+	immutable featureId = doir.core.strings.intern(*evaluation.strings, featurePath);
+	if (featureId == doir.core.strings.unnamed) {
+		evaluation.refused = true;
+		return MachineFeatureCheck(true, false);
+	}
+	return MachineFeatureCheck(true, doir.core.resolution.lookup(evaluation, site, featureId, null).outcome == doir.core.resolution.Outcome.found);
+}
+
 /// Package-internal `HostServices` hook `integerAvailableHook`.
 package(doir.core) extern(C) doir.core.host.HookResult integerAvailableHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
 	const given = argumentsOf(arguments, count);
 	if (given.length != 2 || given[0].kind != doir.core.components.semantics.ComptimeKind.integer || given[1].kind != doir.core.components.semantics.ComptimeKind.integer)
 		return doir.core.host.HookResult.pending;
-	if (host !is null)
-		doir.core.evaluation.recordTargetSensitivity(evaluationOf(host), doir.core.evaluation.TargetSensitivity.pointerWidth, site);
-	immutable signedness = given[1].bits != 0 ? doir.core.std.numbers.Signedness.signed : doir.core.std.numbers.Signedness.unsigned;
-	immutable available = doir.core.std.numbers.integerAvailable(given[0].bits, signedness);
+	immutable isSigned = given[1].bits != 0;
+	bool available;
+	if (host !is null) {
+		auto evaluation = &evaluationOf(host);
+		doir.core.evaluation.recordTargetSensitivity(*evaluation, doir.core.evaluation.TargetSensitivity.pointerWidth, site);
+		immutable check = targetMachineFeatureAvailable(*evaluation, site, integerFeaturePath(given[0].bits, isSigned));
+		if (evaluation.refused) return doir.core.host.HookResult.failed;
+		available = check.hasMachine
+			? check.available
+			: doir.core.std.numbers.integerAvailable(given[0].bits, isSigned ? doir.core.std.numbers.Signedness.signed : doir.core.std.numbers.Signedness.unsigned);
+	} else {
+		available = doir.core.std.numbers.integerAvailable(given[0].bits, isSigned ? doir.core.std.numbers.Signedness.signed : doir.core.std.numbers.Signedness.unsigned);
+	}
 	return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], available ? 1 : 0, doir.core.components.semantics.ComptimeKind.integer));
 }
 
@@ -115,9 +172,16 @@ package(doir.core) extern(C) doir.core.host.HookResult floatAvailableHook(void* 
 	const given = argumentsOf(arguments, count);
 	if (given.length != 1 || given[0].kind != doir.core.components.semantics.ComptimeKind.integer)
 		return doir.core.host.HookResult.pending;
-	if (host !is null)
-		doir.core.evaluation.recordTargetSensitivity(evaluationOf(host), doir.core.evaluation.TargetSensitivity.pointerWidth, site);
-	immutable available = doir.core.std.numbers.floatAvailable(given[0].bits);
+	bool available;
+	if (host !is null) {
+		auto evaluation = &evaluationOf(host);
+		doir.core.evaluation.recordTargetSensitivity(*evaluation, doir.core.evaluation.TargetSensitivity.pointerWidth, site);
+		immutable check = targetMachineFeatureAvailable(*evaluation, site, floatFeaturePath(given[0].bits));
+		if (evaluation.refused) return doir.core.host.HookResult.failed;
+		available = check.hasMachine ? check.available : doir.core.std.numbers.floatAvailable(given[0].bits);
+	} else {
+		available = doir.core.std.numbers.floatAvailable(given[0].bits);
+	}
 	return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], available ? 1 : 0, doir.core.components.semantics.ComptimeKind.integer));
 }
 

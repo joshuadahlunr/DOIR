@@ -1,5 +1,5 @@
 /// Full-path DOIR-backend native x86-64 JIT and comptime execution engine (`roadmap.md` Phase 12, `C-Interpret`, `H-Det`, `L-Lower`).
-/// Compiles lowered comptime functions through the real DOIR compiler pipeline (`architectures/architecture.x86.doir` + `abis/abi.x86.sysv.doir` + `os/os.comptime.doir` + `formats/format.jit.doir`, or any user `compiler.jit_backend(level)` override) via `doir.core.emit.emitStandaloneFunction`, `doir.core.emission.placeSections`, and `doir.core.jit_loader.loadImage` into strictly W^X-sealed memory.
+/// Compiles lowered comptime functions through the real DOIR compiler pipeline (`architectures/architecture.x86.doir` + `abis/abi.x86_64.sysv.doir` + `os/os.comptime.doir` + `formats/format.jit.doir`, or any user `compiler.jit_backend(level)` override) via `doir.core.emit.emitStandaloneFunction`, `doir.core.emission.placeSections`, and `doir.core.jit_loader.loadImage` into strictly W^X-sealed memory.
 /// Routes checked `ComptimeMemory` operations, `N-Undefined` arithmetic traps, `N-Overflow` predicates, cooperative `IL-Steps` deadline polls, `DG-Assert`, `HostServices`, and `std.os.*` hooks through register-preserving W^X runtime stubs with zero RWX mappings.
 ///
 /// Examples:
@@ -82,12 +82,12 @@ const(doir.core.jit.NativeEngine)* nativeEngine() {
 	return &nativeX64Engine;
 }
 
-/// Returns the System V AMD64 register profile matching `abis/abi.x86.sysv.doir` (`xmm0..xmm12` allocatable, `xmm13..xmm14` float scratch, `r10..r11` general scratch, reserving `xmm15` for internal encoder ops).
+/// Returns the System V AMD64 register profile matching `abis/abi.x86_64.sysv.doir` (`xmm0..xmm12` allocatable, `xmm13..xmm14` float scratch, `r10..r11` general scratch, reserving `xmm15` for internal encoder ops).
 ///
 /// Params:
 ///   targetIndex = Per-target component index.
 ///
-/// Returns: Populated `RegisterProfile` matching `abis/abi.x86.sysv.doir`.
+/// Returns: Populated `RegisterProfile` matching `abis/abi.x86_64.sysv.doir`.
 ///
 /// Examples:
 /// ---

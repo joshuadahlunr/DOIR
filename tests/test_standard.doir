@@ -1,0 +1,1272 @@
+// Portable standard library integration test (`roadmap.md` Phase 15).
+// Compiles over multiple targets in one build (`x86_64`, `x86_32` with software emulation, and `mizu`),
+// verifying integers, `would_overflow`, `T-Optional` (`integer_available`/`float_available` + `C-Splice`),
+// `TF-Overload`, and bit-for-bit IEEE 754 `f32` parity against `DOIRcore` native `std` (NaN payloads aside).
+
+u32_ptr : type = std.types.pointer(std.numbers.u32)
+
+// Records the first non-zero failure code into `status_ptr` when `ok` is 0.
+record_check : (status_ptr: u32_ptr, code: std.numbers.u32, ok: std.u1) -> void = {
+	nothing : void = void()
+	zero : std.numbers.u32 = 0
+	zero_r : std.numbers.u32 = std.comptime_to_runtime(zero)
+	cur : std.numbers.u32 = std.pointers.load(status_ptr)
+	empty : std.u1 = std.is_equal(cur, zero_r)
+	failed : std.u1 = std.logical_not(ok)
+	should_set : std.u1 = std.logical_and(empty, failed)
+	set_blk : block = {
+		_ : std.numbers.u32 = std.pointers.store(status_ptr, code)
+		_ : _ = std.block_result(nothing)
+	}
+	skip_blk : block = {
+		_ : _ = std.block_result(nothing)
+	}
+	_ : void = std.if(should_set, set_blk, skip_blk)
+	_ : _ = std.return(nothing)
+}
+
+// Mixes one 32-bit word into an FNV-1a digest.
+fnv_mix : (hash: std.numbers.u32, word: std.numbers.u32) -> std.numbers.u32 = {
+	prime : std.numbers.u32 = 16777619
+	prime_r : std.numbers.u32 = std.comptime_to_runtime(prime)
+	xored : std.numbers.u32 = std.bitwise_xor(hash, word)
+	out : std.numbers.u32 = std.multiply(xored, prime_r)
+	_ : _ = std.return(out)
+}
+
+// --- integer arithmetic, wrapping, conversions, shifts, bitwise, and `would_overflow` ---
+
+check_integers : (status_ptr: u32_ptr) -> void = {
+	nothing : void = void()
+
+	// Unsigned 8-bit wrapping arithmetic and comparisons.
+	c_200_u8 : std.u8 = 200
+	c_100_u8 : std.u8 = 100
+	c_44_u8 : std.u8 = 44
+	c_5_u8 : std.u8 = 5
+	c_10_u8 : std.u8 = 10
+	c_251_u8 : std.u8 = 251
+	c_1 : std.numbers.u32 = 1
+	c_2 : std.numbers.u32 = 2
+	c_3 : std.numbers.u32 = 3
+	c_4 : std.numbers.u32 = 4
+	c_5 : std.numbers.u32 = 5
+	c_6 : std.numbers.u32 = 6
+	c_7 : std.numbers.u32 = 7
+	c_8 : std.numbers.u32 = 8
+	c_9 : std.numbers.u32 = 9
+	c_10 : std.numbers.u32 = 10
+	c_11 : std.numbers.u32 = 11
+	c_12 : std.numbers.u32 = 12
+	c_13 : std.numbers.u32 = 13
+	c_14 : std.numbers.u32 = 14
+	c_15 : std.numbers.u32 = 15
+	c_16 : std.numbers.u32 = 16
+	c_17 : std.numbers.u32 = 17
+	c_18 : std.numbers.u32 = 18
+	c_19 : std.numbers.u32 = 19
+	c_20 : std.numbers.u32 = 20
+
+	u8_200 : std.u8 = std.comptime_to_runtime(c_200_u8)
+	u8_100 : std.u8 = std.comptime_to_runtime(c_100_u8)
+	u8_44 : std.u8 = std.comptime_to_runtime(c_44_u8)
+	u8_sum : std.u8 = std.add(u8_200, u8_100)
+	ok1 : std.u1 = std.is_equal(u8_sum, u8_44)
+	k1 : std.numbers.u32 = std.comptime_to_runtime(c_1)
+	_ : void = record_check(status_ptr, k1, ok1)
+
+	u8_5 : std.u8 = std.comptime_to_runtime(c_5_u8)
+	u8_10 : std.u8 = std.comptime_to_runtime(c_10_u8)
+	u8_251 : std.u8 = std.comptime_to_runtime(c_251_u8)
+	u8_diff : std.u8 = std.subtract(u8_5, u8_10)
+	ok2 : std.u1 = std.is_equal(u8_diff, u8_251)
+	k2 : std.numbers.u32 = std.comptime_to_runtime(c_2)
+	_ : void = record_check(status_ptr, k2, ok2)
+
+	// Unsigned 8-bit ordering (`251 > 5`) vs signed 8-bit ordering (`-5 < 5`).
+	ok3 : std.u1 = std.is_greater(u8_251, u8_5)
+	k3 : std.numbers.u32 = std.comptime_to_runtime(c_3)
+	_ : void = record_check(status_ptr, k3, ok3)
+
+	c_m5_i8 : std.numbers.i8 = -5
+	c_5_i8 : std.numbers.i8 = 5
+	c_127_i8 : std.numbers.i8 = 127
+	c_1_i8 : std.numbers.i8 = 1
+	c_m128_i8 : std.numbers.i8 = -128
+	c_m7_i8 : std.numbers.i8 = -7
+	c_2_i8 : std.numbers.i8 = 2
+	c_m3_i8 : std.numbers.i8 = -3
+	c_m1_i8 : std.numbers.i8 = -1
+	c_m16_i8 : std.numbers.i8 = -16
+	c_m4_i8 : std.numbers.i8 = -4
+
+	i8_m5 : std.numbers.i8 = std.comptime_to_runtime(c_m5_i8)
+	i8_5 : std.numbers.i8 = std.comptime_to_runtime(c_5_i8)
+	ok4a : std.u1 = std.is_less(i8_m5, i8_5)
+	ok4b : std.u1 = std.is_negative(i8_m5)
+	ok4c : std.u1 = std.is_positive(i8_5)
+	ok4ab : std.u1 = std.logical_and(ok4a, ok4b)
+	ok4 : std.u1 = std.logical_and(ok4ab, ok4c)
+	k4 : std.numbers.u32 = std.comptime_to_runtime(c_4)
+	_ : void = record_check(status_ptr, k4, ok4)
+
+	// Signed 8-bit wrap (`127 + 1 == -128`, `-128 - 1 == 127`).
+	i8_127 : std.numbers.i8 = std.comptime_to_runtime(c_127_i8)
+	i8_1 : std.numbers.i8 = std.comptime_to_runtime(c_1_i8)
+	i8_m128 : std.numbers.i8 = std.comptime_to_runtime(c_m128_i8)
+	i8_w1 : std.numbers.i8 = std.add(i8_127, i8_1)
+	i8_w2 : std.numbers.i8 = std.subtract(i8_m128, i8_1)
+	ok5a : std.u1 = std.is_equal(i8_w1, i8_m128)
+	ok5b : std.u1 = std.is_equal(i8_w2, i8_127)
+	ok5 : std.u1 = std.logical_and(ok5a, ok5b)
+	k5 : std.numbers.u32 = std.comptime_to_runtime(c_5)
+	_ : void = record_check(status_ptr, k5, ok5)
+
+	// Signed 8-bit division, remainder, and arithmetic right shift.
+	i8_m7 : std.numbers.i8 = std.comptime_to_runtime(c_m7_i8)
+	i8_2 : std.numbers.i8 = std.comptime_to_runtime(c_2_i8)
+	i8_m3 : std.numbers.i8 = std.comptime_to_runtime(c_m3_i8)
+	i8_m1 : std.numbers.i8 = std.comptime_to_runtime(c_m1_i8)
+	i8_q : std.numbers.i8 = std.divide(i8_m7, i8_2)
+	i8_r : std.numbers.i8 = std.remainder(i8_m7, i8_2)
+	ok6a : std.u1 = std.is_equal(i8_q, i8_m3)
+	ok6b : std.u1 = std.is_equal(i8_r, i8_m1)
+	ok6 : std.u1 = std.logical_and(ok6a, ok6b)
+	k6 : std.numbers.u32 = std.comptime_to_runtime(c_6)
+	_ : void = record_check(status_ptr, k6, ok6)
+
+	i8_m16 : std.numbers.i8 = std.comptime_to_runtime(c_m16_i8)
+	i8_m4 : std.numbers.i8 = std.comptime_to_runtime(c_m4_i8)
+	i8_shr : std.numbers.i8 = std.shift_right(i8_m16, i8_2)
+	ok7 : std.u1 = std.is_equal(i8_shr, i8_m4)
+	k7 : std.numbers.u32 = std.comptime_to_runtime(c_7)
+	_ : void = record_check(status_ptr, k7, ok7)
+
+	// 16-bit unsigned arithmetic and max/min.
+	c_300_u16 : std.numbers.u16 = 300
+	c_400_u16 : std.numbers.u16 = 400
+	c_12000_u16 : std.numbers.u16 = 12000
+	c_30_u16 : std.numbers.u16 = 30
+	u16_300 : std.numbers.u16 = std.comptime_to_runtime(c_300_u16)
+	u16_400 : std.numbers.u16 = std.comptime_to_runtime(c_400_u16)
+	u16_30 : std.numbers.u16 = std.comptime_to_runtime(c_30_u16)
+	u16_12000 : std.numbers.u16 = std.comptime_to_runtime(c_12000_u16)
+	u16_mul : std.numbers.u16 = std.multiply(u16_400, u16_30)
+	u16_mx : std.numbers.u16 = std.max(u16_300, u16_400)
+	u16_mn : std.numbers.u16 = std.min(u16_300, u16_400)
+	ok8a : std.u1 = std.is_equal(u16_mul, u16_12000)
+	ok8b : std.u1 = std.is_equal(u16_mx, u16_400)
+	ok8c : std.u1 = std.is_equal(u16_mn, u16_300)
+	ok8ab : std.u1 = std.logical_and(ok8a, ok8b)
+	ok8 : std.u1 = std.logical_and(ok8ab, ok8c)
+	k8 : std.numbers.u32 = std.comptime_to_runtime(c_8)
+	_ : void = record_check(status_ptr, k8, ok8)
+
+	// 32-bit signed arithmetic, negate, max/min, divide/remainder.
+	c_m100_i32 : std.numbers.i32 = -100
+	c_7_i32 : std.numbers.i32 = 7
+	c_m7_i32 : std.numbers.i32 = -7
+	c_m14_i32 : std.numbers.i32 = -14
+	c_m2_i32 : std.numbers.i32 = -2
+	c_14_i32 : std.numbers.i32 = 14
+	c_100_i32 : std.numbers.i32 = 100
+	i32_m100 : std.numbers.i32 = std.comptime_to_runtime(c_m100_i32)
+	i32_7 : std.numbers.i32 = std.comptime_to_runtime(c_7_i32)
+	i32_m7 : std.numbers.i32 = std.comptime_to_runtime(c_m7_i32)
+	i32_m14 : std.numbers.i32 = std.comptime_to_runtime(c_m14_i32)
+	i32_m2 : std.numbers.i32 = std.comptime_to_runtime(c_m2_i32)
+	i32_14 : std.numbers.i32 = std.comptime_to_runtime(c_14_i32)
+	i32_100 : std.numbers.i32 = std.comptime_to_runtime(c_100_i32)
+	q1 : std.numbers.i32 = std.divide(i32_m100, i32_7)
+	r1 : std.numbers.i32 = std.remainder(i32_m100, i32_7)
+	q2 : std.numbers.i32 = std.divide(i32_m100, i32_m7)
+	n1 : std.numbers.i32 = std.negate(i32_m100)
+	mx1 : std.numbers.i32 = std.max(i32_m100, i32_7)
+	mn1 : std.numbers.i32 = std.min(i32_m100, i32_7)
+	ok9a : std.u1 = std.is_equal(q1, i32_m14)
+	ok9b : std.u1 = std.is_equal(r1, i32_m2)
+	ok9c : std.u1 = std.is_equal(q2, i32_14)
+	ok9d : std.u1 = std.is_equal(n1, i32_100)
+	ok9e : std.u1 = std.is_equal(mx1, i32_7)
+	ok9f : std.u1 = std.is_equal(mn1, i32_m100)
+	ok9_1 : std.u1 = std.logical_and(ok9a, ok9b)
+	ok9_2 : std.u1 = std.logical_and(ok9c, ok9d)
+	ok9_3 : std.u1 = std.logical_and(ok9e, ok9f)
+	ok9_12 : std.u1 = std.logical_and(ok9_1, ok9_2)
+	ok9 : std.u1 = std.logical_and(ok9_12, ok9_3)
+	k9 : std.numbers.u32 = std.comptime_to_runtime(c_9)
+	_ : void = record_check(status_ptr, k9, ok9)
+
+	// 32-bit bitwise and shifts (logical right shift vs left shift).
+	c_hi_u32 : std.numbers.u32 = 0x80000000
+	c_mid_u32 : std.numbers.u32 = 0x40000000
+	c_sh1_u32 : std.numbers.u32 = 1
+	c_mask_u32 : std.numbers.u32 = 0x0F0F0F0F
+	c_inv_u32 : std.numbers.u32 = 0xF0F0F0F0
+	c_all_u32 : std.numbers.u32 = 0xFFFFFFFF
+	u32_hi : std.numbers.u32 = std.comptime_to_runtime(c_hi_u32)
+	u32_mid : std.numbers.u32 = std.comptime_to_runtime(c_mid_u32)
+	u32_1 : std.numbers.u32 = std.comptime_to_runtime(c_sh1_u32)
+	u32_mask : std.numbers.u32 = std.comptime_to_runtime(c_mask_u32)
+	u32_inv : std.numbers.u32 = std.comptime_to_runtime(c_inv_u32)
+	u32_all : std.numbers.u32 = std.comptime_to_runtime(c_all_u32)
+	u32_shr : std.numbers.u32 = std.shift_right(u32_hi, u32_1)
+	u32_shl : std.numbers.u32 = std.shift_left(u32_mid, u32_1)
+	u32_not : std.numbers.u32 = std.bitwise_not(u32_mask)
+	u32_or : std.numbers.u32 = std.bitwise_or(u32_mask, u32_inv)
+	u32_xor : std.numbers.u32 = std.bitwise_xor(u32_all, u32_mask)
+	u32_and : std.numbers.u32 = std.bitwise_and(u32_all, u32_mask)
+	ok10a : std.u1 = std.is_equal(u32_shr, u32_mid)
+	ok10b : std.u1 = std.is_equal(u32_shl, u32_hi)
+	ok10c : std.u1 = std.is_equal(u32_not, u32_inv)
+	ok10d : std.u1 = std.is_equal(u32_or, u32_all)
+	ok10e : std.u1 = std.is_equal(u32_xor, u32_inv)
+	ok10f : std.u1 = std.is_equal(u32_and, u32_mask)
+	ok10_1 : std.u1 = std.logical_and(ok10a, ok10b)
+	ok10_2 : std.u1 = std.logical_and(ok10c, ok10d)
+	ok10_3 : std.u1 = std.logical_and(ok10e, ok10f)
+	ok10_12 : std.u1 = std.logical_and(ok10_1, ok10_2)
+	ok10 : std.u1 = std.logical_and(ok10_12, ok10_3)
+	k10 : std.numbers.u32 = std.comptime_to_runtime(c_10)
+	_ : void = record_check(status_ptr, k10, ok10)
+
+	// Widen (unsigned zero-ext and signed sign-ext), truncate, and `reinterpret_bits`.
+	c_m5_i32 : std.numbers.i32 = -5
+	c_251_u32 : std.numbers.u32 = 251
+	c_12345678 : std.numbers.u32 = 0x12345678
+	c_5678_u16 : std.numbers.u16 = 0x5678
+	c_78_u8 : std.u8 = 0x78
+	c_m1_i32 : std.numbers.i32 = -1
+	i32_m5_exp : std.numbers.i32 = std.comptime_to_runtime(c_m5_i32)
+	u32_251_exp : std.numbers.u32 = std.comptime_to_runtime(c_251_u32)
+	u32_hex : std.numbers.u32 = std.comptime_to_runtime(c_12345678)
+	u16_5678_exp : std.numbers.u16 = std.comptime_to_runtime(c_5678_u16)
+	u8_78_exp : std.u8 = std.comptime_to_runtime(c_78_u8)
+	i32_m1 : std.numbers.i32 = std.comptime_to_runtime(c_m1_i32)
+
+	w_signed : std.numbers.i32 = std.numbers.widen(i8_m5)
+	w_unsigned : std.numbers.u32 = std.numbers.widen(u8_251)
+	t_u16 : std.numbers.u16 = std.numbers.truncate(u32_hex)
+	t_u8 : std.u8 = std.numbers.truncate(t_u16)
+	re_u32 : std.numbers.u32 = std.reinterpret_bits(i32_m1)
+	re_i32 : std.numbers.i32 = std.reinterpret_bits(re_u32)
+	ok11a : std.u1 = std.is_equal(w_signed, i32_m5_exp)
+	ok11b : std.u1 = std.is_equal(w_unsigned, u32_251_exp)
+	ok11c : std.u1 = std.is_equal(t_u16, u16_5678_exp)
+	ok11d : std.u1 = std.is_equal(t_u8, u8_78_exp)
+	ok11e : std.u1 = std.is_equal(re_u32, u32_all)
+	ok11f : std.u1 = std.is_equal(re_i32, i32_m1)
+	ok11_1 : std.u1 = std.logical_and(ok11a, ok11b)
+	ok11_2 : std.u1 = std.logical_and(ok11c, ok11d)
+	ok11_3 : std.u1 = std.logical_and(ok11e, ok11f)
+	ok11_12 : std.u1 = std.logical_and(ok11_1, ok11_2)
+	ok11 : std.u1 = std.logical_and(ok11_12, ok11_3)
+	k11 : std.numbers.u32 = std.comptime_to_runtime(c_11)
+	_ : void = record_check(status_ptr, k11, ok11)
+
+	// Overflow predicates (`would_overflow.*`).
+	ov_add_yes : std.u1 = std.would_overflow.add(u8_200, u8_100)
+	ov_add_no : std.u1 = std.would_overflow.add(u8_5, u8_10)
+	not_ov_add_no : std.u1 = std.logical_not(ov_add_no)
+	ok12 : std.u1 = std.logical_and(ov_add_yes, not_ov_add_no)
+	k12 : std.numbers.u32 = std.comptime_to_runtime(c_12)
+	_ : void = record_check(status_ptr, k12, ok12)
+
+	ov_sub_yes : std.u1 = std.would_overflow.subtract(u8_5, u8_10)
+	ov_sub_no : std.u1 = std.would_overflow.subtract(u8_10, u8_5)
+	not_ov_sub_no : std.u1 = std.logical_not(ov_sub_no)
+	ok13 : std.u1 = std.logical_and(ov_sub_yes, not_ov_sub_no)
+	k13 : std.numbers.u32 = std.comptime_to_runtime(c_13)
+	_ : void = record_check(status_ptr, k13, ok13)
+
+	ov_mul_yes : std.u1 = std.would_overflow.multiply(u8_200, u8_5)
+	ov_mul_no : std.u1 = std.would_overflow.multiply(u8_5, u8_10)
+	not_ov_mul_no : std.u1 = std.logical_not(ov_mul_no)
+	ok14 : std.u1 = std.logical_and(ov_mul_yes, not_ov_mul_no)
+	k14 : std.numbers.u32 = std.comptime_to_runtime(c_14)
+	_ : void = record_check(status_ptr, k14, ok14)
+
+	c_0_i8 : std.numbers.i8 = 0
+	i8_0 : std.numbers.i8 = std.comptime_to_runtime(c_0_i8)
+	ov_div_min : std.u1 = std.would_overflow.divide(i8_m128, i8_m1)
+	ov_div_zero : std.u1 = std.would_overflow.divide(i8_5, i8_0)
+	ov_div_ok : std.u1 = std.would_overflow.divide(i8_m7, i8_2)
+	not_ov_div_ok : std.u1 = std.logical_not(ov_div_ok)
+	ok15a : std.u1 = std.logical_and(ov_div_min, ov_div_zero)
+	ok15 : std.u1 = std.logical_and(ok15a, not_ov_div_ok)
+	k15 : std.numbers.u32 = std.comptime_to_runtime(c_15)
+	_ : void = record_check(status_ptr, k15, ok15)
+
+	ov_rem_zero : std.u1 = std.would_overflow.remainder(i8_5, i8_0)
+	ov_rem_ok : std.u1 = std.would_overflow.remainder(i8_m7, i8_2)
+	not_ov_rem_ok : std.u1 = std.logical_not(ov_rem_ok)
+	ok16 : std.u1 = std.logical_and(ov_rem_zero, not_ov_rem_ok)
+	k16 : std.numbers.u32 = std.comptime_to_runtime(c_16)
+	_ : void = record_check(status_ptr, k16, ok16)
+
+	ov_neg_min : std.u1 = std.would_overflow.negate(i8_m128)
+	ov_neg_ok : std.u1 = std.would_overflow.negate(i8_m5)
+	not_ov_neg_ok : std.u1 = std.logical_not(ov_neg_ok)
+	ok17 : std.u1 = std.logical_and(ov_neg_min, not_ov_neg_ok)
+	k17 : std.numbers.u32 = std.comptime_to_runtime(c_17)
+	_ : void = record_check(status_ptr, k17, ok17)
+
+	c_8_u8 : std.u8 = 8
+	c_1_u8 : std.u8 = 1
+	u8_8 : std.u8 = std.comptime_to_runtime(c_8_u8)
+	u8_1 : std.u8 = std.comptime_to_runtime(c_1_u8)
+	ov_shl_wide : std.u1 = std.would_overflow.shift_left(u8_1, u8_8)
+	ov_shl_drop : std.u1 = std.would_overflow.shift_left(u8_200, u8_1)
+	ov_shl_ok : std.u1 = std.would_overflow.shift_left(u8_5, u8_1)
+	not_ov_shl_ok : std.u1 = std.logical_not(ov_shl_ok)
+	ok18a : std.u1 = std.logical_and(ov_shl_wide, ov_shl_drop)
+	ok18 : std.u1 = std.logical_and(ok18a, not_ov_shl_ok)
+	k18 : std.numbers.u32 = std.comptime_to_runtime(c_18)
+	_ : void = record_check(status_ptr, k18, ok18)
+
+	// Signed 32-bit arithmetic right shift (`-16 >> 2 == -4`).
+	c_m16_i32 : std.numbers.i32 = -16
+	c_2_i32 : std.numbers.i32 = 2
+	c_m4_i32 : std.numbers.i32 = -4
+	i32_m16 : std.numbers.i32 = std.comptime_to_runtime(c_m16_i32)
+	i32_2 : std.numbers.i32 = std.comptime_to_runtime(c_2_i32)
+	i32_m4 : std.numbers.i32 = std.comptime_to_runtime(c_m4_i32)
+	i32_shr : std.numbers.i32 = std.shift_right(i32_m16, i32_2)
+	ok19 : std.u1 = std.is_equal(i32_shr, i32_m4)
+	k19 : std.numbers.u32 = std.comptime_to_runtime(c_19)
+	_ : void = record_check(status_ptr, k19, ok19)
+
+	// Unsigned 32-bit multiply & divide/remainder.
+	c_100000_u32 : std.numbers.u32 = 100000
+	c_30000_u32 : std.numbers.u32 = 30000
+	c_3000000000_u32 : std.numbers.u32 = 3000000000
+	c_7_u32 : std.numbers.u32 = 7
+	c_428571428_u32 : std.numbers.u32 = 428571428
+	c_4_u32 : std.numbers.u32 = 4
+	u32_a : std.numbers.u32 = std.comptime_to_runtime(c_100000_u32)
+	u32_b : std.numbers.u32 = std.comptime_to_runtime(c_30000_u32)
+	u32_p : std.numbers.u32 = std.multiply(u32_a, u32_b)
+	u32_p_exp : std.numbers.u32 = std.comptime_to_runtime(c_3000000000_u32)
+	u32_7 : std.numbers.u32 = std.comptime_to_runtime(c_7_u32)
+	u32_q : std.numbers.u32 = std.divide(u32_p, u32_7)
+	u32_r : std.numbers.u32 = std.remainder(u32_p, u32_7)
+	u32_q_exp : std.numbers.u32 = std.comptime_to_runtime(c_428571428_u32)
+	u32_r_exp : std.numbers.u32 = std.comptime_to_runtime(c_4_u32)
+	ok20a : std.u1 = std.is_equal(u32_p, u32_p_exp)
+	ok20b : std.u1 = std.is_equal(u32_q, u32_q_exp)
+	ok20c : std.u1 = std.is_equal(u32_r, u32_r_exp)
+	ok20ab : std.u1 = std.logical_and(ok20a, ok20b)
+	ok20 : std.u1 = std.logical_and(ok20ab, ok20c)
+	k20 : std.numbers.u32 = std.comptime_to_runtime(c_20)
+	_ : void = record_check(status_ptr, k20, ok20)
+
+	_ : _ = std.return(nothing)
+}
+
+// --- `T-Optional`: target-aware `integer_available`/`float_available` with `C-Splice` ---
+
+check_optional_types : (status_ptr: u32_ptr) -> std.numbers.u32 = {
+	b32 : std.pointer_sized = 32
+	b64 : std.pointer_sized = 64
+	unsigned_flag : std.u1 = 0
+	signed_flag : std.u1 = 1
+
+	has_u32 : std.u1 = std.numbers.integer_available(b32, unsigned_flag)
+	has_i32 : std.u1 = std.numbers.integer_available(b32, signed_flag)
+	has_f32 : std.u1 = std.numbers.float_available(b32)
+	has_u64 : std.u1 = std.numbers.integer_available(b64, unsigned_flag)
+	has_i64 : std.u1 = std.numbers.integer_available(b64, signed_flag)
+	has_f64 : std.u1 = std.numbers.float_available(b64)
+
+	ok32_a : std.u1 = std.logical_and(has_u32, has_i32)
+	ok32_c : std.u1 = std.logical_and(ok32_a, has_f32)
+	ok32_r : std.u1 = std.comptime_to_runtime(ok32_c)
+	c_30 : std.numbers.u32 = 30
+	k30 : std.numbers.u32 = std.comptime_to_runtime(c_30)
+	_ : void = record_check(status_ptr, k30, ok32_r)
+
+	// On 64-bit targets (`x86_64`, `mizu`), `C-Splice` keeps the 64-bit block; on `x86_32`, it drops it completely.
+	have_64 : block = {
+		c_31 : std.numbers.u32 = 31
+		c_32 : std.numbers.u32 = 32
+		c_64_out : std.numbers.u32 = 64
+
+		c_big_u : std.numbers.u64 = 0x100000000
+		c_3_u : std.numbers.u64 = 3
+		c_exp_u : std.numbers.u64 = 0x300000000
+		big_u : std.numbers.u64 = std.comptime_to_runtime(c_big_u)
+		three_u : std.numbers.u64 = std.comptime_to_runtime(c_3_u)
+		exp_u : std.numbers.u64 = std.comptime_to_runtime(c_exp_u)
+		prod_u : std.numbers.u64 = std.multiply(big_u, three_u)
+		ok_u : std.u1 = std.is_equal(prod_u, exp_u)
+
+		c_neg_i : std.numbers.i64 = -5000000000
+		c_3_i : std.numbers.i64 = 3
+		c_exp_i : std.numbers.i64 = -1666666666
+		neg_i : std.numbers.i64 = std.comptime_to_runtime(c_neg_i)
+		three_i : std.numbers.i64 = std.comptime_to_runtime(c_3_i)
+		exp_i : std.numbers.i64 = std.comptime_to_runtime(c_exp_i)
+		quot_i : std.numbers.i64 = std.divide(neg_i, three_i)
+		ok_i : std.u1 = std.is_equal(quot_i, exp_i)
+
+		ok64_int : std.u1 = std.logical_and(ok_u, ok_i)
+		k31 : std.numbers.u32 = std.comptime_to_runtime(c_31)
+		_ : void = record_check(status_ptr, k31, ok64_int)
+
+		have_f64_blk : block = {
+			nothing : void = void()
+			c_fa : std.numbers.f64 = 3.5
+			c_fb : std.numbers.f64 = 1.25
+			c_fsum : std.numbers.f64 = 4.75
+			c_fsq_in : std.numbers.f64 = 2.25
+			c_fsq_exp : std.numbers.f64 = 1.5
+			fa : std.numbers.f64 = std.comptime_to_runtime(c_fa)
+			fb : std.numbers.f64 = std.comptime_to_runtime(c_fb)
+			fsum_exp : std.numbers.f64 = std.comptime_to_runtime(c_fsum)
+			fsum : std.numbers.f64 = std.add(fa, fb)
+			fsq_in : std.numbers.f64 = std.comptime_to_runtime(c_fsq_in)
+			fsq_exp : std.numbers.f64 = std.comptime_to_runtime(c_fsq_exp)
+			fsq : std.numbers.f64 = std.square_root(fsq_in)
+			ok_fa : std.u1 = std.is_equal(fsum, fsum_exp)
+			ok_fb : std.u1 = std.is_equal(fsq, fsq_exp)
+			ok_f64 : std.u1 = std.logical_and(ok_fa, ok_fb)
+			k32 : std.numbers.u32 = std.comptime_to_runtime(c_32)
+			_ : void = record_check(status_ptr, k32, ok_f64)
+			_ : _ = std.block_result(nothing)
+		}
+		no_f64_blk : block = {
+			nothing : void = void()
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(has_f64, have_f64_blk, no_f64_blk)
+
+		out64 : std.numbers.u32 = std.comptime_to_runtime(c_64_out)
+		_ : _ = std.block_result(out64)
+	}
+	lack_64 : block = {
+		c_33 : std.numbers.u32 = 33
+		c_32_out : std.numbers.u32 = 32
+		no_i64 : std.u1 = std.logical_not(has_i64)
+		no_f64 : std.u1 = std.logical_not(has_f64)
+		both_absent_c : std.u1 = std.logical_and(no_i64, no_f64)
+		both_absent : std.u1 = std.comptime_to_runtime(both_absent_c)
+		k33 : std.numbers.u32 = std.comptime_to_runtime(c_33)
+		_ : void = record_check(status_ptr, k33, both_absent)
+		out32 : std.numbers.u32 = std.comptime_to_runtime(c_32_out)
+		_ : _ = std.block_result(out32)
+	}
+	width : std.numbers.u32 = std.if(has_u64, have_64, lack_64)
+	_ : _ = std.return(width)
+}
+
+// --- `TF-Overload`: overload sets picking exact before generic ---
+
+ov_exact_u32 : (x: std.numbers.u32) -> std.numbers.u32 = {
+	c10 : std.numbers.u32 = 10
+	r10 : std.numbers.u32 = std.comptime_to_runtime(c10)
+	out : std.numbers.u32 = std.add(x, r10)
+	_ : _ = std.return(out)
+}
+
+ov_exact_i32 : (x: std.numbers.i32) -> std.numbers.i32 = {
+	c20 : std.numbers.i32 = 20
+	r20 : std.numbers.i32 = std.comptime_to_runtime(c20)
+	out : std.numbers.i32 = std.add(x, r20)
+	_ : _ = std.return(out)
+}
+
+ov_generic : (T: deduced type, x: T) -> T = {
+	c30 : T = 30
+	r30 : T = std.comptime_to_runtime(c30)
+	out : T = std.add(x, r30)
+	_ : _ = std.return(out)
+}
+
+pick_val : std.functions.overload_set = std.functions.create_overload_set()
+_ : std.functions.overload_set = std.functions.add_overload(pick_val, ov_generic)
+_ : std.functions.overload_set = std.functions.add_overload(pick_val, ov_exact_u32)
+_ : std.functions.overload_set = std.functions.add_overload(pick_val, ov_exact_i32)
+
+check_overloads : (status_ptr: u32_ptr) -> void = {
+	nothing : void = void()
+	c_5_u32 : std.numbers.u32 = 5
+	c_15_u32 : std.numbers.u32 = 15
+	c_5_i32 : std.numbers.i32 = 5
+	c_25_i32 : std.numbers.i32 = 25
+	c_5_u16 : std.numbers.u16 = 5
+	c_35_u16 : std.numbers.u16 = 35
+	c_40 : std.numbers.u32 = 40
+
+	v_u32 : std.numbers.u32 = std.comptime_to_runtime(c_5_u32)
+	v_i32 : std.numbers.i32 = std.comptime_to_runtime(c_5_i32)
+	v_u16 : std.numbers.u16 = std.comptime_to_runtime(c_5_u16)
+
+	r_u32 : std.numbers.u32 = pick_val(v_u32)
+	r_i32 : std.numbers.i32 = pick_val(v_i32)
+	r_u16 : std.numbers.u16 = pick_val(v_u16)
+
+	exp_u32 : std.numbers.u32 = std.comptime_to_runtime(c_15_u32)
+	exp_i32 : std.numbers.i32 = std.comptime_to_runtime(c_25_i32)
+	exp_u16 : std.numbers.u16 = std.comptime_to_runtime(c_35_u16)
+
+	ok_a : std.u1 = std.is_equal(r_u32, exp_u32)
+	ok_b : std.u1 = std.is_equal(r_i32, exp_i32)
+	ok_c : std.u1 = std.is_equal(r_u16, exp_u16)
+	ok_ab : std.u1 = std.logical_and(ok_a, ok_b)
+	ok_all : std.u1 = std.logical_and(ok_ab, ok_c)
+	k40 : std.numbers.u32 = std.comptime_to_runtime(c_40)
+	_ : void = record_check(status_ptr, k40, ok_all)
+	_ : _ = std.return(nothing)
+}
+
+// --- IEEE 754 `f32` wrappers (one lowered copy per operation on software-float targets) ---
+
+f32_add_bits : (a_bits: std.numbers.u32, b_bits: std.numbers.u32) -> std.numbers.u32 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_bits)
+	b : std.numbers.f32 = std.reinterpret_bits(b_bits)
+	r : std.numbers.f32 = std.add(a, b)
+	out : std.numbers.u32 = std.reinterpret_bits(r)
+	_ : _ = std.return(out)
+}
+
+f32_sub_bits : (a_bits: std.numbers.u32, b_bits: std.numbers.u32) -> std.numbers.u32 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_bits)
+	b : std.numbers.f32 = std.reinterpret_bits(b_bits)
+	r : std.numbers.f32 = std.subtract(a, b)
+	out : std.numbers.u32 = std.reinterpret_bits(r)
+	_ : _ = std.return(out)
+}
+
+f32_mul_bits : (a_bits: std.numbers.u32, b_bits: std.numbers.u32) -> std.numbers.u32 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_bits)
+	b : std.numbers.f32 = std.reinterpret_bits(b_bits)
+	r : std.numbers.f32 = std.multiply(a, b)
+	out : std.numbers.u32 = std.reinterpret_bits(r)
+	_ : _ = std.return(out)
+}
+
+f32_div_bits : (a_bits: std.numbers.u32, b_bits: std.numbers.u32) -> std.numbers.u32 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_bits)
+	b : std.numbers.f32 = std.reinterpret_bits(b_bits)
+	r : std.numbers.f32 = std.divide(a, b)
+	out : std.numbers.u32 = std.reinterpret_bits(r)
+	_ : _ = std.return(out)
+}
+
+f32_rem_bits : (a_bits: std.numbers.u32, b_bits: std.numbers.u32) -> std.numbers.u32 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_bits)
+	b : std.numbers.f32 = std.reinterpret_bits(b_bits)
+	r : std.numbers.f32 = std.remainder(a, b)
+	out : std.numbers.u32 = std.reinterpret_bits(r)
+	_ : _ = std.return(out)
+}
+
+f32_neg_bits : (a_bits: std.numbers.u32) -> std.numbers.u32 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_bits)
+	r : std.numbers.f32 = std.negate(a)
+	out : std.numbers.u32 = std.reinterpret_bits(r)
+	_ : _ = std.return(out)
+}
+
+f32_max_bits : (a_bits: std.numbers.u32, b_bits: std.numbers.u32) -> std.numbers.u32 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_bits)
+	b : std.numbers.f32 = std.reinterpret_bits(b_bits)
+	r : std.numbers.f32 = std.max(a, b)
+	out : std.numbers.u32 = std.reinterpret_bits(r)
+	_ : _ = std.return(out)
+}
+
+f32_min_bits : (a_bits: std.numbers.u32, b_bits: std.numbers.u32) -> std.numbers.u32 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_bits)
+	b : std.numbers.f32 = std.reinterpret_bits(b_bits)
+	r : std.numbers.f32 = std.min(a, b)
+	out : std.numbers.u32 = std.reinterpret_bits(r)
+	_ : _ = std.return(out)
+}
+
+f32_sqrt_bits : (a_bits: std.numbers.u32) -> std.numbers.u32 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_bits)
+	r : std.numbers.f32 = std.square_root(a)
+	out : std.numbers.u32 = std.reinterpret_bits(r)
+	_ : _ = std.return(out)
+}
+
+f32_is_nan_bits : (a_bits: std.numbers.u32) -> std.u1 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_bits)
+	out : std.u1 = std.is_not_a_number(a)
+	_ : _ = std.return(out)
+}
+
+f32_pred_mask : (a_bits: std.numbers.u32, b_bits: std.numbers.u32) -> std.numbers.u32 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_bits)
+	b : std.numbers.f32 = std.reinterpret_bits(b_bits)
+	b0 : std.u1 = std.is_equal(a, b)
+	b1 : std.u1 = std.is_not_equal(a, b)
+	b2 : std.u1 = std.is_less(a, b)
+	b3 : std.u1 = std.is_less_equal(a, b)
+	b4 : std.u1 = std.is_greater(a, b)
+	b5 : std.u1 = std.is_greater_equal(a, b)
+	b6 : std.u1 = std.is_negative(a)
+	b7 : std.u1 = std.is_positive(a)
+	b8 : std.u1 = std.is_infinite(a)
+	b9 : std.u1 = std.is_not_a_number(a)
+
+	w0 : std.numbers.u32 = std.numbers.widen(b0)
+	w1 : std.numbers.u32 = std.numbers.widen(b1)
+	w2 : std.numbers.u32 = std.numbers.widen(b2)
+	w3 : std.numbers.u32 = std.numbers.widen(b3)
+	w4 : std.numbers.u32 = std.numbers.widen(b4)
+	w5 : std.numbers.u32 = std.numbers.widen(b5)
+	w6 : std.numbers.u32 = std.numbers.widen(b6)
+	w7 : std.numbers.u32 = std.numbers.widen(b7)
+	w8 : std.numbers.u32 = std.numbers.widen(b8)
+	w9 : std.numbers.u32 = std.numbers.widen(b9)
+
+	c1 : std.numbers.u32 = 1
+	c2 : std.numbers.u32 = 2
+	c3 : std.numbers.u32 = 3
+	c4 : std.numbers.u32 = 4
+	c5 : std.numbers.u32 = 5
+	c6 : std.numbers.u32 = 6
+	c7 : std.numbers.u32 = 7
+	c8 : std.numbers.u32 = 8
+	c9 : std.numbers.u32 = 9
+	s1 : std.numbers.u32 = std.comptime_to_runtime(c1)
+	s2 : std.numbers.u32 = std.comptime_to_runtime(c2)
+	s3 : std.numbers.u32 = std.comptime_to_runtime(c3)
+	s4 : std.numbers.u32 = std.comptime_to_runtime(c4)
+	s5 : std.numbers.u32 = std.comptime_to_runtime(c5)
+	s6 : std.numbers.u32 = std.comptime_to_runtime(c6)
+	s7 : std.numbers.u32 = std.comptime_to_runtime(c7)
+	s8 : std.numbers.u32 = std.comptime_to_runtime(c8)
+	s9 : std.numbers.u32 = std.comptime_to_runtime(c9)
+
+	p1 : std.numbers.u32 = std.shift_left(w1, s1)
+	p2 : std.numbers.u32 = std.shift_left(w2, s2)
+	p3 : std.numbers.u32 = std.shift_left(w3, s3)
+	p4 : std.numbers.u32 = std.shift_left(w4, s4)
+	p5 : std.numbers.u32 = std.shift_left(w5, s5)
+	p6 : std.numbers.u32 = std.shift_left(w6, s6)
+	p7 : std.numbers.u32 = std.shift_left(w7, s7)
+	p8 : std.numbers.u32 = std.shift_left(w8, s8)
+	p9 : std.numbers.u32 = std.shift_left(w9, s9)
+
+	m1 : std.numbers.u32 = std.bitwise_or(w0, p1)
+	m2 : std.numbers.u32 = std.bitwise_or(m1, p2)
+	m3 : std.numbers.u32 = std.bitwise_or(m2, p3)
+	m4 : std.numbers.u32 = std.bitwise_or(m3, p4)
+	m5 : std.numbers.u32 = std.bitwise_or(m4, p5)
+	m6 : std.numbers.u32 = std.bitwise_or(m5, p6)
+	m7 : std.numbers.u32 = std.bitwise_or(m6, p7)
+	m8 : std.numbers.u32 = std.bitwise_or(m7, p8)
+	m9 : std.numbers.u32 = std.bitwise_or(m8, p9)
+	_ : _ = std.return(m9)
+}
+
+conv_i32_to_f32_bits : (v: std.numbers.i32) -> std.numbers.u32 = {
+	f : std.numbers.f32 = std.numbers.float_convert(v)
+	out : std.numbers.u32 = std.reinterpret_bits(f)
+	_ : _ = std.return(out)
+}
+
+conv_u32_to_f32_bits : (v: std.numbers.u32) -> std.numbers.u32 = {
+	f : std.numbers.f32 = std.numbers.float_convert(v)
+	out : std.numbers.u32 = std.reinterpret_bits(f)
+	_ : _ = std.return(out)
+}
+
+conv_f32_to_i32_bits : (a_bits: std.numbers.u32) -> std.numbers.u32 = {
+	f : std.numbers.f32 = std.reinterpret_bits(a_bits)
+	i : std.numbers.i32 = std.numbers.float_convert(f)
+	out : std.numbers.u32 = std.reinterpret_bits(i)
+	_ : _ = std.return(out)
+}
+
+conv_f32_to_u32_bits : (a_bits: std.numbers.u32) -> std.numbers.u32 = {
+	f : std.numbers.f32 = std.reinterpret_bits(a_bits)
+	out : std.numbers.u32 = std.numbers.float_convert(f)
+	_ : _ = std.return(out)
+}
+
+// Verifies one bit-exact `f32` result against its `DOIRcore` comptime reference and folds it into `hash`.
+check_bits_t : type = (status_ptr: u32_ptr, code_c: std.numbers.u32, got: std.numbers.u32, exp_c: std.numbers.u32, hash: std.numbers.u32) -> std.numbers.u32
+_ : type = std.functions.always_inline(check_bits_t)
+check_bits : check_bits_t = {
+	code_r : std.numbers.u32 = std.comptime_to_runtime(code_c)
+	exp_r : std.numbers.u32 = std.comptime_to_runtime(exp_c)
+	ok : std.u1 = std.is_equal(got, exp_r)
+	_ : void = record_check(status_ptr, code_r, ok)
+	next : std.numbers.u32 = fnv_mix(hash, got)
+	_ : _ = std.return(next)
+}
+
+// Verifies a NaN `f32` result (`is_not_a_number == 1`) and folds canonical quiet NaN bits (`0x7FC00000`) into `hash`.
+check_nan_t : type = (status_ptr: u32_ptr, code_c: std.numbers.u32, got: std.numbers.u32, hash: std.numbers.u32) -> std.numbers.u32
+_ : type = std.functions.always_inline(check_nan_t)
+check_nan : check_nan_t = {
+	code_r : std.numbers.u32 = std.comptime_to_runtime(code_c)
+	canon : std.numbers.u32 = 0x7FC00000
+	canon_r : std.numbers.u32 = std.comptime_to_runtime(canon)
+	ok : std.u1 = f32_is_nan_bits(got)
+	_ : void = record_check(status_ptr, code_r, ok)
+	next : std.numbers.u32 = fnv_mix(hash, canon_r)
+	_ : _ = std.return(next)
+}
+
+// Comptime reference oracle evaluated by `DOIRcore` native `std` (`HostServices`).
+ct_add : (a_b: std.numbers.u32, b_b: std.numbers.u32) -> std.numbers.u32 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_b)
+	b : std.numbers.f32 = std.reinterpret_bits(b_b)
+	r : std.numbers.f32 = std.add(a, b)
+	out : std.numbers.u32 = std.reinterpret_bits(r)
+	_ : _ = std.return(out)
+}
+ct_sub : (a_b: std.numbers.u32, b_b: std.numbers.u32) -> std.numbers.u32 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_b)
+	b : std.numbers.f32 = std.reinterpret_bits(b_b)
+	r : std.numbers.f32 = std.subtract(a, b)
+	out : std.numbers.u32 = std.reinterpret_bits(r)
+	_ : _ = std.return(out)
+}
+ct_mul : (a_b: std.numbers.u32, b_b: std.numbers.u32) -> std.numbers.u32 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_b)
+	b : std.numbers.f32 = std.reinterpret_bits(b_b)
+	r : std.numbers.f32 = std.multiply(a, b)
+	out : std.numbers.u32 = std.reinterpret_bits(r)
+	_ : _ = std.return(out)
+}
+ct_div : (a_b: std.numbers.u32, b_b: std.numbers.u32) -> std.numbers.u32 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_b)
+	b : std.numbers.f32 = std.reinterpret_bits(b_b)
+	r : std.numbers.f32 = std.divide(a, b)
+	out : std.numbers.u32 = std.reinterpret_bits(r)
+	_ : _ = std.return(out)
+}
+ct_rem : (a_b: std.numbers.u32, b_b: std.numbers.u32) -> std.numbers.u32 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_b)
+	b : std.numbers.f32 = std.reinterpret_bits(b_b)
+	r : std.numbers.f32 = std.remainder(a, b)
+	out : std.numbers.u32 = std.reinterpret_bits(r)
+	_ : _ = std.return(out)
+}
+ct_neg : (a_b: std.numbers.u32) -> std.numbers.u32 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_b)
+	r : std.numbers.f32 = std.negate(a)
+	out : std.numbers.u32 = std.reinterpret_bits(r)
+	_ : _ = std.return(out)
+}
+ct_max : (a_b: std.numbers.u32, b_b: std.numbers.u32) -> std.numbers.u32 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_b)
+	b : std.numbers.f32 = std.reinterpret_bits(b_b)
+	r : std.numbers.f32 = std.max(a, b)
+	out : std.numbers.u32 = std.reinterpret_bits(r)
+	_ : _ = std.return(out)
+}
+ct_min : (a_b: std.numbers.u32, b_b: std.numbers.u32) -> std.numbers.u32 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_b)
+	b : std.numbers.f32 = std.reinterpret_bits(b_b)
+	r : std.numbers.f32 = std.min(a, b)
+	out : std.numbers.u32 = std.reinterpret_bits(r)
+	_ : _ = std.return(out)
+}
+ct_sqrt : (a_b: std.numbers.u32) -> std.numbers.u32 = {
+	a : std.numbers.f32 = std.reinterpret_bits(a_b)
+	r : std.numbers.f32 = std.square_root(a)
+	out : std.numbers.u32 = std.reinterpret_bits(r)
+	_ : _ = std.return(out)
+}
+
+// IEEE 754 `f32` bit constants shared between comptime oracle and runtime checks.
+b_pzero : std.numbers.u32 = 0x00000000
+b_nzero : std.numbers.u32 = 0x80000000
+b_one : std.numbers.u32 = 0x3F800000
+b_m1 : std.numbers.u32 = 0xBF800000
+b_two : std.numbers.u32 = 0x40000000
+b_three : std.numbers.u32 = 0x40400000
+b_four : std.numbers.u32 = 0x40800000
+b_1p5 : std.numbers.u32 = 0x3FC00000
+b_2p25 : std.numbers.u32 = 0x40100000
+b_m3p5 : std.numbers.u32 = 0xC0600000
+b_1p25 : std.numbers.u32 = 0x3FA00000
+b_5p5 : std.numbers.u32 = 0x40B00000
+b_3p5 : std.numbers.u32 = 0x40600000
+b_m2p5 : std.numbers.u32 = 0xC0200000
+b_7p0 : std.numbers.u32 = 0x40E00000
+b_0p1 : std.numbers.u32 = 0x3DCCCCCD
+b_0p2 : std.numbers.u32 = 0x3E4CCCCD
+b_2p24 : std.numbers.u32 = 0x4B800000
+b_2p24p2 : std.numbers.u32 = 0x4B800001
+b_sub1 : std.numbers.u32 = 0x00000001
+b_submax : std.numbers.u32 = 0x007FFFFF
+b_minnorm : std.numbers.u32 = 0x00800000
+b_big : std.numbers.u32 = 0x7F000000
+b_pinf : std.numbers.u32 = 0x7F800000
+b_ninf : std.numbers.u32 = 0xFF800000
+b_qnan : std.numbers.u32 = 0x7FC00000
+
+// Comptime expected bit patterns folded by `DOIRcore`'s native `std`.
+e_add1 : std.numbers.u32 = ct_add(b_1p5, b_2p25)
+e_add2 : std.numbers.u32 = ct_add(b_m3p5, b_1p25)
+e_add3 : std.numbers.u32 = ct_add(b_one, b_m1)
+e_add4 : std.numbers.u32 = ct_add(b_nzero, b_nzero)
+e_add5 : std.numbers.u32 = ct_add(b_nzero, b_pzero)
+e_add6 : std.numbers.u32 = ct_add(b_2p24, b_one)
+e_add7 : std.numbers.u32 = ct_add(b_2p24p2, b_one)
+e_add8 : std.numbers.u32 = ct_add(b_sub1, b_sub1)
+e_add9 : std.numbers.u32 = ct_add(b_submax, b_sub1)
+e_add10 : std.numbers.u32 = ct_add(b_pinf, b_one)
+
+e_sub1 : std.numbers.u32 = ct_sub(b_5p5, b_2p25)
+e_sub2 : std.numbers.u32 = ct_sub(b_nzero, b_pzero)
+
+e_mul1 : std.numbers.u32 = ct_mul(b_3p5, b_m2p5)
+e_mul2 : std.numbers.u32 = ct_mul(b_nzero, b_5p5)
+e_mul3 : std.numbers.u32 = ct_mul(b_0p1, b_0p2)
+e_mul4 : std.numbers.u32 = ct_mul(b_sub1, b_four)
+e_mul5 : std.numbers.u32 = ct_mul(b_big, b_four)
+
+e_div1 : std.numbers.u32 = ct_div(b_7p0, b_two)
+e_div2 : std.numbers.u32 = ct_div(b_one, b_three)
+e_div3 : std.numbers.u32 = ct_div(b_m1, b_three)
+e_div4 : std.numbers.u32 = ct_div(b_one, b_pzero)
+e_div5 : std.numbers.u32 = ct_div(b_one, b_nzero)
+e_div6 : std.numbers.u32 = ct_div(b_minnorm, b_two)
+
+e_rem1 : std.numbers.u32 = ct_rem(b_5p5, b_2p25)
+e_rem2 : std.numbers.u32 = ct_rem(b_m3p5, b_1p5)
+
+e_neg1 : std.numbers.u32 = ct_neg(b_pzero)
+e_neg2 : std.numbers.u32 = ct_neg(b_nzero)
+e_neg3 : std.numbers.u32 = ct_neg(b_3p5)
+
+e_max1 : std.numbers.u32 = ct_max(b_m3p5, b_2p25)
+e_min1 : std.numbers.u32 = ct_min(b_m3p5, b_2p25)
+
+e_sq1 : std.numbers.u32 = ct_sqrt(b_2p25)
+e_sq2 : std.numbers.u32 = ct_sqrt(b_two)
+e_sq3 : std.numbers.u32 = ct_sqrt(b_nzero)
+e_sq4 : std.numbers.u32 = ct_sqrt(b_pinf)
+
+check_f32_arith : (status_ptr: u32_ptr, init_hash: std.numbers.u32) -> std.numbers.u32 = {
+	pzero : std.numbers.u32 = std.comptime_to_runtime(b_pzero)
+	nzero : std.numbers.u32 = std.comptime_to_runtime(b_nzero)
+	one : std.numbers.u32 = std.comptime_to_runtime(b_one)
+	m1 : std.numbers.u32 = std.comptime_to_runtime(b_m1)
+	two : std.numbers.u32 = std.comptime_to_runtime(b_two)
+	three : std.numbers.u32 = std.comptime_to_runtime(b_three)
+	four : std.numbers.u32 = std.comptime_to_runtime(b_four)
+	v1p5 : std.numbers.u32 = std.comptime_to_runtime(b_1p5)
+	v2p25 : std.numbers.u32 = std.comptime_to_runtime(b_2p25)
+	vm3p5 : std.numbers.u32 = std.comptime_to_runtime(b_m3p5)
+	v1p25 : std.numbers.u32 = std.comptime_to_runtime(b_1p25)
+	v5p5 : std.numbers.u32 = std.comptime_to_runtime(b_5p5)
+	v3p5 : std.numbers.u32 = std.comptime_to_runtime(b_3p5)
+	vm2p5 : std.numbers.u32 = std.comptime_to_runtime(b_m2p5)
+	v7p0 : std.numbers.u32 = std.comptime_to_runtime(b_7p0)
+	v0p1 : std.numbers.u32 = std.comptime_to_runtime(b_0p1)
+	v0p2 : std.numbers.u32 = std.comptime_to_runtime(b_0p2)
+	v2p24 : std.numbers.u32 = std.comptime_to_runtime(b_2p24)
+	v2p24p2 : std.numbers.u32 = std.comptime_to_runtime(b_2p24p2)
+	sub1 : std.numbers.u32 = std.comptime_to_runtime(b_sub1)
+	submax : std.numbers.u32 = std.comptime_to_runtime(b_submax)
+	minnorm : std.numbers.u32 = std.comptime_to_runtime(b_minnorm)
+	big : std.numbers.u32 = std.comptime_to_runtime(b_big)
+	pinf : std.numbers.u32 = std.comptime_to_runtime(b_pinf)
+	ninf : std.numbers.u32 = std.comptime_to_runtime(b_ninf)
+
+	c50 : std.numbers.u32 = 50
+	c51 : std.numbers.u32 = 51
+	c52 : std.numbers.u32 = 52
+	c53 : std.numbers.u32 = 53
+	c54 : std.numbers.u32 = 54
+	c55 : std.numbers.u32 = 55
+	c56 : std.numbers.u32 = 56
+	c57 : std.numbers.u32 = 57
+	c58 : std.numbers.u32 = 58
+	c59 : std.numbers.u32 = 59
+	c60 : std.numbers.u32 = 60
+	c61 : std.numbers.u32 = 61
+	c62 : std.numbers.u32 = 62
+	c63 : std.numbers.u32 = 63
+	c64 : std.numbers.u32 = 64
+	c65 : std.numbers.u32 = 65
+	c66 : std.numbers.u32 = 66
+	c67 : std.numbers.u32 = 67
+	c68 : std.numbers.u32 = 68
+	c69 : std.numbers.u32 = 69
+	c70 : std.numbers.u32 = 70
+	c71 : std.numbers.u32 = 71
+	c72 : std.numbers.u32 = 72
+	c73 : std.numbers.u32 = 73
+	c74 : std.numbers.u32 = 74
+	c75 : std.numbers.u32 = 75
+	c76 : std.numbers.u32 = 76
+	c77 : std.numbers.u32 = 77
+	c78 : std.numbers.u32 = 78
+	c79 : std.numbers.u32 = 79
+	c80 : std.numbers.u32 = 80
+	c81 : std.numbers.u32 = 81
+	c82 : std.numbers.u32 = 82
+	c83 : std.numbers.u32 = 83
+	c84 : std.numbers.u32 = 84
+	c85 : std.numbers.u32 = 85
+	c86 : std.numbers.u32 = 86
+	c87 : std.numbers.u32 = 87
+
+	g50 : std.numbers.u32 = f32_add_bits(v1p5, v2p25)
+	h0 : std.numbers.u32 = check_bits(status_ptr, c50, g50, e_add1, init_hash)
+	g51 : std.numbers.u32 = f32_add_bits(vm3p5, v1p25)
+	h1 : std.numbers.u32 = check_bits(status_ptr, c51, g51, e_add2, h0)
+	g52 : std.numbers.u32 = f32_add_bits(one, m1)
+	h2 : std.numbers.u32 = check_bits(status_ptr, c52, g52, e_add3, h1)
+	g53 : std.numbers.u32 = f32_add_bits(nzero, nzero)
+	h3 : std.numbers.u32 = check_bits(status_ptr, c53, g53, e_add4, h2)
+	g54 : std.numbers.u32 = f32_add_bits(nzero, pzero)
+	h4 : std.numbers.u32 = check_bits(status_ptr, c54, g54, e_add5, h3)
+	g55 : std.numbers.u32 = f32_add_bits(v2p24, one)
+	h5 : std.numbers.u32 = check_bits(status_ptr, c55, g55, e_add6, h4)
+	g56 : std.numbers.u32 = f32_add_bits(v2p24p2, one)
+	h6 : std.numbers.u32 = check_bits(status_ptr, c56, g56, e_add7, h5)
+	g57 : std.numbers.u32 = f32_add_bits(sub1, sub1)
+	h7 : std.numbers.u32 = check_bits(status_ptr, c57, g57, e_add8, h6)
+	g58 : std.numbers.u32 = f32_add_bits(submax, sub1)
+	h8 : std.numbers.u32 = check_bits(status_ptr, c58, g58, e_add9, h7)
+	g59 : std.numbers.u32 = f32_add_bits(pinf, one)
+	h9 : std.numbers.u32 = check_bits(status_ptr, c59, g59, e_add10, h8)
+	g60 : std.numbers.u32 = f32_add_bits(pinf, ninf)
+	h10 : std.numbers.u32 = check_nan(status_ptr, c60, g60, h9)
+
+	g61 : std.numbers.u32 = f32_sub_bits(v5p5, v2p25)
+	h11 : std.numbers.u32 = check_bits(status_ptr, c61, g61, e_sub1, h10)
+	g62 : std.numbers.u32 = f32_sub_bits(nzero, pzero)
+	h12 : std.numbers.u32 = check_bits(status_ptr, c62, g62, e_sub2, h11)
+
+	g63 : std.numbers.u32 = f32_mul_bits(v3p5, vm2p5)
+	h13 : std.numbers.u32 = check_bits(status_ptr, c63, g63, e_mul1, h12)
+	g64 : std.numbers.u32 = f32_mul_bits(nzero, v5p5)
+	h14 : std.numbers.u32 = check_bits(status_ptr, c64, g64, e_mul2, h13)
+	g65 : std.numbers.u32 = f32_mul_bits(v0p1, v0p2)
+	h15 : std.numbers.u32 = check_bits(status_ptr, c65, g65, e_mul3, h14)
+	g66 : std.numbers.u32 = f32_mul_bits(sub1, four)
+	h16 : std.numbers.u32 = check_bits(status_ptr, c66, g66, e_mul4, h15)
+	g67 : std.numbers.u32 = f32_mul_bits(big, four)
+	h17 : std.numbers.u32 = check_bits(status_ptr, c67, g67, e_mul5, h16)
+	g68 : std.numbers.u32 = f32_mul_bits(pzero, pinf)
+	h18 : std.numbers.u32 = check_nan(status_ptr, c68, g68, h17)
+
+	g69 : std.numbers.u32 = f32_div_bits(v7p0, two)
+	h19 : std.numbers.u32 = check_bits(status_ptr, c69, g69, e_div1, h18)
+	g70 : std.numbers.u32 = f32_div_bits(one, three)
+	h20 : std.numbers.u32 = check_bits(status_ptr, c70, g70, e_div2, h19)
+	g71 : std.numbers.u32 = f32_div_bits(m1, three)
+	h21 : std.numbers.u32 = check_bits(status_ptr, c71, g71, e_div3, h20)
+	g72 : std.numbers.u32 = f32_div_bits(one, pzero)
+	h22 : std.numbers.u32 = check_bits(status_ptr, c72, g72, e_div4, h21)
+	g73 : std.numbers.u32 = f32_div_bits(one, nzero)
+	h23 : std.numbers.u32 = check_bits(status_ptr, c73, g73, e_div5, h22)
+	g74 : std.numbers.u32 = f32_div_bits(minnorm, two)
+	h24 : std.numbers.u32 = check_bits(status_ptr, c74, g74, e_div6, h23)
+	g75 : std.numbers.u32 = f32_div_bits(pzero, pzero)
+	h25 : std.numbers.u32 = check_nan(status_ptr, c75, g75, h24)
+
+	g76 : std.numbers.u32 = f32_rem_bits(v5p5, v2p25)
+	h26 : std.numbers.u32 = check_bits(status_ptr, c76, g76, e_rem1, h25)
+	g77 : std.numbers.u32 = f32_rem_bits(vm3p5, v1p5)
+	h27 : std.numbers.u32 = check_bits(status_ptr, c77, g77, e_rem2, h26)
+
+	g78 : std.numbers.u32 = f32_neg_bits(pzero)
+	h28 : std.numbers.u32 = check_bits(status_ptr, c78, g78, e_neg1, h27)
+	g79 : std.numbers.u32 = f32_neg_bits(nzero)
+	h29 : std.numbers.u32 = check_bits(status_ptr, c79, g79, e_neg2, h28)
+	g80 : std.numbers.u32 = f32_neg_bits(v3p5)
+	h30 : std.numbers.u32 = check_bits(status_ptr, c80, g80, e_neg3, h29)
+
+	g81 : std.numbers.u32 = f32_max_bits(vm3p5, v2p25)
+	h31 : std.numbers.u32 = check_bits(status_ptr, c81, g81, e_max1, h30)
+	g82 : std.numbers.u32 = f32_min_bits(vm3p5, v2p25)
+	h32 : std.numbers.u32 = check_bits(status_ptr, c82, g82, e_min1, h31)
+
+	g83 : std.numbers.u32 = f32_sqrt_bits(v2p25)
+	h33 : std.numbers.u32 = check_bits(status_ptr, c83, g83, e_sq1, h32)
+	g84 : std.numbers.u32 = f32_sqrt_bits(two)
+	h34 : std.numbers.u32 = check_bits(status_ptr, c84, g84, e_sq2, h33)
+	g85 : std.numbers.u32 = f32_sqrt_bits(nzero)
+	h35 : std.numbers.u32 = check_bits(status_ptr, c85, g85, e_sq3, h34)
+	g86 : std.numbers.u32 = f32_sqrt_bits(pinf)
+	h36 : std.numbers.u32 = check_bits(status_ptr, c86, g86, e_sq4, h35)
+	g87 : std.numbers.u32 = f32_sqrt_bits(m1)
+	h37 : std.numbers.u32 = check_nan(status_ptr, c87, g87, h36)
+
+	_ : _ = std.return(h37)
+}
+
+check_f32_conv_and_cmp : (status_ptr: u32_ptr, init_hash: std.numbers.u32) -> std.numbers.u32 = {
+	pzero : std.numbers.u32 = std.comptime_to_runtime(b_pzero)
+	nzero : std.numbers.u32 = std.comptime_to_runtime(b_nzero)
+	vm3p5 : std.numbers.u32 = std.comptime_to_runtime(b_m3p5)
+	v2p25 : std.numbers.u32 = std.comptime_to_runtime(b_2p25)
+	v7p0 : std.numbers.u32 = std.comptime_to_runtime(b_7p0)
+	pinf : std.numbers.u32 = std.comptime_to_runtime(b_pinf)
+	qnan : std.numbers.u32 = std.comptime_to_runtime(b_qnan)
+
+	// Conversions: i32 -> f32, u32 -> f32, f32 -> i32, f32 -> u32.
+	c_m42_i32 : std.numbers.i32 = -42
+	c_f_m42 : std.numbers.f32 = std.numbers.float_convert(c_m42_i32)
+	e_i2f : std.numbers.u32 = std.reinterpret_bits(c_f_m42)
+
+	c_big_u32 : std.numbers.u32 = 3000000001
+	c_f_big : std.numbers.f32 = std.numbers.float_convert(c_big_u32)
+	e_u2f : std.numbers.u32 = std.reinterpret_bits(c_f_big)
+
+	c_f_m3p5 : std.numbers.f32 = std.reinterpret_bits(b_m3p5)
+	c_i_m3 : std.numbers.i32 = std.numbers.float_convert(c_f_m3p5)
+	e_f2i : std.numbers.u32 = std.reinterpret_bits(c_i_m3)
+
+	c_f_7p0 : std.numbers.f32 = std.reinterpret_bits(b_7p0)
+	e_f2u : std.numbers.u32 = std.numbers.float_convert(c_f_7p0)
+
+	c90 : std.numbers.u32 = 90
+	c91 : std.numbers.u32 = 91
+	c92 : std.numbers.u32 = 92
+	c93 : std.numbers.u32 = 93
+	c94 : std.numbers.u32 = 94
+	c95 : std.numbers.u32 = 95
+	c96 : std.numbers.u32 = 96
+	c97 : std.numbers.u32 = 97
+
+	r_m42_i32 : std.numbers.i32 = std.comptime_to_runtime(c_m42_i32)
+	r_big_u32 : std.numbers.u32 = std.comptime_to_runtime(c_big_u32)
+
+	g90 : std.numbers.u32 = conv_i32_to_f32_bits(r_m42_i32)
+	h0 : std.numbers.u32 = check_bits(status_ptr, c90, g90, e_i2f, init_hash)
+	g91 : std.numbers.u32 = conv_u32_to_f32_bits(r_big_u32)
+	h1 : std.numbers.u32 = check_bits(status_ptr, c91, g91, e_u2f, h0)
+	g92 : std.numbers.u32 = conv_f32_to_i32_bits(vm3p5)
+	h2 : std.numbers.u32 = check_bits(status_ptr, c92, g92, e_f2i, h1)
+	g93 : std.numbers.u32 = conv_f32_to_u32_bits(v7p0)
+	h3 : std.numbers.u32 = check_bits(status_ptr, c93, g93, e_f2u, h2)
+
+	// Predicate bitmasks:
+	// (-3.5, 2.25): ne(2) | lt(4) | le(8) | neg(64) = 78
+	// (-0.0, +0.0): eq(1) | le(8) | ge(32) = 41
+	// (+inf, 2.25): ne(2) | gt(16) | ge(32) | pos(128) | inf(256) = 434
+	// (NaN, NaN):   ne(2) | nan(512) = 514
+	exp_m1 : std.numbers.u32 = 78
+	exp_m2 : std.numbers.u32 = 41
+	exp_m3 : std.numbers.u32 = 434
+	exp_m4 : std.numbers.u32 = 514
+
+	g94 : std.numbers.u32 = f32_pred_mask(vm3p5, v2p25)
+	h4 : std.numbers.u32 = check_bits(status_ptr, c94, g94, exp_m1, h3)
+	g95 : std.numbers.u32 = f32_pred_mask(nzero, pzero)
+	h5 : std.numbers.u32 = check_bits(status_ptr, c95, g95, exp_m2, h4)
+	g96 : std.numbers.u32 = f32_pred_mask(pinf, v2p25)
+	h6 : std.numbers.u32 = check_bits(status_ptr, c96, g96, exp_m3, h5)
+	g97 : std.numbers.u32 = f32_pred_mask(qnan, qnan)
+	h7 : std.numbers.u32 = check_bits(status_ptr, c97, g97, exp_m4, h6)
+
+	_ : _ = std.return(h7)
+}
+
+// Writes one hex nibble (`0..15`) as ASCII `'0'..'9'` or `'a'..'f'`.
+hex_char : (nibble: std.numbers.u32) -> std.u8 = {
+	c10 : std.numbers.u32 = 10
+	r10 : std.numbers.u32 = std.comptime_to_runtime(c10)
+	is_digit : std.u1 = std.is_less(nibble, r10)
+	digit_blk : block = {
+		c48 : std.numbers.u32 = 48
+		r48 : std.numbers.u32 = std.comptime_to_runtime(c48)
+		s : std.numbers.u32 = std.add(nibble, r48)
+		b : std.u8 = std.numbers.truncate(s)
+		_ : _ = std.block_result(b)
+	}
+	alpha_blk : block = {
+		c87 : std.numbers.u32 = 87
+		r87 : std.numbers.u32 = std.comptime_to_runtime(c87)
+		s : std.numbers.u32 = std.add(nibble, r87)
+		b : std.u8 = std.numbers.truncate(s)
+		_ : _ = std.block_result(b)
+	}
+	out : std.u8 = std.if(is_digit, digit_blk, alpha_blk)
+	_ : _ = std.return(out)
+}
+
+store_byte_at_t : type = (base: std.byte_pointer, off_c: std.pointer_difference, val_c: std.u8) -> void
+_ : type = std.functions.always_inline(store_byte_at_t)
+store_byte_at : store_byte_at_t = {
+	nothing : void = void()
+	off_r : std.pointer_difference = std.comptime_to_runtime(off_c)
+	val_r : std.u8 = std.comptime_to_runtime(val_c)
+	dst : std.byte_pointer = std.pointers.offset(base, off_r)
+	_ : std.u8 = std.pointers.store(dst, val_r)
+	_ : _ = std.return(nothing)
+}
+
+// Formats `"STD_OK:<width>:<8-hex-digest>\n\0"` on the stack and writes it through `std.os.files.print`.
+print_report : (width: std.numbers.u32, digest: std.numbers.u32) -> void = {
+	nothing : void = void()
+	buf_len : std.pointer_sized = 24
+	buf_arr : type = std.types.array(std.u8, buf_len)
+	buf_ptr : type = std.types.pointer(buf_arr)
+	cell : buf_ptr = std.stack.allocate(buf_arr)
+	base : std.byte_pointer = std.reinterpret_bits(cell)
+
+	c_S : std.u8 = 83
+	c_T : std.u8 = 84
+	c_D : std.u8 = 68
+	c__ : std.u8 = 95
+	c_O : std.u8 = 79
+	c_K : std.u8 = 75
+	c_col : std.u8 = 58
+	c_nl : std.u8 = 10
+	c_nul : std.u8 = 0
+	c_6 : std.u8 = 54
+	c_4 : std.u8 = 52
+	c_3 : std.u8 = 51
+	c_2 : std.u8 = 50
+
+	o0 : std.pointer_difference = 0
+	o1 : std.pointer_difference = 1
+	o2 : std.pointer_difference = 2
+	o3 : std.pointer_difference = 3
+	o4 : std.pointer_difference = 4
+	o5 : std.pointer_difference = 5
+	o6 : std.pointer_difference = 6
+	o7 : std.pointer_difference = 7
+	o8 : std.pointer_difference = 8
+	o9 : std.pointer_difference = 9
+	o18 : std.pointer_difference = 18
+	o19 : std.pointer_difference = 19
+
+	_ : void = store_byte_at(base, o0, c_S)
+	_ : void = store_byte_at(base, o1, c_T)
+	_ : void = store_byte_at(base, o2, c_D)
+	_ : void = store_byte_at(base, o3, c__)
+	_ : void = store_byte_at(base, o4, c_O)
+	_ : void = store_byte_at(base, o5, c_K)
+	_ : void = store_byte_at(base, o6, c_col)
+
+	c64 : std.numbers.u32 = 64
+	r64 : std.numbers.u32 = std.comptime_to_runtime(c64)
+	is64 : std.u1 = std.is_equal(width, r64)
+	w64_blk : block = {
+		_ : void = store_byte_at(base, o7, c_6)
+		_ : void = store_byte_at(base, o8, c_4)
+		_ : _ = std.block_result(nothing)
+	}
+	w32_blk : block = {
+		_ : void = store_byte_at(base, o7, c_3)
+		_ : void = store_byte_at(base, o8, c_2)
+		_ : _ = std.block_result(nothing)
+	}
+	_ : void = std.if(is64, w64_blk, w32_blk)
+	_ : void = store_byte_at(base, o9, c_col)
+
+	c0_u : std.numbers.u32 = 0
+	c1_u : std.numbers.u32 = 1
+	c4_u : std.numbers.u32 = 4
+	c8_u : std.numbers.u32 = 8
+	c10_u : std.numbers.u32 = 10
+	c28_u : std.numbers.u32 = 28
+	c15_u : std.numbers.u32 = 15
+
+	r0_u : std.numbers.u32 = std.comptime_to_runtime(c0_u)
+	r1_u : std.numbers.u32 = std.comptime_to_runtime(c1_u)
+	r4_u : std.numbers.u32 = std.comptime_to_runtime(c4_u)
+	r8_u : std.numbers.u32 = std.comptime_to_runtime(c8_u)
+	r10_u : std.numbers.u32 = std.comptime_to_runtime(c10_u)
+	r28_u : std.numbers.u32 = std.comptime_to_runtime(c28_u)
+	r15_u : std.numbers.u32 = std.comptime_to_runtime(c15_u)
+
+	idx_cell : u32_ptr = std.stack.allocate(std.numbers.u32)
+	_ : std.numbers.u32 = std.pointers.store(idx_cell, r0_u)
+	loop_cond : block = {
+		i : std.numbers.u32 = std.pointers.load(idx_cell)
+		more : std.u1 = std.is_less(i, r8_u)
+		_ : _ = std.block_result(more)
+	}
+	loop_body : block = {
+		i : std.numbers.u32 = std.pointers.load(idx_cell)
+		mul4 : std.numbers.u32 = std.multiply(i, r4_u)
+		shift : std.numbers.u32 = std.subtract(r28_u, mul4)
+		shifted : std.numbers.u32 = std.shift_right(digest, shift)
+		nib : std.numbers.u32 = std.bitwise_and(shifted, r15_u)
+		ch : std.u8 = hex_char(nib)
+		pos_u : std.numbers.u32 = std.add(r10_u, i)
+		pos_i32 : std.numbers.i32 = std.reinterpret_bits(pos_u)
+		pos_off : std.pointer_difference = std.numbers.widen(pos_i32)
+		dst : std.byte_pointer = std.pointers.offset(base, pos_off)
+		_ : std.u8 = std.pointers.store(dst, ch)
+		next_i : std.numbers.u32 = std.add(i, r1_u)
+		_ : std.numbers.u32 = std.pointers.store(idx_cell, next_i)
+		_ : _ = std.block_result(nothing)
+	}
+	_ : void = std.while(loop_cond, loop_body)
+
+	_ : void = store_byte_at(base, o18, c_nl)
+	_ : void = store_byte_at(base, o19, c_nul)
+	_ : std.pointer_difference = std.os.files.print(base)
+	_ : _ = std.return(nothing)
+}
+
+// --- entry point ---
+
+status_cell : u32_ptr = std.stack.allocate(std.numbers.u32)
+zero_init : std.numbers.u32 = 0
+zero_init_r : std.numbers.u32 = std.comptime_to_runtime(zero_init)
+_ : std.numbers.u32 = std.pointers.store(status_cell, zero_init_r)
+
+_ : void = check_integers(status_cell)
+target_width : std.numbers.u32 = check_optional_types(status_cell)
+_ : void = check_overloads(status_cell)
+
+fnv_offset : std.numbers.u32 = 2166136261
+fnv_offset_r : std.numbers.u32 = std.comptime_to_runtime(fnv_offset)
+h_arith : std.numbers.u32 = check_f32_arith(status_cell, fnv_offset_r)
+digest : std.numbers.u32 = check_f32_conv_and_cmp(status_cell, h_arith)
+
+final_status : std.numbers.u32 = std.pointers.load(status_cell)
+zero_u32 : std.numbers.u32 = 0
+zero_u32_r : std.numbers.u32 = std.comptime_to_runtime(zero_u32)
+all_ok : std.u1 = std.is_equal(final_status, zero_u32_r)
+
+stdout_h : std.pointer_difference = std.os.files.standard_output()
+zero_pd : std.pointer_difference = 0
+zero_pd_r : std.pointer_difference = std.comptime_to_runtime(zero_pd)
+has_stdout : std.u1 = std.is_greater_equal(stdout_h, zero_pd_r)
+
+top_nothing : void = void()
+hosted_blk : block = {
+	ok_print : block = {
+		_ : void = print_report(target_width, digest)
+		_ : _ = std.block_result(top_nothing)
+	}
+	skip_print : block = {
+		_ : _ = std.block_result(top_nothing)
+	}
+	_ : void = std.if(all_ok, ok_print, skip_print)
+	exit_code : std.u8 = std.numbers.truncate(final_status)
+	_ : void = std.os.process.exit(exit_code)
+	_ : _ = std.block_result(top_nothing)
+}
+freestanding_blk : block = {
+	// Trap via divide-by-zero on freestanding targets (e.g. Mizu) if any check failed.
+	failed_fs : std.u1 = std.logical_not(all_ok)
+	trap_blk : block = {
+		one_c : std.numbers.u32 = 1
+		zero_c : std.numbers.u32 = 0
+		one_r : std.numbers.u32 = std.comptime_to_runtime(one_c)
+		zero_r : std.numbers.u32 = std.comptime_to_runtime(zero_c)
+		_ : std.numbers.u32 = std.divide(one_r, zero_r)
+		_ : _ = std.block_result(top_nothing)
+	}
+	done_blk : block = {
+		ok_exit : std.u8 = 0
+		ok_exit_r : std.u8 = std.comptime_to_runtime(ok_exit)
+		_ : void = std.os.process.exit(ok_exit_r)
+		_ : _ = std.block_result(top_nothing)
+	}
+	_ : void = std.if(failed_fs, trap_blk, done_blk)
+	_ : _ = std.block_result(top_nothing)
+}
+_ : void = std.if(has_stdout, hosted_blk, freestanding_blk)

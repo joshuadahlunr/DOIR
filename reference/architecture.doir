@@ -1,0 +1,172 @@
+// An architecture's starter template (`T-Sig`, `I-Extern`, `T-Optional`): the minimum ISA declarations every target requires, with optional types and hardware overrides commented out.
+// Copy this file when porting DOIR to a new ISA, give every prototype a body, and pair it in a backends file with an ABI (`reference/abi.doir`), an operating system (`reference/operating_system.doir`) and a format (`reference/format.doir`).
+// Its signatures name only level-0 and `machine` entities (`L-Mono`), and its encoders write into `object.code`, `object.read_only`, `object.data` and `object.zero` (`O-Section`).
+// Every commented-out `std` operation below has a software body in `std/standard.emulated.doir`, so uncomment only the operations your ISA accelerates in hardware (`I-Extern`).
+
+// Minimal primitive types, hardware registers, bit order, and pass schedules (`T-Sig`, `REG-Phys`, `O-Bits`, `L-Lower`).
+export machine : namespace = {
+	%1 : compiler.pointer_sized = 1
+	%8 : compiler.pointer_sized = 8
+	%64 : compiler.pointer_sized = 64
+
+	// Required minimal scalar types: `u1`, `u8`, and one pointer-width unsigned/signed pair (`u32`/`i32` or `u64`/`i64`).
+	u1 : type = compiler.base_type(%1, %1)
+	u8 : type = compiler.base_type(%8, %8)
+	u64 : type = compiler.base_type(%64, %64)
+	pointer_sized : alias = u64
+	i64 : type = compiler.signed_base_type(%64, %64)
+	pointer_difference : alias = i64
+
+	// Optional bit-width constants (`T-Optional`):
+	//   %16 : compiler.pointer_sized = 16
+	//   %32 : compiler.pointer_sized = 32
+
+	// Optional unsigned integer types (`T-Optional`):
+	//   u16 : type = compiler.base_type(%16, %16)
+	//   u32 : type = compiler.base_type(%32, %32)
+
+	// Optional signed integer types (`T-Optional`):
+	//   i8 : type = compiler.signed_base_type(%8, %8)
+	//   i16 : type = compiler.signed_base_type(%16, %16)
+	//   i32 : type = compiler.signed_base_type(%32, %32)
+
+	// Optional IEEE 754 float types (`T-Optional`, `N-Float`):
+	//   f32 : type = compiler.float_base_type(%32, %32)
+	//   f64 : type = compiler.float_base_type(%64, %64)
+
+	// Byte order of every value in memory, comptime memory included (`T-Sig`, `H-Target`): 0 little-endian, 1 big-endian.
+	byte_order : compiler.pointer_sized = 0
+
+	// Hardware registers (`REG-Phys`), assigned to ABI classes in `reference/abi.doir`.
+	x0 : compiler.assembler.register = 0
+	t0 : compiler.assembler.register = 1
+	t19 : compiler.assembler.register = 20
+	ra : compiler.assembler.register = 21
+	a0 : compiler.assembler.register = 22
+	a7 : compiler.assembler.register = 29
+	a8 : compiler.assembler.register = 30
+	a234 : compiler.assembler.register = 256
+
+	// Uncomment in a concrete architecture to declare bit order/endianess for `compiler.emit_bits` (`O-Bits`):
+	//   _ : compiler.pointer_sized = compiler.assembler.bit_order(compiler.assembler.least_significant_first)
+
+	// Lowering pass schedules for edges onto and out of this target (`L-Lower`).
+	std_schedule : compiler.byte_pointer = "inline_functions"
+	schedule : compiler.byte_pointer = "sequential(assign_registers, materialize_immediates, materialize_labels, lower_functions, place_sections, write_object)"
+}
+
+// ISA-level static-address and dynamic import-stub hooks merged with the ABI's `compiler_impl` (`R-Merge`, `MEM-Static`, `O-Format`).
+export compiler_impl : namespace = {
+	// Loads the runtime address of static target entity `target` into `out` via relocation (`MEM-Static`).
+	load_static_address_t : type = (target: compiler.entity, out: compiler.assembler.register)
+	_ : type = compiler.never_comptime(load_static_address_t)
+	load_static_address : load_static_address_t
+
+	// Size in bytes of one indirect import stub emitted by `emit_import_stub` (`O-Format`).
+	import_stub_size : compiler.pointer_sized = 0
+	// Emits an indirect jump stub into `section` transferring control from `stub_address` through pointer slot `slot_address` (`O-Format`).
+	import_stub_t : type = (section: compiler.section, stub_address: compiler.pointer_sized, slot_address: compiler.pointer_sized) -> compiler.pointer_sized
+	emit_import_stub : import_stub_t
+}
+
+// Required minimal backend primitives (`T-Sig`, `I-Extern`, `reference/architecture.doir`): every other `std` operation runs in software from `std/standard.emulated.doir` unless overridden below.
+export std : namespace = {
+	// Host reflection queries folded during backend and OS evaluation (`H-Hook`).
+	meta : namespace = {
+		entity_of : (T: deduced type, value: T) -> compiler.entity
+		type_of : (e: compiler.entity) -> compiler.entity
+		types : namespace = {
+			size_bits : (e: compiler.entity) -> compiler.pointer_sized
+			align_bits : (e: compiler.entity) -> compiler.pointer_sized
+			stride_bits : (e: compiler.entity) -> compiler.pointer_sized
+			pointed_to_type : (e: compiler.entity) -> compiler.entity
+			field_offset_bits : (e: compiler.entity, field: compiler.entity) -> compiler.pointer_sized
+		}
+		numbers : namespace = {
+			is_float : (e: compiler.entity) -> machine.u1
+			is_signed : (e: compiler.entity) -> machine.u1
+		}
+	}
+
+	// Width conversions (`N-Convert`).
+	numbers : namespace = {
+		widen : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout
+		truncate : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout
+	}
+
+	reinterpret_bits : (Tin: deduced type, in: Tin, Tout: deduced type) -> Tout
+	copy : (T: type, v: T) -> T
+	comptime_to_runtime : (T: deduced type, v: T) -> T
+
+	// Control-flow terminators, labels, and branches (`B-Inline`, `B-Defer`, `B-Label`).
+	run_block : (body: block) -> _
+	defer : (body: block) -> void
+	return : (T: deduced type, value: T) -> T
+	block_result : (T: deduced type, value: T) -> T
+	place_label : () -> compiler.entity
+	halt : ()
+	jump_relative : (instructions_to_jump: machine.pointer_sized) -> compiler.byte_pointer
+	jump_to : (destination: compiler.entity) -> compiler.byte_pointer
+	jump_relative_if : (condition: machine.u1, instructions_to_jump: machine.pointer_sized) -> compiler.byte_pointer
+	jump_to_if : (condition: machine.u1, destination: compiler.entity) -> compiler.byte_pointer
+
+	// Pointer loads, stores, offsets, and null (`MEM-Load`).
+	pointers : namespace = {
+		load : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr) -> Tvalue
+		store : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue) -> Tvalue
+		offset : (Tptr: deduced type, pointer: Tptr, byte_offset: machine.pointer_difference) -> Tptr
+		load_field : (Tptr: deduced type, Tvalue: deduced type, object: Tptr, field: compiler.entity) -> Tvalue
+		store_field : (Tptr: deduced type, Tvalue: deduced type, object: Tptr, field: compiler.entity, value: Tvalue) -> Tvalue
+		null : (Tptr: deduced type) -> Tptr
+	}
+
+	// Field address computation (`RF-FieldPtr`).
+	types : namespace = {
+		field_pointer : (Tret: deduced type, Tobj: deduced type, object: Tobj, field: compiler.entity) -> Tret
+	}
+
+	// Runtime stack access and frame slot allocation (`MEM-Stack`).
+	stack : namespace = {
+		load : (T: deduced type, stack_offset: machine.pointer_sized) -> T
+		store : (T: deduced type, value: T, stack_offset: machine.pointer_sized) -> T
+		push : (amount: machine.pointer_sized, alignment: machine.pointer_sized) -> compiler.byte_pointer
+		pop : (amount: machine.pointer_sized) -> compiler.byte_pointer
+		allocate : (T: type) -> _
+		top : () -> compiler.byte_pointer
+	}
+
+	// Minimal arithmetic basis over which `std/standard.emulated.doir` implements every other numeric and logical operation (`N-Kind`).
+	integer : namespace = {
+		add : (T: deduced type, a: T, b: T) -> T
+		is_less : (T: deduced type, a: T, b: T) -> machine.u1
+	}
+	bitwise_and : (T: deduced type, a: T, b: T) -> T
+	bitwise_not : (T: deduced type, v: T) -> T
+}
+
+// Optional hardware overrides (`I-Extern`): uncomment inside a second `export std : namespace = { ... }` to replace software bodies in `std/standard.emulated.doir`.
+
+// Optional overflow predicates (`N-Overflow`):
+//   would_overflow.add, subtract, multiply, divide, remainder, shift_left, negate, truncate
+
+// Optional structured control flow and loop results (`B-If`, `B-Loop`):
+//   if, while, for, loop_size, free_loop_result
+
+// Optional pointer helpers:
+//   pointers.element_pointer, pointers.difference, pointers.is_null
+
+// Optional integer comparisons:
+//   integer.is_equal, is_not_equal, is_less_equal, is_greater, is_greater_equal
+
+// Optional integer arithmetic:
+//   integer.subtract, multiply, divide, remainder, negate, max, min, is_negative, is_positive
+
+// Optional IEEE 754 float comparisons (`N-Float`):
+//   float.is_equal, is_not_equal, is_less, is_less_equal, is_greater, is_greater_equal
+
+// Optional IEEE 754 float arithmetic and queries (`N-Float`, `N-FloatConvert`):
+//   float.add, subtract, multiply, divide, remainder, negate, max, min, is_negative, is_positive
+//   numbers.float_convert, square_root, is_infinite, is_not_a_number
+
+// Optional shift, bitwise, and logical operations:
+//   shift_left, shift_right, bitwise_xor, bitwise_or, logical_not, logical_and, logical_or
