@@ -33,7 +33,6 @@ static import doir.core.regalloc;
 static import doir.core.resolution;
 static import doir.core.strings;
 static import doir.core.types;
-static import doir.lowering;
 static import doir.passes;
 static import doir.query;
 static import doir.semantics;
@@ -721,9 +720,9 @@ bool registerCompilerPasses(ref doir.passes.PassRegistry registry) {
 /// EmitState state;
 /// doir.core.emission.Emission emission;
 /// immutable root = ecrs.context.addEntity(store);
-/// assert(emitProgram(engine, state, emission, root, root, 0, "bad_pass", root) == doir.lowering.Lowered.failed);
+/// assert(emitProgram(engine, state, emission, root, root, 0, "bad_pass", root) == doir.core.lowering.Lowered.failed);
 /// ---
-doir.lowering.Lowered emitProgram(ref doir.query.QueryEngine engine, ref EmitState state, ref doir.core.emission.Emission emission, ecrs.registry.EntityId program, ecrs.registry.EntityId target, size_t targetIndex, const(char)[] passes, ecrs.registry.EntityId edgeSite) {
+doir.core.lowering.Lowered emitProgram(ref doir.query.QueryEngine engine, ref EmitState state, ref doir.core.emission.Emission emission, ecrs.registry.EntityId program, ecrs.registry.EntityId target, size_t targetIndex, const(char)[] passes, ecrs.registry.EntityId edgeSite) {
 	auto evaluation = &(cast(doir.semantics.Semantics*) engine.semantics).evaluation;
 	state.emission = &emission;
 	doir.passes.PassRegistry registry;
@@ -747,19 +746,19 @@ doir.lowering.Lowered emitProgram(ref doir.query.QueryEngine engine, ref EmitSta
 	return fromPassOutcome(doir.passes.runSchedule(registry, context, passes, changed));
 }
 
-private doir.passes.PassOutcome toPassOutcome(doir.lowering.Lowered outcome) {
+private doir.passes.PassOutcome toPassOutcome(doir.core.lowering.Lowered outcome) {
 	final switch (outcome) {
-		case doir.lowering.Lowered.done: return doir.passes.PassOutcome.done;
-		case doir.lowering.Lowered.pending: return doir.passes.PassOutcome.pending;
-		case doir.lowering.Lowered.failed: return doir.passes.PassOutcome.failed;
+		case doir.core.lowering.Lowered.done: return doir.passes.PassOutcome.done;
+		case doir.core.lowering.Lowered.pending: return doir.passes.PassOutcome.pending;
+		case doir.core.lowering.Lowered.failed: return doir.passes.PassOutcome.failed;
 	}
 }
 
-private doir.lowering.Lowered fromPassOutcome(doir.passes.PassOutcome outcome) {
+private doir.core.lowering.Lowered fromPassOutcome(doir.passes.PassOutcome outcome) {
 	final switch (outcome) {
-		case doir.passes.PassOutcome.done: return doir.lowering.Lowered.done;
-		case doir.passes.PassOutcome.pending: return doir.lowering.Lowered.pending;
-		case doir.passes.PassOutcome.failed: return doir.lowering.Lowered.failed;
+		case doir.passes.PassOutcome.done: return doir.core.lowering.Lowered.done;
+		case doir.passes.PassOutcome.pending: return doir.core.lowering.Lowered.pending;
+		case doir.passes.PassOutcome.failed: return doir.core.lowering.Lowered.failed;
 	}
 }
 
@@ -789,7 +788,7 @@ private doir.passes.PassOutcome passInlineFunctions(ref doir.passes.PassContext 
 	programKey.target = context.target;
 	programKey.targetIndex = context.targetIndex;
 	immutable discovered = collectReachable(*context.engine, *state, *evaluation, programKey, pipeline.worklist, pipeline.imports, true);
-	if (discovered != doir.lowering.Lowered.done) return toPassOutcome(discovered);
+	if (discovered != doir.core.lowering.Lowered.done) return toPassOutcome(discovered);
 	foreach (functionKey; fp.dynarray.slice(pipeline.worklist)) {
 		const lowered = doir.query.query!LowerFunction(*context.engine, functionKey);
 		if (lowered is null) {
@@ -909,7 +908,7 @@ private doir.passes.PassOutcome passWriteObject(ref doir.passes.PassContext cont
 	pipeline.emission.placed = pipeline.placed;
 	scope(exit) pipeline.emission.placed = null;
 	immutable outcome = runWriteObject(*pipeline.state, *context.evaluation, context.program, context.target);
-	if (outcome == doir.lowering.Lowered.done) pipeline.objectWritten = true;
+	if (outcome == doir.core.lowering.Lowered.done) pipeline.objectWritten = true;
 	return toPassOutcome(outcome);
 }
 
@@ -1107,8 +1106,8 @@ private PlacedResult computePlaceSections(ref doir.query.QueryEngine engine, Pla
 		fp.dynarray.free(items);
 	}
 	immutable discovered = collectReachable(engine, *state, *evaluation, programKey, worklist, imports, false);
-	if (discovered != doir.lowering.Lowered.done) {
-		result.outcome = toCoreOutcome(discovered);
+	if (discovered != doir.core.lowering.Lowered.done) {
+		result.outcome = discovered;
 		result.pendingAt = evaluation.pendingAt;
 		result.pendingReason = evaluation.pendingReason;
 		transferDiagnostics(engine, *evaluation, reported);
@@ -1174,24 +1173,24 @@ private bool seedWorklist(ref const EmitState state, FunctionKey rootKey, ref fp
 	return true;
 }
 
-private doir.lowering.Lowered collectReachable(ref doir.query.QueryEngine engine, ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, FunctionKey rootKey, ref fp.dynarray.DynamicArray!FunctionKey worklist, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) imports, bool recordStats) {
+private doir.core.lowering.Lowered collectReachable(ref doir.query.QueryEngine engine, ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, FunctionKey rootKey, ref fp.dynarray.DynamicArray!FunctionKey worklist, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) imports, bool recordStats) {
 	if (!seedWorklist(state, rootKey, worklist)) return refuseEmit(evaluation);
 	if (!state.emitProgramRoot) {
 		if (recordStats) state.runtimeLines = state.exportedEntries.length;
-		if (fp.dynarray.size(worklist) == 0) return doir.lowering.Lowered.done;
+		if (fp.dynarray.size(worklist) == 0) return doir.core.lowering.Lowered.done;
 	}
 	for (size_t index = 0; index < fp.dynarray.size(worklist); ++index) {
 		immutable current = worklist[index];
 		const lowered = doir.query.query!LowerFunction(engine, current);
 		if (lowered is null) {
 			evaluation.refused = true;
-			return doir.lowering.Lowered.failed;
+			return doir.core.lowering.Lowered.failed;
 		}
 		if (lowered.outcome != doir.core.lowering.Lowered.done)
 			return mapCoreOutcome(evaluation, lowered.outcome, lowered.pendingAt, lowered.pendingReason);
 		if (state.emitProgramRoot && index == 0) {
 			if (recordStats) state.runtimeLines = lowered.runtimeLines;
-			if (lowered.runtimeLines == 0 && state.exportedEntries.length == 0) return doir.lowering.Lowered.done;
+			if (lowered.runtimeLines == 0 && state.exportedEntries.length == 0) return doir.core.lowering.Lowered.done;
 		}
 		if (recordStats) state.emittedLabels += countPlaceLabels(evaluation, lowered.lowered.root);
 		foreach (ref calleeRef; fp.dynarray.slice(lowered.lowered.callees)) {
@@ -1217,7 +1216,7 @@ private doir.lowering.Lowered collectReachable(ref doir.query.QueryEngine engine
 		if (!enqueueFunctionAddresses(evaluation, lowered.lowered.root, current.target, current.targetIndex, worklist))
 			return refuseEmit(evaluation);
 	}
-	return doir.lowering.Lowered.done;
+	return doir.core.lowering.Lowered.done;
 }
 
 private bool enqueueFunctionAddresses(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId loweredRoot, ecrs.registry.EntityId target, size_t targetIndex, ref fp.dynarray.DynamicArray!FunctionKey worklist) {
@@ -1266,9 +1265,9 @@ private bool enqueueFunctionAddresses(ref doir.core.evaluation.Evaluation evalua
 /// scope(exit) doir.core.evaluation.free(evaluation);
 /// EmitState state;
 /// scope(exit) free(state);
-/// assert(runWriteBundle(state, evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity) == doir.lowering.Lowered.failed);
+/// assert(runWriteBundle(state, evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity) == doir.core.lowering.Lowered.failed);
 /// ---
-doir.lowering.Lowered runWriteBundle(ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId bundleRoot) {
+doir.core.lowering.Lowered runWriteBundle(ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId bundleRoot) {
 	immutable writer = doir.core.emit.findTargetHook(evaluation, bundleRoot, "write_bundle");
 	if (writer == ecrs.registry.invalidEntity)
 		return failEmit(evaluation, site, "O-Bundle: the bundle level has no `compiler_impl.write_bundle`", "declare `compiler_impl.write_bundle` in the bundle namespace");
@@ -1276,17 +1275,17 @@ doir.lowering.Lowered runWriteBundle(ref EmitState state, ref doir.core.evaluati
 		doir.core.components.semantics.Comptime ignored;
 		final switch (doir.comptime.evaluate(*state.comptime, evaluation, site, writer, null, ignored, doir.comptime.FailurePolicy.reportErrors)) {
 			case doir.core.host.HookResult.done:
-				return doir.lowering.Lowered.done;
+				return doir.core.lowering.Lowered.done;
 			case doir.core.host.HookResult.pending:
-				return doir.lowering.Lowered.pending;
+				return doir.core.lowering.Lowered.pending;
 			case doir.core.host.HookResult.failed:
-				return doir.lowering.Lowered.failed;
+				return doir.core.lowering.Lowered.failed;
 		}
 	}
 	return mapCoreOutcome(evaluation, doir.core.emit.runZeroArgBody(state.core, evaluation, site, writer, bundleRoot), evaluation.pendingAt, evaluation.pendingReason);
 }
 
-private doir.lowering.Lowered runWriteObject(ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId program, ecrs.registry.EntityId target) {
+private doir.core.lowering.Lowered runWriteObject(ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId program, ecrs.registry.EntityId target) {
 	immutable writer = doir.core.emit.findTargetHook(evaluation, target, "write_object");
 	if (writer == ecrs.registry.invalidEntity)
 		return failEmit(evaluation, program, "O-Format: the host target has no `compiler_impl.write_object`, so the program's code is never written", "paste an executable format into the host's backend namespace beside its machine");
@@ -1294,11 +1293,11 @@ private doir.lowering.Lowered runWriteObject(ref EmitState state, ref doir.core.
 		doir.core.components.semantics.Comptime ignored;
 		final switch (doir.comptime.evaluate(*state.comptime, evaluation, program, writer, null, ignored, doir.comptime.FailurePolicy.reportErrors)) {
 			case doir.core.host.HookResult.done:
-				return doir.lowering.Lowered.done;
+				return doir.core.lowering.Lowered.done;
 			case doir.core.host.HookResult.pending:
-				return doir.lowering.Lowered.pending;
+				return doir.core.lowering.Lowered.pending;
 			case doir.core.host.HookResult.failed:
-				return doir.lowering.Lowered.failed;
+				return doir.core.lowering.Lowered.failed;
 		}
 	}
 	return mapCoreOutcome(evaluation, doir.core.emit.runZeroArgBody(state.core, evaluation, program, writer, target), evaluation.pendingAt, evaluation.pendingReason);
@@ -1397,25 +1396,11 @@ private void transferDiagnostics(ref doir.query.QueryEngine engine, ref doir.cor
 	cast(void) fp.dynarray.removeLast(evaluation.diagnostics, diagnostics.length - from);
 }
 
-private doir.lowering.Lowered mapCoreOutcome(ref doir.core.evaluation.Evaluation evaluation, doir.core.lowering.Lowered outcome, ecrs.registry.EntityId pendingAt, string pendingReason) {
-	final switch (outcome) {
-		case doir.core.lowering.Lowered.done: return doir.lowering.Lowered.done;
-		case doir.core.lowering.Lowered.failed: return doir.lowering.Lowered.failed;
-		case doir.core.lowering.Lowered.pending:
-			if (evaluation.pendingAt == ecrs.registry.invalidEntity && pendingAt != ecrs.registry.invalidEntity)
-				doir.core.evaluation.pending(evaluation, pendingAt, pendingReason);
-			return doir.lowering.Lowered.pending;
-	}
+private doir.core.lowering.Lowered mapCoreOutcome(ref doir.core.evaluation.Evaluation evaluation, doir.core.lowering.Lowered outcome, ecrs.registry.EntityId pendingAt, string pendingReason) {
+	if (outcome == doir.core.lowering.Lowered.pending && evaluation.pendingAt == ecrs.registry.invalidEntity && pendingAt != ecrs.registry.invalidEntity)
+		doir.core.evaluation.pending(evaluation, pendingAt, pendingReason);
+	return outcome;
 }
-
-private doir.core.lowering.Lowered toCoreOutcome(doir.lowering.Lowered outcome) {
-	final switch (outcome) {
-		case doir.lowering.Lowered.done: return doir.core.lowering.Lowered.done;
-		case doir.lowering.Lowered.failed: return doir.core.lowering.Lowered.failed;
-		case doir.lowering.Lowered.pending: return doir.core.lowering.Lowered.pending;
-	}
-}
-
 
 private ecrs.registry.EntityId sourceSite(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
 	const prov = ecrs.context.findComponent!(doir.core.components.lowering.LoweredFrom)(*evaluation.store, entity);
@@ -1423,14 +1408,14 @@ private ecrs.registry.EntityId sourceSite(ref doir.core.evaluation.Evaluation ev
 	return entity;
 }
 
-private doir.lowering.Lowered failEmit(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(char)[] message, const(char)[] hint) {
+private doir.core.lowering.Lowered failEmit(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(char)[] message, const(char)[] hint) {
 	cast(void) doir.core.evaluation.report(evaluation, sourceSite(evaluation, site), diagnose.Kind.error, message, hint);
-	return doir.lowering.Lowered.failed;
+	return doir.core.lowering.Lowered.failed;
 }
 
-private doir.lowering.Lowered refuseEmit(ref doir.core.evaluation.Evaluation evaluation) {
+private doir.core.lowering.Lowered refuseEmit(ref doir.core.evaluation.Evaluation evaluation) {
 	evaluation.refused = true;
-	return doir.lowering.Lowered.failed;
+	return doir.core.lowering.Lowered.failed;
 }
 
 

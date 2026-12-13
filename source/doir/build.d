@@ -33,6 +33,7 @@ static import doir.core.host;
 static import doir.core.jit_loader;
 static import doir.core.limits;
 static import doir.core.locations;
+static import doir.core.lowering;
 static import doir.core.modules;
 static import doir.core.paste;
 static import doir.core.profile;
@@ -40,7 +41,6 @@ static import doir.core.regalloc;
 static import doir.core.strings;
 static import doir.core.types;
 static import doir.emit;
-static import doir.lowering;
 static import doir.module_cache;
 static import doir.multitarget;
 static import doir.passes;
@@ -131,8 +131,6 @@ struct Build {
 	doir.core.jit_loader.LoadedImage jitImage; /// In-memory W^X native image populated when a schedule runs `jit_load_memory`; owned.
 	doir.core.jit_loader.HostSymbolResolver jitResolver = null; /// Optional host symbol resolver forwarded to `jit_load_memory`.
 	void* jitResolverContext = null; /// Opaque context forwarded to `jitResolver`.
-	doir.lowering.Lowering lowering; /// Legacy lowering state kept for comptime runs until Slice 6; owned.
-	doir.lowering.Lowering* active; /// The lowering the builtins work on, a comptime run's while one compiles, or null for `lowering`.
 	doir.comptime.Host comptime; /// Runs the comptime calls the core cannot fold on Mizu (`roadmap.md` Phase 7d); set its `timeout` after `open`.
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) committedFiles; /// `SourceFile` entities committed through `doir.source` for this build; owned.
 	doir.module_cache.ModuleCache moduleCache; /// Optional on-disk `.bin.doir` cache when `Prelude.moduleRoot` is non-empty; owned.
@@ -364,7 +362,6 @@ void free(ref Build build) {
 	doir.multitarget.free(build.multiTargetPlan);
 	doir.tower.free(build.tower);
 	doir.emit.free(build.emit);
-	doir.lowering.free(build.lowering);
 	foreach (ref targetEmission; fp.dynarray.slice(build.targetEmissions))
 		doir.core.emission.free(targetEmission);
 	fp.dynarray.free(build.targetEmissions);
@@ -495,7 +492,7 @@ Outcome evaluateForJit(ref Build build) {
 				const lowered = doir.query.query!LowerForJit(*engine, LowerForJit.Key([build.subject, stdRoot]));
 				if (lowered is null) {
 					evaluation.refused = true;
-				} else if (*lowered == doir.lowering.Lowered.pending && evaluation.pendingAt == ecrs.registry.invalidEntity) {
+				} else if (*lowered == doir.core.lowering.Lowered.pending && evaluation.pendingAt == ecrs.registry.invalidEntity) {
 					evaluation.pendingAt = build.subject;
 					evaluation.pendingReason = "custom tower pass returned pending";
 				}
@@ -557,12 +554,12 @@ struct CheckEntity {
 	}
 }
 
-/// The program's lowering onto the host target, as the query that owns what it retires (`L-Lower`, `L-Erase`): it runs the passes of the host's edge onto builtin (`doir.lowering.lower`), then retires each of the program's declarations for the target.
+/// The program's lowering onto the host target, as the query that owns what it retires (`L-Lower`, `L-Erase`): it runs the passes of the host's edge onto builtin, then retires each of the program's declarations for the target.
 /// Afterwards no query of a level beneath the program may have read one, which it checks on the engine's dependency graph.
 /// A build runs it once, after every level is evaluated; what lowering emits is not yet owned by queries (`roadmap.md` Phase 9), so it must not run twice.
 struct LowerProgram {
 	alias Key = ecrs.relation.Relation!2; /// The program's root, and the host target backend's root, which names the target.
-	alias Value = doir.lowering.Lowered; /// How it went.
+	alias Value = doir.core.lowering.Lowered; /// How it went.
 
 	/// Lowers and retires.
 	///
@@ -582,15 +579,15 @@ struct LowerProgram {
 		auto evaluation = &(cast(doir.semantics.Semantics*) engine.semantics).evaluation;
 		auto build = cast(Build*) evaluation.builtinContext;
 		immutable lowered = runDescentPipeline(*build, engine, key.related[0], key.related[1]);
-		if (lowered != doir.lowering.Lowered.done || build.emit.runtimeLines == 0) return lowered;
-		if (!retireAll(engine, key.related[0], key.related[1])) return doir.lowering.Lowered.failed;
-		return readBarrier(*build, key.related[0]) ? lowered : doir.lowering.Lowered.failed;
+		if (lowered != doir.core.lowering.Lowered.done || build.emit.runtimeLines == 0) return lowered;
+		if (!retireAll(engine, key.related[0], key.related[1])) return doir.core.lowering.Lowered.failed;
+		return readBarrier(*build, key.related[0]) ? lowered : doir.core.lowering.Lowered.failed;
 	}
 }
 
 private struct LowerForJit {
 	alias Key = ecrs.relation.Relation!2;
-	alias Value = doir.lowering.Lowered;
+	alias Value = doir.core.lowering.Lowered;
 
 	static Value compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
 		auto evaluation = &(cast(doir.semantics.Semantics*) engine.semantics).evaluation;
@@ -1242,20 +1239,20 @@ private const(char)[] passesOf(ref Build build, ref const doir.tower.Edge edge) 
 }
 
 // Walks every declared lowering edge from `program` down through `target` onto `builtin` (`L-Lower`), executing each edge's schedule through `doir.passes.runSchedule`.
-private doir.lowering.Lowered runDescentPipeline(ref Build build, ref doir.query.QueryEngine engine, ecrs.registry.EntityId program, ecrs.registry.EntityId target) {
+private doir.core.lowering.Lowered runDescentPipeline(ref Build build, ref doir.query.QueryEngine engine, ecrs.registry.EntityId program, ecrs.registry.EntityId target) {
 	auto evaluation = &build.semantics.evaluation;
 	if (!ensurePassRegistry(build)) {
 		evaluation.refused = true;
-		return doir.lowering.Lowered.failed;
+		return doir.core.lowering.Lowered.failed;
 	}
 	immutable programLevel = doir.tower.levelOfRoot(build.tower, program);
 	immutable targetLevel = doir.tower.levelOfRoot(build.tower, target);
-	if (programLevel == fp.pointer.notFound || targetLevel == fp.pointer.notFound) return doir.lowering.Lowered.done;
+	if (programLevel == fp.pointer.notFound || targetLevel == fp.pointer.notFound) return doir.core.lowering.Lowered.done;
 	fp.dynarray.DynamicArray!size_t pathEdges;
 	scope(exit) fp.dynarray.free(pathEdges);
 	if (!doir.tower.descentPath(build.tower, programLevel, targetLevel, pathEdges)) {
 		evaluation.refused = true;
-		return doir.lowering.Lowered.failed;
+		return doir.core.lowering.Lowered.failed;
 	}
 	doir.emit.EmitPipeline pipeline;
 	pipeline.state = &build.emit;
@@ -1286,10 +1283,10 @@ private doir.lowering.Lowered runDescentPipeline(ref Build build, ref doir.query
 		bool changed;
 		changed = false;
 		immutable outcome = doir.passes.runSchedule(build.passes, context, schedule, changed);
-		if (outcome == doir.passes.PassOutcome.pending) return doir.lowering.Lowered.pending;
-		if (outcome == doir.passes.PassOutcome.failed) return doir.lowering.Lowered.failed;
+		if (outcome == doir.passes.PassOutcome.pending) return doir.core.lowering.Lowered.pending;
+		if (outcome == doir.passes.PassOutcome.failed) return doir.core.lowering.Lowered.failed;
 	}
-	return doir.lowering.Lowered.done;
+	return doir.core.lowering.Lowered.done;
 }
 
 // Retires every declaration in the program, through its blocks and bodies, for `target` (L-Erase); false on refusal.
@@ -1687,11 +1684,8 @@ private extern(C) doir.core.host.HookResult foldBuiltin(void* host, ecrs.registr
 		*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], value, doir.core.components.semantics.ComptimeKind.integer);
 		return doir.core.host.HookResult.done;
 	}
-	if (isAssemblerRuntimeBuiltin(path)) {
-		if (build.emit.core.active !is null)
-			return doir.core.emit.foldAssembler(build.emit.core, *evaluation, call, path, given, *result);
-		return doir.lowering.fold(*activeLowering(*build), *evaluation, call, path, given, *result);
-	}
+	if (isAssemblerRuntimeBuiltin(path))
+		return doir.core.emit.foldAssembler(build.emit.core, *evaluation, call, path, given, *result);
 	if (fp.string.startsWith(path, "assembler.") && path != "assembler.bit_order")
 		return foldRegisterRange(*build, *evaluation, site, path, given, result);
 	return doir.core.emission.foldWith(*evaluation, *activeEmissionForSite(*build, site), call, prototype, given, result);
@@ -2078,13 +2072,6 @@ private doir.core.host.HookResult foldRegisterRange(ref Build build, ref doir.co
 				evaluation.refused = true;
 				return doir.core.host.HookResult.failed;
 			}
-			if (rangeKind == doir.core.regalloc.RegisterRangeKind.callerSaved || rangeKind == doir.core.regalloc.RegisterRangeKind.calleeSaved || rangeKind == doir.core.regalloc.RegisterRangeKind.argument) {
-				immutable legacyKind = rangeKind == doir.core.regalloc.RegisterRangeKind.argument ? doir.lowering.ClassKind.argument : rangeKind == doir.core.regalloc.RegisterRangeKind.calleeSaved ? doir.lowering.ClassKind.calleeSaved : doir.lowering.ClassKind.callerSaved;
-				if (!fp.dynarray.pushBack(activeLowering(build).classes, doir.lowering.Class([site], given[0].bits, given[1].bits, legacyKind))) {
-					evaluation.refused = true;
-					return doir.core.host.HookResult.failed;
-				}
-			}
 		}
 	}
 	*result = given.length ? given[0] : doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 0, doir.core.components.semantics.ComptimeKind.integer);
@@ -2105,11 +2092,6 @@ private bool parseRegisterRangeKind(const(char)[] path, ref doir.core.regalloc.R
 	if (path == "assembler.vector_argument_registers") { kind = doir.core.regalloc.RegisterRangeKind.vectorArgument; return true; }
 	if (path == "assembler.vector_scratch_registers") { kind = doir.core.regalloc.RegisterRangeKind.vectorScratch; return true; }
 	return false;
-}
-
-// The lowering the builtins work on now.
-private doir.lowering.Lowering* activeLowering(ref Build build) {
-	return build.active is null ? &build.lowering : build.active;
 }
 
 // The evaluation's `comptimeHook`: runs a call the core cannot fold on the target-independent Mizu comptime bridge (`C-Interpret`).
