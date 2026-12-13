@@ -41,6 +41,7 @@ static import doir.core.folding;
 static import doir.core.limits;
 static import doir.core.positions;
 static import doir.core.profile;
+static import doir.core.resolution;
 static import doir.core.semantics;
 static import doir.core.types;
 static import doir.core.typing;
@@ -77,6 +78,7 @@ struct Semantics {
 	bool function(void* context, ecrs.registry.EntityId entity) @nogc nothrow targetEntityHook = null; /// Optional predicate returning true when `entity` belongs to a target-specific backend level (`T-Split`).
 	void* targetEntityContext = null; /// Opaque context forwarded to `targetEntityHook`.
 	bool childTargetDependent = false; /// Accumulates transitive target dependence across nested `demandValue` calls (`T-Split`).
+	size_t indexDepth = 0; /// Current merged-namespace nesting depth for `IndexBlock` (`IL-Nest`).
 	doir.query.Revision revision; /// The revision the evaluation's layout memo was made in.
 	ulong frozen; /// Which levels are frozen (`L-Freeze`), a bit per level index of the evaluation.
 }
@@ -135,6 +137,10 @@ bool attach(ref Semantics semantics, ref doir.query.QueryEngine engine, const(ec
 	semantics.evaluation.overloadsContext = &semantics;
 	semantics.evaluation.resolveOverloadHook = &resolveOverloadCallback;
 	semantics.evaluation.resolveOverloadContext = &semantics;
+	semantics.evaluation.blockCheckHook = &checkBlockTermCallback;
+	semantics.evaluation.blockCheckContext = &semantics;
+	semantics.evaluation.indexBlockHook = &indexBlockCallback;
+	semantics.evaluation.indexBlockContext = &semantics;
 	foreach (root; levels)
 		if (!doir.core.evaluation.addLevel(semantics.evaluation, root)) return false;
 	engine.semantics = &semantics;
@@ -461,6 +467,129 @@ struct Evaluate {
 	}
 }
 
+/// Builds a block's `NameIndex` and checks duplicate declarations (`WF-Unique`, `R-Merge`) as one memoized query per block.
+struct IndexBlock {
+	/// Query key identifying the block plus `nameIndexEpoch` so mid-revision `paste_file` or `std.import` updates rebuild `NameIndex`.
+	struct Key {
+		mixin ecrs.relation.Relates!"block";
+		uint epoch; /// Current `Evaluation.nameIndexEpoch`.
+	}
+	alias Value = bool; /// True once indexed.
+
+	/// Indexes `key.block` under the engine's attached `Semantics`, owning its `NameIndex` output and `WF-Unique` diagnostics.
+	///
+	/// Params:
+	///   engine = Query engine with semantics attached.
+	///   key = Block entity and epoch key.
+	///
+	/// Returns: True on success, false on refusal.
+	/// Examples:
+	/// ---
+	/// static import doir.query;
+	/// static import ecrs.context;
+	/// auto store = ecrs.context.create();
+	/// scope(exit) ecrs.context.free(store);
+	/// auto engine = doir.query.create(store);
+	/// scope(exit) doir.query.free(engine);
+	/// Semantics semantics;
+	/// scope(exit) free(semantics);
+	/// assert(attach(semantics, engine, null));
+	/// assert(doir.query.query!IndexBlock(engine, IndexBlock.Key([ecrs.context.addEntity(store)], 0)) !is null);
+	/// ---
+	static bool compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
+		auto semantics = cast(Semantics*) engine.semantics;
+		assert(semantics !is null, "an index query with no semantics attached");
+		return indexBlockOwned(*semantics, key.block);
+	}
+}
+
+/// Validates semantic block termination (`WF-Term`, `L-Entry`) as one memoized query per block.
+struct CheckBlockTerm {
+	alias Key = ecrs.relation.Relation!1; /// The block entity.
+	alias Value = bool; /// True when termination is valid.
+
+	/// Validates `key.related[0]` under the engine's attached `Semantics`.
+	///
+	/// Params:
+	///   engine = Query engine with semantics attached.
+	///   key = Block entity key.
+	///
+	/// Returns: True if the block terminates properly or is exempt.
+	/// Examples:
+	/// ---
+	/// static import doir.query;
+	/// static import ecrs.context;
+	/// auto store = ecrs.context.create();
+	/// scope(exit) ecrs.context.free(store);
+	/// auto engine = doir.query.create(store);
+	/// scope(exit) doir.query.free(engine);
+	/// Semantics semantics;
+	/// scope(exit) free(semantics);
+	/// assert(attach(semantics, engine, null));
+	/// assert(doir.query.query!CheckBlockTerm(engine, CheckBlockTerm.Key([ecrs.context.addEntity(store)])) !is null);
+	/// ---
+	static bool compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
+		auto semantics = cast(Semantics*) engine.semantics;
+		assert(semantics !is null, "a block-termination query with no semantics attached");
+		return checkBlockTermOwned(*semantics, key.related[0]);
+	}
+}
+
+/// Evaluates every declaration and executable block under `root` and emits their semantic diagnostics into `manager` in deterministic lexical preorder.
+/// Returns false on allocation refusal.
+///
+/// Params:
+///   engine = Query engine with semantics attached.
+///   root = Root block of the file to check.
+///   manager = Diagnostic manager receiving emitted semantic diagnostics.
+///
+/// Returns: True on success, false on allocation refusal.
+/// Examples:
+/// ---
+/// static import diagnose;
+/// static import doir.core.strings;
+/// static import doir.query;
+/// static import doir.source;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// engine.strings = &strings;
+/// immutable file = doir.source.addFile(engine, strings, "a.doir");
+/// assert(doir.source.commit(engine, strings, file, "t : type = {}\n") == 0);
+/// Semantics semantics;
+/// scope(exit) free(semantics);
+/// immutable ecrs.registry.EntityId[1] levels = [doir.source.rootOf(engine, file)];
+/// assert(attach(semantics, engine, levels[]));
+/// diagnose.Manager manager;
+/// scope(exit) diagnose.free(manager);
+/// assert(checkFile(engine, levels[0], manager));
+/// ---
+bool checkFile(ref doir.query.QueryEngine engine, ecrs.registry.EntityId root, ref diagnose.Manager manager) {
+	auto semantics = cast(Semantics*) engine.semantics;
+	assert(semantics !is null, "checking a file with no semantics attached");
+	diagnose.Manager* savedManager;
+	savedManager = engine.diagnostics;
+	engine.diagnostics = null;
+	scope(exit) engine.diagnostics = savedManager;
+	auto evaluation = &semantics.evaluation;
+	evaluation.refused = false;
+	immutable ok = doir.core.evaluation.evaluateFile!((ref state, declaration) {
+		const evaluated = doir.query.query!Evaluate(engine, Evaluate.Key([declaration]));
+		return evaluated !is null;
+	})(*evaluation, root);
+	if (!ok || evaluation.refused || engine.refused) {
+		evaluation.refused = false;
+		return false;
+	}
+	engine.diagnostics = &manager;
+	return collectBlockDiagnostics(engine, root, 0);
+}
+
 /// Value returned by `ResolveOverload`: the selected member function and status (`TF-Overload`).
 struct ResolvedOverload {
 	mixin ecrs.relation.Relates!"chosen"; /// Winning member function entity, or `invalidEntity`.
@@ -605,6 +734,11 @@ private Evaluated evaluateOwned(ref Semantics semantics, ecrs.registry.EntityId 
 	doir.core.evaluation.WriteLog writes;
 	doir.core.evaluation.ReadLog reads;
 	scope(exit) {
+		reportThrough(*engine, *evaluation, reported);
+		if (evaluation.refused) {
+			evaluation.refused = false;
+			doir.query.fail(*engine);
+		}
 		doir.core.evaluation.free(writes);
 		doir.core.evaluation.free(reads);
 		fp.dynarray.free(evaluation.states);
@@ -632,12 +766,7 @@ private Evaluated evaluateOwned(ref Semantics semantics, ecrs.registry.EntityId 
 		if (!doir.query.recordOutput(*engine, doir.components.query.Output(item.component, item.strip, item.hash, [item.entity]), doir.query.OutputUniqueness.shared_)) return result;
 	foreach (entity; fp.dynarray.slice(reads.entities))
 		if (entity != declaration && !doir.query.read(*engine, entity)) return result;
-	if (!doir.query.read(*engine, declaration)) return result;
-	reportThrough(*engine, *evaluation, reported);
-	if (evaluation.refused) {
-		evaluation.refused = false;
-		doir.query.fail(*engine);
-	}
+	cast(void) doir.query.read(*engine, declaration);
 	return result;
 }
 
@@ -716,8 +845,111 @@ private ecrs.registry.EntityId createOwned(void* context, ecrs.registry.EntityId
 	return doir.query.createEntity(*semantics.engine, origin);
 }
 
+private bool indexBlockOwned(ref Semantics semantics, ecrs.registry.EntityId block) {
+	auto evaluation = &semantics.evaluation;
+	auto engine = semantics.engine;
+	if (!doir.query.read(*engine, block)) return false;
+	doir.core.evaluation.WriteLog* outerWrites = null;
+	std.algorithm.mutation.swap(outerWrites, evaluation.writes);
+	immutable outerOwner = evaluation.logOwner;
+	immutable reported = fp.dynarray.size(evaluation.diagnostics);
+	doir.core.evaluation.WriteLog writes;
+	scope(exit) {
+		reportThrough(*engine, *evaluation, reported);
+		if (evaluation.refused) {
+			evaluation.refused = false;
+			doir.query.fail(*engine);
+		}
+		doir.core.evaluation.free(writes);
+		std.algorithm.mutation.swap(outerWrites, evaluation.writes);
+		evaluation.logOwner = outerOwner;
+	}
+	evaluation.writes = &writes;
+	evaluation.logOwner = doir.query.currentQuery(*engine);
+	immutable indexed = doir.core.resolution.buildBlockIndex(*evaluation, block, semantics.indexDepth);
+	foreach (ref item; fp.dynarray.slice(writes.items))
+		if (!doir.query.recordOutput(*engine, doir.components.query.Output(item.component, item.strip, item.hash, [item.entity]), doir.query.OutputUniqueness.shared_)) {
+			cast(void) ecrs.context.removeComponent!(doir.core.components.semantics.NameIndex)(*engine.store, block);
+			return false;
+		}
+	return !evaluation.refused && indexed;
+}
+
+private bool isFrozenEntity(ref const Semantics semantics, ecrs.registry.EntityId entity) {
+	if (semantics.frozen == 0) return false;
+	auto store = semantics.engine.store;
+	ecrs.registry.EntityId cursor = entity;
+	foreach (climb; 0 .. doir.core.limits.maxChain) {
+		immutable level = doir.core.evaluation.levelOf(semantics.evaluation, cursor);
+		if (level != fp.pointer.notFound) return isFrozen(semantics, level);
+		if (const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, cursor)) cursor = parent.parent;
+		else break;
+	}
+	return false;
+}
+
+private bool indexBlockCallback(void* rawContext, ecrs.registry.EntityId block, size_t depth) {
+	auto semantics = cast(Semantics*) rawContext;
+	auto engine = semantics.engine;
+	if (engine.edgesMissing && isFrozenEntity(*semantics, block)
+		&& ecrs.context.hasComponent!(doir.core.components.semantics.NameIndex)(*engine.store, block))
+		return true;
+	immutable savedDepth = semantics.indexDepth;
+	semantics.indexDepth = depth;
+	scope(exit) semantics.indexDepth = savedDepth;
+	const indexed = doir.query.query!IndexBlock(*engine, IndexBlock.Key([block], semantics.evaluation.nameIndexEpoch));
+	return indexed !is null && *indexed;
+}
+
+private bool checkBlockTermOwned(ref Semantics semantics, ecrs.registry.EntityId block) {
+	auto evaluation = &semantics.evaluation;
+	auto engine = semantics.engine;
+	immutable reported = fp.dynarray.size(evaluation.diagnostics);
+	doir.core.evaluation.ReadLog reads;
+	scope(exit) {
+		reportThrough(*engine, *evaluation, reported);
+		if (evaluation.refused) {
+			evaluation.refused = false;
+			doir.query.fail(*engine);
+		}
+		doir.core.evaluation.free(reads);
+	}
+	immutable valid = doir.core.semantics.checkBlockTermination(*evaluation, block, &reads);
+	foreach (entity; fp.dynarray.slice(reads.entities))
+		if (entity != block && !doir.query.read(*engine, entity)) return false;
+	if (!doir.query.read(*engine, block)) return false;
+	return !evaluation.refused && valid;
+}
+
+private bool checkBlockTermCallback(void* rawContext, ecrs.registry.EntityId block) {
+	auto semantics = cast(Semantics*) rawContext;
+	const checked = doir.query.query!CheckBlockTerm(*semantics.engine, CheckBlockTerm.Key([block]));
+	return checked !is null;
+}
+
+// bounded: `doir.core.limits.maxNesting`, checked on entry
+private bool collectBlockDiagnostics(ref doir.query.QueryEngine engine, ecrs.registry.EntityId block, size_t depth) {
+	if (depth > doir.core.limits.maxNesting) return true;
+	auto semantics = cast(Semantics*) engine.semantics;
+	immutable epoch = semantics is null ? 0 : semantics.evaluation.nameIndexEpoch;
+	if (!doir.query.runtime.emitQueryDiagnostics(engine, doir.query.find!IndexBlock(engine, IndexBlock.Key([block], epoch)))) return false;
+	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*engine.store, block);
+	if (entries !is null) {
+		foreach (child; fp.dynarray.slice(entries.related)) {
+			if (!doir.query.runtime.emitQueryDiagnostics(engine, doir.query.find!Evaluate(engine, Evaluate.Key([child])))) return false;
+			if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*engine.store, child))
+				if (!collectBlockDiagnostics(engine, child, depth + 1)) return false;
+		}
+	}
+	return doir.query.runtime.emitQueryDiagnostics(engine, doir.query.find!CheckBlockTerm(engine, CheckBlockTerm.Key([block])));
+}
+
 // Evicts a removed declaration's evaluation, stripping any shared-log effects it wrote on live entities and marking them changed.
 private void evictDeclaration(ref doir.query.QueryEngine engine, ecrs.registry.EntityId entity) {
+	auto semantics = cast(Semantics*) engine.semantics;
+	immutable epoch = semantics is null ? 0 : semantics.evaluation.nameIndexEpoch;
+	doir.query.evict!IndexBlock(engine, IndexBlock.Key([entity], epoch));
+	doir.query.evict!CheckBlockTerm(engine, CheckBlockTerm.Key([entity]));
 	immutable queryEntity = doir.query.find!Evaluate(engine, Evaluate.Key([entity]));
 	if (queryEntity == ecrs.registry.invalidEntity) return;
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) targets;

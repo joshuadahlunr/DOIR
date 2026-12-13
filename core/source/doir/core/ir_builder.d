@@ -1445,8 +1445,10 @@ private bool insertIntoBlock(ref doir.core.evaluation.Evaluation evaluation, ecr
 	if (!setOwned(evaluation, child, doir.core.components.ast.Parent([parent]))
 		|| !doir.core.evaluation.wrote!(doir.core.components.ast.Block)(evaluation, parent))
 		return false;
-	if (ecrs.context.hasComponent!(doir.core.components.semantics.NameIndex)(*store, parent))
+	if (ecrs.context.hasComponent!(doir.core.components.semantics.NameIndex)(*store, parent)) {
 		cast(void) ecrs.context.removeComponent!(doir.core.components.semantics.NameIndex)(*store, parent);
+		++evaluation.nameIndexEpoch;
+	}
 	return assignLexicalPosition(evaluation, parent, updated, insertAt, child);
 }
 
@@ -1488,8 +1490,10 @@ private bool detachFromBlock(ref doir.core.evaluation.Evaluation evaluation, ecr
 	for (size_t i = found; i + 1 < items.length; ++i)
 		items[i] = items[i + 1];
 	cast(void) fp.dynarray.removeLast(block.related);
-	if (ecrs.context.hasComponent!(doir.core.components.semantics.NameIndex)(*evaluation.store, blockEntity))
+	if (ecrs.context.hasComponent!(doir.core.components.semantics.NameIndex)(*evaluation.store, blockEntity)) {
 		cast(void) ecrs.context.removeComponent!(doir.core.components.semantics.NameIndex)(*evaluation.store, blockEntity);
+		++evaluation.nameIndexEpoch;
+	}
 	return doir.core.evaluation.wrote!(doir.core.components.ast.Block)(evaluation, blockEntity);
 }
 

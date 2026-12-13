@@ -22,8 +22,12 @@ static import diagnose;
 static import doir.core.bootstrap;
 static import doir.core.components.ast;
 static import doir.core.components.semantics;
+static import doir.core.components.source;
+static import doir.core.components.types;
+static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.folding;
+static import doir.core.limits;
 static import doir.core.positions;
 static import doir.core.profile;
 static import doir.core.resolution;
@@ -32,12 +36,444 @@ static import doir.core.types;
 static import doir.core.typing;
 static import ecrs.context;
 static import ecrs.registry;
+static import fp.dynarray;
+static import fp.pointer;
+static import fp.string;
 
 @nogc nothrow:
 
 /// The rule tags whose every case the core decides, for `tests/conformance.py --profile core`; a reject case for any other tag that the core passes is pending.
 /// The parser decides `I-Language`, since no frontend is registered; resolution decides the rules of names, aliases and pastes.
-static immutable string[] decidedTags = ["I-Language", "R-Unqual", "R-Qual", "R-Param", "R-Merge", "A-Res", "WF-Unique", "I-Paste", "I-Import", "I-Export", "I-ExportPath", "I-ExportNS", "M-Freeze", "Q-Cycle", "TF-Self", "V-Literal", "S-Assign", "S-Numeric", "TF-Construct", "D-Deduce", "D-Return", "D-Assert", "F-Default", "P-Core", "M-SymbolName", "TF-Overload", "FP-Address"];
+static immutable string[] decidedTags = ["I-Language", "R-Unqual", "R-Qual", "R-Param", "R-Merge", "A-Res", "WF-Unique", "WF-Order", "WF-Term", "B-Tail", "I-Paste", "I-Import", "I-Export", "I-ExportPath", "I-ExportNS", "M-Freeze", "Q-Cycle", "TF-Self", "V-Literal", "S-Assign", "S-Numeric", "TF-Construct", "D-Deduce", "D-Return", "D-Assert", "F-Default", "P-Core", "M-SymbolName", "TF-Overload", "FP-Address"];
+
+/// Whether `evaluation.program`'s root block is required to end with a terminator (`L-Entry`, `WF-Term`).
+enum EntryTerminator : ubyte {
+	optional, /// Library, module, build-script, or embedded root: no root terminator required.
+	required, /// Standalone program script root: must end with a terminator call.
+}
+
+// How to fix a `WF-Term` error for a block or program root.
+private enum terminatorHint = "end it with a call that leaves it: `std.return` to return from a function, `std.block_result` to give the block its value, `std.halt`, or a tail call, as in `_ : _ = std.return(result)`";
+
+// --- WF-Order, B-Tail, and WF-Term helpers -----------------------------------
+
+// Finds the enclosing function body declaration for `declaration`, climbing only through `block` values, or `invalidEntity` if outside every function body.
+private ecrs.registry.EntityId enclosingFunctionOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration) {
+	auto store = evaluation.store;
+	immutable blockType = doir.core.resolution.builtinNamed(evaluation, "block");
+	ecrs.registry.EntityId cursor = declaration;
+	foreach (climb; 0 .. 2 * doir.core.limits.maxNesting + 2) {
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, cursor);
+		if (parent is null) return ecrs.registry.invalidEntity;
+		cursor = parent.parent;
+		const typeComponent = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, cursor);
+		if (typeComponent is null) return ecrs.registry.invalidEntity;
+		immutable resolvedType = doir.core.types.through(*store, typeComponent.type);
+		if (doir.core.types.shapeOf(*store, resolvedType) == doir.core.types.Shape.function_
+			&& ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, cursor))
+			return cursor;
+		if (resolvedType != blockType) return ecrs.registry.invalidEntity;
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+// Whether `type` is a generic type parameter of `functionType`.
+private bool isParameterOfFunction(ref const ecrs.context.Context store, ecrs.registry.EntityId functionType, ecrs.registry.EntityId type) {
+	const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(store, type);
+	return parent !is null && parent.parent == functionType;
+}
+
+// Checks `B-Tail` placement rules: a tail call must sit inside a function body and be the last statement of its block.
+private bool checkTailPlacement(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, doir.core.evaluation.ReadLog* log) {
+	auto store = evaluation.store;
+	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, declaration);
+	if (flags is null || (flags.flags & doir.core.components.ast.Flags.Tail) == 0) return true;
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, declaration)) return true;
+	immutable enclosing = enclosingFunctionOf(evaluation, declaration);
+	if (enclosing == ecrs.registry.invalidEntity) {
+		cast(void) doir.core.evaluation.report(evaluation, declaration, diagnose.Kind.error,
+			"B-Tail: this tail call is outside every function body, so it has nothing to return from",
+			"move it into a function body, or drop `tail` to make it a plain call");
+		return false;
+	}
+	if (!doir.core.evaluation.read(evaluation, log, enclosing)) return false;
+	const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, declaration);
+	if (parent is null) return true;
+	if (!doir.core.evaluation.read(evaluation, log, parent.parent)) return false;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, parent.parent);
+	if (block is null) return true;
+	auto entries = fp.dynarray.slice(block.related);
+	foreach (i, entry; entries) {
+		if (entry != declaration) continue;
+		if (i + 1 < entries.length) {
+			immutable doir.core.diagnostics.Related[1] after = [doir.core.diagnostics.Related([entries[i + 1]], "this statement follows the tail call, so it never runs")];
+			cast(void) doir.core.evaluation.report(evaluation, declaration, diagnose.Kind.error,
+				"B-Tail: this tail call ends its block, but statements follow it",
+				"make the tail call the block's last statement, or drop `tail` to make it a plain call", after[]);
+			return false;
+		}
+		break;
+	}
+	return true;
+}
+
+// Checks `B-Tail` return-type equivalence between a typed tail call and its enclosing function.
+private bool checkTailReturnType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, doir.core.evaluation.ReadLog* log) {
+	auto store = evaluation.store;
+	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, declaration);
+	if (flags is null || (flags.flags & doir.core.components.ast.Flags.Tail) == 0) return true;
+	immutable enclosing = enclosingFunctionOf(evaluation, declaration);
+	if (enclosing == ecrs.registry.invalidEntity) return true;
+	if (!doir.core.evaluation.read(evaluation, log, enclosing)) return false;
+	const enclosingDecl = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, enclosing);
+	if (enclosingDecl is null) return true;
+	immutable enclosingFunctionType = doir.core.types.demandThrough(evaluation, enclosingDecl.type);
+	const enclosingReturnComp = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*store, enclosingFunctionType);
+	immutable voidType = doir.core.resolution.builtinNamed(evaluation, "void");
+	immutable expectedReturn = enclosingReturnComp is null ? voidType : doir.core.types.demandThrough(evaluation, enclosingReturnComp.type);
+	if (expectedReturn == ecrs.registry.invalidEntity || isParameterOfFunction(*store, enclosingFunctionType, expectedReturn)) return true;
+	const callTypeComp = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, declaration);
+	ecrs.registry.EntityId actualReturn = callTypeComp is null ? voidType : doir.core.types.demandThrough(evaluation, callTypeComp.type);
+	if (actualReturn == ecrs.registry.invalidEntity || isParameterOfFunction(*store, enclosingFunctionType, actualReturn)) return true;
+	if (doir.core.types.equivalent(evaluation, expectedReturn, actualReturn)) return true;
+	immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([enclosing], "the enclosing function's return type is declared here")];
+	cast(void) doir.core.evaluation.report(evaluation, declaration, diagnose.Kind.error,
+		"B-Tail: this tail call's return type does not match its enclosing function's return type",
+		"match the callee's return type to the enclosing function, or drop `tail` to make it a plain call", related[]);
+	return false;
+}
+
+// Whether `first` appears strictly before `second` inside `parentBlock`.
+private bool appearsStrictlyBefore(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId parentBlock, ecrs.registry.EntityId first, ecrs.registry.EntityId second) {
+	auto store = evaluation.store;
+	if (evaluation.positions !is null) {
+		const firstPosition = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*store, first);
+		const secondPosition = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*store, second);
+		if (firstPosition !is null && secondPosition !is null && firstPosition.at != secondPosition.at)
+			return doir.core.positions.precedes(*evaluation.positions, firstPosition.at, secondPosition.at);
+	}
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, parentBlock);
+	if (block is null) return false;
+	foreach (entry; fp.dynarray.slice(block.related)) {
+		if (entry == first) return true;
+		if (entry == second) return false;
+	}
+	return false;
+}
+
+// Whether `entity` is a plain value declaration subject to `WF-Order` (not a type, namespace, function, label, parameter, field, or valueless prototype).
+private bool isPlainValue(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
+	auto store = evaluation.store;
+	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, entity);
+	if (flags !is null && (flags.flags & (doir.core.components.ast.Flags.Namespace | doir.core.components.ast.Flags.Valueless)) != 0) return false;
+	if (ecrs.context.hasComponent!(doir.core.components.ast.LookupAlias)(*store, entity)) return false;
+	if (doir.core.types.shapeOf(*store, entity) != doir.core.types.Shape.none) return false;
+	const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, entity);
+	if (parent !is null) {
+		immutable parentShape = doir.core.types.shapeOf(*store, parent.parent);
+		if (parentShape == doir.core.types.Shape.aggregate || parentShape == doir.core.types.Shape.function_) return false;
+	}
+	auto typeComponent = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, entity);
+	if (typeComponent is null && doir.core.evaluation.stateOf(evaluation, entity, doir.core.evaluation.Question.value) == doir.core.evaluation.State.unasked) {
+		doir.core.types.demand(evaluation, entity);
+		typeComponent = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, entity);
+	}
+	if (typeComponent is null) return false;
+	immutable valueType = doir.core.types.through(*store, typeComponent.type);
+	if (valueType == ecrs.registry.invalidEntity) return false;
+	if (doir.core.types.shapeOf(*store, valueType) == doir.core.types.Shape.function_) return false;
+	if (valueType == doir.core.resolution.builtinNamed(evaluation, "type")
+		|| valueType == doir.core.resolution.builtinNamed(evaluation, "namespace")
+		|| valueType == doir.core.resolution.builtinNamed(evaluation, "alias")
+		|| valueType == doir.core.resolution.builtinNamed(evaluation, "deduced_type")
+		|| valueType == doir.core.resolution.compilerNamed(evaluation, "label"))
+		return false;
+	// Level-1 backend `std.place_label()` declarations may type labels as `compiler.entity` for `compiler.assembler.label_number`.
+	if (valueType == doir.core.resolution.compilerNamed(evaluation, "entity")) {
+		if (const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, entity)) {
+			const calleeName = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, doir.core.types.through(*store, call.callee));
+			if (calleeName !is null && evaluation.strings !is null && doir.core.strings.text(*evaluation.strings, calleeName.value) == "place_label")
+				return false;
+		}
+	}
+	return true;
+}
+
+// Finds the first statement in `parentBlock` passing `blockEntity` as an argument or value reference, or `invalidEntity` if unspliced.
+private ecrs.registry.EntityId firstSpliceSite(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId parentBlock, ecrs.registry.EntityId blockEntity) {
+	auto store = evaluation.store;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, parentBlock);
+	if (block is null) return ecrs.registry.invalidEntity;
+	const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, blockEntity);
+	immutable blockName = named is null ? doir.core.strings.unnamed : named.value;
+	foreach (entry; fp.dynarray.slice(block.related)) {
+		if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, entry)) {
+			foreach (argument; fp.dynarray.slice(inputs.related))
+				if (doir.core.types.through(*store, argument) == blockEntity) return entry;
+		}
+		if (blockName == doir.core.strings.unnamed) continue;
+		if (const lookupInputs = ecrs.context.findComponent!(doir.core.components.ast.LookupFunctionInputs)(*store, entry)) {
+			foreach (argumentName; fp.dynarray.slice(lookupInputs.names))
+				if (argumentName == blockName) return entry;
+		}
+		if (const lookupValue = ecrs.context.findComponent!(doir.core.components.ast.LookupValue)(*store, entry))
+			if (lookupValue.name == blockName) return entry;
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+// Whether `site` is inside an ordered block (not a type definition or function type signature).
+private bool inOrderedBlock(ref const ecrs.context.Context store, ecrs.registry.EntityId parentBlock) {
+	immutable shape = doir.core.types.shapeOf(store, parentBlock);
+	return shape != doir.core.types.Shape.aggregate && shape != doir.core.types.Shape.function_;
+}
+
+private enum OrderBoundary : ubyte { sameBlock, namespace_, splicedBlock }
+
+private bool reportValueOrder(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, ecrs.registry.EntityId resolved, OrderBoundary boundary) {
+	const nameComponent = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, resolved);
+	const spelled = (nameComponent is null || evaluation.strings is null) ? "this value" : doir.core.strings.text(*evaluation.strings, nameComponent.value);
+	string noteText = "it gets its value here, after it is used";
+	string messageSuffix = "' is used before the declaration that gives it a value";
+	string hintPrefix = "a block runs from top to bottom, so move the declaration of '";
+	string hintSuffix = "' above this statement";
+	if (boundary == OrderBoundary.namespace_) {
+		noteText = "it gets its value here, after the namespace";
+		messageSuffix = "' is used in a namespace before the enclosing block gives it a value";
+		hintPrefix = "a namespace binds in source order, so move the declaration of '";
+		hintSuffix = "' above the namespace";
+	} else if (boundary == OrderBoundary.splicedBlock) {
+		noteText = "it gets its value here, after the block runs";
+		messageSuffix = "' is used in a block that runs before the enclosing block gives it a value";
+		hintPrefix = "a spliced block runs where it is called, so move the declaration of '";
+		hintSuffix = "' above the statement that runs the block";
+	}
+	fp.string.String message, hint;
+	scope(exit) {
+		fp.string.free(message);
+		fp.string.free(hint);
+	}
+	if (!fp.string.append(message, "WF-Order: '", spelled, messageSuffix) || !fp.string.append(hint, hintPrefix, spelled, hintSuffix)) {
+		evaluation.refused = true;
+		return false;
+	}
+	const doir.core.diagnostics.Related[1] bound = [doir.core.diagnostics.Related([resolved], noteText)];
+	cast(void) doir.core.evaluation.report(evaluation, declaration, diagnose.Kind.error, fp.string.slice(message), fp.string.slice(hint), bound[]);
+	return false;
+}
+
+// Checks `WF-Order` for `declaration` reading `target`: plain values cannot be read before their binding in lexical execution order.
+private bool checkValueOrder(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, ecrs.registry.EntityId target, doir.core.evaluation.ReadLog* log) {
+	if (target == ecrs.registry.invalidEntity) return true;
+	auto store = evaluation.store;
+	immutable resolved = doir.core.types.through(*store, target);
+	if (resolved == ecrs.registry.invalidEntity || resolved == declaration) return true;
+	const targetParent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, resolved);
+	if (targetParent is null || !inOrderedBlock(*store, targetParent.parent)) return true;
+	immutable blockType = doir.core.resolution.builtinNamed(evaluation, "block");
+	ecrs.registry.EntityId effectiveSite = declaration;
+	OrderBoundary boundary = OrderBoundary.sameBlock;
+	foreach (climb; 0 .. 2 * doir.core.limits.maxNesting + 2) {
+		const siteParent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, effectiveSite);
+		if (siteParent is null || !inOrderedBlock(*store, siteParent.parent)) return true;
+		if (siteParent.parent == targetParent.parent) {
+			if (!appearsStrictlyBefore(evaluation, targetParent.parent, effectiveSite, resolved)) return true;
+			if (!isPlainValue(evaluation, resolved)) return true;
+			if (!doir.core.evaluation.read(evaluation, log, targetParent.parent)) return false;
+			return reportValueOrder(evaluation, declaration, resolved, boundary);
+		}
+		immutable enclosing = siteParent.parent;
+		const enclosingFlags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, enclosing);
+		if (enclosingFlags !is null && (enclosingFlags.flags & doir.core.components.ast.Flags.Namespace) != 0) {
+			effectiveSite = enclosing;
+			boundary = OrderBoundary.namespace_;
+			continue;
+		}
+		const enclosingType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, enclosing);
+		if (enclosingType !is null && doir.core.types.through(*store, enclosingType.type) == blockType) {
+			const outerParent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, enclosing);
+			if (outerParent is null) return true;
+			immutable splice = firstSpliceSite(evaluation, outerParent.parent, enclosing);
+			if (splice == ecrs.registry.invalidEntity) return true;
+			effectiveSite = splice;
+			boundary = OrderBoundary.splicedBlock;
+			continue;
+		}
+		return true;
+	}
+	return true;
+}
+
+// Whether `callee` is `compiler.entity_of` or `std.meta.entity_of` (inspects entity handles, not runtime values).
+private bool isEntityOfCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee) {
+	if (evaluation.strings is null) return false;
+	auto store = evaluation.store;
+	immutable target = doir.core.types.through(*store, callee);
+	const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, target);
+	if (named is null || doir.core.strings.text(*evaluation.strings, named.value) != "entity_of") return false;
+	const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, target);
+	if (parent is null) return false;
+	const parentNamed = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, parent.parent);
+	if (parentNamed is null) return false;
+	const parentText = doir.core.strings.text(*evaluation.strings, parentNamed.value);
+	return parentText == "compiler" || parentText == "meta";
+}
+
+// Checks `WF-Order` on a call's callee and arguments.
+private bool checkCallOrder(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, doir.core.evaluation.ReadLog* log) {
+	auto store = evaluation.store;
+	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, declaration);
+	if (call is null) return true;
+	if (!checkValueOrder(evaluation, declaration, call.callee, log)) return false;
+	if (isEntityOfCall(evaluation, call.callee)) return true;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, declaration);
+	if (inputs is null) return true;
+	foreach (argument; fp.dynarray.slice(inputs.related))
+		if (!checkValueOrder(evaluation, declaration, argument, log)) return false;
+	return true;
+}
+
+// Whether `statement` is a call carrying `Flags.Tail` or calling a function type carrying `Flags.Terminator` (`WF-Term`).
+private bool isTerminatorStatement(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, doir.core.evaluation.ReadLog* log) {
+	auto store = evaluation.store;
+	if (!doir.core.evaluation.read(evaluation, log, statement)) return false;
+	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, statement);
+	if (call is null) return false;
+	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, statement);
+	if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Tail) != 0) return true;
+	immutable callee = doir.core.types.through(*store, call.callee);
+	if (callee == ecrs.registry.invalidEntity || !doir.core.evaluation.read(evaluation, log, callee)) return false;
+	doir.core.types.demand(evaluation, callee);
+	const calleeTypeComp = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, callee);
+	if (calleeTypeComp is null) return false;
+	ecrs.registry.EntityId functionType = doir.core.types.demandThrough(evaluation, calleeTypeComp.type);
+	if (functionType == ecrs.registry.invalidEntity) return false;
+	if (const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, functionType)) {
+		if (pointer.kind == doir.core.components.types.PointerKind.functionPointer)
+			functionType = doir.core.types.demandThrough(evaluation, pointer.pointee);
+	}
+	if (functionType == ecrs.registry.invalidEntity || !doir.core.evaluation.read(evaluation, log, functionType)) return false;
+	return (doir.core.types.flagsAt(evaluation, functionType, doir.core.positions.end) & doir.core.components.ast.Flags.Terminator) != 0;
+}
+
+// Whether `statement` is a call producing `compiler.label` (`std.place_label()`, `WF-Term`, `B-Label`).
+private bool isLabelPlacement(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement) {
+	auto store = evaluation.store;
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, statement)) return false;
+	immutable labelType = doir.core.resolution.compilerNamed(evaluation, "label");
+	if (labelType == ecrs.registry.invalidEntity) return false;
+	const typeComponent = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
+	return typeComponent !is null && doir.core.types.through(*store, typeComponent.type) == labelType;
+}
+
+private enum BlockKind : ubyte { exempt, block, programRoot }
+
+// Classifies `block` for `WF-Term`: executable function/`block` body, required program entry root, or exempt.
+private BlockKind terminationKind(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block) {
+	auto store = evaluation.store;
+	if (doir.core.evaluation.levelOf(evaluation, block) != fp.pointer.notFound)
+		return (evaluation.requireEntryTerminator && block == evaluation.program) ? BlockKind.programRoot : BlockKind.exempt;
+	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, block);
+	if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Namespace) != 0) return BlockKind.exempt;
+	if (doir.core.types.shapeOf(*store, block) == doir.core.types.Shape.aggregate) return BlockKind.exempt;
+	const typeComponent = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, block);
+	if (typeComponent is null) return BlockKind.exempt;
+	immutable resolvedType = doir.core.types.through(*store, typeComponent.type);
+	immutable executable = resolvedType == doir.core.resolution.builtinNamed(evaluation, "block")
+		|| doir.core.types.shapeOf(*store, resolvedType) == doir.core.types.Shape.function_;
+	return executable ? BlockKind.block : BlockKind.exempt;
+}
+
+/// Validates semantic termination of `block` (`WF-Term`, `L-Entry`): executable blocks end with a `Flags.Terminator` or `Flags.Tail` call and contain no unreachable statements after a terminator other than `compiler.label` placements.
+/// Returns false if `block` fails `WF-Term` (reported) or on allocation refusal (`evaluation.refused`).
+///
+/// Params:
+///   evaluation = The evaluation state.
+///   block = The block entity to validate.
+///   log = Optional read log for incremental dependency tracking, or null.
+///
+/// Returns: True if `block` satisfies `WF-Term` (or is exempt), false if ill-formed or refused.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import doir.core.evaluation;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(checkBlockTermination(evaluation, ecrs.context.addEntity(store), null));
+/// ---
+bool checkBlockTermination(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block, doir.core.evaluation.ReadLog* log) {
+	if (!evaluation.checkTerminators) return true;
+	if (!doir.core.evaluation.read(evaluation, log, block)) return false;
+	immutable kind = terminationKind(evaluation, block);
+	if (kind == BlockKind.exempt) return true;
+	immutable isProgramRoot = kind == BlockKind.programRoot;
+	auto store = evaluation.store;
+	const blockComponent = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, block);
+	const entries = blockComponent is null ? null : fp.dynarray.slice(blockComponent.related);
+	if (entries.length == 0) {
+		const message = isProgramRoot
+			? "WF-Term: the program's last statement does not say where control goes next (L-Entry)"
+			: "WF-Term: the block's last statement does not say where control goes next";
+		cast(void) doir.core.evaluation.report(evaluation, block, diagnose.Kind.error, message, terminatorHint);
+		return false;
+	}
+	bool valid = true;
+	foreach (i, statement; entries[0 .. $ - 1]) {
+		if (!isTerminatorStatement(evaluation, statement, log)) continue;
+		const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, statement);
+		if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Tail) != 0) continue; // B-Tail reports this directly
+		if (isLabelPlacement(evaluation, entries[i + 1])) continue;
+		immutable doir.core.diagnostics.Related[1] after = [doir.core.diagnostics.Related([entries[i + 1]], "this statement follows the terminator and is not a label placement")];
+		cast(void) doir.core.evaluation.report(evaluation, statement, diagnose.Kind.error,
+			"WF-Term: unreachable statement follows a terminator in this block",
+			"remove unreachable statements after the terminator, or place a label with `std.place_label()` to open a new basic block", after[]);
+		valid = false;
+	}
+	immutable lastStatement = entries[$ - 1];
+	if (isTerminatorStatement(evaluation, lastStatement, log)) return valid && !evaluation.refused;
+	// Avoid cascading WF-Term when the last statement already failed to resolve its callee.
+	if (ecrs.context.hasComponent!(doir.core.components.ast.LookupCall)(*store, lastStatement)
+		&& !ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, lastStatement))
+		return valid && !evaluation.refused;
+	immutable subject = isProgramRoot ? lastStatement : block;
+	const message = isProgramRoot
+		? "WF-Term: the program's last statement does not say where control goes next (L-Entry)"
+		: "WF-Term: the block's last statement does not say where control goes next";
+	cast(void) doir.core.evaluation.report(evaluation, subject, diagnose.Kind.error, message, terminatorHint);
+	return false;
+}
+
+private bool blockCheckWaterfallHook(void* context, ecrs.registry.EntityId block) {
+	auto evaluation = cast(doir.core.evaluation.Evaluation*) context;
+	cast(void) checkBlockTermination(*evaluation, block, null);
+	return !evaluation.refused;
+}
+
+/// Installs the waterfall `WF-Term` block-termination hook on `evaluation` and configures whether `program`'s root must end with a terminator (`L-Entry`).
+///
+/// Params:
+///   evaluation = The evaluation state (must not move while the hook is active).
+///   entry = Whether `evaluation.program`'s root requires a terminator.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import doir.core.evaluation;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// enableTerminatorChecks(evaluation, EntryTerminator.required);
+/// assert(evaluation.checkTerminators);
+/// assert(evaluation.requireEntryTerminator);
+/// ---
+void enableTerminatorChecks(ref doir.core.evaluation.Evaluation evaluation, EntryTerminator entry = EntryTerminator.optional) {
+	evaluation.checkTerminators = true;
+	evaluation.requireEntryTerminator = entry == EntryTerminator.required;
+	evaluation.blockCheckHook = &blockCheckWaterfallHook;
+	evaluation.blockCheckContext = &evaluation;
+}
 
 // Whether `declaration` needs no further evaluation beyond resolution and typing (namespace, type, alias, prototype, field, parameter, or constructed pointer).
 private bool decidedByResolution(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration) {
@@ -77,6 +513,7 @@ private ValueRefStatus evaluateLookupValue(ref doir.core.evaluation.Evaluation e
 		return ValueRefStatus.done;
 	}
 	immutable target = doir.core.types.demandThrough(evaluation, targetFound.entity);
+	if (!checkValueOrder(evaluation, declaration, target, log)) return ValueRefStatus.failed;
 	const destDecl = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, declaration);
 	const targetDecl = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, target);
 	ecrs.registry.EntityId destType = destDecl is null ? ecrs.registry.invalidEntity : doir.core.types.demandThrough(evaluation, destDecl.type);
@@ -160,13 +597,19 @@ private bool evaluateDeclaration(ref doir.core.evaluation.Evaluation evaluation,
 			return true;
 		case doir.core.typing.Typed.notACall: break;
 	}
+	if (!checkTailPlacement(evaluation, declaration, log)) return false;
 	final switch (doir.core.typing.typeCall(evaluation, declaration, log)) {
-		case doir.core.typing.Typed.typed: return foldTypedCall(evaluation, declaration);
+		case doir.core.typing.Typed.typed:
+			if (!checkCallOrder(evaluation, declaration, log)) return false;
+			if (!checkTailReturnType(evaluation, declaration, log)) return false;
+			return foldTypedCall(evaluation, declaration);
 		case doir.core.typing.Typed.failed: return false;
 		case doir.core.typing.Typed.perSpecialization:
+			if (!checkCallOrder(evaluation, declaration, log)) return false;
 			if (!doir.core.folding.isPerCall(evaluation, declaration)) doir.core.evaluation.pending(evaluation, declaration, "this call is typed per specialization of its enclosing function");
 			return true;
 		case doir.core.typing.Typed.pending:
+			if (!checkCallOrder(evaluation, declaration, log)) return false;
 			doir.core.evaluation.pending(evaluation, declaration, "the core cannot type this call yet");
 			return true;
 		case doir.core.typing.Typed.notACall: break;
@@ -299,4 +742,61 @@ bool evaluate(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Enti
 	assert(ecrs.context.hasComponent!(doir.core.components.semantics.Runtime)(store, lines[8]), "so does a call passing its runtime value");
 	assert(!ecrs.context.hasComponent!(doir.core.components.semantics.Runtime)(store, lines[9]), "a bodyless call of constants is not code");
 	assert(evaluation.pendingAt == lines[9], "it waits for a comptime host");
+}
+
+@system unittest { // semantic WF-Term (Flags.Terminator + unreachable statements + place_label), B-Tail (placement + return type), and WF-Order (same block, namespace, spliced block)
+	static import doir.core.parse;
+	enum stubBuiltin = "type : type = {}\nvoid : type = {}\nblock : type = {}\nnamespace : type = {}\nalias : type = {}\ndeduced_type : type = {}\nu64 : type\n"
+		~ "compiler : namespace = {\n"
+		~ "\tlabel : type = {}\n"
+		~ "\tbase_type : (s: u64, a: u64) -> type\n"
+		~ "\tmark_terminator : (T: type) -> type\n"
+		~ "\treturn_t : type = (T: deduced type, v: T) -> T\n"
+		~ "\t_ : type = mark_terminator(return_t)\n"
+		~ "\treturn : return_t\n"
+		~ "\tblock_result : return_t\n"
+		~ "\tjump_t : type = (target: label) -> void\n"
+		~ "\t_ : type = mark_terminator(jump_t)\n"
+		~ "\tjump_to : jump_t\n"
+		~ "\tplace_label : () -> label\n"
+		~ "\tnothing : void\n"
+		~ "\tcopy : (T: type, v: T) -> T\n"
+		~ "\tif : (c: u64, a: block, b: block) -> void\n"
+		~ "}\n";
+	bool runCase(const(char)[] source, const(char)[] expectedTag, EntryTerminator entry = EntryTerminator.optional) {
+		auto store = ecrs.context.create();
+		scope(exit) ecrs.context.free(store);
+		doir.core.strings.Strings strings;
+		scope(exit) doir.core.strings.free(strings);
+		doir.core.positions.Positions positions;
+		scope(exit) doir.core.positions.free(positions);
+		immutable root = doir.core.parse.parse(store, strings, positions, source).get.root;
+		immutable builtin = doir.core.parse.parse(store, strings, positions, stubBuiltin).get.root;
+		immutable u64Entity = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, builtin).related[6];
+		*ecrs.context.addComponent!(doir.core.components.ast.TypeDefinition)(store, u64Entity) = doir.core.components.ast.TypeDefinition(64, 64);
+		auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
+		scope(exit) doir.core.evaluation.free(evaluation);
+		if (entry == EntryTerminator.required) evaluation.program = root;
+		assert(doir.core.evaluation.addLevel(evaluation, root), "root level adds");
+		assert(doir.core.evaluation.addLevel(evaluation, builtin), "builtin level adds");
+		assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => evaluate(state, declaration, null))(evaluation, builtin), "builtin evaluates");
+		enableTerminatorChecks(evaluation, entry);
+		assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => evaluate(state, declaration, null))(evaluation, root), "root evaluates");
+		if (expectedTag is null) return fp.dynarray.size(evaluation.diagnostics) == 0;
+		foreach (ref diagnostic; fp.dynarray.slice(evaluation.diagnostics))
+			if (fp.string.startsWith(fp.string.slice(diagnostic.message), expectedTag)) return true;
+		return false;
+	}
+	assert(runCase("f : () -> void = {\n\tx : u64 = 1\n}\n", "WF-Term:"), "missing body terminator fails WF-Term");
+	assert(runCase("x : u64 = 1\n", "WF-Term:", EntryTerminator.required), "missing program root terminator fails WF-Term");
+	assert(runCase("panic_t : type = () -> void\n_ : type = compiler.mark_terminator(panic_t)\npanic : panic_t\nf : () -> void = {\n\t_ : void = panic()\n}\n", null), "custom mark_terminator satisfies WF-Term");
+	assert(runCase("f : () -> void = {\n\t_ : _ = compiler.return(compiler.nothing)\n\tx : u64 = 1\n}\n", "WF-Term:"), "unreachable statement after terminator fails WF-Term");
+	assert(runCase("f : () -> void = {\n\t_ : void = compiler.jump_to(after)\n\tafter : compiler.label = compiler.place_label()\n\t_ : _ = compiler.return(compiler.nothing)\n}\n", null), "place_label immediately after jump_to satisfies WF-Term and WF-Order");
+	assert(runCase("g : (v: u64) -> u64 = {\n\t_ : _ = compiler.return(v)\n}\nx : u64 = 1\n_ : _ = tail g(x)\n", "B-Tail:"), "tail call at root fails B-Tail");
+	assert(runCase("g : (v: u64) -> u64 = {\n\t_ : _ = compiler.return(v)\n}\nf : (v: u64) -> u64 = {\n\tr : u64 = tail g(v)\n\t_ : _ = compiler.return(r)\n}\n", "B-Tail:"), "statement after tail call fails B-Tail");
+	assert(runCase("w : u64 = 8\nu8 : type = compiler.base_type(w, w)\ng : (v: u8) -> u64 = {\n\tx : u64 = 1\n\t_ : _ = compiler.return(x)\n}\nf : (v: u8) -> u8 = {\n\t_ : _ = tail g(v)\n}\n", "B-Tail:"), "tail call with mismatched return type fails B-Tail");
+	assert(runCase("y : u64 = compiler.copy(u64, v)\nv : u64 = 5\n", "WF-Order:"), "value read before binding fails WF-Order");
+	assert(runCase("ns : namespace = {\n\ty : u64 = v\n}\nv : u64 = 5\n", "WF-Order:"), "value read in namespace before outer binding fails WF-Order");
+	assert(runCase("c : u64 = 1\nblk : block = {\n\ty : u64 = compiler.copy(u64, late)\n\t_ : _ = compiler.block_result(compiler.nothing)\n}\n_ : void = compiler.if(c, blk, blk)\nlate : u64 = 5\n", "WF-Order:"), "spliced block reading value bound after splice fails WF-Order");
+	assert(runCase("c : u64 = 1\nblk : block = {\n\ty : u64 = compiler.copy(u64, mid)\n\t_ : _ = compiler.block_result(compiler.nothing)\n}\nmid : u64 = 5\n_ : void = compiler.if(c, blk, blk)\n", null), "spliced block reading value bound before splice succeeds");
 }

@@ -25,7 +25,7 @@ static import bc.json;
 static import bc.jsonrpc;
 static import bc.threadpool;
 static import diagnose;
-static import doir.checks;
+static import doir.build;
 static import doir.components.source;
 static import doir.core.diagnostics;
 static import doir.core.strings;
@@ -180,7 +180,11 @@ private void publishStale(ref doir.lsp.session.Session session) {
 		if (!opened.stale) continue;
 		session.engine.refused = false;
 		if (opened.open && !doir.source.reportSyntaxErrors(*session.engine, opened.file, manager)) cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory gathering diagnostics\n");
-		if (opened.open && !doir.checks.check(*session.engine, opened.file)) cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory checking a document\n");
+		if (opened.open && session.workspace !is null) {
+			const prelude = doir.build.Prelude(session.prelude, session.moduleRoot);
+			if (!doir.lsp.semantics.checkDocument(*session.workspace, *session.engine, *session.strings, prelude, opened.file, manager))
+				cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory checking a document\n");
+		}
 	}
 	foreach (ref opened; fp.dynarray.slice(session.opened)) {
 		if (!opened.stale) continue;
@@ -199,7 +203,11 @@ private void publish(ref doir.lsp.session.Session session, ref doir.lsp.session.
 		scope(exit) session.engine.diagnostics = null;
 		session.engine.refused = false;
 		if (!doir.source.reportSyntaxErrors(*session.engine, opened.file, manager)) cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory gathering diagnostics\n");
-		if (!doir.checks.check(*session.engine, opened.file)) cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory checking a document\n");
+		if (session.workspace !is null) {
+			const prelude = doir.build.Prelude(session.prelude, session.moduleRoot);
+			if (!doir.lsp.semantics.checkDocument(*session.workspace, *session.engine, *session.strings, prelude, opened.file, manager))
+				cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory checking a document\n");
+		}
 	}
 	sendDiagnostics(session, opened, manager);
 }

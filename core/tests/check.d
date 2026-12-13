@@ -156,6 +156,7 @@ private bool checkFile(const(char)[] path, bool program, ref const Prelude prelu
 		auto levels = fp.dynarray.slice(evaluation.levels);
 		foreach_reverse (level; levels[1 .. $]) evaluated = doir.core.evaluation.evaluateFile!((ref entity, diagnostic) => doir.core.semantics.evaluate(entity, diagnostic, null))(evaluation, level) || evaluated;
 		evaluation.pendingAt = ecrs.context.invalidEntity;
+		doir.core.semantics.enableTerminatorChecks(evaluation, program ? doir.core.semantics.EntryTerminator.required : doir.core.semantics.EntryTerminator.optional);
 		evaluated = doir.core.evaluation.evaluateFile!((ref entity, diagnostic) => doir.core.semantics.evaluate(entity, diagnostic, null))(evaluation, root);
 	}
 	bool errors = syntaxErrors;

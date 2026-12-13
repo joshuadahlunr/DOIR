@@ -709,7 +709,7 @@ private Folding inline(ref doir.core.evaluation.Evaluation evaluation, ecrs.regi
 	return runDeclarations(evaluation, site, fp.dynarray.slice(body_.related), "return", frame, depth, result);
 }
 
-// Whether `d` is inside a function's body, where it is folded per call rather than where it is declared.
+// Whether `declaration` is inside a function's body, where it is folded per call rather than where it is declared.
 private bool insideBody(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration) {
 	auto store = evaluation.store;
 	ecrs.registry.EntityId at = declaration;

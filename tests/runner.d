@@ -19,7 +19,6 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"doir.source.tests",
 	"doir.format",
 	"doir.names",
-	"doir.checks",
 	"doir.mizu_runner",
 	"doir.emit",
 	"doir.comptime",

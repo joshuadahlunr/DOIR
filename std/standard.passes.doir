@@ -500,6 +500,7 @@ passes : namespace = {
 					_ : compiler.entity = compiler.builder.append_argument(new_lo, a1)
 					_ : compiler.entity = compiler.builder.append_argument(new_lo, idx_rt)
 					_ : void = record_split(block_entity, stmt, new_lo, a0_hi)
+					_ : _ = std.block_result(std.nothing)
 				}
 				put_hi : block = {
 					hi_lane : compiler.u64 = std.integer.subtract(lane, half_n)
@@ -509,6 +510,7 @@ passes : namespace = {
 					_ : compiler.entity = compiler.builder.append_argument(new_hi, a1)
 					_ : compiler.entity = compiler.builder.append_argument(new_hi, idx_rt)
 					_ : void = record_split(block_entity, stmt, a0_lo, new_hi)
+					_ : _ = std.block_result(std.nothing)
 				}
 				_ : void = std.if(in_lo, put_lo, put_hi)
 				adv : compiler.pointer_sized = std.integer.add(idx, three)
@@ -617,12 +619,14 @@ passes : namespace = {
 					idx_rt : compiler.entity = emit_runtime_index(block_entity, stmt, lane)
 					_ : compiler.entity = compiler.builder.replace_argument(stmt, zero, a0_lo)
 					_ : compiler.entity = compiler.builder.replace_argument(stmt, one, idx_rt)
+					_ : _ = std.block_result(std.nothing)
 				}
 				use_hi : block = {
 					hi_lane : compiler.u64 = std.integer.subtract(lane, half_n)
 					idx_rt : compiler.entity = emit_runtime_index(block_entity, stmt, hi_lane)
 					_ : compiler.entity = compiler.builder.replace_argument(stmt, zero, a0_hi)
 					_ : compiler.entity = compiler.builder.replace_argument(stmt, one, idx_rt)
+					_ : _ = std.block_result(std.nothing)
 				}
 				_ : void = std.if(in_lo, use_lo, use_hi)
 				adv : compiler.pointer_sized = std.integer.add(idx, three)

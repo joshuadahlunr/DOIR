@@ -12,6 +12,7 @@
 /// ---
 module doir.lsp.semantics;
 
+static import diagnose;
 static import doir.build;
 static import doir.components.source;
 static import doir.core.components.ast;
@@ -290,6 +291,58 @@ bool describeIn(ref Workspace workspace, ref doir.query.QueryEngine engine, ref 
 	workspace.base.comptime.programBytes = fp.rope.size(text);
 	if (!doir.build.evaluateDocument(workspace.base, root)) return false;
 	return appendFromEvaluation(workspace.base.semantics.evaluation, *engine.store, strings, root, declaration, at, out_);
+}
+
+/// Evaluates `file` incrementally against `workspace`'s shared base and emits semantic diagnostics (`WF-Term`, `WF-Order`, `B-Tail`, typing, resolution) into `manager`.
+/// Skips semantic checks when `prelude.directory` is empty, `file` has syntax errors, or `file` requires a standalone tower build.
+///
+/// Params:
+///   workspace = Shared semantic workspace.
+///   engine = Session query engine.
+///   strings = Session string table.
+///   prelude = Prelude directory and optional `--module-root`.
+///   file = Open document `SourceFile` entity.
+///   manager = Diagnostic manager receiving emitted semantic diagnostics.
+///
+/// Returns: True on success, false on allocation refusal.
+/// Examples:
+/// ---
+/// static import diagnose;
+/// static import doir.build;
+/// static import doir.core.strings;
+/// static import doir.query;
+/// static import doir.source;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// engine.strings = &strings;
+/// immutable file = doir.source.addFile(engine, strings, "t.doir");
+/// assert(doir.source.commit(engine, strings, file, "x : std.u8 = 5\n") == 0);
+/// Workspace workspace;
+/// scope(exit) free(workspace);
+/// diagnose.Manager manager;
+/// scope(exit) diagnose.free(manager);
+/// assert(checkDocument(workspace, engine, strings, doir.build.Prelude.init, file, manager));
+/// ---
+bool checkDocument(ref Workspace workspace, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const doir.build.Prelude prelude, ecrs.registry.EntityId file, ref diagnose.Manager manager) {
+	if (prelude.directory.length == 0) return true;
+	if (doir.source.syntaxErrorCount(engine, file) > 0) return true;
+	immutable root = doir.source.rootOf(engine, file);
+	if (root == ecrs.registry.invalidEntity) return true;
+	const text = doir.source.textOf(engine, file);
+	if (needsStandaloneBuild(*engine.store, strings, root, text)) return true;
+	if (!ensureSharedBase(workspace, engine, strings, prelude)) return false;
+	if (workspace.base.unreadable || workspace.base.tower.failed) return true;
+	workspace.base.comptime.programBytes = fp.rope.size(text);
+	diagnose.Manager* saved;
+	saved = engine.diagnostics;
+	engine.diagnostics = &manager;
+	scope(exit) engine.diagnostics = saved;
+	return doir.build.evaluateDocument(workspace.base, root, doir.build.DocumentDiagnostics.emit);
 }
 
 

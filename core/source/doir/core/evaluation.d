@@ -212,6 +212,12 @@ struct OverloadSelection {
 /// Callback resolving a call to overload set `setEntity` at `(call, at)`, returning the winning member and status (`TF-Overload`).
 alias ResolveOverloadHook = OverloadSelection function(void* context, ecrs.registry.EntityId call, ecrs.registry.EntityId setEntity, doir.core.positions.Position at) @nogc nothrow;
 
+/// Callback validating termination of an evaluated block (`WF-Term`, `L-Entry`); returns false only on allocation refusal.
+alias BlockCheckHook = bool function(void* context, ecrs.registry.EntityId block) @nogc nothrow;
+
+/// Callback ensuring `block`'s `NameIndex` is built and checked (`WF-Unique`, `R-Merge`); returns false on refusal.
+alias IndexBlockHook = bool function(void* context, ecrs.registry.EntityId block, size_t depth) @nogc nothrow;
+
 /// A memoized aggregate layout in bits for an entity read at `doir.core.positions.end`.
 struct CachedLayout {
 	ulong size; /// Aggregate size in bits.
@@ -292,6 +298,13 @@ struct Evaluation {
 	void* overloadsContext = null; /// Borrowed context passed to `overloadsHook`, or null.
 	ResolveOverloadHook resolveOverloadHook = null; /// Optional query-backed resolver keyed by `(call, position)` (`TF-Overload`).
 	void* resolveOverloadContext = null; /// Borrowed context passed to `resolveOverloadHook`, or null.
+	BlockCheckHook blockCheckHook = null; /// Optional post-block termination validator invoked by `evaluateFile` (`WF-Term`).
+	void* blockCheckContext = null; /// Borrowed context passed to `blockCheckHook`, or null.
+	IndexBlockHook indexBlockHook = null; /// Optional query-backed block name indexer (`WF-Unique`, `R-Merge`).
+	void* indexBlockContext = null; /// Borrowed context passed to `indexBlockHook`, or null.
+	bool checkTerminators = false; /// When true, executable blocks must end with a `Flags.Terminator` or `Flags.Tail` call (`WF-Term`).
+	bool requireEntryTerminator = false; /// When true alongside `checkTerminators`, `program`'s root block must also end with a terminator (`L-Entry`).
+	uint nameIndexEpoch = 0; /// Monotonic epoch bumped whenever `std.import`, `paste`, or `ir_builder` invalidates a block's `NameIndex` mid-revision.
 }
 
 /// Reads `path` through `evaluation.readFileHook` when installed, falling back to `evaluation.readFile`.
@@ -1354,6 +1367,8 @@ private bool evaluateBlock(ref Evaluation evaluation, ecrs.registry.EntityId blo
 			continue;
 		if (!evaluateBlock(evaluation, pendingBlock, depth + 1, answer)) return false;
 	}
+	if (evaluation.checkTerminators && evaluation.blockCheckHook !is null)
+		if (!evaluation.blockCheckHook(evaluation.blockCheckContext, block)) return false;
 	return !evaluation.refused;
 }
 

@@ -31,7 +31,7 @@ SCANNED_CALLS = frozenset({"compiler.levels.make", "compiler.levels.this_file", 
 CHECK_CALL = "compiler.levels.check"
 BIND_PASS_CALL = "compiler.levels.bind_pass"
 
-TERMINATORS = frozenset({"std.return", "std.block_result", "std.halt", "return", "block_result", "halt", "compiler.return", "compiler.block_result"})
+TERMINATORS = frozenset({"std.return", "std.block_result", "std.halt", "std.os.process.exit", "return", "block_result", "halt", "compiler.return", "compiler.block_result"})
 
 # Types whose names are not values, so they may be read above their declaration; a label may be named before it is placed (B-Label).
 NON_VALUE_TYPES = frozenset({"type", "namespace", "alias", "std.label"})

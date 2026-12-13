@@ -130,7 +130,11 @@ private bool moveTo(ref doir.core.evaluation.Evaluation evaluation, ecrs.registr
 	}
 	fp.dynarray.clear(moved.related);
 	// A paste adds names, so an index built before it is stale.
-	return !ecrs.context.hasComponent!(doir.core.components.semantics.NameIndex)(*store, block) || ecrs.context.removeComponent!(doir.core.components.semantics.NameIndex)(*store, block);
+	if (ecrs.context.hasComponent!(doir.core.components.semantics.NameIndex)(*store, block)) {
+		if (!ecrs.context.removeComponent!(doir.core.components.semantics.NameIndex)(*store, block)) return false;
+		++evaluation.nameIndexEpoch;
+	}
+	return true;
 }
 
 // Pastes the file `paste` names into its block; the root it was parsed under, or invalid if it could not be, reported.

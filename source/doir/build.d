@@ -73,7 +73,14 @@ enum builtinText = import("compiler.doir");
 enum builtinFile = "reference/compiler.doir";
 
 /// The rule tags whose every case a build decides, for `tests/conformance.py --profile full`; a reject case for any other tag that it passes is pending.
-static immutable string[37] decidedTags = ["O-Section", "O-Bits", "O-Fixup", "O-Reloc", "O-Artifact", "O-Format", "O-Bundle", "L-Scan", "L-Lower", "L-Tower", "L-Sema", "L-Bind", "L-Mono", "T-Value", "OS-Target", "T-Sig", "T-Optional", "T-Live", "T-Bridge", "T-Order", "T-Split", "T-Device", "TF-Overload", "I-Extern", "N-Kind", "OS-Sig", "OS-Comptime", "OS-Unsupported", "FP-Address", "IL-Steps", "I-Import", "I-Export", "I-ExportPath", "I-ExportNS", "R-Merge", "M-Freeze", "Q-Cycle"];
+static immutable string[40] decidedTags = [
+	"O-Section", "O-Bits", "O-Fixup", "O-Reloc", "O-Artifact", "O-Format", "O-Bundle",
+	"L-Scan", "L-Lower", "L-Tower", "L-Sema", "L-Bind", "L-Mono",
+	"T-Value", "OS-Target", "T-Sig", "T-Optional", "T-Live", "T-Bridge", "T-Order", "T-Split", "T-Device",
+	"TF-Overload", "I-Extern", "N-Kind", "OS-Sig", "OS-Comptime", "OS-Unsupported", "FP-Address", "IL-Steps",
+	"I-Import", "I-Export", "I-ExportPath", "I-ExportNS", "R-Merge", "M-Freeze", "Q-Cycle",
+	"WF-Term", "WF-Order", "B-Tail",
+];
 
 /// The default backend a build with no target gets (`T-Value`): Mizu with the freestanding operating system and Mizu's portable binary, as `reference/backends.doir` pairs them, read as if it were `reference/default_backend.doir`.
 enum defaultBackendText = "// The default backend (T-Value): Mizu, freestanding, writing Mizu's portable binary.\n"
@@ -149,6 +156,7 @@ struct Build {
 	bool backendsFromCache; /// True when the backends file skipped parsing and spliced Tier 1 from `cachedBackendBytes`.
 	ecrs.registry.EntityId subject = ecrs.registry.invalidEntity; /// The root of the file the build is for.
 	ecrs.registry.EntityId topSlot = ecrs.registry.invalidEntity; /// Reserved level-0 slot for `openSharedBase`.
+	Role role = Role.program; /// Role of `subject` in this build.
 	bool unreadable; /// Whether a file every build has could not be read, which is reported.
 	bool owned; /// True when `open` created `store`, `strings` and `engine`.
 }
@@ -293,12 +301,19 @@ bool openSharedBase(ref Build build, ref doir.query.QueryEngine engine, ref doir
 	return !evaluation.refused && !engine.refused;
 }
 
+/// Whether `evaluateDocument` emits collected semantic diagnostics into `manager`.
+enum DocumentDiagnostics : ubyte {
+	silent, /// Evaluate silently (e.g. for hover/type queries).
+	emit, /// Emit collected semantic diagnostics in lexical preorder.
+}
+
 /// Evaluates an open document rooted at `root` on top of a build opened with `openSharedBase`, reusing memoized `Evaluate` queries across edits (`roadmap.md` Phase 7b, 7e).
 /// Returns false on allocation refusal.
 ///
 /// Params:
 ///   build = A build opened with `openSharedBase`.
 ///   root = The open document's root block in `build.activeEngine`.
+///   diagnosticsMode = Whether to emit semantic diagnostics into `build.activeEngine.diagnostics`.
 ///
 /// Returns: True on success, or false on allocation refusal.
 /// Examples:
@@ -321,7 +336,7 @@ bool openSharedBase(ref Build build, ref doir.query.QueryEngine engine, ref doir
 /// assert(doir.source.commit(engine, strings, file, "x : std.u8 = 5\n") == 0);
 /// assert(evaluateDocument(base, doir.source.rootOf(engine, file)));
 /// ---
-bool evaluateDocument(ref Build build, ecrs.registry.EntityId root) {
+bool evaluateDocument(ref Build build, ecrs.registry.EntityId root, DocumentDiagnostics diagnosticsMode = DocumentDiagnostics.silent) {
 	assert(build.activeEngine !is null, "evaluating a document on an unopened build");
 	assert(build.topSlot != ecrs.registry.invalidEntity, "evaluating a document on a build without a shared base");
 	assert(root != ecrs.registry.invalidEntity, "evaluating no document");
@@ -336,10 +351,20 @@ bool evaluateDocument(ref Build build, ecrs.registry.EntityId root) {
 	diagnose.Manager* savedDiagnostics;
 	savedDiagnostics = engine.diagnostics;
 	engine.diagnostics = null;
-	scope(exit) engine.diagnostics = savedDiagnostics;
+	immutable savedCheckTerm = evaluation.checkTerminators;
+	immutable savedRequireEntry = evaluation.requireEntryTerminator;
+	scope(exit) {
+		engine.diagnostics = savedDiagnostics;
+		evaluation.checkTerminators = savedCheckTerm;
+		evaluation.requireEntryTerminator = savedRequireEntry;
+	}
 	evaluation.levels[0] = root;
 	evaluation.program = root;
+	evaluation.checkTerminators = true;
+	evaluation.requireEntryTerminator = false;
 	evaluation.pendingAt = ecrs.registry.invalidEntity;
+	if (diagnosticsMode == DocumentDiagnostics.emit && savedDiagnostics !is null)
+		return doir.semantics.checkFile(*engine, root, *savedDiagnostics) && !evaluation.refused && !engine.refused;
 	cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, false))(*evaluation, root);
 	return !evaluation.refused && !engine.refused;
 }
@@ -430,7 +455,10 @@ Outcome evaluate(ref Build build) {
 	evaluation.pendingAt = ecrs.registry.invalidEntity;
 	evaluation.targetSensitivity = doir.core.evaluation.TargetSensitivity.none;
 	evaluation.sensitivitySite = ecrs.registry.invalidEntity;
+	immutable savedCheckTerm = evaluation.checkTerminators;
+	evaluation.checkTerminators = build.role != Role.backends;
 	cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, true))(*evaluation, build.subject); // `refused` says if it failed
+	evaluation.checkTerminators = savedCheckTerm;
 	if (!evaluation.refused && !reportedError(build))
 		if (!runChecksForEvaluated(build, true)) evaluation.refused = true;
 	if (!evaluation.refused && !reportedError(build))
@@ -1042,6 +1070,7 @@ private bool resolveDeferredBackendsAndStd(ref Build build, ecrs.registry.Entity
 
 // Shared setup for `open`, `openCommitted`, and `openSharedBase`; false on refusal.
 private bool setupBuild(ref Build build, const Prelude prelude, const(char)[] path, const(char)[] text, ecrs.registry.EntityId subjectFile, Role role, const(char[])[] defines, bool sharedBase) {
+	build.role = role;
 	if (!configureBuildHooks(build, prelude, text.length)) return false;
 
 	PendingFile[4] pending;
@@ -1344,6 +1373,10 @@ private bool within(ref const Build build, ecrs.registry.EntityId entity, ecrs.r
 private bool ownsQuery(ref const Build build, ecrs.registry.EntityId owner) {
 	auto store = build.activeEngine.store;
 	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!(doir.semantics.Evaluate))(*store, owner))
+		return doir.core.evaluation.levelOf(build.semantics.evaluation, fileRootOf(build, key.key.related[0])) != fp.pointer.notFound;
+	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!(doir.semantics.IndexBlock))(*store, owner))
+		return doir.core.evaluation.levelOf(build.semantics.evaluation, fileRootOf(build, key.key.block)) != fp.pointer.notFound;
+	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!(doir.semantics.CheckBlockTerm))(*store, owner))
 		return doir.core.evaluation.levelOf(build.semantics.evaluation, fileRootOf(build, key.key.related[0])) != fp.pointer.notFound;
 	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!CheckEntity)(*store, owner))
 		return doir.core.evaluation.levelOf(build.semantics.evaluation, fileRootOf(build, key.key.related[1])) != fp.pointer.notFound;
@@ -1822,7 +1855,10 @@ private void evaluateNonSharedLevels(ref Build build) {
 			evaluation.targetSensitivity = doir.core.evaluation.TargetSensitivity.none;
 			evaluation.sensitivitySite = ecrs.registry.invalidEntity;
 		}
+		immutable savedCheckTerm = evaluation.checkTerminators;
+		evaluation.checkTerminators = isSubject && build.role != Role.backends;
 		cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, isSubject))(*evaluation, root);
+		evaluation.checkTerminators = savedCheckTerm;
 	}
 	if (build.emission.bitOrder != doir.core.emission.BitOrder.undeclared) {
 		foreach (ref targetEmission; fp.dynarray.slice(build.targetEmissions))
@@ -1851,7 +1887,10 @@ private void evaluateSharedLevels(ref Build build, bool runChecks) {
 			evaluation.targetSensitivity = doir.core.evaluation.TargetSensitivity.none;
 			evaluation.sensitivitySite = ecrs.registry.invalidEntity;
 		}
+		immutable savedCheckTerm = evaluation.checkTerminators;
+		evaluation.checkTerminators = isSubject && build.role != Role.backends;
 		cast(void) doir.core.evaluation.evaluateFile!((ref state, declaration) => demand(build, declaration, isSubject))(*evaluation, root);
+		evaluation.checkTerminators = savedCheckTerm;
 	}
 	if (runChecks && !evaluation.refused && !reportedError(build))
 		if (!runChecksForEvaluated(build, false)) evaluation.refused = true;

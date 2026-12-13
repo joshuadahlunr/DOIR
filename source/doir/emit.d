@@ -707,6 +707,7 @@ bool registerCompilerPasses(ref doir.passes.PassRegistry registry) {
 /// Examples:
 /// ---
 /// static import doir.core.emission;
+/// static import doir.core.lowering;
 /// static import doir.query;
 /// static import doir.semantics;
 /// static import ecrs.context;
@@ -1257,6 +1258,7 @@ private bool enqueueFunctionAddresses(ref doir.core.evaluation.Evaluation evalua
 /// Examples:
 /// ---
 /// static import doir.core.evaluation;
+/// static import doir.core.lowering;
 /// static import ecrs.context;
 /// static import ecrs.registry;
 /// auto store = ecrs.context.create();

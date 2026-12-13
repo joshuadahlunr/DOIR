@@ -492,6 +492,17 @@ package(doir.query) bool sendToManager(ref QueryEngine engine, ref const doir.co
 	return false;
 }
 
+/// Emits every diagnostic stored in `QueryDiagnostics` on `queryEntity` directly into `engine.diagnostics`.
+/// Returns false on allocation refusal.
+package(doir) bool emitQueryDiagnostics(ref QueryEngine engine, ecrs.registry.EntityId queryEntity) {
+	if (queryEntity == ecrs.registry.invalidEntity || engine.diagnostics is null) return true;
+	const stored = ecrs.context.findComponent!(doir.components.query.QueryDiagnostics)(*engine.store, queryEntity);
+	if (stored is null) return true;
+	foreach (ref diagnostic; fp.dynarray.slice(stored.items))
+		if (!sendToManager(engine, diagnostic)) return false;
+	return true;
+}
+
 /// Stores `diagnostic`, taken over, on the running query, or outside one reports and frees it.
 /// A refusal frees it and fails the running queries.
 package(doir.query) bool recordDiagnostic(ref QueryEngine engine, doir.core.diagnostics.Diagnostic diagnostic) {

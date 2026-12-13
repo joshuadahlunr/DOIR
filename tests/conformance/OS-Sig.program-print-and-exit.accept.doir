@@ -6,4 +6,3 @@ printed : std.os.result = std.os.files.print(message_runtime)
 status : std.u8 = 0
 status_runtime : std.u8 = std.comptime_to_runtime(status)
 _ : void = std.os.process.exit(status_runtime)
-_ : _ = std.halt()

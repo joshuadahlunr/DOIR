@@ -57,7 +57,6 @@ say_555_and_leave : block = {
 	n_runtime : std.numbers.u64 = std.comptime_to_runtime(n)
 	_ : _ = mizu.debug_print(n_runtime)
 	_ : std.byte_pointer = std.jump_to(left)
-	_ : _ = std.block_result(std.nothing)
 }
 _ : void = std.while(staying, say_555_and_leave)
 left : std.label = std.place_label()

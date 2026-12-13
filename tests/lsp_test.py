@@ -118,20 +118,30 @@ def test_incremental_edits(server):
 	"""Incremental edits fix and break a file as committing its whole text would."""
 	client = Client(server, ["utf-16"])
 	uri = "file:///tmp/edit.doir"
-	text = "ns : namespace = {\n\tx : = 1\n\ty : T = 2\n}\nz : T = 3\n"
+	text = "ns : namespace = {\n\tx : = 1\n\ty : T = 2\n}\nz : T = 3\nT : alias = std.u8\n"
 	check(len(open_document(client, uri, text)) == 1, "the missing type was not reported", "x has no type")
 	change(client, uri, 2, (1, 5), (1, 5), "T ")
 	check(client.diagnostics(uri, 2) == [], "fixing the type left a diagnostic", "commitEdit must replace the block's errors")
-	# The checks publish too: a value read above its binding is WF-Order, which reordering fixes.
+	# Semantic checks publish incrementally: WF-Order clears when reordered, and WF-Term clears when a terminator is added.
 	order_uri = "file:///tmp/order.doir"
 	order = open_document(client, order_uri, "y : std.u8 = std.copy(std.u8, v)\nv : std.u8 = 5\n")
 	check(len(order) == 1 and order[0].get("code") == "WF-Order" and order[0]["range"]["start"]["line"] == 0, f"the read above its binding published {order}", "WF-Order should be reported at the reading declaration, its tag as the code")
 	change(client, order_uri, 2, (0, 0), (0, 0), "v : std.u8 = 5\n")
 	change(client, order_uri, 3, (2, 0), (3, 0), "")
 	check(client.diagnostics(order_uri, 3) == [], "moving the binding up left a diagnostic", "the checks must re-run when the block's entries change")
+	term_uri = "file:///tmp/term.doir"
+	missing_term = open_document(client, term_uri, "f : () -> void = {\n\tx : std.u8 = 1\n}\n")
+	check(len(missing_term) == 1 and missing_term[0].get("code") == "WF-Term", f"missing terminator published {missing_term}", "WF-Term should be reported on a function body lacking a terminator")
+	change(client, term_uri, 2, (2, 0), (2, 0), "\t_ : _ = std.return(std.nothing)\n")
+	check(client.diagnostics(term_uri, 2) == [], "adding a terminator left a WF-Term diagnostic", "CheckBlockTerm must clear once the block ends with a Flags.Terminator call")
+	change(client, term_uri, 3, (3, 0), (3, 0), "\ty : std.u8 = 2\n")
+	unreachable = client.diagnostics(term_uri, 3)
+	check(any(d.get("code") == "WF-Term" for d in unreachable), f"unreachable statement after terminator published {unreachable}", "WF-Term must reject non-label statements after a terminator")
+	change(client, term_uri, 4, (3, 0), (4, 0), "")
+	check(client.diagnostics(term_uri, 4) == [], "removing the unreachable statement left a diagnostic", "CheckBlockTerm must clear once unreachable statements are removed")
 	change(client, uri, 3, (2, 4), (2, 6), "")
 	after = client.diagnostics(uri, 3)
-	fresh = open_document(client, "file:///tmp/fresh.doir", "ns : namespace = {\n\tx : T = 1\n\ty : = 2\n}\nz : T = 3\n")
+	fresh = open_document(client, "file:///tmp/fresh.doir", "ns : namespace = {\n\tx : T = 1\n\ty : = 2\n}\nz : T = 3\nT : alias = std.u8\n")
 	check(after == fresh, f"an edit published {after}, opening the same text {fresh}", "incremental and whole commits must agree")
 	# A burst of edits ends on the last version's diagnostics.
 	for version, at in ((4, 0), (5, 1), (6, 2)):
@@ -171,7 +181,7 @@ def test_features(server):
 	"""Highlighting by range agrees with the whole file's; outline, folding, definition, hover, selection ranges, signature help, completion, inlay hints, highlights, type definitions and workspace symbols read the store; comments fold; formatting lays out the whole file, a range or a line, as the doir.format settings say."""
 	client = Client(server, ["utf-16"])
 	uri = "file:///tmp/features.doir"
-	text = "// a comment\nmath : namespace = {\n\tpi : f64 = 3.14 // the circle constant\n\ttwice : (x: f64) -> f64\n\tuse : f64 = pi\n\tdoubled : f64 = twice(pi)\n}\nouter : f64 = math.pi\n"
+	text = "// a comment\nmath : namespace = {\n\tpi : f64 = 3.14 // the circle constant\n\ttwice : (x: f64) -> f64\n\tuse : f64 = pi\n\tdoubled : f64 = twice(pi)\n}\nouter : f64 = math.pi\nf64 : alias = std.numbers.f64\n"
 	check(open_document(client, uri, text) == [], "the sample has errors", "it should parse cleanly")
 	legend = client.capabilities["semanticTokensProvider"]["legend"]["tokenTypes"]
 	full = decode(client.request("textDocument/semanticTokens/full", {"textDocument": {"uri": uri}})["data"])
@@ -180,7 +190,7 @@ def test_features(server):
 	kinds = {(t[0], t[1]): legend[t[3]] for t in full}
 	check(kinds[(0, 0)] == "comment" and kinds[(2, 1)] == "variable" and kinds[(2, 6)] == "type" and kinds[(2, 12)] == "number", f"tokens classified wrong: {kinds}", "names before `:`, types after it")
 	symbols = client.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
-	check([s["name"] for s in symbols] == ["math", "outer"] and symbols[0]["kind"] == 3, f"outline {symbols}", "math is a namespace with outer after it")
+	check([s["name"] for s in symbols] == ["math", "outer", "f64"] and symbols[0]["kind"] == 3, f"outline {symbols}", "math is a namespace with outer and f64 after it")
 	check([c["name"] for c in symbols[0]["children"]] == ["pi", "twice", "use", "doubled"] and symbols[0]["children"][1]["kind"] == 12, "math's children are wrong", "twice is a function")
 	folds = client.request("textDocument/foldingRange", {"textDocument": {"uri": uri}})
 	check(folds == [{"startLine": 1, "endLine": 6}], f"folding ranges {folds}", "the namespace folds from its first line to its `}`")
@@ -328,7 +338,7 @@ def test_comptime(server):
 	check(refused.get("error", {}).get("code") == -32602, f"renaming to a dotted name answered {refused}", "a new name must be one identifier")
 	# Editing a constant and removing a modifier updates hover incrementally on the shared store.
 	change(client, uri, 2, (4, 13), (4, 14), "9")
-	check(client.diagnostics(uri, 2) == [], "editing x produced diagnostics", "doir.checks must coexist with evaluated components in the shared store")
+	check(client.diagnostics(uri, 2) == [], "editing x produced diagnostics", "incremental semantic checks must coexist with evaluated components in the shared store")
 	check("value: `9`" in hover(4, 0), f"hovering x after edit showed {hover(4, 0)!r}", "hover must reflect the edited value incrementally")
 	change(client, uri, 3, (2, 0), (3, 0), "")
 	check(client.diagnostics(uri, 3) == [], "deleting the modifier produced diagnostics", "clean edit")

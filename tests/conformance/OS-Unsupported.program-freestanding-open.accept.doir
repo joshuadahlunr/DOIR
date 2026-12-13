@@ -12,7 +12,6 @@ report : block = {
 	status : std.u8 = 1
 	status_runtime : std.u8 = std.comptime_to_runtime(status)
 	_ : void = std.os.process.exit(status_runtime)
-	_ : _ = std.block_result(std.nothing)
 }
 use : block = {
 	_ : std.os.result = std.os.files.close(opened)

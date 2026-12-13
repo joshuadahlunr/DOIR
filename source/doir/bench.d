@@ -8,9 +8,10 @@ module doir.bench;
 
 static import bc.thread;
 static import bc.threadpool;
-static import doir.checks;
+static import diagnose;
 static import doir.core.strings;
 static import doir.query;
+static import doir.semantics;
 static import doir.source;
 static import ecrs.context;
 static import ecrs.registry;
@@ -54,26 +55,36 @@ private Summary summarize(ulong[] times) {
 // The bytes each timed edit inserts, then removes.
 private enum string benchLine = "bench_edit : T = 1\n";
 
-// Times the checks of `file` for `bench` and prints them.
+// Times the semantic checks of `file` for `bench` and prints them.
 // Returns 0, or 1 on refusal.
 private int benchChecks(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ecrs.registry.EntityId file, const(char)* path, size_t at, ulong[] times) {
 	engine.strings = &strings;
+	immutable root = doir.source.rootOf(engine, file);
+	doir.semantics.Semantics semantics;
+	scope(exit) doir.semantics.free(semantics);
+	immutable ecrs.registry.EntityId[1] levels = [root];
+	if (!doir.semantics.attach(semantics, engine, levels[])) return 1;
+	semantics.evaluation.checkTerminators = true;
+	diagnose.Manager manager;
+	scope(exit) diagnose.free(manager);
 	immutable checkStart = (bc.thread.monotonicNanoseconds() / 1_000);
-	if (!doir.checks.check(engine, file)) return 1;
+	if (!doir.semantics.checkFile(engine, root, manager)) return 1;
 	immutable firstCheck = (bc.thread.monotonicNanoseconds() / 1_000) - checkStart;
 	immutable edgesStart = (bc.thread.monotonicNanoseconds() / 1_000);
 	if (!doir.query.buildDependents(engine)) return 1;
 	immutable edges = (bc.thread.monotonicNanoseconds() / 1_000) - edgesStart;
 	doir.query.beginRevision(engine);
+	diagnose.clear(manager);
 	immutable recheckStart = (bc.thread.monotonicNanoseconds() / 1_000);
-	if (!doir.checks.check(engine, file)) return 1;
+	if (!doir.semantics.checkFile(engine, root, manager)) return 1;
 	immutable recheck = (bc.thread.monotonicNanoseconds() / 1_000) - recheckStart;
 	immutable checkRounds = times.length < 20 ? times.length : 20;
 	foreach (i; 0 .. checkRounds) {
 		immutable result = i % 2 ? doir.source.commitEdit(engine, strings, file, at, at + benchLine.length, "") : doir.source.commitEdit(engine, strings, file, at, at, benchLine);
 		if (result == fp.pointer.allocationRefused) return 1;
+		diagnose.clear(manager);
 		immutable total = (bc.thread.monotonicNanoseconds() / 1_000);
-		if (!doir.checks.check(engine, file)) return 1;
+		if (!doir.semantics.checkFile(engine, root, manager)) return 1;
 		times[i] = (bc.thread.monotonicNanoseconds() / 1_000) - total;
 	}
 	immutable checks = summarize(times[0 .. checkRounds]);

@@ -18,6 +18,7 @@ static import doir.components.query;
 static import doir.core.logs;
 static import doir.core.positions;
 static import doir.query;
+static import doir.query.execution;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
@@ -142,7 +143,7 @@ package(doir) bool fold(L, E)(ref doir.query.QueryEngine engine, ecrs.registry.E
 	}
 	const owners = !spilledOwners.isNull ? fp.dynarray.slice(spilledOwners) : inlineOwners[0 .. inlineOwnerCount];
 	foreach (owner; owners)
-		if (owner != reader && !doir.query.running(engine, owner)) complete = ecrs.context.getComponent!(doir.components.query.Hooks)(*engine.store, owner).bringUpToDate(engine, owner) && complete;
+		if (owner != reader && !doir.query.running(engine, owner)) complete = doir.query.execution.refreshQuery(engine, owner) && complete;
 	doir.core.logs.Entry!E[8] inlineEntries;
 	size_t inlineEntryCount = 0;
 	fp.dynarray.DynamicArray!(doir.core.logs.Entry!E) visibleEntries;

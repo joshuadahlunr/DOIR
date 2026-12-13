@@ -220,14 +220,60 @@ private bool buildIndex(ref doir.core.evaluation.Evaluation evaluation, ecrs.reg
 		}
 	std.algorithm.sorting.sort!((ref firstEntity, ref secondEntity) => firstEntity.name.value != secondEntity.name.value ? firstEntity.name.value < secondEntity.name.value : firstEntity.index < secondEntity.index)(fp.dynarray.slice(named));
 	auto index = ecrs.context.ensureComponent!(doir.core.components.semantics.NameIndex)(*store, block);
-	if (index !is null && !doir.core.evaluation.wrote!(doir.core.components.semantics.NameIndex)(evaluation, block)) return false;
-	if (index is null || (fp.dynarray.size(named) && !fp.dynarray.reserve(index.related, fp.dynarray.size(named)))) {
-		if (index !is null) cast(void) ecrs.context.removeComponent!(doir.core.components.semantics.NameIndex)(*store, block);
+	if (index is null) {
+		evaluation.refused = true;
+		return false;
+	}
+	if (!doir.core.evaluation.wrote!(doir.core.components.semantics.NameIndex)(evaluation, block)
+		|| (fp.dynarray.size(named) && !fp.dynarray.reserve(index.related, fp.dynarray.size(named)))) {
+		cast(void) ecrs.context.removeComponent!(doir.core.components.semantics.NameIndex)(*store, block);
 		evaluation.refused = true;
 		return false;
 	}
 	foreach (targetId; fp.dynarray.slice(named)) cast(void) fp.dynarray.pushBack(index.related, targetId.entity); // reserved above
 	return true;
+}
+
+// bounded: the nesting of merged namespaces, which `IL-Nest` bounds
+/// Builds `block`'s `NameIndex` and checks duplicate declarations (`WF-Unique`, `R-Merge`) without going through `evaluation.indexBlockHook`.
+/// Returns false on allocation refusal.
+///
+/// Params:
+///   evaluation = The evaluation state.
+///   block = The block entity to index.
+///   depth = Current merged-namespace nesting depth.
+///
+/// Returns: True if the index is present (even if `WF-Unique` reported diagnostics), false on refusal.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import doir.core.evaluation;
+/// static import doir.core.parse;
+/// static import doir.core.positions;
+/// static import doir.core.strings;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// doir.core.positions.Positions positions;
+/// scope(exit) doir.core.positions.free(positions);
+/// immutable root = doir.core.parse.parse(store, strings, positions, "a : T\n").get.root;
+/// auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(buildBlockIndex(evaluation, root, 0));
+/// ---
+bool buildBlockIndex(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block, size_t depth = 0) {
+	assert(depth <= doir.core.limits.maxNesting + 1, "namespaces merged deeper than IL-Nest allows");
+	auto store = evaluation.store;
+	if (!ecrs.context.hasComponent!(doir.core.components.semantics.NameIndex)(*store, block)) {
+		if (!buildIndex(evaluation, block)) return false;
+		checkUnique(evaluation, fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.semantics.NameIndex)(*store, block).related), depth);
+		if (evaluation.refused) {
+			cast(void) ecrs.context.removeComponent!(doir.core.components.semantics.NameIndex)(*store, block);
+			return false;
+		}
+	}
+	return !evaluation.refused;
 }
 
 // bounded: the nesting of merged namespaces, which `IL-Nest` bounds
@@ -261,11 +307,16 @@ private bool buildIndex(ref doir.core.evaluation.Evaluation evaluation, ecrs.reg
 const(ecrs.registry.EntityId)[] indexOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block, size_t depth = 0) {
 	assert(depth <= doir.core.limits.maxNesting + 1, "namespaces merged deeper than IL-Nest allows");
 	auto store = evaluation.store;
-	if (!ecrs.context.hasComponent!(doir.core.components.semantics.NameIndex)(*store, block)) {
-		if (!buildIndex(evaluation, block)) return null;
-		checkUnique(evaluation, fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.semantics.NameIndex)(*store, block).related), depth);
+	if (evaluation.indexBlockHook !is null) {
+		if (!evaluation.indexBlockHook(evaluation.indexBlockContext, block, depth)) {
+			evaluation.refused = true;
+			return null;
+		}
+	} else if (!buildBlockIndex(evaluation, block, depth)) {
+		return null;
 	}
-	return fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.semantics.NameIndex)(*store, block).related);
+	const indexed = ecrs.context.findComponent!(doir.core.components.semantics.NameIndex)(*store, block);
+	return indexed is null ? null : fp.dynarray.slice(indexed.related);
 }
 
 // The entries of `block` named `name`, in lexical order.
@@ -827,6 +878,32 @@ ecrs.registry.EntityId builtinNamed(ref doir.core.evaluation.Evaluation evaluati
 	immutable id = doir.core.strings.find(*evaluation.strings, name);
 	if (id == doir.core.strings.unnamed) return ecrs.registry.invalidEntity;
 	auto named = namedIn(evaluation, levels[$ - 1], id);
+	return named.length ? named[0] : ecrs.registry.invalidEntity;
+}
+
+/// The declaration named `name` directly inside the builtin level's `compiler` namespace, or `invalidEntity` if absent.
+///
+/// Params:
+///   evaluation = The evaluation state.
+///   name = Declaration name inside `compiler`.
+///
+/// Returns: Its entity id, or `invalidEntity`.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// static import doir.core.evaluation;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// assert(compilerNamed(evaluation, "label") == ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId compilerNamed(ref doir.core.evaluation.Evaluation evaluation, const(char)[] name) {
+	immutable compilerNamespace = builtinNamed(evaluation, "compiler");
+	if (compilerNamespace == ecrs.registry.invalidEntity || evaluation.strings is null) return ecrs.registry.invalidEntity;
+	immutable id = doir.core.strings.find(*evaluation.strings, name);
+	if (id == doir.core.strings.unnamed) return ecrs.registry.invalidEntity;
+	auto named = namedIn(evaluation, compilerNamespace, id);
 	return named.length ? named[0] : ecrs.registry.invalidEntity;
 }
 

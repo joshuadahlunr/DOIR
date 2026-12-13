@@ -1028,6 +1028,15 @@ const(Q.Value)* query(Q)(ref QueryEngine engine, Q.Key key) if (isQuery!Q) {
 	}
 }
 
+/// Brings `queryEntity` up to date via its `Hooks.bringUpToDate`, entering a reading session if called outside any active demand.
+package(doir) bool refreshQuery(ref QueryEngine engine, ecrs.registry.EntityId queryEntity) {
+	immutable needsReading = runsNoQuery(engine) && !sharing(engine);
+	if (needsReading) beginReading(engine);
+	immutable ok = ecrs.context.getComponent!(doir.components.query.Hooks)(*engine.store, queryEntity).bringUpToDate(engine, queryEntity);
+	if (needsReading) endReading(engine);
+	return ok;
+}
+
 /// Joins the shared section of `engine` outside any demand, until `endReading`, so the calling thread may read the store while other threads demand, as a system's function reading components between its demands must.
 /// Demands made meanwhile nest in it.
 /// It counts as demanding: no input commit, new revision or renumbering happens until it ends.

@@ -252,8 +252,10 @@ package(doir.core) extern(C) doir.core.host.HookResult importHook(void* host, ec
 		return doir.core.host.HookResult.failed;
 	}
 	if (enclosingBlock != ecrs.registry.invalidEntity) {
-		if (ecrs.context.hasComponent!(doir.core.components.semantics.NameIndex)(*store, enclosingBlock))
+		if (ecrs.context.hasComponent!(doir.core.components.semantics.NameIndex)(*store, enclosingBlock)) {
 			cast(void) ecrs.context.removeComponent!(doir.core.components.semantics.NameIndex)(*store, enclosingBlock);
+			++evaluation.nameIndexEpoch;
+		}
 		cast(void) doir.core.resolution.indexOf(*evaluation, enclosingBlock);
 	}
 	*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 0, doir.core.components.semantics.ComptimeKind.integer);

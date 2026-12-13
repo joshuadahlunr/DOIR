@@ -6,10 +6,11 @@ module doir.simulation;
 version(unittest):
 
 static import diagnose;
-static import doir.checks;
+static import doir.core.components.ast;
 static import doir.core.strings;
 static import doir.printer;
 static import doir.query;
+static import doir.semantics;
 static import doir.source;
 static import ecrs.context;
 static import ecrs.registry;
@@ -77,14 +78,43 @@ private void printDifference(ref const diagnose.Manager edited, ref const diagno
 
 // --- one engine --------------------------------------------------------------
 
-// An engine with its store, strings and diagnostics, checking one file.
-// It is opened in place, since the engine points at the store beside it.
+// Minimal in-memory stub level providing `std.u8`, `std.copy`, `std.return`, `std.block_result`, `std.halt`, `std.label`, and `void` without disk I/O.
+private enum string simulationStub = "type : type = {}\nvoid : type = {}\nblock : type = {}\nnamespace : type = {}\nalias : type = {}\ndeduced_type : type = {}\nu64 : type\n"
+	~ "compiler : namespace = {\n"
+	~ "\tlabel : type = {}\n"
+	~ "\tmark_terminator : (T: type) -> type\n"
+	~ "\treturn_t : type = (T: deduced type, v: T) -> T\n"
+	~ "\t_ : type = mark_terminator(return_t)\n"
+	~ "\treturn : return_t\n"
+	~ "\tblock_result : return_t\n"
+	~ "}\n"
+	~ "std : namespace = {\n"
+	~ "\tu8 : type = {}\n"
+	~ "\tnothing : void\n"
+	~ "\tlabel : alias = compiler.label\n"
+	~ "\tcopy : (T: type, v: T) -> T\n"
+	~ "\treturn : compiler.return_t\n"
+	~ "\tblock_result : compiler.return_t\n"
+	~ "\thalt_t : type = ()\n"
+	~ "\t_ : type = compiler.mark_terminator(halt_t)\n"
+	~ "\thalt : halt_t\n"
+	~ "\tplace_label : () -> label\n"
+	~ "}\n";
+
+// One simulation engine with attached semantics, opened in place because it holds self-pointers into `store`.
 private struct Side {
 	ecrs.context.Context store;
 	doir.query.QueryEngine engine;
 	doir.core.strings.Strings strings;
 	diagnose.Manager manager;
+	doir.semantics.Semantics semantics;
 	EntityId file;
+	EntityId stubFile;
+}
+
+private void syncLevels(ref Side side) {
+	side.semantics.evaluation.levels[0] = doir.source.rootOf(side.engine, side.file);
+	side.semantics.evaluation.levels[1] = doir.source.rootOf(side.engine, side.stubFile);
 }
 
 private void open(ref Side side) {
@@ -92,22 +122,40 @@ private void open(ref Side side) {
 	side.engine = doir.query.create(side.store);
 	side.engine.strings = &side.strings;
 	side.engine.diagnostics = &side.manager;
+	side.stubFile = doir.source.addFile(side.engine, side.strings, "stub.doir");
+	assert(side.stubFile != ecrs.registry.invalidEntity, "stub file adds");
+	assert(doir.source.commit(side.engine, side.strings, side.stubFile, simulationStub) == 0, "stub file commits cleanly");
+	immutable stubRoot = doir.source.rootOf(side.engine, side.stubFile);
+	immutable u64Entity = ecrs.context.getComponent!(doir.core.components.ast.Block)(side.store, stubRoot).related[6];
+	*ecrs.context.addComponent!(doir.core.components.ast.TypeDefinition)(side.store, u64Entity) = doir.core.components.ast.TypeDefinition(64, 64);
 	side.file = doir.source.addFile(side.engine, side.strings, "simulated.doir");
 	assert(side.file != ecrs.registry.invalidEntity, "side.file != ecrs.registry.invalidEntity");
+	// `side.file` has no root block until its first commit, so reserve slot 0 with `side.file` until `syncLevels` fills it.
+	immutable EntityId[2] levels = [side.file, stubRoot];
+	assert(doir.semantics.attach(side.semantics, side.engine, levels[]), "simulation semantics attach");
+	diagnose.Manager stubDiagnostics;
+	scope(exit) diagnose.free(stubDiagnostics);
+	assert(doir.semantics.checkFile(side.engine, stubRoot, stubDiagnostics), "stub level evaluates");
+	assert(doir.semantics.freezeLevel(side.semantics, 1), "stub level freezes");
+	side.semantics.evaluation.checkTerminators = true;
 }
 
 private void close(ref Side side) {
+	doir.semantics.free(side.semantics);
 	diagnose.free(side.manager);
 	doir.query.free(side.engine);
 	doir.core.strings.free(side.strings);
 	ecrs.context.free(side.store);
 }
 
-// Reports `side`'s syntax errors and checks afresh into its manager.
+// Reports `side`'s syntax errors and incremental semantic diagnostics afresh into its manager.
 // False if an allocation was refused, which loses some.
 private bool report(ref Side side) {
 	diagnose.clear(side.manager);
-	return doir.source.reportSyntaxErrors(side.engine, side.file, side.manager) && doir.checks.check(side.engine, side.file);
+	if (!doir.source.reportSyntaxErrors(side.engine, side.file, side.manager)) return false;
+	if (doir.source.syntaxErrorCount(side.engine, side.file) > 0) return true;
+	syncLevels(side);
+	return doir.semantics.checkFile(side.engine, doir.source.rootOf(side.engine, side.file), side.manager);
 }
 
 
@@ -207,14 +255,23 @@ private void commit(ref Run run, Edit edit) {
 // Renumbers or compacts the edited store (`E-Remap`) and updates `run.edited.file`.
 private void renumber(ref Run run) @trusted {
 	++run.outcome.renumberings;
+	// Settle stale queries before measuring entity counts or building `order`, since semantic queries can create entities (`E-Remap`).
+	syncLevels(run.edited);
+	cast(void) doir.query.revalidateStale(run.edited.engine);
 	immutable compacting = fp.algorithms.randomChance(run.random, 1, 2);
 	if (run.trace) cast(void) fp.io.print(fp.io.Console.error, compacting ? "  compacted\n" : "  renumbered\n");
 	if (compacting) {
-		// Compacting keeps the live entities in order, so the file's new id is how many live ones precede it.
-		EntityId before = 0;
-		foreach (entity; ecrs.context.entities(run.edited.store)) before += entity < run.edited.file;
+		// Compacting keeps the live entities in order, so each file's new id is how many live ones precede it.
+		EntityId beforeFile = 0, beforeStub = 0;
+		foreach (entity; ecrs.context.entities(run.edited.store)) {
+			beforeFile += entity < run.edited.file;
+			beforeStub += entity < run.edited.stubFile;
+		}
 		if (!doir.query.compact(run.edited.engine)) fail(run, "compacting failed though nothing refused it");
-		run.edited.file = before;
+		run.edited.file = beforeFile;
+		run.edited.stubFile = beforeStub;
+		fp.dynarray.free(run.edited.semantics.evaluation.layouts);
+		syncLevels(run.edited);
 		return;
 	}
 	immutable count = fp.dynarray.size(run.edited.store.indexTable);
@@ -230,6 +287,9 @@ private void renumber(ref Run run) @trusted {
 	}
 	if (!doir.query.renumber(run.edited.engine, order[0 .. count])) fail(run, "renumbering failed though nothing refused it");
 	run.edited.file = cast(EntityId) fp.algorithms.find(order[0 .. count], cast(size_t) run.edited.file);
+	run.edited.stubFile = cast(EntityId) fp.algorithms.find(order[0 .. count], cast(size_t) run.edited.stubFile);
+	fp.dynarray.free(run.edited.semantics.evaluation.layouts);
+	syncLevels(run.edited);
 }
 
 // Checks the edited engine under an allocator that refuses partway: whatever that loses, the next check, in a new revision, must report everything.
@@ -242,6 +302,7 @@ private void checkRationed(ref Run run) {
 		++run.outcome.refusedChecks;
 		if (run.trace) cast(void) fp.io.print(fp.io.Console.error, "  a check was refused\n");
 		run.edited.engine.refused = false;
+		run.edited.semantics.evaluation.refused = false;
 	}
 	// A revision reports its diagnostics once, so `compare` checks again in a new one.
 	doir.query.beginRevision(run.edited.engine);

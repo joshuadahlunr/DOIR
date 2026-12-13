@@ -96,4 +96,3 @@ bad_blk : block = {
 }
 code : std.numbers.u8 = std.if(both_ok, ok_blk, bad_blk)
 _ : void = std.os.process.exit(code)
-_ : _ = std.halt()

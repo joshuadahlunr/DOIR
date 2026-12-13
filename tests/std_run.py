@@ -1188,18 +1188,16 @@ r42 : std.u8 = std.comptime_to_runtime(c42)
 r1 : std.u8 = std.comptime_to_runtime(c1)
 ok_blk : block = {
 	_ : void = std.os.process.exit(r42)
-	_ : _ = std.block_result(r42)
 }
 bad_blk : block = {
-	_ : void = std.os.process.exit(r1)
 	z0_c : std.numbers.u32 = 0
 	z1_c : std.numbers.u32 = 1
 	z0 : std.numbers.u32 = std.comptime_to_runtime(z0_c)
 	z1 : std.numbers.u32 = std.comptime_to_runtime(z1_c)
 	_ : std.numbers.u32 = std.integer.divide(z1, z0)
-	_ : _ = std.block_result(r1)
+	_ : void = std.os.process.exit(r1)
 }
-_ : std.u8 = std.if(eq_ok, ok_blk, bad_blk)
+_ : void = std.if(eq_ok, ok_blk, bad_blk)
 _ : _ = std.halt()
 """)
 

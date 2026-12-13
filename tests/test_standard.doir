@@ -1247,7 +1247,6 @@ hosted_blk : block = {
 	_ : void = std.if(all_ok, ok_print, skip_print)
 	exit_code : std.u8 = std.numbers.truncate(final_status)
 	_ : void = std.os.process.exit(exit_code)
-	_ : _ = std.block_result(top_nothing)
 }
 freestanding_blk : block = {
 	// Trap via divide-by-zero on freestanding targets (e.g. Mizu) if any check failed.
@@ -1264,7 +1263,6 @@ freestanding_blk : block = {
 		ok_exit : std.u8 = 0
 		ok_exit_r : std.u8 = std.comptime_to_runtime(ok_exit)
 		_ : void = std.os.process.exit(ok_exit_r)
-		_ : _ = std.block_result(top_nothing)
 	}
 	_ : void = std.if(failed_fs, trap_blk, done_blk)
 	_ : _ = std.block_result(top_nothing)

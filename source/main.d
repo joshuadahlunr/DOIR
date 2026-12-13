@@ -30,7 +30,6 @@ static import bc.threadpool;
 static import diagnose;
 static import doir.bench;
 static import doir.build;
-static import doir.checks;
 static import doir.comptime;
 static import doir.core.emission;
 static import doir.core.strings;
@@ -75,15 +74,9 @@ private bool syntaxOnly(const(char)* path) {
 	return !fp.io.print(path, ": ok\n").isNull;
 }
 
-// How far `--corpus` goes: the rules `tests/doir_check.py` checks, or those and then the file's level-0 build (`--build`, roadmap.md Phase 6).
-private enum CheckDepth : ubyte {
-	tree,
-	build,
-}
-
 // Checks one file, as library or program, in its own store, printing its report as `tests/doir_check.py` does.
 // False if it fails or cannot be read.
-private bool checkFile(const(char)* path, bool program, CheckDepth depth, doir.build.Prelude prelude, doir.comptime.ComptimeHost comptimeHost) {
+private bool checkFile(const(char)* path, bool program, doir.build.Prelude prelude, doir.comptime.ComptimeHost comptimeHost) {
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
 	diagnose.Manager manager;
@@ -103,12 +96,12 @@ private bool checkFile(const(char)* path, bool program, CheckDepth depth, doir.b
 	auto text = read.get;
 	scope(exit) fp.string.free(text);
 	immutable file = doir.source.addFile(engine, strings, fp.string.slice(path));
-	if (file == ecrs.registry.invalidEntity || !ecrs.schedules.sequential(engine, doir.source.committing(strings, file, fp.string.slice(text)), doir.checks.Checking(file, program ? doir.checks.CheckKind.program : doir.checks.CheckKind.library))) {
+	if (file == ecrs.registry.invalidEntity || !ecrs.schedules.sequential(engine, doir.source.committing(strings, file, fp.string.slice(text)))) {
 		cast(void) fp.io.print(path, ": FAIL\n  out of memory checking the file\n"); // failing either way
 		return false;
 	}
 	immutable count = fp.dynarray.size(manager.diagnostics);
-	if (count == 0 && depth == CheckDepth.build) return checkBuild(engine, strings, file, path, program ? doir.build.Role.program : roleOf(fp.string.slice(path), fp.string.slice(text)), prelude, comptimeHost);
+	if (count == 0) return checkBuild(engine, strings, file, path, program ? doir.build.Role.program : roleOf(fp.string.slice(path), fp.string.slice(text)), prelude, comptimeHost);
 	bool printed = !fp.io.print(path, count ? ": FAIL\n" : ": ok\n").isNull;
 	foreach (ref diagnostic; fp.dynarray.slice(manager.diagnostics)) {
 		auto hint = fp.dynarray.size(diagnostic.annotations) ? fp.string.slice(diagnostic.annotations[0].message) : fp.string.slice(diagnostic.note);
@@ -146,6 +139,7 @@ private bool checkBuild(ref doir.query.QueryEngine engine, ref doir.core.strings
 		return false;
 	}
 	build.comptime.host = comptimeHost;
+	build.semantics.evaluation.requireEntryTerminator = role == doir.build.Role.program;
 	final switch (doir.build.evaluate(build)) {
 		case doir.build.Outcome.built: return !fp.io.print(path, ": ok\n").isNull;
 		case doir.build.Outcome.pending:
@@ -165,14 +159,12 @@ private bool checkBuild(ref doir.query.QueryEngine engine, ref doir.core.strings
 	return false;
 }
 
-// `--corpus`: checks each file, a program after `-p` (L-Entry), building it too after `--build`; `--tags` lists the rules builds decide.
+// `--corpus`: checks each file, a program after `-p` (L-Entry), building it semantically; `--tags` lists the rules builds decide.
 private int checkFiles(int argc, char** argv, doir.build.Prelude prelude) {
-	CheckDepth depth = CheckDepth.tree;
 	doir.comptime.ComptimeHost comptimeHost = doir.comptime.ComptimeHost.auto_;
 	for (int i = 2; i < argc; ++i) {
 		const argument = fp.string.slice(argv[i]);
-		if (argument == "--build") depth = CheckDepth.build;
-		else if (fp.string.startsWith(argument, "--comptime-host=")) {
+		if (fp.string.startsWith(argument, "--comptime-host=")) {
 			if (!doir.comptime.parseComptimeHost(argument[16 .. $], comptimeHost)) return 1;
 		} else if (argument == "--comptime-host" && i + 1 < argc) {
 			if (!doir.comptime.parseComptimeHost(fp.string.slice(argv[++i]), comptimeHost)) return 1;
@@ -180,8 +172,7 @@ private int checkFiles(int argc, char** argv, doir.build.Prelude prelude) {
 	}
 	for (int i = 2; i < argc; ++i) {
 		if (fp.string.slice(argv[i]) != "--tags") continue;
-		if (depth == CheckDepth.build)
-			foreach (tag; doir.build.decidedTags) cast(void) fp.io.print(tag, '\n'); // best effort
+		foreach (tag; doir.build.decidedTags) cast(void) fp.io.print(tag, '\n'); // best effort
 		return 0;
 	}
 	bool program = false, passed = true;
@@ -189,7 +180,7 @@ private int checkFiles(int argc, char** argv, doir.build.Prelude prelude) {
 		const argument = fp.string.slice(argv[i]);
 		if (argument == "-g" || argument == "--comptime-host") ++i;
 		else if (argument == "-p") program = true;
-		else if (argument != "--build" && !fp.string.startsWith(argument, "--comptime-host=")) passed &= checkFile(argv[i], program, depth, prelude, comptimeHost);
+		else if (argument != "--build" && !fp.string.startsWith(argument, "--comptime-host=")) passed &= checkFile(argv[i], program, prelude, comptimeHost);
 	}
 	return passed ? 0 : 1;
 }
@@ -221,13 +212,8 @@ private bool reportUnreadable(ref diagnose.Manager manager, const(char)* path) {
 	return false;
 }
 
-private bool checkAndPrint(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const(ecrs.registry.EntityId)[] files, bool printing) {
+private bool printFiles(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const(ecrs.registry.EntityId)[] files) {
 	foreach (file; files) {
-		if (!ecrs.schedules.sequential(engine, doir.checks.Checking(file))) {
-			cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory checking\n"); // failing either way
-			return false;
-		}
-		if (!printing) continue;
 		const printed = doir.printer.print(*engine.store, strings, doir.source.rootOf(engine, file));
 		if (printed.isNull) {
 			cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory printing\n"); // failing either way
@@ -691,7 +677,7 @@ private int compile(int argc, char** argv, int first, bool printing, bool writin
 		cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory reading inputs\n"); // failing either way
 		return 1;
 	}
-	if (!checkAndPrint(engine, strings, fp.dynarray.slice(files), printing)) return 1;
+	if (printing && !printFiles(engine, strings, fp.dynarray.slice(files))) return 1;
 	if (printing || diagnose.hasErrors(manager) || fp.dynarray.size(inputs.paths) == 0) return printAll(manager);
 	if (fp.dynarray.size(files) == 1) return buildSingle(engine, strings, files[0], inputs, writing, prelude, manager);
 	auto builds = fp.pointer.allocate!(doir.build.Build*)(fp.dynarray.size(inputs.paths));
