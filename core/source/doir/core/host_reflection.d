@@ -506,9 +506,9 @@ package(doir.core) extern(C) doir.core.host.HookResult convertsImplicitlyHook(vo
 	if (secondType == ecrs.registry.invalidEntity) return doir.core.host.HookResult.failed;
 	bool converts = doir.core.types.equivalent(*evaluation, firstType, secondType);
 	if (!converts) {
-		const firstPtr = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*evaluation.store, firstType);
-		const secondPtr = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*evaluation.store, secondType);
-		if (firstPtr !is null && secondPtr !is null && firstPtr.length == 0 && secondPtr.length == 0) {
+		const firstPtr = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, firstType);
+		const secondPtr = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, secondType);
+		if (firstPtr !is null && secondPtr !is null && firstPtr.kind == doir.core.components.types.PointerKind.pointer && secondPtr.kind == doir.core.components.types.PointerKind.pointer) {
 			immutable secondFlags = doir.core.types.flagsAt(*evaluation, secondType, positionOf(*evaluation, site));
 			if ((secondFlags & doir.core.components.ast.Flags.ReadOnly) != 0)
 				converts = doir.core.types.equivalent(*evaluation, firstPtr.pointee, secondPtr.pointee);
@@ -567,7 +567,7 @@ package(doir.core) extern(C) doir.core.host.HookResult fieldPointerHook(void* ho
 	const objectTypeComp = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, given[0].entity);
 	if (objectTypeComp is null) return doir.core.host.HookResult.pending;
 	ecrs.registry.EntityId aggregate = doir.core.types.demandThrough(*evaluation, objectTypeComp.type);
-	if (const ptr = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*store, aggregate))
+	if (const ptr = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, aggregate))
 		aggregate = doir.core.types.demandThrough(*evaluation, ptr.pointee);
 	immutable offset = doir.core.types.fieldOffsetOf(*evaluation, aggregate, given[1].entity, positionOf(*evaluation, site));
 	if (offset.isNull) {

@@ -91,9 +91,9 @@ version(unittest) static import fp.testing;
 /// assert(*doir.query.query!Pure(engine, Pure.Key([entity])));
 /// assert(flagsAt(engine, entity, doir.core.positions.end).get == doir.core.components.ast.Flags.Pure);
 /// ---
-bool applyFlags(ref doir.query.QueryEngine engine, ecrs.registry.EntityId entity, doir.core.positions.Position at, uint flags) {
+bool applyFlags(ref doir.query.QueryEngine engine, ecrs.registry.EntityId entity, doir.core.positions.Position at, ulong flags) {
 	assert(at != doir.core.positions.end, "at != doir.core.positions.end");
-	return doir.engine.logs.append!(doir.core.components.effects.FlagsLog, uint)(engine, entity, at, flags);
+	return doir.engine.logs.append!(doir.core.components.effects.FlagsLog, ulong)(engine, entity, at, flags);
 }
 
 /// Adds `member` to overload set `set` at position `at` on behalf of the running query (`TF-Overload`, `C-Order`).
@@ -211,10 +211,10 @@ bool liveOn(ref doir.query.QueryEngine engine, ecrs.registry.EntityId entity, do
 /// assert(doir.core.builders.addFlags(store, entity, doir.core.components.ast.Flags.Export));
 /// assert(flagsAt(engine, entity, doir.core.positions.end).get == doir.core.components.ast.Flags.Export);
 /// ---
-std.typecons.Nullable!uint flagsAt(ref doir.query.QueryEngine engine, ecrs.registry.EntityId entity, doir.core.positions.Position at) {
+std.typecons.Nullable!ulong flagsAt(ref doir.query.QueryEngine engine, ecrs.registry.EntityId entity, doir.core.positions.Position at) {
 	const own = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*engine.store, entity);
-	uint out_ = own is null ? 0 : own.flags;
-	if (!doir.engine.logs.fold!(doir.core.components.effects.FlagsLog, uint)(engine, entity, at, (ref const uint flags) { out_ |= flags; })) return typeof(return).init;
+	ulong out_ = own is null ? 0 : own.flags;
+	if (!doir.engine.logs.fold!(doir.core.components.effects.FlagsLog, ulong)(engine, entity, at, (ref const ulong flags) { out_ |= flags; })) return typeof(return).init;
 	return typeof(return)(out_);
 }
 
@@ -328,7 +328,7 @@ bool entitiesAt(L)(ref doir.query.QueryEngine engine, ecrs.registry.EntityId ent
 /// assert(doir.core.builders.addFlags(store, entity, doir.core.components.ast.Flags.Export));
 /// assert(flags(engine, entity) == doir.core.components.ast.Flags.Export);
 /// ---
-uint flags(ref doir.query.QueryEngine engine, ecrs.registry.EntityId entity) {
+ulong flags(ref doir.query.QueryEngine engine, ecrs.registry.EntityId entity) {
 	cast(void) doir.query.read(engine, entity); // a refusal fails the running queries, discarding this answer
 	if (auto frozen = ecrs.context.findComponent!(doir.core.components.effects.FrozenFlags)(*engine.store, entity)) return frozen.flags;
 	if (auto own = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*engine.store, entity)) return own.flags;
@@ -469,7 +469,7 @@ version(unittest) {
 	static import fp.string;
 
 	private __gshared int modifierRuns, readRuns;
-	private __gshared uint modifierFlags = doir.core.components.ast.Flags.ReadOnly;
+	private __gshared ulong modifierFlags = doir.core.components.ast.Flags.ReadOnly;
 
 	// The modifier line `std.pointers.read_only(t)` at position `at`, a comptime evaluation keyed by ⟨entity, position⟩.
 	private struct Modifier {
@@ -490,8 +490,8 @@ version(unittest) {
 			mixin ecrs.relation.Relates!"target";
 			doir.core.positions.Position at;
 		}
-		alias Value = uint;
-		static uint compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
+		alias Value = ulong;
+		static ulong compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
 			++readRuns;
 			return flagsAt(engine, key.target, key.at).get(0);
 		}
@@ -503,8 +503,8 @@ version(unittest) {
 			mixin ecrs.relation.Relates!"target";
 			doir.core.positions.Position at, later;
 		}
-		alias Value = uint;
-		static uint compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
+		alias Value = ulong;
+		static ulong compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
 			assert(applyFlags(engine, key.target, key.at, doir.core.components.ast.Flags.Pure), "applyFlags(engine, key.target, key.at, doir.core.componen...");
 			return *doir.query.query!ReadFlags(engine, ReadFlags.Key([key.target], key.later));
 		}

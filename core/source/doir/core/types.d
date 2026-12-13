@@ -149,7 +149,7 @@ Shape shapeOf(ref const ecrs.context.Context store, ecrs.registry.EntityId typeE
 	if (!ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(store, typeEntity)) return Shape.none;
 	// A call's arguments are `FunctionInputs` too, and a folded bootstrap call is a type with arguments.
 	if (ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(store, typeEntity) && !ecrs.context.hasComponent!(doir.core.components.ast.Call)(store, typeEntity)) return Shape.function_;
-	if (ecrs.context.hasComponent!(doir.core.components.types.Pointer)(store, typeEntity)) return Shape.pointer;
+	if (ecrs.context.hasComponent!(doir.core.components.types.PointerInformation)(store, typeEntity)) return Shape.pointer;
 	if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(store, typeEntity)) return Shape.aggregate;
 	return Shape.base;
 }
@@ -173,13 +173,13 @@ Shape shapeOf(ref const ecrs.context.Context store, ecrs.registry.EntityId typeE
 /// scope(exit) doir.core.evaluation.free(evaluation);
 /// assert(flagsAt(evaluation, ecrs.context.addEntity(store), doir.core.positions.end) == 0);
 /// ---
-uint flagsAt(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, doir.core.positions.Position at) {
+ulong flagsAt(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, doir.core.positions.Position at) {
 	if (const frozen = ecrs.context.findComponent!(doir.core.components.effects.FrozenFlags)(*evaluation.store, entity))
 		return frozen.flags;
 	const parsed = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*evaluation.store, entity);
-	uint flags = parsed is null ? 0 : parsed.flags;
+	ulong flags = parsed is null ? 0 : parsed.flags;
 	if (evaluation.positions !is null) {
-		doir.core.logs.fold!(doir.core.components.effects.FlagsLog, uint)(*evaluation.store, *evaluation.positions, entity, at, (ref const uint added) { flags |= added; });
+		doir.core.logs.fold!(doir.core.components.effects.FlagsLog, ulong)(*evaluation.store, *evaluation.positions, entity, at, (ref const ulong added) { flags |= added; });
 		return flags;
 	}
 	// With no order keys only a read at `end`, which sees every effect, can be answered.
@@ -366,17 +366,22 @@ std.typecons.Nullable!Layout layoutOf(ref doir.core.evaluation.Evaluation evalua
 			auto definition = ecrs.context.getComponent!(doir.core.components.ast.TypeDefinition)(*store, typeEntity);
 			return typeof(return)(Layout(definition.size, definition.alignment));
 		case Shape.pointer:
-			auto pointer = ecrs.context.getComponent!(doir.core.components.types.Pointer)(*store, typeEntity);
-			if (pointer.length == 0) {
+			auto pointer = ecrs.context.getComponent!(doir.core.components.types.PointerInformation)(*store, typeEntity);
+			if (pointer.kind == doir.core.components.types.PointerKind.pointer || pointer.kind == doir.core.components.types.PointerKind.functionPointer) {
 				immutable bits = evaluation.targetPointerBits != 0 ? evaluation.targetPointerBits : size_t.sizeof * 8;
 				return typeof(return)(Layout(bits, bits));
 			}
 			auto pointee = layoutOf(evaluation, pointer.pointee, at);
 			if (!pointee.isNull) {
-				immutable elemStride = stride(pointee.get);
-				immutable elemAlign = storedAlignment(pointee.get);
-				if (pointer.length == 0 || elemStride <= ulong.max / pointer.length)
-					return typeof(return)(Layout(elemStride * pointer.length, elemAlign));
+				if (pointer.kind == doir.core.components.types.PointerKind.vector) {
+					if (pointer.elementCount == 0 || pointee.get.size <= ulong.max / pointer.elementCount)
+						return typeof(return)(vectorLayout(pointee.get, pointer.elementCount));
+				} else {
+					immutable elemStride = stride(pointee.get);
+					immutable elemAlign = storedAlignment(pointee.get);
+					if (pointer.elementCount == 0 || elemStride <= ulong.max / pointer.elementCount)
+						return typeof(return)(Layout(elemStride * pointer.elementCount, elemAlign));
+				}
 			}
 			auto definition = ecrs.context.getComponent!(doir.core.components.ast.TypeDefinition)(*store, typeEntity);
 			return typeof(return)(Layout(definition.size, definition.alignment));
@@ -566,8 +571,9 @@ private bool compare(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 	final switch (shape) {
 		case Shape.none, Shape.base: assert(false, "compared a shape already decided");
 		case Shape.pointer:
-			auto pointeeType = ecrs.context.getComponent!(doir.core.components.types.Pointer)(*store, firstType), q = ecrs.context.getComponent!(doir.core.components.types.Pointer)(*store, secondType);
-			return pointeeType.length == q.length && compare(evaluation, pointeeType.pointee, q.pointee, assumed);
+			auto firstInfo = ecrs.context.getComponent!(doir.core.components.types.PointerInformation)(*store, firstType);
+			auto secondInfo = ecrs.context.getComponent!(doir.core.components.types.PointerInformation)(*store, secondType);
+			return firstInfo.kind == secondInfo.kind && firstInfo.elementCount == secondInfo.elementCount && compare(evaluation, firstInfo.pointee, secondInfo.pointee, assumed);
 		case Shape.aggregate:
 			enum layoutFlags = doir.core.components.ast.Flags.Packed | doir.core.components.ast.Flags.Union;
 			if ((flagsAt(evaluation, firstType, doir.core.positions.end) & layoutFlags) != (flagsAt(evaluation, secondType, doir.core.positions.end) & layoutFlags)) return false;
@@ -688,17 +694,41 @@ bool rememberFormerResult(ref ecrs.context.Context store, ecrs.registry.EntityId
 	return false;
 }
 
-/// The type `former` builds from `pointee` (`M-Ctor`): a pointer for `length` 0, an array of `length` elements otherwise, with discriminator `unique` and the layout `layout`, made once per pointee and length (`TF-Memo`) and belonging to `site`'s level (`MadeFor`).
+/// Computes the bit layout of a fixed-width SIMD vector of `laneCount` elements with element layout `element` (`SIMD-Vector`): `size = laneCount * element.size`, `alignment = max(element.alignment, min(nextPow2(size), 128))`.
+///
+/// Params:
+///   element = Scalar element bit layout.
+///   laneCount = Number of lanes.
+///
+/// Returns: Vector bit layout (`vec3<f32>` yields size 96, alignment 128, stride 128).
+///
+/// Examples:
+/// ---
+/// immutable layout = vectorLayout(Layout(32, 32), 3);
+/// assert(layout.size == 96);
+/// assert(layout.alignment == 128);
+/// assert(stride(layout) == 128);
+/// ---
+Layout vectorLayout(Layout element, ulong laneCount) {
+	immutable totalBits = element.size * laneCount;
+	ulong power = 8;
+	while (power < totalBits && power < 128) power <<= 1;
+	immutable alignment = power > element.alignment ? power : element.alignment;
+	return Layout(totalBits, alignment);
+}
+
+/// The type `former` builds from `pointee` (`M-Ctor`, `SIMD-Vector`): a pointer, array, function pointer, or SIMD vector with discriminator `unique` and layout `layout`, made once per `(pointee, kind, length)` (`TF-Memo`) and belonging to `site`'s level (`MadeFor`).
 /// Returns invalid on a refused allocation, which sets `evaluation.refused`.
 ///
 /// Params:
 ///   evaluation = The evaluation state.
 ///   former = The type-former entity id.
 ///   site = The call site entity id.
-///   pointee = The pointee type entity id.
-///   length = The array length, or 0 for a pointer.
+///   pointee = The pointee or element type entity id.
+///   length = The element or lane count, or 0 for a pointer or function pointer.
 ///   unique = The type discriminator.
 ///   layout = The bit layout.
+///   kind = Container or indirection kind (`PointerKind`).
 ///
 /// Returns: The computed result.
 /// Examples:
@@ -715,27 +745,37 @@ bool rememberFormerResult(ref ecrs.context.Context store, ecrs.registry.EntityId
 /// assert(pointeeType != ecrs.registry.invalidEntity);
 /// assert(constructed(evaluation, former, site, u8, 0, doir.core.components.ast.ReservedUnique.structural, Layout(64, 64)) == pointeeType);
 /// ---
-ecrs.registry.EntityId constructed(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId former, ecrs.registry.EntityId site, ecrs.registry.EntityId pointee, ulong length, size_t unique, Layout layout) {
+ecrs.registry.EntityId constructed(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId former, ecrs.registry.EntityId site, ecrs.registry.EntityId pointee, ulong length, size_t unique, Layout layout, doir.core.components.types.PointerKind kind = doir.core.components.types.PointerKind.pointer) {
 	auto store = evaluation.store;
-	// Keyed by the pointee alone, since a length is no entity a renumbering may rewrite; an array matches by its own length.
+	if (kind == doir.core.components.types.PointerKind.pointer) {
+		if (unique == doir.core.components.ast.ReservedUnique.functionPointer) kind = doir.core.components.types.PointerKind.functionPointer;
+		else if (length > 0) kind = doir.core.components.types.PointerKind.array;
+	}
+	// Keyed by the pointee alone, since kind and count are not entity ids a renumbering may rewrite.
 	if (auto results = ecrs.context.findComponent!FormerResults(*store, former))
 		foreach (ref entry; fp.dynarray.slice(results.entries)) {
 			auto held = fp.dynarray.slice(entry.related);
-			if (held.length == 2 && held[1] == pointee && ecrs.context.getComponent!(doir.core.components.types.Pointer)(*store, held[0]).length == length) return held[0];
+			if (held.length != 2 || held[1] != pointee) continue;
+			const info = ecrs.context.getComponent!(doir.core.components.types.PointerInformation)(*store, held[0]);
+			if (info.kind == kind && info.elementCount == length) return held[0];
 		}
 	assert(layout.size <= size_t.max, "a constructed type beyond the host's words");
 	assert(layout.alignment <= size_t.max, "a constructed type beyond the host's words");
 
 	immutable made = doir.core.evaluation.createEntity(evaluation, site);
 	FormerResult entry;
-	immutable built = made != ecrs.registry.invalidEntity
+	bool built = made != ecrs.registry.invalidEntity
 		&& ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(*store, made, doir.core.components.ast.TypeDefinition(cast(size_t) layout.size, cast(size_t) layout.alignment, unique))
-		&& ecrs.context.setComponent!(doir.core.components.types.Pointer)(*store, made, doir.core.components.types.Pointer([pointee], length))
+		&& ecrs.context.setComponent!(doir.core.components.types.PointerInformation)(*store, made, doir.core.components.types.PointerInformation([pointee], length, kind))
 		&& ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, made, doir.core.components.semantics.MadeFor([site]))
 		&& doir.core.evaluation.wrote!(doir.core.components.ast.TypeDefinition)(evaluation, made)
-		&& doir.core.evaluation.wrote!(doir.core.components.types.Pointer)(evaluation, made)
+		&& doir.core.evaluation.wrote!(doir.core.components.types.PointerInformation)(evaluation, made)
 		&& doir.core.evaluation.wrote!(doir.core.components.semantics.MadeFor)(evaluation, made)
 		&& fp.dynarray.pushBack(entry.related, made) && fp.dynarray.pushBack(entry.related, pointee);
+	if (built && kind == doir.core.components.types.PointerKind.vector) {
+		built = ecrs.context.setComponent!(doir.core.components.ast.Flags)(*store, made, doir.core.components.ast.Flags(doir.core.components.ast.Flags.Vector))
+			&& doir.core.evaluation.wrote!(doir.core.components.ast.Flags)(evaluation, made);
+	}
 	auto results = built ? ecrs.context.ensureComponent!FormerResults(*store, former) : null;
 	if (results !is null && fp.dynarray.pushBack(results.entries, entry) && doir.core.evaluation.wrote!FormerResults(evaluation, former)) return made;
 	entry.finalize();
@@ -862,8 +902,8 @@ version(unittest) {
 	demand(fieldEntity.evaluation, ecrs.context.getComponent!(doir.core.components.ast.Block)(fieldEntity.store, chain).related[1]);
 	assert(shapeOf(fieldEntity.store, secondEntry(fieldEntity, list)) == Shape.pointer, "shapeOf(f.store, secondEntry(f, list)) == Shape.pointer");
 
-	ecrs.context.getForWriting!(doir.core.components.types.Pointer)(fieldEntity.store, secondEntry(fieldEntity, list)).pointee = list;
-	ecrs.context.getForWriting!(doir.core.components.types.Pointer)(fieldEntity.store, secondEntry(fieldEntity, chain)).pointee = chain;
+	ecrs.context.getForWriting!(doir.core.components.types.PointerInformation)(fieldEntity.store, secondEntry(fieldEntity, list)).pointee = list;
+	ecrs.context.getForWriting!(doir.core.components.types.PointerInformation)(fieldEntity.store, secondEntry(fieldEntity, chain)).pointee = chain;
 	assert(equivalent(fieldEntity.evaluation, list, chain), "equivalent(f.evaluation, list, chain)");
 
 }
@@ -949,4 +989,25 @@ version(unittest) {
 		assert(fp.dynarray.size(fieldEntity.evaluation.diagnostics) == 0, "fp.dynarray.size(f.evaluation.diagnostics) == 0");
 
 	}
+}
+
+@system unittest { // PointerInformation distinguishes pointer, zero-length array, function_pointer, and vector (SIMD-Vector)
+	Fixture fixture;
+	setUp(fixture, "f32 : type = compiler.float_base_type(%32, %32)\n%32 : u = 32\n");
+	scope(exit) tearDown(fixture);
+	immutable scalar = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.root).related[0];
+	immutable former = ecrs.context.addEntity(fixture.store);
+	immutable ptr = constructed(fixture.evaluation, former, fixture.root, scalar, 0, doir.core.components.ast.ReservedUnique.structural, Layout(64, 64), doir.core.components.types.PointerKind.pointer);
+	immutable zeroArr = constructed(fixture.evaluation, former, fixture.root, scalar, 0, doir.core.components.ast.ReservedUnique.structural, Layout(0, 32), doir.core.components.types.PointerKind.array);
+	immutable arr4 = constructed(fixture.evaluation, former, fixture.root, scalar, 4, doir.core.components.ast.ReservedUnique.structural, Layout(128, 32), doir.core.components.types.PointerKind.array);
+	immutable vec3 = constructed(fixture.evaluation, former, fixture.root, scalar, 3, doir.core.components.ast.ReservedUnique.structural, vectorLayout(Layout(32, 32), 3), doir.core.components.types.PointerKind.vector);
+	immutable vec4 = constructed(fixture.evaluation, former, fixture.root, scalar, 4, doir.core.components.ast.ReservedUnique.structural, vectorLayout(Layout(32, 32), 4), doir.core.components.types.PointerKind.vector);
+	assert(ptr != zeroArr, "pointer and zero-length array are distinct");
+	assert(!equivalent(fixture.evaluation, ptr, zeroArr), "pointer is not equivalent to array(T, 0)");
+	assert(!equivalent(fixture.evaluation, arr4, vec4), "array(f32, 4) is not equivalent to vector(f32, 4)");
+	assert((flagsAt(fixture.evaluation, vec3, doir.core.positions.end) & doir.core.components.ast.Flags.Vector) != 0, "vector carries Flags.Vector");
+	const v3Layout = layoutOf(fixture.evaluation, vec3);
+	assert(!v3Layout.isNull, "vec3<f32> layout succeeds");
+	assert(v3Layout.get == Layout(96, 128), "vec3<f32> has size 96 bits and align 128 bits");
+	assert(stride(v3Layout.get) == 128, "vec3<f32> has stride 128 bits");
 }

@@ -170,8 +170,8 @@ Typed typeLiteral(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.
 			fit = shape == doir.core.types.Shape.base && float_;
 			break;
 		case doir.core.components.ast.ConstantVal.Kind.bytes:
-			auto pointer = shape == doir.core.types.Shape.pointer ? ecrs.context.findComponent!(doir.core.components.types.Pointer)(*store, type) : null;
-			immutable isBytePointer = pointer !is null && pointer.length == 0;
+			auto pointer = shape == doir.core.types.Shape.pointer ? ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, type) : null;
+			immutable isBytePointer = pointer !is null && pointer.kind == doir.core.components.types.PointerKind.pointer;
 			auto pointee = isBytePointer ? doir.core.types.layoutOf(evaluation, pointer.pointee) : typeof(layout).init;
 			fit = !pointee.isNull && pointee.get.size == 8;
 			break;
@@ -384,8 +384,8 @@ private bool isLoadLibrary(ref doir.core.evaluation.Evaluation evaluation, ecrs.
 
 private bool isBytePointerType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type) {
 	auto store = evaluation.store;
-	const pointer = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*store, type);
-	if (pointer is null || pointer.length != 0) return false;
+	const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, type);
+	if (pointer is null || pointer.kind != doir.core.components.types.PointerKind.pointer) return false;
 	immutable pointee = doir.core.types.demandThrough(evaluation, pointer.pointee);
 	if (doir.core.types.shapeOf(*store, pointee) != doir.core.types.Shape.base) return false;
 	const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*store, pointee);
@@ -439,17 +439,18 @@ private ecrs.registry.EntityId calleeOf(ref doir.core.evaluation.Evaluation eval
 	return call is null ? ecrs.registry.invalidEntity : through(*store, call.callee);
 }
 
-// Pointee of a pointer, array, or function pointer built by `constructor` (M-Ctor); invalid for distinct copies (M-Distinct).
+// Pointee of a pointer, array, function pointer, or vector built by `constructor` (`M-Ctor`, `SIMD-Vector`); invalid for distinct copies (`M-Distinct`).
 private ecrs.registry.EntityId builtFrom(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type, const(char)[] constructor) {
 	auto store = evaluation.store;
-	auto pointer = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*store, type);
+	auto pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, type);
 	const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*store, type);
 	if (pointer is null || definition is null) return ecrs.registry.invalidEntity;
 	immutable functionPointer = definition.unique == doir.core.components.ast.ReservedUnique.functionPointer;
 	immutable structural = definition.unique == doir.core.components.ast.ReservedUnique.structural;
-	if (constructor == "pointer" && structural && pointer.length == 0) return pointer.pointee;
-	if (constructor == "array" && structural && pointer.length != 0) return pointer.pointee;
-	if (constructor == "function_pointer" && functionPointer) return pointer.pointee;
+	if (constructor == "pointer" && structural && pointer.kind == doir.core.components.types.PointerKind.pointer) return pointer.pointee;
+	if (constructor == "array" && structural && pointer.kind == doir.core.components.types.PointerKind.array) return pointer.pointee;
+	if (constructor == "function_pointer" && functionPointer && pointer.kind == doir.core.components.types.PointerKind.functionPointer) return pointer.pointee;
+	if (constructor == "vector" && structural && pointer.kind == doir.core.components.types.PointerKind.vector) return pointer.pointee;
 	return ecrs.registry.invalidEntity;
 }
 

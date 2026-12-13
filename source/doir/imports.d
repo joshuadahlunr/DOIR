@@ -192,8 +192,8 @@ version(unittest) {
 		struct Key {
 			mixin ecrs.relation.Relates!("block", "level");
 		}
-		alias Value = uint;
-		static uint compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
+		alias Value = ulong;
+		static ulong compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
 			++readerRuns;
 			immutable target = findImported(engine, key.block, key.level, doir.core.strings.intern(strings, "t"));
 			return target == ecrs.registry.invalidEntity ? 0 : doir.effects.flags(engine, target);

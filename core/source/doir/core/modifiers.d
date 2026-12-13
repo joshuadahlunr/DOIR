@@ -43,7 +43,7 @@ version(unittest) static import fp.testing;
 @nogc nothrow:
 
 /// The pairs of flags no entity may carry both of (`M-Flag`).
-static immutable uint[2][2] contradictions = [
+static immutable ulong[2][2] contradictions = [
 	[doir.core.components.ast.Flags.AlwaysComptime, doir.core.components.ast.Flags.NeverComptime],
 	[doir.core.components.ast.Flags.Inline, doir.core.components.ast.Flags.NeverInline],
 ];
@@ -54,10 +54,11 @@ enum contradictionHint = "remove one of the two modifiers; no type is both Alway
 /// How to fix a modifier of a lower level's type (`M-Freeze`).
 enum frozenHint = "make a variant of the type with std.types.distinct_copy, and modify that; a lower level's types are frozen before this level runs";
 
-/// The flags of the flag modifiers, as `apply` takes them (`M-Flag`).
-enum uint modifierFlags = doir.core.components.ast.Flags.AlwaysComptime | doir.core.components.ast.Flags.NeverComptime
+/// The flags of the flag modifiers, as `apply` takes them (`M-Flag`, `WF-Term`).
+enum ulong modifierFlags = doir.core.components.ast.Flags.AlwaysComptime | doir.core.components.ast.Flags.NeverComptime
 	| doir.core.components.ast.Flags.Union | doir.core.components.ast.Flags.Packed | doir.core.components.ast.Flags.ReadOnly
-	| doir.core.components.ast.Flags.Inline | doir.core.components.ast.Flags.NeverInline | doir.core.components.ast.Flags.Flatten;
+	| doir.core.components.ast.Flags.Inline | doir.core.components.ast.Flags.NeverInline | doir.core.components.ast.Flags.Flatten
+	| doir.core.components.ast.Flags.Terminator;
 
 
 // --- levels ------------------------------------------------------------------
@@ -103,8 +104,8 @@ private bool describe(ref const doir.core.evaluation.Evaluation evaluation, ecrs
 }
 
 // Reports at `c` that its modifier of `target` would give it both flags of `pair`, annotating where the other was applied.
-private void reportContradiction(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId caseItem, ecrs.registry.EntityId target, uint flag, uint existing) {
-	uint other = 0;
+private void reportContradiction(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId caseItem, ecrs.registry.EntityId target, ulong flag, ulong existing) {
+	ulong other = 0;
 	foreach (pair; contradictions) {
 		immutable candidate = pair[0] == flag ? pair[1] : pair[1] == flag ? pair[0] : 0;
 		if (candidate != 0 && (existing & candidate) != 0) {
@@ -163,7 +164,7 @@ private void reportFrozen(ref doir.core.evaluation.Evaluation evaluation, ecrs.r
 /// assert(apply(evaluation, caseItem, targetType, doir.core.components.ast.Flags.AlwaysComptime));
 /// assert(!apply(evaluation, d, targetType, doir.core.components.ast.Flags.NeverComptime));
 /// ---
-bool apply(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId caseItem, ecrs.registry.EntityId target, uint flag) {
+bool apply(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId caseItem, ecrs.registry.EntityId target, ulong flag) {
 	assert(flag != 0, "applying a flag no modifier has (M-Flag)");
 	assert((flag & ~modifierFlags) == 0, "applying a flag no modifier has (M-Flag)");
 	assert((flag & (flag - 1)) == 0, "applying a flag no modifier has (M-Flag)");
@@ -197,8 +198,8 @@ bool apply(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityI
 	// A caller that owns what the core writes owns each entry too, so a re-run strips only its own (M-Flag).
 	immutable owner = evaluation.logOwner == ecrs.registry.invalidEntity ? caseItem : evaluation.logOwner;
 	auto log = ecrs.context.ensureComponent!(doir.core.components.effects.FlagsLog)(*store, target);
-	if (log !is null && (evaluation.positions is null ? fp.dynarray.pushBack(log.entries, doir.core.logs.Entry!uint([owner], at, flag))
-		: doir.core.logs.insertInOrder(*evaluation.positions, log.entries, doir.core.logs.Entry!uint([owner], at, flag)))
+	if (log !is null && (evaluation.positions is null ? fp.dynarray.pushBack(log.entries, doir.core.logs.Entry!ulong([owner], at, flag))
+		: doir.core.logs.insertInOrder(*evaluation.positions, log.entries, doir.core.logs.Entry!ulong([owner], at, flag)))
 		&& doir.core.evaluation.wroteWith(evaluation, target, ecrs.registry.componentId!(doir.core.components.effects.FlagsLog)(), &doir.core.logs.removeOwnerEntries!(doir.core.components.effects.FlagsLog), &doir.core.logs.ownerHash!(doir.core.components.effects.FlagsLog))) {
 		if (ecrs.context.setComponent!(doir.core.components.ast.Alias)(*store, caseItem, doir.core.components.ast.Alias([target])) && doir.core.evaluation.wrote!(doir.core.components.ast.Alias)(evaluation, caseItem)) {
 			if (target < fp.dynarray.size(evaluation.layouts)) evaluation.layouts[target].valid = false;

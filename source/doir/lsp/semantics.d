@@ -61,7 +61,7 @@ void free(ref Workspace workspace) {
 }
 
 /// The modifiers `std.types` sets on a type that hover names, each flag with the `std.types` function that sets it.
-static immutable uint[7] modifierFlags = [doir.core.components.ast.Flags.AlwaysComptime, doir.core.components.ast.Flags.NeverComptime, doir.core.components.ast.Flags.Inline, doir.core.components.ast.Flags.NeverInline, doir.core.components.ast.Flags.Pure, doir.core.components.ast.Flags.Tail, doir.core.components.ast.Flags.Packed];
+static immutable ulong[7] modifierFlags = [doir.core.components.ast.Flags.AlwaysComptime, doir.core.components.ast.Flags.NeverComptime, doir.core.components.ast.Flags.Inline, doir.core.components.ast.Flags.NeverInline, doir.core.components.ast.Flags.Pure, doir.core.components.ast.Flags.Tail, doir.core.components.ast.Flags.Packed];
 
 /// The names of `modifierFlags`, in the same order.
 static immutable string[7] modifierNamesOf = ["always_comptime", "never_comptime", "always_inline", "never_inline", "pure", "tail", "packed"];
@@ -83,7 +83,7 @@ static immutable string[7] modifierNamesOf = ["always_comptime", "never_comptime
 /// assert(appendModifiers(doir.core.components.ast.Flags.NeverComptime | doir.core.components.ast.Flags.Pure, names));
 /// assert(fp.string.slice(names) == "never_comptime, pure");
 /// ---
-bool appendModifiers(uint flags, ref fp.string.String out_) {
+bool appendModifiers(ulong flags, ref fp.string.String out_) {
 	bool first = true;
 	foreach (i, flag; modifierFlags) {
 		if ((flags & flag) == 0) continue;

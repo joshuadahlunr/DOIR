@@ -22,6 +22,7 @@ static import diagnose;
 static import doir.core.components.ast;
 static import doir.core.components.semantics;
 static import doir.core.components.source;
+static import doir.core.components.types;
 static import doir.core.diagnostics;
 static import doir.core.host;
 static import doir.core.limits;
@@ -266,7 +267,7 @@ struct Evaluation {
 	bool disableLoweringProvenance = false; /// When true (`compiler.disable_lowering_provenance()`), lowering skips `LoweredFrom` components and releases detached lowered IR after encoding.
 	fp.dynarray.DynamicArray!NamedAttributeId namedAttributeIds; /// Unique ids assigned by `std.attributes.id_of_name`; owned.
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) inlinedCalls; /// Stack of call entities currently being inlined (`meta.call_being_inlined`); owned.
-	ulong nextAttributeId = 2; /// Next free auto-assigned attribute id (1 is reserved for `std.meta.source_location.location`).
+	ulong nextAttributeId = doir.core.components.types.firstUserAttributeId; /// Next free auto-assigned user attribute id (`1..63` reserved for pinned core attributes, `AT-Core`).
 	doir.core.std.memory.ComptimeMemory comptimeMemory; /// Checked comptime memory shared across folding and comptime host execution; owned.
 	doir.core.std.memory.ComptimeMemory* activeComptimeMemory = null; /// Borrowed override when a comptime runner supplies a scoped `ComptimeMemory`, or null to use `comptimeMemory`.
 	bool loweringRuntime = false; /// True while lowering runtime code, so `std.is_comptime_evaluation` returns false (`C-Stage`).
@@ -282,6 +283,7 @@ struct Evaluation {
 	ecrs.registry.EntityId sensitivitySite = ecrs.registry.invalidEntity; /// First entity where a target-specific comptime read was observed, for `--strict-portable` diagnostics.
 	ulong targetFingerprint = 0; /// Deterministic 64-bit hash of the active target's machine/OS/defines configuration.
 	ulong targetPointerBits = size_t.sizeof * 8; /// Active target pointer width in bits (`H-Target`: 32 for 32-bit targets, 64 for 64-bit targets).
+	uint activeTarget = 0; /// Zero-based active target index for target-keyed core ECRS components (`T-Split`).
 	ReadFileHook readFileHook = null; /// Optional stateful file reader invoked before `readFile` (e.g. LSP open-document shadowing).
 	void* readFileContext = null; /// Borrowed context passed to `readFileHook`, or null.
 	ExternalSymbolHook externalHook = null; /// Optional predicate recognizing embedder-supplied external host functions (`I-Extern`, `L-Embed`).

@@ -41,8 +41,8 @@ static import std.typecons;
 /// Binary module container magic header (`"DOIM"`).
 immutable char[4] moduleMagic = "DOIM";
 
-/// Current `.bin.doir` binary format version (non-palindromic native-endian check).
-enum uint moduleFormatVersion = 1;
+/// Current `.bin.doir` binary format version (v2: `PointerInformation`, 64-bit `Flags`, pinned core components, and `ComptimeKind.vector`).
+enum uint moduleFormatVersion = 2;
 
 /// Bit flags stored in `ModuleHeader.flags`.
 enum ModuleFlag : uint {
@@ -658,6 +658,28 @@ private bool collectTier1Entities(ref WriterState state) {
 	return true;
 }
 
+private bool enqueueTier1SemanticReferences(ref WriterState state, ecrs.registry.EntityId entity) {
+	auto store = state.evaluation.store;
+	if (const overloads = ecrs.context.findComponent!(doir.core.components.effects.Overloads)(*store, entity))
+		foreach (member; fp.dynarray.slice(overloads.related))
+			if (!enqueueTier1(state, member)) return false;
+	if (const attrs = ecrs.context.findComponent!(doir.core.components.effects.AttributesLog)(*store, entity))
+		foreach (entry; fp.dynarray.slice(attrs.entries))
+			if (!enqueueTier1(state, entry.effect.related[0]) || !enqueueTier1(state, entry.effect.related[1])) return false;
+	if (const comptime = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, entity))
+		if (comptime.kind == doir.core.components.semantics.ComptimeKind.entity
+			|| comptime.kind == doir.core.components.semantics.ComptimeKind.staticPointer
+			|| comptime.kind == doir.core.components.semantics.ComptimeKind.vector)
+			if (!enqueueTier1(state, comptime.entity)) return false;
+	if (const agg = ecrs.context.findComponent!(doir.core.components.semantics.ComptimeAggregate)(*store, entity))
+		foreach (item; fp.dynarray.slice(agg.items))
+			if (item.entity != ecrs.registry.invalidEntity && !enqueueTier1(state, item.entity)) return false;
+	if (const pack = ecrs.context.findComponent!(doir.core.components.semantics.PackValue)(*store, entity))
+		foreach (item; fp.dynarray.slice(pack.items))
+			if (!enqueueTier1(state, item.source) || !enqueueTier1(state, item.value.entity)) return false;
+	return true;
+}
+
 private bool enqueueTier1References(ref WriterState state, ecrs.registry.EntityId entity) {
 	auto store = state.evaluation.store;
 	if (const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, entity))
@@ -675,26 +697,15 @@ private bool enqueueTier1References(ref WriterState state, ecrs.registry.EntityI
 			if (!enqueueTier1(state, item)) return false;
 	if (const returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*store, entity))
 		if (!enqueueTier1(state, returned.type)) return false;
-	if (const ptr = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*store, entity))
+	if (const ptr = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, entity))
 		if (!enqueueTier1(state, ptr.pointee)) return false;
+	if (const personality = ecrs.context.findComponent!(doir.core.components.types.ExceptionPersonality)(*store, entity))
+		if (!enqueueTier1(state, personality.personalityFunction)) return false;
 	if (const imp = ecrs.context.findComponent!(doir.core.components.types.ImportedFrom)(*store, entity))
 		if (!enqueueTier1(state, imp.library)) return false;
 	if (const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*store, entity))
 		if (!enqueueTier1(state, slot.type)) return false;
-	if (const overloads = ecrs.context.findComponent!(doir.core.components.effects.Overloads)(*store, entity))
-		foreach (member; fp.dynarray.slice(overloads.related))
-			if (!enqueueTier1(state, member)) return false;
-	if (const attrs = ecrs.context.findComponent!(doir.core.components.effects.AttributesLog)(*store, entity))
-		foreach (entry; fp.dynarray.slice(attrs.entries))
-			if (!enqueueTier1(state, entry.effect.related[0]) || !enqueueTier1(state, entry.effect.related[1])) return false;
-	if (const comptime = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, entity))
-		if (comptime.kind == doir.core.components.semantics.ComptimeKind.entity
-			|| comptime.kind == doir.core.components.semantics.ComptimeKind.staticPointer)
-			if (!enqueueTier1(state, comptime.entity)) return false;
-	if (const pack = ecrs.context.findComponent!(doir.core.components.semantics.PackValue)(*store, entity))
-		foreach (item; fp.dynarray.slice(pack.items))
-			if (!enqueueTier1(state, item.source) || !enqueueTier1(state, item.value.entity)) return false;
-	return true;
+	return enqueueTier1SemanticReferences(state, entity);
 }
 
 private bool stageTier1Entities(ref WriterState state, ref ecrs.context.Context staging, ref doir.core.modules_codec.StagingMap map, ref doir.core.modules_codec.LocalTables tables, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) localStaged) {

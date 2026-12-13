@@ -74,14 +74,21 @@ enum ComptimeKind : ubyte {
 	float_, /// A float, its `double`'s bits in `bits`.
 	staticPointer, /// A static pointer targeting a `StaticSlot` or `SectionPointer` `entity`, with byte offset in `bits`.
 	pointer, /// A live comptime memory pointer whose host address is in `bits` and pointer type is in `entity` (`MEM-Comptime`).
+	vector, /// A fixed-width comptime SIMD vector (`SIMD-Vector`), its vector type in `entity` and raw little-endian lane bytes' `StringId` in `bits`.
+	coreAttribute, /// Zero-allocation virtual handle for a pinned Level-0 core attribute (`AT-Core`, IDs 1..21), `entity` = target, `bits` = `id | (targetIndex << 32)`.
 }
 
 /// A comptime value: what a folded declaration is (`C-Call`), and what a host hook takes and gives (`H-Services`).
 /// An entity crosses as the binding it names, never as an id in memory (`MEM-Escape`).
 struct Comptime {
 	mixin ecrs.relation.Relates!"entity";
-	ulong bits; /// An integer's bits, a float's, or a string's interned id.
+	ulong bits; /// An integer's bits, a float's, an interned `StringId`, or packed core attribute id and target index.
 	ComptimeKind kind; /// Which it is.
+}
+
+/// Ordered comptime field values of a user-defined aggregate attribute (`AT-Set`, `MEM-Escape`, `E-Remap`).
+struct ComptimeAggregate {
+	mixin ecrs.relation.RelatesEach!Comptime;
 }
 
 /// One captured argument inside a `PackValue`, pairing its source binding entity with its folded comptime value (`F-Pack`, `F-Access`).
@@ -103,6 +110,26 @@ struct PackValue {
 	static assert(ecrs.registry.hasRemapEntities!ImportProxy, "ImportProxy must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!MadeFor, "MadeFor must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!Comptime, "Comptime must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!ComptimeAggregate, "ComptimeAggregate must have remapEntities");
+	static assert(ecrs.registry.hasSerialize!ComptimeAggregate, "ComptimeAggregate must have serialize hooks");
 	static assert(ecrs.registry.hasRemapEntities!PackItem, "PackItem must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!PackValue, "PackValue must have remapEntities");
+
+	// ComptimeAggregate remaps entity-typed fields on store compaction (E-Remap, MEM-Escape).
+	static import ecrs.context;
+	static import fp.dynarray;
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	immutable spare = ecrs.context.addEntity(store);
+	immutable target = ecrs.context.addEntity(store);
+	immutable holder = ecrs.context.addEntity(store);
+	auto agg = ecrs.context.addComponent!ComptimeAggregate(store, holder);
+	assert(agg !is null, "adds ComptimeAggregate");
+	assert(fp.dynarray.pushBack(agg.items, Comptime([target], 0, ComptimeKind.entity)), "pushes entity field");
+	assert(fp.dynarray.pushBack(agg.items, Comptime([ecrs.registry.invalidEntity], 42, ComptimeKind.integer)), "pushes scalar field");
+	assert(ecrs.context.removeEntity(store, spare), "removes spare entity");
+	assert(ecrs.context.compact(store), "compacts store with ComptimeAggregate");
+	const remapped = ecrs.context.getComponent!ComptimeAggregate(store, cast(ecrs.registry.EntityId) (holder - 1));
+	assert(remapped.items[0].entity == target - 1, "ComptimeAggregate remaps entity field");
+	assert(remapped.items[1].bits == 42, "ComptimeAggregate preserves scalar field");
 }

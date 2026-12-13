@@ -259,6 +259,30 @@ private bool isFunctionTypeEntity(ref const ecrs.context.Context store, ecrs.reg
 		&& !ecrs.context.hasComponent!(doir.core.components.ast.LookupCall)(store, entity);
 }
 
+// bounded: `maxPrintDepth`, guarded by caller `appendResolvedEntity`
+private bool appendPointerInformation(ref Printer printer, ref const doir.core.components.types.PointerInformation pointer) {
+	final switch (pointer.kind) {
+		case doir.core.components.types.PointerKind.pointer:
+			if (!tokens(printer, "std.types.pointer")) return false;
+			printer.attached = true;
+			return tokens(printer, "(") && appendResolvedEntity(printer, pointer.pointee) && tokens(printer, ")");
+		case doir.core.components.types.PointerKind.functionPointer:
+			if (!tokens(printer, "std.types.function_pointer")) return false;
+			printer.attached = true;
+			return tokens(printer, "(") && appendResolvedEntity(printer, pointer.pointee) && tokens(printer, ")");
+		case doir.core.components.types.PointerKind.array:
+			if (!tokens(printer, "std.types.array")) return false;
+			printer.attached = true;
+			return tokens(printer, "(") && appendResolvedEntity(printer, pointer.pointee) && tokens(printer, ",")
+				&& space(printer) && fp.string.append(printer.out_, pointer.elementCount) && tokens(printer, ")");
+		case doir.core.components.types.PointerKind.vector:
+			if (!tokens(printer, "std.types.vector")) return false;
+			printer.attached = true;
+			return tokens(printer, "(") && appendResolvedEntity(printer, pointer.pointee) && tokens(printer, ",")
+				&& space(printer) && fp.string.append(printer.out_, pointer.elementCount) && tokens(printer, ")");
+	}
+}
+
 // bounded: `maxPrintDepth`, resolved type/pointer reconstruction depth
 private bool appendResolvedEntity(ref Printer printer, ecrs.registry.EntityId entity) {
 	if (printer.depth >= maxPrintDepth) return false;
@@ -272,17 +296,8 @@ private bool appendResolvedEntity(ref Printer printer, ecrs.registry.EntityId en
 			if (made.declaration != ecrs.registry.invalidEntity && made.declaration != target) target = made.declaration;
 	}
 	if (!ecrs.context.hasComponent!(doir.core.components.ast.Name)(*store, target)) {
-		if (const pointer = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*store, target)) {
-			if (pointer.length > 0) {
-				if (!tokens(printer, "std.types.array")) return false;
-				printer.attached = true;
-				return tokens(printer, "(") && appendResolvedEntity(printer, pointer.pointee) && tokens(printer, ",")
-					&& space(printer) && fp.string.append(printer.out_, pointer.length) && tokens(printer, ")");
-			}
-			if (!tokens(printer, "std.types.pointer")) return false;
-			printer.attached = true;
-			return tokens(printer, "(") && appendResolvedEntity(printer, pointer.pointee) && tokens(printer, ")");
-		}
+		if (const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, target))
+			return appendPointerInformation(printer, *pointer);
 		return tokens(printer, "_");
 	}
 	doir.core.strings.StringId[32] chain;
@@ -356,7 +371,7 @@ private bool appendBlock(ref Printer printer, ecrs.registry.EntityId block) {
 	return true;
 }
 
-private bool isHumanizedFunctionBodyOmitted(ref const Printer printer, ecrs.registry.EntityId entity, uint set) {
+private bool isHumanizedFunctionBodyOmitted(ref const Printer printer, ecrs.registry.EntityId entity, ulong set) {
 	if (!printer.humanize) return false;
 	if (ecrs.context.hasComponent!(doir.core.components.semantics.LazyBody)(*printer.store, entity)) return true;
 	if (!printer.interfaceOnly) return false;
@@ -385,6 +400,8 @@ private bool appendHumanizedComptime(ref Printer printer, ref const doir.core.co
 		case doir.core.components.semantics.ComptimeKind.entity:
 		case doir.core.components.semantics.ComptimeKind.staticPointer:
 		case doir.core.components.semantics.ComptimeKind.pointer:
+		case doir.core.components.semantics.ComptimeKind.vector:
+		case doir.core.components.semantics.ComptimeKind.coreAttribute:
 			return appendResolvedEntity(printer, value.entity);
 	}
 }
@@ -393,7 +410,7 @@ private bool appendFrozenModifiersComment(ref Printer printer, ecrs.registry.Ent
 	if (!printer.humanize) return true;
 	const frozen = ecrs.context.findComponent!(doir.core.components.effects.FrozenFlags)(*printer.store, entity);
 	if (frozen is null) return true;
-	static immutable uint[7] flags = [
+	static immutable ulong[7] flags = [
 		doir.core.components.ast.Flags.AlwaysComptime,
 		doir.core.components.ast.Flags.NeverComptime,
 		doir.core.components.ast.Flags.Inline,
@@ -414,14 +431,14 @@ private bool appendFrozenModifiersComment(ref Printer printer, ecrs.registry.Ent
 	return true;
 }
 
-private const(char)[] callPrefixOf(uint set) {
+private const(char)[] callPrefixOf(ulong set) {
 	if (set & doir.core.components.ast.Flags.Inline) return "inline";
 	if (set & doir.core.components.ast.Flags.Flatten) return "flatten";
 	if (set & doir.core.components.ast.Flags.Tail) return "tail";
 	return "";
 }
 
-private bool appendResolvedCallValue(ref Printer printer, ecrs.registry.EntityId entity, uint set, ecrs.registry.EntityId callee) {
+private bool appendResolvedCallValue(ref Printer printer, ecrs.registry.EntityId entity, ulong set, ecrs.registry.EntityId callee) {
 	const prefix = callPrefixOf(set);
 	if (!tokens(printer, "=") || (prefix.length && !tokens(printer, prefix)) || !appendResolvedEntity(printer, callee)) return false;
 	printer.attached = true;
@@ -444,7 +461,7 @@ private bool appendHumanizedFallbackValue(ref Printer printer, ecrs.registry.Ent
 	return true;
 }
 
-private bool appendDeclarationValue(ref Printer printer, ecrs.registry.EntityId entity, uint set, const(doir.core.components.ast.Block)* block, const(doir.core.components.ast.LookupValue)* reference) {
+private bool appendDeclarationValue(ref Printer printer, ecrs.registry.EntityId entity, ulong set, const(doir.core.components.ast.Block)* block, const(doir.core.components.ast.LookupValue)* reference) {
 	auto store = printer.store;
 	if (block !is null) {
 		if (isHumanizedFunctionBodyOmitted(printer, entity, set)) return true;

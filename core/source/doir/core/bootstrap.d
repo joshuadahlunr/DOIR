@@ -37,20 +37,33 @@ version(unittest) static import fp.testing;
 /// The builtins the bootstrap folds.
 enum Builtin : ubyte {
 	none, /// Not a bootstrap builtin.
-	baseType, /// `compiler.base_type(size_bits, align_bits)`.
-	comptimeBaseType, /// `compiler.comptime_base_type`: as `base_type`, AlwaysComptime with a fresh discriminator.
-	signedBaseType, /// `compiler.signed_base_type`: `Signed`, and the signed discriminator (`S-Numeric`).
+	baseType, /// `compiler.base_type(size_bits, align_bits)`: `Integer`.
+	comptimeBaseType, /// `compiler.comptime_base_type`: as `base_type`, without `Integer`, `AlwaysComptime` with a fresh discriminator.
+	signedBaseType, /// `compiler.signed_base_type`: `Integer | Signed`, and the signed discriminator (`S-Numeric`).
 	floatBaseType, /// `compiler.float_base_type`: `Float`, and the float discriminator (`S-Numeric`).
+	bfloatBaseType, /// `compiler.bfloat_base_type`: `Float | BFloat`, and the bfloat discriminator (`S-Numeric`, `N-Float`).
 	pointer, /// `compiler.pointer(T)`, the pointer to `T` (`M-Ctor`).
+	alwaysComptime, /// `compiler.always_comptime(t)`, the floor's `AlwaysComptime` modifier (`M-Flag`).
 	alwaysInline, /// `compiler.always_inline(t)`, the floor's `Inline` modifier (`M-Flag`).
 	neverComptime, /// `compiler.never_comptime(t)`, the floor's `NeverComptime` modifier (`M-Flag`).
+	markTerminator, /// `compiler.mark_terminator(t)`, marks a function type as a block terminator (`WF-Term`).
 	disableLoweringProvenance, /// `compiler.disable_lowering_provenance()`, disables `LoweredFrom` provenance and detached IR retention.
 }
 
-private static immutable string[Builtin.max + 1] builtinNames = ["", "base_type", "comptime_base_type", "signed_base_type", "float_base_type", "pointer", "always_inline", "never_comptime", "disable_lowering_provenance"];
+private static immutable string[Builtin.max + 1] builtinNames = [
+	"", "base_type", "comptime_base_type", "signed_base_type", "float_base_type", "bfloat_base_type",
+	"pointer", "always_comptime", "always_inline", "never_comptime", "mark_terminator", "disable_lowering_provenance",
+];
 
 // The flag each floor modifier applies, 0 for a builtin that is no modifier.
-private static immutable uint[Builtin.max + 1] modifierFlag = [0, 0, 0, 0, 0, 0, doir.core.components.ast.Flags.Inline, doir.core.components.ast.Flags.NeverComptime, 0];
+private static immutable ulong[Builtin.max + 1] modifierFlag = [
+	0, 0, 0, 0, 0, 0, 0,
+	doir.core.components.ast.Flags.AlwaysComptime,
+	doir.core.components.ast.Flags.Inline,
+	doir.core.components.ast.Flags.NeverComptime,
+	doir.core.components.ast.Flags.Terminator,
+	0,
+];
 
 /// How `fold` went.
 enum Folded : ubyte {
@@ -114,21 +127,28 @@ private Folded foldBaseType(ref doir.core.evaluation.Evaluation evaluation, ecrs
 		return Folded.failed;
 	}
 	size_t unique = doir.core.components.ast.ReservedUnique.structural;
-	uint flags = 0;
+	ulong flags = 0;
 	final switch (builtin) {
-		case Builtin.none, Builtin.pointer, Builtin.alwaysInline, Builtin.neverComptime, Builtin.disableLoweringProvenance: assert(false, "folding a base type from no base type builtin");
-		case Builtin.baseType: break;
+		case Builtin.none, Builtin.pointer, Builtin.alwaysComptime, Builtin.alwaysInline, Builtin.neverComptime, Builtin.markTerminator, Builtin.disableLoweringProvenance:
+			assert(false, "folding a base type from no base type builtin");
+		case Builtin.baseType:
+			flags = doir.core.components.ast.Flags.Integer;
+			break;
 		case Builtin.comptimeBaseType:
 			unique = doir.core.types.freshUnique(evaluation);
 			flags = doir.core.components.ast.Flags.Comptime | doir.core.components.ast.Flags.AlwaysComptime;
 			break;
 		case Builtin.signedBaseType:
 			unique = doir.core.components.ast.ReservedUnique.signed;
-			flags = doir.core.components.ast.Flags.Signed;
+			flags = doir.core.components.ast.Flags.Integer | doir.core.components.ast.Flags.Signed;
 			break;
 		case Builtin.floatBaseType:
 			unique = doir.core.components.ast.ReservedUnique.float_;
 			flags = doir.core.components.ast.Flags.Float;
+			break;
+		case Builtin.bfloatBaseType:
+			unique = doir.core.components.ast.ReservedUnique.bfloat;
+			flags = doir.core.components.ast.Flags.Float | doir.core.components.ast.Flags.BFloat;
 			break;
 	}
 	if (!ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(*store, declaration, doir.core.components.ast.TypeDefinition(cast(size_t) size.integerValue, cast(size_t) alignment.integerValue, unique))

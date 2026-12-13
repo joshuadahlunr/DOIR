@@ -13,6 +13,9 @@
 /// ---
 module doir.core.components.lowering;
 
+static import doir.core.components.ast;
+static import doir.core.components.semantics;
+static import doir.core.components.types;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
@@ -39,8 +42,22 @@ struct PhysicalReg {
 	Kind kind = Kind.register; /// A register or a spill slot.
 }
 
-/// Whether `C` is one of the per-target register components (`VirtualReg` or `PhysicalReg`).
-enum bool isPerTarget(C) = is(C == VirtualReg) || is(C == PhysicalReg);
+/// Emitted section index and byte range for one lowered entity after section placement (`AT-Core` ID 17, target-keyed).
+struct CodeSpan {
+	size_t section = 0; /// Output section index (`compiler.section`).
+	ulong startOffset = 0; /// Start byte offset within the section.
+	ulong endOffset = 0; /// Exclusive end byte offset within the section.
+}
+
+/// Out-of-band CFG successor labels attached to a statement or call (`CFG-Edge`, `AT-Core` ID 15, `E-Remap`).
+struct ExtraSuccessor {
+	mixin ecrs.relation.Relates;
+}
+
+/// Whether `C` is one of the target-keyed core ECRS components (`T-Split`).
+enum bool isPerTarget(C) = is(C == VirtualReg) || is(C == PhysicalReg) || is(C == CodeSpan)
+	|| is(C == doir.core.components.ast.Alias) || is(C == doir.core.components.ast.TypeOf)
+	|| is(C == doir.core.components.semantics.Comptime) || is(C == doir.core.components.types.FieldLayout);
 
 
 // --- structured/flattened correspondence and JIT metadata --------------------
@@ -96,11 +113,12 @@ struct JitCompiled {
 
 // --- per-target component helpers --------------------------------------------
 
-/// The libECRS component id of per-target component `C` (`VirtualReg` or `PhysicalReg`) for target index `target`, registered on first use.
+/// The libECRS component id of per-target component `C` for target index `target` (`T-Split`).
+/// Target `0` uses the ordinary static `ecrs.registry.componentId!C()` as a zero-overhead fast path; extra targets `>= 1` register lazily as `<name>@target<τ>`.
 /// Returns `fp.pointer.notFound` if registration is refused.
 ///
 /// Params:
-///   C = Per-target component type (`VirtualReg` or `PhysicalReg`).
+///   C = Target-keyed component type (`Alias`, `TypeOf`, `Comptime`, `FieldLayout`, `VirtualReg`, `PhysicalReg`, or `CodeSpan`).
 ///   target = Zero-based target index (0 for a single-target build or DOIRcore's intrinsic target).
 ///
 /// Returns: Registered component id, or `fp.pointer.notFound` on refusal.
@@ -112,6 +130,7 @@ struct JitCompiled {
 /// assert(perTargetComponent!PhysicalReg(0) != perTargetComponent!VirtualReg(0));
 /// ---
 size_t perTargetComponent(C)(size_t target) @trusted if (isPerTarget!C) {
+	if (target == 0) return ecrs.registry.componentId!C();
 	// The name is built on the stack so looking up an already-registered id never allocates.
 	enum prefix = ecrs.registry.componentName!C ~ "@target";
 	char[20] digits = void;
@@ -131,7 +150,7 @@ size_t perTargetComponent(C)(size_t target) @trusted if (isPerTarget!C) {
 /// Read-only pointer to `entity`'s per-target component `C` for `target`, or null if absent.
 ///
 /// Params:
-///   C = Per-target component type (`VirtualReg` or `PhysicalReg`).
+///   C = Target-keyed component type.
 ///   store = Entity store.
 ///   entity = Target entity id.
 ///   target = Zero-based target index.
@@ -146,6 +165,7 @@ size_t perTargetComponent(C)(size_t target) @trusted if (isPerTarget!C) {
 /// assert(findPerTarget!PhysicalReg(store, ecrs.context.addEntity(store), 0) is null);
 /// ---
 const(C)* findPerTarget(C)(ref const ecrs.context.Context store, ecrs.registry.EntityId entity, size_t target) @trusted if (isPerTarget!C) {
+	if (target == 0) return ecrs.context.findComponent!C(store, entity);
 	immutable id = perTargetComponent!C(target);
 	return id == fp.pointer.notFound ? null : cast(const(C)*) ecrs.context.findComponent(store, entity, id, C.sizeof);
 }
@@ -154,7 +174,7 @@ const(C)* findPerTarget(C)(ref const ecrs.context.Context store, ecrs.registry.E
 /// Returns `false` if component registration or storage allocation is refused.
 ///
 /// Params:
-///   C = Per-target component type (`VirtualReg` or `PhysicalReg`).
+///   C = Target-keyed component type.
 ///   store = Entity store.
 ///   entity = Target entity id.
 ///   target = Zero-based target index.
@@ -172,6 +192,7 @@ const(C)* findPerTarget(C)(ref const ecrs.context.Context store, ecrs.registry.E
 /// assert(findPerTarget!PhysicalReg(store, entity, 0).value == 3);
 /// ---
 bool setPerTarget(C)(ref ecrs.context.Context store, ecrs.registry.EntityId entity, size_t target, C value) @trusted if (isPerTarget!C) {
+	if (target == 0) return ecrs.context.setComponent!C(store, entity, value);
 	immutable id = perTargetComponent!C(target);
 	if (id == fp.pointer.notFound) return false;
 	auto existing = cast(C*) ecrs.context.findForWriting(store, entity, id, C.sizeof);
@@ -188,7 +209,7 @@ bool setPerTarget(C)(ref ecrs.context.Context store, ecrs.registry.EntityId enti
 /// Removes `entity`'s per-target component `C` for `target` from `store` if present.
 ///
 /// Params:
-///   C = Per-target component type (`VirtualReg` or `PhysicalReg`).
+///   C = Target-keyed component type.
 ///   store = Entity store.
 ///   entity = Target entity id.
 ///   target = Zero-based target index.
@@ -204,6 +225,10 @@ bool setPerTarget(C)(ref ecrs.context.Context store, ecrs.registry.EntityId enti
 /// assert(findPerTarget!VirtualReg(store, entity, 0) is null);
 /// ---
 void removePerTarget(C)(ref ecrs.context.Context store, ecrs.registry.EntityId entity, size_t target) @trusted if (isPerTarget!C) {
+	if (target == 0) {
+		cast(void) ecrs.context.removeComponent!C(store, entity);
+		return;
+	}
 	immutable id = perTargetComponent!C(target);
 	if (id == fp.pointer.notFound) return;
 	cast(void) ecrs.context.removeComponent(store, entity, id);
@@ -236,10 +261,25 @@ void removePerTarget(C)(ref ecrs.context.Context store, ecrs.registry.EntityId e
 	immutable refused = !setPerTarget!PhysicalReg(store, entity, 9999, PhysicalReg(1, PhysicalReg.Kind.register));
 	fp.testing.restoreAllocator(previous);
 	assert(refused, "refused allocation returns false cleanly");
+
+	// Target-0 static fast path shares storage directly with ordinary static components; target 1 stays isolated (T-Split).
+	immutable typeA = ecrs.context.addEntity(store), typeB = ecrs.context.addEntity(store);
+	assert(setPerTarget!(doir.core.components.ast.TypeOf)(store, entity, 0, doir.core.components.ast.TypeOf([typeA])), "sets target 0 TypeOf");
+	assert(setPerTarget!(doir.core.components.ast.TypeOf)(store, entity, 1, doir.core.components.ast.TypeOf([typeB])), "sets target 1 TypeOf");
+	assert(ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(store, entity).type == typeA, "target 0 uses static TypeOf fast path");
+	assert(findPerTarget!(doir.core.components.ast.TypeOf)(store, entity, 1).type == typeB, "target 1 uses dynamic TypeOf");
+	assert(setPerTarget!(doir.core.components.types.FieldLayout)(store, entity, 0, doir.core.components.types.FieldLayout(32)), "sets target 0 FieldLayout");
+	assert(setPerTarget!(doir.core.components.types.FieldLayout)(store, entity, 1, doir.core.components.types.FieldLayout(64)), "sets target 1 FieldLayout");
+	assert(findPerTarget!(doir.core.components.types.FieldLayout)(store, entity, 0).offsetBits == 32, "target 0 FieldLayout preserved");
+	assert(findPerTarget!(doir.core.components.types.FieldLayout)(store, entity, 1).offsetBits == 64, "target 1 FieldLayout preserved");
+	assert(setPerTarget!CodeSpan(store, entity, 0, CodeSpan(1, 16, 48)), "sets target 0 CodeSpan");
+	assert(findPerTarget!CodeSpan(store, entity, 0).endOffset == 48, "reads target 0 CodeSpan");
 }
 
 @system unittest { // E-Remap hooks exist on all entity-holding lowering components
 	static assert(ecrs.registry.hasRemapEntities!LoweredFrom, "LoweredFrom must implement remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!EffectEdge, "EffectEdge must implement remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!ExtraSuccessor, "ExtraSuccessor must implement remapEntities");
+	static assert(ecrs.registry.hasSerialize!ExtraSuccessor, "ExtraSuccessor must implement serialize hooks");
 	static assert(ecrs.registry.hasRemapEntities!JitCompiled, "JitCompiled must implement remapEntities");
 }

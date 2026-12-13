@@ -61,7 +61,7 @@ struct BlockBuilder {
 /// assert(addFlags(store, entity, doir.core.components.ast.Flags.Tail));
 /// assert(ecrs.context.getComponent!(doir.core.components.ast.Flags)(store, entity).flags == (doir.core.components.ast.Flags.Export | doir.core.components.ast.Flags.Tail));
 /// ---
-bool addFlags(ref ecrs.context.Context store, ecrs.registry.EntityId entity, uint flags) {
+bool addFlags(ref ecrs.context.Context store, ecrs.registry.EntityId entity, ulong flags) {
 	assert(entity != ecrs.registry.invalidEntity, "building on no entity");
 	auto set = ecrs.context.ensureComponent!(doir.core.components.ast.Flags)(store, entity);
 	if (set is null) return false;

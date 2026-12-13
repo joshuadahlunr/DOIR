@@ -1,4 +1,4 @@
-/// The components that describe a type or a symbol beyond its layout: a function's or static's ABI symbol and the pointer or array a type is (`doir.spec.md` Part II §1).
+/// The components that describe a type, symbol, or pinned Level-0 core metadata (`doir.spec.md` Part II §1, `AT-Core`).
 /// Every one holding an entity id mixes in `ecrs.relation.Relates` (`E-Remap`).
 ///
 /// Examples:
@@ -7,8 +7,8 @@
 /// auto store = ecrs.context.create();
 /// scope(exit) ecrs.context.free(store);
 /// immutable u8 = ecrs.context.addEntity(store), p = ecrs.context.addEntity(store);
-/// *ecrs.context.addComponent!Pointer(store, p) = Pointer([u8], 4);
-/// assert(ecrs.context.getComponent!Pointer(store, p).pointee == u8);
+/// *ecrs.context.addComponent!PointerInformation(store, p) = PointerInformation([u8], 4, PointerKind.array);
+/// assert(ecrs.context.getComponent!PointerInformation(store, p).pointee == u8);
 /// ---
 module doir.core.components.types;
 
@@ -29,11 +29,48 @@ struct SymbolName {
 	doir.core.strings.StringId value; /// The interned symbol.
 }
 
-/// A pointer or array type: ⟨pointee, length⟩, a length of 0 being a pointer and any other an array of that many elements.
-struct Pointer {
-	mixin ecrs.relation.Relates!"pointee";
-	ulong length = 0; /// 0 for a pointer, the element count for an array.
+/// What kind of indirection or fixed-width element container `PointerInformation` describes (`M-Ctor`, `SIMD-Vector`, `AT-Core` ID 9).
+enum PointerKind : ubyte {
+	pointer = 0, /// Pointer type (`std.types.pointer`, `compiler.pointer`).
+	array = 1, /// Fixed-length array type (`std.types.array`, including zero-length arrays).
+	functionPointer = 2, /// Function pointer type (`std.types.function_pointer`).
+	vector = 3, /// Fixed-width SIMD vector type (`std.types.vector`, `SIMD-Vector`).
 }
+
+/// A pointer, array, function-pointer, or SIMD vector type: `⟨kind, pointee, elementCount⟩` (`M-Ctor`, `SIMD-Vector`, `AT-Core` ID 9).
+struct PointerInformation {
+	mixin ecrs.relation.Relates!"pointee";
+	ulong elementCount = 0; /// Element or lane count (0 for pointers and function pointers).
+	PointerKind kind = PointerKind.pointer; /// Container or indirection kind.
+}
+
+/// Reserved positive attribute IDs pinned for Level-0 core ECRS components (`AT-Core`, `AT-Id`, IDs 1..21; IDs 22..63 reserved).
+enum CoreAttributeId : ulong {
+	location = 1, /// Source span (`Location` / `std.meta.source_location.location`).
+	flags = 2, /// 64-bit declaration/type flag mask (`Flags` / `FrozenFlags`).
+	name = 3, /// Interned declaration identifier (`Name`).
+	symbolName = 4, /// ABI symbol name (`SymbolName`).
+	parent = 5, /// Enclosing scope/block entity (`Parent`).
+	block = 6, /// Ordered child declarations (`Block`).
+	typeOf = 7, /// Target-keyed declaration type (`TypeOf_τ`).
+	typeDefinition = 8, /// Type size, alignment, stride, and unique discriminator (`TypeDefinition`).
+	pointerInformation = 9, /// Pointer, array, function-pointer, or vector metadata (`PointerInformation`).
+	callInformation = 10, /// Resolved callee and argument count (`Call` + `FunctionInputs`).
+	functionSignature = 11, /// Parameter count and return type (`FunctionInputs` + `FunctionReturn`).
+	comptimeValue = 12, /// Target-keyed folded comptime value (`Comptime_τ`).
+	loweredFrom = 13, /// Flat-lowering source provenance (`LoweredFrom`).
+	effectEdge = 14, /// Flat-lowering effect ordering chain (`EffectEdge`).
+	extraSuccessor = 15, /// Out-of-band CFG successor labels (`ExtraSuccessor`, `CFG-Edge`).
+	physicalRegister = 16, /// Target-keyed assigned hardware register or spill slot (`PhysicalReg_τ`).
+	codeSpan = 17, /// Target-keyed emitted section and byte range (`CodeSpan_τ`).
+	blockPasses = 18, /// Per-block optimization pass schedule (`BlockPasses`, `OPT-Block`).
+	linkerMetadata = 19, /// Symbol linkage, visibility, COMDAT group, version, and init priority (`LinkerMetadata`).
+	exceptionPersonality = 20, /// Unwind CIE personality function (`ExceptionPersonality`).
+	fieldLayout = 21, /// Target-keyed aggregate field bit offset (`FieldLayout_τ`, `S-Field`).
+}
+
+/// First auto-allocated attribute ID for user-defined attributes (`AT-Id`, `AT-Core`; IDs 1..63 are reserved).
+enum ulong firstUserAttributeId = 64;
 
 /// A dynamic library handle created by `load_library` (`FP-Library`): its candidate loader paths in search order and the call site that declared it.
 struct Library {
@@ -236,9 +273,46 @@ struct SectionPointer {
 	ulong offset = 0; /// Byte offset inside the section's contribution.
 }
 
-/// Pinned or auto-assigned unique attribute identifier attached to a type entity (`AT-Id`, `std.types.set_attribute_id`, `std.attributes.id_of_type`).
+/// Pinned or auto-assigned unique attribute identifier attached to a type entity (`AT-Id`, `AT-Core`, `compiler.attributes.set_attribute_id`).
 struct AttributeId {
-	ulong value = 0; /// Positive unique attribute id (`1` is reserved for `std.meta.source_location.location`).
+	ulong value = 0; /// Positive unique attribute id (`1..21` are pinned core IDs, `22..63` reserved, `64+` user attributes).
+}
+
+/// Aggregate field bit offset stamped during `S-Field` layout (`AT-Core` ID 21, target-keyed).
+struct FieldLayout {
+	size_t offsetBits = 0; /// Bit offset of the field within its enclosing aggregate.
+}
+
+/// Per-block optimization pass schedule attached to a block entity (`OPT-Block`, `AT-Core` ID 18).
+struct BlockPasses {
+	doir.core.strings.StringId passNames = doir.core.strings.unnamed; /// Interned pass schedule expression.
+}
+
+/// Symbol linkage binding for `LinkerMetadata` (`O-Visibility`, `O-Linker`, `AT-Core` ID 19).
+enum LinkerBinding : ubyte {
+	default_ = 0, /// Ordinary linkage derived from `Flags.Export`.
+	weak = 1, /// Weak linkage (`STB_WEAK`).
+}
+
+/// Symbol visibility override for `LinkerMetadata` (`O-Visibility`, `O-Linker`, `AT-Core` ID 19).
+enum LinkerVisibility : ubyte {
+	default_ = 0, /// Default visibility (`STV_DEFAULT`).
+	hidden = 1, /// Hidden visibility (`STV_HIDDEN`).
+	protected_ = 2, /// Protected visibility (`STV_PROTECTED`).
+}
+
+/// Linker visibility, binding, COMDAT group, symbol version, and init priority metadata (`O-Visibility`, `O-Linker`, `AT-Core` ID 19).
+struct LinkerMetadata {
+	doir.core.strings.StringId sectionGroup = doir.core.strings.unnamed; /// Optional COMDAT section group name.
+	doir.core.strings.StringId symbolVersion = doir.core.strings.unnamed; /// Optional ELF symbol version tag.
+	int initializationPriority = 0; /// Priority for `.init_array` / `.fini_array` ordering (0 = unset).
+	LinkerBinding binding = LinkerBinding.default_; /// Symbol binding.
+	LinkerVisibility visibility = LinkerVisibility.default_; /// Symbol visibility.
+}
+
+/// Exception personality routine attached to a function for `.eh_frame` CIE emission (`AT-Core` ID 20).
+struct ExceptionPersonality {
+	mixin ecrs.relation.Relates!"personalityFunction";
 }
 
 /// Resolved source location payload carried by a `std.meta.source_location.location` comptime value entity (`AT-Source`).
@@ -253,45 +327,48 @@ struct SourceLocationValue {
 }
 
 @system unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
-	static assert(ecrs.registry.hasRemapEntities!Pointer, "Pointer must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!PointerInformation, "PointerInformation must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!Library, "Library must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!ImportedFrom, "ImportedFrom must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!StaticSlot, "StaticSlot must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!SectionPointer, "SectionPointer must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!ExceptionPersonality, "ExceptionPersonality must have remapEntities");
 	static assert(ecrs.registry.hasSerialize!Library, "Library must have serialize hooks");
 	static assert(ecrs.registry.hasSerialize!StaticSlot, "StaticSlot must have serialize hooks");
 }
 
 version(unittest) static import doir.core.testing;
 
-@system unittest { // Pointer holds an entity id, which a compaction rewrites (E-Remap)
+@system unittest { // PointerInformation holds an entity id, which a compaction rewrites (E-Remap)
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
 
 	immutable spare = doir.core.testing.addEntity(store);
 	immutable pointee = doir.core.testing.addEntity(store);
 	immutable ptr = doir.core.testing.addEntity(store);
-	doir.core.testing.addComponent!Pointer(store, ptr) = Pointer([pointee], 0);
+	doir.core.testing.addComponent!PointerInformation(store, ptr) = PointerInformation([pointee], 0, PointerKind.pointer);
 	assert(ecrs.context.removeEntity(store, spare), "ecrs.context.removeEntity(store, spare)");
 
 	assert(ecrs.context.compact(store), "ecrs.context.compact(store)");
 
 	immutable moved = cast(ecrs.registry.EntityId) (ptr - 1);
-	assert(ecrs.context.getComponent!Pointer(store, moved).pointee == pointee - 1, "ecrs.context.getComponent!Pointer(store, moved).pointee == po...");
+	assert(ecrs.context.getComponent!PointerInformation(store, moved).pointee == pointee - 1, "PointerInformation remaps pointee");
+	assert(ecrs.context.getComponent!PointerInformation(store, moved).elementCount == 0, "PointerInformation preserves elementCount");
+	assert(ecrs.context.getComponent!PointerInformation(store, moved).kind == PointerKind.pointer, "PointerInformation preserves kind");
 
-	assert(ecrs.context.getComponent!Pointer(store, moved).length == 0, "ecrs.context.getComponent!Pointer(store, moved).length == 0");
-
-	// Library, ImportedFrom, StaticSlot, and SectionPointer all remap entity ids under compaction (E-Remap).
+	// Library, ImportedFrom, StaticSlot, SectionPointer, and ExceptionPersonality all remap entity ids under compaction (E-Remap).
 	immutable spareTwo = doir.core.testing.addEntity(store);
 	immutable site = doir.core.testing.addEntity(store);
 	immutable lib = doir.core.testing.addEntity(store);
 	immutable routine = doir.core.testing.addEntity(store);
 	immutable slot = doir.core.testing.addEntity(store);
 	immutable secPtr = doir.core.testing.addEntity(store);
+	immutable personality = doir.core.testing.addEntity(store);
 	doir.core.testing.addComponent!Library(store, lib) = Library([site]);
 	doir.core.testing.addComponent!ImportedFrom(store, routine) = ImportedFrom([lib, site]);
 	doir.core.testing.addComponent!StaticSlot(store, slot) = StaticSlot([moved, site], StaticRole.readOnly, 4, 1);
 	doir.core.testing.addComponent!SectionPointer(store, secPtr) = SectionPointer([site], 2, 16);
+	doir.core.testing.addComponent!ExceptionPersonality(store, personality) = ExceptionPersonality([site]);
 	assert(ecrs.context.removeEntity(store, spareTwo), "removes spare entity");
 	assert(ecrs.context.compact(store), "compacts store with new metadata components");
 	assert(ecrs.context.getComponent!Library(store, cast(ecrs.registry.EntityId) (lib - 1)).site == site - 1, "Library remaps site");
@@ -300,4 +377,5 @@ version(unittest) static import doir.core.testing;
 	assert(ecrs.context.getComponent!StaticSlot(store, cast(ecrs.registry.EntityId) (slot - 1)).type == moved, "StaticSlot keeps unmoved type");
 	assert(ecrs.context.getComponent!StaticSlot(store, cast(ecrs.registry.EntityId) (slot - 1)).site == site - 1, "StaticSlot remaps site");
 	assert(ecrs.context.getComponent!SectionPointer(store, cast(ecrs.registry.EntityId) (secPtr - 1)).site == site - 1, "SectionPointer remaps site");
+	assert(ecrs.context.getComponent!ExceptionPersonality(store, cast(ecrs.registry.EntityId) (personality - 1)).personalityFunction == site - 1, "ExceptionPersonality remaps personalityFunction");
 }

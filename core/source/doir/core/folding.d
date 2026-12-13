@@ -346,15 +346,19 @@ private Folding foldInlineBootstrap(ref doir.core.evaluation.Evaluation evaluati
 		result = doir.core.components.semantics.Comptime([ptr], 0, doir.core.components.semantics.ComptimeKind.entity);
 		return Folding.folded;
 	}
-	uint flags = 0;
+	ulong flags = 0;
 	ulong unique = doir.core.components.ast.ReservedUnique.structural;
 	if (name == "base_type") {
+		flags = doir.core.components.ast.Flags.Integer;
 	} else if (name == "signed_base_type") {
-		flags = doir.core.components.ast.Flags.Signed;
+		flags = doir.core.components.ast.Flags.Integer | doir.core.components.ast.Flags.Signed;
 		unique = doir.core.components.ast.ReservedUnique.signed;
 	} else if (name == "float_base_type") {
 		flags = doir.core.components.ast.Flags.Float;
 		unique = doir.core.components.ast.ReservedUnique.float_;
+	} else if (name == "bfloat_base_type") {
+		flags = doir.core.components.ast.Flags.Float | doir.core.components.ast.Flags.BFloat;
+		unique = doir.core.components.ast.ReservedUnique.bfloat;
 	} else {
 		return Folding.notACall;
 	}
@@ -729,7 +733,7 @@ Folding fold(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Entit
 /// scope(exit) doir.core.evaluation.free(evaluation);
 /// assert(calleeFlags(evaluation, ecrs.context.addEntity(store)) == 0);
 /// ---
-uint calleeFlags(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration) {
+ulong calleeFlags(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration) {
 	auto store = evaluation.store;
 	auto call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, declaration);
 	if (call is null) return 0;

@@ -676,8 +676,8 @@ private bool isEntityType(ref doir.core.evaluation.Evaluation evaluation, ecrs.r
 private bool isBytePointerType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type) {
 	if (type == ecrs.registry.invalidEntity) return false;
 	if (doir.core.types.shapeOf(*evaluation.store, type) != doir.core.types.Shape.pointer) return false;
-	const pointerComp = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*evaluation.store, type);
-	if (pointerComp is null) return false;
+	const pointerComp = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, type);
+	if (pointerComp is null || pointerComp.kind != doir.core.components.types.PointerKind.pointer) return false;
 	immutable pointee = doir.core.types.through(*evaluation.store, pointerComp.pointee);
 	const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*evaluation.store, pointee);
 	return definition !is null && definition.size == 8;

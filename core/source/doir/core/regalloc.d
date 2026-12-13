@@ -541,7 +541,7 @@ doir.core.primitives.Number numberOf(ref doir.core.evaluation.Evaluation evaluat
 /// ---
 ulong pointeeStrideBytes(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId pointerType) {
 	immutable resolved = doir.core.types.demandThrough(evaluation, pointerType);
-	const ptrComponent = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*evaluation.store, resolved);
+	const ptrComponent = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, resolved);
 	if (ptrComponent is null) return 1;
 	immutable layout = doir.core.types.layoutOf(evaluation, doir.core.types.demandThrough(evaluation, ptrComponent.pointee));
 	if (layout.isNull) return 1;
@@ -570,7 +570,7 @@ ulong pointeeStrideBytes(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 /// ---
 FieldLayout fieldLayoutOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId pointerOrAggregate, ecrs.registry.EntityId fieldEntity) {
 	ecrs.registry.EntityId aggregate = doir.core.types.demandThrough(evaluation, pointerOrAggregate);
-	if (const ptrComponent = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*evaluation.store, aggregate))
+	if (const ptrComponent = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, aggregate))
 		aggregate = doir.core.types.demandThrough(evaluation, ptrComponent.pointee);
 	if (doir.core.types.shapeOf(*evaluation.store, aggregate) != doir.core.types.Shape.aggregate) return FieldLayout.init;
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;

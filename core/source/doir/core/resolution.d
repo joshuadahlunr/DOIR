@@ -78,7 +78,7 @@ private doir.core.strings.StringId nameOf(ref const ecrs.context.Context store, 
 	return name is null ? doir.core.strings.unnamed : name.value;
 }
 
-private uint flagsOf(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+private ulong flagsOf(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
 	auto flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(store, entity);
 	return flags is null ? 0 : flags.flags;
 }

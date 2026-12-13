@@ -167,16 +167,19 @@ private HookResult construct(void* host, ecrs.registry.EntityId site, ecrs.regis
 	if (typeEntity == ecrs.registry.invalidEntity) return HookResult.failed;
 	immutable ulong pointerBits = evaluation.targetPointerBits != 0 ? evaluation.targetPointerBits : size_t.sizeof * 8;
 	if (!array) {
-		immutable made = doir.core.types.constructed(*evaluation, prototype, site, typeEntity, 0, unique, doir.core.types.Layout(pointerBits, pointerBits));
+		immutable kind = unique == doir.core.components.ast.ReservedUnique.functionPointer
+			? doir.core.components.types.PointerKind.functionPointer
+			: doir.core.components.types.PointerKind.pointer;
+		immutable made = doir.core.types.constructed(*evaluation, prototype, site, typeEntity, 0, unique, doir.core.types.Layout(pointerBits, pointerBits), kind);
 		return made == ecrs.registry.invalidEntity ? HookResult.failed : answer(result, doir.core.components.semantics.Comptime([made], 0, doir.core.components.semantics.ComptimeKind.entity));
 	}
-	if (given.length != 2 || given[1].kind != doir.core.components.semantics.ComptimeKind.integer || given[1].bits == 0) return HookResult.pending;
+	if (given.length != 2 || given[1].kind != doir.core.components.semantics.ComptimeKind.integer) return HookResult.pending;
 	auto element = doir.core.types.layoutOf(*evaluation, typeEntity);
 	if (element.isNull) return HookResult.failed;
 	immutable elementStride = doir.core.types.stride(element.get);
 	if (elementStride > 0 && given[1].bits > size_t.max / elementStride) return HookResult.failed;
 	immutable layout = doir.core.types.Layout(given[1].bits * elementStride, doir.core.types.storedAlignment(element.get));
-	immutable made = doir.core.types.constructed(*evaluation, prototype, site, typeEntity, given[1].bits, unique, layout);
+	immutable made = doir.core.types.constructed(*evaluation, prototype, site, typeEntity, given[1].bits, unique, layout, doir.core.components.types.PointerKind.array);
 	return made == ecrs.registry.invalidEntity ? HookResult.failed : answer(result, doir.core.components.semantics.Comptime([made], 0, doir.core.components.semantics.ComptimeKind.entity));
 }
 
@@ -202,8 +205,8 @@ private extern(C) HookResult distinctCopy(void* host, ecrs.registry.EntityId sit
 		&& ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, copy, doir.core.components.semantics.MadeFor([site]))
 		&& doir.core.evaluation.wrote!(doir.core.components.ast.TypeDefinition)(*evaluation, copy)
 		&& doir.core.evaluation.wrote!(doir.core.components.semantics.MadeFor)(*evaluation, copy);
-	if (auto pointer = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*store, typeEntity))
-		made = made && ecrs.context.setComponent!(doir.core.components.types.Pointer)(*store, copy, *pointer) && doir.core.evaluation.wrote!(doir.core.components.types.Pointer)(*evaluation, copy);
+	if (auto pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, typeEntity))
+		made = made && ecrs.context.setComponent!(doir.core.components.types.PointerInformation)(*store, copy, *pointer) && doir.core.evaluation.wrote!(doir.core.components.types.PointerInformation)(*evaluation, copy);
 	immutable flags = doir.core.types.flagsAt(*evaluation, typeEntity, positionOf(*evaluation, site));
 	made = made && (flags == 0 || (ecrs.context.setComponent!(doir.core.components.ast.Flags)(*store, copy, doir.core.components.ast.Flags(flags)) && doir.core.evaluation.wrote!(doir.core.components.ast.Flags)(*evaluation, copy)));
 	if (made) return answer(result, doir.core.components.semantics.Comptime([copy], 0, doir.core.components.semantics.ComptimeKind.entity));
@@ -216,7 +219,7 @@ private extern(C) HookResult distinctCopy(void* host, ecrs.registry.EntityId sit
 // --- modifiers ---------------------------------------------------------------
 
 // A flag modifier, applied from `site` (M-Flag); the result is what it modified.
-private HookResult modify(void* host, ecrs.registry.EntityId site, const(doir.core.components.semantics.Comptime)[] given, uint flag, doir.core.components.semantics.Comptime* result) {
+private HookResult modify(void* host, ecrs.registry.EntityId site, const(doir.core.components.semantics.Comptime)[] given, ulong flag, doir.core.components.semantics.Comptime* result) {
 	auto evaluation = &evaluationOf(host);
 	if (given.length >= 1 && given[0].kind == doir.core.components.semantics.ComptimeKind.entity
 		&& doir.core.modifiers.isOverloadSet(*evaluation.store, given[0].entity)) {
@@ -229,7 +232,7 @@ private HookResult modify(void* host, ecrs.registry.EntityId site, const(doir.co
 }
 
 // wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult modifyHook(uint flag)(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+private extern(C) HookResult modifyHook(ulong flag)(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
 	return modify(host, site, argumentsOf(arguments, count), flag, result);
 }
 
@@ -301,9 +304,9 @@ private extern(C) HookResult functionAddressHook(void* host, ecrs.registry.Entit
 	const destDecl = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, call);
 	if (destDecl !is null) {
 		immutable destType = doir.core.types.demandThrough(*evaluation, destDecl.type);
-		const ptr = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*store, destType);
+		const ptr = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, destType);
 		const def = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*store, destType);
-		immutable isFnPtr = ptr !is null && ptr.length == 0 && def !is null && def.unique == doir.core.components.ast.ReservedUnique.functionPointer;
+		immutable isFnPtr = ptr !is null && ptr.kind == doir.core.components.types.PointerKind.functionPointer && def !is null && def.unique == doir.core.components.ast.ReservedUnique.functionPointer;
 		if (!isFnPtr) {
 			cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "FP-Type: std.functions.address requires a std.types.function_pointer destination type", "declare the destination with std.types.function_pointer(...)");
 			return HookResult.failed;
@@ -341,8 +344,8 @@ private bool dependsOnPointerWidth(ref doir.core.evaluation.Evaluation evaluatio
 	if (depth > doir.core.limits.maxNesting || typeEntity == ecrs.registry.invalidEntity) return false;
 	auto store = evaluation.store;
 	immutable target = doir.core.types.through(*store, typeEntity);
-	if (const pointer = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*store, target)) {
-		if (pointer.length == 0) return true;
+	if (const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, target)) {
+		if (pointer.kind == doir.core.components.types.PointerKind.pointer || pointer.kind == doir.core.components.types.PointerKind.functionPointer) return true;
 		return dependsOnPointerWidth(evaluation, pointer.pointee, depth + 1);
 	}
 	if (evaluation.strings !is null) {
@@ -363,6 +366,15 @@ private bool dependsOnPointerWidth(ref doir.core.evaluation.Evaluation evaluatio
 	return false;
 }
 
+private HookResult answerNumericFlag(Query query, bool numeric, ulong flags, doir.core.components.semantics.Comptime* result) {
+	bool matches = false;
+	if (query == Query.isInteger) matches = numeric && (flags & doir.core.components.ast.Flags.Integer) != 0;
+	else if (query == Query.isFloat) matches = numeric && (flags & doir.core.components.ast.Flags.Float) != 0;
+	else if (query == Query.isSigned) matches = numeric && (flags & doir.core.components.ast.Flags.Signed) != 0;
+	else if (query == Query.isUnsigned) matches = numeric && (flags & doir.core.components.ast.Flags.Integer) != 0 && (flags & doir.core.components.ast.Flags.Signed) == 0;
+	return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], matches, doir.core.components.semantics.ComptimeKind.integer));
+}
+
 // Answers `query` about the argument, read at `site` (M-Lexical).
 private HookResult ask(void* host, ecrs.registry.EntityId site, const(doir.core.components.semantics.Comptime)[] given, Query query, doir.core.components.semantics.Comptime* result) {
 	auto evaluation = &evaluationOf(host);
@@ -377,7 +389,7 @@ private HookResult ask(void* host, ecrs.registry.EntityId site, const(doir.core.
 	immutable at = positionOf(*evaluation, site);
 	immutable shape = doir.core.types.shapeOf(*store, typeEntity);
 	immutable flags = doir.core.types.flagsAt(*evaluation, typeEntity, at);
-	auto pointer = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*store, typeEntity);
+	auto pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, typeEntity);
 	immutable numeric = shape == doir.core.types.Shape.base;
 	final switch (query) {
 		case Query.size, Query.alignment, Query.stride:
@@ -387,22 +399,20 @@ private HookResult ask(void* host, ecrs.registry.EntityId site, const(doir.core.
 				doir.core.evaluation.recordTargetSensitivity(*evaluation, doir.core.evaluation.TargetSensitivity.pointerWidth, site);
 			return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], query == Query.size ? layout.get.size : query == Query.alignment ? layout.get.alignment : doir.core.types.stride(layout.get), doir.core.components.semantics.ComptimeKind.integer));
 		case Query.isType: assert(false, "answered above");
-		case Query.isPointer: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], pointer !is null && pointer.length == 0, doir.core.components.semantics.ComptimeKind.integer));
-		case Query.isArray: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], pointer !is null && pointer.length != 0, doir.core.components.semantics.ComptimeKind.integer));
+		case Query.isPointer: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], pointer !is null && pointer.kind == doir.core.components.types.PointerKind.pointer, doir.core.components.semantics.ComptimeKind.integer));
+		case Query.isArray: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], pointer !is null && pointer.kind == doir.core.components.types.PointerKind.array, doir.core.components.semantics.ComptimeKind.integer));
 		case Query.hasFields: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], shape == doir.core.types.Shape.aggregate, doir.core.components.semantics.ComptimeKind.integer));
 		case Query.isUnion: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], (flags & doir.core.components.ast.Flags.Union) != 0, doir.core.components.semantics.ComptimeKind.integer));
 		case Query.isPacked: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], (flags & doir.core.components.ast.Flags.Packed) != 0, doir.core.components.semantics.ComptimeKind.integer));
 		case Query.pointee: return pointer is null ? HookResult.pending : answer(result, doir.core.components.semantics.Comptime([pointer.pointee], 0, doir.core.components.semantics.ComptimeKind.entity));
-		case Query.length: return pointer is null ? HookResult.pending : answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], pointer.length, doir.core.components.semantics.ComptimeKind.integer));
+		case Query.length: return pointer is null ? HookResult.pending : answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], pointer.elementCount, doir.core.components.semantics.ComptimeKind.integer));
 		case Query.fieldCount:
 			fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
 			scope(exit) fp.dynarray.free(fields);
 			if (!doir.core.types.fieldsOf(*evaluation, typeEntity, fields)) return HookResult.failed;
 			return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], fp.dynarray.size(fields), doir.core.components.semantics.ComptimeKind.integer));
-		case Query.isInteger: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], numeric && (flags & doir.core.components.ast.Flags.Float) == 0, doir.core.components.semantics.ComptimeKind.integer));
-		case Query.isFloat: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], numeric && (flags & doir.core.components.ast.Flags.Float) != 0, doir.core.components.semantics.ComptimeKind.integer));
-		case Query.isSigned: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], numeric && (flags & doir.core.components.ast.Flags.Signed) != 0, doir.core.components.semantics.ComptimeKind.integer));
-		case Query.isUnsigned: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], numeric && (flags & (doir.core.components.ast.Flags.Signed | doir.core.components.ast.Flags.Float)) == 0, doir.core.components.semantics.ComptimeKind.integer));
+		case Query.isInteger, Query.isFloat, Query.isSigned, Query.isUnsigned:
+			return answerNumericFlag(query, numeric, flags, result);
 	}
 }
 

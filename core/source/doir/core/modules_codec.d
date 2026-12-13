@@ -4,6 +4,7 @@ module doir.core.modules_codec;
 static import diagnose;
 static import doir.core.components.ast;
 static import doir.core.components.effects;
+static import doir.core.components.lowering;
 static import doir.core.components.semantics;
 static import doir.core.components.source;
 static import doir.core.components.types;
@@ -218,10 +219,11 @@ package(doir.core) enum ExternalRefKind : ubyte {
 /// Encoded symbolic reference to an entity outside the serialized module.
 package(doir.core) struct ExternalRef {
 	ExternalRefKind kind = ExternalRefKind.stdPath;
+	doir.core.components.types.PointerKind pointerKind = doir.core.components.types.PointerKind.pointer; /// Kind for `constructedPointer`.
 	uint depIndex = 0; /// Dependency index for `peerPath`, or pointee external ref index for `constructedPointer`.
-	ulong length = 0; /// Array length for `constructedPointer` (0 for pointer).
+	ulong length = 0; /// Element or lane count for `constructedPointer` (0 for pointer / function pointer).
 	ulong unique = 0; /// `TypeDefinition.unique` for `constructedPointer`.
-	uint flags = 0; /// Flags on `constructedPointer`.
+	ulong flags = 0; /// 64-bit flags on `constructedPointer`.
 	fp.string.String path; /// Canonical dotted path (supporting `@type`, `@param:N`, `@through` steps).
 }
 
@@ -236,10 +238,11 @@ package(doir.core) bool encodeExternalRefs(const(ExternalRef)[] refs, ref fp.dyn
 	if (refs.length > uint.max || !writePod!uint(out_, cast(uint) refs.length)) return false;
 	foreach (ref item; refs) {
 		if (!writePod!ubyte(out_, cast(ubyte) item.kind)
+			|| !writePod!ubyte(out_, cast(ubyte) item.pointerKind)
 			|| !writePod!uint(out_, item.depIndex)
 			|| !writePod!ulong(out_, item.length)
 			|| !writePod!ulong(out_, item.unique)
-			|| !writePod!uint(out_, item.flags)
+			|| !writePod!ulong(out_, item.flags)
 			|| !writeText(out_, fp.string.slice(item.path)))
 			return false;
 	}
@@ -253,14 +256,17 @@ package(doir.core) bool decodeExternalRefs(ref const(ubyte)[] cursor, ref fp.dyn
 	if (count.get > 0 && !fp.dynarray.reserve(outRefs, count.get)) return false;
 	foreach (_; 0 .. count.get) {
 		immutable rawKind = readPod!ubyte(cursor);
+		immutable rawPointerKind = readPod!ubyte(cursor);
 		immutable depIndex = readPod!uint(cursor);
 		immutable length = readPod!ulong(cursor);
 		immutable unique = readPod!ulong(cursor);
-		immutable flags = readPod!uint(cursor);
+		immutable flags = readPod!ulong(cursor);
 		const text = readTextView(cursor);
-		if (rawKind.isNull || rawKind.get > ExternalRefKind.max || depIndex.isNull || length.isNull || unique.isNull || flags.isNull || !text.ok)
+		if (rawKind.isNull || rawKind.get > ExternalRefKind.max
+			|| rawPointerKind.isNull || rawPointerKind.get > doir.core.components.types.PointerKind.max
+			|| depIndex.isNull || length.isNull || unique.isNull || flags.isNull || !text.ok)
 			return false;
-		ExternalRef item = ExternalRef(cast(ExternalRefKind) rawKind.get, depIndex.get, length.get, unique.get, flags.get);
+		ExternalRef item = ExternalRef(cast(ExternalRefKind) rawKind.get, cast(doir.core.components.types.PointerKind) rawPointerKind.get, depIndex.get, length.get, unique.get, flags.get);
 		if (text.text.length > 0) {
 			const cloned = fp.string.clone(text.text);
 			if (cloned.isNull) return false;
@@ -304,14 +310,15 @@ package(doir.core) size_t classifyExternal(
 		}
 		return index;
 	}
-	// Fallback: unnamed constructed pointer/array type.
-	if (const pointer = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*store, entity)) {
+	// Fallback: unnamed constructed pointer, array, function-pointer, or vector type.
+	if (const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, entity)) {
 		immutable pointeeIdx = classifyExternal(evaluation, pointer.pointee, depRoots, encodedEntities, outRefs, depth + 1);
 		if (pointeeIdx == fp.pointer.notFound) return fp.pointer.notFound;
 		const def = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*store, entity);
 		refItem.kind = ExternalRefKind.constructedPointer;
+		refItem.pointerKind = pointer.kind;
 		refItem.depIndex = cast(uint) pointeeIdx;
-		refItem.length = pointer.length;
+		refItem.length = pointer.elementCount;
 		refItem.unique = def is null ? 0 : def.unique;
 		refItem.flags = doir.core.types.flagsAt(evaluation, entity, doir.core.positions.end);
 		immutable index = fp.dynarray.size(outRefs);
@@ -368,20 +375,24 @@ private ecrs.registry.EntityId resolveOneExternalRef(
 		case ExternalRefKind.constructedPointer:
 			if (item.depIndex >= alreadyResolved.length) return ecrs.registry.invalidEntity;
 			immutable pointee = alreadyResolved[item.depIndex];
-			return reconstructPointer(evaluation, site, pointee, item.length, cast(size_t) item.unique, item.flags);
+			return reconstructPointer(evaluation, site, pointee, item.pointerKind, item.length, cast(size_t) item.unique, item.flags);
 	}
 }
 
-private ecrs.registry.EntityId reconstructPointer(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId pointee, ulong length, size_t unique, uint flags) {
+private ecrs.registry.EntityId reconstructPointer(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId pointee, doir.core.components.types.PointerKind pointerKind, ulong length, size_t unique, ulong flags) {
 	enum ulong pointerBits = size_t.sizeof * 8;
 	doir.core.types.Layout layout = doir.core.types.Layout(pointerBits, pointerBits);
-	if (length > 0) {
+	if (pointerKind == doir.core.components.types.PointerKind.array) {
 		auto element = doir.core.types.layoutOf(evaluation, pointee);
 		if (element.isNull) return ecrs.registry.invalidEntity;
 		immutable elementStride = doir.core.types.stride(element.get);
 		layout = doir.core.types.Layout(length * elementStride, doir.core.types.storedAlignment(element.get));
+	} else if (pointerKind == doir.core.components.types.PointerKind.vector) {
+		auto element = doir.core.types.layoutOf(evaluation, pointee);
+		if (element.isNull) return ecrs.registry.invalidEntity;
+		layout = doir.core.types.vectorLayout(element.get, length);
 	}
-	immutable built = doir.core.types.constructed(evaluation, site, site, pointee, length, unique, layout);
+	immutable built = doir.core.types.constructed(evaluation, site, site, pointee, length, unique, layout, pointerKind);
 	if (built != ecrs.registry.invalidEntity && flags != 0) {
 		if (!ecrs.context.hasComponent!(doir.core.components.effects.FrozenFlags)(*evaluation.store, built))
 			cast(void) ecrs.context.setComponent!(doir.core.components.effects.FrozenFlags)(*evaluation.store, built, doir.core.components.effects.FrozenFlags(flags));
@@ -702,18 +713,24 @@ package(doir.core) void registerModuleComponents() {
 	cast(void) ecrs.registry.componentId!(doir.core.components.ast.LookupAlias)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.ast.LookupValue)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.types.SymbolName)();
-	cast(void) ecrs.registry.componentId!(doir.core.components.types.Pointer)();
+	cast(void) ecrs.registry.componentId!(doir.core.components.types.PointerInformation)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.types.Library)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.types.ImportedFrom)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.types.StaticSlot)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.types.AttributeId)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.types.SourceLocationValue)();
+	cast(void) ecrs.registry.componentId!(doir.core.components.types.FieldLayout)();
+	cast(void) ecrs.registry.componentId!(doir.core.components.types.BlockPasses)();
+	cast(void) ecrs.registry.componentId!(doir.core.components.types.LinkerMetadata)();
+	cast(void) ecrs.registry.componentId!(doir.core.components.types.ExceptionPersonality)();
+	cast(void) ecrs.registry.componentId!(doir.core.components.lowering.ExtraSuccessor)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.effects.FrozenFlags)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.effects.FrozenRoot)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.effects.On)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.effects.Overloads)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.effects.AttributesLog)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.semantics.Comptime)();
+	cast(void) ecrs.registry.componentId!(doir.core.components.semantics.ComptimeAggregate)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.semantics.PackValue)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.semantics.LazyBody)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.source.SourceSpan)();
@@ -807,12 +824,40 @@ private bool copyAstLookups(ref const ecrs.context.Context source, ref StagingMa
 	return true;
 }
 
+private bool copyCoreMetadataComponents(ref const ecrs.context.Context source, ref StagingMap map, ref LocalTables tables, ecrs.registry.EntityId hostEntity, ecrs.registry.EntityId stagedEntity) {
+	auto destination = map.staging;
+	if (const location = ecrs.context.findComponent!(doir.core.components.types.SourceLocationValue)(source, hostEntity)) {
+		doir.core.components.types.SourceLocationValue copy = *location;
+		copy.file = mapString(tables, copy.file);
+		if (!ecrs.context.setComponent!(doir.core.components.types.SourceLocationValue)(*destination, stagedEntity, copy)) return false;
+	}
+	if (const fieldLayout = ecrs.context.findComponent!(doir.core.components.types.FieldLayout)(source, hostEntity))
+		if (!ecrs.context.setComponent!(doir.core.components.types.FieldLayout)(*destination, stagedEntity, *fieldLayout)) return false;
+	if (const blockPasses = ecrs.context.findComponent!(doir.core.components.types.BlockPasses)(source, hostEntity))
+		if (!ecrs.context.setComponent!(doir.core.components.types.BlockPasses)(*destination, stagedEntity, doir.core.components.types.BlockPasses(mapString(tables, blockPasses.passNames)))) return false;
+	if (const linker = ecrs.context.findComponent!(doir.core.components.types.LinkerMetadata)(source, hostEntity)) {
+		doir.core.components.types.LinkerMetadata copy = *linker;
+		copy.sectionGroup = mapString(tables, copy.sectionGroup);
+		copy.symbolVersion = mapString(tables, copy.symbolVersion);
+		if (!ecrs.context.setComponent!(doir.core.components.types.LinkerMetadata)(*destination, stagedEntity, copy)) return false;
+	}
+	if (const personality = ecrs.context.findComponent!(doir.core.components.types.ExceptionPersonality)(source, hostEntity))
+		if (!ecrs.context.setComponent!(doir.core.components.types.ExceptionPersonality)(*destination, stagedEntity, doir.core.components.types.ExceptionPersonality([stageEntity(map, personality.personalityFunction)]))) return false;
+	if (const extra = ecrs.context.findComponent!(doir.core.components.lowering.ExtraSuccessor)(source, hostEntity)) {
+		auto outExtra = ecrs.context.addComponent!(doir.core.components.lowering.ExtraSuccessor)(*destination, stagedEntity);
+		if (outExtra is null) return false;
+		foreach (labelEntity; fp.dynarray.slice(extra.related))
+			if (!fp.dynarray.pushBack(outExtra.related, stageEntity(map, labelEntity))) return false;
+	}
+	return true;
+}
+
 private bool copyTypeAndEffectComponents(ref const ecrs.context.Context source, ref StagingMap map, ref LocalTables tables, ecrs.registry.EntityId hostEntity, ecrs.registry.EntityId stagedEntity) {
 	auto destination = map.staging;
 	if (const sym = ecrs.context.findComponent!(doir.core.components.types.SymbolName)(source, hostEntity))
 		if (!ecrs.context.setComponent!(doir.core.components.types.SymbolName)(*destination, stagedEntity, doir.core.components.types.SymbolName(mapString(tables, sym.value)))) return false;
-	if (const ptr = ecrs.context.findComponent!(doir.core.components.types.Pointer)(source, hostEntity))
-		if (!ecrs.context.setComponent!(doir.core.components.types.Pointer)(*destination, stagedEntity, doir.core.components.types.Pointer([stageEntity(map, ptr.pointee)], ptr.length))) return false;
+	if (const ptr = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(source, hostEntity))
+		if (!ecrs.context.setComponent!(doir.core.components.types.PointerInformation)(*destination, stagedEntity, doir.core.components.types.PointerInformation([stageEntity(map, ptr.pointee)], ptr.elementCount, ptr.kind))) return false;
 	if (const lib = ecrs.context.findComponent!(doir.core.components.types.Library)(source, hostEntity)) {
 		auto outLib = ecrs.context.addComponent!(doir.core.components.types.Library)(*destination, stagedEntity);
 		if (outLib is null) return false;
@@ -835,11 +880,7 @@ private bool copyTypeAndEffectComponents(ref const ecrs.context.Context source, 
 	}
 	if (const attrId = ecrs.context.findComponent!(doir.core.components.types.AttributeId)(source, hostEntity))
 		if (!ecrs.context.setComponent!(doir.core.components.types.AttributeId)(*destination, stagedEntity, *attrId)) return false;
-	if (const location = ecrs.context.findComponent!(doir.core.components.types.SourceLocationValue)(source, hostEntity)) {
-		doir.core.components.types.SourceLocationValue copy = *location;
-		copy.file = mapString(tables, copy.file);
-		if (!ecrs.context.setComponent!(doir.core.components.types.SourceLocationValue)(*destination, stagedEntity, copy)) return false;
-	}
+	if (!copyCoreMetadataComponents(source, map, tables, hostEntity, stagedEntity)) return false;
 	if (const frozen = ecrs.context.findComponent!(doir.core.components.effects.FrozenFlags)(source, hostEntity))
 		if (!ecrs.context.setComponent!(doir.core.components.effects.FrozenFlags)(*destination, stagedEntity, *frozen)) return false;
 	if (const on = ecrs.context.findComponent!(doir.core.components.effects.On)(source, hostEntity)) {
@@ -872,12 +913,23 @@ private bool copyTypeAndEffectComponents(ref const ecrs.context.Context source, 
 private bool copySemanticAndSourceComponents(ref const ecrs.context.Context source, ref StagingMap map, ref LocalTables tables, ecrs.registry.EntityId hostEntity, ecrs.registry.EntityId stagedEntity, bool includeSpans) {
 	auto destination = map.staging;
 	if (const comptime = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(source, hostEntity)) {
-		if (comptime.kind != doir.core.components.semantics.ComptimeKind.pointer) {
+		if (comptime.kind != doir.core.components.semantics.ComptimeKind.pointer && comptime.kind != doir.core.components.semantics.ComptimeKind.coreAttribute) {
 			doir.core.components.semantics.Comptime copy = *comptime;
 			copy.entity = stageEntity(map, copy.entity);
-			if (copy.kind == doir.core.components.semantics.ComptimeKind.bytes)
+			if (copy.kind == doir.core.components.semantics.ComptimeKind.bytes || copy.kind == doir.core.components.semantics.ComptimeKind.vector)
 				copy.bits = mapString(tables, doir.core.strings.StringId(cast(uint) copy.bits)).value;
 			if (!ecrs.context.setComponent!(doir.core.components.semantics.Comptime)(*destination, stagedEntity, copy)) return false;
+		}
+	}
+	if (const agg = ecrs.context.findComponent!(doir.core.components.semantics.ComptimeAggregate)(source, hostEntity)) {
+		auto outAgg = ecrs.context.addComponent!(doir.core.components.semantics.ComptimeAggregate)(*destination, stagedEntity);
+		if (outAgg is null) return false;
+		foreach (item; fp.dynarray.slice(agg.items)) {
+			doir.core.components.semantics.Comptime copy = item;
+			copy.entity = stageEntity(map, copy.entity);
+			if (copy.kind == doir.core.components.semantics.ComptimeKind.bytes || copy.kind == doir.core.components.semantics.ComptimeKind.vector)
+				copy.bits = mapString(tables, doir.core.strings.StringId(cast(uint) copy.bits)).value;
+			if (!fp.dynarray.pushBack(outAgg.items, copy)) return false;
 		}
 	}
 	if (const pack = ecrs.context.findComponent!(doir.core.components.semantics.PackValue)(source, hostEntity)) {
@@ -887,7 +939,7 @@ private bool copySemanticAndSourceComponents(ref const ecrs.context.Context sour
 			doir.core.components.semantics.PackItem copy = item;
 			copy.source = stageEntity(map, copy.source);
 			copy.value.entity = stageEntity(map, copy.value.entity);
-			if (copy.value.kind == doir.core.components.semantics.ComptimeKind.bytes)
+			if (copy.value.kind == doir.core.components.semantics.ComptimeKind.bytes || copy.value.kind == doir.core.components.semantics.ComptimeKind.vector)
 				copy.value.bits = mapString(tables, doir.core.strings.StringId(cast(uint) copy.value.bits)).value;
 			if (!fp.dynarray.pushBack(outPack.items, copy)) return false;
 		}
@@ -974,12 +1026,22 @@ private void remapEntityStringsAndPositions(ref ecrs.context.Context store, ecrs
 		foreach (ref pathId; fp.dynarray.slice(lib.paths)) pathId = lookupString(stringMap, pathId);
 	if (auto location = ecrs.context.findForWriting!(doir.core.components.types.SourceLocationValue)(store, entity))
 		location.file = lookupString(stringMap, location.file);
+	if (auto blockPasses = ecrs.context.findForWriting!(doir.core.components.types.BlockPasses)(store, entity))
+		blockPasses.passNames = lookupString(stringMap, blockPasses.passNames);
+	if (auto linker = ecrs.context.findForWriting!(doir.core.components.types.LinkerMetadata)(store, entity)) {
+		linker.sectionGroup = lookupString(stringMap, linker.sectionGroup);
+		linker.symbolVersion = lookupString(stringMap, linker.symbolVersion);
+	}
 	if (auto comptime = ecrs.context.findForWriting!(doir.core.components.semantics.Comptime)(store, entity))
-		if (comptime.kind == doir.core.components.semantics.ComptimeKind.bytes)
+		if (comptime.kind == doir.core.components.semantics.ComptimeKind.bytes || comptime.kind == doir.core.components.semantics.ComptimeKind.vector)
 			comptime.bits = lookupString(stringMap, doir.core.strings.StringId(cast(uint) comptime.bits)).value;
+	if (auto agg = ecrs.context.findForWriting!(doir.core.components.semantics.ComptimeAggregate)(store, entity))
+		foreach (ref item; fp.dynarray.slice(agg.items))
+			if (item.kind == doir.core.components.semantics.ComptimeKind.bytes || item.kind == doir.core.components.semantics.ComptimeKind.vector)
+				item.bits = lookupString(stringMap, doir.core.strings.StringId(cast(uint) item.bits)).value;
 	if (auto pack = ecrs.context.findForWriting!(doir.core.components.semantics.PackValue)(store, entity))
 		foreach (ref item; fp.dynarray.slice(pack.items))
-			if (item.value.kind == doir.core.components.semantics.ComptimeKind.bytes)
+			if (item.value.kind == doir.core.components.semantics.ComptimeKind.bytes || item.value.kind == doir.core.components.semantics.ComptimeKind.vector)
 				item.value.bits = lookupString(stringMap, doir.core.strings.StringId(cast(uint) item.value.bits)).value;
 	if (auto pos = ecrs.context.findForWriting!(doir.core.components.source.LexicalPosition)(store, entity))
 		pos.at = lookupPosition(posMap, pos.at);

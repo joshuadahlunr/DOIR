@@ -63,7 +63,8 @@ enum ReservedUnique : size_t {
 	signed = 5, /// Every `compiler.signed_base_type` (`S-Numeric`).
 	float_ = 6, /// Every `compiler.float_base_type` (`S-Numeric`).
 	functionPointer = 7, /// Every `std.types.function_pointer` (`FP-Type`).
-	firstFresh = 8, /// The first discriminator a fresh type may take.
+	bfloat = 8, /// Every `compiler.bfloat_base_type` (`S-Numeric`, `N-Float`).
+	firstFresh = 9, /// The first discriminator a fresh type may take.
 }
 
 /// Makes this entity another name for a binding (`A-Res`).
@@ -176,32 +177,35 @@ ConstantVal bytesConstant(doir.core.strings.StringId value) {
 	return result;
 }
 
-/// The flag set of Part II §1.
+/// The flag set of Part II §1 (`AT-Core` ID 2, `compiler.attributes.flag_bits`).
 /// The parser writes `Valueless`, `Namespace`, `Export`, `Comptime` on literals (`C-Constant`) and the call prefixes; every other flag is a comptime effect, positioned by `C-Order`.
 struct Flags {
-	/// Flag bit constants (Part II §1).
-	enum : uint {
+	/// Flag bit constants matching `compiler.attributes.flag_bits` 1-to-1 (Part II §1, `AT-Core`).
+	enum : ulong {
 		None = 0, /// No flags set.
-		// Bits 0–11 keep the legacy values, which the legacy `mizu.doir` (`tools/mizu_gen.d`) wrote as constants.
-		Valueless = 1 << 0, /// Declaration has no value (`x : T`).
-		Namespace = 1 << 1, /// Namespace block.
-		Export = 1 << 2, /// Exported symbol.
-		Comptime = 1 << 3, /// Evaluated at compile time.
-		AlwaysComptime = 1 << 4, /// Must always be evaluated at compile time.
-		NeverComptime = 1 << 5, /// Must never be evaluated at compile time.
-		ReadOnly = 1 << 6, /// Read-only binding.
-		Union = 1 << 7, /// Aggregate fields overlap as a union.
-		Pure = 1 << 8, /// Function has no side effects.
-		Inline = 1 << 9, /// Request inlining.
-		Flatten = 1 << 10, /// Flatten aggregate fields.
-		Tail = 1 << 11, /// Tail call.
-		Packed = 1 << 13, /// Aggregate has no padding between fields.
-		Signed = 1 << 14, /// Signed integer base type.
-		Float = 1 << 15, /// Floating-point base type.
-		NeverInline = 1 << 16, /// Forbid inlining.
+		Valueless = 1UL << 0, /// Declaration has no value (`x : T`).
+		Namespace = 1UL << 1, /// Namespace block.
+		Export = 1UL << 2, /// Exported symbol.
+		Comptime = 1UL << 3, /// Evaluated at compile time.
+		AlwaysComptime = 1UL << 4, /// Must always be evaluated at compile time.
+		NeverComptime = 1UL << 5, /// Must never be evaluated at compile time.
+		Union = 1UL << 6, /// Aggregate fields overlap as a union.
+		Packed = 1UL << 7, /// Aggregate has no padding between fields.
+		Signed = 1UL << 8, /// Signed integer base type.
+		Float = 1UL << 9, /// Floating-point base type.
+		BFloat = 1UL << 10, /// Brain floating-point base type (`bf16`).
+		ReadOnly = 1UL << 11, /// Read-only binding.
+		Inline = 1UL << 12, /// Request inlining.
+		NeverInline = 1UL << 13, /// Forbid inlining.
+		Flatten = 1UL << 14, /// Flatten aggregate fields.
+		Tail = 1UL << 15, /// Tail call.
+		Terminator = 1UL << 16, /// Call through this function type terminates its enclosing block (`WF-Term`).
+		Pure = 1UL << 17, /// Function has no side effects.
+		Integer = 1UL << 18, /// Machine integer base type (`S-Numeric`).
+		Vector = 1UL << 19, /// Fixed-width SIMD vector type (`SIMD-Vector`).
 	}
 
-	uint flags = None; /// The set, one bit per flag.
+	ulong flags = None; /// The set, one bit per flag.
 }
 
 /// The two-word type `deduced type`, as a parameter's `LookupTypeOf` spells it: no declaration can shadow a name with a space in it, so resolution maps it straight to the builtin `deduced_type` (`D-Deduce`).

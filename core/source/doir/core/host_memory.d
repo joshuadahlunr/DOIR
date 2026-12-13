@@ -289,7 +289,7 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersElementPointerHoo
 	if (!resolveAddress(*evaluation, given[0], address)) return doir.core.host.HookResult.pending;
 	ecrs.registry.EntityId ptrType = given[0].entity;
 	if (ptrType == ecrs.registry.invalidEntity) ptrType = destinationType(*evaluation, call);
-	const pointer = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*evaluation.store, ptrType);
+	const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, ptrType);
 	if (pointer is null) return doir.core.host.HookResult.pending;
 	immutable elemLayout = doir.core.types.layoutOf(*evaluation, pointer.pointee);
 	if (elemLayout.isNull) return doir.core.host.HookResult.failed;
@@ -349,7 +349,7 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersStoreHook(void* h
 }
 
 private bool fieldBitLayout(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const doir.core.components.semantics.Comptime objectArg, ecrs.registry.EntityId fieldEntity, ref ulong bitOffset, ref ulong bitWidth, ref ecrs.registry.EntityId fieldType) {
-	const pointer = ecrs.context.findComponent!(doir.core.components.types.Pointer)(*evaluation.store, objectArg.entity);
+	const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, objectArg.entity);
 	if (pointer is null) return false;
 	immutable aggregate = doir.core.types.demandThrough(evaluation, pointer.pointee);
 	immutable offset = doir.core.types.fieldOffsetOf(evaluation, aggregate, fieldEntity, positionOf(evaluation, site));

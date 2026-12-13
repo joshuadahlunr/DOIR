@@ -24,13 +24,13 @@ static import ecrs.storage;
 
 /// The flag modifiers applied to a declaration, each a set of flags added at a position (`M-Lexical`, `M-Idempotent`).
 struct FlagsLog {
-	mixin doir.core.logs.Log!uint;
+	mixin doir.core.logs.Log!ulong;
 }
 
 /// The flags of a frozen declaration: the parser's `Flags` with every modifier of its log (`L-Freeze`).
 /// Cross-level queries read it by entity alone, through `flags`.
 struct FrozenFlags {
-	uint flags; /// The set, one bit per flag.
+	ulong flags; /// The set, one bit per flag.
 }
 
 /// The members `std.functions.add_overload` added to an overload set, each at a position (`TF-Overload`).
