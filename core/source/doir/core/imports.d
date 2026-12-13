@@ -591,17 +591,27 @@ version(unittest) {
 
 	private enum string miniPrelude = "type : type = {}\n"
 		~ "u8_base : type\n"
+		~ "u64_base : type\n"
+		~ "deduced_type : type = {}\n"
 		~ "compiler : namespace = {\n"
 		~ "\tpointer : (T: type) -> type\n"
+		~ "\tbuilder : namespace = {\n"
+		~ "\t\tapply_flag : (target: type, flag_bit: u64_base) -> type\n"
+		~ "\t}\n"
 		~ "}\n"
 		~ "c_str_base : type = compiler.pointer(u8_base)\n"
 		~ "std : namespace = {\n"
 		~ "\tc_string : alias = c_str_base\n"
 		~ "\tu8 : alias = u8_base\n"
 		~ "\timport : (path: c_str_base) -> u8_base\n"
+		~ "\treturn : (T: deduced type, value: T) -> T\n"
 		~ "\tmeta : namespace = {\n"
 		~ "\t\ttypes : namespace = {\n"
-		~ "\t\t\tpacked : (T: type) -> type\n"
+		~ "\t\t\tpacked : (T: type) -> type = {\n"
+		~ "\t\t\t\tbit : u64_base = 128\n"
+		~ "\t\t\t\tout : type = compiler.builder.apply_flag(T, bit)\n"
+		~ "\t\t\t\t_ : _ = std.return(out)\n"
+		~ "\t\t\t}\n"
 		~ "\t\t}\n"
 		~ "\t}\n"
 		~ "}\n";
@@ -620,7 +630,9 @@ version(unittest) {
 		auto parsedPrelude = doir.core.parse.parse(store, strings, positions, miniPrelude);
 		if (parsedMain.isNull || parsedPrelude.isNull) return false;
 		immutable u8Entity = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, parsedPrelude.get.root).related[1];
+		immutable u64Entity = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, parsedPrelude.get.root).related[2];
 		*ecrs.context.addComponent!(doir.core.components.ast.TypeDefinition)(store, u8Entity) = doir.core.components.ast.TypeDefinition(8, 8);
+		*ecrs.context.addComponent!(doir.core.components.ast.TypeDefinition)(store, u64Entity) = doir.core.components.ast.TypeDefinition(64, 64);
 		auto mainText = fp.string.clone(mainSource).get;
 		auto preludeText = fp.string.clone(miniPrelude).get;
 		if (!doir.core.evaluation.addFile(evaluation, parsedMain.get.root, "main.doir", mainText)

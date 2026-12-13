@@ -482,19 +482,91 @@ export std : namespace = {
 	// The host's queries on types, which the bodies below choose instructions by (H-Hook); the host runs them, so they have no body.
 	meta : namespace = {
 		entity_of : (T: deduced type, register: T) -> compiler.entity
-		type_of : (e: compiler.entity) -> compiler.entity
+		type_of : (e: compiler.entity) -> compiler.entity = {
+			info : compiler.attributes.core.type_of = compiler.attributes.get(e, compiler.attributes.core.id_type_of)
+			fld : compiler.entity = compiler.entity_of(compiler.attributes.core.type_of.type_entity)
+			out : compiler.entity = compiler.field_of(info, fld)
+			_ : _ = std.return(out)
+		}
 		types : namespace = {
-			size_bits : (e: compiler.entity) -> compiler.pointer_sized
-			stride_bits : (e: compiler.entity) -> compiler.pointer_sized
-			pointed_to_type : (e: compiler.entity) -> compiler.entity
-			field_offset_bits : (e: compiler.entity, field: compiler.entity) -> compiler.pointer_sized
-			is_vector : (e: compiler.entity) -> machine.u1
-			vector_lane_count : (e: compiler.entity) -> compiler.pointer_sized
+			size_bits : (e: compiler.entity) -> compiler.pointer_sized = {
+				info : compiler.attributes.core.type_definition = compiler.attributes.get(e, compiler.attributes.core.id_type_definition)
+				fld : compiler.entity = compiler.entity_of(compiler.attributes.core.type_definition.size_bits)
+				out : compiler.pointer_sized = compiler.field_of(info, fld)
+				_ : _ = std.return(out)
+			}
+			stride_bits : (e: compiler.entity) -> compiler.pointer_sized = {
+				info : compiler.attributes.core.type_definition = compiler.attributes.get(e, compiler.attributes.core.id_type_definition)
+				fld : compiler.entity = compiler.entity_of(compiler.attributes.core.type_definition.stride_bits)
+				out : compiler.pointer_sized = compiler.field_of(info, fld)
+				_ : _ = std.return(out)
+			}
+			pointed_to_type : (e: compiler.entity) -> compiler.entity = {
+				info : compiler.attributes.core.pointer_information = compiler.attributes.get(e, compiler.attributes.core.id_pointer_information)
+				fld : compiler.entity = compiler.entity_of(compiler.attributes.core.pointer_information.pointee)
+				out : compiler.entity = compiler.field_of(info, fld)
+				_ : _ = std.return(out)
+			}
+			field_offset_bits : (e: compiler.entity, field: compiler.entity) -> compiler.pointer_sized = {
+				info : compiler.attributes.core.field_layout = compiler.attributes.get(field, compiler.attributes.core.id_field_layout)
+				fld : compiler.entity = compiler.entity_of(compiler.attributes.core.field_layout.offset_bits)
+				out : compiler.pointer_sized = compiler.field_of(info, fld)
+				_ : _ = std.return(out)
+			}
+			is_vector : (e: compiler.entity) -> machine.u1 = {
+				has_ptr : machine.u1 = compiler.attributes.has(e, compiler.attributes.core.id_pointer_information)
+				yes_blk : block = {
+					info : compiler.attributes.core.pointer_information = compiler.attributes.get(e, compiler.attributes.core.id_pointer_information)
+					fld : compiler.entity = compiler.entity_of(compiler.attributes.core.pointer_information.kind)
+					kind_val : compiler.byte = compiler.field_of(info, fld)
+					eq : machine.u1 = std.integer.is_equal(kind_val, compiler.attributes.pointer_kind.vector)
+					_ : _ = std.block_result(eq)
+				}
+				no_blk : block = {
+					zero : machine.u1 = 0
+					_ : _ = std.block_result(zero)
+				}
+				out : machine.u1 = std.if(has_ptr, yes_blk, no_blk)
+				_ : _ = std.return(out)
+			}
+			vector_lane_count : (e: compiler.entity) -> compiler.pointer_sized = {
+				info : compiler.attributes.core.pointer_information = compiler.attributes.get(e, compiler.attributes.core.id_pointer_information)
+				fld : compiler.entity = compiler.entity_of(compiler.attributes.core.pointer_information.element_count)
+				out : compiler.pointer_sized = compiler.field_of(info, fld)
+				_ : _ = std.return(out)
+			}
 		}
 		numbers : namespace = {
-			is_float : (e: compiler.entity) -> machine.u1
-			is_bfloat : (e: compiler.entity) -> machine.u1
-			is_signed : (e: compiler.entity) -> machine.u1
+			has_flag : (e: compiler.entity, mask: compiler.u64) -> machine.u1 = {
+				has_f : machine.u1 = compiler.attributes.has(e, compiler.attributes.core.id_flags)
+				yes_blk : block = {
+					info : compiler.attributes.core.flags = compiler.attributes.get(e, compiler.attributes.core.id_flags)
+					fld : compiler.entity = compiler.entity_of(compiler.attributes.core.flags.bits)
+					bits : compiler.u64 = compiler.field_of(info, fld)
+					masked : compiler.u64 = std.bitwise_and(bits, mask)
+					zero : compiler.u64 = 0
+					nz : machine.u1 = std.integer.is_not_equal(masked, zero)
+					_ : _ = std.block_result(nz)
+				}
+				no_blk : block = {
+					zero : machine.u1 = 0
+					_ : _ = std.block_result(zero)
+				}
+				out : machine.u1 = std.if(has_f, yes_blk, no_blk)
+				_ : _ = std.return(out)
+			}
+			is_float : (e: compiler.entity) -> machine.u1 = {
+				out : machine.u1 = has_flag(e, compiler.attributes.flag_bits.float_flag)
+				_ : _ = std.return(out)
+			}
+			is_bfloat : (e: compiler.entity) -> machine.u1 = {
+				out : machine.u1 = has_flag(e, compiler.attributes.flag_bits.bfloat_flag)
+				_ : _ = std.return(out)
+			}
+			is_signed : (e: compiler.entity) -> machine.u1 = {
+				out : machine.u1 = has_flag(e, compiler.attributes.flag_bits.signed_flag)
+				_ : _ = std.return(out)
+			}
 		}
 	}
 

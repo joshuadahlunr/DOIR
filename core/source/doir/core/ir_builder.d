@@ -943,11 +943,24 @@ bool removeStatement(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 /// assert((ecrs.context.getComponent!(doir.core.components.ast.Flags)(store, entity).flags & doir.core.components.ast.Flags.Terminator) != 0);
 /// ---
 ecrs.registry.EntityId applyFlag(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target, ulong flagBit) {
-	if (!checkMutationAllowed(evaluation, site, target)) return ecrs.registry.invalidEntity;
 	if (flagBit != 0 && (flagBit & doir.core.modifiers.modifierFlags) == flagBit && (flagBit & (flagBit - 1)) == 0
 		&& site != ecrs.registry.invalidEntity && site != target) {
-		return doir.core.modifiers.apply(evaluation, site, target, flagBit) ? target : ecrs.registry.invalidEntity;
+		if (evaluation.readOnlyIr) {
+			cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-Freeze: cannot modify IR inside a read-only check or query", "perform IR mutations in a lowering pass");
+			return ecrs.registry.invalidEntity;
+		}
+		if (doir.core.modifiers.isOverloadSet(*evaluation.store, target)) {
+			cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "TF-Overload: an overload set is a name, not a function, so it cannot take function modifiers", "apply function modifiers to an individual member function instead");
+			return ecrs.registry.invalidEntity;
+		}
+		immutable resolved = doir.core.types.demandThrough(evaluation, target);
+		if (doir.core.types.shapeOf(*evaluation.store, resolved) == doir.core.types.Shape.none) {
+			cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-Ctor: a type is expected here, and this is a value", "pass a type, a name bound to one, or a type former's result");
+			return ecrs.registry.invalidEntity;
+		}
+		return doir.core.modifiers.apply(evaluation, site, resolved, flagBit) ? resolved : ecrs.registry.invalidEntity;
 	}
+	if (!checkMutationAllowed(evaluation, site, target)) return ecrs.registry.invalidEntity;
 	if (!addOwnedFlags(evaluation, target, flagBit)) return ecrs.registry.invalidEntity;
 	++evaluation.storeMutations;
 	return target;
@@ -1182,6 +1195,11 @@ package(doir.core) extern(C) doir.core.host.HookResult builderAppendArgumentHook
 // wrapper: C-ABI hook forwarding to `statementAt`
 /// Package-internal Level-0 `compiler.builder.statement_at` hook.
 package(doir.core) extern(C) doir.core.host.HookResult builderStatementAtHook(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count == 2 && arguments !is null && arguments[0].kind == doir.core.components.semantics.ComptimeKind.entity) {
+		if (!doir.core.evaluation.ensureBodyHydrated(*evaluation, arguments[0].entity))
+			return doir.core.host.HookResult.failed;
+	}
 	return indexedHook!statementAt(host, arguments, count, result);
 }
 

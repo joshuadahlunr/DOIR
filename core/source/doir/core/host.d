@@ -20,13 +20,11 @@ static import doir.core.components.source;
 static import doir.core.components.types;
 static import doir.core.diagnostics;
 static import doir.core.evaluation;
-static import doir.core.host_ir;
 static import doir.core.host_memory;
 static import doir.core.host_names;
 static import doir.core.host_reflection;
 static import doir.core.imports;
 static import doir.core.ir_builder;
-static import doir.core.limits;
 static import doir.core.modifiers;
 static import doir.core.positions;
 static import doir.core.primitives;
@@ -152,16 +150,6 @@ private extern(C) HookResult fromEntityHook(void* host, ecrs.registry.EntityId, 
 	return answer(result, given[0]);
 }
 
-// meta.type_of: the type a binding is declared with.
-private extern(C) HookResult typeOfHook(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
-	auto evaluation = &evaluationOf(host);
-	auto given = argumentsOf(arguments, count);
-	if (given.length != 1 || given[0].kind != doir.core.components.semantics.ComptimeKind.entity) return HookResult.pending;
-	doir.core.types.demand(*evaluation, given[0].entity);
-	auto type = doir.core.components.lowering.findPerTarget!(doir.core.components.ast.TypeOf)(*evaluation.store, given[0].entity, evaluation.activeTarget);
-	return type is null ? HookResult.pending : answer(result, doir.core.components.semantics.Comptime([type.type], 0, doir.core.components.semantics.ComptimeKind.entity));
-}
-
 
 // --- type constructors -------------------------------------------------------
 
@@ -222,24 +210,6 @@ private extern(C) HookResult distinctCopy(void* host, ecrs.registry.EntityId sit
 
 
 // --- modifiers ---------------------------------------------------------------
-
-// A flag modifier, applied from `site` (M-Flag); the result is what it modified.
-private HookResult modify(void* host, ecrs.registry.EntityId site, const(doir.core.components.semantics.Comptime)[] given, ulong flag, doir.core.components.semantics.Comptime* result) {
-	auto evaluation = &evaluationOf(host);
-	if (given.length >= 1 && given[0].kind == doir.core.components.semantics.ComptimeKind.entity
-		&& doir.core.modifiers.isOverloadSet(*evaluation.store, given[0].entity)) {
-		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "TF-Overload: an overload set is a name, not a function, so it cannot take function modifiers", "apply function modifiers to an individual member function instead");
-		return HookResult.failed;
-	}
-	immutable typeEntity = typeArgument(*evaluation, site, given, 0);
-	if (typeEntity == ecrs.registry.invalidEntity) return HookResult.failed;
-	return doir.core.modifiers.apply(*evaluation, site, typeEntity, flag) ? answer(result, doir.core.components.semantics.Comptime([typeEntity], 0, doir.core.components.semantics.ComptimeKind.entity)) : HookResult.failed;
-}
-
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult modifyHook(ulong flag)(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
-	return modify(host, site, argumentsOf(arguments, count), flag, result);
-}
 
 // meta.functions.create_overload_set: creates a fresh empty overload set (`TF-Overload`).
 private extern(C) HookResult createOverloadSetHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)*, size_t count, doir.core.components.semantics.Comptime* result) {
@@ -340,95 +310,6 @@ private extern(C) HookResult compileForHook(void* host, ecrs.registry.EntityId s
 
 // --- type queries ------------------------------------------------------------
 
-/// What a type query of `meta.types` asks.
-private enum Query : ubyte { size, alignment, stride, isType, isPointer, isArray, isVector, hasFields, isUnion, isPacked, pointee, length, vectorLaneCount, fieldCount, isInteger, isFloat, isBFloat, isSigned, isUnsigned }
-
-// Whether `typeEntity`'s size or alignment depends on the target's pointer width (pointers, `pointer_sized`, `pointer_difference`, or aggregates/arrays containing them).
-// bounded: `doir.core.limits.maxNesting`, the maximum type nesting depth
-private bool dependsOnPointerWidth(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity, size_t depth) {
-	if (depth > doir.core.limits.maxNesting || typeEntity == ecrs.registry.invalidEntity) return false;
-	auto store = evaluation.store;
-	immutable target = doir.core.types.through(*store, typeEntity);
-	if (const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, target)) {
-		if (pointer.kind == doir.core.components.types.PointerKind.pointer || pointer.kind == doir.core.components.types.PointerKind.functionPointer) return true;
-		return dependsOnPointerWidth(evaluation, pointer.pointee, depth + 1);
-	}
-	if (evaluation.strings !is null) {
-		if (const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, target)) {
-			const spelled = doir.core.strings.text(*evaluation.strings, named.value);
-			if (spelled == "pointer_sized" || spelled == "pointer_difference" || spelled == "byte_pointer")
-				return true;
-		}
-	}
-	if (doir.core.types.shapeOf(*store, target) == doir.core.types.Shape.aggregate) {
-		fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
-		scope(exit) fp.dynarray.free(fields);
-		if (doir.core.types.fieldsOf(evaluation, target, fields))
-			foreach (field; fp.dynarray.slice(fields))
-				if (const fieldType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, field))
-					if (dependsOnPointerWidth(evaluation, fieldType.type, depth + 1)) return true;
-	}
-	return false;
-}
-
-private HookResult answerNumericFlag(Query query, bool numeric, ulong flags, doir.core.components.semantics.Comptime* result) {
-	bool matches = false;
-	if (query == Query.isInteger) matches = numeric && (flags & doir.core.components.ast.Flags.Integer) != 0;
-	else if (query == Query.isFloat) matches = numeric && (flags & doir.core.components.ast.Flags.Float) != 0;
-	else if (query == Query.isBFloat) matches = numeric && (flags & doir.core.components.ast.Flags.BFloat) != 0;
-	else if (query == Query.isSigned) matches = numeric && (flags & doir.core.components.ast.Flags.Signed) != 0;
-	else if (query == Query.isUnsigned) matches = numeric && (flags & doir.core.components.ast.Flags.Integer) != 0 && (flags & doir.core.components.ast.Flags.Signed) == 0;
-	return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], matches, doir.core.components.semantics.ComptimeKind.integer));
-}
-
-// Answers `query` about the argument, read at `site` (M-Lexical).
-private HookResult ask(void* host, ecrs.registry.EntityId site, const(doir.core.components.semantics.Comptime)[] given, Query query, doir.core.components.semantics.Comptime* result) {
-	auto evaluation = &evaluationOf(host);
-	auto store = evaluation.store;
-	if (query == Query.isType) {
-		if (given.length != 1 || given[0].kind != doir.core.components.semantics.ComptimeKind.entity) return HookResult.pending;
-		immutable resolved = doir.core.types.demandThrough(*evaluation, given[0].entity);
-		return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], doir.core.types.shapeOf(*store, resolved) != doir.core.types.Shape.none, doir.core.components.semantics.ComptimeKind.integer));
-	}
-	immutable typeEntity = typeArgument(*evaluation, site, given, 0);
-	if (typeEntity == ecrs.registry.invalidEntity) return HookResult.failed;
-	immutable at = positionOf(*evaluation, site);
-	immutable shape = doir.core.types.shapeOf(*store, typeEntity);
-	immutable flags = doir.core.types.flagsAt(*evaluation, typeEntity, at);
-	auto pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, typeEntity);
-	immutable numeric = shape == doir.core.types.Shape.base;
-	final switch (query) {
-		case Query.size, Query.alignment, Query.stride:
-			auto layout = doir.core.types.layoutOf(*evaluation, typeEntity, at);
-			if (layout.isNull) return HookResult.failed;
-			if (dependsOnPointerWidth(*evaluation, typeEntity, 0))
-				doir.core.evaluation.recordTargetSensitivity(*evaluation, doir.core.evaluation.TargetSensitivity.pointerWidth, site);
-			return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], query == Query.size ? layout.get.size : query == Query.alignment ? layout.get.alignment : doir.core.types.stride(layout.get), doir.core.components.semantics.ComptimeKind.integer));
-		case Query.isType: assert(false, "answered above");
-		case Query.isPointer: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], pointer !is null && pointer.kind == doir.core.components.types.PointerKind.pointer, doir.core.components.semantics.ComptimeKind.integer));
-		case Query.isArray: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], pointer !is null && pointer.kind == doir.core.components.types.PointerKind.array, doir.core.components.semantics.ComptimeKind.integer));
-		case Query.isVector: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], pointer !is null && pointer.kind == doir.core.components.types.PointerKind.vector, doir.core.components.semantics.ComptimeKind.integer));
-		case Query.hasFields: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], shape == doir.core.types.Shape.aggregate, doir.core.components.semantics.ComptimeKind.integer));
-		case Query.isUnion: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], (flags & doir.core.components.ast.Flags.Union) != 0, doir.core.components.semantics.ComptimeKind.integer));
-		case Query.isPacked: return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], (flags & doir.core.components.ast.Flags.Packed) != 0, doir.core.components.semantics.ComptimeKind.integer));
-		case Query.pointee: return pointer is null ? HookResult.pending : answer(result, doir.core.components.semantics.Comptime([pointer.pointee], 0, doir.core.components.semantics.ComptimeKind.entity));
-		case Query.length: return pointer is null ? HookResult.pending : answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], pointer.elementCount, doir.core.components.semantics.ComptimeKind.integer));
-		case Query.vectorLaneCount: return (pointer !is null && pointer.kind == doir.core.components.types.PointerKind.vector) ? answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], pointer.elementCount, doir.core.components.semantics.ComptimeKind.integer)) : HookResult.pending;
-		case Query.fieldCount:
-			fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
-			scope(exit) fp.dynarray.free(fields);
-			if (!doir.core.types.fieldsOf(*evaluation, typeEntity, fields)) return HookResult.failed;
-			return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], fp.dynarray.size(fields), doir.core.components.semantics.ComptimeKind.integer));
-		case Query.isInteger, Query.isFloat, Query.isBFloat, Query.isSigned, Query.isUnsigned:
-			return answerNumericFlag(query, numeric, flags, result);
-	}
-}
-
-// wrapper: a table entry, which a host calls through a C function pointer
-private extern(C) HookResult askHook(Query query)(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
-	return ask(host, site, argumentsOf(arguments, count), query, result);
-}
-
 // meta.types.is_same_type: whether two types are one under S-Struct.
 private extern(C) HookResult isSameType(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
 	auto evaluation = &evaluationOf(host);
@@ -440,19 +321,6 @@ private extern(C) HookResult isSameType(void* host, ecrs.registry.EntityId site,
 	immutable same = doir.core.types.equivalent(*evaluation, firstType, secondType);
 	if (evaluation.refused) return HookResult.failed;
 	return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], same, doir.core.components.semantics.ComptimeKind.integer));
-}
-
-// meta.types.field_offset_bits: a field's offset in its aggregate, read at `site` (S-Field).
-private extern(C) HookResult fieldOffset(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
-	auto evaluation = &evaluationOf(host);
-	auto given = argumentsOf(arguments, count);
-	immutable typeEntity = typeArgument(*evaluation, site, given, 0);
-	if (typeEntity == ecrs.registry.invalidEntity || given.length != 2 || given[1].kind != doir.core.components.semantics.ComptimeKind.entity) return typeEntity == ecrs.registry.invalidEntity ? HookResult.failed : HookResult.pending;
-	immutable offset = doir.core.types.fieldOffsetOf(*evaluation, typeEntity, given[1].entity, positionOf(*evaluation, site));
-	if (offset.isNull) return evaluation.refused ? HookResult.failed : HookResult.pending;
-	if (dependsOnPointerWidth(*evaluation, typeEntity, 0))
-		doir.core.evaluation.recordTargetSensitivity(*evaluation, doir.core.evaluation.TargetSensitivity.pointerWidth, site);
-	return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], offset.get, doir.core.components.semantics.ComptimeKind.integer));
 }
 
 
@@ -1052,68 +920,25 @@ private extern(C) HookResult primitiveHook(doir.core.primitives.Operation operat
 static immutable Entry[] entries = [
 	Entry("import", &doir.core.imports.importHook),
 	Entry("load_library", &loadLibraryHook),
-	Entry("meta.entity_of", &identity), Entry("meta.from_entity", &fromEntityHook), Entry("meta.type_of", &typeOfHook),
-	Entry("meta.name_of", &doir.core.host_reflection.nameOfHook),
-	Entry("meta.member_count", &doir.core.host_reflection.memberCountHook),
-	Entry("meta.member", &doir.core.host_reflection.memberHook),
-	Entry("meta.argument_count", &doir.core.host_reflection.argumentCountHook),
-	Entry("meta.argument", &doir.core.host_reflection.argumentHook),
+	Entry("meta.entity_of", &identity), Entry("meta.from_entity", &fromEntityHook),
 	Entry("meta.call_being_inlined", &doir.core.host_reflection.callBeingInlinedHook),
-	Entry("meta.parameter_count", &doir.core.host_reflection.parameterCountHook),
-	Entry("meta.parameter", &doir.core.host_reflection.parameterHook),
-	Entry("meta.return_type", &doir.core.host_reflection.returnTypeHook),
-	Entry("meta.types.is_type", &askHook!(Query.isType)),
-	Entry("meta.types.set_attribute_id", &doir.core.host_reflection.setAttributeIdHook),
 	Entry("meta.types.array", &constructHook!(true, doir.core.components.ast.ReservedUnique.structural)),
 	Entry("meta.types.vector", &doir.core.std.vector.vectorTypeHook),
 	Entry("meta.types.pointer", &constructHook!(false, doir.core.components.ast.ReservedUnique.structural)),
 	Entry("meta.types.function_pointer", &constructHook!(false, doir.core.components.ast.ReservedUnique.functionPointer)),
-	Entry("meta.types.always_comptime", &modifyHook!(doir.core.components.ast.Flags.AlwaysComptime)),
-	Entry("meta.types.never_comptime", &modifyHook!(doir.core.components.ast.Flags.NeverComptime)),
-	Entry("meta.types.union", &modifyHook!(doir.core.components.ast.Flags.Union)),
-	Entry("meta.types.packed", &modifyHook!(doir.core.components.ast.Flags.Packed)),
 	Entry("meta.types.distinct_copy", &distinctCopy),
-	Entry("meta.types.size_bits", &askHook!(Query.size)), Entry("meta.types.align_bits", &askHook!(Query.alignment)), Entry("meta.types.stride_bits", &askHook!(Query.stride)),
 	Entry("meta.types.is_same_type", &isSameType), Entry("meta.types.converts_implicitly", &doir.core.host_reflection.convertsImplicitlyHook),
-	Entry("meta.types.is_pointer", &askHook!(Query.isPointer)), Entry("meta.types.is_array", &askHook!(Query.isArray)), Entry("meta.types.is_vector", &askHook!(Query.isVector)), Entry("meta.types.has_fields", &askHook!(Query.hasFields)),
-	Entry("meta.types.is_union", &askHook!(Query.isUnion)), Entry("meta.types.is_packed", &askHook!(Query.isPacked)), Entry("meta.types.pointed_to_type", &askHook!(Query.pointee)), Entry("meta.types.element", &askHook!(Query.pointee)),
-	Entry("meta.types.array_size", &askHook!(Query.length)), Entry("meta.types.vector_lane_count", &askHook!(Query.vectorLaneCount)), Entry("meta.types.field_count", &askHook!(Query.fieldCount)),
-	Entry("meta.types.field", &doir.core.host_reflection.fieldHook), Entry("meta.types.field_type", &doir.core.host_reflection.fieldTypeHook),
-	Entry("meta.types.field_offset_bits", &fieldOffset), Entry("meta.types.field_pointer", &doir.core.host_reflection.fieldPointerHook),
-	Entry("meta.numbers.is_integer", &askHook!(Query.isInteger)), Entry("meta.numbers.is_float", &askHook!(Query.isFloat)), Entry("meta.numbers.is_bfloat", &askHook!(Query.isBFloat)), Entry("meta.numbers.is_signed", &askHook!(Query.isSigned)), Entry("meta.numbers.is_unsigned", &askHook!(Query.isUnsigned)),
-	Entry("meta.numbers.min_value", &doir.core.host_reflection.minValueHook), Entry("meta.numbers.max_value", &doir.core.host_reflection.maxValueHook),
-	Entry("meta.numbers.not_a_number", &doir.core.host_reflection.notANumberLimitHook), Entry("meta.numbers.infinity", &doir.core.host_reflection.infinityLimitHook),
-	Entry("meta.numbers.bits_excluding_sign", &doir.core.host_reflection.bitsExcludingSignHook),
-	Entry("meta.functions.always_inline", &modifyHook!(doir.core.components.ast.Flags.Inline)),
-	Entry("meta.functions.never_inline", &modifyHook!(doir.core.components.ast.Flags.NeverInline)),
-	Entry("meta.functions.always_inline_recursively", &modifyHook!(doir.core.components.ast.Flags.Flatten)),
+	Entry("meta.functions.address", &functionAddressHook),
 	Entry("meta.functions.create_overload_set", &createOverloadSetHook),
 	Entry("meta.functions.add_overload", &addOverloadHook),
 	Entry("meta.functions.load_from_library", &loadFromLibraryHook),
 	Entry("meta.functions.set_symbol_name", &setSymbolNameHook),
 	Entry("functions.address", &functionAddressHook),
 	Entry("meta.targets.compile_for", &compileForHook),
-	Entry("meta.source_location.get", &doir.core.host_reflection.sourceLocationGetHook),
 	Entry("meta.source_location.start_line", &doir.core.host_reflection.sourceStartLineHook),
 	Entry("meta.source_location.start_column", &doir.core.host_reflection.sourceStartColumnHook),
 	Entry("meta.source_location.end_line", &doir.core.host_reflection.sourceEndLineHook),
 	Entry("meta.source_location.end_column", &doir.core.host_reflection.sourceEndColumnHook),
-	Entry("meta.ir.is_call", &doir.core.host_ir.irIsCallHook),
-	Entry("meta.ir.callee", &doir.core.host_ir.irCalleeHook),
-	Entry("meta.ir.has_body", &doir.core.host_ir.irHasBodyHook),
-	Entry("meta.ir.is_block", &doir.core.host_ir.irIsBlockHook),
-	Entry("meta.ir.parent", &doir.core.host_ir.irParentHook),
-	Entry("meta.ir.statement_count", &doir.core.host_ir.irStatementCountHook),
-	Entry("meta.ir.statement", &doir.core.host_ir.irStatementHook),
-	Entry("meta.ir.is_constant", &doir.core.host_ir.irIsConstantHook),
-	Entry("meta.ir.constant_integer", &doir.core.host_ir.irConstantIntegerHook),
-	Entry("meta.ir.replace_callee", &doir.core.host_ir.irReplaceCalleeHook),
-	Entry("meta.ir.replace_argument", &doir.core.host_ir.irReplaceArgumentHook),
-	Entry("meta.ir.replace_uses", &doir.core.host_ir.irReplaceUsesHook),
-	Entry("meta.ir.create_constant", &doir.core.host_ir.irCreateConstantHook),
-	Entry("meta.ir.create_call", &doir.core.host_ir.irCreateCallHook),
-	Entry("meta.ir.append_argument", &doir.core.host_ir.irAppendArgumentHook),
-	Entry("meta.ir.remove_statement", &doir.core.host_ir.irRemoveStatementHook),
 	Entry("numbers.integer_available", &doir.core.host_reflection.integerAvailableHook),
 	Entry("numbers.float_available", &doir.core.host_reflection.floatAvailableHook),
 	Entry("numbers.bfloat_available", &doir.core.host_reflection.bfloatAvailableHook),
@@ -1133,12 +958,6 @@ static immutable Entry[] entries = [
 	Entry("diagnostics.info", &doir.core.host_reflection.diagnosticInfoHook),
 	Entry("diagnostics.warning", &doir.core.host_reflection.diagnosticWarningHook),
 	Entry("diagnostics.error", &doir.core.host_reflection.diagnosticErrorHook),
-	Entry("attributes.id_of_type", &doir.core.host_reflection.idOfTypeHook),
-	Entry("attributes.id_of_name", &doir.core.host_reflection.idOfNameHook),
-	Entry("attributes.has", &doir.core.host_reflection.attributesHasHook),
-	Entry("attributes.mark", &doir.core.host_reflection.attributesMarkHook),
-	Entry("attributes.set", &doir.core.host_reflection.attributesSetHook),
-	Entry("attributes.get", &doir.core.host_reflection.attributesGetHook),
 	Entry("is_comptime_evaluation", &doir.core.host_reflection.isComptimeEvaluationHook),
 	Entry("static.allocate", &staticAllocateHook),
 	Entry("static.allocate_read_only", &staticAllocateReadOnlyHook),
@@ -1151,7 +970,6 @@ static immutable Entry[] entries = [
 	Entry("os.heap.allocate", &doir.core.host_memory.heapAllocateHook),
 	Entry("os.heap.reallocate", &doir.core.host_memory.heapReallocateHook),
 	Entry("os.heap.free", &doir.core.host_memory.heapFreeHook),
-	Entry("pointers.read_only", &modifyHook!(doir.core.components.ast.Flags.ReadOnly)),
 	Entry("pointers.load", &doir.core.host_memory.pointersLoadHook),
 	Entry("pointers.store", &doir.core.host_memory.pointersStoreHook),
 	Entry("pointers.offset", &doir.core.host_memory.pointersOffsetHook),
@@ -1403,18 +1221,14 @@ Hook findCompilerBuiltin(const(char)[] path) {
 	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
 	scope(exit) doir.core.evaluation.free(evaluation);
 
-	// Verify every Phase 10 hook is registered in `table` at `hostRevision`.
+	// Verify every slimmed HostServices entry is registered in `table` at `hostRevision`, and Level-0 `attributes.*`/`builder.*` hooks in `compilerEntries`.
 	static immutable string[] required = [
-		"is_comptime_evaluation", "numbers.integer_available", "numbers.float_available",
+		"is_comptime_evaluation", "numbers.integer_available", "numbers.float_available", "numbers.bfloat_available",
 		"square_root", "is_infinite", "is_not_a_number", "would_overflow.truncate", "reinterpret_bits", "copy",
-		"meta.numbers.min_value", "meta.numbers.max_value", "meta.numbers.not_a_number", "meta.numbers.infinity", "meta.numbers.bits_excluding_sign",
-		"meta.name_of", "meta.member_count", "meta.member", "meta.argument_count", "meta.argument",
-		"meta.call_being_inlined", "meta.parameter_count", "meta.parameter", "meta.return_type",
-		"meta.types.set_attribute_id", "meta.types.converts_implicitly", "meta.types.field", "meta.types.field_type", "meta.types.field_pointer",
-		"meta.source_location.get", "meta.source_location.start_line", "meta.source_location.start_column",
+		"meta.call_being_inlined", "meta.types.converts_implicitly",
+		"meta.source_location.start_line", "meta.source_location.start_column",
 		"meta.source_location.end_line", "meta.source_location.end_column",
 		"diagnostics.info", "diagnostics.warning", "diagnostics.error",
-		"attributes.id_of_type", "attributes.id_of_name", "attributes.has", "attributes.mark", "attributes.set", "attributes.get",
 		"packs.count", "packs.type_of", "packs.get",
 		"os.heap.allocate", "os.heap.reallocate", "os.heap.free",
 		"stack.load", "stack.store", "stack.push", "stack.pop", "stack.allocate", "stack.top",
@@ -1422,7 +1236,16 @@ Hook findCompilerBuiltin(const(char)[] path) {
 		"pointers.difference", "pointers.is_null", "pointers.null", "pointers.load_field", "pointers.store_field",
 	];
 	foreach (name; required)
-		assert(find(table, name, doir.core.host_names.hostRevision) !is null, "Phase 10 HostServices entry registered");
+		assert(find(table, name, doir.core.host_names.hostRevision) !is null, "HostServices entry registered");
+	static immutable string[] requiredCompiler = [
+		"field_of", "retype_string", "handle_equal",
+		"attributes.id_of_type", "attributes.id_of_name", "attributes.set_attribute_id",
+		"attributes.has", "attributes.mark", "attributes.set", "attributes.get",
+		"attributes.query_count", "attributes.query_at", "attributes.active_target",
+		"builder.create_call", "builder.apply_flag", "builder.add_extra_successor",
+	];
+	foreach (name; requiredCompiler)
+		assert(findCompilerBuiltin(name) !is null, "Level-0 compiler builtin registered");
 
 	immutable siteA = ecrs.context.addEntity(store);
 	immutable siteB = ecrs.context.addEntity(store);
@@ -1436,7 +1259,7 @@ Hook findCompilerBuiltin(const(char)[] path) {
 	assert(find(table, "is_comptime_evaluation", doir.core.host_names.hostRevision)(&evaluation, siteA, siteA, siteA, null, 0, &output) == HookResult.done, "is_comptime_evaluation succeeds");
 	assert(output.bits == 1, "is_comptime_evaluation returns 1 when folding");
 
-	// Attribute id pinning, uniqueness, and C-Order lexical visibility.
+	// Attribute id pinning, uniqueness, and C-Order lexical visibility via Level-0 `compiler.attributes.*`.
 	immutable markerA = ecrs.context.addEntity(store);
 	immutable markerB = ecrs.context.addEntity(store);
 	immutable target = ecrs.context.addEntity(store);
@@ -1446,22 +1269,26 @@ Hook findCompilerBuiltin(const(char)[] path) {
 	cast(void) ecrs.context.setComponent!(doir.core.components.ast.Block)(store, markerB, doir.core.components.ast.Block.init);
 	immutable doir.core.components.semantics.Comptime[2] pinOne = [
 		doir.core.components.semantics.Comptime([markerA], 0, doir.core.components.semantics.ComptimeKind.entity),
-		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 1, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 64, doir.core.components.semantics.ComptimeKind.integer),
 	];
-	assert(find(table, "meta.types.set_attribute_id", doir.core.host_names.hostRevision)(&evaluation, siteA, siteA, siteA, pinOne.ptr, 2, &output) == HookResult.done, "pinning attribute id 1 succeeds");
+	assert(findCompilerBuiltin("attributes.set_attribute_id")(&evaluation, siteA, siteA, siteA, pinOne.ptr, 2, &output) == HookResult.done, "pinning attribute id 64 succeeds");
 	immutable doir.core.components.semantics.Comptime[2] pinConflict = [
 		doir.core.components.semantics.Comptime([markerB], 0, doir.core.components.semantics.ComptimeKind.entity),
-		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 1, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 64, doir.core.components.semantics.ComptimeKind.integer),
 	];
-	assert(find(table, "meta.types.set_attribute_id", doir.core.host_names.hostRevision)(&evaluation, siteA, siteA, siteA, pinConflict.ptr, 2, &output) == HookResult.failed, "AT-Id rejects duplicate id 1");
+	assert(findCompilerBuiltin("attributes.set_attribute_id")(&evaluation, siteA, siteA, siteA, pinConflict.ptr, 2, &output) == HookResult.failed, "AT-Id rejects duplicate id 64");
 	immutable doir.core.components.semantics.Comptime[2] markArgs = [
 		doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.entity),
-		doir.core.components.semantics.Comptime([markerA], 0, doir.core.components.semantics.ComptimeKind.entity),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 64, doir.core.components.semantics.ComptimeKind.integer),
 	];
-	assert(find(table, "attributes.mark", doir.core.host_names.hostRevision)(&evaluation, siteB, siteB, siteB, markArgs.ptr, 2, &output) == HookResult.done, "attributes.mark at siteB succeeds");
-	assert(find(table, "attributes.has", doir.core.host_names.hostRevision)(&evaluation, siteA, siteA, siteA, markArgs.ptr, 2, &output) == HookResult.done, "attributes.has at earlier siteA succeeds");
+	assert(findCompilerBuiltin("attributes.mark")(&evaluation, siteB, siteB, siteB, markArgs.ptr, 2, &output) == HookResult.done, "attributes.mark at siteB succeeds");
+	immutable doir.core.components.semantics.Comptime[2] hasArgs = [
+		doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.entity),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 64, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	assert(findCompilerBuiltin("attributes.has")(&evaluation, siteA, siteA, siteA, hasArgs.ptr, 2, &output) == HookResult.done, "attributes.has at earlier siteA succeeds");
 	assert(output.bits == 0, "C-Order hides attribute added at later siteB when read at siteA");
-	assert(find(table, "attributes.has", doir.core.host_names.hostRevision)(&evaluation, siteB, siteB, siteB, markArgs.ptr, 2, &output) == HookResult.done, "attributes.has at siteB succeeds");
+	assert(findCompilerBuiltin("attributes.has")(&evaluation, siteB, siteB, siteB, hasArgs.ptr, 2, &output) == HookResult.done, "attributes.has at siteB succeeds");
 	assert(output.bits == 1, "C-Order sees attribute at siteB");
 
 	// Comptime heap + checked load/store hooks through HostServices.

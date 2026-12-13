@@ -138,8 +138,9 @@ os : namespace = {
 		_ : type = std.types.never_comptime(count_t)
 		_ : type = std.types.never_comptime(argument_t)
 		_ : type = std.types.never_comptime(environment_t)
+		_ : type = std.functions.mark_terminator(exit_t)
 
-		// Ends the program with `status`; it does not return.
+		// Ends the program with `status`; it does not return (`WF-Term`).
 		export exit : exit_t
 		// How many arguments the program was started with, its own name first.
 		export argument_count : count_t
@@ -218,6 +219,7 @@ os : namespace = {
 		// Starts a thread running `entry(argument)` and returns its handle; `entry` must follow the platform's C calling convention (rule OS-Sig).
 		// It is an inline wrapper over `start`, since a function pointer type cannot be written below `std` (rule FP-Type).
 		create_t : type = (entry: entry_pointer, argument: std.byte_pointer) -> result
+		_ : type = std.types.never_comptime(create_t)
 		_ : type = std.functions.always_inline(create_t)
 		export create : create_t = {
 			entry_address : std.byte_pointer = std.reinterpret_bits(entry)

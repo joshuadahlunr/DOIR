@@ -1123,18 +1123,21 @@ private Lowered lowerToRuntime(ref State state, ecrs.registry.EntityId line, ecr
 
 private bool isEffectfulHook(const(char)[] path) {
 	return fp.string.startsWith(path, "meta.ir.")
+		|| fp.string.startsWith(path, "meta.builder.")
+		|| fp.string.startsWith(path, "meta.attributes.")
 		|| path == "diagnostics.assert"
 		|| path == "diagnostics.info" || path == "diagnostics.warning" || path == "diagnostics.error"
 		|| path == "attributes.mark" || path == "attributes.set" || path == "meta.types.set_attribute_id"
 		|| path == "meta.types.always_comptime" || path == "meta.types.never_comptime"
 		|| path == "meta.types.union" || path == "meta.types.packed"
 		|| path == "meta.functions.always_inline" || path == "meta.functions.never_inline"
-		|| path == "meta.functions.always_inline_recursively" || path == "pointers.read_only";
+		|| path == "meta.functions.always_inline_recursively" || path == "meta.functions.mark_terminator"
+		|| path == "functions.mark_terminator" || path == "pointers.read_only";
 }
 
 private bool isPerExecutionPrimitive(const(char)[] path, LowerMode mode) {
 	if (fp.string.startsWith(path, "stack.") || fp.string.startsWith(path, "os.")) return true;
-	if (mode == LowerMode.comptime && (fp.string.startsWith(path, "meta.ir.") || fp.string.startsWith(path, "diagnostics.") || fp.string.startsWith(path, "meta.source_location."))) return true;
+	if (mode == LowerMode.comptime && (fp.string.startsWith(path, "meta.ir.") || fp.string.startsWith(path, "meta.builder.") || fp.string.startsWith(path, "attributes.") || fp.string.startsWith(path, "meta.attributes.") || fp.string.startsWith(path, "diagnostics.") || fp.string.startsWith(path, "meta.source_location."))) return true;
 	return mode == LowerMode.runtime && fp.string.startsWith(path, "pointers.") && path != "pointers.read_only" && path != "pointers.null";
 }
 

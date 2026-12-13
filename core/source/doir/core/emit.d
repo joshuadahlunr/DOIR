@@ -1567,6 +1567,13 @@ private doir.core.lowering.Lowered executeLine(ref BodyRunner runner, ecrs.regis
 				return fp.dynarray.pushBack(runner.bindings, MachineBinding(line, runnerLineType(runner, line), doir.core.components.semantics.Comptime([resolved], 0, doir.core.components.semantics.ComptimeKind.entity))) ? doir.core.lowering.Lowered.done : refuseEmit(*evaluation);
 		}
 	}
+	if (fp.string.startsWith(path, "meta.types.") || fp.string.startsWith(path, "meta.numbers.")) {
+		doir.core.components.semantics.Comptime fastResult;
+		if (tryFastMetaQuery(runner, line, path, rawArgs, fastResult)) {
+			immutable type = inferArgType(*evaluation, fastResult, runnerLineType(runner, line));
+			return fp.dynarray.pushBack(runner.bindings, MachineBinding(line, type, fastResult)) ? doir.core.lowering.Lowered.done : refuseEmit(*evaluation);
+		}
+	}
 
 	doir.core.components.semantics.Comptime[maxMachineArguments] values;
 	foreach (i, argument; rawArgs) {
@@ -1647,6 +1654,58 @@ private doir.core.lowering.Lowered executeMachineCall(ref BodyRunner runner, ecr
 	if (ran != doir.core.lowering.Lowered.done) return ran;
 	immutable type = inferArgType(*evaluation, calledValue, runnerLineType(runner, line));
 	return fp.dynarray.pushBack(runner.bindings, MachineBinding(line, type, calledValue)) ? doir.core.lowering.Lowered.done : refuseEmit(*evaluation);
+}
+
+// Fast-path direct ECRS read inside `BodyRunner` for pure Level-1 `meta.types.*` and `meta.numbers.*` queries (`AT-Core`).
+private bool tryFastMetaQuery(ref BodyRunner runner, ecrs.registry.EntityId line, const(char)[] path, const(ecrs.registry.EntityId)[] rawArgs, ref doir.core.components.semantics.Comptime outValue) {
+	auto evaluation = runner.evaluation;
+	auto store = evaluation.store;
+	if (rawArgs.length == 0) return false;
+	const first = lookUpMachineOperand(runner, rawArgs[0]);
+	if (first.isNull || first.get.value.kind != doir.core.components.semantics.ComptimeKind.entity) return false;
+	immutable target = doir.core.types.demandThrough(*evaluation, first.get.value.entity);
+	if (target == ecrs.registry.invalidEntity) return false;
+	immutable resultType = runnerLineType(runner, line);
+	if (path == "meta.types.size_bits" || path == "meta.types.align_bits" || path == "meta.types.stride_bits") {
+		immutable layout = doir.core.types.layoutOf(*evaluation, target, doir.core.positions.end);
+		if (layout.isNull) return false;
+		ulong bits = doir.core.types.stride(layout.get);
+		if (path == "meta.types.size_bits") bits = layout.get.size;
+		else if (path == "meta.types.align_bits") bits = layout.get.alignment;
+		outValue = doir.core.components.semantics.Comptime([resultType], bits, doir.core.components.semantics.ComptimeKind.integer);
+		return true;
+	}
+	if (path == "meta.types.pointed_to_type" || path == "meta.types.is_vector" || path == "meta.types.vector_lane_count") {
+		const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, target);
+		if (path == "meta.types.is_vector") {
+			immutable matched = pointer !is null && pointer.kind == doir.core.components.types.PointerKind.vector;
+			outValue = doir.core.components.semantics.Comptime([resultType], matched ? 1UL : 0UL, doir.core.components.semantics.ComptimeKind.integer);
+			return true;
+		}
+		if (pointer is null) return false;
+		if (path == "meta.types.pointed_to_type")
+			outValue = doir.core.components.semantics.Comptime([pointer.pointee], 0, doir.core.components.semantics.ComptimeKind.entity);
+		else
+			outValue = doir.core.components.semantics.Comptime([resultType], pointer.elementCount, doir.core.components.semantics.ComptimeKind.integer);
+		return true;
+	}
+	if (path == "meta.types.field_offset_bits" && rawArgs.length == 2) {
+		const second = lookUpMachineOperand(runner, rawArgs[1]);
+		if (second.isNull || second.get.value.kind != doir.core.components.semantics.ComptimeKind.entity) return false;
+		immutable offset = doir.core.types.fieldOffsetOf(*evaluation, target, second.get.value.entity, doir.core.positions.end);
+		if (offset.isNull) return false;
+		outValue = doir.core.components.semantics.Comptime([resultType], offset.get, doir.core.components.semantics.ComptimeKind.integer);
+		return true;
+	}
+	if (path == "meta.numbers.is_float" || path == "meta.numbers.is_bfloat" || path == "meta.numbers.is_signed") {
+		immutable flags = doir.core.types.flagsAt(*evaluation, target, doir.core.positions.end);
+		ulong bit = doir.core.components.ast.Flags.Signed;
+		if (path == "meta.numbers.is_float") bit = doir.core.components.ast.Flags.Float;
+		else if (path == "meta.numbers.is_bfloat") bit = doir.core.components.ast.Flags.BFloat;
+		outValue = doir.core.components.semantics.Comptime([resultType], (flags & bit) != 0 ? 1UL : 0UL, doir.core.components.semantics.ComptimeKind.integer);
+		return true;
+	}
+	return false;
 }
 
 

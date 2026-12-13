@@ -267,9 +267,12 @@ private HookLookup hookOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.r
 	char[256] buffer;
 	const path = pathBelowStd(evaluation, callee, buffer);
 	if (path.length == 0) return HookLookup.init;
+	auto hook = doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision);
+	if (hook !is null) return HookLookup(hook, true);
+	if (doir.core.evaluation.hasBody(*evaluation.store, callee)) return HookLookup.init;
 	bool listed = false;
 	foreach (name; doir.core.host_names.hookNames) listed |= name == path;
-	return HookLookup(doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision), listed);
+	return HookLookup(null, listed);
 }
 
 // Whether `callee` is a bodyless `compiler` builtin that `Evaluation.builtinHook` folds (H-Boot, P-Full).
@@ -312,7 +315,12 @@ private Folding foldCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	auto store = evaluation.store;
 	auto call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, declaration);
 	if (call is null) return Folding.notACall;
-	immutable callee = through(*store, call.callee);
+	ecrs.registry.EntityId callee = through(*store, call.callee);
+	if (frame !is null) {
+		const boundCallee = valueIn(evaluation, frame, callee);
+		if (!boundCallee.isNull && boundCallee.get.kind == doir.core.components.semantics.ComptimeKind.entity && boundCallee.get.entity != ecrs.registry.invalidEntity)
+			callee = through(*store, boundCallee.get.entity);
+	}
 	auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, declaration);
 	char[256] pathBuffer;
 	const stdName = pathBelowStd(evaluation, callee, pathBuffer);
@@ -322,7 +330,7 @@ private Folding foldCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 		result = doir.core.components.semantics.Comptime([sourceEntityIn(*store, frame, inputs.related[0])], 0, doir.core.components.semantics.ComptimeKind.entity);
 		return Folding.folded;
 	}
-	immutable entityFirstArg = stdName == "attributes.has" || stdName == "attributes.mark" || stdName == "attributes.set" || stdName == "attributes.get" || stdName == "meta.types.field_pointer" || stdName == "targets.compile_for" || stdName == "functions.address";
+	immutable entityFirstArg = stdName == "attributes.has" || stdName == "attributes.mark" || stdName == "attributes.set" || stdName == "attributes.get" || stdName == "targets.compile_for" || stdName == "functions.address";
 	fp.dynarray.DynamicArray!(doir.core.components.semantics.Comptime) values;
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) sources;
 	scope(exit) fp.dynarray.free(values);
@@ -911,13 +919,18 @@ version(unittest) {
 	static import doir.core.parse;
 	static import doir.core.semantics;
 
-	private enum builtinText = "type : type = {}\ndeduced_type : type = {}\nnamespace : type = {}\nblock : type = {}\ncompiler : namespace = {\n\tbase_type : type\n\tpointer : type\n}\n";
+	private enum builtinText = "type : type = {}\ndeduced_type : type = {}\nnamespace : type = {}\nblock : type = {}\ncompiler : namespace = {\n\tentity : type = {}\n\tbase_type : type\n\tpointer : type\n\t%1b : u64 = 1\n\t%64b : u64 = 64\n\tbit : type = base_type(%1b, %1b)\n\tu64 : type = base_type(%64b, %64b)\n\tfield_of : (T: deduced type, value: T, field: entity) -> _\n\tattributes : namespace = {\n\t\thas : (target: entity, id: u64) -> bit\n\t\tget : (target: entity, id: u64) -> _\n\t\tflags : type = {\n\t\t\tbits : u64\n\t\t}\n\t\ttype_definition : type = {\n\t\t\tsize_bits : u64\n\t\t\talign_bits : u64\n\t\t\tstride_bits : u64\n\t\t\tunique : u64\n\t\t}\n\t}\n\tbuilder : namespace = {\n\t\tapply_flag : (target: entity, flag_bit: u64) -> entity\n\t}\n}\n";
 
 	// A std with the hooks and a wrapper of each kind the tests fold, over two integer types.
 	private enum stdText = "%1 : std.u64 = 1\n%8 : std.u64 = 8\n%64 : std.u64 = 64\n"
 		~ "std : namespace = {\n\tu1 : type = compiler.base_type(%1, %1)\n\tu8 : type = compiler.base_type(%8, %8)\n\tu64 : type = compiler.base_type(%64, %64)\n\tbytes : type = compiler.pointer(u8)\n"
-		~ "\tmeta : namespace = {\n\t\tentity : type = {}\n\t\tentity_of : (v: type) -> entity\n\t\tfrom_entity : (e: entity) -> type\n"
-		~ "\t\ttypes : namespace = {\n\t\t\tpointer : (e: entity) -> entity\n\t\t\tpacked : (e: entity) -> entity\n\t\t\tis_packed : (e: entity) -> u1\n\t\t\tis_same_type : (a: entity, b: entity) -> u1\n\t\t\tsize_bits : (e: entity) -> u64\n\t\t}\n\t}\n"
+		~ "\tmeta : namespace = {\n\t\tentity : type = {}\n\t\tentity_of : (T: deduced type, v: T) -> entity\n\t\tfrom_entity : (e: entity) -> type\n"
+		~ "\t\ttypes : namespace = {\n\t\t\tpointer : (e: entity) -> entity\n"
+		~ "\t\t\tpacked : (e: entity) -> entity = {\n\t\t\t\tbit : u64 = 128\n\t\t\t\tout : entity = compiler.builder.apply_flag(e, bit)\n\t\t\t\t_ : _ = std.return(out)\n\t\t\t}\n"
+		~ "\t\t\tis_packed : (e: entity) -> u1 = {\n\t\t\t\tid : u64 = 2\n\t\t\t\thas_f : u1 = compiler.attributes.has(e, id)\n\t\t\t\tcheck : block = {\n\t\t\t\t\tinfo : compiler.attributes.flags = compiler.attributes.get(e, id)\n\t\t\t\t\tbits_field : entity = entity_of(compiler.attributes.flags.bits)\n\t\t\t\t\tbits : u64 = compiler.field_of(info, bits_field)\n\t\t\t\t\tmask : u64 = 128\n\t\t\t\t\tmasked : u64 = std.bitwise_and(bits, mask)\n\t\t\t\t\tzero : u64 = 0\n\t\t\t\t\tmatches : u1 = std.integer.is_not_equal(masked, zero)\n\t\t\t\t\t_ : _ = std.block_result(matches)\n\t\t\t\t}\n\t\t\t\tabsent : block = {\n\t\t\t\t\tno : u1 = 0\n\t\t\t\t\t_ : _ = std.block_result(no)\n\t\t\t\t}\n\t\t\t\tout : u1 = std.if(has_f, check, absent)\n\t\t\t\t_ : _ = std.return(out)\n\t\t\t}\n"
+		~ "\t\t\tis_same_type : (a: entity, b: entity) -> u1\n"
+		~ "\t\t\tsize_bits : (e: entity) -> u64 = {\n\t\t\t\tid : u64 = 8\n\t\t\t\tinfo : compiler.attributes.type_definition = compiler.attributes.get(e, id)\n\t\t\t\tsize_field : entity = entity_of(compiler.attributes.type_definition.size_bits)\n\t\t\t\tout : u64 = compiler.field_of(info, size_field)\n\t\t\t\t_ : _ = std.return(out)\n\t\t\t}\n"
+		~ "\t\t}\n\t}\n"
 		~ "\ttypes : namespace = {\n\t\tpointer : (in: type) -> type = {\n\t\t\te : meta.entity = meta.entity_of(in)\n\t\t\tout_entity : meta.entity = meta.types.pointer(e)\n\t\t\tout : type = meta.from_entity(out_entity)\n\t\t\t_ : _ = std.return(out)\n\t\t}\n"
 		~ "\t\tpacked : (in: type) -> type = {\n\t\t\te : meta.entity = meta.entity_of(in)\n\t\t\tout_entity : meta.entity = meta.types.packed(e)\n\t\t\tout : type = meta.from_entity(out_entity)\n\t\t\t_ : _ = std.return(out)\n\t\t}\n"
 		~ "\t\tis_packed : (in: type) -> u1 = {\n\t\t\te : meta.entity = meta.entity_of(in)\n\t\t\tanswer : u1 = meta.types.is_packed(e)\n\t\t\t_ : _ = std.return(answer)\n\t\t}\n"
@@ -925,7 +938,8 @@ version(unittest) {
 		~ "\t\tpick : (flag: u1) -> u8 = {\n\t\t\tyes : block = {\n\t\t\t\tone : u8 = 1\n\t\t\t\t_ : _ = std.block_result(one)\n\t\t\t}\n\t\t\tno : block = {\n\t\t\t\tzero : u8 = 0\n\t\t\t\t_ : _ = std.block_result(zero)\n\t\t\t}\n\t\t\tout : u8 = std.if(flag, yes, no)\n\t\t\t_ : _ = std.return(out)\n\t\t}\n"
 		~ "\t\tforever : (in: type) -> type = {\n\t\t\tagain : type = std.types.forever(in)\n\t\t\t_ : _ = std.return(again)\n\t\t}\n\t}\n"
 		~ "\tdiagnostics : namespace = {\n\t\tassert : (condition: u1, message: bytes)\n\t}\n\treturn : (T: deduced type, value: T) -> T\n\tblock_result : (T: deduced type, value: T) -> T\n\tif : (condition: u1, then: block, else: block) -> _\n"
-		~ "\tinteger : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t\tdivide : (T: deduced type, a: T, b: T) -> T\n\t\tis_less : (T: deduced type, a: T, b: T) -> u1\n\t}\n}\n";
+		~ "\tbitwise_and : (T: deduced type, a: T, b: T) -> T\n"
+		~ "\tinteger : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t\tdivide : (T: deduced type, a: T, b: T) -> T\n\t\tis_less : (T: deduced type, a: T, b: T) -> u1\n\t\tis_not_equal : (T: deduced type, a: T, b: T) -> u1\n\t}\n}\n";
 
 	private struct Fixture {
 		ecrs.context.Context store;

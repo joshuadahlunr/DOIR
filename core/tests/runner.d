@@ -37,7 +37,6 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"doir.core.std.os",
 	"doir.core.typing",
 	"doir.core.host_names",
-	"doir.core.host_ir",
 	"doir.core.attributes",
 	"doir.core.ir_builder",
 	"doir.core.host",
