@@ -5,6 +5,7 @@
 // expect: u64 = 3
 // expect: u64 = 1084227584
 // expect: u64 = 4617315517961601024, i64 = 4617315517961601024, f64 = 5
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
 one_and_a_half : std.numbers.f64 = 1.5
 x : std.numbers.f64 = std.comptime_to_runtime(one_and_a_half)
 doubled : std.numbers.f64 = std.float.add(x, x)

@@ -181,7 +181,7 @@ private void publishStale(ref doir.lsp.session.Session session) {
 		session.engine.refused = false;
 		if (opened.open && !doir.source.reportSyntaxErrors(*session.engine, opened.file, manager)) cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory gathering diagnostics\n");
 		if (opened.open && session.workspace !is null) {
-			const prelude = doir.build.Prelude(session.prelude, session.moduleRoot);
+			const prelude = doir.build.Prelude(session.prelude, session.moduleRoot, null, session.builtinOverlay);
 			if (!doir.lsp.semantics.checkDocument(*session.workspace, *session.engine, *session.strings, prelude, opened.file, manager))
 				cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory checking a document\n");
 		}
@@ -204,7 +204,7 @@ private void publish(ref doir.lsp.session.Session session, ref doir.lsp.session.
 		session.engine.refused = false;
 		if (!doir.source.reportSyntaxErrors(*session.engine, opened.file, manager)) cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory gathering diagnostics\n");
 		if (session.workspace !is null) {
-			const prelude = doir.build.Prelude(session.prelude, session.moduleRoot);
+			const prelude = doir.build.Prelude(session.prelude, session.moduleRoot, null, session.builtinOverlay);
 			if (!doir.lsp.semantics.checkDocument(*session.workspace, *session.engine, *session.strings, prelude, opened.file, manager))
 				cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory checking a document\n");
 		}
@@ -480,8 +480,9 @@ private bool handle(ref doir.lsp.session.Session session, const(char)[] message)
 /// Params:
 ///   input = Input `input`.
 ///   output = Input `output`.
-///   prelude = Where `standard.doir` and `reference/` are, so hover can build a document; null builds nothing.
+///   prelude = Where `builtin.doir`, `std/standard.doir`, and `reference/` are, so hover can build a document; null builds nothing.
 ///   moduleRoot = Optional root directory for mirrored `.bin.doir` cache lookup; null disables cache writes.
+///   builtinOverlay = Optional user `builtin.doir` overlay path; null disables user overlay.
 ///
 /// Returns: Result of the operation.
 ///
@@ -495,7 +496,7 @@ private bool handle(ref doir.lsp.session.Session session, const(char)[] message)
 /// assert(fp.io.close(output.reading));
 /// assert(fp.io.close(output.writing));
 /// ---
-int run(fp.io.Descriptor input, fp.io.Descriptor output, const(char)[] prelude = null, const(char)[] moduleRoot = null) {
+int run(fp.io.Descriptor input, fp.io.Descriptor output, const(char)[] prelude = null, const(char)[] moduleRoot = null, const(char)[] builtinOverlay = null) {
 	auto store = ecrs.context.create();
 	scope(exit) ecrs.context.free(store);
 	auto engine = doir.query.create(store);
@@ -512,6 +513,7 @@ int run(fp.io.Descriptor input, fp.io.Descriptor output, const(char)[] prelude =
 	auto session = doir.lsp.session.Session(&engine, &strings, output);
 	session.prelude = prelude;
 	session.moduleRoot = moduleRoot;
+	session.builtinOverlay = builtinOverlay;
 	session.workspace = &workspace;
 	scope(exit) {
 		doir.lsp.session.freeImported(session);

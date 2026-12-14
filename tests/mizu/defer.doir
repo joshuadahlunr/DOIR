@@ -7,6 +7,7 @@
 // expect: u64 = 659,
 // expect: u64 = 121212,
 
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
 u64_ptr : type = std.types.pointer(std.numbers.u64)
 
 push_digit : (acc: u64_ptr, d: std.numbers.u64) -> void = {

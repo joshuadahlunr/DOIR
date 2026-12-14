@@ -1,5 +1,6 @@
 // The smallest lowered program (`L-Entry`): a constant crosses to runtime (`C-ToRuntime`), one is added to it, and the sum is printed, each line becoming Mizu's instructions (`L-Lower`).
 // expect: u64 = 6
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
 x : std.numbers.u64 = 5
 x_runtime : std.numbers.u64 = std.comptime_to_runtime(x)
 one : std.numbers.u64 = 1

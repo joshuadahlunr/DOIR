@@ -4,6 +4,7 @@
 // expect: u64 = 333
 // expect: u64 = 444
 // expect: u64 = 555
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
 true_constant : std.u1 = 1
 false_constant : std.u1 = 0
 yes : std.u1 = std.comptime_to_runtime(true_constant)

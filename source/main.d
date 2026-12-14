@@ -46,6 +46,7 @@ static import ecrs.registry;
 static import ecrs.schedules;
 static import fp.dynarray;
 static import fp.io;
+static import fp.os;
 static import fp.pointer;
 static import fp.string;
 static import fp.string.numbers;
@@ -406,7 +407,7 @@ private bool reportUnwritable(ref diagnose.Manager manager, const(char)[] output
 	return false;
 }
 
-// The checkout holding `bin/doir`, one directory above the executable's, where `standard.doir` and `reference/` are; an owned fp string, null on refusal.
+// The checkout holding `bin/doir`, one directory above the executable's, where `builtin.doir`, `std/standard.doir` and `reference/` are; an owned fp string, null on refusal.
 private fp.string.String preludeOf(const(char)[] executable) {
 	size_t end = executable.length;
 	while (end > 0 && executable[end - 1] != '/' && executable[end - 1] != '\\') --end;
@@ -414,6 +415,60 @@ private fp.string.String preludeOf(const(char)[] executable) {
 	if (fp.string.concatenate(directory, executable[0 .. end]) && fp.string.concatenate(directory, "../")) return directory;
 	fp.string.free(directory);
 	return fp.string.String.init;
+}
+
+private fp.string.String readEnvironmentVar(const(char)[] name) {
+	char[512] small;
+	immutable needed = fp.os.copyEnvironment(name, small[]);
+	if (needed <= 0) return fp.string.String.init;
+	if (cast(size_t) needed <= small.length) return fp.string.clone(small[0 .. cast(size_t) needed]).get(fp.string.String.init);
+	auto buffer = fp.pointer.allocate!char(cast(size_t) needed);
+	if (buffer is null) return fp.string.String.init;
+	scope(exit) fp.pointer.free(buffer);
+	immutable copied = fp.os.copyEnvironment(name, buffer[0 .. cast(size_t) needed]);
+	if (copied <= 0) return fp.string.String.init;
+	return fp.string.clone(buffer[0 .. cast(size_t) copied]).get(fp.string.String.init);
+}
+
+private fp.string.String defaultOverlayPath() {
+	version(Windows) {
+		auto base = readEnvironmentVar("APPDATA");
+		scope(exit) fp.string.free(base);
+		if (fp.string.size(base) == 0) return fp.string.String.init;
+		return fp.string.joined(fp.string.slice(base), "\\doir\\builtin.doir").get(fp.string.String.init);
+	} else {
+		auto xdg = readEnvironmentVar("XDG_CONFIG_HOME");
+		scope(exit) fp.string.free(xdg);
+		if (fp.string.size(xdg) > 0)
+			return fp.string.joined(fp.string.slice(xdg), "/doir/builtin.doir").get(fp.string.String.init);
+		auto home = readEnvironmentVar("HOME");
+		scope(exit) fp.string.free(home);
+		if (fp.string.size(home) == 0) return fp.string.String.init;
+		return fp.string.joined(fp.string.slice(home), "/.config/doir/builtin.doir").get(fp.string.String.init);
+	}
+}
+
+// Discovers the optional user `builtin.doir` overlay: `$DOIR_BUILTIN` (`"none"` disables), else `$XDG_CONFIG_HOME/doir/builtin.doir`, else `$HOME/.config/doir/builtin.doir` when present.
+private fp.string.String findBuiltinOverlay() {
+	auto explicit = readEnvironmentVar("DOIR_BUILTIN");
+	if (fp.string.size(explicit) > 0) {
+		if (fp.string.slice(explicit) == "none") {
+			fp.string.free(explicit);
+			return fp.string.String.init;
+		}
+		return explicit;
+	}
+	fp.string.free(explicit);
+	auto candidate = defaultOverlayPath();
+	if (candidate.isNull) return fp.string.String.init;
+	const probe = fp.io.readFile(fp.string.slice(candidate));
+	if (probe.isNull) {
+		fp.string.free(candidate);
+		return fp.string.String.init;
+	}
+	auto probeOwned = cast(fp.string.String) probe.get;
+	fp.string.free(probeOwned);
+	return candidate;
 }
 
 // Parsed arguments for `doir --humanize`.
@@ -611,9 +666,12 @@ extern(C) int main(int argc, char** argv) {
 		cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory finding standard.doir\n"); // failing either way
 		return 1;
 	}
+	auto overlay = findBuiltinOverlay();
+	scope(exit) fp.string.free(overlay);
+	const userPrelude = doir.build.Prelude(fp.string.slice(prelude), null, null, fp.string.slice(overlay));
 	if (mode == "--humanize") return runHumanizeCommand(argc, argv, fp.string.slice(prelude));
-	if (mode == "--debug-print") return runDebugPrintCommand(argc, argv, doir.build.Prelude(fp.string.slice(prelude)));
-	if (mode == "run") return runTargetCommand(argc, argv, doir.build.Prelude(fp.string.slice(prelude)));
+	if (mode == "--debug-print") return runDebugPrintCommand(argc, argv, userPrelude);
+	if (mode == "run") return runTargetCommand(argc, argv, userPrelude);
 	if (mode == "lsp") {
 		const(char)[] lspModuleRoot = null;
 		for (int i = 2; i < argc; ++i) {
@@ -621,7 +679,7 @@ extern(C) int main(int argc, char** argv) {
 			if (fp.string.startsWith(argument, "--module-root=")) lspModuleRoot = argument["--module-root=".length .. $];
 			else if (argument == "--module-root" && i + 1 < argc) lspModuleRoot = fp.string.slice(argv[++i]);
 		}
-		return doir.lsp.server.run(fp.io.Descriptor(0), fp.io.Descriptor(1), fp.string.slice(prelude), lspModuleRoot);
+		return doir.lsp.server.run(fp.io.Descriptor(0), fp.io.Descriptor(1), fp.string.slice(prelude), lspModuleRoot, fp.string.slice(overlay));
 	}
 	if (mode == "--corpus") return checkFiles(argc, argv, doir.build.Prelude(fp.string.slice(prelude)));
 	if (mode == "--syntax") {
@@ -633,7 +691,7 @@ extern(C) int main(int argc, char** argv) {
 	immutable printing = mode == "--print";
 	immutable checking = mode == "check";
 	immutable named = printing || checking;
-	return compile(argc, argv, named ? 2 : 1, printing, !checking, doir.build.Prelude(fp.string.slice(prelude)));
+	return compile(argc, argv, named ? 2 : 1, printing, !checking, userPrelude);
 }
 
 // Commits, checks and builds the files named from `first` on, printing them after `printing`, writing after `writing`; the exit status.

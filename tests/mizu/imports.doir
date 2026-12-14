@@ -3,6 +3,7 @@
 // expect: u64 = 42
 // expect: u64 = 128
 // expect: u64 = 3
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
 five_c : std.numbers.u64 = 5
 five : std.numbers.u64 = std.comptime_to_runtime(five_c)
 seventeen : std.numbers.u64 = scale_and_bump(five)

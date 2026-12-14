@@ -96,11 +96,12 @@ enum defaultBackendText = "// The default backend (T-Value): Mizu, freestanding,
 	~ "_ : compiler.level = compiler.levels.lower_to(default_target, compiler.levels.builtin, machine.schedule)\n"
 	~ "_ : compiler.level = compiler.levels.lower_to(std.level, default_target, machine.std_schedule)\n";
 
-/// Where a build finds the files every build has beside the builtin block: `standard.doir` and `reference/`, plus optional `--module-root` cache settings.
+/// Where a build finds the files every build has beside the builtin block: `builtin.doir`, `std/standard.doir`, and `reference/`, plus optional `--module-root` cache and user overlay settings.
 struct Prelude {
-	const(char)[] directory; /// The directory holding them, empty for the working directory, borrowed.
+	const(char)[] directory; /// The directory holding `builtin.doir`, `std/standard.doir`, and `reference/`, empty for the working directory, borrowed.
 	const(char)[] moduleRoot; /// Optional `--module-root` directory for mirrored `.bin.doir` caches (empty = disabled, zero disk writes), borrowed.
 	const(char)[] projectRoot; /// Optional base directory for computing relative mirrored cache paths, borrowed.
+	const(char)[] builtinOverlay; /// Optional user `builtin.doir` overlay path (e.g. `~/.config/doir/builtin.doir` or `$DOIR_BUILTIN`) appended into `builtin.doir`, borrowed.
 }
 
 /// What the file a build is opened for is in it (`L-Tower`).
@@ -158,6 +159,8 @@ struct Build {
 	doir.module_cache.ModuleCache moduleCache; /// Optional on-disk `.bin.doir` cache when `Prelude.moduleRoot` is non-empty; owned.
 	doir.module_cache.CacheBridge cacheBridge; /// Bridges `Evaluation.importHook` to `moduleCache` and `semantics.evaluation`.
 	fp.string.String preludeDirOwned; /// Owned copy of `Prelude.directory` borrowed by `comptime.preludeDir`.
+	fp.string.String builtinOverlayOwned; /// Owned copy of `Prelude.builtinOverlay` forwarded to `compiler.build.*` child builds.
+	bool usingBuiltinRegistry; /// True when the build's backends file is `builtin.doir` (eligible for overlay append and lazy target pruning).
 	fp.string.String standardPath; /// Path of `std/standard.doir`, kept when caching `std`; owned.
 	fp.string.String standardText; /// Primary text of `std/standard.doir`, kept when caching `std`; owned.
 	fp.dynarray.DynamicArray!ubyte cachedStdBytes; /// Warm `_std/standard.bin.doir` payload loaded when `standardFromCache` is true; owned.
@@ -195,7 +198,7 @@ struct Written {
 // --- lifecycle ---------------------------------------------------------------
 
 /// Commits `text` as the file at `path`, in the role `role`, and the files every build has beside it through `doir.source` in a store of `build`'s own, pastes what they paste (`I-Paste`), and reads their tower (`L-Scan`).
-/// The backends file is `reference/backends.doir`, unless the file is one itself or its first line names another as `backends: <path>`, relative to it.
+/// The backends file is `builtin.doir` (plus any optional `Prelude.builtinOverlay`), unless the file is one itself or its first line names another as `backends: <path>`, relative to it.
 /// Returns false if an allocation was refused, leaving `build` for `free`; a syntax error, a bad paste, an unreadable file or a malformed tower is kept for `evaluate` to report.
 ///
 /// Params:
@@ -278,7 +281,7 @@ bool openCommitted(ref Build build, ref doir.query.QueryEngine engine, ref doir.
 	return setupBuild(build, prelude, path, flat.isNull ? null : fp.string.slice(flat.get), subjectFile, role, defines, false);
 }
 
-/// Loads the shared base levels (`compiler.doir`, `reference/backends.doir`, `std/standard.doir`) once into `engine` and `strings`, reserving level 0 for open documents evaluated incrementally with `evaluateDocument` (`roadmap.md` Phase 7b, 7e).
+/// Loads the shared base levels (`compiler.doir`, `builtin.doir`, `std/standard.doir`) once into `engine` and `strings`, reserving level 0 for open documents evaluated incrementally with `evaluateDocument` (`roadmap.md` Phase 7b, 7e).
 /// Returns false on allocation refusal, leaving `build` for `free`.
 ///
 /// Params:
@@ -420,6 +423,7 @@ void free(ref Build build) {
 	doir.module_cache.free(build.moduleCache);
 	doir.module_cache.free(build.cachedBackendMeta);
 	fp.string.free(build.preludeDirOwned);
+	fp.string.free(build.builtinOverlayOwned);
 	fp.string.free(build.standardPath);
 	fp.string.free(build.standardText);
 	fp.dynarray.free(build.cachedStdBytes);
@@ -1024,6 +1028,7 @@ private struct PendingFile {
 	const(char)[] text;
 	bool ownPath;
 	bool ownText;
+	bool deferPaste;
 }
 
 private void freePending(PendingFile[] pending) {
@@ -1086,8 +1091,8 @@ private bool commitPending(ref Build build, PendingFile[] pending, ecrs.registry
 			return false;
 		}
 	}
-	foreach (root; roots[0 .. pending.length])
-		if (!doir.core.paste.pasteFiles(build.semantics.evaluation, root)) return false;
+	foreach (i, root; roots[0 .. pending.length])
+		if (!pending[i].deferPaste && !doir.core.paste.pasteFiles(build.semantics.evaluation, root)) return false;
 	return true;
 }
 
@@ -1110,6 +1115,12 @@ private bool configureBuildHooks(ref Build build, const Prelude prelude, size_t 
 		fp.string.free(build.preludeDirOwned);
 		build.preludeDirOwned = cast() clonedDir.get;
 		build.comptime.preludeDir = fp.string.slice(build.preludeDirOwned);
+	}
+	if (prelude.builtinOverlay.length > 0) {
+		const clonedOverlay = fp.string.clone(prelude.builtinOverlay);
+		if (clonedOverlay.isNull) return false;
+		fp.string.free(build.builtinOverlayOwned);
+		build.builtinOverlayOwned = cast() clonedOverlay.get;
 	}
 	if (prelude.moduleRoot.length > 0) {
 		if (!doir.module_cache.configure(build.moduleCache, prelude.moduleRoot, prelude.projectRoot)) return false;
@@ -1178,7 +1189,7 @@ private StandardLoad queueOrDeferBackends(ref Build build, const Prelude prelude
 	if (fp.string.size(build.explicitBackendsPath) > 0) {
 		if (fp.string.size(build.explicitBackendsText) > 0) {
 			backendsSlot = pendingCount++;
-			pending[backendsSlot] = PendingFile(fp.string.String.init, fp.string.String.init, fp.string.slice(build.explicitBackendsPath), fp.string.slice(build.explicitBackendsText));
+			pending[backendsSlot] = PendingFile(fp.string.String.init, fp.string.String.init, fp.string.slice(build.explicitBackendsPath), fp.string.slice(build.explicitBackendsText), false, false, build.usingBuiltinRegistry);
 			return StandardLoad.queued;
 		}
 		auto explicitCopy = fp.string.clone(fp.string.slice(build.explicitBackendsPath));
@@ -1186,9 +1197,14 @@ private StandardLoad queueOrDeferBackends(ref Build build, const Prelude prelude
 		immutable queuedExplicit = queueReadFile(build, pending, pendingCount, explicitCopy.get);
 		if (queuedExplicit.isNull) return StandardLoad.failed;
 		backendsSlot = queuedExplicit.get;
+		if (backendsSlot != fp.pointer.notFound) pending[backendsSlot].deferPaste = build.usingBuiltinRegistry;
 		return StandardLoad.queued;
 	}
-	auto backends = sharedBase ? fp.string.joined(prelude.directory, "reference/backends.doir").get(fp.string.String.init) : backendsPath(prelude, path, text);
+	const selected = sharedBase
+		? BackendsSelection(fp.string.joined(prelude.directory, "builtin.doir").get(fp.string.String.init), true)
+		: backendsPath(prelude, path, text);
+	build.usingBuiltinRegistry = selected.usedBuiltinRegistry;
+	auto backends = cast(fp.string.String) selected.path;
 	if (backends.isNull) return StandardLoad.failed;
 	if (doir.module_cache.isEnabled(build.moduleCache)) {
 		const readBackends = build.semantics.evaluation.readFile(fp.string.slice(backends));
@@ -1201,18 +1217,20 @@ private StandardLoad queueOrDeferBackends(ref Build build, const Prelude prelude
 	immutable queued = queueReadFile(build, pending, pendingCount, backends);
 	if (queued.isNull) return StandardLoad.failed;
 	backendsSlot = queued.get;
+	if (backendsSlot != fp.pointer.notFound) pending[backendsSlot].deferPaste = build.usingBuiltinRegistry;
 	return StandardLoad.queued;
 }
 
 // Commits the deferred backends text on a cache miss (or cache splice fallback); false on refusal.
-private bool commitDeferredBackendsSource(ref Build build, ref fp.string.String backendsOwnedText, ref ecrs.registry.EntityId backendsRoot) {
+private bool commitDeferredBackendsSource(ref Build build, const Prelude prelude, bool sharedBase, ref fp.string.String backendsOwnedText, ref ecrs.registry.EntityId backendsRoot) {
 	build.backendsTextOwned = backendsOwnedText;
 	backendsOwnedText = fp.string.String.init;
-	PendingFile[1] pendingBackends = [PendingFile(fp.string.String.init, fp.string.String.init, fp.string.slice(build.backendsPathOwned), fp.string.slice(build.backendsTextOwned))];
+	PendingFile[1] pendingBackends = [PendingFile(fp.string.String.init, fp.string.String.init, fp.string.slice(build.backendsPathOwned), fp.string.slice(build.backendsTextOwned), false, false, build.usingBuiltinRegistry)];
 	ecrs.registry.EntityId[1] backendRoots;
 	if (!commitPending(build, pendingBackends[], backendRoots[])) return false;
 	backendsRoot = backendRoots[0];
 	build.backendsRoot = backendsRoot;
+	if (build.usingBuiltinRegistry && !prepareBuiltinRegistry(build, prelude, backendsRoot, sharedBase)) return false;
 	return true;
 }
 
@@ -1253,8 +1271,8 @@ private bool replayBackendProfiles(ref Build build) {
 }
 
 // Resolves deferred backends and `standard.doir` (probing `_backends/*.bin.doir` and `_std/standard.bin.doir` caches first); false on refusal.
-private bool resolveDeferredBackendsAndStd(ref Build build, ecrs.registry.EntityId builtin, const(char[])[] defines, StandardLoad backendsLoad, StandardLoad standardLoad, ref fp.string.String backendsOwnedText, ref fp.string.String stdOwnedText, ref ecrs.registry.EntityId backendsRoot, ref ecrs.registry.EntityId standardRoot) {
-	build.builtinDefinesHash = computeBuiltinDefinesHash(defines);
+private bool resolveDeferredBackendsAndStd(ref Build build, const Prelude prelude, bool sharedBase, ecrs.registry.EntityId builtin, const(char[])[] defines, StandardLoad backendsLoad, StandardLoad standardLoad, ref fp.string.String backendsOwnedText, ref fp.string.String stdOwnedText, ref ecrs.registry.EntityId backendsRoot, ref ecrs.registry.EntityId standardRoot) {
+	build.builtinDefinesHash = computeBuiltinDefinesHash(build, prelude, defines);
 	bool backendCacheHit = false;
 	if (backendsLoad == StandardLoad.deferred) {
 		backendCacheHit = doir.module_cache.checkBackendCache(build.moduleCache, fp.string.slice(build.backendsPathOwned), fp.string.slice(backendsOwnedText), build.builtinDefinesHash, build.semantics.evaluation.readFile, build.cachedBackendBytes, build.cachedBackendMeta);
@@ -1276,8 +1294,8 @@ private bool resolveDeferredBackendsAndStd(ref Build build, ecrs.registry.Entity
 			return replayBackendEmission(build);
 		}
 	}
-	if (backendsLoad == StandardLoad.deferred && !commitDeferredBackendsSource(build, backendsOwnedText, backendsRoot)) return false;
-	if (hasSyntaxErrors(build)) return true;
+	if (backendsLoad == StandardLoad.deferred && !commitDeferredBackendsSource(build, prelude, sharedBase, backendsOwnedText, backendsRoot)) return false;
+	if (build.unreadable || hasSyntaxErrors(build)) return true;
 	immutable fingerprint = computeTargetFingerprint(build, backendsRoot, defines);
 	build.moduleCache.targetFingerprint = fingerprint;
 	build.semantics.evaluation.targetFingerprint = fingerprint;
@@ -1323,10 +1341,12 @@ private bool setupBuild(ref Build build, const Prelude prelude, const(char)[] pa
 
 	ecrs.registry.EntityId backendsRoot = backendsSlot == fp.pointer.notFound ? ecrs.registry.invalidEntity : roots[backendsSlot];
 	build.backendsRoot = backendsRoot;
+	if (!prepareCommittedBackends(build, prelude, backendsRoot, sharedBase)) return false;
+	if (build.unreadable || hasSyntaxErrors(build)) return true;
 	ecrs.registry.EntityId standardRoot = standardSlot == fp.pointer.notFound ? ecrs.registry.invalidEntity : roots[standardSlot];
-	if (!resolveDeferredBackendsAndStd(build, builtin, defines, backendsLoad, standardLoad, backendsOwnedText, stdOwnedText, backendsRoot, standardRoot))
+	if (!resolveDeferredBackendsAndStd(build, prelude, sharedBase, builtin, defines, backendsLoad, standardLoad, backendsOwnedText, stdOwnedText, backendsRoot, standardRoot))
 		return false;
-	if (hasSyntaxErrors(build)) return true;
+	if (build.unreadable || hasSyntaxErrors(build)) return true;
 
 	ecrs.registry.EntityId[3] files;
 	size_t fileCount = 0;
@@ -1338,11 +1358,59 @@ private bool setupBuild(ref Build build, const Prelude prelude, const(char)[] pa
 	return true;
 }
 
-private ulong computeBuiltinDefinesHash(const(char[])[] defines) {
+private ulong computeBuiltinDefinesHash(ref const Build build, const Prelude prelude, const(char[])[] defines) {
 	ulong hash = doir.core.modules.hashText(builtinText);
 	foreach (defineLine; defines)
 		hash = hashCombine(hash, doir.core.modules.hashText(defineLine));
+	if (build.usingBuiltinRegistry) {
+		if (prelude.builtinOverlay.length > 0) {
+			hash = hashCombine(hash, doir.core.modules.hashText(prelude.builtinOverlay));
+			const readOverlay = build.semantics.evaluation.readFile(prelude.builtinOverlay);
+			if (!readOverlay.isNull) {
+				auto overlayText = cast(fp.string.String) readOverlay.get;
+				scope(exit) fp.string.free(overlayText);
+				hash = hashCombine(hash, doir.core.modules.hashText(fp.string.slice(overlayText)));
+			}
+		}
+		if (fp.string.size(build.explicitTargetName) > 0)
+			hash = hashCombine(hash, doir.core.modules.hashText(fp.string.slice(build.explicitTargetName)));
+		if (build.subject != ecrs.registry.invalidEntity)
+			hash = hashSubjectTargetRefs(*build.activeEngine.store, *build.activeStrings, build.subject, hash);
+	}
 	return hash == 0 ? 1UL : hash;
+}
+
+// bounded: `doir.core.limits.maxNesting`, AST block nesting inside `build.subject`
+private ulong hashSubjectTargetRefs(ref const ecrs.context.Context store, ref const doir.core.strings.Strings strings, ecrs.registry.EntityId block, ulong seed) {
+	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(store, block);
+	if (entries is null) return seed;
+	foreach (entity; fp.dynarray.slice(entries.related)) {
+		if (const call = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(store, entity)) {
+			const name = doir.core.strings.text(strings, call.name);
+			if (name == "compiler.levels.set_host" || name == "compiler.jit_backend" || name == "compiler.levels.bundle" || fp.string.startsWith(name, "compiler.build.")) {
+				seed = hashCombine(seed, doir.core.modules.hashText(name));
+				if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.LookupFunctionInputs)(store, entity))
+					foreach (argument; fp.dynarray.slice(inputs.names))
+						seed = hashCombine(seed, doir.core.modules.hashText(doir.core.strings.text(strings, argument)));
+			}
+		}
+		if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.LookupFunctionInputs)(store, entity))
+			foreach (argument; fp.dynarray.slice(inputs.names)) {
+				const text = doir.core.strings.text(strings, argument);
+				if (fp.string.startsWith(text, "targets.")) seed = hashCombine(seed, doir.core.modules.hashText(text));
+			}
+		if (const value = ecrs.context.findComponent!(doir.core.components.ast.LookupValue)(store, entity)) {
+			const text = doir.core.strings.text(strings, value.name);
+			if (fp.string.startsWith(text, "targets.")) seed = hashCombine(seed, doir.core.modules.hashText(text));
+		}
+		if (const aliased = ecrs.context.findComponent!(doir.core.components.ast.LookupAlias)(store, entity)) {
+			const text = doir.core.strings.text(strings, aliased.name);
+			if (fp.string.startsWith(text, "targets.")) seed = hashCombine(seed, doir.core.modules.hashText(text));
+		}
+		if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(store, entity))
+			seed = hashSubjectTargetRefs(store, strings, entity, seed);
+	}
+	return seed;
 }
 
 // Computes a deterministic target fingerprint from the builtin block, backends files (with pasted machine/OS/format sources), and `-D` defines.
@@ -1439,8 +1507,13 @@ private bool addDefines(ref Build build, ecrs.registry.EntityId builtin, const(c
 	return doir.core.paste.appendText(build.semantics.evaluation, builtin, definesFile, fp.string.slice(text)) != ecrs.registry.invalidEntity;
 }
 
-// The backends file for the file at `path`: the one its first line names after `backends:`, or `reference/backends.doir`; owned, null on refusal.
-private fp.string.String backendsPath(const Prelude prelude, const(char)[] path, const(char)[] text) {
+private struct BackendsSelection {
+	fp.string.String path;
+	bool usedBuiltinRegistry;
+}
+
+// The backends file for the file at `path`: the one its first line names after `backends:`, or `builtin.doir`; owned, null on refusal.
+private BackendsSelection backendsPath(const Prelude prelude, const(char)[] path, const(char)[] text) {
 	size_t end = 0;
 	while (end < text.length && text[end] != '\n') ++end;
 	const first = text[0 .. end];
@@ -1452,10 +1525,343 @@ private fp.string.String backendsPath(const Prelude prelude, const(char)[] path,
 		while (named.length && (named[$ - 1] == ' ' || named[$ - 1] == '\t' || named[$ - 1] == '\r')) named = named[0 .. $ - 1];
 		size_t directory = path.length;
 		while (directory > 0 && path[directory - 1] != '/' && path[directory - 1] != '\\') --directory;
-		if (fp.string.concatenate(joined, path[0 .. directory]) && fp.string.concatenate(joined, named)) return joined;
-	} else if (fp.string.concatenate(joined, prelude.directory) && fp.string.concatenate(joined, "reference/backends.doir")) return joined;
+		if (fp.string.concatenate(joined, path[0 .. directory]) && fp.string.concatenate(joined, named)) return BackendsSelection(joined, false);
+	} else if (fp.string.concatenate(joined, prelude.directory) && fp.string.concatenate(joined, "builtin.doir")) {
+		return BackendsSelection(joined, true);
+	}
 	fp.string.free(joined);
-	return fp.string.String.init;
+	return BackendsSelection.init;
+}
+
+private bool prepareCommittedBackends(ref Build build, const Prelude prelude, ecrs.registry.EntityId backendsRoot, bool sharedBase) {
+	if (backendsRoot == ecrs.registry.invalidEntity || !build.usingBuiltinRegistry) return true;
+	return prepareBuiltinRegistry(build, prelude, backendsRoot, sharedBase);
+}
+
+private struct BuiltinTarget {
+	ecrs.registry.EntityId declaration = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId namespaceEntity = ecrs.registry.invalidEntity;
+	const(char)[] levelName;
+	const(char)[] namespaceName;
+	bool fromOverlay;
+	bool keep;
+}
+
+private struct BuiltinScan {
+	fp.dynarray.DynamicArray!BuiltinTarget targets;
+	size_t baseHostCount = 0;
+	const(char)[] baseHostName;
+	size_t overlayHostCount = 0;
+	const(char)[] overlayHostName;
+	size_t subjectHostCount = 0;
+	const(char)[] subjectHostName;
+	bool subjectHasBundle = false;
+	bool subjectHasBuildRequest = false;
+	bool subjectDeclaresTarget = false;
+	bool subjectUsesHostAlias = false;
+	size_t winningHostIdx = fp.pointer.notFound;
+	size_t activeHostIdx = fp.pointer.notFound;
+	bool dropBaseHosts = false;
+	bool dropOverlayHosts = false;
+	bool needFallbackHostRewrite = false;
+	bool rewroteFallbackHost = false;
+}
+
+// Appends any optional user `builtin.doir` overlay, prunes inactive registered targets before pasting, and pastes active target files; false on refusal.
+private bool prepareBuiltinRegistry(ref Build build, const Prelude prelude, ecrs.registry.EntityId backendsRoot, bool sharedBase) {
+	ecrs.registry.EntityId overlayRoot = ecrs.registry.invalidEntity;
+	if (prelude.builtinOverlay.length > 0) {
+		const readOverlay = build.semantics.evaluation.readFile(prelude.builtinOverlay);
+		if (readOverlay.isNull) {
+			build.unreadable = true;
+			auto message = fp.string.joined("cannot read builtin overlay `", prelude.builtinOverlay, "`");
+			if (message.isNull) return false;
+			scope(exit) fp.string.free(message.get);
+			return doir.core.evaluation.report(build.semantics.evaluation, ecrs.registry.invalidEntity, diagnose.Kind.error, fp.string.slice(message.get), "check $DOIR_BUILTIN or remove the broken overlay file");
+		}
+		auto overlayText = cast(fp.string.String) readOverlay.get;
+		scope(exit) fp.string.free(overlayText);
+		overlayRoot = doir.core.paste.appendText(build.semantics.evaluation, backendsRoot, prelude.builtinOverlay, fp.string.slice(overlayText));
+		if (overlayRoot == ecrs.registry.invalidEntity) return false;
+		if (hasSyntaxErrors(build)) return true;
+	}
+	if (!pruneUnusedBuiltinTargets(build, backendsRoot, overlayRoot, sharedBase)) return false;
+	return doir.core.paste.pasteFiles(build.semantics.evaluation, backendsRoot);
+}
+
+private bool isFromOverlay(ref const ecrs.context.Context store, ecrs.registry.EntityId entity, ecrs.registry.EntityId overlayRoot) {
+	if (overlayRoot == ecrs.registry.invalidEntity) return false;
+	ecrs.registry.EntityId cursor = entity;
+	foreach (_; 0 .. 64) {
+		if (const pasted = ecrs.context.findComponent!(doir.core.components.semantics.PastedFrom)(store, cursor))
+			if (pasted.root == overlayRoot) return true;
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(store, cursor);
+		if (parent is null) break;
+		cursor = parent.parent;
+	}
+	return false;
+}
+
+// bounded: `doir.core.limits.maxNesting`, namespace nesting inside `builtin.doir`
+private ecrs.registry.EntityId findNamespaceByName(ref const ecrs.context.Context store, ref const doir.core.strings.Strings strings, ecrs.registry.EntityId block, const(char)[] wanted) {
+	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(store, block);
+	if (entries is null) return ecrs.registry.invalidEntity;
+	foreach (entity; fp.dynarray.slice(entries.related)) {
+		const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(store, entity);
+		if (flags is null || (flags.flags & doir.core.components.ast.Flags.Namespace) == 0) continue;
+		if (const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(store, entity))
+			if (doir.core.strings.text(strings, named.value) == wanted) return entity;
+		immutable nested = findNamespaceByName(store, strings, entity, wanted);
+		if (nested != ecrs.registry.invalidEntity) return nested;
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+private const(char)[] stripTargetQualifier(const(char)[] raw) {
+	return fp.string.startsWith(raw, "targets.") ? raw["targets.".length .. $] : raw;
+}
+
+private size_t findBuiltinTarget(const(BuiltinTarget)[] targets, const(char)[] name) {
+	const clean = stripTargetQualifier(name);
+	foreach (index, ref target; targets)
+		if (target.levelName == clean || target.namespaceName == clean) return index;
+	return fp.pointer.notFound;
+}
+
+private bool matchesBuiltinTargetRef(const(char)[] text, ref const BuiltinTarget target) {
+	if (fp.string.startsWith(text, "targets.")) {
+		const rest = text["targets.".length .. $];
+		if (rest == target.levelName) return true;
+		if (rest.length > target.levelName.length && fp.string.startsWith(rest, target.levelName) && rest[target.levelName.length] == '.') return true;
+	}
+	if (text == target.namespaceName) return true;
+	return text.length > target.namespaceName.length && fp.string.startsWith(text, target.namespaceName) && text[target.namespaceName.length] == '.';
+}
+
+// bounded: `doir.core.limits.maxNesting`, namespace nesting inside `builtin.doir`
+private bool collectBuiltinTargetsInBlock(ref const ecrs.context.Context store, ref const doir.core.strings.Strings strings, ecrs.registry.EntityId registryRoot, ecrs.registry.EntityId block, ecrs.registry.EntityId overlayRoot, ref BuiltinScan scan) {
+	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(store, block);
+	if (entries is null) return true;
+	foreach (entity; fp.dynarray.slice(entries.related)) {
+		if (const call = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(store, entity)) {
+			const calleeName = doir.core.strings.text(strings, call.name);
+			const inputs = ecrs.context.findComponent!(doir.core.components.ast.LookupFunctionInputs)(store, entity);
+			if (calleeName == "compiler.levels.make" && inputs !is null && fp.dynarray.size(inputs.names) == 1) {
+				const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(store, entity);
+				const levelName = named is null ? null : doir.core.strings.text(strings, named.value);
+				const nsName = doir.core.strings.text(strings, inputs.names[0]);
+				immutable nsEntity = findNamespaceByName(store, strings, registryRoot, nsName);
+				if (levelName.length > 0 && nsEntity != ecrs.registry.invalidEntity) {
+					if (!fp.dynarray.pushBack(scan.targets, BuiltinTarget(entity, nsEntity, levelName, nsName, isFromOverlay(store, entity, overlayRoot), false)))
+						return false;
+				}
+			} else if (calleeName == "compiler.levels.set_host" && inputs !is null && fp.dynarray.size(inputs.names) == 1) {
+				const hostArg = doir.core.strings.text(strings, inputs.names[0]);
+				if (isFromOverlay(store, entity, overlayRoot)) {
+					++scan.overlayHostCount;
+					scan.overlayHostName = hostArg;
+				} else {
+					++scan.baseHostCount;
+					scan.baseHostName = hostArg;
+				}
+			}
+		}
+		const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(store, entity);
+		if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Namespace) != 0)
+			if (!collectBuiltinTargetsInBlock(store, strings, registryRoot, entity, overlayRoot, scan)) return false;
+	}
+	return true;
+}
+
+private void markNameReference(const(char)[] text, ref BuiltinScan scan) {
+	if (text == "targets.host" || fp.string.startsWith(text, "targets.host.")) {
+		scan.subjectUsesHostAlias = true;
+		return;
+	}
+	foreach (ref target; fp.dynarray.slice(scan.targets))
+		if (matchesBuiltinTargetRef(text, target)) target.keep = true;
+}
+
+// bounded: `doir.core.limits.maxNesting`, AST block nesting inside `build.subject`
+private void scanSubjectTargetUsage(ref const ecrs.context.Context store, ref const doir.core.strings.Strings strings, ecrs.registry.EntityId block, bool levelScope, ref BuiltinScan scan) {
+	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(store, block);
+	if (entries is null) return;
+	foreach (entity; fp.dynarray.slice(entries.related)) {
+		if (const call = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(store, entity)) {
+			const calleeName = doir.core.strings.text(strings, call.name);
+			const inputs = ecrs.context.findComponent!(doir.core.components.ast.LookupFunctionInputs)(store, entity);
+			if (levelScope && calleeName == "compiler.levels.set_host" && inputs !is null && fp.dynarray.size(inputs.names) == 1) {
+				++scan.subjectHostCount;
+				scan.subjectHostName = doir.core.strings.text(strings, inputs.names[0]);
+				immutable targetIdx = findBuiltinTarget(fp.dynarray.slice(scan.targets), scan.subjectHostName);
+				if (targetIdx != fp.pointer.notFound) scan.targets[targetIdx].keep = true;
+			} else if (levelScope && calleeName == "compiler.levels.bundle") {
+				scan.subjectHasBundle = true;
+			} else if (levelScope && calleeName == "compiler.levels.lower_to" && inputs !is null && fp.dynarray.size(inputs.names) == 3
+				&& doir.core.strings.text(strings, inputs.names[1]) == "compiler.levels.builtin") {
+				scan.subjectDeclaresTarget = true;
+			} else if (calleeName == "compiler.build.executable" || calleeName == "compiler.build.native_library" || calleeName == "compiler.build.object_file") {
+				scan.subjectHasBuildRequest = true;
+			}
+			markNameReference(calleeName, scan);
+			if (inputs !is null)
+				foreach (argument; fp.dynarray.slice(inputs.names))
+					markNameReference(doir.core.strings.text(strings, argument), scan);
+		}
+		if (const value = ecrs.context.findComponent!(doir.core.components.ast.LookupValue)(store, entity))
+			markNameReference(doir.core.strings.text(strings, value.name), scan);
+		if (const aliased = ecrs.context.findComponent!(doir.core.components.ast.LookupAlias)(store, entity))
+			markNameReference(doir.core.strings.text(strings, aliased.name), scan);
+		if (const typed = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(store, entity))
+			markNameReference(doir.core.strings.text(strings, typed.name), scan);
+		if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(store, entity)) {
+			const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(store, entity);
+			immutable isNs = flags !is null && (flags.flags & doir.core.components.ast.Flags.Namespace) != 0;
+			scanSubjectTargetUsage(store, strings, entity, levelScope && isNs, scan);
+		}
+	}
+}
+
+private void decideActiveBuiltinTargets(ref const Build build, bool sharedBase, ref BuiltinScan scan) {
+	auto targets = fp.dynarray.slice(scan.targets);
+	if (targets.length == 0) return;
+	immutable baseIdx = scan.baseHostCount > 0 ? findBuiltinTarget(targets, scan.baseHostName) : 0;
+	immutable overlayIdx = scan.overlayHostCount > 0
+		? (stripTargetQualifier(scan.overlayHostName) == "host" ? baseIdx : findBuiltinTarget(targets, scan.overlayHostName))
+		: fp.pointer.notFound;
+	immutable defaultHostIdx = overlayIdx != fp.pointer.notFound ? overlayIdx : (baseIdx != fp.pointer.notFound ? baseIdx : 0);
+	if (scan.subjectHostCount > 0) {
+		scan.winningHostIdx = stripTargetQualifier(scan.subjectHostName) == "host" ? defaultHostIdx : findBuiltinTarget(targets, scan.subjectHostName);
+		scan.dropBaseHosts = true;
+		scan.dropOverlayHosts = true;
+	} else if (scan.subjectHasBundle) {
+		scan.winningHostIdx = defaultHostIdx;
+		scan.dropBaseHosts = true;
+		scan.dropOverlayHosts = true;
+	} else if (scan.overlayHostCount > 0) {
+		scan.winningHostIdx = defaultHostIdx;
+		scan.dropBaseHosts = true;
+	} else {
+		scan.winningHostIdx = defaultHostIdx;
+	}
+	if (fp.string.size(build.explicitTargetName) > 0) {
+		immutable chosen = findBuiltinTarget(targets, fp.string.slice(build.explicitTargetName));
+		if (chosen != fp.pointer.notFound) {
+			foreach (ref target; targets) target.keep = false;
+			targets[chosen].keep = true;
+			scan.activeHostIdx = chosen;
+			scan.dropBaseHosts = true;
+			scan.dropOverlayHosts = true;
+			return;
+		}
+	}
+	if (sharedBase || build.subject == ecrs.registry.invalidEntity) {
+		if (scan.winningHostIdx != fp.pointer.notFound) targets[scan.winningHostIdx].keep = true;
+	} else {
+		if (scan.subjectUsesHostAlias && scan.winningHostIdx != fp.pointer.notFound)
+			targets[scan.winningHostIdx].keep = true;
+		size_t keptCount = 0;
+		foreach (ref target; targets) {
+			if (target.keep) ++keptCount;
+		}
+		if (!scan.subjectDeclaresTarget && !scan.subjectHasBundle && scan.winningHostIdx != fp.pointer.notFound) {
+			if (!scan.subjectHasBuildRequest || keptCount == 0) targets[scan.winningHostIdx].keep = true;
+		}
+	}
+	size_t finalKept = 0;
+	foreach (index, ref target; targets) {
+		if (!target.keep) continue;
+		++finalKept;
+		if (scan.activeHostIdx == fp.pointer.notFound) scan.activeHostIdx = index;
+	}
+	if (scan.winningHostIdx != fp.pointer.notFound && targets[scan.winningHostIdx].keep)
+		scan.activeHostIdx = scan.winningHostIdx;
+	if (finalKept >= 2 && !scan.subjectHasBundle && scan.subjectHostCount == 0
+		&& (scan.winningHostIdx == fp.pointer.notFound || !targets[scan.winningHostIdx].keep)
+		&& scan.activeHostIdx != fp.pointer.notFound) {
+		scan.needFallbackHostRewrite = true;
+	}
+}
+
+private bool shouldPruneBuiltinEntity(ref ecrs.context.Context store, ref doir.core.strings.Strings strings, ecrs.registry.EntityId entity, ecrs.registry.EntityId overlayRoot, ref BuiltinScan scan) {
+	const targets = fp.dynarray.slice(scan.targets);
+	foreach (ref target; targets)
+		if (!target.keep && (entity == target.declaration || entity == target.namespaceEntity)) return true;
+	const call = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(store, entity);
+	if (call is null) return false;
+	const calleeName = doir.core.strings.text(strings, call.name);
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.LookupFunctionInputs)(store, entity);
+	if (calleeName == "compiler.levels.lower_to" && inputs !is null && fp.dynarray.size(inputs.names) == 3) {
+		immutable fromIdx = findBuiltinTarget(targets, doir.core.strings.text(strings, inputs.names[0]));
+		immutable toIdx = findBuiltinTarget(targets, doir.core.strings.text(strings, inputs.names[1]));
+		return (fromIdx != fp.pointer.notFound && !targets[fromIdx].keep) || (toIdx != fp.pointer.notFound && !targets[toIdx].keep);
+	}
+	if (calleeName == "compiler.levels.set_host" && inputs !is null && fp.dynarray.size(inputs.names) == 1) {
+		immutable fromOverlay = isFromOverlay(store, entity, overlayRoot);
+		if (fromOverlay ? scan.dropOverlayHosts : scan.dropBaseHosts) return true;
+		immutable hostIdx = findBuiltinTarget(targets, doir.core.strings.text(strings, inputs.names[0]));
+		if (hostIdx != fp.pointer.notFound && !targets[hostIdx].keep) {
+			if (scan.needFallbackHostRewrite && !scan.rewroteFallbackHost && scan.activeHostIdx != fp.pointer.notFound) {
+				auto targetName = fp.string.joined("targets.", targets[scan.activeHostIdx].levelName);
+				if (!targetName.isNull) {
+					scope(exit) fp.string.free(targetName.get);
+					if (auto writableInputs = ecrs.context.findForWriting!(doir.core.components.ast.LookupFunctionInputs)(store, entity)) {
+						writableInputs.names[0] = doir.core.strings.intern(strings, fp.string.slice(targetName.get));
+						scan.rewroteFallbackHost = true;
+						return false;
+					}
+				}
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
+// bounded: `doir.core.limits.maxNesting`, namespace nesting inside `builtin.doir`
+private bool pruneBuiltinBlock(ref ecrs.context.Context store, ref doir.core.strings.Strings strings, ecrs.registry.EntityId block, ecrs.registry.EntityId overlayRoot, ref BuiltinScan scan) {
+	auto entries = ecrs.context.findForWriting!(doir.core.components.ast.Block)(store, block);
+	if (entries is null) return true;
+	size_t writeIndex = 0;
+	foreach (readIndex; 0 .. fp.dynarray.size(entries.related)) {
+		immutable entity = entries.related[readIndex];
+		if (shouldPruneBuiltinEntity(store, strings, entity, overlayRoot, scan)) continue;
+		entries.related[writeIndex++] = entity;
+	}
+	immutable removedCount = fp.dynarray.size(entries.related) - writeIndex;
+	if (removedCount > 0) cast(void) fp.dynarray.removeLast(entries.related, removedCount);
+	foreach (entity; fp.dynarray.slice(entries.related)) {
+		if (scan.activeHostIdx != fp.pointer.notFound && ecrs.context.hasComponent!(doir.core.components.ast.LookupAlias)(store, entity)) {
+			if (const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(store, entity)) {
+				if (doir.core.strings.text(strings, named.value) == "host") {
+					auto qualified = fp.string.joined("targets.", scan.targets[scan.activeHostIdx].levelName);
+					if (qualified.isNull) return false;
+					scope(exit) fp.string.free(qualified.get);
+					immutable interned = doir.core.strings.intern(strings, fp.string.slice(qualified.get));
+					if (interned == doir.core.strings.unnamed) return false;
+					if (!ecrs.context.setComponent!(doir.core.components.ast.LookupAlias)(store, entity, doir.core.components.ast.LookupAlias(interned)))
+						return false;
+				}
+			}
+		}
+		const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(store, entity);
+		if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Namespace) != 0)
+			if (!pruneBuiltinBlock(store, strings, entity, overlayRoot, scan)) return false;
+	}
+	return true;
+}
+
+private bool pruneUnusedBuiltinTargets(ref Build build, ecrs.registry.EntityId backendsRoot, ecrs.registry.EntityId overlayRoot, bool sharedBase) {
+	auto store = build.activeEngine.store;
+	auto strings = build.activeStrings;
+	BuiltinScan scan;
+	scope(exit) fp.dynarray.free(scan.targets);
+	if (!collectBuiltinTargetsInBlock(*store, *strings, backendsRoot, backendsRoot, overlayRoot, scan)) return false;
+	if (fp.dynarray.size(scan.targets) == 0) return true;
+	if (!sharedBase && build.subject != ecrs.registry.invalidEntity)
+		scanSubjectTargetUsage(*store, *strings, build.subject, true, scan);
+	decideActiveBuiltinTargets(build, sharedBase, scan);
+	return pruneBuiltinBlock(*store, *strings, backendsRoot, overlayRoot, scan);
 }
 
 // Evaluates, checks, freezes, and caches every level below `skipIndex` (lowest first).
@@ -2287,6 +2693,7 @@ private bool copyChildDiagnostics(ref Build parent, ref const Build child, ecrs.
 
 private bool configureChildTargetAndPasses(ref Build parent, ref Build child, ref const BuildRequest request) {
 	const targetFileRoot = fileRootOf(parent, request.targetRoot);
+	child.usingBuiltinRegistry = parent.usingBuiltinRegistry && targetFileRoot == parent.backendsRoot;
 	const targetFile = doir.core.evaluation.fileOf(parent.semantics.evaluation, targetFileRoot);
 	if (targetFile !is null) {
 		const pathCopy = fp.string.clone(fp.string.slice(targetFile.path));
@@ -2378,7 +2785,7 @@ private bool runNativeBuildRequest(ref Build parent, ref const BuildRequest requ
 			parent.semantics.evaluation.refused = true;
 			return false;
 		}
-	const prelude = Prelude(fp.string.slice(parent.preludeDirOwned), fp.string.slice(parent.moduleCache.rootDir), fp.string.slice(parent.moduleCache.projectDir));
+	const prelude = Prelude(fp.string.slice(parent.preludeDirOwned), fp.string.slice(parent.moduleCache.rootDir), fp.string.slice(parent.moduleCache.projectDir), fp.string.slice(parent.builtinOverlayOwned));
 	if (!open(child, prelude, fp.string.slice(sourcePath), fp.string.slice(sourceText), Role.program, fp.dynarray.slice(defineSlices), parent.activeEngine.workers)) {
 		parent.semantics.evaluation.refused = true;
 		return false;
@@ -2420,7 +2827,7 @@ private bool runModuleBuildRequest(ref Build parent, ref const BuildRequest requ
 			parent.semantics.evaluation.refused = true;
 			return false;
 		}
-	const prelude = Prelude(fp.string.slice(parent.preludeDirOwned), fp.string.slice(parent.moduleCache.rootDir), fp.string.slice(parent.moduleCache.projectDir));
+	const prelude = Prelude(fp.string.slice(parent.preludeDirOwned), fp.string.slice(parent.moduleCache.rootDir), fp.string.slice(parent.moduleCache.projectDir), fp.string.slice(parent.builtinOverlayOwned));
 	if (!open(child, prelude, fp.string.slice(sourcePath), fp.string.slice(sourceText), Role.library, fp.dynarray.slice(defineSlices), parent.activeEngine.workers)) {
 		parent.semantics.evaluation.refused = true;
 		return false;
@@ -3191,7 +3598,7 @@ version(unittest) {
 @system unittest { // a program's runtime lines lower in order to Mizu's opcodes, each value in its own register, and the format writes it (L-Entry, L-Lower, REG-Phys)
 	Build build;
 	scope(exit) free(build);
-	assert(open(build, Prelude.init, "p.doir", "x : std.numbers.u64 = 5\ny : std.numbers.u64 = std.comptime_to_runtime(x)\nz : std.numbers.u64 = std.integer.add(y, y)\n_ : _ = std.halt()\n"), "the build opens");
+	assert(open(build, Prelude.init, "p.doir", "x : std.numbers.u64 = 5\ny : std.numbers.u64 = std.comptime_to_runtime(x)\nz : std.numbers.u64 = std.integer.add(y, y)\n_ : compiler.level = compiler.levels.set_host(targets.mizu)\n_ : _ = std.halt()\n"), "the build opens");
 	assert(evaluate(build) == Outcome.built, "the program builds");
 	assert(build.emit.runtimeLines == 3, "its three runtime lines are lowered");
 	auto artifacts = artifactsOf(build);
@@ -3232,7 +3639,7 @@ version(unittest) {
 @system unittest { // a runtime std.if lowers to the host's branch over two labels it numbers, and a comptime one splices its block alone (B-If, B-Label, C-Splice)
 	Build build;
 	scope(exit) free(build);
-	assert(open(build, Prelude.init, "p.doir", "c : std.u1 = 1\nr : std.u1 = std.comptime_to_runtime(c)\nb : block = {\n\t_ : _ = std.block_result(std.nothing)\n}\n"
+	assert(open(build, Prelude.init, "p.doir", "_ : compiler.level = compiler.levels.set_host(targets.mizu)\nc : std.u1 = 1\nr : std.u1 = std.comptime_to_runtime(c)\nb : block = {\n\t_ : _ = std.block_result(std.nothing)\n}\n"
 		~ "_ : void = std.if(r, b, b)\n_ : void = std.if(c, b, b)\n_ : _ = std.halt()\n"), "the build opens");
 	assert(evaluate(build) == Outcome.built, "the program builds");
 	assert(build.emit.emittedLabels == 2, "only the runtime if places labels");
@@ -3261,7 +3668,7 @@ version(unittest) {
 	{
 		Build build;
 		scope(exit) free(build);
-		assert(open(build, Prelude.init, "p.doir", "fact : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
+		assert(open(build, Prelude.init, "p.doir", "_ : compiler.level = compiler.levels.set_host(targets.mizu)\nfact : (n: std.numbers.u64) -> std.numbers.u64 = {\n"
 			~ "\tone_c : std.numbers.u64 = 1\n\tone : std.numbers.u64 = std.comptime_to_runtime(one_c)\n"
 			~ "\tdone : std.u1 = std.integer.is_less_equal(n, one)\n"
 			~ "\tbase : block = {\n\t\t_ : _ = std.return(one)\n\t}\n"
@@ -3287,7 +3694,7 @@ version(unittest) {
 	{
 		Build build;
 		scope(exit) free(build);
-		assert(open(build, Prelude.init, "p.doir", "lane_count : type = std.types.distinct_copy(std.u8)\n_ : type = std.types.always_comptime(lane_count)\n"
+		assert(open(build, Prelude.init, "p.doir", "_ : compiler.level = compiler.levels.set_host(targets.mizu)\nlane_count : type = std.types.distinct_copy(std.u8)\n_ : type = std.types.always_comptime(lane_count)\n"
 			~ "scale : (T: type, lanes: lane_count, v: T) -> T = {\n\tbits : T = std.numbers.widen(lanes)\n\tfactor : T = std.comptime_to_runtime(bits)\n\tproduct : T = std.integer.multiply(v, factor)\n\t_ : _ = std.return(product)\n}\n"
 			~ "four : lane_count = 4\nthree : lane_count = 3\nfive_c : std.numbers.u64 = 5\nten_c : std.numbers.u64 = 10\nseven_c : std.numbers.u64 = 7\n"
 			~ "five : std.numbers.u64 = std.comptime_to_runtime(five_c)\nten : std.numbers.u64 = std.comptime_to_runtime(ten_c)\nseven : std.numbers.u64 = std.comptime_to_runtime(seven_c)\n"
@@ -3493,6 +3900,7 @@ version(unittest) {
 			~ "v3 : std.numbers.u64 = std.comptime_to_runtime(c3)\nv4 : std.numbers.u64 = std.comptime_to_runtime(c4)\n"
 			~ "out : std.numbers.u64 = sum6(v1, v2, v3, v4)\n"
 			~ "r1 : compiler.assembler.register = 1\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, out, r1)\n"
+			~ "_ : compiler.level = compiler.levels.set_host(targets.mizu)\n"
 			~ "_ : _ = std.halt()\n"), "spill program opens");
 		immutable target = build.tower.levels[build.tower.host].root;
 		// Evaluate levels first, then restrict target to 2 allocatable registers + 3 scratch registers before lowering.
@@ -3552,7 +3960,7 @@ version(unittest) {
 			~ "picked : std.numbers.u64 = pick(yes, r7, r9)\nlooped : std.numbers.u64 = sum_to(r6)\n"
 			~ "reg1 : compiler.assembler.register = 30\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, picked, reg1)\n"
 			~ "reg2 : compiler.assembler.register = 31\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, looped, reg2)\n"
-			~ "keep : std.numbers.u64 = std.integer.add(picked, looped)\n_ : _ = std.halt()\n"), "features build opens");
+			~ "keep : std.numbers.u64 = std.integer.add(picked, looped)\n_ : compiler.level = compiler.levels.set_host(targets.mizu)\n_ : _ = std.halt()\n"), "features build opens");
 		assert(evaluate(build) == Outcome.built, "features program builds cleanly");
 		auto loaded = mizu.portable_format.fromPortable(doir.core.emission.contents(build.emission.sections[artifactsOf(build)[0].section]));
 		assert(!loaded.isNull, "Mizu loads features binary");
@@ -4004,7 +4412,7 @@ version(unittest) {
 	enum leafPath = srcDir ~ "/leaf.doir";
 	enum midPath = srcDir ~ "/mid.doir";
 	enum appPath = srcDir ~ "/app.doir";
-	const refBackendCache = doir.module_cache.backendCachePath(cacheDir, "reference/backends.doir").get;
+	const refBackendCache = doir.module_cache.backendCachePath(cacheDir, "builtin.doir").get;
 	scope(exit) fp.string.free(refBackendCache);
 	const refBackendMeta = fp.string.joined(fp.string.slice(refBackendCache), ".meta").get;
 	scope(exit) fp.string.free(refBackendMeta);
@@ -4333,6 +4741,7 @@ version(unittest) {
 		Build mizuBuild;
 		scope(exit) free(mizuBuild);
 		assert(open(mizuBuild, Prelude.init, "dsl_mizu.doir", dslHeader
+			~ "_ : compiler.level = compiler.levels.set_host(targets.mizu)\n"
 			~ "seed_c : std.numbers.u64 = 22\nseed : std.numbers.u64 = std.comptime_to_runtime(seed_c)\n"
 			~ "ans : std.numbers.u64 = dsl.add_twenty(seed)\n"
 			~ "r1 : compiler.assembler.register = 1\n_ : compiler.assembler.register = compiler.assembler.pin_register(std.numbers.u64, ans, r1)\n"
@@ -4814,6 +5223,7 @@ version(unittest) private bool hasDiagnostic(ref const Build build, const(char)[
 			~ "arg_c : std.numbers.u64 = 1\n"
 			~ "arg_rt : std.numbers.u64 = std.comptime_to_runtime(arg_c)\n"
 			~ "v : std.numbers.u64 = dsl.marker(arg_rt)\n"
+			~ "_ : compiler.level = compiler.levels.set_host(targets.mizu)\n"
 			~ "_ : _ = mizu.debug_print(v)\n"
 			~ "_ : _ = std.halt()\n";
 		static immutable doir.comptime.ComptimeHost[2] hostModes = [doir.comptime.ComptimeHost.jit, doir.comptime.ComptimeHost.mizu];
@@ -4915,6 +5325,7 @@ version(unittest) private bool hasDiagnostic(ref const Build build, const(char)[
 			~ "in_c : std.numbers.u64 = 16\n"
 			~ "in_v : std.numbers.u64 = std.comptime_to_runtime(in_c)\n"
 			~ "res : std.numbers.u64 = probe(in_v)\n"
+			~ "_ : compiler.level = compiler.levels.set_host(targets.mizu)\n"
 			~ "_ : _ = mizu.debug_print(res)\n"
 			~ "_ : _ = std.halt()\n";
 		Build optBuild;
@@ -4981,6 +5392,7 @@ version(unittest) private bool hasDiagnostic(ref const Build build, const(char)[
 			~ "in_c : std.numbers.u64 = 5\n"
 			~ "in_v : std.numbers.u64 = std.comptime_to_runtime(in_c)\n"
 			~ "out : std.numbers.u64 = fn(in_v)\n"
+			~ "_ : compiler.level = compiler.levels.set_host(targets.mizu)\n"
 			~ "_ : _ = mizu.debug_print(out)\n"
 			~ "_ : _ = std.halt()\n";
 		Build escapeBuild;
@@ -5044,5 +5456,102 @@ version(unittest) private bool hasDiagnostic(ref const Build build, const(char)[
 		assert(evaluate(build) == Outcome.failed, "strict_portable=1 rejects target-sensitive module");
 		assert(hasDiagnostic(build, "I-Import"), "rejection reports I-Import diagnostic");
 		assert(artifactsOf(build).length == 0, "rejected module build produces no artifact");
+	}
+}
+
+@system unittest { // builtin.doir default host (x86_linux), lazy target pruning, optional user overlay, and builtin-target build scripts
+	enum baseDir = "bin/builtin_registry_test";
+	cast(void) fp.io.directory.createDirectory(baseDir);
+	enum overlayHostPath = baseDir ~ "/overlay_c11.doir";
+	enum overlayCustomPath = baseDir ~ "/overlay_custom.doir";
+	enum appPath = baseDir ~ "/app.doir";
+	scope(exit) {
+		cast(void) fp.io.removeFile(overlayHostPath);
+		cast(void) fp.io.removeFile(overlayCustomPath);
+		cast(void) fp.io.removeFile(appPath);
+	}
+	enum minimalApp = "code_c : std.u8 = 0\ncode : std.u8 = std.comptime_to_runtime(code_c)\n_ : void = std.os.process.exit(code)\n";
+	assert(fp.io.writeFile(appPath, minimalApp), "writes minimal test app");
+
+	// 1. Default host from builtin.doir is x86_linux (single pruned target, emits ELF64 `program`).
+	{
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, "default_host.doir", minimalApp), "opens default host program");
+		assert(fp.dynarray.size(build.tower.targets) == 1, "lazy pruning keeps only the active x86_linux host target");
+		assert(evaluate(build) == Outcome.built, "default host x86_linux builds cleanly");
+		const arts = artifactsOf(build);
+		assert(arts.length == 1, "default host emits one artifact");
+		assert(fp.string.slice(arts[0].path) == "program", "default host output is ELF64 `program`");
+		const bytes = doir.core.emission.contents(build.emission.sections[arts[0].section]);
+		assert(bytes.length >= 4, "ELF binary is at least 4 bytes");
+		assert(bytes[0] == 0x7f, "ELF magic byte 0");
+		assert(bytes[1] == 'E', "ELF magic byte 1");
+		assert(bytes[2] == 'L', "ELF magic byte 2");
+		assert(bytes[3] == 'F', "ELF magic byte 3");
+	}
+
+	// 2. Optional user overlay overriding default host to `targets.c11` makes plain scripts emit ISO C11 (`program.c`).
+	assert(fp.io.writeFile(overlayHostPath, "_ : compiler.level = compiler.levels.set_host(targets.c11)\n"), "writes host-override overlay");
+	{
+		Build build;
+		scope(exit) free(build);
+		const overlayPrelude = Prelude(null, null, null, overlayHostPath);
+		assert(open(build, overlayPrelude, "overlay_c11_app.doir", minimalApp), "opens program with c11 overlay");
+		assert(fp.dynarray.size(build.tower.targets) == 1, "overlay host override prunes unused targets to 1");
+		assert(evaluate(build) == Outcome.built, "overlay c11 program builds cleanly");
+		const arts = artifactsOf(build);
+		assert(arts.length == 1, "overlay emits one artifact");
+		assert(fp.string.slice(arts[0].path) == "program.c", "overlay redirects default output to program.c");
+	}
+
+	// 3. Optional user overlay registering a new custom backend in `targets` exposes it to scripts and build scripts.
+	assert(fp.io.writeFile(overlayCustomPath,
+		"custom_mizu_backend : namespace = {\n"
+		~ "\tarch_path : compiler.byte_pointer = \"../../architectures/architecture.mizu.doir\"\n"
+		~ "\t_ : compiler.pointer_sized = compiler.paste_file(arch_path)\n"
+		~ "\tabi_path : compiler.byte_pointer = \"../../abis/abi.mizu.doir\"\n"
+		~ "\t_ : compiler.pointer_sized = compiler.paste_file(abi_path)\n"
+		~ "\tos_path : compiler.byte_pointer = \"../../os/os.freestanding.doir\"\n"
+		~ "\t_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
+		~ "\tformat_path : compiler.byte_pointer = \"../../formats/format.mizu.doir\"\n"
+		~ "\toutput_path : compiler.byte_pointer = \"custom_overlay.mizu\"\n"
+		~ "\ttable_hash : alias = instructions.table_hash\n"
+		~ "\tformat_version : alias = instructions.format_version\n"
+		~ "\t_ : compiler.pointer_sized = compiler.paste_file(format_path)\n"
+		~ "}\n"
+		~ "export targets : namespace = {\n"
+		~ "\texport custom_mizu : compiler.level = compiler.levels.make(custom_mizu_backend)\n"
+		~ "\t_ : compiler.level = compiler.levels.lower_to(custom_mizu, compiler.levels.builtin, custom_mizu_backend.machine.schedule)\n"
+		~ "\t_ : compiler.level = compiler.levels.lower_to(std.level, custom_mizu, custom_mizu_backend.machine.std_schedule)\n"
+		~ "}\n"), "writes custom-target overlay");
+	{
+		Build build;
+		scope(exit) free(build);
+		const overlayPrelude = Prelude(null, null, null, overlayCustomPath);
+		assert(open(build, overlayPrelude, "use_custom.doir", "_ : compiler.level = compiler.levels.set_host(targets.custom_mizu)\n" ~ minimalApp), "opens program selecting overlay target");
+		assert(fp.dynarray.size(build.tower.targets) == 1, "selecting overlay target prunes built-in targets");
+		assert(evaluate(build) == Outcome.built, "overlay custom target builds cleanly");
+		const arts = artifactsOf(build);
+		assert(arts.length == 1, "custom overlay emits one artifact");
+		assert(fp.string.slice(arts[0].path) == "custom_overlay.mizu", "custom overlay target emits custom_overlay.mizu");
+	}
+
+	// 4. Build script with zero `// backends:` comment builds for both `targets.x86_linux` and `targets.c11` from `builtin.doir`.
+	{
+		enum buildScript = "src : compiler.byte_pointer = \"app.doir\"\n"
+			~ "elf_out : compiler.byte_pointer = \"built_elf\"\n"
+			~ "c_out : compiler.byte_pointer = \"built_app.c\"\n"
+			~ "_ : compiler.pointer_sized = compiler.build.executable(src, targets.x86_linux, elf_out)\n"
+			~ "_ : compiler.pointer_sized = compiler.build.executable(src, targets.c11, c_out)\n";
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, baseDir ~ "/build_multi.doir", buildScript), "opens builtin-targets build script");
+		assert(fp.dynarray.size(build.tower.targets) == 2, "build script keeps only x86_linux and c11 (pruning mizu)");
+		assert(evaluate(build) == Outcome.built, "builtin-targets build script succeeds");
+		const arts = artifactsOf(build);
+		assert(arts.length == 2, "emits both ELF and C11 artifacts");
+		assert(fp.string.slice(arts[0].path) == "built_elf", "first artifact is ELF");
+		assert(fp.string.slice(arts[1].path) == "built_app.c", "second artifact is C11");
 	}
 }

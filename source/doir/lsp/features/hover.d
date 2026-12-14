@@ -126,7 +126,7 @@ private bool appendSemantics(ref doir.lsp.session.Session session, ecrs.registry
 		if (session.workspace is null) return true;
 		return doir.lsp.semantics.describeBinaryEntity(*session.workspace, *session.engine.store, *session.strings, found.entity, out_);
 	}
-	const prelude = doir.build.Prelude(session.prelude, session.moduleRoot);
+	const prelude = doir.build.Prelude(session.prelude, session.moduleRoot, null, session.builtinOverlay);
 	immutable targetFile = found.file == ecrs.registry.invalidEntity ? file : found.file;
 	if (targetFile != file) {
 		auto whole = fp.rope.text(text, 0, fp.rope.size(text));

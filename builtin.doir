@@ -1,0 +1,63 @@
+// Default compiler environment (`builtin.doir`): registers available targets and sets the default host backend (`x86_linux`).
+// Register additional backends, passes, or frontends here, or in the optional user overlay (`$DOIR_BUILTIN`, `$XDG_CONFIG_HOME/doir/builtin.doir`, or `~/.config/doir/builtin.doir`).
+// Inactive targets registered here are pruned lazily before pasting and evaluation, so extra backends add no compile-time cost to builds that do not reference them.
+
+x86_linux_backend : namespace = {
+	arch_path : compiler.byte_pointer = "architectures/architecture.x86.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "abis/abi.x86_64.sysv.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "os/os.linux.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	output_path : compiler.byte_pointer = "program"
+	elf_machine : compiler.pointer_sized = 62
+	elf_osabi : compiler.pointer_sized = 0
+	elf_interpreter : compiler.byte_pointer = "/lib64/ld-linux-x86-64.so.2"
+	elf_reloc_glob_dat : compiler.pointer_sized = 6
+	format_path : compiler.byte_pointer = "formats/format.elf.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+}
+
+mizu_backend : namespace = {
+	arch_path : compiler.byte_pointer = "architectures/architecture.mizu.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "abis/abi.mizu.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "os/os.freestanding.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	format_path : compiler.byte_pointer = "formats/format.mizu.doir"
+	output_path : compiler.byte_pointer = "program.mizu"
+	table_hash : alias = instructions.table_hash
+	format_version : alias = instructions.format_version
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+}
+
+c11_backend : namespace = {
+	arch_path : compiler.byte_pointer = "architectures/architecture.c.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "abis/abi.c.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "os/os.c.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	output_path : compiler.byte_pointer = "program.c"
+	header_path : compiler.byte_pointer = ""
+	format_path : compiler.byte_pointer = "formats/format.c.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+}
+
+export targets : namespace = {
+	export x86_linux : compiler.level = compiler.levels.make(x86_linux_backend)
+	_ : compiler.level = compiler.levels.lower_to(x86_linux, compiler.levels.builtin, x86_linux_backend.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, x86_linux, x86_linux_backend.machine.std_schedule)
+
+	export mizu : compiler.level = compiler.levels.make(mizu_backend)
+	_ : compiler.level = compiler.levels.lower_to(mizu, compiler.levels.builtin, mizu_backend.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, mizu, mizu_backend.machine.std_schedule)
+
+	export c11 : compiler.level = compiler.levels.make(c11_backend)
+	_ : compiler.level = compiler.levels.lower_to(c11, compiler.levels.builtin, c11_backend.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, c11, c11_backend.machine.std_schedule)
+
+	export host : alias = x86_linux
+	_ : compiler.level = compiler.levels.set_host(x86_linux)
+}

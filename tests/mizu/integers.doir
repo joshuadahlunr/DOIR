@@ -17,6 +17,7 @@
 // expect: u64 = 1
 // expect: u64 = 18446744073709551614
 // expect: u64 = 4
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
 five_constant : std.numbers.u64 = 5
 three_constant : std.numbers.u64 = 3
 big_constant : std.numbers.u64 = 0x100000005

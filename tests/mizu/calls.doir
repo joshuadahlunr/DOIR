@@ -7,6 +7,7 @@
 // expect: u64 = 20
 // expect: u64 = 30
 // expect: u64 = 21
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
 add_one_t : type = (a: std.numbers.u64) -> std.numbers.u64
 add_one : add_one_t = {
 	one : std.numbers.u64 = 1

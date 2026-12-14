@@ -1,6 +1,7 @@
 // Mizu end-to-end test for pure-DOIR `std/optimize.doir` via per-block `OPT-Block` (`optimize.basic`).
 // expect: u64 = 126,
 
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
 opt_path : std.c_string = "../../std/optimize.doir"
 _ : _ = std.import(opt_path)
 

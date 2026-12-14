@@ -6,6 +6,7 @@
 // expect: u64 = 10
 // expect: u64 = 11
 // expect: u64 = 12
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
 u64_pointer : type = std.types.pointer(std.numbers.u64)
 counter : u64_pointer = std.stack.allocate(std.numbers.u64)
 three_constant : std.numbers.u64 = 3

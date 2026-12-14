@@ -1,6 +1,7 @@
 // Mizu end-to-end test for `MEM-Volatile` and `MEM-Atomic` (8/16/32/64-bit atomics and 128-bit CAS).
 // expect: u64 = 1234,
 
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
 opt_path : std.c_string = "../../std/optimize.doir"
 _ : _ = std.import(opt_path)
 

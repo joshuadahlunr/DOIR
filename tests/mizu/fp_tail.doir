@@ -1,6 +1,7 @@
 // Mizu end-to-end test for `FP-Bind`, `FP-Call`, O(1) direct and indirect `B-Tail`, and `B-Defer` before `tail`.
 // expect: u64 = 550365,
 
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
 u64_ptr : type = std.types.pointer(std.numbers.u64)
 
 affine_t : type = (k: std.numbers.u64, b: std.numbers.u64, x: std.numbers.u64) -> std.numbers.u64

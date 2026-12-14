@@ -252,7 +252,7 @@ private ecrs.registry.EntityId ensureBinaryModule(ref doir.lsp.session.Session s
 		if (fp.string.slice(item.path) == canonical && item.rawHash == rawHash)
 			return item.root;
 
-	if (!doir.lsp.semantics.ensureSharedBase(*session.workspace, *session.engine, *session.strings, doir.build.Prelude(session.prelude, session.moduleRoot))) {
+	if (!doir.lsp.semantics.ensureSharedBase(*session.workspace, *session.engine, *session.strings, doir.build.Prelude(session.prelude, session.moduleRoot, null, session.builtinOverlay))) {
 		session.refused = true;
 		return ecrs.registry.invalidEntity;
 	}

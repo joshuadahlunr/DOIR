@@ -1,6 +1,7 @@
 // Mizu end-to-end test for `MEM-Static` and `MEM-TLS` (shared static segment + per-thread TLS isolation).
 // expect: u64 = 1033,
 
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
 u64_ptr : type = std.types.pointer(std.numbers.u64)
 
 c_ro_400 : std.numbers.u64 = 400

@@ -1,0 +1,11 @@
+// One-off Linux x86-64 program using the default `x86_linux` host target from `builtin.doir`.
+msg : std.byte_pointer = "default host ok\n"
+msg_static : std.byte_pointer = std.static.allocate_read_only(msg)
+msg_ptr : std.byte_pointer = std.comptime_to_runtime(msg_static)
+msg_len_c : std.pointer_sized = 16
+msg_len : std.pointer_sized = std.comptime_to_runtime(msg_len_c)
+stdout : std.pointer_difference = std.os.files.standard_output()
+_ : std.pointer_difference = std.os.files.write(stdout, msg_ptr, msg_len)
+code_c : std.u8 = 0
+code : std.u8 = std.comptime_to_runtime(code_c)
+_ : void = std.os.process.exit(code)

@@ -61,8 +61,9 @@ package(doir) struct Session {
 	bool initialized; /// True after `initialize` has been handled.
 	bool shutdown; /// True after `shutdown` has been handled.
 	doir.format.Options format; /// From the client's `doir.format` settings.
-	const(char)[] prelude; /// Where `standard.doir` and `reference/` are, for the builds hover makes (`doir.lsp.semantics`), borrowed; null for none.
+	const(char)[] prelude; /// Where `builtin.doir`, `std/standard.doir`, and `reference/` are, for the builds hover makes (`doir.lsp.semantics`), borrowed; null for none.
 	const(char)[] moduleRoot; /// Optional `--module-root` directory for mirrored `.bin.doir` caches, borrowed; null for none.
+	const(char)[] builtinOverlay; /// Optional user `builtin.doir` overlay path, borrowed; null for none.
 	doir.lsp.semantics.Workspace* workspace; /// Shared incremental semantic workspace over `engine`, borrowed; null for standalone builds.
 	/// A lookup for the current message met a refused allocation, so its result may be incomplete; `send` answers an internal error instead.
 	/// Cleared before each message with the engine's `refused`.

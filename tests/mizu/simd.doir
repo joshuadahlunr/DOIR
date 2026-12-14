@@ -3,6 +3,7 @@
 // expect: u64 = 1
 // expect: u64 = 1
 
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
 prog_level : compiler.level = compiler.levels.this_file()
 legalize_sched : compiler.byte_pointer = "until_stable(legalize_vectors)"
 _ : compiler.level = compiler.levels.lower_to(prog_level, std.level, legalize_sched)
