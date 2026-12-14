@@ -322,6 +322,19 @@ private Folding foldCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 		if (!boundCallee.isNull && boundCallee.get.kind == doir.core.components.semantics.ComptimeKind.entity && boundCallee.get.entity != ecrs.registry.invalidEntity)
 			callee = through(*store, boundCallee.get.entity);
 	}
+	if (const calleeTypeComp = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, callee)) {
+		immutable resolvedType = through(*store, calleeTypeComp.type);
+		const ptr = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, resolvedType);
+		if (ptr !is null && ptr.kind == doir.core.components.types.PointerKind.functionPointer) {
+			if (depth == 0) return Folding.pending;
+			const targetVal = valueIn(evaluation, frame, callee);
+			if (targetVal.isNull || targetVal.get.kind != doir.core.components.semantics.ComptimeKind.staticPointer
+				|| targetVal.get.entity == ecrs.registry.invalidEntity
+				|| ecrs.context.hasComponent!(doir.core.components.types.StaticSlot)(*store, targetVal.get.entity))
+				return Folding.pending;
+			callee = through(*store, targetVal.get.entity);
+		}
+	}
 	auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, declaration);
 	char[256] pathBuffer;
 	const stdName = pathBelowStd(evaluation, callee, pathBuffer);
@@ -331,7 +344,7 @@ private Folding foldCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 		result = doir.core.components.semantics.Comptime([sourceEntityIn(*store, frame, inputs.related[0])], 0, doir.core.components.semantics.ComptimeKind.entity);
 		return Folding.folded;
 	}
-	immutable entityFirstArg = stdName == "attributes.has" || stdName == "attributes.mark" || stdName == "attributes.set" || stdName == "attributes.get" || stdName == "targets.compile_for" || stdName == "functions.address";
+	immutable entityFirstArg = stdName == "attributes.has" || stdName == "attributes.mark" || stdName == "attributes.set" || stdName == "attributes.get" || stdName == "targets.compile_for" || stdName == "functions.address" || stdName == "functions.bind_arguments";
 	fp.dynarray.DynamicArray!(doir.core.components.semantics.Comptime) values;
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) sources;
 	scope(exit) fp.dynarray.free(values);
@@ -656,6 +669,11 @@ private Folding runDeclarations(ref doir.core.evaluation.Evaluation evaluation, 
 				immutable folded = foldCall(evaluation, site, entity, &frame, depth, value);
 				if (folded != Folding.folded) return folded;
 				typeByDestination(evaluation, entity, value);
+				const stmtFlags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, entity);
+				if (terminator == "return" && stmtFlags !is null && (stmtFlags.flags & doir.core.components.ast.Flags.Tail) != 0) {
+					result = value;
+					return Folding.folded;
+				}
 			}
 		} else {
 			auto named = valueIn(evaluation, &frame, entity);
@@ -773,13 +791,15 @@ Folding fold(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Entit
 		return Folding.failed;
 	}
 	if (value.kind != doir.core.components.semantics.ComptimeKind.entity || value.entity == declaration) return Folding.folded;
-	// A type, `_`, or overload_set destination aliases the returned entity (A-Bind, TF-Overload); other destinations keep it as a `std.meta.entity` handle.
+	// A type, function, `_`, or overload_set destination aliases the returned entity (A-Bind, FP-Bind, TF-Overload); other destinations keep it as a `std.meta.entity` handle.
 	auto written = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, declaration);
 	auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, declaration);
 	immutable placeholder = written !is null && doir.core.strings.text(*evaluation.strings, written.name) == "_";
-	immutable typed = type !is null && through(*store, type.type) == doir.core.resolution.builtinNamed(evaluation, "type");
+	immutable resolvedDest = type is null ? ecrs.registry.invalidEntity : through(*store, type.type);
+	immutable typed = resolvedDest == doir.core.resolution.builtinNamed(evaluation, "type");
+	immutable functionDest = resolvedDest != ecrs.registry.invalidEntity && doir.core.types.shapeOf(*store, resolvedDest) == doir.core.types.Shape.function_;
 	immutable overloadSet = doir.core.modifiers.isOverloadSet(*store, value.entity);
-	if (!placeholder && !typed && !overloadSet) return Folding.folded;
+	if (!placeholder && !typed && !functionDest && !overloadSet) return Folding.folded;
 	if (ecrs.context.setComponent!(doir.core.components.ast.Alias)(*store, declaration, doir.core.components.ast.Alias([value.entity])) && doir.core.evaluation.wrote!(doir.core.components.ast.Alias)(evaluation, declaration)) return Folding.folded;
 	evaluation.refused = true;
 	return Folding.failed;

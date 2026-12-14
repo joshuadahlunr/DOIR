@@ -189,8 +189,8 @@ export compiler_impl : namespace = {
 		_ : compiler.pointer_sized = x64.emit_byte(a3)
 	}
 
-	// Tears down the `rbp`-anchored Win64 frame, restores callee-saved registers, and returns.
-	epilogue : frame_t = {
+	// Restores `rsp`, callee-saved registers, and `rbp` without emitting `ret`.
+	teardown_frame : frame_t = {
 		zero : compiler.pointer_sized = 0
 		count : compiler.pointer_sized = compiler.assembler.callee_saved_count(function)
 		saved_bytes : compiler.pointer_sized = saved_bytes_loop(function, zero, count)
@@ -198,6 +198,11 @@ export compiler_impl : namespace = {
 		_ : compiler.pointer_sized = x64.lea_mem(machine.rsp, machine.rbp, neg_saved)
 		_ : void = pop_callee_saved(function, zero, count)
 		_ : compiler.pointer_sized = x64.pop_r(machine.rbp)
+	}
+
+	// Tears down the `rbp`-anchored Win64 frame, restores callee-saved registers, and returns.
+	epilogue : frame_t = {
+		_ : void = teardown_frame(function)
 		ret_op : compiler.pointer_sized = 0xC3
 		_ : compiler.pointer_sized = x64.emit_byte(ret_op)
 	}
@@ -399,37 +404,12 @@ export compiler_impl : namespace = {
 		_ : void = marshal_reg_args(call, i, limit)
 	}
 
-	// Emits a Win64 direct call with 16-byte stack alignment, overflow args, positional register marshaling, 32-byte shadow space, PC-relative relocation, and result capture.
-	transfer_t : type = (function: compiler.entity, call: compiler.entity)
-	_ : type = compiler.never_comptime(transfer_t)
-	call : transfer_t = {
+	// Copies the call return value from `xmm0` or `rax` and normalizes narrow integers.
+	capture_result_t : type = (call: compiler.entity)
+	_ : type = compiler.never_comptime(capture_result_t)
+	capture_result : capture_result_t = {
 		zero : compiler.pointer_sized = 0
-		one : compiler.pointer_sized = 1
-		four : compiler.pointer_sized = 4
-		eight : compiler.pointer_sized = 8
-		shadow_bytes : compiler.pointer_sized = 32
 		%64 : compiler.pointer_sized = 64
-		count : compiler.pointer_sized = compiler.argument_count(call)
-		has_overflow : machine.u1 = std.integer.is_greater(count, four)
-		reg_limit : compiler.pointer_sized = x64.pick(has_overflow, four, count)
-		stack_args : compiler.pointer_sized = count_overflow_slots(call, four, count)
-		odd_bit : compiler.pointer_sized = std.bitwise_and(stack_args, one)
-		total_slots : compiler.pointer_sized = std.integer.add(stack_args, odd_bit)
-		pad_bytes : compiler.pointer_sized = std.integer.multiply(odd_bit, eight)
-		arg_bytes : compiler.pointer_sized = std.integer.multiply(total_slots, eight)
-		clean_bytes : compiler.pointer_sized = std.integer.add(arg_bytes, shadow_bytes)
-		_ : compiler.pointer_sized = x64.sub_rsp(pad_bytes)
-		_ : void = push_stack_args(call, four, count)
-		_ : void = marshal_reg_args(call, zero, reg_limit)
-		_ : compiler.pointer_sized = x64.sub_rsp(shadow_bytes)
-		// Emit `call rel32` with `pc_relative_32` relocation.
-		op_e8 : compiler.pointer_sized = 0xE8
-		neg4 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFFC
-		_ : compiler.pointer_sized = x64.emit_byte(op_e8)
-		pos : compiler.pointer_sized = compiler.position(object.code)
-		_ : compiler.pointer_sized = x64.emit_u32(zero)
-		_ : compiler.pointer_sized = compiler.relocate(object.code, pos, function, compiler.relocations.pc_relative_32, neg4)
-		_ : compiler.pointer_sized = x64.add_rsp(clean_bytes)
 		out : compiler.assembler.register = compiler.assembler.return_register(compiler.pointer_sized)
 		out_is_xmm : machine.u1 = x64.is_xmm(out)
 		take_flt : block = {
@@ -453,6 +433,102 @@ export compiler_impl : namespace = {
 			_ : void = std.if(do_norm, norm_blk, no_norm)
 		}
 		_ : void = std.if(out_is_xmm, take_flt, take_gpr)
+	}
+
+	// Emits a Win64 direct call with shadow space, alignment, and result capture.
+	transfer_t : type = (function: compiler.entity, call: compiler.entity)
+	_ : type = compiler.never_comptime(transfer_t)
+	call : transfer_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		four : compiler.pointer_sized = 4
+		eight : compiler.pointer_sized = 8
+		shadow_bytes : compiler.pointer_sized = 32
+		count : compiler.pointer_sized = compiler.argument_count(call)
+		has_overflow : machine.u1 = std.integer.is_greater(count, four)
+		reg_limit : compiler.pointer_sized = x64.pick(has_overflow, four, count)
+		stack_args : compiler.pointer_sized = count_overflow_slots(call, four, count)
+		odd_bit : compiler.pointer_sized = std.bitwise_and(stack_args, one)
+		total_slots : compiler.pointer_sized = std.integer.add(stack_args, odd_bit)
+		pad_bytes : compiler.pointer_sized = std.integer.multiply(odd_bit, eight)
+		arg_bytes : compiler.pointer_sized = std.integer.multiply(total_slots, eight)
+		clean_bytes : compiler.pointer_sized = std.integer.add(arg_bytes, shadow_bytes)
+		_ : compiler.pointer_sized = x64.sub_rsp(pad_bytes)
+		_ : void = push_stack_args(call, four, count)
+		_ : void = marshal_reg_args(call, zero, reg_limit)
+		_ : compiler.pointer_sized = x64.sub_rsp(shadow_bytes)
+		// Emit `call rel32` with `pc_relative_32` relocation.
+		op_e8 : compiler.pointer_sized = 0xE8
+		neg4 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFFC
+		_ : compiler.pointer_sized = x64.emit_byte(op_e8)
+		pos : compiler.pointer_sized = compiler.position(object.code)
+		_ : compiler.pointer_sized = x64.emit_u32(zero)
+		_ : compiler.pointer_sized = compiler.relocate(object.code, pos, function, compiler.relocations.pc_relative_32, neg4)
+		_ : compiler.pointer_sized = x64.add_rsp(clean_bytes)
+		_ : void = capture_result(call)
+	}
+
+	// Emits a Win64 indirect call through `target_register` (`FP-Call`).
+	indirect_transfer_t : type = (target_register: compiler.assembler.register, call: compiler.entity)
+	_ : type = compiler.never_comptime(indirect_transfer_t)
+	call_indirect : indirect_transfer_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		four : compiler.pointer_sized = 4
+		eight : compiler.pointer_sized = 8
+		shadow_bytes : compiler.pointer_sized = 32
+		_ : compiler.pointer_sized = x64.mov_rr(machine.r11, target_register)
+		count : compiler.pointer_sized = compiler.argument_count(call)
+		has_overflow : machine.u1 = std.integer.is_greater(count, four)
+		reg_limit : compiler.pointer_sized = x64.pick(has_overflow, four, count)
+		stack_args : compiler.pointer_sized = count_overflow_slots(call, four, count)
+		odd_bit : compiler.pointer_sized = std.bitwise_and(stack_args, one)
+		total_slots : compiler.pointer_sized = std.integer.add(stack_args, odd_bit)
+		pad_bytes : compiler.pointer_sized = std.integer.multiply(odd_bit, eight)
+		arg_bytes : compiler.pointer_sized = std.integer.multiply(total_slots, eight)
+		clean_bytes : compiler.pointer_sized = std.integer.add(arg_bytes, shadow_bytes)
+		_ : compiler.pointer_sized = x64.sub_rsp(pad_bytes)
+		_ : void = push_stack_args(call, four, count)
+		_ : void = marshal_reg_args(call, zero, reg_limit)
+		_ : compiler.pointer_sized = x64.sub_rsp(shadow_bytes)
+		// Emit `call r11` (`41 FF D3`).
+		rex_b : compiler.pointer_sized = 0x41
+		op_ff : compiler.pointer_sized = 0xFF
+		mod_call : compiler.pointer_sized = 0xD3
+		_ : compiler.pointer_sized = x64.emit_byte(rex_b)
+		_ : compiler.pointer_sized = x64.emit_byte(op_ff)
+		_ : compiler.pointer_sized = x64.emit_byte(mod_call)
+		_ : compiler.pointer_sized = x64.add_rsp(clean_bytes)
+		_ : void = capture_result(call)
+	}
+
+	// Emits an O(1)-stack Win64 direct sibling tail call (`B-Tail`).
+	tail_call : transfer_t = {
+		zero : compiler.pointer_sized = 0
+		count : compiler.pointer_sized = compiler.argument_count(call)
+		_ : void = marshal_reg_args(call, zero, count)
+		_ : void = teardown_frame(call)
+		op_e9 : compiler.pointer_sized = 0xE9
+		neg4 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFFC
+		_ : compiler.pointer_sized = x64.emit_byte(op_e9)
+		pos : compiler.pointer_sized = compiler.position(object.code)
+		_ : compiler.pointer_sized = x64.emit_u32(zero)
+		_ : compiler.pointer_sized = compiler.relocate(object.code, pos, function, compiler.relocations.pc_relative_32, neg4)
+	}
+
+	// Emits an O(1)-stack Win64 indirect sibling tail call (`B-Tail`, `FP-Call`).
+	tail_call_indirect : indirect_transfer_t = {
+		zero : compiler.pointer_sized = 0
+		_ : compiler.pointer_sized = x64.mov_rr(machine.r11, target_register)
+		count : compiler.pointer_sized = compiler.argument_count(call)
+		_ : void = marshal_reg_args(call, zero, count)
+		_ : void = teardown_frame(call)
+		rex_b : compiler.pointer_sized = 0x41
+		op_ff : compiler.pointer_sized = 0xFF
+		mod_jmp : compiler.pointer_sized = 0xE3
+		_ : compiler.pointer_sized = x64.emit_byte(rex_b)
+		_ : compiler.pointer_sized = x64.emit_byte(op_ff)
+		_ : compiler.pointer_sized = x64.emit_byte(mod_jmp)
 	}
 
 	// Moves `value` into `rax` or `xmm0` and runs `epilogue` (`WF-Term`).

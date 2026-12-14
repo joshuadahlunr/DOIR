@@ -1312,9 +1312,39 @@ package(doir.core) extern(C) doir.core.host.HookResult builderExtraSuccessorAtHo
 
 // --- helpers -----------------------------------------------------------------
 
-private struct ClonePair {
-	ecrs.registry.EntityId source;
-	ecrs.registry.EntityId clone;
+/// Package-internal entity mapping pair used while cloning detached function bodies (`FP-Bind`, `IR-Clone`).
+package(doir.core) struct ClonePair {
+	ecrs.registry.EntityId source; /// Original source entity id.
+	ecrs.registry.EntityId clone; /// Replacement target entity id.
+}
+
+/// Deep-clones all statements of `sourceBlock` into freshly created `targetBlock` while remapping entities via `substitutions` (`FP-Bind`, `IR-Clone`).
+package(doir.core) bool cloneDetachedBlock(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId sourceBlock, ecrs.registry.EntityId targetBlock, const(ClonePair)[] substitutions) {
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, sourceBlock)) return false;
+	if (!ensureOwnedBlock(evaluation, targetBlock)) return false;
+	fp.dynarray.DynamicArray!ClonePair map;
+	scope(exit) fp.dynarray.free(map);
+	foreach (pair; substitutions)
+		if (!fp.dynarray.pushBack(map, pair)) {
+			evaluation.refused = true;
+			return false;
+		}
+	immutable startIdx = fp.dynarray.size(map);
+	if (!fp.dynarray.pushBack(map, ClonePair(sourceBlock, targetBlock))) {
+		evaluation.refused = true;
+		return false;
+	}
+	immutable childCount = fp.dynarray.size(ecrs.context.getComponent!(doir.core.components.ast.Block)(*evaluation.store, sourceBlock).related);
+	foreach (i; 0 .. childCount) {
+		immutable child = ecrs.context.getComponent!(doir.core.components.ast.Block)(*evaluation.store, sourceBlock).related[i];
+		if (allocateDetachedCloneSubtree(evaluation, site, child, targetBlock, map, 1) == ecrs.registry.invalidEntity)
+			return false;
+	}
+	auto pairs = fp.dynarray.slice(map);
+	foreach (i; startIdx + 1 .. pairs.length)
+		if (!copyClonedComponents(evaluation, pairs[i].source, pairs[i].clone, pairs, CloneRoot.child))
+			return false;
+	return true;
 }
 
 private doir.core.evaluation.Evaluation* evaluationOf(void* host) @trusted {
@@ -1521,6 +1551,38 @@ private ecrs.registry.EntityId remapClone(const(ClonePair)[] map, ecrs.registry.
 }
 
 // bounded: `doir.core.limits.maxNesting`, checked at entry
+private ecrs.registry.EntityId allocateDetachedCloneSubtree(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId source, ecrs.registry.EntityId parent, ref fp.dynarray.DynamicArray!ClonePair map, size_t depth) {
+	if (depth >= doir.core.limits.maxNesting) return ecrs.registry.invalidEntity;
+	immutable clone = doir.core.evaluation.createEntity(evaluation, site);
+	if (clone == ecrs.registry.invalidEntity) {
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	auto parentBlock = ecrs.context.findForWriting!(doir.core.components.ast.Block)(*evaluation.store, parent);
+	if (parentBlock is null || !fp.dynarray.pushBack(parentBlock.related, clone)) {
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	if (!setOwned(evaluation, clone, doir.core.components.ast.Parent([parent]))
+		|| !doir.core.evaluation.wrote!(doir.core.components.ast.Block)(evaluation, parent))
+		return ecrs.registry.invalidEntity;
+	if (!fp.dynarray.pushBack(map, ClonePair(source, clone))) {
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	if (const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, source)) {
+		if (!ensureOwnedBlock(evaluation, clone)) return ecrs.registry.invalidEntity;
+		immutable childCount = fp.dynarray.size(block.related);
+		foreach (i; 0 .. childCount) {
+			immutable child = ecrs.context.getComponent!(doir.core.components.ast.Block)(*evaluation.store, source).related[i];
+			if (allocateDetachedCloneSubtree(evaluation, site, child, clone, map, depth + 1) == ecrs.registry.invalidEntity)
+				return ecrs.registry.invalidEntity;
+		}
+	}
+	return clone;
+}
+
+// bounded: `doir.core.limits.maxNesting`, checked at entry
 private ecrs.registry.EntityId allocateCloneSubtree(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId source, ecrs.registry.EntityId parent, ecrs.registry.EntityId insertBefore, ref fp.dynarray.DynamicArray!ClonePair map, size_t depth) {
 	if (depth >= doir.core.limits.maxNesting) return ecrs.registry.invalidEntity;
 	immutable clone = allocateChild(evaluation, site, parent, insertBefore, null);
@@ -1578,12 +1640,31 @@ private bool copyClonedExtraComponents(ref doir.core.evaluation.Evaluation evalu
 	}
 	if (ecrs.context.hasComponent!(doir.core.components.semantics.Runtime)(*store, source))
 		if (!setOwned(evaluation, clone, doir.core.components.semantics.Runtime.init)) return false;
-	if (const lookup = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, source))
-		if (!setOwned(evaluation, clone, *lookup)) return false;
-	if (const lookup = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(*store, source))
-		if (!setOwned(evaluation, clone, *lookup)) return false;
-	if (const lookup = ecrs.context.findComponent!(doir.core.components.ast.LookupValue)(*store, source))
-		if (!setOwned(evaluation, clone, *lookup)) return false;
+	if (const lookup = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, source)) {
+		immutable hasType = ecrs.context.hasComponent!(doir.core.components.ast.TypeOf)(*store, source);
+		immutable isPlaceholder = evaluation.strings !is null && doir.core.strings.text(*evaluation.strings, lookup.name) == "_";
+		if (!hasType || isPlaceholder)
+			if (!setOwned(evaluation, clone, *lookup)) return false;
+	}
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, source)) {
+		if (const lookup = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(*store, source))
+			if (!setOwned(evaluation, clone, *lookup)) return false;
+	}
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.Alias)(*store, source)) {
+		if (const lookup = ecrs.context.findComponent!(doir.core.components.ast.LookupValue)(*store, source))
+			if (!setOwned(evaluation, clone, *lookup)) return false;
+		if (const lookup = ecrs.context.findComponent!(doir.core.components.ast.LookupAlias)(*store, source))
+			if (!setOwned(evaluation, clone, *lookup)) return false;
+	}
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(*store, source)) {
+		if (const lookupInputs = ecrs.context.findComponent!(doir.core.components.ast.LookupFunctionInputs)(*store, source)) {
+			auto outLookup = ecrs.context.ensureComponent!(doir.core.components.ast.LookupFunctionInputs)(*store, clone);
+			if (outLookup is null) { evaluation.refused = true; return false; }
+			foreach (nameId; fp.dynarray.slice(lookupInputs.names))
+				if (!fp.dynarray.pushBack(outLookup.names, nameId)) { evaluation.refused = true; return false; }
+			if (!doir.core.evaluation.wrote!(doir.core.components.ast.LookupFunctionInputs)(evaluation, clone)) { evaluation.refused = true; return false; }
+		}
+	}
 	if (const location = ecrs.context.findComponent!(doir.core.components.types.SourceLocationValue)(*store, source))
 		if (!setOwned(evaluation, clone, *location)) return false;
 	if (const extra = ecrs.context.findComponent!(doir.core.components.lowering.ExtraSuccessor)(*store, source)) {

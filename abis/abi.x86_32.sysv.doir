@@ -86,8 +86,8 @@ export compiler_impl : namespace = {
 		_ : compiler.pointer_sized = x64.emit_byte(a2)
 	}
 
-	// Tears down the `ebp`-anchored frame, restores callee-saved registers, and returns.
-	epilogue : frame_t = {
+	// Restores `esp`, callee-saved registers, and `ebp` without emitting `ret`.
+	teardown_frame : frame_t = {
 		zero : compiler.pointer_sized = 0
 		four : compiler.pointer_sized = 4
 		count : compiler.pointer_sized = compiler.assembler.callee_saved_count(function)
@@ -96,6 +96,11 @@ export compiler_impl : namespace = {
 		_ : compiler.pointer_sized = x64.lea_mem(machine.esp, machine.ebp, neg_saved)
 		_ : void = pop_callee_saved(function, zero, count)
 		_ : compiler.pointer_sized = x64.pop_r(machine.ebp)
+	}
+
+	// Tears down the `ebp`-anchored frame, restores callee-saved registers, and returns.
+	epilogue : frame_t = {
+		_ : void = teardown_frame(function)
 		ret_op : compiler.pointer_sized = 0xC3
 		_ : compiler.pointer_sized = x64.emit_byte(ret_op)
 	}
@@ -151,7 +156,28 @@ export compiler_impl : namespace = {
 		_ : void = push_cdecl_args(call, idx, count)
 	}
 
-	// Emits a System V i386 (cdecl) call with 16-byte stack alignment, right-to-left stack arguments, PC-relative call, caller cleanup, and `eax` result capture.
+	// Copies `eax` into the call destination register and normalizes narrow integers.
+	capture_result_t : type = (call: compiler.entity)
+	_ : type = compiler.never_comptime(capture_result_t)
+	capture_result : capture_result_t = {
+		zero : compiler.pointer_sized = 0
+		%32 : compiler.pointer_sized = 32
+		out : compiler.assembler.register = compiler.assembler.return_register(compiler.pointer_sized)
+		_ : compiler.pointer_sized = x64.mov_rr(out, machine.eax)
+		ret_type : compiler.entity = std.meta.type_of(call)
+		ret_bits : compiler.pointer_sized = std.meta.types.size_bits(ret_type)
+		ret_signed : machine.u1 = std.meta.numbers.is_signed(ret_type)
+		has_bits : machine.u1 = std.integer.is_greater(ret_bits, zero)
+		narrow : machine.u1 = std.integer.is_less(ret_bits, %32)
+		do_norm : machine.u1 = std.logical_and(has_bits, narrow)
+		norm_blk : block = {
+			_ : compiler.pointer_sized = x64.normalize_int(out, ret_bits, ret_signed)
+		}
+		no_norm : block = {}
+		_ : void = std.if(do_norm, norm_blk, no_norm)
+	}
+
+	// Emits a System V i386 (cdecl) direct call with alignment and `eax` result capture.
 	transfer_t : type = (function: compiler.entity, call: compiler.entity)
 	_ : type = compiler.never_comptime(transfer_t)
 	call : transfer_t = {
@@ -159,7 +185,6 @@ export compiler_impl : namespace = {
 		four : compiler.pointer_sized = 4
 		fifteen : compiler.pointer_sized = 15
 		sixteen : compiler.pointer_sized = 16
-		%32 : compiler.pointer_sized = 32
 		count : compiler.pointer_sized = compiler.argument_count(call)
 		arg_bytes : compiler.pointer_sized = std.integer.multiply(count, four)
 		rem : compiler.pointer_sized = std.bitwise_and(arg_bytes, fifteen)
@@ -175,19 +200,55 @@ export compiler_impl : namespace = {
 		_ : compiler.pointer_sized = x64.emit_u32(zero)
 		_ : compiler.pointer_sized = compiler.relocate(object.code, pos, function, compiler.relocations.pc_relative_32, neg4)
 		_ : compiler.pointer_sized = x64.add_rsp(clean_bytes)
-		out : compiler.assembler.register = compiler.assembler.return_register(compiler.pointer_sized)
-		_ : compiler.pointer_sized = x64.mov_rr(out, machine.eax)
-		ret_type : compiler.entity = std.meta.type_of(call)
-		ret_bits : compiler.pointer_sized = std.meta.types.size_bits(ret_type)
-		ret_signed : machine.u1 = std.meta.numbers.is_signed(ret_type)
-		has_bits : machine.u1 = std.integer.is_greater(ret_bits, zero)
-		narrow : machine.u1 = std.integer.is_less(ret_bits, %32)
-		do_norm : machine.u1 = std.logical_and(has_bits, narrow)
-		norm_blk : block = {
-			_ : compiler.pointer_sized = x64.normalize_int(out, ret_bits, ret_signed)
-		}
-		no_norm : block = {}
-		_ : void = std.if(do_norm, norm_blk, no_norm)
+		_ : void = capture_result(call)
+	}
+
+	// Emits a System V i386 (cdecl) indirect call through `target_register` (`FP-Call`).
+	indirect_transfer_t : type = (target_register: compiler.assembler.register, call: compiler.entity)
+	_ : type = compiler.never_comptime(indirect_transfer_t)
+	call_indirect : indirect_transfer_t = {
+		zero : compiler.pointer_sized = 0
+		four : compiler.pointer_sized = 4
+		fifteen : compiler.pointer_sized = 15
+		sixteen : compiler.pointer_sized = 16
+		_ : compiler.pointer_sized = x64.mov_rr(machine.edx, target_register)
+		count : compiler.pointer_sized = compiler.argument_count(call)
+		arg_bytes : compiler.pointer_sized = std.integer.multiply(count, four)
+		rem : compiler.pointer_sized = std.bitwise_and(arg_bytes, fifteen)
+		raw_pad : compiler.pointer_sized = std.integer.subtract(sixteen, rem)
+		pad_bytes : compiler.pointer_sized = std.bitwise_and(raw_pad, fifteen)
+		clean_bytes : compiler.pointer_sized = std.integer.add(arg_bytes, pad_bytes)
+		_ : compiler.pointer_sized = x64.sub_rsp(pad_bytes)
+		_ : void = push_cdecl_args(call, zero, count)
+		// Emit `call edx` (`FF D2`).
+		op_ff : compiler.pointer_sized = 0xFF
+		mod_call : compiler.pointer_sized = 0xD2
+		_ : compiler.pointer_sized = x64.emit_byte(op_ff)
+		_ : compiler.pointer_sized = x64.emit_byte(mod_call)
+		_ : compiler.pointer_sized = x64.add_rsp(clean_bytes)
+		_ : void = capture_result(call)
+	}
+
+	// Emits an O(1)-stack zero-argument i386 direct sibling tail call (`B-Tail`).
+	tail_call : transfer_t = {
+		zero : compiler.pointer_sized = 0
+		_ : void = teardown_frame(call)
+		op_e9 : compiler.pointer_sized = 0xE9
+		neg4 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFFC
+		_ : compiler.pointer_sized = x64.emit_byte(op_e9)
+		pos : compiler.pointer_sized = compiler.position(object.code)
+		_ : compiler.pointer_sized = x64.emit_u32(zero)
+		_ : compiler.pointer_sized = compiler.relocate(object.code, pos, function, compiler.relocations.pc_relative_32, neg4)
+	}
+
+	// Emits an O(1)-stack zero-argument i386 indirect sibling tail call (`B-Tail`, `FP-Call`).
+	tail_call_indirect : indirect_transfer_t = {
+		_ : compiler.pointer_sized = x64.mov_rr(machine.edx, target_register)
+		_ : void = teardown_frame(call)
+		op_ff : compiler.pointer_sized = 0xFF
+		mod_jmp : compiler.pointer_sized = 0xE2
+		_ : compiler.pointer_sized = x64.emit_byte(op_ff)
+		_ : compiler.pointer_sized = x64.emit_byte(mod_jmp)
 	}
 
 	// Moves `value` into `eax` and runs `epilogue` (`WF-Term`).

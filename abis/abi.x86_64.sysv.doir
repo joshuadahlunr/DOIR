@@ -161,8 +161,8 @@ export compiler_impl : namespace = {
 		_ : compiler.pointer_sized = x64.emit_byte(a3)
 	}
 
-	// Tears down the `rbp`-anchored frame, restores callee-saved registers, and returns.
-	epilogue : frame_t = {
+	// Restores `rsp`, callee-saved registers, and `rbp` without emitting `ret`.
+	teardown_frame : frame_t = {
 		zero : compiler.pointer_sized = 0
 		eight : compiler.pointer_sized = 8
 		count : compiler.pointer_sized = compiler.assembler.callee_saved_count(function)
@@ -171,6 +171,11 @@ export compiler_impl : namespace = {
 		_ : compiler.pointer_sized = x64.lea_mem(machine.rsp, machine.rbp, neg_saved)
 		_ : void = pop_callee_saved(function, zero, count)
 		_ : compiler.pointer_sized = x64.pop_r(machine.rbp)
+	}
+
+	// Tears down the `rbp`-anchored frame, restores callee-saved registers, and returns.
+	epilogue : frame_t = {
+		_ : void = teardown_frame(function)
 		ret_op : compiler.pointer_sized = 0xC3
 		_ : compiler.pointer_sized = x64.emit_byte(ret_op)
 	}
@@ -451,42 +456,12 @@ export compiler_impl : namespace = {
 		_ : void = marshal_gpr_args(call, i, count, zero)
 	}
 
-	// Emits a System V AMD64 direct call with stack alignment, argument marshaling, PC-relative relocation, and result capture.
-	transfer_t : type = (function: compiler.entity, call: compiler.entity)
-	_ : type = compiler.never_comptime(transfer_t)
-	call : transfer_t = {
+	// Copies the call return value from `xmm0` or `rax` and normalizes narrow integers.
+	capture_result_t : type = (call: compiler.entity)
+	_ : type = compiler.never_comptime(capture_result_t)
+	capture_result : capture_result_t = {
 		zero : compiler.pointer_sized = 0
-		one : compiler.pointer_sized = 1
-		six : compiler.pointer_sized = 6
-		eight : compiler.pointer_sized = 8
 		%64 : compiler.pointer_sized = 64
-		u0 : machine.u1 = 0
-		u1 : machine.u1 = 1
-		count : compiler.pointer_sized = compiler.argument_count(call)
-		flt_count : compiler.pointer_sized = count_bank(call, zero, count, u1)
-		flt_over_flag : machine.u1 = std.integer.is_greater(flt_count, eight)
-		stack_args : compiler.pointer_sized = count_overflow_slots(call, zero, count, zero, zero)
-		odd_bit : compiler.pointer_sized = std.bitwise_and(stack_args, one)
-		total_slots : compiler.pointer_sized = std.integer.add(stack_args, odd_bit)
-		pad_bytes : compiler.pointer_sized = std.integer.multiply(odd_bit, eight)
-		stack_bytes : compiler.pointer_sized = std.integer.multiply(total_slots, eight)
-		_ : compiler.pointer_sized = x64.sub_rsp(pad_bytes)
-		_ : void = push_stack_args(call, zero, count, zero, zero)
-		_ : void = marshal_gpr_args(call, zero, count, zero)
-		_ : void = marshal_xmm_args(call, zero, count, zero)
-		xmm_regs_used : compiler.pointer_sized = x64.pick(flt_over_flag, eight, flt_count)
-		// Set `al` to the number of vector argument registers for System V variadic ABI (`mov eax, imm32`).
-		op_b8 : compiler.pointer_sized = 0xB8
-		_ : compiler.pointer_sized = x64.emit_byte(op_b8)
-		_ : compiler.pointer_sized = x64.emit_u32(xmm_regs_used)
-		// Emit `call rel32` with `pc_relative_32` relocation.
-		op_e8 : compiler.pointer_sized = 0xE8
-		neg4 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFFC
-		_ : compiler.pointer_sized = x64.emit_byte(op_e8)
-		pos : compiler.pointer_sized = compiler.position(object.code)
-		_ : compiler.pointer_sized = x64.emit_u32(zero)
-		_ : compiler.pointer_sized = compiler.relocate(object.code, pos, function, compiler.relocations.pc_relative_32, neg4)
-		_ : compiler.pointer_sized = x64.add_rsp(stack_bytes)
 		out : compiler.assembler.register = compiler.assembler.return_register(compiler.pointer_sized)
 		out_is_xmm : machine.u1 = x64.is_xmm(out)
 		take_flt : block = {
@@ -510,6 +485,127 @@ export compiler_impl : namespace = {
 			_ : void = std.if(do_norm, norm_blk, no_norm)
 		}
 		_ : void = std.if(out_is_xmm, take_flt, take_gpr)
+	}
+
+	// Emits a System V AMD64 direct call with alignment, marshaling, and result capture.
+	transfer_t : type = (function: compiler.entity, call: compiler.entity)
+	_ : type = compiler.never_comptime(transfer_t)
+	call : transfer_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		eight : compiler.pointer_sized = 8
+		u1 : machine.u1 = 1
+		count : compiler.pointer_sized = compiler.argument_count(call)
+		flt_count : compiler.pointer_sized = count_bank(call, zero, count, u1)
+		flt_over_flag : machine.u1 = std.integer.is_greater(flt_count, eight)
+		stack_args : compiler.pointer_sized = count_overflow_slots(call, zero, count, zero, zero)
+		odd_bit : compiler.pointer_sized = std.bitwise_and(stack_args, one)
+		total_slots : compiler.pointer_sized = std.integer.add(stack_args, odd_bit)
+		pad_bytes : compiler.pointer_sized = std.integer.multiply(odd_bit, eight)
+		stack_bytes : compiler.pointer_sized = std.integer.multiply(total_slots, eight)
+		_ : compiler.pointer_sized = x64.sub_rsp(pad_bytes)
+		_ : void = push_stack_args(call, zero, count, zero, zero)
+		_ : void = marshal_gpr_args(call, zero, count, zero)
+		_ : void = marshal_xmm_args(call, zero, count, zero)
+		xmm_regs_used : compiler.pointer_sized = x64.pick(flt_over_flag, eight, flt_count)
+		// Set `al` to the number of vector argument registers (`mov eax, imm32`).
+		op_b8 : compiler.pointer_sized = 0xB8
+		_ : compiler.pointer_sized = x64.emit_byte(op_b8)
+		_ : compiler.pointer_sized = x64.emit_u32(xmm_regs_used)
+		// Emit `call rel32` with `pc_relative_32` relocation.
+		op_e8 : compiler.pointer_sized = 0xE8
+		neg4 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFFC
+		_ : compiler.pointer_sized = x64.emit_byte(op_e8)
+		pos : compiler.pointer_sized = compiler.position(object.code)
+		_ : compiler.pointer_sized = x64.emit_u32(zero)
+		_ : compiler.pointer_sized = compiler.relocate(object.code, pos, function, compiler.relocations.pc_relative_32, neg4)
+		_ : compiler.pointer_sized = x64.add_rsp(stack_bytes)
+		_ : void = capture_result(call)
+	}
+
+	// Emits a System V AMD64 indirect call through `target_register` (`FP-Call`).
+	indirect_transfer_t : type = (target_register: compiler.assembler.register, call: compiler.entity)
+	_ : type = compiler.never_comptime(indirect_transfer_t)
+	call_indirect : indirect_transfer_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		eight : compiler.pointer_sized = 8
+		u1 : machine.u1 = 1
+		_ : compiler.pointer_sized = x64.mov_rr(machine.r11, target_register)
+		count : compiler.pointer_sized = compiler.argument_count(call)
+		flt_count : compiler.pointer_sized = count_bank(call, zero, count, u1)
+		flt_over_flag : machine.u1 = std.integer.is_greater(flt_count, eight)
+		stack_args : compiler.pointer_sized = count_overflow_slots(call, zero, count, zero, zero)
+		odd_bit : compiler.pointer_sized = std.bitwise_and(stack_args, one)
+		total_slots : compiler.pointer_sized = std.integer.add(stack_args, odd_bit)
+		pad_bytes : compiler.pointer_sized = std.integer.multiply(odd_bit, eight)
+		stack_bytes : compiler.pointer_sized = std.integer.multiply(total_slots, eight)
+		_ : compiler.pointer_sized = x64.sub_rsp(pad_bytes)
+		_ : void = push_stack_args(call, zero, count, zero, zero)
+		_ : void = marshal_gpr_args(call, zero, count, zero)
+		_ : void = marshal_xmm_args(call, zero, count, zero)
+		xmm_regs_used : compiler.pointer_sized = x64.pick(flt_over_flag, eight, flt_count)
+		op_b8 : compiler.pointer_sized = 0xB8
+		_ : compiler.pointer_sized = x64.emit_byte(op_b8)
+		_ : compiler.pointer_sized = x64.emit_u32(xmm_regs_used)
+		// Emit `call r11` (`41 FF D3`).
+		rex_b : compiler.pointer_sized = 0x41
+		op_ff : compiler.pointer_sized = 0xFF
+		mod_call : compiler.pointer_sized = 0xD3
+		_ : compiler.pointer_sized = x64.emit_byte(rex_b)
+		_ : compiler.pointer_sized = x64.emit_byte(op_ff)
+		_ : compiler.pointer_sized = x64.emit_byte(mod_call)
+		_ : compiler.pointer_sized = x64.add_rsp(stack_bytes)
+		_ : void = capture_result(call)
+	}
+
+	// Emits an O(1)-stack System V AMD64 direct sibling tail call (`B-Tail`).
+	tail_call : transfer_t = {
+		zero : compiler.pointer_sized = 0
+		eight : compiler.pointer_sized = 8
+		u1 : machine.u1 = 1
+		count : compiler.pointer_sized = compiler.argument_count(call)
+		flt_count : compiler.pointer_sized = count_bank(call, zero, count, u1)
+		flt_over_flag : machine.u1 = std.integer.is_greater(flt_count, eight)
+		_ : void = marshal_gpr_args(call, zero, count, zero)
+		_ : void = marshal_xmm_args(call, zero, count, zero)
+		_ : void = teardown_frame(call)
+		xmm_regs_used : compiler.pointer_sized = x64.pick(flt_over_flag, eight, flt_count)
+		op_b8 : compiler.pointer_sized = 0xB8
+		_ : compiler.pointer_sized = x64.emit_byte(op_b8)
+		_ : compiler.pointer_sized = x64.emit_u32(xmm_regs_used)
+		// Emit `jmp rel32` (`E9`) with `pc_relative_32` relocation.
+		op_e9 : compiler.pointer_sized = 0xE9
+		neg4 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFFC
+		_ : compiler.pointer_sized = x64.emit_byte(op_e9)
+		pos : compiler.pointer_sized = compiler.position(object.code)
+		_ : compiler.pointer_sized = x64.emit_u32(zero)
+		_ : compiler.pointer_sized = compiler.relocate(object.code, pos, function, compiler.relocations.pc_relative_32, neg4)
+	}
+
+	// Emits an O(1)-stack System V AMD64 indirect sibling tail call (`B-Tail`, `FP-Call`).
+	tail_call_indirect : indirect_transfer_t = {
+		zero : compiler.pointer_sized = 0
+		eight : compiler.pointer_sized = 8
+		u1 : machine.u1 = 1
+		_ : compiler.pointer_sized = x64.mov_rr(machine.r11, target_register)
+		count : compiler.pointer_sized = compiler.argument_count(call)
+		flt_count : compiler.pointer_sized = count_bank(call, zero, count, u1)
+		flt_over_flag : machine.u1 = std.integer.is_greater(flt_count, eight)
+		_ : void = marshal_gpr_args(call, zero, count, zero)
+		_ : void = marshal_xmm_args(call, zero, count, zero)
+		_ : void = teardown_frame(call)
+		xmm_regs_used : compiler.pointer_sized = x64.pick(flt_over_flag, eight, flt_count)
+		op_b8 : compiler.pointer_sized = 0xB8
+		_ : compiler.pointer_sized = x64.emit_byte(op_b8)
+		_ : compiler.pointer_sized = x64.emit_u32(xmm_regs_used)
+		// Emit `jmp r11` (`41 FF E3`).
+		rex_b : compiler.pointer_sized = 0x41
+		op_ff : compiler.pointer_sized = 0xFF
+		mod_jmp : compiler.pointer_sized = 0xE3
+		_ : compiler.pointer_sized = x64.emit_byte(rex_b)
+		_ : compiler.pointer_sized = x64.emit_byte(op_ff)
+		_ : compiler.pointer_sized = x64.emit_byte(mod_jmp)
 	}
 
 	// Moves `value` into `rax` or `xmm0` and runs `epilogue` (`WF-Term`).

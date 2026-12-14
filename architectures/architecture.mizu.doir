@@ -487,22 +487,40 @@ export mizu : namespace = {
 
 // ISA-level static, TLS, and vector constant loaders merged with `abis/abi.mizu.doir`'s `compiler_impl` (`R-Merge`, `MEM-Static`, `MEM-TLS`, `SIMD-Vector`).
 export compiler_impl : namespace = {
-	// Loads the runtime address of static target `target` into `out` via `load_static_base` + relocated offset (`MEM-Static`).
+	// Loads the runtime address of static target or function `target` into `out` (`MEM-Static`, `FP-Address`).
 	load_static_address_t : type = (target: compiler.entity, out: compiler.assembler.register)
 	_ : type = compiler.never_comptime(load_static_address_t)
 	load_static_address : load_static_address_t = {
-		%64 : compiler.pointer_sized = 64
-		%32 : compiler.pointer_sized = 32
-		%16 : compiler.pointer_sized = 16
-		%0 : compiler.pointer_sized = 0
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.load_static_base, out, machine.x0, machine.x0)
-		_ : compiler.pointer_sized = compiler.emit_bits(object.code, instructions.core.load_immediate, %64)
-		_ : compiler.pointer_sized = compiler.emit_bits(object.code, machine.t15, %16)
-		pos : compiler.pointer_sized = compiler.position(object.code)
-		_ : compiler.pointer_sized = compiler.emit_bits(object.code, %0, %32)
-		_ : compiler.pointer_sized = compiler.emit_bits(object.code, %0, %16)
-		_ : compiler.pointer_sized = compiler.relocate(object.code, pos, target, compiler.relocations.absolute_32, %0)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, out, out, machine.t15)
+		has_ty : machine.u1 = compiler.attributes.has(target, compiler.attributes.core.id_type_of)
+		chk_fn : block = {
+			ty : compiler.entity = std.meta.type_of(target)
+			fn_sig : machine.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_function_signature)
+			_ : _ = std.block_result(fn_sig)
+		}
+		not_fn : block = {
+			z : machine.u1 = 0
+			_ : _ = std.block_result(z)
+		}
+		is_fn : machine.u1 = std.if(has_ty, chk_fn, not_fn)
+		emit_fn_addr : block = {
+			num : compiler.pointer_sized = compiler.assembler.label_number(target)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, out, num)
+		}
+		emit_static_addr : block = {
+			%64 : compiler.pointer_sized = 64
+			%32 : compiler.pointer_sized = 32
+			%16 : compiler.pointer_sized = 16
+			%0 : compiler.pointer_sized = 0
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.load_static_base, out, machine.x0, machine.x0)
+			_ : compiler.pointer_sized = compiler.emit_bits(object.code, instructions.core.load_immediate, %64)
+			_ : compiler.pointer_sized = compiler.emit_bits(object.code, machine.t15, %16)
+			pos : compiler.pointer_sized = compiler.position(object.code)
+			_ : compiler.pointer_sized = compiler.emit_bits(object.code, %0, %32)
+			_ : compiler.pointer_sized = compiler.emit_bits(object.code, %0, %16)
+			_ : compiler.pointer_sized = compiler.relocate(object.code, pos, target, compiler.relocations.absolute_32, %0)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, out, out, machine.t15)
+		}
+		_ : void = std.if(is_fn, emit_fn_addr, emit_static_addr)
 	}
 
 	// Loads the calling thread's runtime address of TLS target `target` into `out` via `load_tls_base` + relocated offset (`MEM-TLS`).

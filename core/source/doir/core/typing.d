@@ -430,6 +430,76 @@ private bool isStd(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry
 	return root !is null && doir.core.evaluation.levelOf(evaluation, root.parent) != fp.pointer.notFound;
 }
 
+private bool isStdMetaFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, const(char)[] name) {
+	auto store = evaluation.store;
+	const spelled = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, entity);
+	const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, entity);
+	if (spelled is null || parent is null || doir.core.strings.text(*evaluation.strings, spelled.value) != name) return false;
+	const functionsNs = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, parent.parent);
+	const aboveFunctions = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, parent.parent);
+	if (functionsNs is null || aboveFunctions is null || doir.core.strings.text(*evaluation.strings, functionsNs.value) != "functions") return false;
+	const metaNs = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, aboveFunctions.parent);
+	const aboveMeta = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, aboveFunctions.parent);
+	if (metaNs is null || aboveMeta is null || doir.core.strings.text(*evaluation.strings, metaNs.value) != "meta") return false;
+	const top = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, aboveMeta.parent);
+	const root = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, aboveMeta.parent);
+	return top !is null && root !is null && doir.core.strings.text(*evaluation.strings, top.value) == "std"
+		&& doir.core.evaluation.levelOf(evaluation, root.parent) != fp.pointer.notFound;
+}
+
+private enum BindArgumentsForm : ubyte { none, direct, metaEntity }
+
+private BindArgumentsForm bindArgumentsFormOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee) {
+	if (isStd(evaluation, callee, "functions", "bind_arguments")) return BindArgumentsForm.direct;
+	if (isStdMetaFunction(evaluation, callee, "bind_arguments")) return BindArgumentsForm.metaEntity;
+	return BindArgumentsForm.none;
+}
+
+private Typed typeBindArgumentsCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId callee, ecrs.registry.EntityId functionType, const(ecrs.registry.EntityId)[] parameters, BindArgumentsForm form) {
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*evaluation.store, call);
+	const passed = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	if (passed.length == 0) {
+		cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "FP-Bind: `bind_arguments` requires a function as its first argument", "pass a function and zero or more comptime arguments to bind");
+		return Typed.failed;
+	}
+	foreach (i, argument; passed) {
+		if (i == 0 && form == BindArgumentsForm.direct && doir.core.modifiers.isOverloadSet(*evaluation.store, through(*evaluation.store, argument)))
+			continue;
+		immutable actual = typeOf(evaluation, argument);
+		if (actual == ecrs.registry.invalidEntity) return Typed.pending;
+		if (generic(evaluation, actual)) return Typed.perSpecialization;
+	}
+	if (form == BindArgumentsForm.metaEntity) {
+		Bindings bindings;
+		return bindResult(evaluation, call, callee, functionType, parameters, bindings);
+	}
+	return Typed.typed;
+}
+
+private Typed typeIndirectCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId callee, ecrs.registry.EntityId functionType) {
+	auto store = evaluation.store;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, functionType);
+	if (inputs !is null) {
+		immutable typeBuiltin = doir.core.resolution.builtinNamed(evaluation, "type");
+		immutable deducedBuiltin = doir.core.resolution.builtinNamed(evaluation, "deduced_type");
+		immutable packBuiltin = doir.core.resolution.builtinNamed(evaluation, "pack");
+		immutable blockBuiltin = doir.core.resolution.builtinNamed(evaluation, "block");
+		foreach (parameter; fp.dynarray.slice(inputs.related)) {
+			doir.core.types.demand(evaluation, parameter);
+			const written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
+			if (written is null) return Typed.pending;
+			immutable paramType = doir.core.types.demandThrough(evaluation, written.type);
+			immutable alwaysCt = (doir.core.types.flagsAt(evaluation, paramType, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0;
+			if (paramType == typeBuiltin || paramType == deducedBuiltin || paramType == packBuiltin || paramType == blockBuiltin || alwaysCt
+				|| doir.core.types.shapeOf(*store, paramType) == doir.core.types.Shape.function_) {
+				cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "FP-Call: an indirect call cannot take comptime, block, pack, or function parameters", "bind comptime parameters with `std.functions.bind_arguments` before taking the function's address");
+				return Typed.failed;
+			}
+		}
+	}
+	return typeFunctionCall(evaluation, call, callee, functionType);
+}
+
 // The callee and arguments `e`'s value calls, or a null callee if it calls nothing.
 private ecrs.registry.EntityId calleeOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, ref const(ecrs.registry.EntityId)[] arguments) {
 	auto store = evaluation.store;
@@ -542,6 +612,9 @@ private Typed typeFunctionCall(ref doir.core.evaluation.Evaluation evaluation, e
 		if (passed.length != 1 || typeOf(evaluation, passed[0]) != pack)
 			return typeLoadLibraryCall(evaluation, call, callee, functionType, parameters);
 	}
+	immutable bindForm = bindArgumentsFormOf(evaluation, callee);
+	if (bindForm != BindArgumentsForm.none)
+		return typeBindArgumentsCall(evaluation, call, callee, functionType, parameters, bindForm);
 	if (count > 0 && spreadsIntoPack(evaluation, call, explicit[count - 1], count)) return Typed.pending;
 	ecrs.registry.EntityId[maxParameters] arguments;
 	if (!argumentsOf(evaluation, call, callee, explicit[0 .. count], arguments)) return Typed.failed;
@@ -794,7 +867,16 @@ Typed typeCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Ent
 	if (functionType == ecrs.registry.invalidEntity) return Typed.pending;
 	// A function type shared by name is resolved when it is evaluated, its parameters and return type with it.
 	doir.core.types.demand(evaluation, functionType);
-	if (doir.core.types.shapeOf(*store, functionType) != doir.core.types.Shape.function_) return Typed.pending;
+	immutable calleeShape = doir.core.types.shapeOf(*store, functionType);
+	if (calleeShape == doir.core.types.Shape.pointer) {
+		const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, functionType);
+		if (pointer !is null && pointer.kind == doir.core.components.types.PointerKind.functionPointer) {
+			immutable pointeeType = doir.core.types.demandThrough(evaluation, pointer.pointee);
+			if (doir.core.types.shapeOf(*store, pointeeType) == doir.core.types.Shape.function_)
+				return typeIndirectCall(evaluation, declaration, callee, pointeeType);
+		}
+	}
+	if (calleeShape != doir.core.types.Shape.function_) return Typed.pending;
 	return typeFunctionCall(evaluation, declaration, callee, functionType);
 }
 

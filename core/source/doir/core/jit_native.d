@@ -1578,7 +1578,14 @@ private bool registerNativeComptimeConstant(void* rawRuntime, ref const doir.cor
 	}
 	if (constant.kind != doir.core.components.semantics.ComptimeKind.staticPointer) return false;
 	const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*evaluation.store, constant.entity);
-	if (slot is null) return false;
+	if (slot is null) {
+		if (constant.entity == ecrs.registry.invalidEntity || !doir.core.evaluation.hasBody(*evaluation.store, constant.entity))
+			return false;
+		immutable fnSlot = doir.core.jit.resolveFunctionSlot(runtime.host, constant.entity);
+		if (fnSlot == fp.pointer.notFound || fnSlot >= maxNativeSlots) return false;
+		address = cast(ulong) cast(size_t) slotStubAddress(runtime.slab, fnSlot);
+		return true;
+	}
 	if (runtime.comptime.comptimeMemory !is null) {
 		immutable access = slot.role == doir.core.components.types.StaticRole.readOnly ? doir.core.std.memory.AccessMode.readOnly : doir.core.std.memory.AccessMode.readWrite;
 		ubyte* base = doir.core.std.memory.registerStatic(*runtime.comptime.comptimeMemory, constant.entity, fp.dynarray.slice(slot.bytes), cast(size_t) slot.sizeBytes, cast(size_t) slot.alignBytes, access);
@@ -2294,5 +2301,69 @@ version(unittest) {
 		auto directDiv = cast(TwoU64Fn) rawDiv;
 		assert(directDiv(10, 0) == 0, "div-by-zero through guarded addressOf returns 0 safely");
 		assert(doir.core.jit.lastTrapCode(jit) == doir.core.jit.TrapCode.undefinedOperation, "records TrapCode.undefinedOperation from guarded addressOf");
+	}
+}
+
+@system unittest { // FP-Bind, FP-Call, and O(1) direct & indirect B-Tail in Native x86-64 JIT
+	static if (supported) {
+		NativeTestWorld world;
+		openWorld(world,
+			"affine : (k: std.numbers.u64, b: std.numbers.u64, x: std.numbers.u64) -> std.numbers.u64 = {\n"
+			~ "\tp : std.numbers.u64 = std.integer.multiply(k, x)\n\ts : std.numbers.u64 = std.integer.add(p, b)\n\t_ : _ = std.return(s)\n}\n"
+			~ "c3 : std.numbers.u64 = 3\nc7 : std.numbers.u64 = 7\n"
+			~ "unary_t : type = (x: std.numbers.u64) -> std.numbers.u64\n"
+			~ "unary_ptr : type = std.types.function_pointer(unary_t)\n"
+			~ "affine_bound : _ = std.functions.bind_arguments(affine, c3, c7)\n"
+			~ "even_sum : (n: std.numbers.u64, acc: std.numbers.u64) -> std.numbers.u64 = {\n"
+			~ "\tc0 : std.numbers.u64 = 0\n\tc1 : std.numbers.u64 = 1\n\tz : std.numbers.u64 = std.comptime_to_runtime(c0)\n\to : std.numbers.u64 = std.comptime_to_runtime(c1)\n"
+			~ "\tdone : std.u1 = std.integer.is_equal(n, z)\n\tret_b : block = { _ : _ = std.return(acc) ; }\n"
+			~ "\tgo_b : block = {\n\t\tn1 : std.numbers.u64 = std.integer.subtract(n, o)\n\t\ta1 : std.numbers.u64 = std.integer.add(acc, o)\n\t\t_ : _ = tail odd_sum(n1, a1)\n\t}\n"
+			~ "\t_ : void = std.if(done, ret_b, go_b)\n\t_ : _ = std.return(acc)\n}\n"
+			~ "odd_sum : (n: std.numbers.u64, acc: std.numbers.u64) -> std.numbers.u64 = {\n"
+			~ "\tc0 : std.numbers.u64 = 0\n\tc1 : std.numbers.u64 = 1\n\tc2 : std.numbers.u64 = 2\n"
+			~ "\tz : std.numbers.u64 = std.comptime_to_runtime(c0)\n\to : std.numbers.u64 = std.comptime_to_runtime(c1)\n\tt : std.numbers.u64 = std.comptime_to_runtime(c2)\n"
+			~ "\tdone : std.u1 = std.integer.is_equal(n, z)\n\tret_b : block = { _ : _ = std.return(acc) ; }\n"
+			~ "\tgo_b : block = {\n\t\tn1 : std.numbers.u64 = std.integer.subtract(n, o)\n\t\ta2 : std.numbers.u64 = std.integer.add(acc, t)\n\t\t_ : _ = tail even_sum(n1, a2)\n\t}\n"
+			~ "\t_ : void = std.if(done, ret_b, go_b)\n\t_ : _ = std.return(acc)\n}\n"
+			~ "hop_t : type = (n: std.numbers.u64, acc: std.numbers.u64, cur_raw: std.numbers.u64, next_raw: std.numbers.u64) -> std.numbers.u64\n"
+			~ "hop_ptr : type = std.types.function_pointer(hop_t)\n"
+			~ "hop_a : hop_t = {\n"
+			~ "\tc0 : std.numbers.u64 = 0\n\tc1 : std.numbers.u64 = 1\n\tc3v : std.numbers.u64 = 3\n"
+			~ "\tz : std.numbers.u64 = std.comptime_to_runtime(c0)\n\to : std.numbers.u64 = std.comptime_to_runtime(c1)\n\tthree : std.numbers.u64 = std.comptime_to_runtime(c3v)\n"
+			~ "\tdone : std.u1 = std.integer.is_equal(n, z)\n\tret_b : block = { _ : _ = std.return(acc) ; }\n"
+			~ "\tgo_b : block = {\n\t\tn1 : std.numbers.u64 = std.integer.subtract(n, o)\n\t\ta3 : std.numbers.u64 = std.integer.add(acc, three)\n"
+			~ "\t\tcallee : hop_ptr = std.reinterpret_bits(next_raw)\n\t\t_ : _ = tail callee(n1, a3, next_raw, cur_raw)\n\t}\n"
+			~ "\t_ : void = std.if(done, ret_b, go_b)\n\t_ : _ = std.return(acc)\n}\n"
+			~ "hop_b : hop_t = {\n"
+			~ "\tc0 : std.numbers.u64 = 0\n\tc1 : std.numbers.u64 = 1\n\tc5v : std.numbers.u64 = 5\n"
+			~ "\tz : std.numbers.u64 = std.comptime_to_runtime(c0)\n\to : std.numbers.u64 = std.comptime_to_runtime(c1)\n\tfive : std.numbers.u64 = std.comptime_to_runtime(c5v)\n"
+			~ "\tdone : std.u1 = std.integer.is_equal(n, z)\n\tret_b : block = { _ : _ = std.return(acc) ; }\n"
+			~ "\tgo_b : block = {\n\t\tn1 : std.numbers.u64 = std.integer.subtract(n, o)\n\t\ta5 : std.numbers.u64 = std.integer.add(acc, five)\n"
+			~ "\t\tcallee : hop_ptr = std.reinterpret_bits(next_raw)\n\t\t_ : _ = tail callee(n1, a5, next_raw, cur_raw)\n\t}\n"
+			~ "\t_ : void = std.if(done, ret_b, go_b)\n\t_ : _ = std.return(acc)\n}\n"
+			~ "probe_fp_tail : (x: std.numbers.u64, steps: std.numbers.u64) -> std.numbers.u64 = {\n"
+			~ "\tc0 : std.numbers.u64 = 0\n\tz : std.numbers.u64 = std.comptime_to_runtime(c0)\n"
+			~ "\tfp_ct : unary_ptr = std.functions.address(affine_bound)\n\tfp_rt : unary_ptr = std.comptime_to_runtime(fp_ct)\n"
+			~ "\tb_val : std.numbers.u64 = fp_rt(x)\n"
+			~ "\td_val : std.numbers.u64 = even_sum(steps, z)\n"
+			~ "\tha_ct : hop_ptr = std.functions.address(hop_a)\n\thb_ct : hop_ptr = std.functions.address(hop_b)\n"
+			~ "\tha_rt : hop_ptr = std.comptime_to_runtime(ha_ct)\n\thb_rt : hop_ptr = std.comptime_to_runtime(hb_ct)\n"
+			~ "\tha_raw : std.numbers.u64 = std.reinterpret_bits(ha_rt)\n\thb_raw : std.numbers.u64 = std.reinterpret_bits(hb_rt)\n"
+			~ "\ti_val : std.numbers.u64 = hop_a(steps, z, ha_raw, hb_raw)\n"
+			~ "\ts1 : std.numbers.u64 = std.integer.add(b_val, d_val)\n\ttotal : std.numbers.u64 = std.integer.add(s1, i_val)\n\t_ : _ = std.return(total)\n}\n");
+		scope(exit) closeWorld(world);
+		assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => doir.core.semantics.evaluate(state, declaration, null))(world.evaluation, world.program), "evaluates native FP/tail test program");
+
+		NativeJitContext context = NativeJitContext(&world.evaluation, world.targetRoot);
+		auto jit = doir.core.jit.create(world.evaluation);
+		scope(exit) doir.core.jit.free(jit);
+		assert(doir.core.jit.setNativeEngine(jit, nativeEngine(), &context), "attaches native engine for FP/tail test");
+
+		ulong[2] callArgs = [10, 500_000];
+		ulong answer;
+		answer = 0;
+		assert(doir.core.jit.call(jit, "probe_fp_tail", callArgs[], answer), "executes FP-Bind, FP-Call, and 500k direct+indirect tail calls in Native JIT");
+		// 37 + (250000*1 + 250000*2 = 750000) + (250000*3 + 250000*5 = 2000000) = 2750037
+		assert(answer == 2_750_037, "Native JIT FP-Bind + direct/indirect O(1) tail recursion matches expected total");
 	}
 }

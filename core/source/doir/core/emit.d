@@ -981,12 +981,14 @@ private doir.core.lowering.Lowered emitStatement(ref ActiveFunction active, ref 
 		if (hooked != ComptimeHookDispatch.notHandled)
 			return hooked == ComptimeHookDispatch.done ? doir.core.lowering.Lowered.done : doir.core.lowering.Lowered.failed;
 	}
+	if (doir.core.lowering.isIndirectCall(*active.lowered, statement))
+		return emitIndirectCallStatement(active, evaluation, statement, callee, operands, endedWithReturn);
 	if (const calleeRef = findCalleeReference(*active.lowered, statement))
-		return emitDirectCallStatement(active, evaluation, statement, *calleeRef, operands);
+		return emitDirectCallStatement(active, evaluation, statement, *calleeRef, operands, endedWithReturn);
 	if (active.standalone !is null && active.standalone.resolveExternalSymbol !is null && path.length == 0 && !doir.core.evaluation.hasBody(*store, callee)) {
 		immutable extSym = active.standalone.resolveExternalSymbol(active.standalone.context, callee);
 		if (extSym != ecrs.registry.invalidEntity)
-			return emitCallToResolvedSymbol(active, evaluation, statement, extSym, 0, operands);
+			return emitCallToResolvedSymbol(active, evaluation, statement, extSym, 0, operands, ecrs.registry.invalidEntity, endedWithReturn);
 	}
 	return emitPrimitiveStatement(active, evaluation, statement, callee, path, operands);
 }
@@ -1015,12 +1017,80 @@ private doir.core.lowering.Lowered emitReturnStatement(ref ActiveFunction active
 	return runHook(active, evaluation, statement, hook, returnArguments[], ecrs.registry.invalidEntity);
 }
 
-private doir.core.lowering.Lowered emitCallToResolvedSymbol(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ecrs.registry.EntityId targetSym, ulong targetLabel, const(ecrs.registry.EntityId)[] operands, ecrs.registry.EntityId bridgeHook = ecrs.registry.invalidEntity) {
+private bool isTailStatement(ref const ecrs.context.Context store, ecrs.registry.EntityId statement) {
+	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(store, statement);
+	return flags !is null && (flags.flags & doir.core.components.ast.Flags.Tail) != 0;
+}
+
+private bool needsCallPreCopy(ref const ActiveFunction active) {
+	if (active.profile.unifiedArgSlots && sameRegisterBank(active.profile.generalArgRegs, active.profile.floatArgRegs))
+		return true;
+	return !active.profile.unifiedArgSlots && active.profile.generalArgRegs.length >= 8;
+}
+
+private bool canSiblingTailCall(ref const ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, const(ecrs.registry.EntityId)[] operands, ecrs.registry.EntityId bridgeHook) {
+	if (bridgeHook != ecrs.registry.invalidEntity) return false;
+	if (active.standalone !is null && active.standalone.comptimeMode && active.standalone.hasComptimeMemory)
+		return false;
+	if (active.profile.generalArgRegs.length == 0) return operands.length == 0;
+	if (active.profile.unifiedArgSlots) return operands.length <= active.profile.generalArgRegs.length;
+	size_t generalCount = 0, floatCount = 0, vectorCount = 0;
+	foreach (operand; operands) {
+		immutable regClass = doir.core.regalloc.registerClassOf(evaluation, entityType(evaluation, operand));
+		if (regClass == doir.core.regalloc.RegisterClass.vector) {
+			if (active.profile.vectorSharesFloatBank) ++floatCount;
+			else ++vectorCount;
+		} else if (regClass == doir.core.regalloc.RegisterClass.floating && active.profile.floatArgRegs.length > 0) {
+			++floatCount;
+		} else {
+			++generalCount;
+		}
+	}
+	if (generalCount > active.profile.generalArgRegs.length) return false;
+	if (floatCount > active.profile.floatArgRegs.length) return false;
+	if (!active.profile.vectorSharesFloatBank && vectorCount > active.profile.vectorArgRegs.length) return false;
+	return true;
+}
+
+private doir.core.lowering.Lowered emitTailReturnFallback(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement) {
+	active.overrideCount = 0;
+	active.usedGenScratch = 0;
+	active.usedFloatScratch = 0;
+	active.usedVectorScratch = 0;
+	immutable retType = entityType(evaluation, statement);
+	immutable voidType = doir.core.resolution.builtinNamed(evaluation, "void");
+	if (retType == ecrs.registry.invalidEntity || retType == voidType)
+		return emitReturnStatement(active, evaluation, statement, null);
+	ecrs.registry.EntityId[1] retOps = [statement];
+	return emitReturnStatement(active, evaluation, statement, retOps[]);
+}
+
+private doir.core.lowering.Lowered emitCallToResolvedSymbol(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ecrs.registry.EntityId targetSym, ulong targetLabel, const(ecrs.registry.EntityId)[] operands, ecrs.registry.EntityId bridgeHook, ref bool endedWithReturn) {
+	immutable isTail = isTailStatement(*evaluation.store, statement);
+	if (isTail) {
+		endedWithReturn = true;
+		immutable tailHook = findTargetHook(evaluation, active.key.target, "tail_call");
+		if (tailHook != ecrs.registry.invalidEntity && canSiblingTailCall(active, evaluation, operands, bridgeHook)) {
+			if (needsCallPreCopy(active)) {
+				immutable copied = preCopyConflictingCallArgs(active, evaluation, statement, operands);
+				if (copied != doir.core.lowering.Lowered.done) return copied;
+			}
+			active.currentCall = statement;
+			active.calleeTarget = targetSym;
+			active.calleeLabelNumber = targetLabel;
+			active.inCallMarshal = true;
+			scope(exit) active.inCallMarshal = false;
+			doir.core.components.semantics.Comptime[2] tailArgs = [
+				doir.core.components.semantics.Comptime([targetSym], 0, doir.core.components.semantics.ComptimeKind.entity),
+				doir.core.components.semantics.Comptime([statement], 0, doir.core.components.semantics.ComptimeKind.entity),
+			];
+			return runHook(active, evaluation, statement, tailHook, tailArgs[], entityType(evaluation, statement));
+		}
+	}
 	immutable callHook = bridgeHook != ecrs.registry.invalidEntity ? bridgeHook : findTargetHook(evaluation, active.key.target, "call");
 	if (callHook == ecrs.registry.invalidEntity)
 		return failEmit(evaluation, statement, "T-Sig: the host target has no `compiler_impl.call`", "give the machine a `compiler_impl.call` body");
-	immutable singleBankUnified = active.profile.unifiedArgSlots && sameRegisterBank(active.profile.generalArgRegs, active.profile.floatArgRegs);
-	if (singleBankUnified) {
+	if (needsCallPreCopy(active)) {
 		immutable copied = preCopyConflictingCallArgs(active, evaluation, statement, operands);
 		if (copied != doir.core.lowering.Lowered.done) return copied;
 	}
@@ -1037,10 +1107,81 @@ private doir.core.lowering.Lowered emitCallToResolvedSymbol(ref ActiveFunction a
 	];
 	immutable ran = runHook(active, evaluation, statement, callHook, callArguments[], entityType(evaluation, statement));
 	if (ran != doir.core.lowering.Lowered.done) return ran;
-	return finalizeStatementDestination(active, evaluation, statement);
+	immutable finalized = finalizeStatementDestination(active, evaluation, statement);
+	if (finalized != doir.core.lowering.Lowered.done || !isTail) return finalized;
+	return emitTailReturnFallback(active, evaluation, statement);
 }
 
-private doir.core.lowering.Lowered emitDirectCallStatement(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ref const doir.core.lowering.CalleeReference calleeRef, const(ecrs.registry.EntityId)[] operands) {
+private doir.core.lowering.Lowered loadIndirectTargetRegister(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ecrs.registry.EntityId targetEntity, ref uint resolvedReg) {
+	immutable safeIdx = active.profile.generalScratchRegs.length > 1 ? 1 : 0;
+	immutable safeScratch = scratchReg(active.profile, doir.core.regalloc.RegisterClass.general, safeIdx);
+	const phys = findAssignment(*active.allocation, targetEntity);
+	if (phys is null)
+		return failEmit(evaluation, statement, "FP-Call: indirect call target has no physical register or spill slot", "ensure the function pointer operand is a runtime value");
+	if (phys.kind == doir.core.components.lowering.PhysicalReg.Kind.spill) {
+		immutable loaded = emitSpillOp(active, evaluation, statement, "load_spill", entityType(evaluation, targetEntity), safeScratch, phys.value);
+		if (loaded != doir.core.lowering.Lowered.done) return loaded;
+		resolvedReg = safeScratch;
+		return doir.core.lowering.Lowered.done;
+	}
+	resolvedReg = phys.value;
+	if (needsCallPreCopy(active) && isArgReg(active.profile, resolvedReg)) {
+		immutable copyHook = findTargetStd(evaluation, active.key.target, "copy");
+		if (copyHook == ecrs.registry.invalidEntity)
+			return failEmit(evaluation, statement, "T-Sig: the host target has no `std.copy`", "give the machine a `std.copy` body");
+		immutable moved = emitRegCopy(active, evaluation, statement, copyHook, entityType(evaluation, targetEntity), safeScratch, resolvedReg);
+		if (moved != doir.core.lowering.Lowered.done) return moved;
+		resolvedReg = safeScratch;
+	}
+	return doir.core.lowering.Lowered.done;
+}
+
+private doir.core.lowering.Lowered emitIndirectCallStatement(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ecrs.registry.EntityId targetEntity, const(ecrs.registry.EntityId)[] operands, ref bool endedWithReturn) {
+	uint targetReg = 0;
+	immutable resolved = loadIndirectTargetRegister(active, evaluation, statement, targetEntity, targetReg);
+	if (resolved != doir.core.lowering.Lowered.done) return resolved;
+	immutable isTail = isTailStatement(*evaluation.store, statement);
+	if (isTail) {
+		endedWithReturn = true;
+		immutable tailHook = findTargetHook(evaluation, active.key.target, "tail_call_indirect");
+		if (tailHook != ecrs.registry.invalidEntity && canSiblingTailCall(active, evaluation, operands, ecrs.registry.invalidEntity)) {
+			if (needsCallPreCopy(active)) {
+				immutable copied = preCopyConflictingCallArgs(active, evaluation, statement, operands);
+				if (copied != doir.core.lowering.Lowered.done) return copied;
+			}
+			active.currentCall = statement;
+			active.inCallMarshal = true;
+			scope(exit) active.inCallMarshal = false;
+			doir.core.components.semantics.Comptime[2] tailArgs = [
+				doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], targetReg, doir.core.components.semantics.ComptimeKind.integer),
+				doir.core.components.semantics.Comptime([statement], 0, doir.core.components.semantics.ComptimeKind.entity),
+			];
+			return runHook(active, evaluation, statement, tailHook, tailArgs[], entityType(evaluation, statement));
+		}
+	}
+	immutable callHook = findTargetHook(evaluation, active.key.target, "call_indirect");
+	if (callHook == ecrs.registry.invalidEntity)
+		return failEmit(evaluation, statement, "T-Sig: the host target has no `compiler_impl.call_indirect`", "give the machine a `compiler_impl.call_indirect` body");
+	if (needsCallPreCopy(active)) {
+		immutable copied = preCopyConflictingCallArgs(active, evaluation, statement, operands);
+		if (copied != doir.core.lowering.Lowered.done) return copied;
+	}
+	prepareStatementDestination(active, evaluation, statement);
+	active.currentCall = statement;
+	active.inCallMarshal = true;
+	scope(exit) active.inCallMarshal = false;
+	doir.core.components.semantics.Comptime[2] callArgs = [
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], targetReg, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([statement], 0, doir.core.components.semantics.ComptimeKind.entity),
+	];
+	immutable ran = runHook(active, evaluation, statement, callHook, callArgs[], entityType(evaluation, statement));
+	if (ran != doir.core.lowering.Lowered.done) return ran;
+	immutable finalized = finalizeStatementDestination(active, evaluation, statement);
+	if (finalized != doir.core.lowering.Lowered.done || !isTail) return finalized;
+	return emitTailReturnFallback(active, evaluation, statement);
+}
+
+private doir.core.lowering.Lowered emitDirectCallStatement(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ref const doir.core.lowering.CalleeReference calleeRef, const(ecrs.registry.EntityId)[] operands, ref bool endedWithReturn) {
 	ecrs.registry.EntityId targetSym = ecrs.registry.invalidEntity;
 	ulong targetLabel = 0;
 	if (active.standalone !is null && active.standalone.resolveCallSymbol !is null) {
@@ -1062,7 +1203,7 @@ private doir.core.lowering.Lowered emitDirectCallStatement(ref ActiveFunction ac
 	ecrs.registry.EntityId bridgeHook = ecrs.registry.invalidEntity;
 	if (active.standalone !is null && active.standalone.resolveBridgeHook !is null)
 		bridgeHook = active.standalone.resolveBridgeHook(active.standalone.context, statement, calleeRef.routine);
-	return emitCallToResolvedSymbol(active, evaluation, statement, targetSym, targetLabel, operands, bridgeHook);
+	return emitCallToResolvedSymbol(active, evaluation, statement, targetSym, targetLabel, operands, bridgeHook, endedWithReturn);
 }
 
 private bool isCheckedArithPath(const(char)[] path) {
@@ -1838,6 +1979,14 @@ private doir.core.host.HookResult foldLabelNumber(ref ActiveFunction active, ref
 		return numberResult(evaluation, call, active.calleeLabelNumber, result);
 	if (entity == active.symbolEntity || entity == active.key.routine)
 		return numberResult(evaluation, call, cast(ulong) active.funcSlot << 16, result);
+	if (active.state !is null && doir.core.evaluation.hasBody(*evaluation.store, entity)) {
+		FunctionKey addrKey;
+		addrKey.routine = entity;
+		addrKey.target = active.key.target;
+		addrKey.targetIndex = active.key.targetIndex;
+		if (const slot = ensureSlot(*active.state, evaluation, addrKey))
+			return numberResult(evaluation, call, cast(ulong) slot.slot << 16, result);
+	}
 	return failHook(evaluation, call, "B-Label: this entity names no label or function in the active emission unit", "pass a label from `std.place_label()` or a direct callee");
 }
 

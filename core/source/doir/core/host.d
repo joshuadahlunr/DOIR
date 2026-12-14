@@ -25,6 +25,7 @@ static import doir.core.host_names;
 static import doir.core.host_reflection;
 static import doir.core.imports;
 static import doir.core.ir_builder;
+static import doir.core.limits;
 static import doir.core.modifiers;
 static import doir.core.positions;
 static import doir.core.primitives;
@@ -292,6 +293,374 @@ private extern(C) HookResult functionAddressHook(void* host, ecrs.registry.Entit
 		}
 	}
 	return answer(result, doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.staticPointer));
+}
+
+private enum BindArgumentsMode : ubyte { direct, metaEntity }
+
+// bounded: `doir.core.limits.maxNesting`, checked at entry
+private void demandBlockTree(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId blockEntity, size_t depth) {
+	if (depth >= doir.core.limits.maxNesting) return;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, blockEntity);
+	if (block is null) return;
+	immutable count = fp.dynarray.size(block.related);
+	foreach (i; 0 .. count) {
+		immutable child = ecrs.context.getComponent!(doir.core.components.ast.Block)(*evaluation.store, blockEntity).related[i];
+		doir.core.types.demand(evaluation, child);
+		if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, child))
+			demandBlockTree(evaluation, child, depth + 1);
+	}
+}
+
+private ecrs.registry.EntityId substituteBoundEntity(const(doir.core.ir_builder.ClonePair)[] map, ecrs.registry.EntityId entity) {
+	foreach (pair; map)
+		if (pair.source == entity) return pair.clone;
+	return entity;
+}
+
+private bool comptimeArgsMatch(const(doir.core.components.semantics.Comptime)[] left, const(doir.core.components.semantics.Comptime)[] right) {
+	if (left.length != right.length) return false;
+	foreach (i, ref item; left)
+		if (item.kind != right[i].kind || item.bits != right[i].bits || item.entity != right[i].entity)
+			return false;
+	return true;
+}
+
+private ecrs.registry.EntityId findBoundSpecialization(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId sourceFn, const(doir.core.components.semantics.Comptime)[] boundArgs) {
+	auto store = evaluation.store;
+	foreach (levelRoot; fp.dynarray.slice(evaluation.levels)) {
+		const table = ecrs.context.findComponent!(doir.core.components.types.BoundSpecializations)(*store, levelRoot);
+		if (table is null) continue;
+		foreach (ref entry; fp.dynarray.slice(table.items))
+			if (entry.source == sourceFn && comptimeArgsMatch(fp.dynarray.slice(entry.arguments), boundArgs))
+				return entry.specialized;
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+private bool recordBoundSpecialization(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId sourceFn, ecrs.registry.EntityId specializedFn, const(doir.core.components.semantics.Comptime)[] boundArgs) {
+	auto store = evaluation.store;
+	ecrs.registry.EntityId owner = doir.core.modifiers.rootOf(*store, site);
+	if (owner == ecrs.registry.invalidEntity) owner = evaluation.program;
+	if (owner == ecrs.registry.invalidEntity && fp.dynarray.size(evaluation.levels) > 0)
+		owner = evaluation.levels[0];
+	if (owner == ecrs.registry.invalidEntity) return true;
+	auto table = ecrs.context.ensureComponent!(doir.core.components.types.BoundSpecializations)(*store, owner);
+	if (table is null) {
+		evaluation.refused = true;
+		return false;
+	}
+	doir.core.components.types.BoundSpecializationEntry entry = doir.core.components.types.BoundSpecializationEntry([sourceFn, specializedFn]);
+	foreach (item; boundArgs) {
+		if (!fp.dynarray.pushBack(entry.arguments, item)) {
+			entry.finalize();
+			evaluation.refused = true;
+			return false;
+		}
+	}
+	if (!fp.dynarray.pushBack(table.items, entry)) {
+		entry.finalize();
+		evaluation.refused = true;
+		return false;
+	}
+	if (!doir.core.evaluation.wrote!(doir.core.components.types.BoundSpecializations)(evaluation, owner)) {
+		evaluation.refused = true;
+		return false;
+	}
+	return true;
+}
+
+private bool unpackBindArguments(ref doir.core.evaluation.Evaluation evaluation, const(doir.core.components.semantics.Comptime)[] given, ref fp.dynarray.DynamicArray!(doir.core.components.semantics.Comptime) outArgs) {
+	auto store = evaluation.store;
+	if (given.length == 2 && given[1].kind == doir.core.components.semantics.ComptimeKind.entity && given[1].entity != ecrs.registry.invalidEntity) {
+		if (const pack = ecrs.context.findComponent!(doir.core.components.semantics.PackValue)(*store, given[1].entity)) {
+			foreach (item; fp.dynarray.slice(pack.items))
+				if (!fp.dynarray.pushBack(outArgs, item.value)) {
+					evaluation.refused = true;
+					return false;
+				}
+			return true;
+		}
+	}
+	foreach (item; given[1 .. $])
+		if (!fp.dynarray.pushBack(outArgs, item)) {
+			evaluation.refused = true;
+			return false;
+		}
+	return true;
+}
+
+private ecrs.registry.EntityId boundValueTypeOf(ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.components.semantics.Comptime value) {
+	auto store = evaluation.store;
+	alias Kind = doir.core.components.semantics.ComptimeKind;
+	if (value.kind == Kind.integer || value.kind == Kind.float_ || value.kind == Kind.pointer || value.kind == Kind.vector)
+		return value.entity == ecrs.registry.invalidEntity ? ecrs.registry.invalidEntity : doir.core.types.demandThrough(evaluation, value.entity);
+	if (value.kind == Kind.entity && value.entity != ecrs.registry.invalidEntity) {
+		immutable resolved = doir.core.types.demandThrough(evaluation, value.entity);
+		if (const typed = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, resolved))
+			return doir.core.types.demandThrough(evaluation, typed.type);
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+private void unwrapMetaBoundValue(ref doir.core.evaluation.Evaluation evaluation, ref doir.core.components.semantics.Comptime value) {
+	if (value.kind != doir.core.components.semantics.ComptimeKind.entity || value.entity == ecrs.registry.invalidEntity) return;
+	auto store = evaluation.store;
+	immutable target = doir.core.types.demandThrough(evaluation, value.entity);
+	if (const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, target)) {
+		value = *folded;
+		return;
+	}
+	if (const literal = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*store, target)) {
+		const typed = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, target);
+		immutable valType = typed is null ? ecrs.registry.invalidEntity : doir.core.types.demandThrough(evaluation, typed.type);
+		if (literal.kind == doir.core.components.ast.ConstantVal.Kind.integer || literal.kind == doir.core.components.ast.ConstantVal.Kind.negativeInteger)
+			value = doir.core.components.semantics.Comptime([valType], literal.integerValue, doir.core.components.semantics.ComptimeKind.integer);
+		else if (literal.kind == doir.core.components.ast.ConstantVal.Kind.bytes)
+			value = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], literal.bytesValue.value, doir.core.components.semantics.ComptimeKind.bytes);
+	}
+}
+
+private HookResult validateBoundArguments(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(ecrs.registry.EntityId)[] formalParams, doir.core.components.semantics.Comptime[] boundArgs, ref fp.dynarray.DynamicArray!(doir.core.ir_builder.ClonePair) substMap, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) expectedTypes) {
+	auto store = evaluation.store;
+	immutable typeBuiltin = doir.core.resolution.builtinNamed(evaluation, "type");
+	immutable deducedBuiltin = doir.core.resolution.builtinNamed(evaluation, "deduced_type");
+	foreach (i; 0 .. boundArgs.length) {
+		immutable parameter = formalParams[i];
+		doir.core.types.demand(evaluation, parameter);
+		const paramTypeComp = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
+		if (paramTypeComp is null) return HookResult.pending;
+		immutable substituted = substituteBoundEntity(fp.dynarray.slice(substMap), doir.core.types.through(*store, paramTypeComp.type));
+		immutable paramType = doir.core.types.demandThrough(evaluation, substituted);
+		if (!fp.dynarray.pushBack(expectedTypes, paramType)) { evaluation.refused = true; return HookResult.failed; }
+		if (paramType == typeBuiltin || paramType == deducedBuiltin) {
+			if (boundArgs[i].kind != doir.core.components.semantics.ComptimeKind.entity) {
+				cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Bind: type parameter must be bound to a type", "pass a type for this parameter");
+				return HookResult.failed;
+			}
+			immutable resolvedType = doir.core.types.demandThrough(evaluation, boundArgs[i].entity);
+			if (doir.core.types.shapeOf(*store, resolvedType) == doir.core.types.Shape.none) {
+				cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Bind: argument for type parameter is not a type", "pass a declared type to bind this parameter");
+				return HookResult.failed;
+			}
+			boundArgs[i].entity = resolvedType;
+			if (!fp.dynarray.pushBack(substMap, doir.core.ir_builder.ClonePair(parameter, resolvedType))) { evaluation.refused = true; return HookResult.failed; }
+			continue;
+		}
+		if (doir.core.types.shapeOf(*store, paramType) == doir.core.types.Shape.function_) {
+			if (boundArgs[i].kind != doir.core.components.semantics.ComptimeKind.entity || !isFunctionDeclaration(evaluation, boundArgs[i].entity)) {
+				cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Bind: function parameter must be bound to a function declaration", "pass a function declaration to bind this parameter");
+				return HookResult.failed;
+			}
+			immutable resolvedFn = doir.core.types.demandThrough(evaluation, boundArgs[i].entity);
+			immutable argFnType = doir.core.types.demandThrough(evaluation, ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(*store, resolvedFn).type);
+			if (!doir.core.types.equivalent(evaluation, paramType, argFnType)) {
+				cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Bind: bound function signature does not match parameter type", "pass a function matching the parameter's signature");
+				return HookResult.failed;
+			}
+			boundArgs[i].entity = resolvedFn;
+			if (!fp.dynarray.pushBack(substMap, doir.core.ir_builder.ClonePair(parameter, resolvedFn))) { evaluation.refused = true; return HookResult.failed; }
+			continue;
+		}
+		unwrapMetaBoundValue(evaluation, boundArgs[i]);
+		immutable actualType = boundValueTypeOf(evaluation, boundArgs[i]);
+		if (actualType != ecrs.registry.invalidEntity && !doir.core.types.equivalent(evaluation, paramType, actualType)) {
+			cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Bind: bound argument type does not match parameter type", "pass a comptime value whose type matches the parameter");
+			return HookResult.failed;
+		}
+	}
+	return HookResult.done;
+}
+
+private bool createBoundValueHolders(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(ecrs.registry.EntityId)[] formalParams, const(doir.core.components.semantics.Comptime)[] boundArgs, const(ecrs.registry.EntityId)[] expectedTypes, ref fp.dynarray.DynamicArray!(doir.core.ir_builder.ClonePair) substMap) {
+	auto store = evaluation.store;
+	foreach (i; 0 .. boundArgs.length) {
+		immutable parameter = formalParams[i];
+		if (substituteBoundEntity(fp.dynarray.slice(substMap), parameter) != parameter) continue;
+		immutable holder = doir.core.evaluation.createEntity(evaluation, site);
+		if (holder == ecrs.registry.invalidEntity) { evaluation.refused = true; return false; }
+		immutable expectedType = expectedTypes[i];
+		immutable alwaysCt = (doir.core.types.flagsAt(evaluation, expectedType, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0;
+		bool ok = ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, holder, doir.core.components.ast.TypeOf([expectedType]))
+			&& ecrs.context.setComponent!(doir.core.components.semantics.Comptime)(*store, holder, boundArgs[i])
+			&& ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, holder, doir.core.components.semantics.MadeFor([site]))
+			&& doir.core.evaluation.wrote!(doir.core.components.ast.TypeOf)(evaluation, holder)
+			&& doir.core.evaluation.wrote!(doir.core.components.semantics.Comptime)(evaluation, holder)
+			&& doir.core.evaluation.wrote!(doir.core.components.semantics.MadeFor)(evaluation, holder);
+		if (ok && !alwaysCt) {
+			ok = ecrs.context.setComponent!(doir.core.components.types.BoundParameter)(*store, holder, doir.core.components.types.BoundParameter.init)
+				&& doir.core.evaluation.wrote!(doir.core.components.types.BoundParameter)(evaluation, holder);
+		}
+		if (!ok || !fp.dynarray.pushBack(substMap, doir.core.ir_builder.ClonePair(parameter, holder))) {
+			evaluation.refused = true;
+			return false;
+		}
+	}
+	return true;
+}
+
+private ecrs.registry.EntityId synthesizeBoundFnType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId sourceFnType, const(ecrs.registry.EntityId)[] remainingParams, ref fp.dynarray.DynamicArray!(doir.core.ir_builder.ClonePair) substMap) {
+	auto store = evaluation.store;
+	immutable fnType = doir.core.evaluation.createEntity(evaluation, site);
+	if (fnType == ecrs.registry.invalidEntity) { evaluation.refused = true; return ecrs.registry.invalidEntity; }
+	immutable typeBuiltin = doir.core.resolution.builtinNamed(evaluation, "type");
+	if (ecrs.context.ensureComponent!(doir.core.components.ast.FunctionInputs)(*store, fnType) is null
+		|| !ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(*store, fnType, doir.core.components.ast.TypeDefinition(doir.core.components.ast.ReservedUnique.structural))
+		|| !ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, fnType, doir.core.components.ast.TypeOf([typeBuiltin]))
+		|| !ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, fnType, doir.core.components.semantics.MadeFor([site]))
+		|| !doir.core.evaluation.wrote!(doir.core.components.ast.TypeDefinition)(evaluation, fnType)
+		|| !doir.core.evaluation.wrote!(doir.core.components.ast.TypeOf)(evaluation, fnType)
+		|| !doir.core.evaluation.wrote!(doir.core.components.semantics.MadeFor)(evaluation, fnType)) {
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	foreach (oldParam; remainingParams) {
+		doir.core.types.demand(evaluation, oldParam);
+		immutable newParam = doir.core.evaluation.createEntity(evaluation, site);
+		if (newParam == ecrs.registry.invalidEntity) { evaluation.refused = true; return ecrs.registry.invalidEntity; }
+		bool ok = ecrs.context.setComponent!(doir.core.components.ast.Parent)(*store, newParam, doir.core.components.ast.Parent([fnType]))
+			&& ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, newParam, doir.core.components.semantics.MadeFor([site]))
+			&& doir.core.evaluation.wrote!(doir.core.components.ast.Parent)(evaluation, newParam)
+			&& doir.core.evaluation.wrote!(doir.core.components.semantics.MadeFor)(evaluation, newParam);
+		if (ok) {
+			if (const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, oldParam))
+				ok = ecrs.context.setComponent!(doir.core.components.ast.Name)(*store, newParam, *named) && doir.core.evaluation.wrote!(doir.core.components.ast.Name)(evaluation, newParam);
+		}
+		if (ok) {
+			if (const typed = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, oldParam)) {
+				immutable mappedType = substituteBoundEntity(fp.dynarray.slice(substMap), doir.core.types.through(*store, typed.type));
+				ok = ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, newParam, doir.core.components.ast.TypeOf([mappedType])) && doir.core.evaluation.wrote!(doir.core.components.ast.TypeOf)(evaluation, newParam);
+			}
+		}
+		if (ok) {
+			if (const defVal = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*store, oldParam))
+				ok = ecrs.context.setComponent!(doir.core.components.ast.ConstantVal)(*store, newParam, *defVal) && doir.core.evaluation.wrote!(doir.core.components.ast.ConstantVal)(evaluation, newParam);
+		}
+		if (ok) {
+			if (const defLookup = ecrs.context.findComponent!(doir.core.components.ast.LookupValue)(*store, oldParam))
+				ok = ecrs.context.setComponent!(doir.core.components.ast.LookupValue)(*store, newParam, *defLookup) && doir.core.evaluation.wrote!(doir.core.components.ast.LookupValue)(evaluation, newParam);
+		}
+		if (!ok || !fp.dynarray.pushBack(ecrs.context.getForWriting!(doir.core.components.ast.FunctionInputs)(*store, fnType).related, newParam)
+			|| !fp.dynarray.pushBack(substMap, doir.core.ir_builder.ClonePair(oldParam, newParam))) {
+			evaluation.refused = true;
+			return ecrs.registry.invalidEntity;
+		}
+	}
+	bool tailOk = doir.core.evaluation.wrote!(doir.core.components.ast.FunctionInputs)(evaluation, fnType);
+	if (tailOk) {
+		if (const returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*store, sourceFnType)) {
+			immutable mappedRet = substituteBoundEntity(fp.dynarray.slice(substMap), doir.core.types.through(*store, returned.type));
+			tailOk = ecrs.context.setComponent!(doir.core.components.ast.FunctionReturn)(*store, fnType, doir.core.components.ast.FunctionReturn([mappedRet]))
+				&& doir.core.evaluation.wrote!(doir.core.components.ast.FunctionReturn)(evaluation, fnType);
+		} else if (const lookupRet = ecrs.context.findComponent!(doir.core.components.ast.LookupFunctionReturn)(*store, sourceFnType)) {
+			tailOk = ecrs.context.setComponent!(doir.core.components.ast.LookupFunctionReturn)(*store, fnType, *lookupRet)
+				&& doir.core.evaluation.wrote!(doir.core.components.ast.LookupFunctionReturn)(evaluation, fnType);
+		}
+	}
+	immutable srcFlags = doir.core.types.flagsAt(evaluation, sourceFnType, positionOf(evaluation, site));
+	if (tailOk && srcFlags != 0)
+		tailOk = ecrs.context.setComponent!(doir.core.components.ast.Flags)(*store, fnType, doir.core.components.ast.Flags(srcFlags))
+			&& doir.core.evaluation.wrote!(doir.core.components.ast.Flags)(evaluation, fnType);
+	if (!tailOk) { evaluation.refused = true; return ecrs.registry.invalidEntity; }
+	return fnType;
+}
+
+private HookResult validateBindDestination(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId specializedFn, BindArgumentsMode mode) {
+	if (mode == BindArgumentsMode.metaEntity) return HookResult.done;
+	auto store = evaluation.store;
+	const fnTypeComp = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, specializedFn);
+	if (fnTypeComp is null) return HookResult.failed;
+	immutable specFnType = doir.core.types.demandThrough(evaluation, fnTypeComp.type);
+	const written = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, call);
+	immutable placeholder = written !is null && evaluation.strings !is null && doir.core.strings.text(*evaluation.strings, written.name) == "_";
+	if (placeholder) {
+		if (!ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, call, doir.core.components.ast.TypeOf([specFnType]))
+			|| !doir.core.evaluation.wrote!(doir.core.components.ast.TypeOf)(evaluation, call)) {
+			evaluation.refused = true;
+			return HookResult.failed;
+		}
+		return HookResult.done;
+	}
+	if (const destComp = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, call)) {
+		immutable destType = doir.core.types.demandThrough(evaluation, destComp.type);
+		if (!doir.core.types.equivalent(evaluation, destType, specFnType)) {
+			cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "S-Assign: bind_arguments specialization signature does not match destination function type", "declare the destination with the remaining unbound parameter signature or `_`");
+			return HookResult.failed;
+		}
+	}
+	return HookResult.done;
+}
+
+private HookResult bindArgumentsImpl(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] given, BindArgumentsMode mode, doir.core.components.semantics.Comptime* result) {
+	auto store = evaluation.store;
+	if (given.length == 0 || given[0].kind != doir.core.components.semantics.ComptimeKind.entity) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Bind: `bind_arguments` expects a function declaration", "pass a function name as the first argument");
+		return HookResult.failed;
+	}
+	immutable sourceFn = doir.core.types.demandThrough(evaluation, given[0].entity);
+	if (doir.core.modifiers.isOverloadSet(*store, sourceFn)) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "TF-Overload: cannot bind arguments on an overload set", "select a concrete member function before calling `bind_arguments`");
+		return HookResult.failed;
+	}
+	if (!isFunctionDeclaration(evaluation, sourceFn) || !doir.core.evaluation.ensureBodyHydrated(evaluation, sourceFn) || !doir.core.evaluation.hasBody(*store, sourceFn)) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Bind: `bind_arguments` requires a function with a body", "pass a defined function to `bind_arguments`");
+		return HookResult.failed;
+	}
+	fp.dynarray.DynamicArray!(doir.core.components.semantics.Comptime) boundArgs;
+	fp.dynarray.DynamicArray!(doir.core.ir_builder.ClonePair) substMap;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) expectedTypes;
+	scope(exit) { fp.dynarray.free(boundArgs); fp.dynarray.free(substMap); fp.dynarray.free(expectedTypes); }
+	if (!unpackBindArguments(evaluation, given, boundArgs)) return HookResult.failed;
+	immutable sourceFnType = doir.core.types.demandThrough(evaluation, ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(*store, sourceFn).type);
+	const formalInputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, sourceFnType);
+	const formalParams = formalInputs is null ? null : fp.dynarray.slice(formalInputs.related);
+	auto argSlice = fp.dynarray.slice(boundArgs);
+	if (argSlice.length > formalParams.length) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Bind: `bind_arguments` passed more arguments than the function declares parameters", "bind at most the number of parameters on the source function");
+		return HookResult.failed;
+	}
+	if (argSlice.length == 0) {
+		immutable checked = validateBindDestination(evaluation, site, call, sourceFn, mode);
+		return checked != HookResult.done ? checked : answer(result, doir.core.components.semantics.Comptime([sourceFn], 0, doir.core.components.semantics.ComptimeKind.entity));
+	}
+	immutable valid = validateBoundArguments(evaluation, site, formalParams, argSlice, substMap, expectedTypes);
+	if (valid != HookResult.done) return valid;
+	immutable existing = findBoundSpecialization(evaluation, sourceFn, argSlice);
+	if (existing != ecrs.registry.invalidEntity) {
+		immutable checked = validateBindDestination(evaluation, site, call, existing, mode);
+		return checked != HookResult.done ? checked : answer(result, doir.core.components.semantics.Comptime([existing], 0, doir.core.components.semantics.ComptimeKind.entity));
+	}
+	demandBlockTree(evaluation, sourceFn, 0);
+	if (!createBoundValueHolders(evaluation, site, formalParams, argSlice, fp.dynarray.slice(expectedTypes), substMap)) return HookResult.failed;
+	immutable specFnType = synthesizeBoundFnType(evaluation, site, sourceFnType, formalParams[argSlice.length .. $], substMap);
+	if (specFnType == ecrs.registry.invalidEntity) return HookResult.failed;
+	immutable specializedFn = doir.core.evaluation.createEntity(evaluation, site);
+	if (specializedFn == ecrs.registry.invalidEntity) { evaluation.refused = true; return HookResult.failed; }
+	bool ok = ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, specializedFn, doir.core.components.ast.TypeOf([specFnType]))
+		&& ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, specializedFn, doir.core.components.semantics.MadeFor([site]))
+		&& doir.core.evaluation.wrote!(doir.core.components.ast.TypeOf)(evaluation, specializedFn)
+		&& doir.core.evaluation.wrote!(doir.core.components.semantics.MadeFor)(evaluation, specializedFn);
+	if (ok) {
+		if (const parentComp = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, sourceFn))
+			ok = ecrs.context.setComponent!(doir.core.components.ast.Parent)(*store, specializedFn, *parentComp) && doir.core.evaluation.wrote!(doir.core.components.ast.Parent)(evaluation, specializedFn);
+	}
+	if (ok) {
+		if (const flagsComp = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, sourceFn)) {
+			immutable stripped = flagsComp.flags & ~doir.core.components.ast.Flags.Export;
+			if (stripped != 0)
+				ok = ecrs.context.setComponent!(doir.core.components.ast.Flags)(*store, specializedFn, doir.core.components.ast.Flags(stripped))
+					&& doir.core.evaluation.wrote!(doir.core.components.ast.Flags)(evaluation, specializedFn);
+		}
+	}
+	if (!ok || !doir.core.ir_builder.cloneDetachedBlock(evaluation, site, sourceFn, specializedFn, fp.dynarray.slice(substMap))
+		|| !recordBoundSpecialization(evaluation, site, sourceFn, specializedFn, argSlice))
+		return HookResult.failed;
+	immutable checked = validateBindDestination(evaluation, site, call, specializedFn, mode);
+	return checked != HookResult.done ? checked : answer(result, doir.core.components.semantics.Comptime([specializedFn], 0, doir.core.components.semantics.ComptimeKind.entity));
+}
+
+// wrapper: C-ABI table entry for `functions.bind_arguments` and `meta.functions.bind_arguments`
+private extern(C) HookResult bindArgumentsHook(BindArgumentsMode mode)(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	return bindArgumentsImpl(evaluationOf(host), site, call, argumentsOf(arguments, count), mode, result);
 }
 
 // meta.targets.compile_for: records that `declaration` is live on `target` (`T-Live`).
@@ -967,11 +1336,13 @@ static immutable Entry[] entries = [
 	Entry("meta.types.distinct_copy", &distinctCopy),
 	Entry("meta.types.is_same_type", &isSameType), Entry("meta.types.converts_implicitly", &doir.core.host_reflection.convertsImplicitlyHook),
 	Entry("meta.functions.address", &functionAddressHook),
+	Entry("meta.functions.bind_arguments", &bindArgumentsHook!(BindArgumentsMode.metaEntity)),
 	Entry("meta.functions.create_overload_set", &createOverloadSetHook),
 	Entry("meta.functions.add_overload", &addOverloadHook),
 	Entry("meta.functions.load_from_library", &loadFromLibraryHook),
 	Entry("meta.functions.set_symbol_name", &setSymbolNameHook),
 	Entry("functions.address", &functionAddressHook),
+	Entry("functions.bind_arguments", &bindArgumentsHook!(BindArgumentsMode.direct)),
 	Entry("meta.targets.compile_for", &compileForHook),
 	Entry("meta.source_location.start_line", &doir.core.host_reflection.sourceStartLineHook),
 	Entry("meta.source_location.start_column", &doir.core.host_reflection.sourceStartColumnHook),

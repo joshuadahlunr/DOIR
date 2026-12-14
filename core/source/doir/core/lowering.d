@@ -104,6 +104,7 @@ struct LoweredFunction {
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) parameters; /// Detached runtime parameter entities in declaration order.
 	fp.dynarray.DynamicArray!CalleeReference callees; /// Direct non-inlined callees reached from this body.
 	fp.dynarray.DynamicArray!KeyEntry calleeKeys; /// Flat storage of specialization keys referenced by `callees`.
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) indirectCalls; /// Lowered indirect call statement entities (`FP-Call`).
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) created; /// Every detached entity owned by this lowered function.
 	bool provenanceRecorded; /// True if `LoweredFrom` components were attached to `created`.
 	bool isComptime; /// True if lowered in `LowerMode.comptime` for in-process comptime execution.
@@ -132,6 +133,11 @@ struct LoweredFunction {
 		}
 		foreach (ref callee; fp.dynarray.slice(self.callees)) CalleeReference.remapEntities(callee, remap);
 		foreach (ref entry; fp.dynarray.slice(self.calleeKeys)) KeyEntry.remapEntities(entry, remap);
+		foreach (ref id; fp.dynarray.slice(self.indirectCalls)) {
+			auto slot = ecrs.relation.Relation!1([id]);
+			ecrs.relation.Relation!1.remapEntities(slot, remap);
+			id = slot.related[0];
+		}
 		foreach (ref id; fp.dynarray.slice(self.created)) {
 			auto slot = ecrs.relation.Relation!1([id]);
 			ecrs.relation.Relation!1.remapEntities(slot, remap);
@@ -347,6 +353,25 @@ void free(ref ecrs.context.Context store, ref LoweredFunction lowered) {
 	freeArrays(lowered);
 }
 
+/// Whether lowered statement `statement` is an indirect call through a runtime function pointer (`FP-Call`).
+///
+/// Params:
+///   lowered = Detached lowered function owning `statement`.
+///   statement = Lowered call statement entity id.
+///
+/// Returns: `true` if `statement` was emitted as a runtime indirect call.
+///
+/// Examples:
+/// ---
+/// LoweredFunction empty;
+/// assert(!isIndirectCall(empty, 0));
+/// ---
+bool isIndirectCall(ref const LoweredFunction lowered, ecrs.registry.EntityId statement) {
+	foreach (item; fp.dynarray.slice(lowered.indirectCalls))
+		if (item == statement) return true;
+	return false;
+}
+
 /// Frees the owned arrays inside `lowered` without removing detached entities from the store, for query-owned lowering values whose entities live in `CreatedEntities`.
 ///
 /// Params:
@@ -363,6 +388,7 @@ void freeArrays(ref LoweredFunction lowered) {
 	fp.dynarray.free(lowered.parameters);
 	fp.dynarray.free(lowered.callees);
 	fp.dynarray.free(lowered.calleeKeys);
+	fp.dynarray.free(lowered.indirectCalls);
 	fp.dynarray.free(lowered.created);
 	lowered = LoweredFunction.init;
 }
@@ -453,6 +479,8 @@ private doir.core.components.lowering.EffectKind classifyStatementEffect(ref doi
 			return doir.core.components.lowering.EffectKind.bridgeBarrier;
 		return doir.core.components.lowering.EffectKind.call;
 	}
+	if (isIndirectCall(lowered, statement))
+		return doir.core.components.lowering.EffectKind.call;
 	char[256] pathBuf;
 	const path = doir.core.folding.stdPath(evaluation, callee, pathBuf);
 	if (path.length == 0)
@@ -488,6 +516,7 @@ void validateInvariants(ref const ecrs.context.Context store, ref const LoweredF
 	if (lowered.root == ecrs.registry.invalidEntity) {
 		assert(fp.dynarray.size(lowered.parameters) == 0, "empty lowered function has no parameters");
 		assert(fp.dynarray.size(lowered.callees) == 0, "empty lowered function has no callees");
+		assert(fp.dynarray.size(lowered.indirectCalls) == 0, "empty lowered function has no indirect calls");
 		assert(fp.dynarray.size(lowered.created) == 0, "empty lowered function owns no entities");
 		return;
 	}
@@ -518,6 +547,7 @@ private struct Binding {
 	ecrs.registry.EntityId type = ecrs.registry.invalidEntity;
 	doir.core.components.semantics.Comptime value;
 	BindingKind kind = BindingKind.comptime;
+	bool fromBindArguments = false;
 }
 
 private struct StandardHandles {
@@ -527,6 +557,7 @@ private struct StandardHandles {
 	ecrs.registry.EntityId logicalNot = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId bitwiseNot = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId copy = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId comptimeToRuntime = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId shareRegister = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId stackAllocate = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId pointersLoad = ecrs.registry.invalidEntity;
@@ -664,6 +695,7 @@ private StandardHandles collectHandles(ref doir.core.evaluation.Evaluation evalu
 	handles.logicalNot = findStd(evaluation, "logical_not");
 	handles.bitwiseNot = findStd(evaluation, "bitwise_not");
 	handles.copy = findStd(evaluation, "copy");
+	handles.comptimeToRuntime = findStd(evaluation, "comptime_to_runtime");
 	handles.shareRegister = findCompiler(evaluation, "assembler", "share_register");
 	handles.stackAllocate = findStd(evaluation, "stack", "allocate");
 	handles.pointersLoad = findStd(evaluation, "pointers", "load");
@@ -895,7 +927,8 @@ private std.typecons.Nullable!Binding lookUpOperand(ref State state, ecrs.regist
 		if (isTypedValue && resolved.entity != ecrs.registry.invalidEntity)
 			resolved.entity = resolveTypeEntity(state, resolved.entity);
 		immutable type = isTypedValue ? resolved.entity : resolvedLineType(state, target);
-		return typeof(return)(Binding(argument, ecrs.registry.invalidEntity, type, resolved, BindingKind.comptime));
+		immutable fromBind = ecrs.context.hasComponent!(doir.core.components.types.BoundParameter)(*store, target);
+		return typeof(return)(Binding(argument, ecrs.registry.invalidEntity, type, resolved, BindingKind.comptime, fromBind));
 	}
 	if (resolvedLineType(state, target) == state.handles.voidType)
 		return typeof(return)(Binding(argument, ecrs.registry.invalidEntity, state.handles.voidType, doir.core.components.semantics.Comptime.init, BindingKind.comptime));
@@ -907,6 +940,27 @@ private std.typecons.Nullable!Binding lookUpOperand(ref State state, ecrs.regist
 private ecrs.registry.EntityId materializeOperand(ref State state, ecrs.registry.EntityId source, ref const Binding binding) {
 	if (binding.kind != BindingKind.comptime) return binding.loweredEntity;
 	return createComptimeHolder(state, source, binding.type, binding.value);
+}
+
+private ecrs.registry.EntityId materializeRuntimeBound(ref State state, ecrs.registry.EntityId source, ref const Binding binding) {
+	if (binding.kind != BindingKind.comptime) return binding.loweredEntity;
+	if (!binding.fromBindArguments || state.handles.comptimeToRuntime == ecrs.registry.invalidEntity)
+		return ecrs.registry.invalidEntity;
+	immutable holder = createComptimeHolder(state, source, binding.type, binding.value);
+	if (holder == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId[1] convertArgs = [holder];
+	return emitCallStatement(state, source, state.handles.comptimeToRuntime, binding.type, convertArgs[]);
+}
+
+private bool hasTailFlag(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(store, entity);
+	return flags !is null && (flags.flags & doir.core.components.ast.Flags.Tail) != 0;
+}
+
+private bool isFunctionPointerType(ref State state, ecrs.registry.EntityId type) {
+	if (type == ecrs.registry.invalidEntity) return false;
+	const ptr = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*state.evaluation.store, type);
+	return ptr !is null && ptr.kind == doir.core.components.types.PointerKind.functionPointer;
 }
 
 
@@ -1025,11 +1079,32 @@ private Lowered lowerBlockEntity(ref State state, ecrs.registry.EntityId blockEn
 private Lowered lowerLine(ref State state, ecrs.registry.EntityId line, size_t depth, RegionMode mode, ref Yield yield) {
 	auto evaluation = state.evaluation;
 	auto store = evaluation.store;
-	immutable callee = doir.core.types.through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, line).callee);
+	ecrs.registry.EntityId callee = doir.core.types.through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, line).callee);
 	if (callee == state.handles.voidType)
 		return pushBinding(state, Binding(line, ecrs.registry.invalidEntity, state.handles.voidType, doir.core.components.semantics.Comptime.init, BindingKind.comptime)) ? Lowered.done : Lowered.failed;
+	bool isIndirect = false;
+	Binding indirectTarget;
+	immutable calleeType = resolvedLineType(state, callee);
+	if (isFunctionPointerType(state, calleeType)) {
+		const foundTarget = lookUpOperand(state, callee);
+		if (foundTarget.isNull) {
+			doir.core.evaluation.pending(*evaluation, line, "indirect callee has no binding core lowering knows");
+			return Lowered.pending;
+		}
+		const targetVal = foundTarget.get;
+		immutable devirtualizable = targetVal.kind == BindingKind.comptime
+			&& targetVal.value.kind == doir.core.components.semantics.ComptimeKind.staticPointer
+			&& targetVal.value.entity != ecrs.registry.invalidEntity
+			&& !ecrs.context.hasComponent!(doir.core.components.types.StaticSlot)(*store, targetVal.value.entity);
+		if (devirtualizable) {
+			callee = doir.core.types.through(*store, targetVal.value.entity);
+		} else {
+			isIndirect = true;
+			indirectTarget = targetVal;
+		}
+	}
 	char[256] buffer;
-	const path = doir.core.folding.stdPath(*evaluation, callee, buffer);
+	const path = isIndirect ? null : doir.core.folding.stdPath(*evaluation, callee, buffer);
 	if (path == "is_comptime_evaluation")
 		return pushBinding(state, Binding(line, ecrs.registry.invalidEntity, state.handles.u1Type, doir.core.components.semantics.Comptime([state.handles.u1Type], state.mode == LowerMode.comptime ? 1 : 0, doir.core.components.semantics.ComptimeKind.integer), BindingKind.comptime)) ? Lowered.done : Lowered.failed;
 	if (const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, line))
@@ -1043,7 +1118,7 @@ private Lowered lowerLine(ref State state, ecrs.registry.EntityId line, size_t d
 		return failLowering(*evaluation, line, "L-Lower: this call passes more arguments than core lowering binds", "pass at most sixteen arguments");
 	const arguments = argumentBuf[0 .. argumentCount];
 	char[128] builtinBuf;
-	const builtinName = path.length == 0 ? doir.core.profile.builtinPath(*evaluation, callee, builtinBuf) : null;
+	const builtinName = (!isIndirect && path.length == 0) ? doir.core.profile.builtinPath(*evaluation, callee, builtinBuf) : null;
 	if (isMetaReflectionOp(path, builtinName) && arguments.length == 1) {
 		immutable reflected = lowerMetaReflection(state, line, path == "meta.from_entity" || builtinName == "from_entity", arguments[0]);
 		if (reflected != Lowered.pending) return reflected;
@@ -1059,6 +1134,8 @@ private Lowered lowerLine(ref State state, ecrs.registry.EntityId line, size_t d
 		given[i] = found.get;
 		hasRuntime |= given[i].kind != BindingKind.comptime;
 	}
+	if (isIndirect)
+		return emitIndirectCall(state, line, indirectTarget, given[0 .. arguments.length], yield);
 	return dispatchLoweredCall(state, line, callee, path, builtinName, given[0 .. arguments.length], hasRuntime, depth, mode, yield);
 }
 
@@ -1077,7 +1154,13 @@ private Lowered dispatchLoweredCall(ref State state, ecrs.registry.EntityId line
 	if (path == "while" && given.length == 2) return lowerWhile(state, line, given[0 .. 2], depth);
 	if (path == "for" && given.length == 4) return lowerFor(state, line, given[0 .. 4], depth);
 	if (path == "comptime_to_runtime" && given.length == 1) return lowerToRuntime(state, line, callee, given[0]);
-	return lowerCallOrFold(state, line, callee, path, given, hasRuntime, depth, mode);
+	immutable outcome = lowerCallOrFold(state, line, callee, path, given, hasRuntime, depth, mode, yield);
+	if (outcome != Lowered.done || yield.yielded || !hasTailFlag(*state.evaluation.store, line)) return outcome;
+	if (const produced = findBinding(state, line)) {
+		Binding[1] returned = [*produced];
+		return lowerTerminator(state, line, true, returned[], yield);
+	}
+	return lowerTerminator(state, line, true, null, yield);
 }
 
 private Lowered lowerMetaReflection(ref State state, ecrs.registry.EntityId line, bool isFromEntity, ecrs.registry.EntityId argument) {
@@ -1114,13 +1197,18 @@ private Lowered lowerTerminator(ref State state, ecrs.registry.EntityId line, bo
 	if (state.inlineDepth > 0) return lowerInlineReturn(state, line, given, yield);
 	yield.emittedReturn = true;
 	immutable nothing = given.length == 0 || (given[0].kind == BindingKind.comptime && given[0].value.kind == doir.core.components.semantics.ComptimeKind.none);
-	if (!nothing && given[0].kind == BindingKind.comptime && state.mode == LowerMode.runtime)
-		return failLowering(*state.evaluation, line, "C-Term: an emitted function returns a runtime value, and this is a constant (WF-ToRuntime)", "convert it with `std.comptime_to_runtime` first");
 	ecrs.registry.EntityId[1] operands;
 	size_t count = 0;
 	if (!nothing) {
-		operands[count++] = materializeOperand(state, line, given[0]);
-		if (operands[0] == ecrs.registry.invalidEntity) return Lowered.failed;
+		if (given[0].kind == BindingKind.comptime && state.mode == LowerMode.runtime) {
+			immutable boundRuntime = materializeRuntimeBound(state, line, given[0]);
+			if (boundRuntime == ecrs.registry.invalidEntity)
+				return failLowering(*state.evaluation, line, "C-Term: an emitted function returns a runtime value, and this is a constant (WF-ToRuntime)", "convert it with `std.comptime_to_runtime` first");
+			operands[count++] = boundRuntime;
+		} else {
+			operands[count++] = materializeOperand(state, line, given[0]);
+			if (operands[0] == ecrs.registry.invalidEntity) return Lowered.failed;
+		}
 	}
 	immutable emitted = emitCallStatement(state, line, state.handles.returnOp, state.handles.voidType, operands[0 .. count]);
 	return emitted == ecrs.registry.invalidEntity ? Lowered.failed : Lowered.done;
@@ -1466,17 +1554,17 @@ private ExternResolution resolveStdEmulatedFallback(ref State state, ecrs.regist
 }
 
 // bounded: `maxDepth`, through `inlineUserCall`
-private Lowered lowerTargetCall(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(Binding)[] given, size_t depth, RegionMode mode) {
+private Lowered lowerTargetCall(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(Binding)[] given, size_t depth, RegionMode mode, ref Yield yield) {
 	auto evaluation = state.evaluation;
 	auto store = evaluation.store;
 	if (ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*store, callee))
-		return emitDirectUserCall(state, line, callee, given);
+		return emitDirectUserCall(state, line, callee, given, yield);
 	if (doir.core.evaluation.hasBody(*store, callee)) {
 		immutable defRoot = owningLevelRoot(*evaluation, callee);
 		if (defRoot != ecrs.registry.invalidEntity && isMachineEmitterBody(*evaluation, callee, defRoot))
 			return emitFlatPrimitive(state, line, callee, path, given);
 		if (shouldInlineCallee(state, callee, given)) return inlineUserCall(state, line, callee, given, depth, mode);
-		return emitDirectUserCall(state, line, callee, given);
+		return emitDirectUserCall(state, line, callee, given, yield);
 	}
 	immutable bound = resolveExternDefinition(state, line, callee);
 	final switch (bound.status) {
@@ -1485,7 +1573,7 @@ private Lowered lowerTargetCall(ref State state, ecrs.registry.EntityId line, ec
 			if (bound.isEmitter) return emitFlatPrimitive(state, line, callee, path, given);
 			if (shouldInlineCallee(state, bound.definition, given))
 				return inlineUserCall(state, line, bound.definition, given, depth, mode);
-			return emitDirectUserCall(state, line, bound.definition, given);
+			return emitDirectUserCall(state, line, bound.definition, given, yield);
 		case ExternLookup.notFound: break;
 	}
 	if (evaluation.externalHook !is null && evaluation.externalHook(evaluation.externalContext, callee))
@@ -1497,7 +1585,7 @@ private Lowered lowerTargetCall(ref State state, ecrs.registry.EntityId line, ec
 }
 
 // bounded: `maxDepth`, through `inlineUserCall`
-private Lowered lowerCallOrFold(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(Binding)[] given, bool hasRuntime, size_t depth, RegionMode mode) {
+private Lowered lowerCallOrFold(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(Binding)[] given, bool hasRuntime, size_t depth, RegionMode mode, ref Yield yield) {
 	auto evaluation = state.evaluation;
 	auto store = evaluation.store;
 	char[128] builtinBuffer;
@@ -1523,7 +1611,7 @@ private Lowered lowerCallOrFold(ref State state, ecrs.registry.EntityId line, ec
 		if (folded != Lowered.pending) return folded;
 	}
 	if (state.mode == LowerMode.runtime && state.targetHost != ecrs.registry.invalidEntity)
-		return lowerTargetCall(state, line, callee, path, given, depth, mode);
+		return lowerTargetCall(state, line, callee, path, given, depth, mode, yield);
 	if (isIntrinsicPrimitive(path)) return emitFlatPrimitive(state, line, callee, path, given);
 	if (fp.string.startsWith(path, "os.")) return emitFlatCall(state, line, callee, given);
 	if (path.length != 0 && doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null)
@@ -1534,7 +1622,7 @@ private Lowered lowerCallOrFold(ref State state, ecrs.registry.EntityId line, ec
 		return Lowered.pending;
 	}
 	if (shouldInlineCallee(state, callee, given)) return inlineUserCall(state, line, callee, given, depth, mode);
-	return emitDirectUserCall(state, line, callee, given);
+	return emitDirectUserCall(state, line, callee, given, yield);
 }
 
 private Lowered foldCallLine(ref State state, ecrs.registry.EntityId line, const(Binding)[] given, bool isBuiltin) {
@@ -1651,10 +1739,15 @@ private Lowered lowerIfBranch(ref State state, ecrs.registry.EntityId line, ref 
 }
 
 private Lowered emitJoinAssign(ref State state, ecrs.registry.EntityId line, ref const Binding value, ecrs.registry.EntityId resultType, ref ecrs.registry.EntityId joinEntity, ecrs.registry.EntityId cell) {
-	if (value.kind == BindingKind.comptime && state.mode == LowerMode.runtime)
-		return failLowering(*state.evaluation, line, "C-Term: a runtime branch yields a runtime value, and this is a constant (WF-ToRuntime)", "convert it with `std.comptime_to_runtime` first");
-	immutable operandEntity = materializeOperand(state, line, value);
-	if (operandEntity == ecrs.registry.invalidEntity) return Lowered.failed;
+	ecrs.registry.EntityId operandEntity = ecrs.registry.invalidEntity;
+	if (value.kind == BindingKind.comptime && state.mode == LowerMode.runtime) {
+		operandEntity = materializeRuntimeBound(state, line, value);
+		if (operandEntity == ecrs.registry.invalidEntity)
+			return failLowering(*state.evaluation, line, "C-Term: a runtime branch yields a runtime value, and this is a constant (WF-ToRuntime)", "convert it with `std.comptime_to_runtime` first");
+	} else {
+		operandEntity = materializeOperand(state, line, value);
+		if (operandEntity == ecrs.registry.invalidEntity) return Lowered.failed;
+	}
 	if (cell != ecrs.registry.invalidEntity) {
 		if (state.handles.pointersStore == ecrs.registry.invalidEntity) return Lowered.pending;
 		ecrs.registry.EntityId[2] storeArgs = [cell, operandEntity];
@@ -1818,15 +1911,21 @@ private Lowered lowerPinRegister(ref State state, ecrs.registry.EntityId line, e
 
 private Lowered emitFlatPrimitive(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(Binding)[] given) {
 	immutable allowComptime = state.mode == LowerMode.comptime || path == "stack.allocate" || path == "stack.allocate_array" || path == "copy" || path == "pointers.load_field" || path == "pointers.store_field" || path == "types.field_pointer" || path == "pointers.null";
-	if (!allowComptime)
-		foreach (ref bound; given) {
-			if (bound.type != ecrs.registry.invalidEntity
-				&& (doir.core.types.flagsAt(*state.evaluation, bound.type, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0)
-				continue;
-			if (bound.kind == BindingKind.comptime && bound.value.kind != doir.core.components.semantics.ComptimeKind.entity && bound.value.kind != doir.core.components.semantics.ComptimeKind.none)
+	Binding[maxArguments] materialized;
+	foreach (i, ref bound; given) {
+		materialized[i] = bound;
+		if (allowComptime) continue;
+		if (bound.type != ecrs.registry.invalidEntity
+			&& (doir.core.types.flagsAt(*state.evaluation, bound.type, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0)
+			continue;
+		if (bound.kind == BindingKind.comptime && bound.value.kind != doir.core.components.semantics.ComptimeKind.entity && bound.value.kind != doir.core.components.semantics.ComptimeKind.none) {
+			immutable runtimeVal = materializeRuntimeBound(state, line, bound);
+			if (runtimeVal == ecrs.registry.invalidEntity)
 				return failLowering(*state.evaluation, line, "WF-ToRuntime: a constant is an operand of runtime code here, without `std.comptime_to_runtime`", "name the constant and convert it with `std.comptime_to_runtime` first");
+			materialized[i] = Binding(bound.source, runtimeVal, bound.type, doir.core.components.semantics.Comptime.init, BindingKind.runtime);
 		}
-	return emitFlatCall(state, line, callee, given);
+	}
+	return emitFlatCall(state, line, callee, materialized[0 .. given.length]);
 }
 
 private Lowered emitFlatCall(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(Binding)[] given) {
@@ -1960,7 +2059,56 @@ private Lowered bindInlineParameters(ref State state, ecrs.registry.EntityId lin
 	return Lowered.done;
 }
 
-private Lowered emitDirectUserCall(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(Binding)[] given) {
+private Lowered finalizeCallTailOrBind(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId statement, ecrs.registry.EntityId resultType, ref Yield yield) {
+	if (hasTailFlag(*state.evaluation.store, line) && state.inlineDepth == 0) {
+		if (!setDetached!(doir.core.components.ast.Flags)(state, statement, doir.core.components.ast.Flags(doir.core.components.ast.Flags.Tail)))
+			return Lowered.failed;
+		yield.yielded = true;
+		yield.returned = true;
+		yield.emittedReturn = true;
+		return Lowered.done;
+	}
+	if (resultType == ecrs.registry.invalidEntity || resultType == state.handles.voidType) return Lowered.done;
+	return pushBinding(state, Binding(line, statement, resultType, doir.core.components.semantics.Comptime.init, BindingKind.runtime)) ? Lowered.done : Lowered.failed;
+}
+
+private Lowered emitIndirectCall(ref State state, ecrs.registry.EntityId line, ref const Binding target, const(Binding)[] given, ref Yield yield) {
+	ecrs.registry.EntityId targetEntity = ecrs.registry.invalidEntity;
+	if (target.kind == BindingKind.comptime && state.mode == LowerMode.runtime) {
+		targetEntity = materializeRuntimeBound(state, line, target);
+		if (targetEntity == ecrs.registry.invalidEntity)
+			return failLowering(*state.evaluation, line, "WF-ToRuntime: an indirect call requires a runtime function pointer", "convert a comptime function pointer with `std.comptime_to_runtime` first");
+	} else {
+		targetEntity = materializeOperand(state, line, target);
+		if (targetEntity == ecrs.registry.invalidEntity) return Lowered.failed;
+	}
+	ecrs.registry.EntityId[maxArguments] runtimeArgs;
+	foreach (i, ref bound; given) {
+		if (bound.kind == BindingKind.comptime && state.mode == LowerMode.runtime) {
+			immutable runtimeVal = materializeRuntimeBound(state, line, bound);
+			if (runtimeVal == ecrs.registry.invalidEntity)
+				return failLowering(*state.evaluation, line, "WF-ToRuntime: an indirect call passes only runtime values, and this argument is a constant", "convert it with `std.comptime_to_runtime` first");
+			runtimeArgs[i] = runtimeVal;
+		} else {
+			runtimeArgs[i] = materializeOperand(state, line, bound);
+			if (runtimeArgs[i] == ecrs.registry.invalidEntity) return Lowered.failed;
+		}
+	}
+	immutable resultType = resolvedLineType(state, line);
+	immutable statement = emitCallStatement(state, line, targetEntity, resultType, runtimeArgs[0 .. given.length]);
+	if (statement == ecrs.registry.invalidEntity || !propagateExtraSuccessors(state, line, statement)) return Lowered.failed;
+	if (!fp.dynarray.pushBack(state.lowered.indirectCalls, statement))
+		return refuseLowering(*state.evaluation);
+	immutable done = finalizeCallTailOrBind(state, line, statement, resultType, yield);
+	if (done != Lowered.done || yield.yielded || !hasTailFlag(*state.evaluation.store, line)) return done;
+	if (const produced = findBinding(state, line)) {
+		Binding[1] returned = [*produced];
+		return lowerTerminator(state, line, true, returned[], yield);
+	}
+	return lowerTerminator(state, line, true, null, yield);
+}
+
+private Lowered emitDirectUserCall(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(Binding)[] given, ref Yield yield) {
 	auto store = state.evaluation.store;
 	immutable fnType = functionTypeOf(*state.evaluation, callee);
 	ecrs.registry.EntityId[maxFormal] formalBuf;
@@ -1996,8 +2144,13 @@ private Lowered emitDirectUserCall(ref State state, ecrs.registry.EntityId line,
 				return refuseLowering(*state.evaluation);
 			continue;
 		}
-		if (bound.kind == BindingKind.comptime && state.mode == LowerMode.runtime)
-			return failLowering(*state.evaluation, line, "WF-ToRuntime: a call that is emitted passes only runtime values, and this argument is a constant", "convert it with `std.comptime_to_runtime` first");
+		if (bound.kind == BindingKind.comptime && state.mode == LowerMode.runtime) {
+			immutable runtimeVal = materializeRuntimeBound(state, line, bound);
+			if (runtimeVal == ecrs.registry.invalidEntity)
+				return failLowering(*state.evaluation, line, "WF-ToRuntime: a call that is emitted passes only runtime values, and this argument is a constant", "convert it with `std.comptime_to_runtime` first");
+			runtimeArgs[runtimeCount++] = runtimeVal;
+			continue;
+		}
 		runtimeArgs[runtimeCount] = materializeOperand(state, line, bound);
 		if (runtimeArgs[runtimeCount] == ecrs.registry.invalidEntity) return Lowered.failed;
 		++runtimeCount;
@@ -2008,8 +2161,7 @@ private Lowered emitDirectUserCall(ref State state, ecrs.registry.EntityId line,
 	immutable keyCount = fp.dynarray.size(state.lowered.calleeKeys) - keyStart;
 	if (!fp.dynarray.pushBack(state.lowered.callees, CalleeReference([statement, callee], keyStart, keyCount)))
 		return refuseLowering(*state.evaluation);
-	if (resultType == ecrs.registry.invalidEntity || resultType == state.handles.voidType) return Lowered.done;
-	return pushBinding(state, Binding(line, statement, resultType, doir.core.components.semantics.Comptime.init, BindingKind.runtime)) ? Lowered.done : Lowered.failed;
+	return finalizeCallTailOrBind(state, line, statement, resultType, yield);
 }
 
 private ecrs.registry.EntityId solveDeducedForCall(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId fnType, const(ecrs.registry.EntityId)[] formal, ecrs.registry.EntityId deducedParam, const(Binding)[] given) {

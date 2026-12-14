@@ -1099,6 +1099,7 @@ private bool producesRuntimeValue(ref doir.core.evaluation.Evaluation evaluation
 }
 
 private bool isCallClobberingStatement(ref const Allocator state, ecrs.registry.EntityId statement, ecrs.registry.EntityId callee, const(char)[] path, const(char)[] builtin) {
+	if (doir.core.lowering.isIndirectCall(*state.lowered, statement)) return true;
 	if (ecrs.context.hasComponent!(doir.core.components.lowering.ExtraSuccessor)(*state.evaluation.store, statement)) return true;
 	if (ecrs.context.hasComponent!(doir.core.components.types.BoundQuery)(*state.evaluation.store, callee)) return true;
 	if (path == "float.remainder" || fp.string.startsWith(path, "os.")) return true;
@@ -1384,6 +1385,14 @@ private void extendUsesAndLoops(ref Allocator state) {
 		char[128] builtinBuf;
 		const builtin = doir.core.profile.builtinPath(*state.evaluation, callee, builtinBuf);
 		if (builtin == "assembler.share_register" || builtin == "assembler.pin_register") continue;
+		if (doir.core.lowering.isIndirectCall(*state.lowered, statement)) {
+			immutable calleeIndex = findValueIndex(state, callee);
+			if (calleeIndex != fp.pointer.notFound) {
+				auto calleeIv = &state.intervals[state.rootToInterval[findRoot(state, cast(uint) calleeIndex)]];
+				if (pos > calleeIv.end) calleeIv.end = pos;
+				if (pos < calleeIv.start) calleeIv.start = pos;
+			}
+		}
 		const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
 		if (inputs is null) continue;
 		foreach (operand; fp.dynarray.slice(inputs.related)) {

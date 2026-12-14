@@ -239,6 +239,23 @@ size_t resolveCallSlot(JitHost* host, ecrs.registry.EntityId callSite) {
 	return fp.pointer.notFound;
 }
 
+/// Ensures function entity `routine` has a backend JIT slot (creating a lazy stub if needed) and returns its slot index (`FP-Address`, `FP-Call`).
+///
+/// Params:
+///   host = Stable JIT host handle passed to `createRuntime`.
+///   routine = Function declaration entity whose address is taken.
+///
+/// Returns: Backend slot index for `routine`, or `fp.pointer.notFound`.
+///
+/// Examples:
+/// ---
+/// assert(resolveFunctionSlot(null, 0) != 0);
+/// ---
+size_t resolveFunctionSlot(JitHost* host, ecrs.registry.EntityId routine) {
+	if (host is null || host.jit is null || routine == ecrs.registry.invalidEntity) return fp.pointer.notFound;
+	return getOrCreateSlot(*host.jit, routine, null, false, true);
+}
+
 /// Classifies a DOIR type entity into its C-ABI scalar `ValueKind` (`ValueKind.unsupported` for non-scalar types).
 ///
 /// Params:

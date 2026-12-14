@@ -12,6 +12,7 @@
 /// ---
 module doir.core.components.types;
 
+static import doir.core.components.semantics;
 static import doir.core.strings;
 static import ecrs.context;
 static import ecrs.registry;
@@ -287,6 +288,66 @@ struct FieldLayout {
 /// Marker attached to a function bound via `compiler.levels.bind_query` so calls dispatch through the memoized query engine (`Q-Library`, `M-Freeze`).
 struct BoundQuery {}
 
+/// Marker attached to a synthetic comptime holder synthesized by `std.functions.bind_arguments` for a bound runtime parameter (`FP-Bind`).
+struct BoundParameter {}
+
+/// One memoized `bind_arguments` specialization pairing `source` function, `specialized` result function, and bound comptime `arguments` (`FP-Bind`, `TF-Memo`).
+struct BoundSpecializationEntry {
+	mixin ecrs.relation.Relates!("source", "specialized") EntityRel;
+	fp.dynarray.DynamicArray!(doir.core.components.semantics.Comptime) arguments; /// Bound leading comptime arguments in parameter order; owned.
+
+	/// Releases owned `arguments`.
+	///
+	/// Examples:
+	/// ---
+	/// BoundSpecializationEntry entry;
+	/// entry.finalize();
+	/// assert(entry.arguments.isNull);
+	/// ---
+	void finalize() @nogc nothrow {
+		fp.dynarray.free(arguments);
+	}
+
+	/// Remaps `source`, `specialized`, and every bound argument entity on store compaction (`E-Remap`).
+	///
+	/// Params:
+	///   self = Entry to remap.
+	///   remap = Old-to-new entity mapping table.
+	///
+	/// Examples:
+	/// ---
+	/// static import ecrs.registry;
+	/// BoundSpecializationEntry entry = BoundSpecializationEntry([1, 2]);
+	/// immutable ecrs.registry.EntityId[3] table = [0, 0, 1];
+	/// BoundSpecializationEntry.remapEntities(entry, table[]);
+	/// assert(entry.source == 0);
+	/// assert(entry.specialized == 1);
+	/// ---
+	static void remapEntities(ref BoundSpecializationEntry self, const(ecrs.registry.EntityId)[] remap) @nogc nothrow {
+		EntityRel.remapEntities(self, remap);
+		foreach (ref item; fp.dynarray.slice(self.arguments))
+			doir.core.components.semantics.Comptime.remapEntities(item, remap);
+	}
+}
+
+/// Memo table of `bind_arguments` specializations owned by a level root (`FP-Bind`, `TF-Memo`).
+struct BoundSpecializations {
+	mixin ecrs.relation.RelatesEach!BoundSpecializationEntry;
+
+	/// Releases every memoized entry and its argument list when the component is removed or the store is freed.
+	///
+	/// Examples:
+	/// ---
+	/// BoundSpecializations table;
+	/// table.finalize();
+	/// assert(table.items.isNull);
+	/// ---
+	void finalize() @nogc nothrow {
+		foreach (ref item; fp.dynarray.slice(items)) item.finalize();
+		fp.dynarray.free(items);
+	}
+}
+
 /// Per-block optimization pass schedule attached to a block entity (`OPT-Block`, `AT-Core` ID 18).
 struct BlockPasses {
 	doir.core.strings.StringId passNames = doir.core.strings.unnamed; /// Interned pass schedule expression.
@@ -337,6 +398,8 @@ struct SourceLocationValue {
 	static assert(ecrs.registry.hasRemapEntities!StaticSlot, "StaticSlot must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!SectionPointer, "SectionPointer must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!ExceptionPersonality, "ExceptionPersonality must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!BoundSpecializationEntry, "BoundSpecializationEntry must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!BoundSpecializations, "BoundSpecializations must have remapEntities");
 	static assert(ecrs.registry.hasSerialize!Library, "Library must have serialize hooks");
 	static assert(ecrs.registry.hasSerialize!StaticSlot, "StaticSlot must have serialize hooks");
 }

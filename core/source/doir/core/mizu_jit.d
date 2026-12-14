@@ -306,6 +306,7 @@ private enum mizu.opcode.Register scratchA = mizu.opcode.Registers.t(16);
 private enum mizu.opcode.Register scratchB = mizu.opcode.Registers.t(17);
 private enum mizu.opcode.Register scratchC = mizu.opcode.Registers.t(18);
 private enum mizu.opcode.Register runtimeReg = mizu.opcode.Registers.t(19);
+private enum mizu.opcode.Register indirectTargetReg = mizu.opcode.Registers.a(64);
 private enum mizu.opcode.Register vScratchA = mizu.opcode.Registers.v(28);
 private enum mizu.opcode.Register vScratchB = mizu.opcode.Registers.v(29);
 private enum mizu.opcode.Register vScratchC = mizu.opcode.Registers.v(30);
@@ -443,6 +444,92 @@ extern(C) void* doirIndirectCall(mizu.opcode.Opcode* programCounter, ulong* regi
 	if (!trapped) {
 		registers[mizu.opcode.Registers.ra] = cast(ulong) cast(size_t)(programCounter + 1);
 		programCounter = cast(mizu.opcode.Opcode*) target - 1;
+	}
+	mixin(mizu.opcode.nextOrTrap);
+}
+
+/// Tail-calls the function slot indexed by `immediate` in O(1) stack space without overwriting `ra` (`B-Tail`).
+///
+/// Params:
+///   programCounter = Current opcode pointer.
+///   registers = Mizu register file.
+///   environment = Mizu execution environment.
+///   stackPointer = Current Mizu stack pointer.
+///
+/// Returns: Whatever the halted or trapped VM returns.
+///
+/// Examples:
+/// ---
+/// assert(&doirTailCall !is null);
+/// ---
+extern(C) void* doirTailCall(mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment, ubyte* stackPointer) @trusted {
+	auto runtime = cast(MizuRuntime*) cast(size_t) registers[runtimeReg];
+	immutable slot = opcodeImmediate(programCounter);
+	const target = resolveDoirIndirectTarget(runtime, slot, programCounter, environment);
+	immutable trapped = target is null;
+	if (!trapped)
+		programCounter = cast(mizu.opcode.Opcode*) target - 1;
+	mixin(mizu.opcode.nextOrTrap);
+}
+
+/// Calls the function slot encoded (`slot + 1`) in register `a`, trapping on null (`FP-Call`).
+///
+/// Params:
+///   programCounter = Current opcode pointer.
+///   registers = Mizu register file.
+///   environment = Mizu execution environment.
+///   stackPointer = Current Mizu stack pointer.
+///
+/// Returns: Whatever the halted or trapped VM returns.
+///
+/// Examples:
+/// ---
+/// assert(&doirIndirectCallReg !is null);
+/// ---
+extern(C) void* doirIndirectCallReg(mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment, ubyte* stackPointer) @trusted {
+	auto runtime = cast(MizuRuntime*) cast(size_t) registers[runtimeReg];
+	immutable rawHandle = registers[programCounter.a];
+	bool trapped = false;
+	if (rawHandle == 0 || rawHandle - 1 > uint.max) {
+		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, "null function pointer call");
+		trapped = true;
+	} else {
+		const target = resolveDoirIndirectTarget(runtime, cast(uint) (rawHandle - 1), programCounter, environment);
+		trapped = target is null;
+		if (!trapped) {
+			registers[mizu.opcode.Registers.ra] = cast(ulong) cast(size_t)(programCounter + 1);
+			programCounter = cast(mizu.opcode.Opcode*) target - 1;
+		}
+	}
+	mixin(mizu.opcode.nextOrTrap);
+}
+
+/// Tail-calls the function slot encoded (`slot + 1`) in register `a` in O(1) stack space without overwriting `ra` (`B-Tail`, `FP-Call`).
+///
+/// Params:
+///   programCounter = Current opcode pointer.
+///   registers = Mizu register file.
+///   environment = Mizu execution environment.
+///   stackPointer = Current Mizu stack pointer.
+///
+/// Returns: Whatever the halted or trapped VM returns.
+///
+/// Examples:
+/// ---
+/// assert(&doirTailCallReg !is null);
+/// ---
+extern(C) void* doirTailCallReg(mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment, ubyte* stackPointer) @trusted {
+	auto runtime = cast(MizuRuntime*) cast(size_t) registers[runtimeReg];
+	immutable rawHandle = registers[programCounter.a];
+	bool trapped = false;
+	if (rawHandle == 0 || rawHandle - 1 > uint.max) {
+		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, "null function pointer call");
+		trapped = true;
+	} else {
+		const target = resolveDoirIndirectTarget(runtime, cast(uint) (rawHandle - 1), programCounter, environment);
+		trapped = target is null;
+		if (!trapped)
+			programCounter = cast(mizu.opcode.Opcode*) target - 1;
 	}
 	mixin(mizu.opcode.nextOrTrap);
 }
@@ -1521,7 +1608,13 @@ private bool emitLoadVectorConst(ref Emitter emitter, mizu.opcode.Register targe
 
 private ulong resolveStaticAddress(ref Emitter emitter, ecrs.registry.EntityId slotEntity, ulong byteOffset) @trusted {
 	const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*emitter.evaluation.store, slotEntity);
-	if (slot is null) return 0;
+	if (slot is null) {
+		if (emitter.runtime.jitHost !is null && slotEntity != ecrs.registry.invalidEntity && doir.core.evaluation.hasBody(*emitter.evaluation.store, slotEntity)) {
+			immutable fnSlot = doir.core.jit.resolveFunctionSlot(emitter.runtime.jitHost, slotEntity);
+			if (fnSlot != fp.pointer.notFound) return cast(ulong) (fnSlot + 1);
+		}
+		return 0;
+	}
 	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
 		immutable access = slot.role == doir.core.components.types.StaticRole.readOnly
 			? doir.core.std.memory.AccessMode.readOnly : doir.core.std.memory.AccessMode.readWrite;
@@ -1700,8 +1793,7 @@ private bool emitIncomingParameters(ref Emitter emitter) {
 		&& emitParallelRegMoves(emitter, vectorSources[0 .. vectorMoveCount], vectorDests[0 .. vectorMoveCount], vScratchC);
 }
 
-private bool emitEpilogue(ref Emitter emitter) {
-	emitter.epilogueIndex = fp.dynarray.size(emitter.output.code);
+private bool emitFrameRestore(ref Emitter emitter) {
 	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
 		if (!emitComptimeMemCall(emitter, MemSpec(0, 0, MemOpKind.exitFrame), Destination.init)) return false;
 	}
@@ -1716,6 +1808,12 @@ private bool emitEpilogue(ref Emitter emitter) {
 	if (emitter.totalFrameBytes > 0)
 		if (!emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&mizu.instructions.core.stackPopImmediate), emitter.totalFrameBytes)))
 			return false;
+	return true;
+}
+
+private bool emitEpilogue(ref Emitter emitter) {
+	emitter.epilogueIndex = fp.dynarray.size(emitter.output.code);
+	if (!emitFrameRestore(emitter)) return false;
 	return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.jumpTo, mizu.opcode.Registers.zero, mizu.opcode.Registers.ra));
 }
 
@@ -1729,6 +1827,8 @@ private bool emitStatement(ref Emitter emitter, ecrs.registry.EntityId statement
 	char[128] builtinBuf;
 	const path = doir.core.folding.stdPath(*emitter.evaluation, callee, buffer);
 	const builtin = doir.core.profile.builtinPath(*emitter.evaluation, callee, builtinBuf);
+	if (doir.core.lowering.isIndirectCall(*emitter.lowered, statement))
+		return emitIndirectCall(emitter, statement, callee);
 	if (builtin == "assembler.share_register" || builtin == "assembler.pin_register") return true;
 	if (path == "return" || builtin == "return") return emitReturn(emitter, statement);
 	if (builtin.length != 0 && emitter.runtime.statementCallback !is null)
@@ -2616,46 +2716,73 @@ private bool prepareNativeExternalSpec(ref Emitter emitter, ecrs.registry.Entity
 	}
 }
 
+private bool isMizuTailStatement(ref const ecrs.context.Context store, ecrs.registry.EntityId statement) {
+	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(store, statement);
+	return flags !is null && (flags.flags & doir.core.components.ast.Flags.Tail) != 0;
+}
+
+private bool emitMarshalCallArgs(ref Emitter emitter, ecrs.registry.EntityId statement) {
+	auto store = emitter.evaluation.store;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
+	if (inputs is null) return true;
+	const arguments = fp.dynarray.slice(inputs.related);
+	mizu.opcode.Register[16] scalarSources, scalarDests, vectorSources, vectorDests;
+	size_t scalarMoveCount = 0, vectorMoveCount = 0, scalarSlot = 0, vectorSlot = 0;
+	foreach (argument; arguments) {
+		immutable isVec = isVectorEntity(emitter, argument);
+		const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, argument, emitter.profile.targetIndex);
+		immutable dstReg = isVec ? mizu.opcode.Registers.v(vectorSlot++) : mizu.opcode.Registers.a(scalarSlot++);
+		if (phys !is null && phys.kind == doir.core.components.lowering.PhysicalReg.Kind.register) {
+			if (isVec) {
+				vectorSources[vectorMoveCount] = cast(mizu.opcode.Register) phys.value;
+				vectorDests[vectorMoveCount++] = dstReg;
+			} else {
+				scalarSources[scalarMoveCount] = cast(mizu.opcode.Register) phys.value;
+				scalarDests[scalarMoveCount++] = dstReg;
+			}
+		}
+	}
+	if (!emitParallelRegMoves(emitter, scalarSources[0 .. scalarMoveCount], scalarDests[0 .. scalarMoveCount], scratchC)
+		|| !emitParallelRegMoves(emitter, vectorSources[0 .. vectorMoveCount], vectorDests[0 .. vectorMoveCount], vScratchC))
+		return false;
+	scalarSlot = 0;
+	vectorSlot = 0;
+	foreach (argument; arguments) {
+		immutable isVec = isVectorEntity(emitter, argument);
+		immutable dstReg = isVec ? mizu.opcode.Registers.v(vectorSlot++) : mizu.opcode.Registers.a(scalarSlot++);
+		const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, argument, emitter.profile.targetIndex);
+		if (phys is null || phys.kind == doir.core.components.lowering.PhysicalReg.Kind.spill)
+			if (!loadOperand(emitter, argument, dstReg)) return false;
+	}
+	return true;
+}
+
 private bool emitDirectCall(ref Emitter emitter, ecrs.registry.EntityId statement) {
 	if (emitter.resolveSlot is null)
 		return failCompile(emitter, statement, "Mizu: direct call has no slot resolver", "provide a SlotResolver when compiling functions with callees");
 	immutable slot = emitter.resolveSlot(emitter.slotContext, statement);
 	if (slot == fp.pointer.notFound)
 		return failCompile(emitter, statement, "Mizu: direct callee slot could not be resolved", "register every direct callee in the JIT slot table");
-	auto store = emitter.evaluation.store;
-	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
-	if (inputs !is null) {
-		const arguments = fp.dynarray.slice(inputs.related);
-		mizu.opcode.Register[16] scalarSources, scalarDests, vectorSources, vectorDests;
-		size_t scalarMoveCount = 0, vectorMoveCount = 0, scalarSlot = 0, vectorSlot = 0;
-		foreach (argument; arguments) {
-			immutable isVec = isVectorEntity(emitter, argument);
-			const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, argument, emitter.profile.targetIndex);
-			immutable dstReg = isVec ? mizu.opcode.Registers.v(vectorSlot++) : mizu.opcode.Registers.a(scalarSlot++);
-			if (phys !is null && phys.kind == doir.core.components.lowering.PhysicalReg.Kind.register) {
-				if (isVec) {
-					vectorSources[vectorMoveCount] = cast(mizu.opcode.Register) phys.value;
-					vectorDests[vectorMoveCount++] = dstReg;
-				} else {
-					scalarSources[scalarMoveCount] = cast(mizu.opcode.Register) phys.value;
-					scalarDests[scalarMoveCount++] = dstReg;
-				}
-			}
-		}
-		if (!emitParallelRegMoves(emitter, scalarSources[0 .. scalarMoveCount], scalarDests[0 .. scalarMoveCount], scratchC)
-			|| !emitParallelRegMoves(emitter, vectorSources[0 .. vectorMoveCount], vectorDests[0 .. vectorMoveCount], vScratchC))
-			return false;
-		scalarSlot = 0;
-		vectorSlot = 0;
-		foreach (argument; arguments) {
-			immutable isVec = isVectorEntity(emitter, argument);
-			immutable dstReg = isVec ? mizu.opcode.Registers.v(vectorSlot++) : mizu.opcode.Registers.a(scalarSlot++);
-			const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, argument, emitter.profile.targetIndex);
-			if (phys is null || phys.kind == doir.core.components.lowering.PhysicalReg.Kind.spill)
-				if (!loadOperand(emitter, argument, dstReg)) return false;
-		}
+	if (!emitMarshalCallArgs(emitter, statement)) return false;
+	if (isMizuTailStatement(*emitter.evaluation.store, statement)) {
+		if (!emitFrameRestore(emitter)) return false;
+		return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirTailCall), cast(uint) slot));
 	}
 	if (!emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirIndirectCall), cast(uint) slot))) return false;
+	immutable target = destinationOf(emitter, statement);
+	if (target.register == mizu.opcode.Registers.zero) return true;
+	immutable retSource = isVectorReg(target.register) ? mizu.opcode.Registers.v(0) : mizu.opcode.Registers.a(0);
+	return emitMove(emitter, target.register, retSource) && commitDestination(emitter, target);
+}
+
+private bool emitIndirectCall(ref Emitter emitter, ecrs.registry.EntityId statement, ecrs.registry.EntityId targetEntity) {
+	if (!loadOperand(emitter, targetEntity, indirectTargetReg)) return false;
+	if (!emitMarshalCallArgs(emitter, statement)) return false;
+	if (isMizuTailStatement(*emitter.evaluation.store, statement)) {
+		if (!emitFrameRestore(emitter)) return false;
+		return emit(emitter, mizu.opcode.Opcode(&doirTailCallReg, mizu.opcode.Registers.zero, indirectTargetReg));
+	}
+	if (!emit(emitter, mizu.opcode.Opcode(&doirIndirectCallReg, mizu.opcode.Registers.zero, indirectTargetReg))) return false;
 	immutable target = destinationOf(emitter, statement);
 	if (target.register == mizu.opcode.Registers.zero) return true;
 	immutable retSource = isVectorReg(target.register) ? mizu.opcode.Registers.v(0) : mizu.opcode.Registers.a(0);
@@ -3033,23 +3160,32 @@ version(unittest) {
 		~ "\tentity : type = comptime_base_type(%64, %64)\n"
 		~ "\tatomic_ordering : type = comptime_base_type(%8, %8)\n"
 		~ "\tatomic_orderings : namespace = {\n\t\trelaxed : atomic_ordering = 0\n\t\tacquire : atomic_ordering = 1\n\t\trelease : atomic_ordering = 2\n\t\tacquire_release : atomic_ordering = 3\n\t\tsequentially_consistent : atomic_ordering = 4\n\t}\n"
-		~ "\tpointer : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n"
+		~ "\tpointer : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n\talways_comptime : (T: type) -> type\n"
 		~ "\tassembler : namespace = {\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t}\n}\n";
 
 	private enum testStd = "std : namespace = {\n"
 		~ "\tu1 : alias = machine.u1\n\tu8 : alias = machine.u8\n\tu64 : alias = machine.u64\n\ti64 : alias = machine.i64\n\tf64 : alias = machine.f64\n"
 		~ "\tpointer_sized : alias = machine.pointer_sized\n\tc_string : type = compiler.pointer(u8)\n"
 		~ "\tnothing : void = void()\n"
-		~ "\tmeta : namespace = {\n\t\tentity : alias = compiler.entity\n\t}\n"
+		~ "\tmeta : namespace = {\n"
+		~ "\t\tentity : alias = compiler.entity\n"
+		~ "\t\tentity_of_t : type = (T: deduced type, v: T) -> entity\n\t\t_ : type = compiler.always_comptime(entity_of_t)\n\t\tentity_of : entity_of_t\n"
+		~ "\t\tfrom_entity_t : type = (e: entity) -> _\n\t\t_ : type = compiler.always_comptime(from_entity_t)\n\t\tfrom_entity : from_entity_t\n"
+		~ "\t\ttypes : namespace = {\n\t\t\tfunction_pointer_t : type = (T: entity) -> entity\n\t\t\t_ : type = compiler.always_comptime(function_pointer_t)\n\t\t\tfunction_pointer : function_pointer_t\n\t\t}\n\t}\n"
+		~ "\ttypes : namespace = {\n\t\tfunction_pointer_t : type = (T: type) -> type\n\t\t_ : type = compiler.always_comptime(function_pointer_t)\n\t\tfunction_pointer : function_pointer_t = {\n\t\t\tte : meta.entity = meta.entity_of(T)\n\t\t\te : meta.entity = meta.types.function_pointer(te)\n\t\t\tr : type = meta.from_entity(e)\n\t\t\t_ : _ = std.return(r)\n\t\t}\n\t}\n"
+		~ "\tfunctions : namespace = {\n"
+		~ "\t\taddress_t : type = (T: deduced type, f: T) -> _\n\t\t_ : type = compiler.always_comptime(address_t)\n\t\taddress : address_t\n"
+		~ "\t\tbind_arguments_t : type = (T: deduced type, f: T, args: pack) -> _\n\t\t_ : type = compiler.always_comptime(bind_arguments_t)\n\t\tbind_arguments : bind_arguments_t\n"
+		~ "\t}\n"
 		~ "\treturn : (T: deduced type, v: T) -> T\n\tblock_result : (T: deduced type, v: T) -> T\n"
 		~ "\tplace_label : () -> meta.entity\n\tjump_to : (l: meta.entity) -> void\n\tjump_to_if : (c: u1, l: meta.entity) -> void\n"
 		~ "\tif : (T: deduced type, c: u1, t: block, e: block) -> T\n\twhile : (c: block, b: block) -> void\n"
-		~ "\tlogical_not : (a: u1) -> u1\n\tcopy : (T: type, v: T) -> T\n\tsquare_root : (T: deduced type, v: T) -> T\n"
+		~ "\tlogical_not : (a: u1) -> u1\n\tcopy : (T: type, v: T) -> T\n\tsquare_root : (T: deduced type, v: T) -> T\n\treinterpret_bits : (T: deduced type, v: T) -> _\n"
 		~ "\tcomptime_to_runtime_t : type = (T: deduced type, v: T) -> T\n\t_ : type = compiler.never_comptime(comptime_to_runtime_t)\n\tcomptime_to_runtime : comptime_to_runtime_t\n"
 		~ "\tinteger : namespace = {\n"
 		~ "\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t\tsubtract : (T: deduced type, a: T, b: T) -> T\n\t\tmultiply : (T: deduced type, a: T, b: T) -> T\n"
 		~ "\t\tdivide : (T: deduced type, a: T, b: T) -> T\n"
-		~ "\t\tis_less : (T: deduced type, a: T, b: T) -> u1\n\t\tis_less_equal : (T: deduced type, a: T, b: T) -> u1\n"
+		~ "\t\tis_equal : (T: deduced type, a: T, b: T) -> u1\n\t\tis_less : (T: deduced type, a: T, b: T) -> u1\n\t\tis_less_equal : (T: deduced type, a: T, b: T) -> u1\n"
 		~ "\t}\n"
 		~ "\tfloat : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t}\n"
 		~ "\tstack : namespace = {\n\t\tallocate : (T: type) -> _\n\t}\n"
@@ -3426,4 +3562,62 @@ version(unittest) {
 	assert(cell8 == 13, "8-bit atomic counter equals 13");
 	assert(pair[0] == 10, "128-bit CAS updated low word to 10");
 	assert(pair[1] == 5, "128-bit CAS updated high word to 5");
+}
+
+@system unittest { // FP-Bind, FP-Call, and O(1) direct & indirect B-Tail in baked-in Mizu JIT (also runs on WASI)
+	Fixture fixture;
+	openFixture(fixture,
+		"affine : (k: std.u64, b: std.u64, x: std.u64) -> std.u64 = {\n"
+		~ "\tp : std.u64 = std.integer.multiply(k, x)\n\ts : std.u64 = std.integer.add(p, b)\n\t_ : _ = std.return(s)\n}\n"
+		~ "c3 : std.u64 = 3\nc7 : std.u64 = 7\n"
+		~ "unary_t : type = (x: std.u64) -> std.u64\n"
+		~ "unary_ptr : type = std.types.function_pointer(unary_t)\n"
+		~ "affine_bound : _ = std.functions.bind_arguments(affine, c3, c7)\n"
+		~ "even_sum : (n: std.u64, acc: std.u64) -> std.u64 = {\n"
+		~ "\tc0 : std.u64 = 0\n\tc1 : std.u64 = 1\n\tz : std.u64 = std.comptime_to_runtime(c0)\n\to : std.u64 = std.comptime_to_runtime(c1)\n"
+		~ "\tdone : std.u1 = std.integer.is_equal(n, z)\n\tret_b : block = { _ : _ = std.return(acc) ; }\n"
+		~ "\tgo_b : block = {\n\t\tn1 : std.u64 = std.integer.subtract(n, o)\n\t\ta1 : std.u64 = std.integer.add(acc, o)\n\t\t_ : _ = tail odd_sum(n1, a1)\n\t}\n"
+		~ "\t_ : void = std.if(done, ret_b, go_b)\n\t_ : _ = std.return(acc)\n}\n"
+		~ "odd_sum : (n: std.u64, acc: std.u64) -> std.u64 = {\n"
+		~ "\tc0 : std.u64 = 0\n\tc1 : std.u64 = 1\n\tc2 : std.u64 = 2\n"
+		~ "\tz : std.u64 = std.comptime_to_runtime(c0)\n\to : std.u64 = std.comptime_to_runtime(c1)\n\tt : std.u64 = std.comptime_to_runtime(c2)\n"
+		~ "\tdone : std.u1 = std.integer.is_equal(n, z)\n\tret_b : block = { _ : _ = std.return(acc) ; }\n"
+		~ "\tgo_b : block = {\n\t\tn1 : std.u64 = std.integer.subtract(n, o)\n\t\ta2 : std.u64 = std.integer.add(acc, t)\n\t\t_ : _ = tail even_sum(n1, a2)\n\t}\n"
+		~ "\t_ : void = std.if(done, ret_b, go_b)\n\t_ : _ = std.return(acc)\n}\n"
+		~ "hop_t : type = (n: std.u64, acc: std.u64, cur_raw: std.u64, next_raw: std.u64) -> std.u64\n"
+		~ "hop_ptr : type = std.types.function_pointer(hop_t)\n"
+		~ "hop_a : hop_t = {\n"
+		~ "\tc0 : std.u64 = 0\n\tc1 : std.u64 = 1\n\tc3v : std.u64 = 3\n"
+		~ "\tz : std.u64 = std.comptime_to_runtime(c0)\n\to : std.u64 = std.comptime_to_runtime(c1)\n\tthree : std.u64 = std.comptime_to_runtime(c3v)\n"
+		~ "\tdone : std.u1 = std.integer.is_equal(n, z)\n\tret_b : block = { _ : _ = std.return(acc) ; }\n"
+		~ "\tgo_b : block = {\n\t\tn1 : std.u64 = std.integer.subtract(n, o)\n\t\ta3 : std.u64 = std.integer.add(acc, three)\n"
+		~ "\t\tcallee : hop_ptr = std.reinterpret_bits(next_raw)\n\t\t_ : _ = tail callee(n1, a3, next_raw, cur_raw)\n\t}\n"
+		~ "\t_ : void = std.if(done, ret_b, go_b)\n\t_ : _ = std.return(acc)\n}\n"
+		~ "hop_b : hop_t = {\n"
+		~ "\tc0 : std.u64 = 0\n\tc1 : std.u64 = 1\n\tc5v : std.u64 = 5\n"
+		~ "\tz : std.u64 = std.comptime_to_runtime(c0)\n\to : std.u64 = std.comptime_to_runtime(c1)\n\tfive : std.u64 = std.comptime_to_runtime(c5v)\n"
+		~ "\tdone : std.u1 = std.integer.is_equal(n, z)\n\tret_b : block = { _ : _ = std.return(acc) ; }\n"
+		~ "\tgo_b : block = {\n\t\tn1 : std.u64 = std.integer.subtract(n, o)\n\t\ta5 : std.u64 = std.integer.add(acc, five)\n"
+		~ "\t\tcallee : hop_ptr = std.reinterpret_bits(next_raw)\n\t\t_ : _ = tail callee(n1, a5, next_raw, cur_raw)\n\t}\n"
+		~ "\t_ : void = std.if(done, ret_b, go_b)\n\t_ : _ = std.return(acc)\n}\n"
+		~ "probe_fp_tail : (x: std.u64, steps: std.u64) -> std.u64 = {\n"
+		~ "\tc0 : std.u64 = 0\n\tz : std.u64 = std.comptime_to_runtime(c0)\n"
+		~ "\tfp_ct : unary_ptr = std.functions.address(affine_bound)\n\tfp_rt : unary_ptr = std.comptime_to_runtime(fp_ct)\n"
+		~ "\tb_val : std.u64 = fp_rt(x)\n"
+		~ "\td_val : std.u64 = even_sum(steps, z)\n"
+		~ "\tha_ct : hop_ptr = std.functions.address(hop_a)\n\thb_ct : hop_ptr = std.functions.address(hop_b)\n"
+		~ "\tha_rt : hop_ptr = std.comptime_to_runtime(ha_ct)\n\thb_rt : hop_ptr = std.comptime_to_runtime(hb_ct)\n"
+		~ "\tha_raw : std.u64 = std.reinterpret_bits(ha_rt)\n\thb_raw : std.u64 = std.reinterpret_bits(hb_rt)\n"
+		~ "\ti_val : std.u64 = hop_a(steps, z, ha_raw, hb_raw)\n"
+		~ "\ts1 : std.u64 = std.integer.add(b_val, d_val)\n\ttotal : std.u64 = std.integer.add(s1, i_val)\n\t_ : _ = std.return(total)\n}\n");
+	scope(exit) closeFixture(fixture);
+
+	auto jit = doir.core.jit.create(fixture.evaluation);
+	scope(exit) doir.core.jit.free(jit);
+	ulong[2] callArgs = [10, 50_000];
+	ulong answer;
+	answer = 0;
+	assert(doir.core.jit.call(jit, "probe_fp_tail", callArgs[], answer), "executes FP-Bind, FP-Call, and 50k direct+indirect tail calls in Mizu JIT");
+	// 37 + (25000*1 + 25000*2 = 75000) + (25000*3 + 25000*5 = 200000) = 275037
+	assert(answer == 275_037, "FP-Bind + direct/indirect O(1) tail recursion matches expected total");
 }

@@ -114,8 +114,8 @@ export compiler_impl : namespace = {
 		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, machine.ra, machine.t16)
 		_ : void = save_callee_saved(function, zero, count, ra_end)
 	}
-	// Teardown: restores callee-saved registers and the return address from Mizu's stack, pops the frame, and jumps back.
-	epilogue : frame_t = {
+	// Restores callee-saved registers and `ra`, then pops the active Mizu stack frame.
+	teardown_frame : frame_t = {
 		zero : compiler.pointer_sized = 0
 		frame : compiler.pointer_sized = compiler.assembler.frame_size(function)
 		count : compiler.pointer_sized = compiler.assembler.callee_saved_count(function)
@@ -127,6 +127,10 @@ export compiler_impl : namespace = {
 		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, frame)
 		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, machine.ra, machine.t16, machine.x0)
 		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.stack_pop_immediate, machine.x0, total)
+	}
+	// Teardown: restores callee-saved registers and `ra`, pops the frame, and returns.
+	epilogue : frame_t = {
+		_ : void = teardown_frame(function)
 		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.x0, machine.ra, machine.x0)
 	}
 
@@ -195,17 +199,11 @@ export compiler_impl : namespace = {
 		_ : void = pass_args_banked(call, i, zero, zero)
 	}
 
-	// Passes the call's arguments, leaves the return address in the return-address register for the prologue to spill, and jumps to `function`'s entry label.
-	transfer_t : type = (function: compiler.entity, call: compiler.entity)
-	_ : type = compiler.never_comptime(transfer_t)
-	// Loads the entry address into reserved scalar `t15`, jumps, then copies the result from `v0` (vector) or `a0` (scalar) into `out`.
-	call : transfer_t = {
-		zero : machine.pointer_sized = 0
-		_ : void = pass_arguments(call, zero)
-		number : compiler.pointer_sized = compiler.assembler.label_number(function)
+	// Copies the call result from `v0` (vector) or `a0` (scalar) into the destination register.
+	capture_result_t : type = (call: compiler.entity)
+	_ : type = compiler.never_comptime(capture_result_t)
+	capture_result : capture_result_t = {
 		out : compiler.assembler.register = compiler.assembler.return_register(compiler.pointer_sized)
-		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, machine.t15, number)
-		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.ra, machine.t15, machine.x0)
 		out_vec : machine.u1 = mizu.is_vreg(out)
 		take_vec : block = {
 			_ : compiler.pointer_sized = mizu.mov_vreg(out, machine.v0)
@@ -214,6 +212,48 @@ export compiler_impl : namespace = {
 			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, out, machine.a0, machine.x0)
 		}
 		_ : void = std.if(out_vec, take_vec, take_gpr)
+	}
+
+	// Passes arguments, loads `function`'s label into `t15`, calls, and captures the result.
+	transfer_t : type = (function: compiler.entity, call: compiler.entity)
+	_ : type = compiler.never_comptime(transfer_t)
+	call : transfer_t = {
+		zero : machine.pointer_sized = 0
+		_ : void = pass_arguments(call, zero)
+		number : compiler.pointer_sized = compiler.assembler.label_number(function)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, machine.t15, number)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.ra, machine.t15, machine.x0)
+		_ : void = capture_result(call)
+	}
+
+	// Indirect call through runtime code address in `target_register` (`FP-Call`).
+	indirect_transfer_t : type = (target_register: compiler.assembler.register, call: compiler.entity)
+	_ : type = compiler.never_comptime(indirect_transfer_t)
+	call_indirect : indirect_transfer_t = {
+		zero : machine.pointer_sized = 0
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t15, target_register, machine.x0)
+		_ : void = pass_arguments(call, zero)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.ra, machine.t15, machine.x0)
+		_ : void = capture_result(call)
+	}
+
+	// O(1)-stack direct sibling tail call preserving caller `ra` (`B-Tail`).
+	tail_call : transfer_t = {
+		zero : machine.pointer_sized = 0
+		_ : void = pass_arguments(call, zero)
+		_ : void = teardown_frame(call)
+		number : compiler.pointer_sized = compiler.assembler.label_number(function)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, machine.t15, number)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.x0, machine.t15, machine.x0)
+	}
+
+	// O(1)-stack indirect sibling tail call preserving caller `ra` (`B-Tail`, `FP-Call`).
+	tail_call_indirect : indirect_transfer_t = {
+		zero : machine.pointer_sized = 0
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t15, target_register, machine.x0)
+		_ : void = pass_arguments(call, zero)
+		_ : void = teardown_frame(call)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.x0, machine.t15, machine.x0)
 	}
 
 	// Moves `value` into the return register (`v0` for vectors, `a0` for scalars) and tears the frame down (`WF-Term`).
