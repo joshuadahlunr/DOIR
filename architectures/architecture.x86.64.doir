@@ -1745,6 +1745,86 @@ export std : namespace = {
 		}
 		_ : void = std.if(is16, do16, do_sse)
 	}
+	// 128-bit double-width atomic compare-and-swap via `lock cmpxchg16b [rsi]` (`MEM-Atomic`).
+	atomics : namespace = {
+		compare_exchange_128 : (Tptr: deduced type, Tword: deduced type, pointer: Tptr, expected: Tptr, desired_lo: Tword, desired_hi: Tword, success_order: compiler.atomic_ordering, failure_order: compiler.atomic_ordering) -> machine.u1 = {
+			zero : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			eight : compiler.pointer_sized = 8
+			d24 : compiler.pointer_sized = 24
+			d48 : compiler.pointer_sized = 48
+			d56 : compiler.pointer_sized = 56
+			d64 : compiler.pointer_sized = 64
+			d72 : compiler.pointer_sized = 72
+			pf0 : compiler.pointer_sized = 0xF0
+			p48 : compiler.pointer_sized = 0x48
+			p0f : compiler.pointer_sized = 0x0F
+			opc7 : compiler.pointer_sized = 0xC7
+			op0e : compiler.pointer_sized = 0x0E
+			op94 : compiler.pointer_sized = 0x94
+			opb6 : compiler.pointer_sized = 0xB6
+			opc1 : compiler.pointer_sized = 0xC1
+			opc9 : compiler.pointer_sized = 0xC9
+			op84 : compiler.pointer_sized = 0x84
+			op75 : compiler.pointer_sized = 0x75
+			out : compiler.assembler.register = compiler.assembler.return_register(machine.u1)
+			ptr_r : compiler.assembler.register = compiler.assembler.register_for(Tptr, pointer)
+			exp_r : compiler.assembler.register = compiler.assembler.register_for(Tptr, expected)
+			lo_r : compiler.assembler.register = compiler.assembler.register_for(Tword, desired_lo)
+			hi_r : compiler.assembler.register = compiler.assembler.register_for(Tword, desired_hi)
+			_ : compiler.pointer_sized = x64.push_r(ptr_r)
+			_ : compiler.pointer_sized = x64.push_r(exp_r)
+			_ : compiler.pointer_sized = x64.push_r(lo_r)
+			_ : compiler.pointer_sized = x64.push_r(hi_r)
+			_ : compiler.pointer_sized = x64.push_r(machine.rax)
+			_ : compiler.pointer_sized = x64.push_r(machine.rbx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rcx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rdx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rsi)
+			_ : compiler.pointer_sized = x64.push_r(machine.rdi)
+			_ : compiler.pointer_sized = x64.load64(machine.rsi, machine.rsp, d72)
+			_ : compiler.pointer_sized = x64.load64(machine.rdi, machine.rsp, d64)
+			_ : compiler.pointer_sized = x64.load64(machine.rbx, machine.rsp, d56)
+			_ : compiler.pointer_sized = x64.load64(machine.rcx, machine.rsp, d48)
+			_ : compiler.pointer_sized = x64.load64(machine.rax, machine.rdi, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.rdx, machine.rdi, eight)
+			// Emit `lock cmpxchg16b oword ptr [rsi]`.
+			_ : compiler.pointer_sized = x64.emit_byte(pf0)
+			_ : compiler.pointer_sized = x64.emit_byte(p48)
+			_ : compiler.pointer_sized = x64.emit_byte(p0f)
+			_ : compiler.pointer_sized = x64.emit_byte(opc7)
+			_ : compiler.pointer_sized = x64.emit_byte(op0e)
+			// Capture `ZF` into `ecx` (`sete cl; movzx ecx, cl`).
+			_ : compiler.pointer_sized = x64.emit_byte(p0f)
+			_ : compiler.pointer_sized = x64.emit_byte(op94)
+			_ : compiler.pointer_sized = x64.emit_byte(opc1)
+			_ : compiler.pointer_sized = x64.emit_byte(p0f)
+			_ : compiler.pointer_sized = x64.emit_byte(opb6)
+			_ : compiler.pointer_sized = x64.emit_byte(opc9)
+			// Write observed `(rax, rdx)` back into `*expected` on mismatch (`test cl, cl; jnz rel8`).
+			_ : compiler.pointer_sized = x64.emit_byte(op84)
+			_ : compiler.pointer_sized = x64.emit_byte(opc9)
+			_ : compiler.pointer_sized = x64.emit_byte(op75)
+			jnz_pos : compiler.pointer_sized = compiler.position(object.code)
+			_ : compiler.pointer_sized = x64.emit_byte(zero)
+			_ : compiler.pointer_sized = x64.store64(machine.rdi, zero, machine.rax)
+			_ : compiler.pointer_sized = x64.store64(machine.rdi, eight, machine.rdx)
+			after_pos : compiler.pointer_sized = compiler.position(object.code)
+			after_jnz : compiler.pointer_sized = std.integer.add(jnz_pos, one)
+			delta : compiler.pointer_sized = std.integer.subtract(after_pos, after_jnz)
+			delta_b : compiler.byte = std.numbers.truncate(delta)
+			_ : compiler.byte = compiler.patch(object.code, jnz_pos, delta_b)
+			_ : compiler.pointer_sized = x64.store64(machine.rsp, d72, machine.rcx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rdi)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rsi)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rcx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rbx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rax)
+			_ : compiler.pointer_sized = x64.add_rsp(d24)
+			_ : compiler.pointer_sized = x64.pop_r(out)
+		}
+	}
 }
 
 // 128-bit x86-64 SSE2 (+ opt-in SSSE3/SSE4.1/FMA/F16C) SIMD vector primitives (`SIMD-Vector`).

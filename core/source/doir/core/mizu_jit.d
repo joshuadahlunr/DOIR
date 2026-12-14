@@ -40,6 +40,7 @@ static import fp.string;
 static import mizu.config;
 static import mizu.ffi.libffi;
 static import mizu.ffi.trampoline;
+static import mizu.instructions.atomic;
 static import mizu.instructions.core;
 static import mizu.instructions.unsafe;
 static import mizu.instructions.vector.floating;
@@ -1739,6 +1740,7 @@ private bool emitStatement(ref Emitter emitter, ecrs.registry.EntityId statement
 	if (path == "copy" || path == "reinterpret_bits") return emitCopyOrReinterpret(emitter, statement, path == "copy");
 	if (fp.string.startsWith(path, "stack.")) return emitStackOp(emitter, statement, path);
 	if (fp.string.startsWith(path, "pointers.") || path == "types.field_pointer") return emitPointerOp(emitter, statement, path);
+	if (fp.string.startsWith(path, "atomics.")) return emitAtomicOp(emitter, statement, path["atomics.".length .. $]);
 	if (path == "numbers.widen" || path == "numbers.truncate" || path == "numbers.float_convert" || path == "would_overflow.truncate")
 		return emitConversionOp(emitter, statement, path);
 	if (path == "square_root" || path == "is_infinite" || path == "is_not_a_number")
@@ -1879,14 +1881,14 @@ private VectorMemoryDispatch tryEmitVectorStackOp(ref Emitter emitter, ecrs.regi
 private VectorMemoryDispatch tryEmitVectorPointerOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path, const(ecrs.registry.EntityId)[] operands, Destination target) {
 	doir.core.std.vector.VectorDescriptor descriptor;
 	immutable comptimeMem = emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null;
-	if (path == "pointers.load" && operands.length >= 1 && describeEntityVector(emitter, statement, descriptor)) {
+	if ((path == "pointers.load" || path == "pointers.load_volatile") && operands.length >= 1 && describeEntityVector(emitter, statement, descriptor)) {
 		if (!loadOperand(emitter, operands[0], scratchA)) return VectorMemoryDispatch.failed;
 		if (comptimeMem) return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.comptimePointerLoad), target) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
 		if (descriptor.totalBytes == 16)
 			return (emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.pointerLoad, target.register, scratchA)) && commitDestination(emitter, target)) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
 		return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.pointerLoadBytes), target) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
 	}
-	if (path == "pointers.store" && operands.length >= 2 && describeEntityVector(emitter, operands[1], descriptor)) {
+	if ((path == "pointers.store" || path == "pointers.store_volatile") && operands.length >= 2 && describeEntityVector(emitter, operands[1], descriptor)) {
 		if (!loadOperand(emitter, operands[0], scratchA) || !loadOperand(emitter, operands[1], vScratchA)) return VectorMemoryDispatch.failed;
 		if (comptimeMem) return emitVectorSpecCall(emitter, VectorSpec(descriptor, descriptor, VectorOpKind.comptimePointerStore), target) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
 		if (descriptor.totalBytes == 16)
@@ -2010,7 +2012,7 @@ private bool emitPointerOp(ref Emitter emitter, ecrs.registry.EntityId statement
 	}
 	immutable vecDispatched = tryEmitVectorPointerOp(emitter, statement, path, operands, target);
 	if (vecDispatched != VectorMemoryDispatch.notVector) return vecDispatched == VectorMemoryDispatch.done;
-	if (path == "pointers.load" && operands.length >= 1) {
+	if ((path == "pointers.load" || path == "pointers.load_volatile") && operands.length >= 1) {
 		if (!loadOperand(emitter, operands[0], scratchA)) return false;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
 		immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
@@ -2023,7 +2025,7 @@ private bool emitPointerOp(ref Emitter emitter, ecrs.registry.EntityId statement
 		}
 		return commitDestination(emitter, target);
 	}
-	if (path == "pointers.store" && operands.length >= 2) {
+	if ((path == "pointers.store" || path == "pointers.store_volatile") && operands.length >= 2) {
 		if (!loadOperand(emitter, operands[0], scratchA) || !loadOperand(emitter, operands[1], scratchB)) return false;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, operands[1]);
 		immutable width = declared is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type).width;
@@ -2062,6 +2064,94 @@ private bool emitPointerArithmeticOrField(ref Emitter emitter, ecrs.registry.Ent
 			&& commitDestination(emitter, target);
 	}
 	return emitFieldOp(emitter, statement, path, target);
+}
+
+private mizu.opcode.Instruction atomicPointerInstruction(const(char)[] operation, ulong width) {
+	if (operation == "load") return width <= 8 ? &mizu.instructions.atomic.atomicLoad8Pointer : width <= 16 ? &mizu.instructions.atomic.atomicLoad16Pointer : width <= 32 ? &mizu.instructions.atomic.atomicLoad32Pointer : &mizu.instructions.atomic.atomicLoadPointer;
+	if (operation == "store") return width <= 8 ? &mizu.instructions.atomic.atomicStore8Pointer : width <= 16 ? &mizu.instructions.atomic.atomicStore16Pointer : width <= 32 ? &mizu.instructions.atomic.atomicStore32Pointer : &mizu.instructions.atomic.atomicStorePointer;
+	if (operation == "exchange") return width <= 8 ? &mizu.instructions.atomic.atomicExchange8Pointer : width <= 16 ? &mizu.instructions.atomic.atomicExchange16Pointer : width <= 32 ? &mizu.instructions.atomic.atomicExchange32Pointer : &mizu.instructions.atomic.atomicExchangePointer;
+	if (operation == "compare_exchange") return width <= 8 ? &mizu.instructions.atomic.atomicCompareExchange8Pointer : width <= 16 ? &mizu.instructions.atomic.atomicCompareExchange16Pointer : width <= 32 ? &mizu.instructions.atomic.atomicCompareExchange32Pointer : &mizu.instructions.atomic.atomicCompareExchangePointer;
+	if (operation == "fetch_add") return width <= 8 ? &mizu.instructions.atomic.atomicFetchAdd8Pointer : width <= 16 ? &mizu.instructions.atomic.atomicFetchAdd16Pointer : width <= 32 ? &mizu.instructions.atomic.atomicFetchAdd32Pointer : &mizu.instructions.atomic.atomicFetchAddPointer;
+	if (operation == "fetch_subtract") return width <= 8 ? &mizu.instructions.atomic.atomicFetchSubtract8Pointer : width <= 16 ? &mizu.instructions.atomic.atomicFetchSubtract16Pointer : width <= 32 ? &mizu.instructions.atomic.atomicFetchSubtract32Pointer : &mizu.instructions.atomic.atomicFetchSubtractPointer;
+	if (operation == "fetch_and") return width <= 8 ? &mizu.instructions.atomic.atomicFetchAnd8Pointer : width <= 16 ? &mizu.instructions.atomic.atomicFetchAnd16Pointer : width <= 32 ? &mizu.instructions.atomic.atomicFetchAnd32Pointer : &mizu.instructions.atomic.atomicFetchAndPointer;
+	if (operation == "fetch_or") return width <= 8 ? &mizu.instructions.atomic.atomicFetchOr8Pointer : width <= 16 ? &mizu.instructions.atomic.atomicFetchOr16Pointer : width <= 32 ? &mizu.instructions.atomic.atomicFetchOr32Pointer : &mizu.instructions.atomic.atomicFetchOrPointer;
+	if (operation == "fetch_xor") return width <= 8 ? &mizu.instructions.atomic.atomicFetchXor8Pointer : width <= 16 ? &mizu.instructions.atomic.atomicFetchXor16Pointer : width <= 32 ? &mizu.instructions.atomic.atomicFetchXor32Pointer : &mizu.instructions.atomic.atomicFetchXorPointer;
+	return null;
+}
+
+private bool emitAtomicCas(ref Emitter emitter, ecrs.registry.EntityId statement, const(ecrs.registry.EntityId)[] operands, Destination target) {
+	if (operands.length < 3) return failCompile(emitter, statement, "Mizu: malformed atomic compare_exchange", "pass pointer, expected pointer, and desired value");
+	auto store = emitter.evaluation.store;
+	const valType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, operands[2]);
+	immutable width = valType is null ? 64 : doir.core.regalloc.numberOf(*emitter.evaluation, valType.type).width;
+	immutable casOp = atomicPointerInstruction("compare_exchange", width);
+	if (!loadOperand(emitter, operands[1], scratchB)) return false;
+	if (!emit(emitter, mizu.opcode.Opcode(pointerLoadInstruction(width), scratchC, scratchB))) return false;
+	if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.setElementWidth, 0, mizu.opcode.VectorElementWidth.bits64))) return false;
+	if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.insertLane, vScratchA, scratchC, mizu.opcode.Registers.zero))) return false;
+	if (!loadOperand(emitter, operands[0], scratchA) || !loadOperand(emitter, operands[2], scratchB)) return false;
+	if (!emit(emitter, mizu.opcode.Opcode(casOp, scratchC, scratchA, scratchB))) return false;
+	if (!loadOperand(emitter, operands[1], scratchA)) return false;
+	if (!emit(emitter, mizu.opcode.Opcode(pointerStoreInstruction(width), mizu.opcode.Registers.zero, scratchC, scratchA))) return false;
+	if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.extractLane, scratchB, vScratchA, mizu.opcode.Registers.zero))) return false;
+	return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.setIfEqual, target.register, scratchC, scratchB))
+		&& commitDestination(emitter, target);
+}
+
+private bool emitAtomicCas128(ref Emitter emitter, ecrs.registry.EntityId statement, const(ecrs.registry.EntityId)[] operands, Destination target) {
+	if (operands.length < 4) return failCompile(emitter, statement, "Mizu: malformed atomic compare_exchange_128", "pass pointer, expected pointer, desired_lo, and desired_hi");
+	if (!loadOperand(emitter, operands[1], scratchB)) return false;
+	if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.pointerLoad, vScratchA, scratchB))) return false;
+	if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.bitwiseOr, vScratchC, vScratchA, vScratchA))) return false;
+	if (!loadOperand(emitter, operands[2], scratchA)) return false;
+	if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.setElementWidth, 0, mizu.opcode.VectorElementWidth.bits64))) return false;
+	if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.insertLane, vScratchB, scratchA, mizu.opcode.Registers.zero))) return false;
+	if (!loadOperand(emitter, operands[3], scratchA)) return false;
+	if (!emitLoadConst(emitter, scratchC, 1)) return false;
+	if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.insertLane, vScratchB, scratchA, scratchC))) return false;
+	if (!loadOperand(emitter, operands[0], scratchA)) return false;
+	if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.atomic.atomicCompareExchange128Pointer, vScratchA, scratchA, vScratchB))) return false;
+	if (!loadOperand(emitter, operands[1], scratchB)) return false;
+	if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.pointerStore, mizu.opcode.Registers.zero, vScratchA, scratchB))) return false;
+	if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.setIfEqual, vScratchA, vScratchA, vScratchC))) return false;
+	if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.laneBitmask, scratchA, vScratchA))) return false;
+	if (!emitLoadConst(emitter, scratchB, 0xFFFF)) return false;
+	return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.setIfEqual, target.register, scratchA, scratchB))
+		&& commitDestination(emitter, target);
+}
+
+private bool emitNormalizeNumber(ref Emitter emitter, mizu.opcode.Register reg, doir.core.primitives.Number number) {
+	if (number.width == 0 || number.width >= 64) return true;
+	immutable shift = 64 - number.width;
+	immutable rightOp = number.signed ? &mizu.instructions.core.shiftRightArithmetic : &mizu.instructions.core.shiftRightLogical;
+	return emitLoadConst(emitter, scratchC, shift)
+		&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.shiftLeft, reg, reg, scratchC))
+		&& emit(emitter, mizu.opcode.Opcode(rightOp, reg, reg, scratchC));
+}
+
+private bool emitAtomicOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] operation) {
+	immutable target = destinationOf(emitter, statement);
+	auto store = emitter.evaluation.store;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
+	const operands = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	if (operation == "fence") return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.atomic.atomicFence));
+	if (operation == "compare_exchange_strong" || operation == "compare_exchange_weak") return emitAtomicCas(emitter, statement, operands, target);
+	if (operation == "compare_exchange_128") return emitAtomicCas128(emitter, statement, operands, target);
+	if (operation == "load" && operands.length >= 1) {
+		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
+		immutable info = declared is null ? doir.core.primitives.Number(64, false, false) : doir.core.regalloc.numberOf(*emitter.evaluation, declared.type);
+		if (!loadOperand(emitter, operands[0], scratchA)) return false;
+		if (!emit(emitter, mizu.opcode.Opcode(atomicPointerInstruction("load", info.width), target.register, scratchA))) return false;
+		return emitNormalizeNumber(emitter, target.register, info) && commitDestination(emitter, target);
+	}
+	if (operands.length < 2) return failCompile(emitter, statement, "Mizu: malformed atomic operation", "pass pointer and value");
+	const valType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, operands[1]);
+	immutable info = valType is null ? doir.core.primitives.Number(64, false, false) : doir.core.regalloc.numberOf(*emitter.evaluation, valType.type);
+	immutable instr = atomicPointerInstruction(operation, info.width);
+	if (instr is null) return failCompile(emitter, statement, "Mizu: unsupported atomic operation", "use a std.atomics primitive");
+	if (!loadOperand(emitter, operands[0], scratchA) || !loadOperand(emitter, operands[1], scratchB)) return false;
+	if (!emit(emitter, mizu.opcode.Opcode(instr, target.register, scratchA, scratchB))) return false;
+	return emitNormalizeNumber(emitter, target.register, info) && commitDestination(emitter, target);
 }
 
 private VectorMemoryDispatch tryEmitVectorFieldOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path, const(ecrs.registry.EntityId)[] operands, ulong bitOffset, Destination target) {
@@ -2939,8 +3029,10 @@ version(unittest) {
 	private enum testBuiltin = "type : type = {}\nblock : type = {}\nvoid : type = {}\ndeduced_type : type = {}\npack : type = {}\nalias : type = {}\nnamespace : type = {}\n_ : type = {}\n"
 		~ "compiler : namespace = {\n"
 		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tbfloat_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
-		~ "\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n"
+		~ "\t%8 : pointer_sized = 8\n\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n"
 		~ "\tentity : type = comptime_base_type(%64, %64)\n"
+		~ "\tatomic_ordering : type = comptime_base_type(%8, %8)\n"
+		~ "\tatomic_orderings : namespace = {\n\t\trelaxed : atomic_ordering = 0\n\t\tacquire : atomic_ordering = 1\n\t\trelease : atomic_ordering = 2\n\t\tacquire_release : atomic_ordering = 3\n\t\tsequentially_consistent : atomic_ordering = 4\n\t}\n"
 		~ "\tpointer : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n"
 		~ "\tassembler : namespace = {\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t}\n}\n";
 
@@ -2961,7 +3053,29 @@ version(unittest) {
 		~ "\t}\n"
 		~ "\tfloat : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t}\n"
 		~ "\tstack : namespace = {\n\t\tallocate : (T: type) -> _\n\t}\n"
-		~ "\tpointers : namespace = {\n\t\tload : (T: deduced type, p: T) -> _\n\t\tstore : (T: deduced type, Tv: deduced type, p: T, v: Tv) -> Tv\n\t}\n"
+		~ "\tpointers : namespace = {\n"
+		~ "\t\tload : (T: deduced type, p: T) -> _\n\t\tstore : (T: deduced type, Tv: deduced type, p: T, v: Tv) -> Tv\n"
+		~ "\t\tload_volatile : (T: deduced type, p: T) -> _\n\t\tstore_volatile : (T: deduced type, Tv: deduced type, p: T, v: Tv) -> Tv\n"
+		~ "\t}\n"
+		~ "\tatomics : namespace = {\n"
+		~ "\t\tordering : alias = compiler.atomic_ordering\n"
+		~ "\t\trelaxed : alias = compiler.atomic_orderings.relaxed\n"
+		~ "\t\tacquire : alias = compiler.atomic_orderings.acquire\n"
+		~ "\t\trelease : alias = compiler.atomic_orderings.release\n"
+		~ "\t\tacquire_release : alias = compiler.atomic_orderings.acquire_release\n"
+		~ "\t\tsequentially_consistent : alias = compiler.atomic_orderings.sequentially_consistent\n"
+		~ "\t\tfence : (order: ordering) -> void\n"
+		~ "\t\tload : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, order: ordering) -> Tvalue\n"
+		~ "\t\tstore : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, order: ordering) -> Tvalue\n"
+		~ "\t\texchange : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, order: ordering) -> Tvalue\n"
+		~ "\t\tcompare_exchange_strong : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, expected: Tptr, desired: Tvalue, s: ordering, f: ordering) -> u1\n"
+		~ "\t\tcompare_exchange_128 : (Tptr: deduced type, Tword: deduced type, pointer: Tptr, expected: Tptr, dlo: Tword, dhi: Tword, s: ordering, f: ordering) -> u1\n"
+		~ "\t\tfetch_add : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, order: ordering) -> Tvalue\n"
+		~ "\t\tfetch_subtract : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, order: ordering) -> Tvalue\n"
+		~ "\t\tfetch_and : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, order: ordering) -> Tvalue\n"
+		~ "\t\tfetch_or : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, order: ordering) -> Tvalue\n"
+		~ "\t\tfetch_xor : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, order: ordering) -> Tvalue\n"
+		~ "\t}\n"
 		~ "\tos : namespace = {\n"
 		~ "\t\tmemory : namespace = {\n\t\t\tpage_size : () -> pointer_sized\n\t\t}\n"
 		~ "\t\tprocess : namespace = {\n\t\t\texit : (code: u8) -> void\n\t\t}\n"
@@ -3249,4 +3363,67 @@ version(unittest) {
 	} else {
 		assert(doir.core.jit.addressOf(jit, "call_hosts") is null, "Mizu addressOf returns null without libffi (WASI)");
 	}
+}
+
+@system unittest { // MEM-Volatile & MEM-Atomic in baked-in Mizu JIT (8/64-bit atomics, 128-bit CAS, and EffectKind tagging)
+	Fixture fixture;
+	openFixture(fixture,
+		"u8_ptr : type = compiler.pointer(std.u8)\n"
+		~ "u64_ptr : type = compiler.pointer(std.u64)\n"
+		~ "probe_atomics : (p64: u64_ptr, p8: u8_ptr, p128: u64_ptr, exp128: u64_ptr) -> std.u64 = {\n"
+		~ "\tc10 : std.u64 = 10\n\tc5 : std.u64 = 5\n\tc3 : std.u64 = 3\n\tc9 : std.u8 = 9\n\tc4 : std.u8 = 4\n"
+		~ "\tr10 : std.u64 = std.comptime_to_runtime(c10)\n\tr5 : std.u64 = std.comptime_to_runtime(c5)\n\tr3 : std.u64 = std.comptime_to_runtime(c3)\n"
+		~ "\tr9 : std.u8 = std.comptime_to_runtime(c9)\n\tr4 : std.u8 = std.comptime_to_runtime(c4)\n"
+		~ "\t_ : std.u64 = std.pointers.store_volatile(p64, r10)\n"
+		~ "\tv0 : std.u64 = std.pointers.load_volatile(p64)\n"
+		~ "\t_ : void = std.atomics.fence(std.atomics.sequentially_consistent)\n"
+		~ "\t_ : std.u64 = std.atomics.fetch_add(p64, r5, std.atomics.acquire_release)\n"
+		~ "\t_ : std.u64 = std.atomics.fetch_subtract(p64, r3, std.atomics.relaxed)\n"
+		~ "\t_ : std.u8 = std.atomics.store(p8, r9, std.atomics.release)\n"
+		~ "\t_ : std.u8 = std.atomics.fetch_add(p8, r4, std.atomics.acquire_release)\n"
+		~ "\tswapped : std.u1 = std.atomics.compare_exchange_128(p128, exp128, r10, r5, std.atomics.sequentially_consistent, std.atomics.acquire)\n"
+		~ "\tv1 : std.u64 = std.atomics.load(p64, std.atomics.acquire)\n"
+		~ "\tret : std.u64 = std.integer.add(v0, v1)\n"
+		~ "\t_ : _ = std.return(ret)\n"
+		~ "}\n");
+	scope(exit) closeFixture(fixture);
+
+	// Verify EffectKind.volatileIo and EffectKind.atomic on lowered IR statements.
+	immutable probeFn = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program).related[2];
+	doir.core.lowering.LoweredFunction lowered;
+	scope(exit) doir.core.lowering.free(fixture.store, lowered);
+	assert(doir.core.lowering.lowerFunction(fixture.evaluation, probeFn, null, lowered) == doir.core.lowering.Lowered.done, "lowers probe_atomics");
+	assert(doir.core.lowering.threadEffectOrder(fixture.evaluation, lowered), "threads effect edges");
+	size_t volatileCount = 0;
+	size_t atomicCount = 0;
+	foreach (stmt; fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, lowered.root).related)) {
+		if (const edge = ecrs.context.findComponent!(doir.core.components.lowering.EffectEdge)(fixture.store, stmt)) {
+			if (edge.kind == doir.core.components.lowering.EffectKind.volatileIo) ++volatileCount;
+			if (edge.kind == doir.core.components.lowering.EffectKind.atomic) ++atomicCount;
+		}
+	}
+	assert(volatileCount == 2, "records EffectKind.volatileIo on volatile load and store");
+	assert(atomicCount == 7, "records EffectKind.atomic on all atomic ops");
+
+	auto jit = doir.core.jit.create(fixture.evaluation);
+	scope(exit) doir.core.jit.free(jit);
+	ulong cell64;
+	cell64 = 0;
+	ubyte cell8;
+	cell8 = 0;
+	align(16) ulong[2] pair;
+	pair[0] = 100;
+	pair[1] = 200;
+	align(16) ulong[2] expected;
+	expected[0] = 100;
+	expected[1] = 200;
+	ulong[4] callArgs = [cast(ulong) cast(size_t) &cell64, cast(ulong) cast(size_t) &cell8, cast(ulong) cast(size_t) pair.ptr, cast(ulong) cast(size_t) expected.ptr];
+	ulong answer;
+	answer = 0;
+	assert(doir.core.jit.call(jit, "probe_atomics", callArgs[], answer), "executes volatile and atomic ops in Mizu JIT");
+	assert(answer == 22, "v0(10) + v1(10 + 5 - 3 = 12) == 22");
+	assert(cell64 == 12, "64-bit atomic counter equals 12");
+	assert(cell8 == 13, "8-bit atomic counter equals 13");
+	assert(pair[0] == 10, "128-bit CAS updated low word to 10");
+	assert(pair[1] == 5, "128-bit CAS updated high word to 5");
 }

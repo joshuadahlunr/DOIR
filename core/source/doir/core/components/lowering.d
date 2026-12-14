@@ -82,11 +82,13 @@ struct LoweredFrom {
 	RegionRole role = RegionRole.statement; /// Structural role of this entity within its source region.
 }
 
-/// Classification of side effects on a lowered IR statement (`T-Order`, `C-Order`, `ir-design.md` §2).
+/// Classification of side effects on a lowered IR statement (`T-Order`, `C-Order`, `MEM-Volatile`, `MEM-Atomic`, `ir-design.md` §2).
 enum EffectKind : ubyte {
 	pure_, /// Pure value computation with no observable side effect.
 	memoryRead, /// Pointer or stack memory read.
 	memoryWrite, /// Pointer or stack memory mutation.
+	volatileIo, /// Volatile MMIO or signal-boundary load/store (`MEM-Volatile`).
+	atomic, /// Lock-free atomic memory operation or fence (`MEM-Atomic`).
 	osEffect, /// Operating-system call, assertion, or program halt.
 	call, /// Direct intra-target or external function call.
 	bridgeBarrier, /// Cross-target `T-Bridge` call acting as an ordering barrier across targets (`T-Order`).

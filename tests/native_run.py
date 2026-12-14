@@ -191,6 +191,7 @@ def main():
 		("imports.doir", lambda: check_linux_elf("imports.doir", "imports ok\n", 190, ("write", "exit"))),
 		("defer.doir", lambda: check_linux_elf("defer.doir", "defer ok\n", 0, ("write", "exit"))),
 		("optimize.doir", lambda: check_linux_elf("optimize.doir", "optimize ok\n", 0, ("write", "exit"))),
+		("atomics.doir", lambda: check_linux_elf("atomics.doir", "atomics ok\n", 0, ("write", "exit"), required_opcodes=("cmpxchg16b", "mfence"), required_cpu_flags=("cx16",))),
 		("simd.doir", lambda: check_linux_elf("simd.doir", "simd ok\n", 42, ("write", "exit"), forbidden_opcodes=("pshufb", "pmulld", "pcmpeqq", "vfmadd213ps", "vfmadd213pd", "vcvtph2ps", "vcvtps2ph"))),
 		("simd_features.doir", lambda: check_linux_elf("simd_features.doir", "simd features ok\n", 42, ("write", "exit"), required_opcodes=("pshufb", "pmulld", "pcmpeqq", "vfmadd213ps", "vfmadd213pd", "vcvtph2ps", "vcvtps2ph"), required_cpu_flags=("ssse3", "sse4_1", "fma", "f16c"))),
 		("freestanding_elf.doir", check_freestanding_elf),

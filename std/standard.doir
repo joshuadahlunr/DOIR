@@ -2017,6 +2017,9 @@ std : namespace = {
 
 		export load : load_t
 		export store : store_t
+		// Volatile memory accesses carrying `EffectKind.volatile_io` on `EffectEdge` (`MEM-Volatile`).
+		export load_volatile : load_t
+		export store_volatile : store_t
 		export offset : offset_t
 		export element_pointer : element_pointer_t // Emulated over `integer.multiply`, `pointers.offset` and `reinterpret_bits` (rule I-Extern).
 		export difference : difference_t // Emulated over `integer.subtract` and `reinterpret_bits` (rule I-Extern).
@@ -2077,6 +2080,45 @@ std : namespace = {
 		allocate_read_only_t : type = (T: deduced type, value: T) -> _
 		_ : type = types.always_comptime(allocate_read_only_t)
 		export allocate_read_only : allocate_read_only_t
+	}
+
+	// Lock-free atomic memory operations parameterized by C11 memory orderings (`MEM-Atomic`).
+	atomics : namespace = {
+		export ordering : alias = compiler.atomic_ordering
+		export relaxed : alias = compiler.atomic_orderings.relaxed
+		export acquire : alias = compiler.atomic_orderings.acquire
+		export release : alias = compiler.atomic_orderings.release
+		export acquire_release : alias = compiler.atomic_orderings.acquire_release
+		export sequentially_consistent : alias = compiler.atomic_orderings.sequentially_consistent
+
+		fence_t : type = (order: ordering) -> void
+		load_t : type = (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, order: ordering) -> Tvalue
+		store_t : type = (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, order: ordering) -> Tvalue
+		exchange_t : type = (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, order: ordering) -> Tvalue
+		compare_exchange_t : type = (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, expected: Tptr, desired: Tvalue, success_order: ordering, failure_order: ordering) -> u1
+		compare_exchange_128_t : type = (Tptr: deduced type, Tword: deduced type, pointer: Tptr, expected: Tptr, desired_lo: Tword, desired_hi: Tword, success_order: ordering, failure_order: ordering) -> u1
+		fetch_op_t : type = (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, order: ordering) -> Tvalue
+
+		_ : type = types.never_comptime(fence_t)
+		_ : type = types.never_comptime(load_t)
+		_ : type = types.never_comptime(store_t)
+		_ : type = types.never_comptime(exchange_t)
+		_ : type = types.never_comptime(compare_exchange_t)
+		_ : type = types.never_comptime(compare_exchange_128_t)
+		_ : type = types.never_comptime(fetch_op_t)
+
+		export fence : fence_t
+		export load : load_t
+		export store : store_t
+		export exchange : exchange_t
+		export compare_exchange_strong : compare_exchange_t
+		export compare_exchange_weak : compare_exchange_t
+		export compare_exchange_128 : compare_exchange_128_t
+		export fetch_add : fetch_op_t
+		export fetch_subtract : fetch_op_t
+		export fetch_and : fetch_op_t
+		export fetch_or : fetch_op_t
+		export fetch_xor : fetch_op_t
 	}
 
 	jump_relative_t : type = (instructions_to_jump: pointer_sized) -> byte_pointer

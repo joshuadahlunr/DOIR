@@ -159,7 +159,7 @@ struct LoweredFunction {
 /// ---
 bool isIntrinsicPrimitive(const(char)[] path) {
 	if (path.length == 0) return false;
-	if (fp.string.startsWith(path, "integer.") || fp.string.startsWith(path, "float.") || fp.string.startsWith(path, "would_overflow.") || fp.string.startsWith(path, "vector."))
+	if (fp.string.startsWith(path, "integer.") || fp.string.startsWith(path, "float.") || fp.string.startsWith(path, "would_overflow.") || fp.string.startsWith(path, "vector.") || fp.string.startsWith(path, "atomics."))
 		return true;
 	if (fp.string.startsWith(path, "pointers.") || fp.string.startsWith(path, "stack."))
 		return path != "pointers.read_only";
@@ -459,6 +459,10 @@ private doir.core.components.lowering.EffectKind classifyStatementEffect(ref doi
 		return doir.core.components.lowering.EffectKind.call;
 	if (fp.string.startsWith(path, "os.") || path == "diagnostics.assert" || path == "halt")
 		return doir.core.components.lowering.EffectKind.osEffect;
+	if (path == "pointers.load_volatile" || path == "pointers.store_volatile")
+		return doir.core.components.lowering.EffectKind.volatileIo;
+	if (fp.string.startsWith(path, "atomics."))
+		return doir.core.components.lowering.EffectKind.atomic;
 	if (path == "pointers.store" || path == "pointers.store_field" || path == "stack.store" || path == "stack.push" || path == "stack.pop")
 		return doir.core.components.lowering.EffectKind.memoryWrite;
 	if (path == "pointers.load" || path == "pointers.load_field" || path == "stack.load")
@@ -1815,9 +1819,13 @@ private Lowered lowerPinRegister(ref State state, ecrs.registry.EntityId line, e
 private Lowered emitFlatPrimitive(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(Binding)[] given) {
 	immutable allowComptime = state.mode == LowerMode.comptime || path == "stack.allocate" || path == "stack.allocate_array" || path == "copy" || path == "pointers.load_field" || path == "pointers.store_field" || path == "types.field_pointer" || path == "pointers.null";
 	if (!allowComptime)
-		foreach (ref bound; given)
+		foreach (ref bound; given) {
+			if (bound.type != ecrs.registry.invalidEntity
+				&& (doir.core.types.flagsAt(*state.evaluation, bound.type, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0)
+				continue;
 			if (bound.kind == BindingKind.comptime && bound.value.kind != doir.core.components.semantics.ComptimeKind.entity && bound.value.kind != doir.core.components.semantics.ComptimeKind.none)
 				return failLowering(*state.evaluation, line, "WF-ToRuntime: a constant is an operand of runtime code here, without `std.comptime_to_runtime`", "name the constant and convert it with `std.comptime_to_runtime` first");
+		}
 	return emitFlatCall(state, line, callee, given);
 }
 

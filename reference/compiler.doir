@@ -54,6 +54,14 @@ compiler : namespace = {
 	invalid_entity : entity
 	label : type = comptime_base_type(%64, %64)
 	atomic_ordering : type = comptime_base_type(%8, %8)
+	// C11 memory orderings for `std.atomics` (`MEM-Atomic`).
+	atomic_orderings : namespace = {
+		relaxed : atomic_ordering = 0
+		acquire : atomic_ordering = 1
+		release : atomic_ordering = 2
+		acquire_release : atomic_ordering = 3
+		sequentially_consistent : atomic_ordering = 4
+	}
 
 	// Level-0 entity handle conversion, comptime aggregate field projection, and cross-width comptime string retyping (`RF-Entity`, `AT-Core`, `MEM-Escape`).
 	entity_of_t : type = (T: deduced type, binding: T) -> entity	// Comptime

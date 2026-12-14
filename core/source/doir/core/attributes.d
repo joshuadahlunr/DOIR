@@ -304,6 +304,8 @@ package(doir.core) extern(C) doir.core.host.HookResult compilerHandleEqualHook(v
 	bool equal = false;
 	if (left.kind == doir.core.components.semantics.ComptimeKind.entity && right.kind == doir.core.components.semantics.ComptimeKind.entity)
 		equal = left.entity == right.entity;
+	else if (left.kind == doir.core.components.semantics.ComptimeKind.integer && right.kind == doir.core.components.semantics.ComptimeKind.integer)
+		equal = left.bits == right.bits;
 	else if (left.kind == right.kind)
 		equal = left.entity == right.entity && left.bits == right.bits;
 	*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], equal ? 1UL : 0UL, doir.core.components.semantics.ComptimeKind.integer);
@@ -1099,6 +1101,17 @@ private doir.core.components.semantics.Comptime comptimeFromLiteral(doir.core.co
 	}
 }
 
+private ulong effectKindCode(doir.core.components.lowering.EffectKind kind) {
+	alias Kind = doir.core.components.lowering.EffectKind;
+	final switch (kind) {
+		case Kind.pure_, Kind.memoryRead, Kind.memoryWrite: return 0;
+		case Kind.volatileIo: return 1;
+		case Kind.atomic: return 2;
+		case Kind.osEffect, Kind.call: return 3;
+		case Kind.bridgeBarrier: return 4;
+	}
+}
+
 private ulong comptimeKindCode(doir.core.components.semantics.ComptimeKind kind) {
 	alias Kind = doir.core.components.semantics.ComptimeKind;
 	final switch (kind) {
@@ -1124,7 +1137,7 @@ private doir.core.host.HookResult projectCoreLoweringField(ref const ecrs.contex
 		const edge = ecrs.context.findComponent!(doir.core.components.lowering.EffectEdge)(store, target);
 		if (edge is null) return doir.core.host.HookResult.pending;
 		if (fieldName == "previous") outValue = doir.core.components.semantics.Comptime([edge.previous], 0, doir.core.components.semantics.ComptimeKind.entity);
-		else if (fieldName == "kind") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) edge.kind, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "kind") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], effectKindCode(edge.kind), doir.core.components.semantics.ComptimeKind.integer);
 		else return doir.core.host.HookResult.pending;
 		return doir.core.host.HookResult.done;
 	}
