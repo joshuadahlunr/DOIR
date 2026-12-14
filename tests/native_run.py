@@ -512,6 +512,7 @@ def main():
 		("optimize.doir", lambda: check_linux_elf("optimize.doir", "optimize ok\n", 0, ("write", "exit"))),
 		("atomics.doir", lambda: check_linux_elf("atomics.doir", "atomics ok\n", 0, ("write", "exit"), required_opcodes=("cmpxchg16b", "mfence"), required_cpu_flags=("cx16",))),
 		("tls.doir", lambda: check_linux_elf("tls.doir", "tls ok\n", 0, ("write", "exit", "pthread_create", "pthread_join"), expect_tls=True)),
+		("align.doir", lambda: check_linux_elf("align.doir", "align ok\n", 0, ("write", "exit"), expect_tls=True)),
 		("fp_tail.doir", lambda: check_linux_elf("fp_tail.doir", "fp_tail ok\n", 0, ("write", "exit"))),
 		("sysv_abi.doir", check_sysv_abi),
 		("multipath_lib.doir", lambda: check_linux_elf("multipath_lib.doir", "multipath ok\n", 0, ("write", "exit", "dlopen", "dlsym"))),

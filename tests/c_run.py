@@ -237,6 +237,7 @@ def main():
 		("fp_tail.doir", lambda: check_c_program(cc, "fp_tail.doir", "fp_tail ok\n", 0)),
 		("atomics.doir", lambda: check_c_program(cc, "atomics.doir", "atomics ok\n", 0)),
 		("tls.doir", lambda: check_c_program(cc, "tls.doir", "tls ok\n", 0)),
+		("align.doir", lambda: check_c_program(cc, "align.doir", "align ok\n", 0)),
 		("multipath_lib.doir", lambda: check_c_program(cc, "multipath_lib.doir", "multipath ok\n", 0, extra_link=("-ldl",))),
 		("sysv_abi.doir", lambda: check_sysv_abi_c(cc)),
 		("simd.doir", lambda: check_c_program(cc, "simd.doir", "simd ok\n", 42, extra_args=("--comptime-timeout", "60"))),

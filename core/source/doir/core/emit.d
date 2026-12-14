@@ -403,6 +403,7 @@ doir.core.host.HookResult foldAssembler(ref EmitCore state, ref doir.core.evalua
 	if (path == "assembler.placed_label") return numberResult(evaluation, call, active.currentLabelNumber, result);
 	if (path == "assembler.label_number") return foldLabelNumber(*active, evaluation, call, given, result);
 	if (path == "assembler.frame_size") return numberResult(evaluation, call, active.allocation.stackFrameBytes, result);
+	if (path == "assembler.frame_alignment") return numberResult(evaluation, call, active.allocation.stackFrameAlignment, result);
 	if (path == "assembler.callee_saved_count") return numberResult(evaluation, call, active.calleeSavedCount, result);
 	if (path == "assembler.callee_saved_at") return foldCalleeSavedAt(*active, evaluation, call, given, result);
 	if (path == "assembler.stack_offset") return foldStackOffset(*active, evaluation, call, result);
@@ -850,9 +851,15 @@ private doir.core.lowering.Lowered emitFunctionBody(ref ActiveFunction active, r
 	}
 	if (needsPrologue) {
 		immutable exportedEntry = active.standalone !is null && active.standalone.isExportedEntry;
-		immutable prologue = exportedEntry
-			? findTargetHook(evaluation, active.key.target, "export_entry")
-			: findTargetHook(evaluation, active.key.target, "prologue");
+		ecrs.registry.EntityId prologue = ecrs.registry.invalidEntity;
+		if (exportedEntry) {
+			prologue = findTargetHook(evaluation, active.key.target, "export_entry");
+		} else {
+			if (active.allocation.stackFrameAlignment > 8)
+				prologue = findTargetHook(evaluation, active.key.target, "prologue_aligned");
+			if (prologue == ecrs.registry.invalidEntity)
+				prologue = findTargetHook(evaluation, active.key.target, "prologue");
+		}
 		if (prologue == ecrs.registry.invalidEntity)
 			return failEmit(evaluation, active.key.routine,
 				exportedEntry ? "T-Bridge: target has no `compiler_impl.export_entry`, so this cross-target entry cannot be emitted" : "T-Sig: the host target has no `compiler_impl.prologue`, so this function cannot be emitted",
@@ -1351,6 +1358,26 @@ private doir.core.lowering.Lowered tryEmitComptimeToRuntimeConstant(ref ActiveFu
 	return doir.core.lowering.Lowered.done;
 }
 
+private ecrs.registry.EntityId resolvePrimitiveBody(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee, const(char)[] path, bool useComptimeBody, const(ecrs.registry.EntityId)[] operands, ref const(ecrs.registry.EntityId)[] callOperands) {
+	ecrs.registry.EntityId bodyEntity = useComptimeBody ? findTargetComptime(evaluation, active.key.target, path) : ecrs.registry.invalidEntity;
+	if (bodyEntity == ecrs.registry.invalidEntity)
+		bodyEntity = path.length != 0 ? findTargetStd(evaluation, active.key.target, path) : callee;
+	// Backends need not define `std.stack.allocate_aligned`; `stack_offset()` already provides the aligned slot offset.
+	if (!useComptimeBody && active.allocation.stackFrameAlignment > 8 && (path == "stack.allocate" || path == "stack.allocate_aligned") && operands.length >= 1) {
+		immutable alignedAlloc = findTargetHook(evaluation, active.key.target, "stack_allocate_aligned");
+		if (alignedAlloc != ecrs.registry.invalidEntity) {
+			callOperands = operands[0 .. 1];
+			return alignedAlloc;
+		}
+	}
+	if (bodyEntity == ecrs.registry.invalidEntity && path == "stack.allocate_aligned" && operands.length >= 1) {
+		if (useComptimeBody) bodyEntity = findTargetComptime(evaluation, active.key.target, "stack.allocate");
+		if (bodyEntity == ecrs.registry.invalidEntity) bodyEntity = findTargetStd(evaluation, active.key.target, "stack.allocate");
+		callOperands = operands[0 .. 1];
+	}
+	return bodyEntity;
+}
+
 private doir.core.lowering.Lowered emitPrimitiveStatement(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ecrs.registry.EntityId callee, const(char)[] path, const(ecrs.registry.EntityId)[] operands) {
 	immutable comptimeMode = active.standalone !is null && active.standalone.comptimeMode;
 	immutable hasCtMem = active.standalone !is null && active.standalone.hasComptimeMemory;
@@ -1367,29 +1394,26 @@ private doir.core.lowering.Lowered emitPrimitiveStatement(ref ActiveFunction act
 		immutable aggStatus = tryEmitSysVAggregatePrimitive(active, evaluation, statement, path, operands, handledAgg);
 		if (handledAgg) return aggStatus;
 	}
-	ecrs.registry.EntityId bodyEntity = ecrs.registry.invalidEntity;
 	immutable useComptimeBody = path.length != 0 && (
 		(comptimeMode && (hasCtMem || (!fp.string.startsWith(path, "stack.") && !fp.string.startsWith(path, "pointers."))))
 		|| (checkedArith && isCheckedArithPath(path))
 	);
-	if (useComptimeBody)
-		bodyEntity = findTargetComptime(evaluation, active.key.target, path);
-	if (bodyEntity == ecrs.registry.invalidEntity)
-		bodyEntity = path.length != 0 ? findTargetStd(evaluation, active.key.target, path) : callee;
+	const(ecrs.registry.EntityId)[] callOperands = operands;
+	immutable bodyEntity = resolvePrimitiveBody(active, evaluation, callee, path, useComptimeBody, operands, callOperands);
 	if (bodyEntity != ecrs.registry.invalidEntity && !doir.core.evaluation.ensureBodyHydrated(evaluation, bodyEntity))
 		return doir.core.lowering.Lowered.failed;
 	if (bodyEntity == ecrs.registry.invalidEntity || !ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, bodyEntity)) {
 		doir.core.evaluation.pending(evaluation, sourceSite(evaluation, statement), "the host target gives this callee no body to lower it with yet");
 		return doir.core.lowering.Lowered.pending;
 	}
-	if (operands.length > maxMachineArguments)
+	if (callOperands.length > maxMachineArguments)
 		return failEmit(evaluation, statement, "L-Lower: primitive call exceeds maximum argument count", "pass at most thirty-two arguments");
 
 	doir.core.components.semantics.Comptime[maxMachineArguments] given;
 	size_t givenCount = 0;
-	if (checkedArith && path == "would_overflow.truncate" && operands.length == 1)
+	if (checkedArith && path == "would_overflow.truncate" && callOperands.length == 1)
 		given[givenCount++] = doir.core.components.semantics.Comptime([entityType(evaluation, statement)], 0, doir.core.components.semantics.ComptimeKind.entity);
-	foreach (operand; operands) {
+	foreach (operand; callOperands) {
 		const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, operand);
 		if (constant !is null) {
 			given[givenCount++] = *constant;
@@ -1589,7 +1613,12 @@ private doir.core.lowering.Lowered emitSysVThreeWordHook(ref ActiveFunction acti
 }
 
 private doir.core.lowering.Lowered emitSysVFourWordHook(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, string hookName, ulong first, ulong second, ulong third, ulong fourth) {
-	immutable hook = findTargetHook(evaluation, active.key.target, hookName);
+	ecrs.registry.EntityId hook = ecrs.registry.invalidEntity;
+	if (active.allocation.stackFrameAlignment > 8) {
+		if (hookName == "load_frame_eightbyte") hook = findTargetHook(evaluation, active.key.target, "load_frame_eightbyte_aligned");
+		else if (hookName == "store_frame_eightbyte") hook = findTargetHook(evaluation, active.key.target, "store_frame_eightbyte_aligned");
+	}
+	if (hook == ecrs.registry.invalidEntity) hook = findTargetHook(evaluation, active.key.target, hookName);
 	if (hook == ecrs.registry.invalidEntity)
 		return failEmit(evaluation, site, "T-Sig: System V AMD64 target lacks required aggregate ABI hook", "update `abis/abi.x86_64.sysv.doir`");
 	doir.core.components.semantics.Comptime[4] hookArgs = [
@@ -1967,7 +1996,12 @@ private doir.core.lowering.Lowered finalizeStatementDestination(ref ActiveFuncti
 }
 
 private doir.core.lowering.Lowered emitSpillOp(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, string hookName, ecrs.registry.EntityId type, uint reg, uint offset) {
-	immutable hook = findTargetHook(evaluation, active.key.target, hookName);
+	ecrs.registry.EntityId hook = ecrs.registry.invalidEntity;
+	if (active.allocation.stackFrameAlignment > 8) {
+		if (hookName == "load_spill") hook = findTargetHook(evaluation, active.key.target, "load_spill_aligned");
+		else if (hookName == "store_spill") hook = findTargetHook(evaluation, active.key.target, "store_spill_aligned");
+	}
+	if (hook == ecrs.registry.invalidEntity) hook = findTargetHook(evaluation, active.key.target, hookName);
 	if (hook == ecrs.registry.invalidEntity)
 		return failEmit(evaluation, site, "REG-Phys: spilled value or stack argument needs target `compiler_impl` spill hook", "implement `load_spill`, `store_spill`, and `load_stack_argument` on the target machine");
 	immutable resolvedType = type == ecrs.registry.invalidEntity ? doir.core.resolution.builtinNamed(evaluation, "void") : type;

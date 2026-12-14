@@ -1375,7 +1375,8 @@ private bool isEmitterBuiltin(const(char)[] builtin) {
 		|| builtin == "position" || builtin == "patch" || builtin == "relocate" || builtin == "indicate_return"
 		|| builtin == "assembler.register_for" || builtin == "assembler.return_register"
 		|| builtin == "assembler.placed_label" || builtin == "assembler.label_number"
-		|| builtin == "assembler.frame_size" || builtin == "assembler.callee_saved_count"
+		|| builtin == "assembler.frame_size" || builtin == "assembler.frame_alignment"
+		|| builtin == "assembler.callee_saved_count"
 		|| builtin == "assembler.callee_saved_at" || builtin == "assembler.stack_offset";
 }
 
@@ -1629,6 +1630,9 @@ private Lowered lowerTargetCall(ref State state, ecrs.registry.EntityId line, ec
 			return emitDirectUserCall(state, line, bound.definition, given, yield);
 		case ExternLookup.notFound: break;
 	}
+	// Backends need not define `std.stack.allocate_aligned` separately when they provide `std.stack.allocate`.
+	if (path == "stack.allocate_aligned" && findTargetStd(*evaluation, state.targetHost, "stack.allocate") != ecrs.registry.invalidEntity)
+		return emitFlatPrimitive(state, line, callee, path, given);
 	if (evaluation.externalHook !is null && evaluation.externalHook(evaluation.externalContext, callee))
 		return emitFlatCall(state, line, callee, given);
 	doir.core.evaluation.pending(*evaluation, line, path.length != 0
@@ -1963,7 +1967,14 @@ private Lowered lowerPinRegister(ref State state, ecrs.registry.EntityId line, e
 }
 
 private Lowered emitFlatPrimitive(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(Binding)[] given) {
-	immutable allowComptime = state.mode == LowerMode.comptime || path == "stack.allocate" || path == "stack.allocate_array" || path == "copy" || path == "pointers.load_field" || path == "pointers.store_field" || path == "types.field_pointer" || path == "pointers.null";
+	if (path == "stack.allocate_aligned") {
+		if (given.length < 2 || given[1].kind != BindingKind.comptime || given[1].value.kind != doir.core.components.semantics.ComptimeKind.integer)
+			return failLowering(*state.evaluation, line, "MEM-Stack: `std.stack.allocate_aligned` requires a comptime integer alignment in bytes", "pass a power-of-two byte alignment such as 16, 32, or 64");
+		immutable reqAlign = given[1].value.bits;
+		if (reqAlign == 0 || (reqAlign & (reqAlign - 1)) != 0 || reqAlign > uint.max)
+			return failLowering(*state.evaluation, line, "MEM-Stack: stack allocation alignment must be a positive power of two", "pass a power-of-two byte alignment such as 16, 32, or 64");
+	}
+	immutable allowComptime = state.mode == LowerMode.comptime || path == "stack.allocate" || path == "stack.allocate_aligned" || path == "stack.allocate_array" || path == "copy" || path == "pointers.load_field" || path == "pointers.store_field" || path == "types.field_pointer" || path == "pointers.null";
 	Binding[maxArguments] materialized;
 	foreach (i, ref bound; given) {
 		materialized[i] = bound;

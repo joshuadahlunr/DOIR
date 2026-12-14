@@ -402,6 +402,15 @@ bool freezeEntity(ref doir.query.QueryEngine engine, ecrs.registry.EntityId enti
 		}
 		if (!writeFrozen(engine, entity, targets)) return false;
 	}
+	if (ecrs.context.hasComponent!(doir.core.components.effects.AlignmentLog)(*engine.store, entity)) {
+		ulong alignBits = 0;
+		if (!doir.engine.logs.fold!(doir.core.components.effects.AlignmentLog, ulong)(engine, entity, doir.core.positions.end, (ref const ulong bits) {
+			if (bits > alignBits) alignBits = bits;
+		}))
+			return false;
+		auto frozenAlign = doir.core.components.effects.FrozenAlignment(alignBits);
+		if (!writeFrozen(engine, entity, frozenAlign)) return false;
+	}
 	return true;
 }
 

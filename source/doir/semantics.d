@@ -966,7 +966,8 @@ private void evictDeclaration(ref doir.query.QueryEngine engine, ecrs.registry.E
 			if (item.entity == entity) continue;
 			if (!ecrs.context.hasComponent!(doir.core.components.effects.FlagsLog)(*engine.store, item.entity)
 				&& !ecrs.context.hasComponent!(doir.core.components.effects.OverloadsLog)(*engine.store, item.entity)
-				&& !ecrs.context.hasComponent!(doir.core.components.effects.OnLog)(*engine.store, item.entity))
+				&& !ecrs.context.hasComponent!(doir.core.components.effects.OnLog)(*engine.store, item.entity)
+				&& !ecrs.context.hasComponent!(doir.core.components.effects.AlignmentLog)(*engine.store, item.entity))
 				continue;
 			cast(void) fp.dynarray.pushBack(targets, item.entity); // best effort on refusal; outputs still strip below
 		}

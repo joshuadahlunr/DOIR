@@ -158,6 +158,17 @@ std : namespace = {
 			_ : _ = std.return(out)
 		}
 
+		// Sets an explicit minimum alignment in bits on type `in` (`S-Field`, `M-Freeze`); `alignment_bits` must be a power of two at least 8 and at least `align_bits(in)`.
+		set_alignment_bits_t : type = (in: type, alignment_bits: pointer_sized) -> type
+		_ : type = compiler.always_comptime(set_alignment_bits_t)
+		_ : type = compiler.always_inline(set_alignment_bits_t)
+		export set_alignment_bits : set_alignment_bits_t = {
+			entity : meta.entity = meta.entity_of(in)
+			out_entity : meta.entity = meta.types.set_alignment_bits(entity, alignment_bits)
+			out : type = meta.from_entity(out_entity)
+			_ : _ = std.return(out)
+		}
+
 		size_bits_t : type = (in: type) -> pointer_sized
 		_ : type = compiler.always_comptime(size_bits_t)
 		_ : type = compiler.always_inline(size_bits_t)
@@ -587,6 +598,11 @@ std : namespace = {
 			}
 
 			export distinct_copy : type_builder_t
+
+			// Sets an explicit minimum alignment in bits on type entity `target` (`S-Field`, `M-Freeze`).
+			set_alignment_bits_t : type = (target: entity, alignment_bits: pointer_sized) -> entity
+			_ : type = compiler.always_comptime(set_alignment_bits_t)
+			export set_alignment_bits : set_alignment_bits_t
 
 			size_bits_t : type = (target: entity) -> pointer_sized
 			_ : type = compiler.always_comptime(size_bits_t)
@@ -2049,6 +2065,8 @@ std : namespace = {
 		pop_t : type = (amount: pointer_sized) -> byte_pointer
 		// `TF-Name` cannot write `pointer(T)` in a return position, so the caller names the pointer type it expects and `D-Return` solves it from that.
 		allocate_t : type = (T: type) -> _
+		// Allocates one `T` on the stack with explicit minimum power-of-two byte alignment `alignment_bytes` (`MEM-Stack`).
+		allocate_aligned_t : type = (T: type, alignment_bytes: pointer_sized) -> _
 		// The current top of the stack; `load` and `store` take byte offsets from it (rule MEM-Stack).
 		top_t : type = () -> byte_pointer
 		// A stack address does not exist until the frame is live, so none of these fold at an emitted call site; an interpreted frame has a comptime stack (rules MEM-Stack, MEM-Comptime).
@@ -2057,6 +2075,7 @@ std : namespace = {
 		_ : type = types.never_comptime(push_t)
 		_ : type = types.never_comptime(pop_t)
 		_ : type = types.never_comptime(allocate_t)
+		_ : type = types.never_comptime(allocate_aligned_t)
 		_ : type = types.never_comptime(top_t)
 
 		export load : stack_load_t
@@ -2064,6 +2083,8 @@ std : namespace = {
 		export push : push_t
 		export pop : pop_t
 		export allocate : allocate_t
+		// Allocates one `T` in the active frame aligned to at least `alignment_bytes` bytes (`MEM-Stack`).
+		export allocate_aligned : allocate_aligned_t
 		export top : top_t
 	}
 
@@ -2076,6 +2097,11 @@ std : namespace = {
 		_ : type = types.always_comptime(allocate_t)
 		export allocate : allocate_t
 
+		// Allocates a zero-initialized static slot for `T` aligned to at least `alignment_bytes` bytes (`MEM-Static`).
+		allocate_aligned_t : type = (T: type, alignment_bytes: pointer_sized) -> _
+		_ : type = types.always_comptime(allocate_aligned_t)
+		export allocate_aligned : allocate_aligned_t
+
 		// Allocates read-only static storage in `object.read_only` (`MEM-Static`, `MEM-String`): for a comptime value of type `T`, returns `pointer(T)`; for a comptime string literal (`c_string`), copies its UTF-8 bytes and zero terminator and returns a static `c_string`.
 		allocate_read_only_t : type = (T: deduced type, value: T) -> _
 		_ : type = types.always_comptime(allocate_read_only_t)
@@ -2083,6 +2109,9 @@ std : namespace = {
 
 		// Allocates per-thread storage in `object.thread_local_data` / `object.thread_local_zero` (`MEM-TLS`); each OS or Mizu thread receives an independent copy of `T`.
 		export allocate_thread_local : allocate_t
+
+		// Allocates per-thread storage for `T` aligned to at least `alignment_bytes` bytes (`MEM-TLS`).
+		export allocate_thread_local_aligned : allocate_aligned_t
 	}
 
 	// Lock-free atomic memory operations parameterized by C11 memory orderings (`MEM-Atomic`).

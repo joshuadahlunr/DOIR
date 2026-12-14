@@ -207,6 +207,7 @@ struct PlacedSection {
 	ulong address; /// Assigned virtual or load address.
 	ulong flags; /// Its `SectionFlags`.
 	ulong alignment; /// Its alignment in bytes, a power of two.
+	ulong contentAlignment = 1; /// Highest alignment in bytes required by placed static slots.
 	ulong reserved; /// Placed byte size for a zero-filled section.
 	fp.dynarray.DynamicArray!ubyte bytes; /// Placed and internally relocated bytes; owned, empty when zero-filled.
 }
@@ -294,6 +295,7 @@ struct PlacedObject {
 		foreach (ref sec; fp.dynarray.slice(self.sections)) {
 			hash = fp.algorithms.combine(hash, sec.section);
 			hash = fp.algorithms.combine(hash, sec.address);
+			hash = fp.algorithms.combine(hash, sec.contentAlignment);
 			hash = fp.algorithms.combine(hash, sec.reserved);
 			hash = fp.algorithms.combine(hash, fp.algorithms.hashBytes(fp.dynarray.slice(sec.bytes)));
 		}
@@ -671,6 +673,7 @@ bool placedEqual(ref const PlacedObject first, ref const PlacedObject second) {
 	foreach (i; 0 .. leftSec.length) {
 		if (leftSec[i].section != rightSec[i].section || leftSec[i].address != rightSec[i].address
 			|| leftSec[i].flags != rightSec[i].flags || leftSec[i].alignment != rightSec[i].alignment
+			|| leftSec[i].contentAlignment != rightSec[i].contentAlignment
 			|| leftSec[i].reserved != rightSec[i].reserved
 			|| fp.dynarray.slice(leftSec[i].bytes) != fp.dynarray.slice(rightSec[i].bytes))
 			return false;
@@ -1160,7 +1163,7 @@ doir.core.host.HookResult foldWith(ref doir.core.evaluation.Evaluation evaluatio
 		case Builtin.pointerAt: return pointerAt(state);
 		case Builtin.relocate: return relocate(state);
 		case Builtin.setAddress: return setAddress(state);
-		case Builtin.sectionsCount, Builtin.sectionsAt, Builtin.sectionsName, Builtin.sectionsFlags, Builtin.sectionsAddress, Builtin.sectionsSize, Builtin.sectionsByteAt:
+		case Builtin.sectionsCount, Builtin.sectionsAt, Builtin.sectionsName, Builtin.sectionsFlags, Builtin.sectionsAddress, Builtin.sectionsSize, Builtin.sectionsContentAlignment, Builtin.sectionsByteAt:
 			return foldSectionQuery(state, builtin);
 		case Builtin.symbolsCount, Builtin.symbolsAt, Builtin.symbolsName, Builtin.symbolsSection, Builtin.symbolsOffset, Builtin.symbolsSize, Builtin.symbolsIsImported, Builtin.symbolsIsExported, Builtin.symbolsLibraryPath, Builtin.symbolsLibraryPathCount, Builtin.symbolsLibraryPathAt, Builtin.symbolsEntry, Builtin.symbolsLoweredBody, Builtin.symbolsCallTarget:
 			return foldSymbolQuery(state, builtin);
@@ -1294,6 +1297,7 @@ private enum Builtin : ubyte {
 	sectionsFlags,
 	sectionsAddress,
 	sectionsSize,
+	sectionsContentAlignment,
 	sectionsByteAt,
 	symbolsCount,
 	symbolsAt,
@@ -1328,7 +1332,7 @@ private enum Builtin : ubyte {
 private static immutable string[Builtin.max + 1] builtinNames = [
 	"", "sections.make", "emit", "emit_bytes", "emit_bits", "reserve", "position", "patch", "emit_artifact",
 	"assembler.bit_order", "sections.copy", "sections.pointer_at", "relocate", "sections.set_address",
-	"sections.count", "sections.at", "sections.name", "sections.flags", "sections.address", "sections.size", "sections.byte_at",
+	"sections.count", "sections.at", "sections.name", "sections.flags", "sections.address", "sections.size", "sections.content_alignment", "sections.byte_at",
 	"symbols.count", "symbols.at", "symbols.name", "symbols.section", "symbols.offset", "symbols.size", "symbols.is_imported", "symbols.is_exported", "symbols.library_path", "symbols.library_path_count", "symbols.library_path_at", "symbols.entry", "symbols.lowered_body", "symbols.call_target",
 	"build.output_kind", "build.output_path",
 	"relocations.count", "relocations.section", "relocations.offset", "relocations.kind", "relocations.addend", "relocations.target",
@@ -1339,7 +1343,7 @@ private static immutable string[Builtin.max + 1] builtinNames = [
 private static immutable size_t[Builtin.max + 1] arities = [
 	0, 3, 2, 2, 3, 2, 1, 3, 2,
 	1, 2, 2, 5, 2,
-	0, 1, 1, 1, 1, 1, 2,
+	0, 1, 1, 1, 1, 1, 1, 2,
 	0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 0, 1, 1,
 	0, 0,
 	0, 1, 1, 1, 1, 1,
@@ -1756,6 +1760,7 @@ private doir.core.host.HookResult foldSectionQuery(ref Fold fold, Builtin builti
 			return reject(fold, "O-Format: this section was not present when `place_sections` ran", "pass a placed object section handle");
 		const created = &fold.emission.sections[cast(size_t) handle.get];
 		if (builtin == Builtin.sectionsSize) return done(fold, size(*created));
+		if (builtin == Builtin.sectionsContentAlignment) return done(fold, 1);
 		const offset = integerAt(fold, 1);
 		if (offset.isNull || offset.get >= size(*created))
 			return reject(fold, "O-Format: `compiler.sections.byte_at` offset out of bounds", "pass an offset below `compiler.sections.size(s)`");
@@ -1765,6 +1770,7 @@ private doir.core.host.HookResult foldSectionQuery(ref Fold fold, Builtin builti
 	const placedSec = &placed.sections[cast(size_t) handle.get];
 	if (builtin == Builtin.sectionsAddress) return done(fold, placedSec.address);
 	if (builtin == Builtin.sectionsSize) return done(fold, placedSize(*placedSec));
+	if (builtin == Builtin.sectionsContentAlignment) return done(fold, placedSec.contentAlignment == 0 ? 1 : placedSec.contentAlignment);
 	const offset = integerAt(fold, 1);
 	if (offset.isNull || offset.get >= placedSize(*placedSec))
 		return reject(fold, "O-Format: `compiler.sections.byte_at` offset out of bounds", "pass an offset below `compiler.sections.size(s)`");
@@ -1994,6 +2000,8 @@ private bool placeStaticSlots(ref doir.core.evaluation.Evaluation evaluation, re
 		if (secIdx == fp.pointer.notFound || secIdx >= fp.dynarray.size(output.sections)) continue;
 		auto placedSec = &output.sections[secIdx];
 		immutable alignVal = slot.alignBytes == 0 ? 1 : slot.alignBytes;
+		if (alignVal > placedSec.contentAlignment) placedSec.contentAlignment = alignVal;
+		if (alignVal > placedSec.alignment) placedSec.alignment = alignVal;
 		if (!alignPlacedSection(*placedSec, alignVal)) {
 			evaluation.refused = true;
 			return false;
@@ -2240,8 +2248,13 @@ private long computeTlsOffset(ref const RelocationContext context, ref const Pla
 	immutable ulong symTlsOffset = symAddr - tlsBaseAddr;
 	if (!context.tlsNegativeOffset)
 		return cast(long) symTlsOffset;
+	ulong tlsAlign = 16;
+	if (hasTdata && output.sections[context.tlsDataSection].contentAlignment > tlsAlign)
+		tlsAlign = output.sections[context.tlsDataSection].contentAlignment;
+	if (hasTbss && output.sections[context.tlsZeroSection].contentAlignment > tlsAlign)
+		tlsAlign = output.sections[context.tlsZeroSection].contentAlignment;
 	immutable ulong rawTlsSize = tlsEndAddr - tlsBaseAddr;
-	immutable ulong alignedTlsSize = fp.algorithms.alignUp(rawTlsSize, 16);
+	immutable ulong alignedTlsSize = fp.algorithms.alignUp(rawTlsSize, tlsAlign);
 	return cast(long) symTlsOffset - cast(long) alignedTlsSize;
 }
 

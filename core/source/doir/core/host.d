@@ -201,12 +201,27 @@ private extern(C) HookResult distinctCopy(void* host, ecrs.registry.EntityId sit
 		&& doir.core.evaluation.wrote!(doir.core.components.semantics.MadeFor)(*evaluation, copy);
 	if (auto pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, typeEntity))
 		made = made && ecrs.context.setComponent!(doir.core.components.types.PointerInformation)(*store, copy, *pointer) && doir.core.evaluation.wrote!(doir.core.components.types.PointerInformation)(*evaluation, copy);
+	immutable explicitAlign = doir.core.types.explicitAlignmentAt(*evaluation, typeEntity, positionOf(*evaluation, site));
+	if (made && explicitAlign > 0 && shape == doir.core.types.Shape.pointer)
+		made = doir.core.modifiers.applyAlignment(*evaluation, site, copy, explicitAlign);
 	immutable flags = doir.core.types.flagsAt(*evaluation, typeEntity, positionOf(*evaluation, site));
 	made = made && (flags == 0 || (ecrs.context.setComponent!(doir.core.components.ast.Flags)(*store, copy, doir.core.components.ast.Flags(flags)) && doir.core.evaluation.wrote!(doir.core.components.ast.Flags)(*evaluation, copy)));
 	if (made) return answer(result, doir.core.components.semantics.Comptime([copy], 0, doir.core.components.semantics.ComptimeKind.entity));
 	if (copy != ecrs.registry.invalidEntity && evaluation.demand.createEntity is null) ecrs.context.removeEntity(*store, copy);
 	evaluation.refused = true;
 	return HookResult.failed;
+}
+
+// meta.types.set_alignment_bits: raises a type's minimum alignment in bits (`S-Field`, `M-Freeze`).
+private extern(C) HookResult setAlignmentBitsHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	auto evaluation = &evaluationOf(host);
+	const given = argumentsOf(arguments, count);
+	if (given.length != 2 || given[0].kind != doir.core.components.semantics.ComptimeKind.entity || given[1].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return HookResult.pending;
+	immutable target = doir.core.types.demandThrough(*evaluation, given[0].entity);
+	if (!doir.core.modifiers.applyAlignment(*evaluation, site, target, given[1].bits))
+		return HookResult.failed;
+	return answer(result, doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.entity));
 }
 
 
@@ -951,7 +966,35 @@ HookResult setSymbolName(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 /// assert(staticAllocate(evaluation, ecrs.context.addEntity(store), ecrs.context.addEntity(store), null, output) == HookResult.failed);
 /// ---
 HookResult staticAllocate(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] given, ref doir.core.components.semantics.Comptime result) {
-	return allocateTypedStaticSlot(evaluation, site, call, given, doir.core.components.types.StaticRole.zero, result);
+	return allocateTypedStaticSlot(evaluation, site, call, given, doir.core.components.types.StaticRole.zero, 1, result);
+}
+
+// wrapper: public API entry for `std.static.allocate_aligned`
+/// Allocates a zero-initialized static storage slot for `T` aligned to at least `alignment_bytes` (`MEM-Static`).
+///
+/// Params:
+///   evaluation = Core evaluation owning the store.
+///   site = Enclosing evaluation site.
+///   call = Call entity owning the static slot.
+///   given = `[T, alignment_bytes]` arguments.
+///   result = Receives `ComptimeKind.staticPointer` targeting the `StaticSlot` entity.
+///
+/// Returns: `HookResult.done` on success, `HookResult.failed` on invalid type/alignment or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.semantics;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// doir.core.components.semantics.Comptime output;
+/// assert(staticAllocateAligned(evaluation, ecrs.context.addEntity(store), ecrs.context.addEntity(store), null, output) == HookResult.failed);
+/// ---
+HookResult staticAllocateAligned(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] given, ref doir.core.components.semantics.Comptime result) {
+	return allocateAlignedStaticSlot(evaluation, site, call, given, doir.core.components.types.StaticRole.zero, result);
 }
 
 // wrapper: public API entry for `std.static.allocate_thread_local`
@@ -979,10 +1022,51 @@ HookResult staticAllocate(ref doir.core.evaluation.Evaluation evaluation, ecrs.r
 /// assert(staticAllocateThreadLocal(evaluation, ecrs.context.addEntity(store), ecrs.context.addEntity(store), null, output) == HookResult.failed);
 /// ---
 HookResult staticAllocateThreadLocal(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] given, ref doir.core.components.semantics.Comptime result) {
-	return allocateTypedStaticSlot(evaluation, site, call, given, doir.core.components.types.StaticRole.threadLocal, result);
+	return allocateTypedStaticSlot(evaluation, site, call, given, doir.core.components.types.StaticRole.threadLocal, 1, result);
 }
 
-private HookResult allocateTypedStaticSlot(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] given, doir.core.components.types.StaticRole role, ref doir.core.components.semantics.Comptime result) {
+// wrapper: public API entry for `std.static.allocate_thread_local_aligned`
+/// Allocates a thread-local storage slot for `T` aligned to at least `alignment_bytes` (`MEM-TLS`).
+///
+/// Params:
+///   evaluation = Core evaluation owning the store.
+///   site = Enclosing evaluation site.
+///   call = Call entity owning the static slot.
+///   given = `[T, alignment_bytes]` arguments.
+///   result = Receives `ComptimeKind.staticPointer` targeting the `StaticSlot` entity.
+///
+/// Returns: `HookResult.done` on success, `HookResult.failed` on invalid type/alignment or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.semantics;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// doir.core.components.semantics.Comptime output;
+/// assert(staticAllocateThreadLocalAligned(evaluation, ecrs.context.addEntity(store), ecrs.context.addEntity(store), null, output) == HookResult.failed);
+/// ---
+HookResult staticAllocateThreadLocalAligned(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] given, ref doir.core.components.semantics.Comptime result) {
+	return allocateAlignedStaticSlot(evaluation, site, call, given, doir.core.components.types.StaticRole.threadLocal, result);
+}
+
+private HookResult allocateAlignedStaticSlot(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] given, doir.core.components.types.StaticRole role, ref doir.core.components.semantics.Comptime result) {
+	if (given.length < 2 || given[1].kind != doir.core.components.semantics.ComptimeKind.integer) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-Static: aligned static allocation requires a comptime integer alignment in bytes", "pass a power-of-two byte alignment such as 16, 32, or 64");
+		return HookResult.failed;
+	}
+	immutable reqAlign = given[1].bits;
+	if (reqAlign == 0 || (reqAlign & (reqAlign - 1)) != 0) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-Static: static allocation alignment must be a positive power of two", "pass a power-of-two byte alignment such as 16, 32, or 64");
+		return HookResult.failed;
+	}
+	return allocateTypedStaticSlot(evaluation, site, call, given[0 .. 1], role, reqAlign, result);
+}
+
+private HookResult allocateTypedStaticSlot(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] given, doir.core.components.types.StaticRole role, ulong minAlignBytes, ref doir.core.components.semantics.Comptime result) {
 	immutable typeEntity = typeArgument(evaluation, site, given, 0);
 	if (typeEntity == ecrs.registry.invalidEntity) return HookResult.failed;
 	if ((doir.core.types.flagsAt(evaluation, typeEntity, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0) {
@@ -994,8 +1078,9 @@ private HookResult allocateTypedStaticSlot(ref doir.core.evaluation.Evaluation e
 	immutable sizeBytes = layout.get.size == 0 ? 1UL : doir.core.types.storage(layout.get) / 8;
 	immutable alignBytes = layout.get.alignment == 0 ? 1UL : doir.core.types.storedAlignment(layout.get) / 8;
 	immutable effectiveSize = sizeBytes == 0 ? 1UL : sizeBytes;
-	immutable effectiveAlign = alignBytes == 0 ? 1UL : alignBytes;
-	immutable existing = findStaticSlotByRole(*evaluation.store, call, typeEntity, role);
+	immutable typeAlign = alignBytes == 0 ? 1UL : alignBytes;
+	immutable effectiveAlign = minAlignBytes > typeAlign ? minAlignBytes : typeAlign;
+	immutable existing = findStaticSlotByRole(*evaluation.store, call, typeEntity, role, effectiveAlign);
 	if (existing != ecrs.registry.invalidEntity) {
 		result = doir.core.components.semantics.Comptime([existing], 0, doir.core.components.semantics.ComptimeKind.staticPointer);
 		return HookResult.done;
@@ -1130,14 +1215,14 @@ private ecrs.registry.EntityId findMatchingLibrary(ref const ecrs.context.Contex
 	return ecrs.registry.invalidEntity;
 }
 
-private ecrs.registry.EntityId findStaticSlotByRole(ref const ecrs.context.Context store, ecrs.registry.EntityId call, ecrs.registry.EntityId typeEntity, doir.core.components.types.StaticRole role) {
+private ecrs.registry.EntityId findStaticSlotByRole(ref const ecrs.context.Context store, ecrs.registry.EntityId call, ecrs.registry.EntityId typeEntity, doir.core.components.types.StaticRole role, ulong alignBytes) {
 	immutable compId = ecrs.registry.componentId!(doir.core.components.types.StaticSlot)();
 	auto storage = compId == fp.pointer.notFound ? null : ecrs.context.getStorage(store, compId);
 	if (storage is null) return ecrs.registry.invalidEntity;
 	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
 		if (owner == ecrs.registry.invalidEntity) continue;
 		const slot = ecrs.context.getComponent!(doir.core.components.types.StaticSlot)(store, owner);
-		if (slot.role == role && slot.site == call && slot.type == typeEntity) return owner;
+		if (slot.role == role && slot.site == call && slot.type == typeEntity && slot.alignBytes == alignBytes) return owner;
 	}
 	return ecrs.registry.invalidEntity;
 }
@@ -1212,6 +1297,11 @@ private extern(C) HookResult staticAllocateHook(void* host, ecrs.registry.Entity
 	return staticAllocate(evaluationOf(host), site, call, argumentsOf(arguments, count), *result);
 }
 
+// wrapper: C-ABI table entry for `static.allocate_aligned`
+private extern(C) HookResult staticAllocateAlignedHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	return staticAllocateAligned(evaluationOf(host), site, call, argumentsOf(arguments, count), *result);
+}
+
 // wrapper: C-ABI table entry for `static.allocate_read_only`
 private extern(C) HookResult staticAllocateReadOnlyHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
 	return staticAllocateReadOnly(evaluationOf(host), site, call, argumentsOf(arguments, count), *result);
@@ -1220,6 +1310,11 @@ private extern(C) HookResult staticAllocateReadOnlyHook(void* host, ecrs.registr
 // wrapper: C-ABI table entry for `static.allocate_thread_local`
 private extern(C) HookResult staticAllocateThreadLocalHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
 	return staticAllocateThreadLocal(evaluationOf(host), site, call, argumentsOf(arguments, count), *result);
+}
+
+// wrapper: C-ABI table entry for `static.allocate_thread_local_aligned`
+private extern(C) HookResult staticAllocateThreadLocalAlignedHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	return staticAllocateThreadLocalAligned(evaluationOf(host), site, call, argumentsOf(arguments, count), *result);
 }
 
 
@@ -1334,6 +1429,7 @@ static immutable Entry[] entries = [
 	Entry("meta.types.pointer", &constructHook!(false, doir.core.components.ast.ReservedUnique.structural)),
 	Entry("meta.types.function_pointer", &constructHook!(false, doir.core.components.ast.ReservedUnique.functionPointer)),
 	Entry("meta.types.distinct_copy", &distinctCopy),
+	Entry("meta.types.set_alignment_bits", &setAlignmentBitsHook),
 	Entry("meta.types.is_same_type", &isSameType), Entry("meta.types.converts_implicitly", &doir.core.host_reflection.convertsImplicitlyHook),
 	Entry("meta.functions.address", &functionAddressHook),
 	Entry("meta.functions.bind_arguments", &bindArgumentsHook!(BindArgumentsMode.metaEntity)),
@@ -1369,13 +1465,16 @@ static immutable Entry[] entries = [
 	Entry("diagnostics.error", &doir.core.host_reflection.diagnosticErrorHook),
 	Entry("is_comptime_evaluation", &doir.core.host_reflection.isComptimeEvaluationHook),
 	Entry("static.allocate", &staticAllocateHook),
+	Entry("static.allocate_aligned", &staticAllocateAlignedHook),
 	Entry("static.allocate_read_only", &staticAllocateReadOnlyHook),
 	Entry("static.allocate_thread_local", &staticAllocateThreadLocalHook),
+	Entry("static.allocate_thread_local_aligned", &staticAllocateThreadLocalAlignedHook),
 	Entry("stack.load", &doir.core.host_memory.stackLoadHook),
 	Entry("stack.store", &doir.core.host_memory.stackStoreHook),
 	Entry("stack.push", &doir.core.host_memory.stackPushHook),
 	Entry("stack.pop", &doir.core.host_memory.stackPopHook),
 	Entry("stack.allocate", &doir.core.host_memory.stackAllocateHook),
+	Entry("stack.allocate_aligned", &doir.core.host_memory.stackAllocateAlignedHook),
 	Entry("stack.top", &doir.core.host_memory.stackTopHook),
 	Entry("os.heap.allocate", &doir.core.host_memory.heapAllocateHook),
 	Entry("os.heap.reallocate", &doir.core.host_memory.heapReallocateHook),

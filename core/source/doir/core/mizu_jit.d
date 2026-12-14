@@ -401,6 +401,67 @@ extern(C) void* doirStackAddress(mizu.opcode.Opcode* programCounter, ulong* regi
 	mixin(mizu.opcode.nextInstruction);
 }
 
+/// Pushes a Mizu stack frame of `immediate` bytes aligned down to `1 << out_` bytes, saving the previous stack pointer at `[stackPointer + immediate]`.
+///
+/// Params:
+///   programCounter = Current opcode pointer.
+///   registers = Mizu register file.
+///   environment = Mizu execution environment.
+///   stackPointer = Current Mizu stack pointer.
+///
+/// Returns: Whatever the halted or trapped VM returns.
+///
+/// Examples:
+/// ---
+/// assert(&doirAlignFramePush !is null);
+/// ---
+extern(C) void* doirAlignFramePush(mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment, ubyte* stackPointer) @trusted {
+	immutable uint total = opcodeImmediate(programCounter);
+	immutable uint shift = programCounter.out_;
+	immutable size_t alignMask = shift >= 64 ? 0 : (size_t(1) << shift) - 1;
+	immutable size_t spAddr = cast(size_t) stackPointer;
+	immutable size_t boundary = cast(size_t) environment.stackBoundary;
+	immutable size_t needed = cast(size_t) total + 8;
+	bool trapped = spAddr < boundary || spAddr - boundary < needed;
+	if (!trapped) {
+		immutable size_t alignedAddr = (spAddr - needed) & ~alignMask;
+		if (alignedAddr < boundary) {
+			trapped = true;
+		} else {
+			stackPointer = cast(ubyte*) alignedAddr;
+			*cast(ulong*)(stackPointer + total) = cast(ulong) spAddr;
+		}
+	}
+	if (trapped)
+		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.stackOverflow, "Stack overflow.");
+	mixin(mizu.opcode.nextOrTrap);
+}
+
+/// Restores the saved Mizu stack pointer stored at `[stackPointer + immediate]` by `doirAlignFramePush`.
+///
+/// Params:
+///   programCounter = Current opcode pointer.
+///   registers = Mizu register file.
+///   environment = Mizu execution environment.
+///   stackPointer = Current Mizu stack pointer.
+///
+/// Returns: Whatever the halted or trapped VM returns.
+///
+/// Examples:
+/// ---
+/// assert(&doirAlignFramePop !is null);
+/// ---
+extern(C) void* doirAlignFramePop(mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment, ubyte* stackPointer) @trusted {
+	immutable uint total = opcodeImmediate(programCounter);
+	ubyte* savedSp = cast(ubyte*) cast(size_t)(*cast(ulong*)(stackPointer + total));
+	immutable bool trapped = savedSp < stackPointer || savedSp > environment.stackBottom;
+	if (trapped)
+		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.stackUnderflow, "Stack underflow.");
+	else
+		stackPointer = savedSp;
+	mixin(mizu.opcode.nextOrTrap);
+}
+
 private pragma(inline, false) const(mizu.opcode.Opcode)* resolveDoirIndirectTarget(MizuRuntime* runtime, uint slot, mizu.opcode.Opcode* programCounter, mizu.opcode.RegistersAndStack* environment) @trusted {
 	if (runtime is null || slot >= fp.dynarray.size(runtime.slots)) {
 		if (runtime !is null) {
@@ -1740,10 +1801,21 @@ private bool emitComptimeMemCall(ref Emitter emitter, MemSpec spec, Destination 
 		&& commitDestination(emitter, target);
 }
 
+private ubyte alignLog2Of(uint alignment) {
+	ubyte shift = 0;
+	while ((1u << shift) < alignment && shift < 31) ++shift;
+	return shift;
+}
+
 private bool emitPrologue(ref Emitter emitter) {
-	if (emitter.totalFrameBytes > 0)
+	if (emitter.allocation.stackFrameAlignment > 8) {
+		immutable shift = alignLog2Of(emitter.allocation.stackFrameAlignment);
+		if (!emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirAlignFramePush, shift), emitter.totalFrameBytes)))
+			return false;
+	} else if (emitter.totalFrameBytes > 0) {
 		if (!emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&mizu.instructions.core.stackPushImmediate), emitter.totalFrameBytes)))
 			return false;
+	}
 	uint cursor = emitter.allocation.stackFrameBytes;
 	if (!emitSpillStore(emitter, mizu.opcode.Registers.ra, cursor)) return false;
 	cursor += 8;
@@ -1807,9 +1879,13 @@ private bool emitFrameRestore(ref Emitter emitter) {
 		if (!emitSpillLoad(emitter, reg, cursor)) return false;
 		cursor += isVectorReg(reg) ? 16 : 8;
 	}
-	if (emitter.totalFrameBytes > 0)
+	if (emitter.allocation.stackFrameAlignment > 8) {
+		if (!emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirAlignFramePop), emitter.totalFrameBytes)))
+			return false;
+	} else if (emitter.totalFrameBytes > 0) {
 		if (!emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&mizu.instructions.core.stackPopImmediate), emitter.totalFrameBytes)))
 			return false;
+	}
 	return true;
 }
 
@@ -2002,7 +2078,7 @@ private VectorMemoryDispatch tryEmitVectorPointerOp(ref Emitter emitter, ecrs.re
 }
 
 private bool emitComptimeStackOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path, Destination target) {
-	if (path == "stack.allocate") {
+	if (path == "stack.allocate" || path == "stack.allocate_aligned") {
 		uint sizeBytes = 8, alignBytes = 8;
 		bool found = false;
 		foreach (ref slot; fp.dynarray.slice(emitter.allocation.stackAllocations))
@@ -2051,7 +2127,7 @@ private bool emitStackOp(ref Emitter emitter, ecrs.registry.EntityId statement, 
 	immutable target = destinationOf(emitter, statement);
 	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null)
 		return emitComptimeStackOp(emitter, statement, path, target);
-	if (path == "stack.allocate") {
+	if (path == "stack.allocate" || path == "stack.allocate_aligned") {
 		immutable offset = doir.core.regalloc.stackOffsetOf(*emitter.allocation, statement);
 		if (offset == uint.max) return failCompile(emitter, statement, "Mizu: missing stack slot for stack.allocate", "run register allocation before Mizu emission");
 		return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirStackAddress, target.register), offset))
@@ -3166,15 +3242,17 @@ version(unittest) {
 		~ "\tassembler : namespace = {\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t}\n}\n";
 
 	private enum testStd = "std : namespace = {\n"
-		~ "\tu1 : alias = machine.u1\n\tu8 : alias = machine.u8\n\tu64 : alias = machine.u64\n\ti64 : alias = machine.i64\n\tf64 : alias = machine.f64\n"
+		~ "\tu1 : alias = machine.u1\n\tu8 : alias = machine.u8\n\tu32 : alias = machine.u32\n\tu64 : alias = machine.u64\n\ti64 : alias = machine.i64\n\tf64 : alias = machine.f64\n"
 		~ "\tpointer_sized : alias = machine.pointer_sized\n\tc_string : type = compiler.pointer(u8)\n"
 		~ "\tnothing : void = void()\n"
 		~ "\tmeta : namespace = {\n"
 		~ "\t\tentity : alias = compiler.entity\n"
 		~ "\t\tentity_of_t : type = (T: deduced type, v: T) -> entity\n\t\t_ : type = compiler.always_comptime(entity_of_t)\n\t\tentity_of : entity_of_t\n"
 		~ "\t\tfrom_entity_t : type = (e: entity) -> _\n\t\t_ : type = compiler.always_comptime(from_entity_t)\n\t\tfrom_entity : from_entity_t\n"
-		~ "\t\ttypes : namespace = {\n\t\t\tfunction_pointer_t : type = (T: entity) -> entity\n\t\t\t_ : type = compiler.always_comptime(function_pointer_t)\n\t\t\tfunction_pointer : function_pointer_t\n\t\t}\n\t}\n"
-		~ "\ttypes : namespace = {\n\t\tfunction_pointer_t : type = (T: type) -> type\n\t\t_ : type = compiler.always_comptime(function_pointer_t)\n\t\tfunction_pointer : function_pointer_t = {\n\t\t\tte : meta.entity = meta.entity_of(T)\n\t\t\te : meta.entity = meta.types.function_pointer(te)\n\t\t\tr : type = meta.from_entity(e)\n\t\t\t_ : _ = std.return(r)\n\t\t}\n\t}\n"
+		~ "\t\ttypes : namespace = {\n\t\t\tfunction_pointer_t : type = (T: entity) -> entity\n\t\t\t_ : type = compiler.always_comptime(function_pointer_t)\n\t\t\tfunction_pointer : function_pointer_t\n"
+		~ "\t\t\tset_alignment_bits_t : type = (T: entity, bits: pointer_sized) -> entity\n\t\t\t_ : type = compiler.always_comptime(set_alignment_bits_t)\n\t\t\tset_alignment_bits : set_alignment_bits_t\n\t\t}\n\t}\n"
+		~ "\ttypes : namespace = {\n\t\tfunction_pointer_t : type = (T: type) -> type\n\t\t_ : type = compiler.always_comptime(function_pointer_t)\n\t\tfunction_pointer : function_pointer_t = {\n\t\t\tte : meta.entity = meta.entity_of(T)\n\t\t\te : meta.entity = meta.types.function_pointer(te)\n\t\t\tr : type = meta.from_entity(e)\n\t\t\t_ : _ = std.return(r)\n\t\t}\n"
+		~ "\t\tset_alignment_bits_t : type = (T: type, bits: pointer_sized) -> type\n\t\t_ : type = compiler.always_comptime(set_alignment_bits_t)\n\t\tset_alignment_bits : set_alignment_bits_t = {\n\t\t\tte : meta.entity = meta.entity_of(T)\n\t\t\te : meta.entity = meta.types.set_alignment_bits(te, bits)\n\t\t\tr : type = meta.from_entity(e)\n\t\t\t_ : _ = std.return(r)\n\t\t}\n\t}\n"
 		~ "\tfunctions : namespace = {\n"
 		~ "\t\taddress_t : type = (T: deduced type, f: T) -> _\n\t\t_ : type = compiler.always_comptime(address_t)\n\t\taddress : address_t\n"
 		~ "\t\tbind_arguments_t : type = (T: deduced type, f: T, args: pack) -> _\n\t\t_ : type = compiler.always_comptime(bind_arguments_t)\n\t\tbind_arguments : bind_arguments_t\n"
@@ -3183,6 +3261,7 @@ version(unittest) {
 		~ "\tplace_label : () -> meta.entity\n\tjump_to : (l: meta.entity) -> void\n\tjump_to_if : (c: u1, l: meta.entity) -> void\n"
 		~ "\tif : (T: deduced type, c: u1, t: block, e: block) -> T\n\twhile : (c: block, b: block) -> void\n"
 		~ "\tlogical_not : (a: u1) -> u1\n\tcopy : (T: type, v: T) -> T\n\tsquare_root : (T: deduced type, v: T) -> T\n\treinterpret_bits : (T: deduced type, v: T) -> _\n"
+		~ "\tbitwise_and : (T: deduced type, a: T, b: T) -> T\n\tbitwise_or : (T: deduced type, a: T, b: T) -> T\n"
 		~ "\tcomptime_to_runtime_t : type = (T: deduced type, v: T) -> T\n\t_ : type = compiler.never_comptime(comptime_to_runtime_t)\n\tcomptime_to_runtime : comptime_to_runtime_t\n"
 		~ "\tinteger : namespace = {\n"
 		~ "\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t\tsubtract : (T: deduced type, a: T, b: T) -> T\n\t\tmultiply : (T: deduced type, a: T, b: T) -> T\n"
@@ -3190,7 +3269,8 @@ version(unittest) {
 		~ "\t\tis_equal : (T: deduced type, a: T, b: T) -> u1\n\t\tis_less : (T: deduced type, a: T, b: T) -> u1\n\t\tis_less_equal : (T: deduced type, a: T, b: T) -> u1\n"
 		~ "\t}\n"
 		~ "\tfloat : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t}\n"
-		~ "\tstack : namespace = {\n\t\tallocate : (T: type) -> _\n\t}\n"
+		~ "\tstatic : namespace = {\n\t\tallocate_aligned_t : type = (T: type, a: pointer_sized) -> _\n\t\t_ : type = compiler.always_comptime(allocate_aligned_t)\n\t\tallocate_aligned : allocate_aligned_t\n\t}\n"
+		~ "\tstack : namespace = {\n\t\tallocate : (T: type) -> _\n\t\tallocate_aligned : (T: type, a: pointer_sized) -> _\n\t}\n"
 		~ "\tpointers : namespace = {\n"
 		~ "\t\tload : (T: deduced type, p: T) -> _\n\t\tstore : (T: deduced type, Tv: deduced type, p: T, v: Tv) -> Tv\n"
 		~ "\t\tload_volatile : (T: deduced type, p: T) -> _\n\t\tstore_volatile : (T: deduced type, Tv: deduced type, p: T, v: Tv) -> Tv\n"
@@ -3622,4 +3702,47 @@ version(unittest) {
 	assert(doir.core.jit.call(jit, "probe_fp_tail", callArgs[], answer), "executes FP-Bind, FP-Call, and 50k direct+indirect tail calls in Mizu JIT");
 	// 37 + (25000*1 + 25000*2 = 75000) + (25000*3 + 25000*5 = 200000) = 275037
 	assert(answer == 275_037, "FP-Bind + direct/indirect O(1) tail recursion matches expected total");
+}
+
+@system unittest { // Explicit over-alignment on baked-in Mizu JIT aligns stack and static pointers at runtime
+	Fixture fixture;
+	openFixture(fixture,
+		"S64 : type = {\n\ta : std.u8\n\tb : std.u32\n}\n"
+		~ "c512 : std.pointer_sized = 512\n"
+		~ "_ : type = std.types.set_alignment_bits(S64, c512)\n"
+		~ "s64_ptr : type = compiler.pointer(S64)\n"
+		~ "u64_ptr : type = compiler.pointer(std.u64)\n"
+		~ "c128 : std.pointer_sized = 128\n"
+		~ "c256 : std.pointer_sized = 256\n"
+		~ "g_al128 : u64_ptr = std.static.allocate_aligned(std.u64, c128)\n"
+		~ "probe_align : (seed: std.u64) -> std.u64 = {\n"
+		~ "\ts1 : s64_ptr = std.stack.allocate(S64)\n"
+		~ "\ts2 : u64_ptr = std.stack.allocate_aligned(std.u64, c256)\n"
+		~ "\t_ : std.u64 = std.pointers.store(s2, seed)\n"
+		~ "\tv : std.u64 = std.pointers.load(s2)\n"
+		~ "\tg : u64_ptr = std.comptime_to_runtime(g_al128)\n"
+		~ "\ta1 : std.pointer_sized = std.reinterpret_bits(s1)\n"
+		~ "\ta2 : std.pointer_sized = std.reinterpret_bits(s2)\n"
+		~ "\ta3 : std.pointer_sized = std.reinterpret_bits(g)\n"
+		~ "\tk63 : std.pointer_sized = 63\n\tk127 : std.pointer_sized = 127\n\tk255 : std.pointer_sized = 255\n"
+		~ "\tm63 : std.pointer_sized = std.comptime_to_runtime(k63)\n"
+		~ "\tm127 : std.pointer_sized = std.comptime_to_runtime(k127)\n"
+		~ "\tm255 : std.pointer_sized = std.comptime_to_runtime(k255)\n"
+		~ "\tr1 : std.pointer_sized = std.bitwise_and(a1, m63)\n"
+		~ "\tr2 : std.pointer_sized = std.bitwise_and(a2, m255)\n"
+		~ "\tr3 : std.pointer_sized = std.bitwise_and(a3, m127)\n"
+		~ "\tbad0 : std.pointer_sized = std.bitwise_or(r1, r2)\n"
+		~ "\tbad : std.pointer_sized = std.bitwise_or(bad0, r3)\n"
+		~ "\tbad64 : std.u64 = std.reinterpret_bits(bad)\n"
+		~ "\tout : std.u64 = std.integer.add(v, bad64)\n"
+		~ "\t_ : _ = std.return(out)\n"
+		~ "}\n");
+	scope(exit) closeFixture(fixture);
+	auto jit = doir.core.jit.create(fixture.evaluation);
+	scope(exit) doir.core.jit.free(jit);
+	ulong result;
+	result = 0;
+	immutable ulong[1] arguments = [77];
+	assert(doir.core.jit.call(jit, "probe_align", arguments[], result), "executes probe_align on baked-in Mizu JIT");
+	assert(result == 77, "all stack (64B, 256B) and static (128B) pointers are aligned and load/store preserves 77");
 }

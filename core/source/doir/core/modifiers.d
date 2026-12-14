@@ -211,6 +211,74 @@ bool apply(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityI
 	return false;
 }
 
+/// Applies an explicit minimum alignment in bits (`alignmentBits`) from `site` to type `target` (`S-Field`, `M-Alias`, `M-Freeze`).
+/// Requires a non-function type and a power-of-two `alignmentBits >= 8` at least as large as `target`'s natural alignment.
+///
+/// Params:
+///   evaluation = Core evaluation owning the store and positions.
+///   site = Call declaration invoking `set_alignment_bits`.
+///   target = Type entity (or alias) to align.
+///   alignmentBits = Requested minimum alignment in bits.
+///
+/// Returns: True on success, false on diagnostic error or allocation refusal.
+/// Examples:
+/// ---
+/// static import doir.core.components.ast;
+/// static import doir.core.evaluation;
+/// static import doir.core.types;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable targetType = ecrs.context.addEntity(store), site = ecrs.context.addEntity(store);
+/// *ecrs.context.addComponent!(doir.core.components.ast.TypeDefinition)(store, targetType) = doir.core.components.ast.TypeDefinition(32, 32);
+/// assert(applyAlignment(evaluation, site, targetType, 512));
+/// assert(doir.core.types.layoutOf(evaluation, targetType).get.alignment == 512);
+/// ---
+bool applyAlignment(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target, ulong alignmentBits) {
+	auto store = evaluation.store;
+	target = doir.core.types.demandThrough(evaluation, target);
+	immutable shape = doir.core.types.shapeOf(*store, target);
+	if (shape == doir.core.types.Shape.none || shape == doir.core.types.Shape.function_) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "S-Field: `std.types.set_alignment_bits` requires a concrete data type", "pass a struct, union, scalar, pointer, array, or vector type");
+		return false;
+	}
+	if (alignmentBits < 8 || (alignmentBits & (alignmentBits - 1)) != 0) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "S-Field: explicit type alignment must be a power of two of at least 8 bits", "pass a power-of-two bit alignment such as 64, 128, 256, or 512");
+		return false;
+	}
+	immutable ownRoot = rootOf(*store, site), targetRoot = rootOf(*store, target);
+	immutable own = ownRoot == ecrs.registry.invalidEntity ? fp.pointer.notFound : doir.core.evaluation.levelOf(evaluation, ownRoot);
+	immutable targets = targetRoot == ecrs.registry.invalidEntity ? fp.pointer.notFound : doir.core.evaluation.levelOf(evaluation, targetRoot);
+	if (own != fp.pointer.notFound && targets != fp.pointer.notFound && targets > own) {
+		reportFrozen(evaluation, site, target, false);
+		return false;
+	}
+	if (targetRoot != ecrs.registry.invalidEntity && targetRoot != ownRoot && ecrs.context.hasComponent!(doir.core.components.effects.FrozenRoot)(*store, targetRoot)) {
+		reportFrozen(evaluation, site, target, true);
+		return false;
+	}
+	const key = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*store, site);
+	immutable at = key is null ? doir.core.positions.end : key.at;
+	immutable natural = doir.core.types.layoutOf(evaluation, target, at, doir.core.types.AlignmentMode.natural);
+	if (natural.isNull) return false;
+	if (alignmentBits < natural.get.alignment) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "S-Field: explicit alignment cannot be smaller than the type's natural alignment", "pass an alignment at least as large as `std.types.align_bits(T)`, or use `std.types.packed`");
+		return false;
+	}
+	immutable owner = evaluation.logOwner == ecrs.registry.invalidEntity ? site : evaluation.logOwner;
+	auto log = ecrs.context.ensureComponent!(doir.core.components.effects.AlignmentLog)(*store, target);
+	if (log !is null && (evaluation.positions is null ? fp.dynarray.pushBack(log.entries, doir.core.logs.Entry!ulong([owner], at, alignmentBits))
+		: doir.core.logs.insertInOrder(*evaluation.positions, log.entries, doir.core.logs.Entry!ulong([owner], at, alignmentBits)))
+		&& doir.core.evaluation.wroteWith(evaluation, target, ecrs.registry.componentId!(doir.core.components.effects.AlignmentLog)(), &doir.core.logs.removeOwnerEntries!(doir.core.components.effects.AlignmentLog), &doir.core.logs.ownerHash!(doir.core.components.effects.AlignmentLog))) {
+		foreach (ref cached; fp.dynarray.slice(evaluation.layouts)) cached.valid = false;
+		return true;
+	}
+	evaluation.refused = true;
+	return false;
+}
+
 /// Applies `std.targets.compile_for` from declaration `site` to what `subject` stands for (`T-Live`, `M-Alias`): appends `target` to `subject`'s positioned `OnLog`, checking `M-Freeze`.
 /// Rejects namespaces and declarations in frozen lower levels or imported files; returns false on error or allocation refusal.
 ///
@@ -524,6 +592,18 @@ bool freeze(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Entity
 			owned = false;
 		}
 	}
+	immutable alignId = ecrs.registry.componentId!(doir.core.components.effects.AlignmentLog)();
+	if (auto storage = alignId == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, alignId)) {
+		foreach (entity; ecrs.storage.slotOwnersOf(*storage)) {
+			if (entity == ecrs.registry.invalidEntity || rootOf(*store, entity) != root) continue;
+			immutable alignBits = doir.core.types.explicitAlignmentAt(evaluation, entity, doir.core.positions.end);
+			if (!ecrs.context.setComponent!(doir.core.components.effects.FrozenAlignment)(*store, entity, doir.core.components.effects.FrozenAlignment(alignBits))
+				|| !doir.core.evaluation.wrote!(doir.core.components.effects.FrozenAlignment)(evaluation, entity)) {
+				evaluation.refused = true;
+				return false;
+			}
+		}
+	}
 	return true;
 }
 
@@ -695,4 +775,43 @@ version(unittest) {
 
 	assert(fp.dynarray.size(fixture.evaluation.diagnostics) == 0, "fp.dynarray.size(f.evaluation.diagnostics) == 0");
 
+}
+
+@system unittest { // applyAlignment enforces M-Lexical, M-Freeze, S-Struct distinction, power-of-two >= natural, and L-Freeze
+	Fixture fixture;
+	setUp(fixture, "u8 : type = {}\nu32 : type = {}\ns1 : type = {\n\ta : u8\n\tb : u32\n}\ns2 : type = {\n\ta : u8\n\tb : u32\n}\nf : type = (x: u8) -> u8\nm1 : type = {}\nm2 : type = {}\n", "lower : type = {}\n");
+	scope(exit) tearDown(fixture);
+	immutable u8 = entry(fixture, fixture.root, 0);
+	immutable u32 = entry(fixture, fixture.root, 1);
+	immutable firstStruct = entry(fixture, fixture.root, 2);
+	immutable secondStruct = entry(fixture, fixture.root, 3);
+	immutable fnType = entry(fixture, fixture.root, 4);
+	immutable firstSite = entry(fixture, fixture.root, 5);
+	immutable secondSite = entry(fixture, fixture.root, 6);
+	ecrs.context.getForWriting!(doir.core.components.ast.TypeDefinition)(fixture.store, u8) = doir.core.components.ast.TypeDefinition(8, 8);
+	ecrs.context.getForWriting!(doir.core.components.ast.TypeDefinition)(fixture.store, u32) = doir.core.components.ast.TypeDefinition(32, 32);
+	ecrs.context.removeComponent!(doir.core.components.ast.Block)(fixture.store, u8);
+	ecrs.context.removeComponent!(doir.core.components.ast.Block)(fixture.store, u32);
+
+	assert(doir.core.types.equivalent(fixture.evaluation, firstStruct, secondStruct), "unaligned structs start structurally equivalent");
+	assert(applyAlignment(fixture.evaluation, secondSite, firstStruct, 512), "raises struct alignment to 512 bits");
+	assert(applyAlignment(fixture.evaluation, firstSite, firstStruct, 256), "earlier position sets 256 bits out of order");
+	// M-Lexical: reading at secondSite sees only 256 bits; reading at end sees max(256, 512) = 512 bits.
+	assert(doir.core.types.layoutOf(fixture.evaluation, firstStruct, keyOf(fixture, firstSite)).get == doir.core.types.Layout(64, 32), "before firstSite sees natural layout");
+	assert(doir.core.types.layoutOf(fixture.evaluation, firstStruct, keyOf(fixture, secondSite)).get == doir.core.types.Layout(256, 256), "at secondSite sees 256-bit alignment");
+	assert(doir.core.types.layoutOf(fixture.evaluation, firstStruct, doir.core.positions.end).get == doir.core.types.Layout(512, 512), "at end sees 512-bit alignment");
+	assert(!doir.core.types.equivalent(fixture.evaluation, firstStruct, secondStruct), "S-Struct distinguishes differently aligned structs");
+
+	// Validation errors: non-power-of-two, < 8, < natural alignment, function type, and frozen lower level.
+	assert(!applyAlignment(fixture.evaluation, secondSite, secondStruct, 24), "rejects non-power-of-two alignment");
+	assert(!applyAlignment(fixture.evaluation, secondSite, secondStruct, 4), "rejects sub-byte alignment");
+	assert(!applyAlignment(fixture.evaluation, secondSite, u32, 16), "rejects alignment below natural alignment");
+	assert(!applyAlignment(fixture.evaluation, secondSite, fnType, 64), "rejects function type");
+	immutable lower = entry(fixture, fixture.evaluation.levels[1], 0);
+	assert(!applyAlignment(fixture.evaluation, secondSite, lower, 64), "rejects frozen lower-level type");
+
+	assert(freeze(fixture.evaluation, fixture.root), "freezes level including AlignmentLog");
+	const frozen = ecrs.context.findComponent!(doir.core.components.effects.FrozenAlignment)(fixture.store, firstStruct);
+	assert(frozen !is null, "FrozenAlignment component exists after freeze");
+	assert(frozen.alignmentBits == 512, "FrozenAlignment records folded alignment");
 }

@@ -527,6 +527,14 @@ private bool isFrozenTarget(ref const doir.core.evaluation.Evaluation evaluation
 private doir.core.positions.Position readPositionFor(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target) {
 	if (evaluation.rewriteRoot != ecrs.registry.invalidEntity || evaluation.readOnlyIr || isFrozenTarget(evaluation, site, target))
 		return doir.core.positions.end;
+	immutable siteRoot = site == ecrs.registry.invalidEntity ? ecrs.registry.invalidEntity : doir.core.modifiers.rootOf(*evaluation.store, site);
+	immutable targetRoot = target == ecrs.registry.invalidEntity ? ecrs.registry.invalidEntity : doir.core.modifiers.rootOf(*evaluation.store, target);
+	if (siteRoot != ecrs.registry.invalidEntity && targetRoot != ecrs.registry.invalidEntity && siteRoot != targetRoot) {
+		immutable siteLevel = doir.core.evaluation.levelOf(evaluation, siteRoot);
+		immutable targetLevel = doir.core.evaluation.levelOf(evaluation, targetRoot);
+		if (siteLevel != fp.pointer.notFound && targetLevel != fp.pointer.notFound && siteLevel != targetLevel)
+			return doir.core.positions.end;
+	}
 	return positionOf(evaluation, site);
 }
 

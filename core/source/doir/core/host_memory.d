@@ -160,19 +160,39 @@ package(doir.core) extern(C) doir.core.host.HookResult heapFreeHook(void* host, 
 
 // --- comptime stack (`std.stack.*`) ------------------------------------------
 
+// wrapper: C-ABI table entry for `stack.allocate`
 /// Package-internal `HostServices` hook `stackAllocateHook`.
 package(doir.core) extern(C) doir.core.host.HookResult stackAllocateHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	return stackAllocateWithMinAlign(host, site, call, argumentsOf(arguments, count), 1, result);
+}
+
+/// Package-internal `HostServices` hook `stackAllocateAlignedHook`.
+package(doir.core) extern(C) doir.core.host.HookResult stackAllocateAlignedHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
 	auto evaluation = &evaluationOf(host);
 	const given = argumentsOf(arguments, count);
+	if (given.length != 2 || given[0].kind != doir.core.components.semantics.ComptimeKind.entity || given[1].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	immutable reqAlign = given[1].bits;
+	if (reqAlign == 0 || (reqAlign & (reqAlign - 1)) != 0) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "MEM-Stack: stack allocation alignment must be a positive power of two", "pass a power-of-two byte alignment such as 16, 32, or 64");
+		return doir.core.host.HookResult.failed;
+	}
+	return stackAllocateWithMinAlign(host, site, call, given[0 .. 1], reqAlign, result);
+}
+
+private doir.core.host.HookResult stackAllocateWithMinAlign(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] given, ulong minAlignBytes, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = &evaluationOf(host);
 	if (given.length != 1 || given[0].kind != doir.core.components.semantics.ComptimeKind.entity) return doir.core.host.HookResult.pending;
 	immutable typeEntity = doir.core.types.demandThrough(*evaluation, given[0].entity);
 	immutable layout = doir.core.types.layoutOf(*evaluation, typeEntity);
 	if (layout.isNull) return doir.core.host.HookResult.failed;
 	immutable rawBytes = layout.get.size == 0 ? 1UL : doir.core.types.storage(layout.get) / 8;
 	immutable rawAlign = layout.get.alignment == 0 ? 1UL : doir.core.types.storedAlignment(layout.get) / 8;
+	immutable typeAlign = rawAlign == 0 ? 1UL : rawAlign;
+	immutable effectiveAlign = minAlignBytes > typeAlign ? minAlignBytes : typeAlign;
 	auto memory = &memoryOf(*evaluation);
 	doir.core.std.memory.resetFault(*memory);
-	ubyte* slot = doir.core.std.memory.stackAllocate(*memory, cast(size_t) (rawBytes == 0 ? 1 : rawBytes), cast(size_t) (rawAlign == 0 ? 1 : rawAlign));
+	ubyte* slot = doir.core.std.memory.stackAllocate(*memory, cast(size_t) (rawBytes == 0 ? 1 : rawBytes), cast(size_t) effectiveAlign);
 	if (slot is null) return reportMemoryFault(*evaluation, site);
 	immutable destType = destinationType(*evaluation, call);
 	return answer(result, doir.core.components.semantics.Comptime([destType], cast(ulong) cast(size_t) slot, doir.core.components.semantics.ComptimeKind.pointer));

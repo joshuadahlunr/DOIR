@@ -60,6 +60,15 @@ elf_writer : namespace = {
 		_ : _ = std.return(chosen)
 	}
 
+	// Returns `max(16, content_alignment(sec))` for ELF data and TLS section alignment (`O-Format`, `MEM-Static`).
+	section_align : (sec: compiler.section) -> compiler.pointer_sized = {
+		%16 : compiler.pointer_sized = 16
+		content : compiler.pointer_sized = compiler.sections.content_alignment(sec)
+		gt : machine.u1 = std.integer.is_greater(content, %16)
+		out : compiler.pointer_sized = pick_word(gt, content, %16)
+		_ : _ = std.return(out)
+	}
+
 	// Emits one byte extracted from `value` shifted right by `shift` bits.
 	emit_shifted_byte : (sec: compiler.section, value: compiler.pointer_sized, shift: compiler.pointer_sized) -> void = {
 		nothing : void = void()
@@ -2807,8 +2816,9 @@ elf_relocatable : namespace = {
 		// Optional data, init/fini section headers.
 		sh_ro : block = {
 			foff : compiler.pointer_sized = std.pointers.load(ro_foff_cell)
+			ro_al : compiler.pointer_sized = elf_writer.section_align(object.read_only)
 			_ : void = elf_writer.emit_shdr_head(file, is_64, nm_rodata, one, two, zero, foff)
-			_ : void = elf_writer.emit_shdr_tail(file, is_64, ro_size, zero, zero, %16, zero)
+			_ : void = elf_writer.emit_shdr_tail(file, is_64, ro_size, zero, zero, ro_al, zero)
 			sc : compiler.pointer_sized = std.pointers.load(sh_cnt_cell)
 			_anf_18 : compiler.pointer_sized = std.integer.add(sc, one)
 			_ : compiler.pointer_sized = std.pointers.store(sh_cnt_cell, _anf_18)
@@ -2817,8 +2827,9 @@ elf_relocatable : namespace = {
 		_ : void = std.if(has_ro, sh_ro, skip_blk)
 		sh_da : block = {
 			foff : compiler.pointer_sized = std.pointers.load(data_foff_cell)
+			da_al : compiler.pointer_sized = elf_writer.section_align(object.data)
 			_ : void = elf_writer.emit_shdr_head(file, is_64, nm_data, one, three, zero, foff)
-			_ : void = elf_writer.emit_shdr_tail(file, is_64, data_size, zero, zero, %16, zero)
+			_ : void = elf_writer.emit_shdr_tail(file, is_64, data_size, zero, zero, da_al, zero)
 			sc : compiler.pointer_sized = std.pointers.load(sh_cnt_cell)
 			_anf_19 : compiler.pointer_sized = std.integer.add(sc, one)
 			_ : compiler.pointer_sized = std.pointers.store(sh_cnt_cell, _anf_19)
@@ -2826,8 +2837,9 @@ elf_relocatable : namespace = {
 		}
 		_ : void = std.if(has_data, sh_da, skip_blk)
 		sh_bs : block = {
+			bs_al : compiler.pointer_sized = elf_writer.section_align(object.zero)
 			_ : void = elf_writer.emit_shdr_head(file, is_64, nm_bss, eight, three, zero, shstr_foff)
-			_ : void = elf_writer.emit_shdr_tail(file, is_64, zero_size, zero, zero, %16, zero)
+			_ : void = elf_writer.emit_shdr_tail(file, is_64, zero_size, zero, zero, bs_al, zero)
 			sc : compiler.pointer_sized = std.pointers.load(sh_cnt_cell)
 			_anf_20 : compiler.pointer_sized = std.integer.add(sc, one)
 			_ : compiler.pointer_sized = std.pointers.store(sh_cnt_cell, _anf_20)
@@ -2836,8 +2848,9 @@ elf_relocatable : namespace = {
 		_ : void = std.if(has_zero, sh_bs, skip_blk)
 		sh_td : block = {
 			foff : compiler.pointer_sized = std.pointers.load(tdata_foff_cell)
+			td_al : compiler.pointer_sized = elf_writer.section_align(object.thread_local_data)
 			_ : void = elf_writer.emit_shdr_head(file, is_64, nm_tdata, one, shf_tls_wa, zero, foff)
-			_ : void = elf_writer.emit_shdr_tail(file, is_64, tdata_size, zero, zero, %16, zero)
+			_ : void = elf_writer.emit_shdr_tail(file, is_64, tdata_size, zero, zero, td_al, zero)
 			sc : compiler.pointer_sized = std.pointers.load(sh_cnt_cell)
 			_anf_21 : compiler.pointer_sized = std.integer.add(sc, one)
 			_ : compiler.pointer_sized = std.pointers.store(sh_cnt_cell, _anf_21)
@@ -2845,8 +2858,9 @@ elf_relocatable : namespace = {
 		}
 		_ : void = std.if(has_tdata, sh_td, skip_blk)
 		sh_tb : block = {
+			tb_al : compiler.pointer_sized = elf_writer.section_align(object.thread_local_zero)
 			_ : void = elf_writer.emit_shdr_head(file, is_64, nm_tbss, eight, shf_tls_wa, zero, shstr_foff)
-			_ : void = elf_writer.emit_shdr_tail(file, is_64, tbss_size, zero, zero, %16, zero)
+			_ : void = elf_writer.emit_shdr_tail(file, is_64, tbss_size, zero, zero, tb_al, zero)
 			sc : compiler.pointer_sized = std.pointers.load(sh_cnt_cell)
 			_anf_22 : compiler.pointer_sized = std.integer.add(sc, one)
 			_ : compiler.pointer_sized = std.pointers.store(sh_cnt_cell, _anf_22)
@@ -3500,7 +3514,11 @@ export compiler_impl : namespace = {
 			}
 			tls_raw_only_tbss : block = { _ : _ = std.block_result(tbss_size) ; }
 			tls_raw_memsz : compiler.pointer_sized = std.if(has_tdata, tls_raw_with_tdata, tls_raw_only_tbss)
-			tls_memsz : compiler.pointer_sized = elf_writer.align_up(tls_raw_memsz, %16)
+			td_seg_al : compiler.pointer_sized = elf_writer.section_align(object.thread_local_data)
+			tb_seg_al : compiler.pointer_sized = elf_writer.section_align(object.thread_local_zero)
+			tb_gt_td : machine.u1 = std.integer.is_greater(tb_seg_al, td_seg_al)
+			tls_align : compiler.pointer_sized = elf_writer.pick_word(tb_gt_td, tb_seg_al, td_seg_al)
+			tls_memsz : compiler.pointer_sized = elf_writer.align_up(tls_raw_memsz, tls_align)
 
 			rw_vaddr : compiler.pointer_sized = elf_writer.pick_word(has_data, data_vaddr, zero_vaddr)
 			rw_memsz_with_data : block = {
@@ -4329,7 +4347,7 @@ export compiler_impl : namespace = {
 			_ : void = std.if(has_dyn_tables, emit_pt_dyn, skip_blk)
 			emit_tls_phdr : block = {
 				tls_file_off : compiler.pointer_sized = elf_writer.pick_word(has_tdata, tls_off, zero)
-				_ : void = elf_writer.emit_phdr(file, is_64, seven, four, tls_file_off, tls_vaddr, tdata_size, tls_memsz, %16)
+				_ : void = elf_writer.emit_phdr(file, is_64, seven, four, tls_file_off, tls_vaddr, tdata_size, tls_memsz, tls_align)
 				_ : _ = std.block_result(nothing)
 			}
 			_ : void = std.if(has_tls, emit_tls_phdr, skip_blk)
@@ -4766,8 +4784,9 @@ export compiler_impl : namespace = {
 			_ : compiler.pointer_sized = std.pointers.store(sh_cnt_c, _anf_162)
 
 			emit_ro_shdr : block = {
+				ro_al : compiler.pointer_sized = elf_writer.section_align(object.read_only)
 				_ : void = elf_writer.emit_shdr_head(file, is_64, nm_rodata, one, two, ro_vaddr, ro_off)
-				_ : void = elf_writer.emit_shdr_tail(file, is_64, ro_size, zero, zero, %16, zero)
+				_ : void = elf_writer.emit_shdr_tail(file, is_64, ro_size, zero, zero, ro_al, zero)
 				_anf_163 : compiler.pointer_sized = std.pointers.load(sh_cnt_c)
 				_anf_164 : compiler.pointer_sized = std.integer.add(_anf_163, one)
 				_ : compiler.pointer_sized = std.pointers.store(sh_cnt_c, _anf_164)
@@ -4775,8 +4794,9 @@ export compiler_impl : namespace = {
 			}
 			_ : void = std.if(has_ro, emit_ro_shdr, skip_blk)
 			emit_data_shdr : block = {
+				da_al : compiler.pointer_sized = elf_writer.section_align(object.data)
 				_ : void = elf_writer.emit_shdr_head(file, is_64, nm_data, one, three, data_vaddr, rw_off)
-				_ : void = elf_writer.emit_shdr_tail(file, is_64, data_size, zero, zero, %16, zero)
+				_ : void = elf_writer.emit_shdr_tail(file, is_64, data_size, zero, zero, da_al, zero)
 				_anf_165 : compiler.pointer_sized = std.pointers.load(sh_cnt_c)
 				_anf_166 : compiler.pointer_sized = std.integer.add(_anf_165, one)
 				_ : compiler.pointer_sized = std.pointers.store(sh_cnt_c, _anf_166)
@@ -4784,9 +4804,10 @@ export compiler_impl : namespace = {
 			}
 			_ : void = std.if(has_data, emit_data_shdr, skip_blk)
 			emit_bss_shdr : block = {
+				bs_al : compiler.pointer_sized = elf_writer.section_align(object.zero)
 				bss_off : compiler.pointer_sized = std.integer.add(rw_off, data_size)
 				_ : void = elf_writer.emit_shdr_head(file, is_64, nm_bss, eight, three, zero_vaddr, bss_off)
-				_ : void = elf_writer.emit_shdr_tail(file, is_64, zero_size, zero, zero, %16, zero)
+				_ : void = elf_writer.emit_shdr_tail(file, is_64, zero_size, zero, zero, bs_al, zero)
 				_anf_167 : compiler.pointer_sized = std.pointers.load(sh_cnt_c)
 				_anf_168 : compiler.pointer_sized = std.integer.add(_anf_167, one)
 				_ : compiler.pointer_sized = std.pointers.store(sh_cnt_c, _anf_168)
@@ -4795,7 +4816,7 @@ export compiler_impl : namespace = {
 			_ : void = std.if(has_zero, emit_bss_shdr, skip_blk)
 			emit_tdata_shdr : block = {
 				_ : void = elf_writer.emit_shdr_head(file, is_64, nm_tdata, one, shf_tls_wa, tdata_vaddr, tls_off)
-				_ : void = elf_writer.emit_shdr_tail(file, is_64, tdata_size, zero, zero, %16, zero)
+				_ : void = elf_writer.emit_shdr_tail(file, is_64, tdata_size, zero, zero, td_seg_al, zero)
 				_anf_169 : compiler.pointer_sized = std.pointers.load(sh_cnt_c)
 				_anf_170 : compiler.pointer_sized = std.integer.add(_anf_169, one)
 				_ : compiler.pointer_sized = std.pointers.store(sh_cnt_c, _anf_170)
@@ -4806,7 +4827,7 @@ export compiler_impl : namespace = {
 				_anf_171 : compiler.pointer_sized = std.integer.add(tls_off, tdata_size)
 				tbss_off : compiler.pointer_sized = elf_writer.pick_word(has_tdata, _anf_171, shstr_off)
 				_ : void = elf_writer.emit_shdr_head(file, is_64, nm_tbss, eight, shf_tls_wa, tbss_vaddr, tbss_off)
-				_ : void = elf_writer.emit_shdr_tail(file, is_64, tbss_size, zero, zero, %16, zero)
+				_ : void = elf_writer.emit_shdr_tail(file, is_64, tbss_size, zero, zero, tb_seg_al, zero)
 				_anf_172 : compiler.pointer_sized = std.pointers.load(sh_cnt_c)
 				_anf_173 : compiler.pointer_sized = std.integer.add(_anf_172, one)
 				_ : compiler.pointer_sized = std.pointers.store(sh_cnt_c, _anf_173)

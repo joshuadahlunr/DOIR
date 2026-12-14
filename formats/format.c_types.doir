@@ -791,55 +791,122 @@ c_types : namespace = {
 					arr_b : block = {
 						elem_t : compiler.entity = get_ptr_pointee(ty)
 						cnt : compiler.pointer_sized = get_ptr_count(ty)
-						// Emit element C type into a private buffer, then build structural key `"A:<elem>:<cnt>"`.
-						kn : compiler.byte_pointer = "c_ak"
-						kbuf : compiler.section = compiler.sections.make(kn, zero, one)
-						_ : void = emit_c_type(kbuf, types_sec, type_strs, type_offs, scratch, elem_t, nd)
-						ee : compiler.pointer_sized = compiler.sections.size(kbuf)
-						ks : compiler.pointer_sized = ee
-						ka : compiler.byte_pointer = "A:"
-						kc : compiler.byte_pointer = ":"
-						_ : compiler.byte = compiler.emit_bytes(kbuf, ka)
-						_ : void = copy_range(kbuf, kbuf, zero, ee)
-						_ : compiler.byte = compiler.emit_bytes(kbuf, kc)
-						_ : void = emit_u64_dec(kbuf, cnt)
-						ke : compiler.pointer_sized = compiler.sections.size(kbuf)
-						is_new_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
-						tid : compiler.pointer_sized = intern_key_range(type_strs, type_offs, kbuf, ks, ke, is_new_c)
-						is_new : compiler.pointer_sized = std.pointers.load(is_new_c)
-						def_b : block = {
-							p0 : compiler.byte_pointer = "typedef struct doir_t_"
-							p1 : compiler.byte_pointer = " { "
-							_ : compiler.byte = compiler.emit_bytes(types_sec, p0)
-							_ : void = emit_u64_dec(types_sec, tid)
-							_ : compiler.byte = compiler.emit_bytes(types_sec, p1)
-							is_z : machine.u1 = std.integer.is_equal(cnt, zero)
-							z_arr : block = {
-								e0 : compiler.byte_pointer = "uint8_t _empty; } doir_t_"
-								_ : compiler.byte = compiler.emit_bytes(types_sec, e0)
+						arr_sbits : compiler.pointer_sized = get_size_bits(ty)
+						arr_abits : compiler.pointer_sized = get_align_bits(ty)
+						_fa0 : compiler.pointer_sized = std.integer.add(arr_sbits, seven)
+						arr_sb_raw : compiler.pointer_sized = std.shift_right(_fa0, three)
+						_fa1 : machine.u1 = std.integer.is_greater(arr_sb_raw, zero)
+						arr_sb : compiler.pointer_sized = pick_word(_fa1, arr_sb_raw, one)
+						_fa2 : compiler.pointer_sized = std.integer.add(arr_abits, seven)
+						arr_ab_raw : compiler.pointer_sized = std.shift_right(_fa2, three)
+						_fa3 : machine.u1 = std.integer.is_greater(arr_ab_raw, zero)
+						arr_al : compiler.pointer_sized = pick_word(_fa3, arr_ab_raw, one)
+						elem_sz : compiler.pointer_sized = get_size_bits(elem_t)
+						elem_st : compiler.pointer_sized = get_stride_bits(elem_t)
+						use_raw_arr : machine.u1 = std.integer.is_not_equal(elem_sz, elem_st)
+						raw_arr_b : block = {
+							ks : compiler.pointer_sized = compiler.sections.size(scratch)
+							kp : compiler.byte_pointer = "AR:"
+							kc : compiler.byte_pointer = ":"
+							_ : compiler.byte = compiler.emit_bytes(scratch, kp)
+							_ : void = emit_u64_dec(scratch, arr_sb)
+							_ : compiler.byte = compiler.emit_bytes(scratch, kc)
+							_ : void = emit_u64_dec(scratch, arr_al)
+							ke : compiler.pointer_sized = compiler.sections.size(scratch)
+							is_new_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+							tid : compiler.pointer_sized = intern_key_range(type_strs, type_offs, scratch, ks, ke, is_new_c)
+							is_new : compiler.pointer_sized = std.pointers.load(is_new_c)
+							def_b : block = {
+								p0 : compiler.byte_pointer = "typedef struct doir_t_"
+								p1 : compiler.byte_pointer = " { _Alignas("
+								p2 : compiler.byte_pointer = ") uint8_t bytes["
+								p3 : compiler.byte_pointer = "]; } doir_t_"
+								p4 : compiler.byte_pointer = ";\n"
+								_ : compiler.byte = compiler.emit_bytes(types_sec, p0)
+								_ : void = emit_u64_dec(types_sec, tid)
+								_ : compiler.byte = compiler.emit_bytes(types_sec, p1)
+								_ : void = emit_u64_dec(types_sec, arr_al)
+								_ : compiler.byte = compiler.emit_bytes(types_sec, p2)
+								_ : void = emit_u64_dec(types_sec, arr_sb)
+								_ : compiler.byte = compiler.emit_bytes(types_sec, p3)
+								_ : void = emit_u64_dec(types_sec, tid)
+								_ : compiler.byte = compiler.emit_bytes(types_sec, p4)
 								_ : _ = compiler.block_result(nothing)
 							}
-							nz_arr : block = {
-								_ : void = copy_range(types_sec, kbuf, zero, ee)
-								d0 : compiler.byte_pointer = " data["
-								d1 : compiler.byte_pointer = "]; } doir_t_"
-								_ : compiler.byte = compiler.emit_bytes(types_sec, d0)
-								_ : void = emit_u64_dec(types_sec, cnt)
-								_ : compiler.byte = compiler.emit_bytes(types_sec, d1)
-								_ : _ = compiler.block_result(nothing)
-							}
-							_ : void = std.if(is_z, z_arr, nz_arr)
-							_ : void = emit_u64_dec(types_sec, tid)
-							e2 : compiler.byte_pointer = ";\n"
-							_ : compiler.byte = compiler.emit_bytes(types_sec, e2)
+							skip_b : block = { _ : _ = compiler.block_result(nothing) ; }
+							_fa4 : machine.u1 = std.integer.is_not_equal(is_new, zero)
+							_ : void = std.if(_fa4, def_b, skip_b)
+							nm : compiler.byte_pointer = "doir_t_"
+							_ : compiler.byte = compiler.emit_bytes(out, nm)
+							_ : void = emit_u64_dec(out, tid)
 							_ : _ = compiler.block_result(nothing)
 						}
-						skip_b : block = { _ : _ = compiler.block_result(nothing) ; }
-						_f19 : machine.u1 = std.integer.is_not_equal(is_new, zero)
-						_ : void = std.if(_f19, def_b, skip_b)
-						nm : compiler.byte_pointer = "doir_t_"
-						_ : compiler.byte = compiler.emit_bytes(out, nm)
-						_ : void = emit_u64_dec(out, tid)
+						typed_arr_b : block = {
+							// Emit element C type into a private buffer, then build structural key `"A:<elem>:<cnt>:<al>"`.
+							kn : compiler.byte_pointer = "c_ak"
+							kbuf : compiler.section = compiler.sections.make(kn, zero, one)
+							_ : void = emit_c_type(kbuf, types_sec, type_strs, type_offs, scratch, elem_t, nd)
+							ee : compiler.pointer_sized = compiler.sections.size(kbuf)
+							ks : compiler.pointer_sized = ee
+							ka : compiler.byte_pointer = "A:"
+							kc : compiler.byte_pointer = ":"
+							_ : compiler.byte = compiler.emit_bytes(kbuf, ka)
+							_ : void = copy_range(kbuf, kbuf, zero, ee)
+							_ : compiler.byte = compiler.emit_bytes(kbuf, kc)
+							_ : void = emit_u64_dec(kbuf, cnt)
+							_ : compiler.byte = compiler.emit_bytes(kbuf, kc)
+							_ : void = emit_u64_dec(kbuf, arr_al)
+							ke : compiler.pointer_sized = compiler.sections.size(kbuf)
+							is_new_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+							tid : compiler.pointer_sized = intern_key_range(type_strs, type_offs, kbuf, ks, ke, is_new_c)
+							is_new : compiler.pointer_sized = std.pointers.load(is_new_c)
+							def_b : block = {
+								p0 : compiler.byte_pointer = "typedef struct doir_t_"
+								p1 : compiler.byte_pointer = " { "
+								_ : compiler.byte = compiler.emit_bytes(types_sec, p0)
+								_ : void = emit_u64_dec(types_sec, tid)
+								_ : compiler.byte = compiler.emit_bytes(types_sec, p1)
+								need_al : machine.u1 = std.integer.is_greater(arr_al, one)
+								al_b : block = {
+									a0 : compiler.byte_pointer = "_Alignas("
+									a1 : compiler.byte_pointer = ") "
+									_ : compiler.byte = compiler.emit_bytes(types_sec, a0)
+									_ : void = emit_u64_dec(types_sec, arr_al)
+									_ : compiler.byte = compiler.emit_bytes(types_sec, a1)
+									_ : _ = compiler.block_result(nothing)
+								}
+								noal_b : block = { _ : _ = compiler.block_result(nothing) ; }
+								_ : void = std.if(need_al, al_b, noal_b)
+								is_z : machine.u1 = std.integer.is_equal(cnt, zero)
+								z_arr : block = {
+									e0 : compiler.byte_pointer = "uint8_t _empty; } doir_t_"
+									_ : compiler.byte = compiler.emit_bytes(types_sec, e0)
+									_ : _ = compiler.block_result(nothing)
+								}
+								nz_arr : block = {
+									_ : void = copy_range(types_sec, kbuf, zero, ee)
+									d0 : compiler.byte_pointer = " data["
+									d1 : compiler.byte_pointer = "]; } doir_t_"
+									_ : compiler.byte = compiler.emit_bytes(types_sec, d0)
+									_ : void = emit_u64_dec(types_sec, cnt)
+									_ : compiler.byte = compiler.emit_bytes(types_sec, d1)
+									_ : _ = compiler.block_result(nothing)
+								}
+								_ : void = std.if(is_z, z_arr, nz_arr)
+								_ : void = emit_u64_dec(types_sec, tid)
+								e2 : compiler.byte_pointer = ";\n"
+								_ : compiler.byte = compiler.emit_bytes(types_sec, e2)
+								_ : _ = compiler.block_result(nothing)
+							}
+							skip_b : block = { _ : _ = compiler.block_result(nothing) ; }
+							_f19 : machine.u1 = std.integer.is_not_equal(is_new, zero)
+							_ : void = std.if(_f19, def_b, skip_b)
+							nm : compiler.byte_pointer = "doir_t_"
+							_ : compiler.byte = compiler.emit_bytes(out, nm)
+							_ : void = emit_u64_dec(out, tid)
+							_ : _ = compiler.block_result(nothing)
+						}
+						_ : void = std.if(use_raw_arr, raw_arr_b, typed_arr_b)
 						_ : _ = compiler.block_result(nothing)
 					}
 					not_arr_b : block = {
@@ -1299,6 +1366,20 @@ c_types : namespace = {
 				}
 				nopad_b : block = { _ : _ = compiler.block_result(nothing) ; }
 				_ : void = std.if(need_pad, pad_b, nopad_b)
+				// Emit explicit alignment specifier on field 0 when the aggregate requires alignment > 1.
+				is_f0 : machine.u1 = std.integer.is_equal(k, zero)
+				gt_al1 : machine.u1 = std.integer.is_greater(al, one)
+				put_al : machine.u1 = std.logical_and(is_f0, gt_al1)
+				fal_b : block = {
+					a0 : compiler.byte_pointer = "_Alignas("
+					a1 : compiler.byte_pointer = ") "
+					_ : compiler.byte = compiler.emit_bytes(body_buf, a0)
+					_ : void = emit_u64_dec(body_buf, al)
+					_ : compiler.byte = compiler.emit_bytes(body_buf, a1)
+					_ : _ = compiler.block_result(nothing)
+				}
+				nofal_b : block = { _ : _ = compiler.block_result(nothing) ; }
+				_ : void = std.if(put_al, fal_b, nofal_b)
 				// Emit field type directly into `body_buf` (`emit_c_type` only appends the final type name to `out`).
 				fts : compiler.pointer_sized = compiler.sections.size(body_buf)
 				_ : void = emit_c_type(body_buf, types_sec, type_strs, type_offs, scratch, fty, depth)

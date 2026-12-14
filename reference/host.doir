@@ -65,6 +65,7 @@ host_services : namespace = {
 
 		types : namespace = {
 			distinct_copy : (source_type: compiler.entity) -> compiler.entity
+			set_alignment_bits : (target_type: compiler.entity, alignment_bits: std.pointer_sized) -> compiler.entity
 			pointer : (pointee_type: compiler.entity) -> compiler.entity
 			array : (element_type: compiler.entity, element_count: std.pointer_sized) -> compiler.entity
 			function_pointer : (function_type: compiler.entity) -> compiler.entity
@@ -143,8 +144,10 @@ host_services : namespace = {
 	// Static storage slots (`MEM-Static`, `MEM-String`, `MEM-TLS`).
 	static : namespace = {
 		allocate : (T: compiler.entity) -> std.byte_pointer
+		allocate_aligned : (T: compiler.entity, alignment_bytes: std.pointer_sized) -> std.byte_pointer
 		allocate_read_only : (T: compiler.entity, value: compiler.entity) -> std.byte_pointer
 		allocate_thread_local : (T: compiler.entity) -> std.byte_pointer
+		allocate_thread_local_aligned : (T: compiler.entity, alignment_bytes: std.pointer_sized) -> std.byte_pointer
 	}
 
 	// Comptime stack and heap memory (`MEM-Comptime`, `MEM-Heap`).
@@ -154,6 +157,7 @@ host_services : namespace = {
 		push : (amount: std.pointer_sized, alignment: std.pointer_sized) -> std.byte_pointer
 		pop : (amount: std.pointer_sized) -> std.byte_pointer
 		allocate : (T: compiler.entity) -> std.byte_pointer
+		allocate_aligned : (T: compiler.entity, alignment_bytes: std.pointer_sized) -> std.byte_pointer
 		top : () -> std.byte_pointer
 	}
 	os : namespace = {

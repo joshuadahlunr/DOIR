@@ -208,6 +208,41 @@ ulong flagsAt(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registr
 	return flags;
 }
 
+/// The explicit minimum alignment in bits applied to `entity` via `std.types.set_alignment_bits` as read at `at`, or `0` if none (`S-Field`, `M-Lexical`).
+///
+/// Params:
+///   evaluation = The evaluation state.
+///   entity = The target type entity id.
+///   at = The lexical position of the read.
+///
+/// Returns: Explicit minimum alignment in bits, or `0`.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// static import doir.core.positions;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(explicitAlignmentAt(evaluation, ecrs.context.addEntity(store), doir.core.positions.end) == 0);
+/// ---
+ulong explicitAlignmentAt(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, doir.core.positions.Position at) {
+	if (const frozen = ecrs.context.findComponent!(doir.core.components.effects.FrozenAlignment)(*evaluation.store, entity))
+		return frozen.alignmentBits;
+	ulong alignment = 0;
+	if (evaluation.positions !is null) {
+		doir.core.logs.fold!(doir.core.components.effects.AlignmentLog, ulong)(*evaluation.store, *evaluation.positions, entity, at, (ref const ulong bits) {
+			if (bits > alignment) alignment = bits;
+		});
+		return alignment;
+	}
+	if (at == doir.core.positions.end)
+		if (auto log = ecrs.context.findComponent!(doir.core.components.effects.AlignmentLog)(*evaluation.store, entity))
+			foreach (ref entry; fp.dynarray.slice(log.entries))
+				if (entry.effect > alignment) alignment = entry.effect;
+	return alignment;
+}
+
 /// The fields of aggregate `t`: its valueless entries, in order, other than prototypes, whose type is a function type (`TF-FnType`).
 /// Appends them to `fields`; false on a refused allocation, which sets `evaluation.refused`.
 ///
@@ -255,6 +290,12 @@ bool fieldsOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Enti
 struct Layout {
 	ulong size; /// Its size, before rounding to bytes.
 	ulong alignment; /// Its alignment.
+}
+
+/// Whether layout queries include `std.types.set_alignment_bits` overrides (`S-Field`).
+enum AlignmentMode : ubyte {
+	effective, /// Include explicit minimum alignment overrides.
+	natural, /// Ignore explicit alignment overrides on the queried type itself.
 }
 
 /// The bits `storage` rounds a size up to, and the least alignment of a stored value: memory is addressed in bytes (`S-Field`).
@@ -318,7 +359,7 @@ private std.typecons.Nullable!ulong checkedAlignUp(ulong value, ulong alignment)
 
 // The field types' layouts are what makes an aggregate's; each is asked under `Question.layout`, so one that needs itself is a Q-Cycle.
 // bounded: `IL-Chain`, through `doir.core.evaluation.begin`
-private Laid aggregateLayout(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity, doir.core.positions.Position at, ulong[] offsets) {
+private Laid aggregateLayout(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity, doir.core.positions.Position at, ulong[] offsets, AlignmentMode alignmentMode = AlignmentMode.effective) {
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
 	scope(exit) fp.dynarray.free(fields);
 	if (!fieldsOf(evaluation, typeEntity, fields)) return Laid.init;
@@ -349,13 +390,23 @@ private Laid aggregateLayout(ref doir.core.evaluation.Evaluation evaluation, ecr
 		}
 		alignment = fieldAlignment > alignment ? fieldAlignment : alignment;
 	}
+	if (alignmentMode == AlignmentMode.effective) {
+		immutable explicitAlign = explicitAlignmentAt(evaluation, typeEntity, at);
+		if (explicitAlign > alignment) alignment = explicitAlign;
+	}
 	immutable alignedTotal = packed ? std.typecons.Nullable!ulong(end) : checkedAlignUp(end, alignment);
 	if (alignedTotal.isNull) return Laid.init;
 	return Laid(Layout(alignedTotal.get, alignment), true);
 }
 
+private Layout withExplicitAlignment(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity, doir.core.positions.Position at, Layout natural, AlignmentMode alignmentMode) {
+	if (alignmentMode != AlignmentMode.effective) return natural;
+	immutable explicitAlign = explicitAlignmentAt(evaluation, typeEntity, at);
+	return explicitAlign > natural.alignment ? Layout(natural.size, explicitAlign) : natural;
+}
+
 // bounded: `IL-Chain`, through `doir.core.evaluation.begin`
-/// The size and alignment in bits of `t`, read at `at` (`S-Field`): a base type's or a pointer's as written, a function type's ⟨0, 0⟩ (`TF-FnType`), an aggregate's from its fields' and its `Packed` and `Union` flags at `at`.
+/// The size and alignment in bits of `t`, read at `at` (`S-Field`): a base type's or a pointer's as written, a function type's ⟨0, 0⟩ (`TF-FnType`), an aggregate's from its fields' and its `Packed`, `Union`, and explicit alignment overrides at `at`.
 /// An aggregate that contains itself by value is reported as a `Q-Cycle`.
 /// Returns null for that, for what is no type, and on a refused allocation, which sets `evaluation.refused`.
 ///
@@ -363,6 +414,7 @@ private Laid aggregateLayout(ref doir.core.evaluation.Evaluation evaluation, ecr
 ///   evaluation = The evaluation state.
 ///   typeEntity = The type entity id.
 ///   at = The lexical position or byte offset.
+///   alignmentMode = Whether to include explicit alignment overrides on `typeEntity`.
 ///
 /// Returns: The computed value, or an empty `Nullable` if unavailable.
 /// Examples:
@@ -374,48 +426,48 @@ private Laid aggregateLayout(ref doir.core.evaluation.Evaluation evaluation, ecr
 /// scope(exit) doir.core.evaluation.free(evaluation);
 /// assert(layoutOf(evaluation, ecrs.context.addEntity(store)).isNull);
 /// ---
-std.typecons.Nullable!Layout layoutOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity, doir.core.positions.Position at = doir.core.positions.end) {
+std.typecons.Nullable!Layout layoutOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity, doir.core.positions.Position at = doir.core.positions.end, AlignmentMode alignmentMode = AlignmentMode.effective) {
 	auto store = evaluation.store;
 	demand(evaluation, typeEntity);
-	if (auto alias_ = ecrs.context.findComponent!(doir.core.components.ast.Alias)(*store, typeEntity)) return layoutOf(evaluation, alias_.target, at);
+	if (auto alias_ = ecrs.context.findComponent!(doir.core.components.ast.Alias)(*store, typeEntity)) return layoutOf(evaluation, alias_.target, at, alignmentMode);
 	final switch (shapeOf(*store, typeEntity)) {
 		case Shape.none: return typeof(return).init;
 		case Shape.function_: return typeof(return)(Layout(0, 0));
 		case Shape.base:
 			auto definition = ecrs.context.getComponent!(doir.core.components.ast.TypeDefinition)(*store, typeEntity);
-			return typeof(return)(Layout(definition.size, definition.alignment));
+			return typeof(return)(withExplicitAlignment(evaluation, typeEntity, at, Layout(definition.size, definition.alignment), alignmentMode));
 		case Shape.pointer:
 			auto pointer = ecrs.context.getComponent!(doir.core.components.types.PointerInformation)(*store, typeEntity);
 			if (pointer.kind == doir.core.components.types.PointerKind.pointer || pointer.kind == doir.core.components.types.PointerKind.functionPointer) {
 				immutable bits = evaluation.targetPointerBits != 0 ? evaluation.targetPointerBits : size_t.sizeof * 8;
-				return typeof(return)(Layout(bits, bits));
+				return typeof(return)(withExplicitAlignment(evaluation, typeEntity, at, Layout(bits, bits), alignmentMode));
 			}
 			auto pointee = layoutOf(evaluation, pointer.pointee, at);
 			if (!pointee.isNull) {
 				if (pointer.kind == doir.core.components.types.PointerKind.vector) {
 					if (pointer.elementCount == 0 || pointee.get.size <= ulong.max / pointer.elementCount)
-						return typeof(return)(vectorLayout(pointee.get, pointer.elementCount));
+						return typeof(return)(withExplicitAlignment(evaluation, typeEntity, at, vectorLayout(pointee.get, pointer.elementCount), alignmentMode));
 				} else {
 					immutable elemStride = stride(pointee.get);
 					immutable elemAlign = storedAlignment(pointee.get);
 					if (pointer.elementCount == 0 || elemStride <= ulong.max / pointer.elementCount)
-						return typeof(return)(Layout(elemStride * pointer.elementCount, elemAlign));
+						return typeof(return)(withExplicitAlignment(evaluation, typeEntity, at, Layout(elemStride * pointer.elementCount, elemAlign), alignmentMode));
 				}
 			}
 			auto definition = ecrs.context.getComponent!(doir.core.components.ast.TypeDefinition)(*store, typeEntity);
-			return typeof(return)(Layout(definition.size, definition.alignment));
+			return typeof(return)(withExplicitAlignment(evaluation, typeEntity, at, Layout(definition.size, definition.alignment), alignmentMode));
 		case Shape.aggregate: break;
 	}
-	if (at == doir.core.positions.end && typeEntity < fp.dynarray.size(evaluation.layouts) && evaluation.layouts[typeEntity].valid) {
+	if (alignmentMode == AlignmentMode.effective && at == doir.core.positions.end && typeEntity < fp.dynarray.size(evaluation.layouts) && evaluation.layouts[typeEntity].valid) {
 		immutable cached = evaluation.layouts[typeEntity];
 		return typeof(return)(Layout(cached.size, cached.alignment));
 	}
 	immutable begun = doir.core.evaluation.begin(evaluation, typeEntity, doir.core.evaluation.Question.layout);
 	if (begun == doir.core.evaluation.Begun.failed) return typeof(return).init;
 	// An answered layout was found acyclic, so reading it again at another position cannot loop.
-	immutable laid = aggregateLayout(evaluation, typeEntity, at, null);
+	immutable laid = aggregateLayout(evaluation, typeEntity, at, null, alignmentMode);
 	if (begun == doir.core.evaluation.Begun.started) doir.core.evaluation.end(evaluation, typeEntity, doir.core.evaluation.Question.layout, laid.known ? doir.core.evaluation.Answer.answered : doir.core.evaluation.Answer.failed);
-	if (laid.known && at == doir.core.positions.end) {
+	if (alignmentMode == AlignmentMode.effective && laid.known && at == doir.core.positions.end) {
 		immutable had = fp.dynarray.size(evaluation.layouts);
 		if (typeEntity >= had && fp.dynarray.growToSize(evaluation.layouts, cast(size_t) typeEntity + 1))
 			fp.dynarray.slice(evaluation.layouts)[had .. $] = doir.core.evaluation.CachedLayout.init;

@@ -45,8 +45,8 @@ _ : compiler.pointer_sized = compiler.paste_file(c_ops_path)
 
 // Core C11 module, function, and statement emitter.
 c_writer : namespace = {
-	// Emits a static byte array backed by placed section `sec` into `out`.
-	emit_static_section : (out: compiler.section, sec: compiler.section, decl_prefix: compiler.byte_pointer, arr_name: compiler.byte_pointer, is_zero: machine.u1) -> void = {
+	// Emits a static byte array backed by placed section `sec` into `out` with its required `_Alignas(...)`.
+	emit_static_section : (out: compiler.section, sec: compiler.section, decl_head: compiler.byte_pointer, elem_type: compiler.byte_pointer, arr_name: compiler.byte_pointer, is_zero: machine.u1) -> void = {
 		nothing : void = void()
 		zero : compiler.pointer_sized = 0
 		one : compiler.pointer_sized = 1
@@ -55,7 +55,16 @@ c_writer : namespace = {
 		sz : compiler.pointer_sized = compiler.sections.size(sec)
 		has_bytes : machine.u1 = std.integer.is_greater(sz, zero)
 		emit_b : block = {
-			_ : compiler.byte = compiler.emit_bytes(out, decl_prefix)
+			raw_al : compiler.pointer_sized = compiler.sections.content_alignment(sec)
+			gt16 : machine.u1 = std.integer.is_greater(raw_al, %16)
+			sec_al : compiler.pointer_sized = c_types.pick_word(gt16, raw_al, %16)
+			al0 : compiler.byte_pointer = "_Alignas("
+			al1 : compiler.byte_pointer = ") "
+			_ : compiler.byte = compiler.emit_bytes(out, decl_head)
+			_ : compiler.byte = compiler.emit_bytes(out, al0)
+			_ : void = c_types.emit_u64_dec(out, sec_al)
+			_ : compiler.byte = compiler.emit_bytes(out, al1)
+			_ : compiler.byte = compiler.emit_bytes(out, elem_type)
 			_ : compiler.byte = compiler.emit_bytes(out, arr_name)
 			lb : compiler.byte_pointer = "["
 			_ : compiler.byte = compiler.emit_bytes(out, lb)
@@ -111,7 +120,10 @@ c_writer : namespace = {
 			_ : _ = compiler.block_result(nothing)
 		}
 		skip_b : block = {
-			_ : compiler.byte = compiler.emit_bytes(out, decl_prefix)
+			al16 : compiler.byte_pointer = "_Alignas(16) "
+			_ : compiler.byte = compiler.emit_bytes(out, decl_head)
+			_ : compiler.byte = compiler.emit_bytes(out, al16)
+			_ : compiler.byte = compiler.emit_bytes(out, elem_type)
 			_ : compiler.byte = compiler.emit_bytes(out, arr_name)
 			d1 : compiler.byte_pointer = "[1] = {0};\n"
 			_ : compiler.byte = compiler.emit_bytes(out, d1)
@@ -1458,10 +1470,49 @@ c_writer : namespace = {
 			decl_s : block = {
 				arg0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
 				slot_ty : compiler.entity = c_ops.unwrap_entity_arg(arg0)
+				%3_s : compiler.pointer_sized = 3
+				%7_s : compiler.pointer_sized = 7
+				ty_ab : compiler.pointer_sized = c_types.get_align_bits(slot_ty)
+				_sa0 : compiler.pointer_sized = std.integer.add(ty_ab, %7_s)
+				ty_al_raw : compiler.pointer_sized = std.shift_right(_sa0, %3_s)
+				_sa1 : machine.u1 = std.integer.is_greater(ty_al_raw, zero)
+				ty_al : compiler.pointer_sized = c_types.pick_word(_sa1, ty_al_raw, one)
+				ci_s : compiler.attributes.core.call_information = compiler.attributes.get(stmt, compiler.attributes.core.id_call_information)
+				af_s : compiler.entity = compiler.entity_of(compiler.attributes.core.call_information.argument_count)
+				argc_s : compiler.pointer_sized = compiler.field_of(ci_s, af_s)
+				has_req : machine.u1 = std.integer.is_greater_equal(argc_s, %2)
+				req_b : block = {
+					arg1 : compiler.entity = compiler.builder.argument_at(stmt, one)
+					has_cv : machine.u1 = compiler.attributes.has(arg1, compiler.attributes.core.id_comptime_value)
+					cv_b : block = {
+						cv : compiler.attributes.core.comptime_value = compiler.attributes.get(arg1, compiler.attributes.core.id_comptime_value)
+						bf : compiler.entity = compiler.entity_of(compiler.attributes.core.comptime_value.bits)
+						req64 : compiler.u64 = compiler.field_of(cv, bf)
+						req : compiler.pointer_sized = std.numbers.truncate(req64)
+						gt : machine.u1 = std.integer.is_greater(req, ty_al)
+						chosen : compiler.pointer_sized = c_types.pick_word(gt, req, ty_al)
+						_ : _ = compiler.block_result(chosen)
+					}
+					nocv_b : block = { _ : _ = compiler.block_result(ty_al) ; }
+					out_al : compiler.pointer_sized = std.if(has_cv, cv_b, nocv_b)
+					_ : _ = compiler.block_result(out_al)
+				}
+				noreq_b : block = { _ : _ = compiler.block_result(ty_al) ; }
+				eff_al : compiler.pointer_sized = std.if(has_req, req_b, noreq_b)
 				t0 : compiler.byte_pointer = "\tDOIR_UNUSED "
 				s0 : compiler.byte_pointer = " stk_"
 				se : compiler.byte_pointer = ";\n"
 				_ : compiler.byte = compiler.emit_bytes(out, t0)
+				need_al : machine.u1 = std.integer.is_greater(eff_al, one)
+				al_b : block = {
+					a0 : compiler.byte_pointer = "_Alignas("
+					a1 : compiler.byte_pointer = ") "
+					_ : compiler.byte = compiler.emit_bytes(out, a0)
+					_ : void = c_types.emit_u64_dec(out, eff_al)
+					_ : compiler.byte = compiler.emit_bytes(out, a1)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(need_al, al_b, sk)
 				_ : void = c_types.emit_c_type(out, types_sec, type_strs, type_offs, scratch, slot_ty, zero)
 				_ : compiler.byte = compiler.emit_bytes(out, s0)
 				_ : void = c_types.emit_u64_dec(out, i)
@@ -1584,19 +1635,20 @@ c_writer : namespace = {
 		// 2. Emit static and thread-local storage arrays.
 		u0 : machine.u1 = 0
 		u1_t : machine.u1 = 1
-		d_ro : compiler.byte_pointer = "static DOIR_UNUSED _Alignas(16) const uint8_t "
+		h_st : compiler.byte_pointer = "static DOIR_UNUSED "
+		h_tl : compiler.byte_pointer = "static DOIR_UNUSED _Thread_local "
+		t_ro : compiler.byte_pointer = "const uint8_t "
+		t_rw : compiler.byte_pointer = "uint8_t "
 		n_ro : compiler.byte_pointer = "doir_sec_ro"
-		d_rw : compiler.byte_pointer = "static DOIR_UNUSED _Alignas(16) uint8_t "
 		n_rw : compiler.byte_pointer = "doir_sec_data"
 		n_zr : compiler.byte_pointer = "doir_sec_zero"
-		d_tl : compiler.byte_pointer = "static DOIR_UNUSED _Thread_local _Alignas(16) uint8_t "
 		n_td : compiler.byte_pointer = "doir_tls_data"
 		n_tz : compiler.byte_pointer = "doir_tls_zero"
-		_ : void = emit_static_section(stat_sec, object.read_only, d_ro, n_ro, u0)
-		_ : void = emit_static_section(stat_sec, object.data, d_rw, n_rw, u0)
-		_ : void = emit_static_section(stat_sec, object.zero, d_rw, n_zr, u1_t)
-		_ : void = emit_static_section(stat_sec, object.thread_local_data, d_tl, n_td, u0)
-		_ : void = emit_static_section(stat_sec, object.thread_local_zero, d_tl, n_tz, u1_t)
+		_ : void = emit_static_section(stat_sec, object.read_only, h_st, t_ro, n_ro, u0)
+		_ : void = emit_static_section(stat_sec, object.data, h_st, t_rw, n_rw, u0)
+		_ : void = emit_static_section(stat_sec, object.zero, h_st, t_rw, n_zr, u1_t)
+		_ : void = emit_static_section(stat_sec, object.thread_local_data, h_tl, t_rw, n_td, u0)
+		_ : void = emit_static_section(stat_sec, object.thread_local_zero, h_tl, t_rw, n_tz, u1_t)
 
 		// 3. Emit imports, forward prototypes, and function definitions.
 		sym_cnt : compiler.pointer_sized = compiler.symbols.count()

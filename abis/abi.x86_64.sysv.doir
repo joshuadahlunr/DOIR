@@ -35,7 +35,7 @@ export compiler_impl : namespace = {
 	frame_t : type = (function: compiler.entity)
 	_ : type = compiler.never_comptime(frame_t)
 
-	// Computes the signed `rbp`-relative displacement of local frame offset `offset`.
+	// Computes the signed `rbp`-relative displacement of local frame offset `offset` for unaligned frames.
 	frame_disp_t : type = (dummy: compiler.entity, offset: compiler.pointer_sized) -> compiler.pointer_sized
 	_ : type = compiler.never_comptime(frame_disp_t)
 	frame_disp : frame_disp_t = {
@@ -46,6 +46,58 @@ export compiler_impl : namespace = {
 		base : compiler.pointer_sized = std.integer.add(saved_bytes, frame)
 		disp : compiler.pointer_sized = std.integer.subtract(offset, base)
 		_ : _ = std.return(disp)
+	}
+
+	// Returns 1 when the active function requires dynamic stack realignment (`frame_alignment > 8`).
+	needs_aligned_frame_t : type = (dummy: compiler.entity) -> machine.u1
+	_ : type = compiler.never_comptime(needs_aligned_frame_t)
+	needs_aligned_frame : needs_aligned_frame_t = {
+		eight : compiler.pointer_sized = 8
+		align : compiler.pointer_sized = compiler.assembler.frame_alignment(dummy)
+		needed : machine.u1 = std.integer.is_greater(align, eight)
+		_ : _ = std.return(needed)
+	}
+
+	// Computes the signed `rbp`-relative displacement of the saved aligned frame base pointer (`-(8*saved + 8)`).
+	frame_base_slot_disp_t : type = (dummy: compiler.entity) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(frame_base_slot_disp_t)
+	frame_base_slot_disp : frame_base_slot_disp_t = {
+		zero : compiler.pointer_sized = 0
+		eight : compiler.pointer_sized = 8
+		saved : compiler.pointer_sized = compiler.assembler.callee_saved_count(dummy)
+		saved_bytes : compiler.pointer_sized = std.integer.multiply(saved, eight)
+		slot : compiler.pointer_sized = std.integer.add(saved_bytes, eight)
+		disp : compiler.pointer_sized = std.integer.subtract(zero, slot)
+		_ : _ = std.return(disp)
+	}
+
+	// Computes the runtime address of local frame slot `offset` into `dst`, honoring dynamic frame alignment.
+	lea_frame_slot_t : type = (dst: compiler.assembler.register, dummy: compiler.entity, offset: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(lea_frame_slot_t)
+	lea_frame_slot : lea_frame_slot_t = {
+		aligned : machine.u1 = needs_aligned_frame(dummy)
+		al_blk : block = {
+			base_disp : compiler.pointer_sized = frame_base_slot_disp(dummy)
+			_ : compiler.pointer_sized = x64.load64(dst, machine.rbp, base_disp)
+			_ : compiler.pointer_sized = x64.lea_mem(dst, dst, offset)
+		}
+		std_blk : block = {
+			disp : compiler.pointer_sized = frame_disp(dummy, offset)
+			_ : compiler.pointer_sized = x64.lea_mem(dst, machine.rbp, disp)
+		}
+		_ : void = std.if(aligned, al_blk, std_blk)
+	}
+
+	// Emits a dynamically aligned stack-slot address load (`frame_alignment > 8`).
+	stack_alloc_t : type = (T: type)
+	_ : type = compiler.never_comptime(stack_alloc_t)
+	stack_allocate_aligned : stack_alloc_t = {
+		dummy : compiler.entity = std.meta.entity_of(T)
+		out : compiler.assembler.register = compiler.assembler.return_register(compiler.byte_pointer)
+		offset : compiler.pointer_sized = compiler.assembler.stack_offset()
+		base_disp : compiler.pointer_sized = frame_base_slot_disp(dummy)
+		_ : compiler.pointer_sized = x64.load64(out, machine.rbp, base_disp)
+		_ : compiler.pointer_sized = x64.lea_mem(out, out, offset)
 	}
 
 	// Maps a System V integer argument index (`0..5`) to its hardware register (`rdi, rsi, rdx, rcx, r8, r9`).
@@ -161,6 +213,31 @@ export compiler_impl : namespace = {
 		_ : compiler.pointer_sized = x64.emit_byte(a3)
 	}
 
+	// Sets up an `rbp`-anchored System V AMD64 frame dynamically realigned to `frame_alignment` (`> 8`).
+	prologue_aligned : frame_t = {
+		zero : compiler.pointer_sized = 0
+		eight : compiler.pointer_sized = 8
+		_ : compiler.pointer_sized = x64.push_r(machine.rbp)
+		_ : compiler.pointer_sized = x64.mov_rr(machine.rbp, machine.rsp)
+		count : compiler.pointer_sized = compiler.assembler.callee_saved_count(function)
+		_ : void = push_callee_saved(function, zero, count)
+		frame : compiler.pointer_sized = compiler.assembler.frame_size(function)
+		align : compiler.pointer_sized = compiler.assembler.frame_alignment(function)
+		neg_align : compiler.pointer_sized = std.integer.subtract(zero, align)
+		total_sub : compiler.pointer_sized = std.integer.add(frame, eight)
+		_ : compiler.pointer_sized = x64.sub_rsp(total_sub)
+		// Align `rsp` down to `align` (`and rsp, -align`: `48 81 E4 imm32`).
+		op_rex : compiler.pointer_sized = 0x48
+		op_grp1 : compiler.pointer_sized = 0x81
+		op_mod : compiler.pointer_sized = 0xE4
+		_ : compiler.pointer_sized = x64.emit_byte(op_rex)
+		_ : compiler.pointer_sized = x64.emit_byte(op_grp1)
+		_ : compiler.pointer_sized = x64.emit_byte(op_mod)
+		_ : compiler.pointer_sized = x64.emit_u32(neg_align)
+		base_disp : compiler.pointer_sized = frame_base_slot_disp(function)
+		_ : compiler.pointer_sized = x64.store64(machine.rbp, base_disp, machine.rsp)
+	}
+
 	// Restores `rsp`, callee-saved registers, and `rbp` without emitting `ret`.
 	teardown_frame : frame_t = {
 		zero : compiler.pointer_sized = 0
@@ -238,6 +315,57 @@ export compiler_impl : namespace = {
 			_ : compiler.pointer_sized = x64.store64(machine.rbp, disp, reg)
 		}
 		_ : void = std.if(flt, flt_blk, gpr_blk)
+	}
+
+	load_spill_aligned : spill_t = {
+		dummy : compiler.entity = std.meta.entity_of(T)
+		base_disp : compiler.pointer_sized = frame_base_slot_disp(dummy)
+		flt : machine.u1 = x64.is_xmm(reg)
+		flt_blk : block = {
+			_ : compiler.pointer_sized = x64.push_r(machine.r11)
+			_ : compiler.pointer_sized = x64.load64(machine.r11, machine.rbp, base_disp)
+			is_vec : machine.u1 = std.meta.types.is_vector(dummy)
+			vec_blk : block = {
+				_ : compiler.pointer_sized = x64.load_xmm128(reg, machine.r11, offset)
+			}
+			scalar_blk : block = {
+				pf2 : compiler.pointer_sized = 0xF2
+				_ : compiler.pointer_sized = x64.load_sse_mem(pf2, reg, machine.r11, offset)
+			}
+			_ : void = std.if(is_vec, vec_blk, scalar_blk)
+			_ : compiler.pointer_sized = x64.pop_r(machine.r11)
+		}
+		gpr_blk : block = {
+			_ : compiler.pointer_sized = x64.load64(reg, machine.rbp, base_disp)
+			_ : compiler.pointer_sized = x64.load64(reg, reg, offset)
+		}
+		_ : void = std.if(flt, flt_blk, gpr_blk)
+	}
+
+	store_spill_aligned : spill_t = {
+		dummy : compiler.entity = std.meta.entity_of(T)
+		base_disp : compiler.pointer_sized = frame_base_slot_disp(dummy)
+		is_r10 : machine.u1 = std.integer.is_equal(reg, machine.r10)
+		tmp : compiler.assembler.register = x64.pick_reg(is_r10, machine.r11, machine.r10)
+		_ : compiler.pointer_sized = x64.push_r(tmp)
+		_ : compiler.pointer_sized = x64.load64(tmp, machine.rbp, base_disp)
+		flt : machine.u1 = x64.is_xmm(reg)
+		flt_blk : block = {
+			is_vec : machine.u1 = std.meta.types.is_vector(dummy)
+			vec_blk : block = {
+				_ : compiler.pointer_sized = x64.store_xmm128(tmp, offset, reg)
+			}
+			scalar_blk : block = {
+				pf2 : compiler.pointer_sized = 0xF2
+				_ : compiler.pointer_sized = x64.store_sse_mem(pf2, tmp, offset, reg)
+			}
+			_ : void = std.if(is_vec, vec_blk, scalar_blk)
+		}
+		gpr_blk : block = {
+			_ : compiler.pointer_sized = x64.store64(tmp, offset, reg)
+		}
+		_ : void = std.if(flt, flt_blk, gpr_blk)
+		_ : compiler.pointer_sized = x64.pop_r(tmp)
 	}
 
 	// Loads an incoming System V stack-passed argument `index` from `[rbp + 16 + 8*index]` (`T-Sig`).
@@ -721,6 +849,53 @@ export compiler_impl : namespace = {
 		_ : void = std.if(is_flt, flt_blk, gpr_blk)
 	}
 
+	load_frame_eightbyte_aligned : frame_eb_t = {
+		four : compiler.pointer_sized = 4
+		pf2 : compiler.pointer_sized = 0xF2
+		pf3 : compiler.pointer_sized = 0xF3
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		base_disp : compiler.pointer_sized = frame_base_slot_disp(dummy)
+		off : compiler.pointer_sized = std.integer.add(frame_offset, chunk_offset)
+		is_flt : machine.u1 = x64.is_xmm(reg)
+		flt_blk : block = {
+			_ : compiler.pointer_sized = x64.push_r(machine.r11)
+			_ : compiler.pointer_sized = x64.load64(machine.r11, machine.rbp, base_disp)
+			small4 : machine.u1 = std.integer.is_less_equal(chunk_bytes, four)
+			pref : compiler.pointer_sized = x64.pick(small4, pf3, pf2)
+			_ : compiler.pointer_sized = x64.load_sse_mem(pref, reg, machine.r11, off)
+			_ : compiler.pointer_sized = x64.pop_r(machine.r11)
+		}
+		gpr_blk : block = {
+			_ : compiler.pointer_sized = x64.load64(reg, machine.rbp, base_disp)
+			_ : compiler.pointer_sized = x64.load64(reg, reg, off)
+		}
+		_ : void = std.if(is_flt, flt_blk, gpr_blk)
+	}
+
+	store_frame_eightbyte_aligned : frame_eb_t = {
+		four : compiler.pointer_sized = 4
+		pf2 : compiler.pointer_sized = 0xF2
+		pf3 : compiler.pointer_sized = 0xF3
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		base_disp : compiler.pointer_sized = frame_base_slot_disp(dummy)
+		off : compiler.pointer_sized = std.integer.add(frame_offset, chunk_offset)
+		is_r10 : machine.u1 = std.integer.is_equal(reg, machine.r10)
+		tmp : compiler.assembler.register = x64.pick_reg(is_r10, machine.r11, machine.r10)
+		_ : compiler.pointer_sized = x64.push_r(tmp)
+		_ : compiler.pointer_sized = x64.load64(tmp, machine.rbp, base_disp)
+		is_flt : machine.u1 = x64.is_xmm(reg)
+		flt_blk : block = {
+			small4 : machine.u1 = std.integer.is_less_equal(chunk_bytes, four)
+			pref : compiler.pointer_sized = x64.pick(small4, pf3, pf2)
+			_ : compiler.pointer_sized = x64.store_sse_mem(pref, tmp, off, reg)
+		}
+		gpr_blk : block = {
+			_ : compiler.pointer_sized = x64.store64(tmp, off, reg)
+		}
+		_ : void = std.if(is_flt, flt_blk, gpr_blk)
+		_ : compiler.pointer_sized = x64.pop_r(tmp)
+	}
+
 	// Copies a `MEMORY`-class incoming stack aggregate from `[rbp + 16 + 8*slot]` into its local frame slot.
 	copy_stack_agg_t : type = (frame_offset: compiler.pointer_sized, stack_slot: compiler.pointer_sized, byte_count: compiler.pointer_sized)
 	_ : type = compiler.never_comptime(copy_stack_agg_t)
@@ -731,9 +906,8 @@ export compiler_impl : namespace = {
 		scaled : compiler.pointer_sized = std.integer.multiply(stack_slot, eight)
 		src_disp : compiler.pointer_sized = std.integer.add(sixteen, scaled)
 		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		dst_disp : compiler.pointer_sized = frame_disp(dummy, frame_offset)
 		_ : compiler.pointer_sized = x64.lea_mem(machine.r10, machine.rbp, src_disp)
-		_ : compiler.pointer_sized = x64.lea_mem(machine.r11, machine.rbp, dst_disp)
+		_ : void = lea_frame_slot(machine.r11, dummy, frame_offset)
 		_ : void = copy_memory_loop(machine.r11, machine.r10, zero, byte_count)
 	}
 
@@ -741,10 +915,8 @@ export compiler_impl : namespace = {
 	copy_frame_to_frame : copy_stack_agg_t = {
 		zero : compiler.pointer_sized = 0
 		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		dst_disp : compiler.pointer_sized = frame_disp(dummy, frame_offset)
-		src_disp : compiler.pointer_sized = frame_disp(dummy, stack_slot)
-		_ : compiler.pointer_sized = x64.lea_mem(machine.r10, machine.rbp, src_disp)
-		_ : compiler.pointer_sized = x64.lea_mem(machine.r11, machine.rbp, dst_disp)
+		_ : void = lea_frame_slot(machine.r10, dummy, stack_slot)
+		_ : void = lea_frame_slot(machine.r11, dummy, frame_offset)
 		_ : void = copy_memory_loop(machine.r11, machine.r10, zero, byte_count)
 	}
 
@@ -754,9 +926,8 @@ export compiler_impl : namespace = {
 	load_aggregate_mem : mem_agg_t = {
 		zero : compiler.pointer_sized = 0
 		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		dst_disp : compiler.pointer_sized = frame_disp(dummy, frame_offset)
 		_ : compiler.pointer_sized = x64.lea_mem(machine.r10, ptr_reg, field_offset)
-		_ : compiler.pointer_sized = x64.lea_mem(machine.r11, machine.rbp, dst_disp)
+		_ : void = lea_frame_slot(machine.r11, dummy, frame_offset)
 		_ : void = copy_memory_loop(machine.r11, machine.r10, zero, byte_count)
 	}
 
@@ -764,9 +935,8 @@ export compiler_impl : namespace = {
 	store_aggregate_mem : mem_agg_t = {
 		zero : compiler.pointer_sized = 0
 		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		src_disp : compiler.pointer_sized = frame_disp(dummy, frame_offset)
 		_ : compiler.pointer_sized = x64.lea_mem(machine.r10, ptr_reg, field_offset)
-		_ : compiler.pointer_sized = x64.lea_mem(machine.r11, machine.rbp, src_disp)
+		_ : void = lea_frame_slot(machine.r11, dummy, frame_offset)
 		_ : void = copy_memory_loop(machine.r10, machine.r11, zero, byte_count)
 	}
 
@@ -810,10 +980,9 @@ export compiler_impl : namespace = {
 	return_aggregate_sret : ret_agg_sret_t = {
 		zero : compiler.pointer_sized = 0
 		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		src_disp : compiler.pointer_sized = frame_disp(dummy, frame_offset)
-		sret_disp : compiler.pointer_sized = frame_disp(dummy, sret_offset)
-		_ : compiler.pointer_sized = x64.load64(machine.r11, machine.rbp, sret_disp)
-		_ : compiler.pointer_sized = x64.lea_mem(machine.r10, machine.rbp, src_disp)
+		_ : void = lea_frame_slot(machine.r11, dummy, sret_offset)
+		_ : compiler.pointer_sized = x64.load64(machine.r11, machine.r11, zero)
+		_ : void = lea_frame_slot(machine.r10, dummy, frame_offset)
 		_ : void = copy_memory_loop(machine.r11, machine.r10, zero, byte_count)
 		_ : compiler.pointer_sized = x64.mov_rr(machine.rax, machine.r11)
 		_ : void = epilogue(function)
@@ -885,17 +1054,15 @@ export compiler_impl : namespace = {
 	sysv_push_stack_aggregate : copy_stack_agg_t = {
 		zero : compiler.pointer_sized = 0
 		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		src_disp : compiler.pointer_sized = frame_disp(dummy, frame_offset)
 		_ : compiler.pointer_sized = x64.sub_rsp(byte_count)
-		_ : compiler.pointer_sized = x64.lea_mem(machine.r10, machine.rbp, src_disp)
+		_ : void = lea_frame_slot(machine.r10, dummy, frame_offset)
 		_ : void = copy_memory_loop(machine.rsp, machine.r10, zero, stack_slot)
 	}
 
 	// Pushes the runtime address of a local frame slot onto the stack for hidden `sret` marshaling.
 	sysv_push_frame_address : rsp_imm_t = {
 		dummy : compiler.entity = compiler.entity_of(machine.u64)
-		disp : compiler.pointer_sized = frame_disp(dummy, amount)
-		_ : compiler.pointer_sized = x64.lea_mem(machine.r10, machine.rbp, disp)
+		_ : void = lea_frame_slot(machine.r10, dummy, amount)
 		_ : compiler.pointer_sized = x64.push_r(machine.r10)
 	}
 

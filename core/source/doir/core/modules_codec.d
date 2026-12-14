@@ -812,6 +812,7 @@ package(doir.core) void registerModuleComponents() {
 	cast(void) ecrs.registry.componentId!(doir.core.components.types.ExceptionPersonality)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.lowering.ExtraSuccessor)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.effects.FrozenFlags)();
+	cast(void) ecrs.registry.componentId!(doir.core.components.effects.FrozenAlignment)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.effects.FrozenRoot)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.effects.On)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.effects.Overloads)();
@@ -936,6 +937,10 @@ private bool copyCoreMetadataComponents(ref const ecrs.context.Context source, r
 		foreach (labelEntity; fp.dynarray.slice(extra.related))
 			if (!fp.dynarray.pushBack(outExtra.related, stageEntity(map, labelEntity))) return false;
 	}
+	if (const frozen = ecrs.context.findComponent!(doir.core.components.effects.FrozenFlags)(source, hostEntity))
+		if (!ecrs.context.setComponent!(doir.core.components.effects.FrozenFlags)(*destination, stagedEntity, *frozen)) return false;
+	if (const frozenAlign = ecrs.context.findComponent!(doir.core.components.effects.FrozenAlignment)(source, hostEntity))
+		if (!ecrs.context.setComponent!(doir.core.components.effects.FrozenAlignment)(*destination, stagedEntity, *frozenAlign)) return false;
 	return true;
 }
 
@@ -968,8 +973,6 @@ private bool copyTypeAndEffectComponents(ref const ecrs.context.Context source, 
 	if (const attrId = ecrs.context.findComponent!(doir.core.components.types.AttributeId)(source, hostEntity))
 		if (!ecrs.context.setComponent!(doir.core.components.types.AttributeId)(*destination, stagedEntity, *attrId)) return false;
 	if (!copyCoreMetadataComponents(source, map, tables, hostEntity, stagedEntity)) return false;
-	if (const frozen = ecrs.context.findComponent!(doir.core.components.effects.FrozenFlags)(source, hostEntity))
-		if (!ecrs.context.setComponent!(doir.core.components.effects.FrozenFlags)(*destination, stagedEntity, *frozen)) return false;
 	if (const on = ecrs.context.findComponent!(doir.core.components.effects.On)(source, hostEntity)) {
 		auto outOn = ecrs.context.addComponent!(doir.core.components.effects.On)(*destination, stagedEntity);
 		if (outOn is null) return false;

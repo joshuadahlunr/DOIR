@@ -279,6 +279,25 @@ export comptime_impl : namespace = {
 			_ : compiler.pointer_sized = push_const(fn_id)
 			_ : compiler.pointer_sized = call_dispatch(out)
 		}
+		allocate_aligned : (T: type, alignment_bytes: compiler.pointer_sized) -> _ = {
+			fn_id : compiler.pointer_sized = 2
+			zero : compiler.pointer_sized = 0
+			out : compiler.assembler.register = compiler.assembler.return_register(compiler.byte_pointer)
+			kind : compiler.entity = std.meta.entity_of(T)
+			size_bits : compiler.pointer_sized = std.meta.types.size_bits(kind)
+			align_bits : compiler.pointer_sized = std.meta.types.align_bits(kind)
+			size_bytes : compiler.pointer_sized = x64.bytes(size_bits)
+			type_align : compiler.pointer_sized = x64.bytes(align_bits)
+			use_req : machine.u1 = std.integer.is_greater(alignment_bytes, type_align)
+			eff_align : compiler.pointer_sized = x64.pick(use_req, alignment_bytes, type_align)
+			_ : compiler.pointer_sized = push_const(zero)
+			_ : compiler.pointer_sized = push_const(zero)
+			_ : compiler.pointer_sized = push_const(zero)
+			_ : compiler.pointer_sized = push_const(eff_align)
+			_ : compiler.pointer_sized = push_const(size_bytes)
+			_ : compiler.pointer_sized = push_const(fn_id)
+			_ : compiler.pointer_sized = call_dispatch(out)
+		}
 		allocate_array : (T: type, count: machine.pointer_sized) -> _ = {
 			fn_id : compiler.pointer_sized = 18
 			zero : compiler.pointer_sized = 0

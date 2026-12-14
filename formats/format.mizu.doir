@@ -71,9 +71,21 @@ export compiler_impl : namespace = {
 		static_sz : compiler.pointer_sized = compiler.position(s_static)
 		tdata_sz : compiler.pointer_sized = compiler.position(s_tdata)
 		tbss_sz : compiler.pointer_sized = compiler.position(s_tbss)
-		tdata_plus : compiler.pointer_sized = std.integer.add(tdata_sz, %15)
-		mask15 : compiler.pointer_sized = std.bitwise_not(%15)
-		tdata_aligned : compiler.pointer_sized = std.bitwise_and(tdata_plus, mask15)
+		has_tbss : machine.u1 = std.integer.is_greater(tbss_sz, %0)
+		tbss_al_y : block = {
+			raw_al : compiler.pointer_sized = compiler.sections.content_alignment(object.thread_local_zero)
+			gt16 : machine.u1 = std.integer.is_greater(raw_al, %16)
+			pick_raw : block = { _ : _ = std.block_result(raw_al) ; }
+			pick_16 : block = { _ : _ = std.block_result(%16) ; }
+			chosen : compiler.pointer_sized = std.if(gt16, pick_raw, pick_16)
+			_ : _ = std.block_result(chosen)
+		}
+		tbss_al_n : block = { _ : _ = std.block_result(%16) ; }
+		tbss_align : compiler.pointer_sized = std.if(has_tbss, tbss_al_y, tbss_al_n)
+		tbss_mask : compiler.pointer_sized = std.integer.subtract(tbss_align, %1)
+		tdata_plus : compiler.pointer_sized = std.integer.add(tdata_sz, tbss_mask)
+		inv_mask : compiler.pointer_sized = std.bitwise_not(tbss_mask)
+		tdata_aligned : compiler.pointer_sized = std.bitwise_and(tdata_plus, inv_mask)
 		tls_total_sz : compiler.pointer_sized = std.integer.add(tdata_aligned, tbss_sz)
 		seg_sum : compiler.pointer_sized = std.integer.add(static_sz, tls_total_sz)
 		has_segments : machine.u1 = std.integer.is_greater(seg_sum, %0)

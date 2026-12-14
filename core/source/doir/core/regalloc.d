@@ -174,6 +174,7 @@ struct AllocationResult {
 	uint spillSlotCount = 0; /// Number of scalar stack spill slots assigned.
 	uint spillBytes = 0; /// Total byte size reserved for scalar spill slots.
 	uint stackFrameBytes = 0; /// Total aligned local frame bytes (spills plus `std.stack.allocate` slots).
+	uint stackFrameAlignment = 8; /// Maximum byte alignment required by any local spill, aggregate, or stack slot.
 	uint sretSlotOffset = uint.max; /// Frame byte offset storing the incoming hidden `sret` pointer (`uint.max` when unused).
 	bool hasSret = false; /// True when the function returns a System V `MEMORY`-class aggregate through hidden `rdi`.
 	bool usedProvenanceRoles = false; /// True when `LoweredFrom.role` loop metadata was available.
@@ -1429,7 +1430,7 @@ private bool discoverStatements(ref Allocator state) {
 		}
 		if (isCallClobberingStatement(state, statement, callee, path, builtin))
 			if (!fp.dynarray.pushBack(state.callPositions, pos)) return refuse(state);
-		if (path == "stack.allocate")
+		if (path == "stack.allocate" || path == "stack.allocate_aligned")
 			if (!recordStackAllocation(state, statement)) return false;
 		if (!producesRuntimeValue(*evaluation, statement, path, builtin)) continue;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
@@ -1458,6 +1459,11 @@ private bool recordStackAllocation(ref Allocator state, ecrs.registry.EntityId s
 				alignBytes = alignVal == 0 ? 1 : cast(uint) alignVal;
 			}
 		}
+	}
+	if (inputs !is null && fp.dynarray.size(inputs.related) >= 2) {
+		const requested = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, inputs.related[1]);
+		if (requested !is null && requested.kind == doir.core.components.semantics.ComptimeKind.integer && requested.bits > alignBytes && requested.bits <= uint.max)
+			alignBytes = cast(uint) requested.bits;
 	}
 	if (!fp.dynarray.pushBack(state.result.stackAllocations, StackAllocation([statement], 0, sizeBytes, alignBytes)))
 		return refuse(state);
@@ -1870,6 +1876,7 @@ private bool spillInterval(ref Allocator state, size_t intervalIndex, ref bool[m
 private uint allocateAggregateSlot(ref Allocator state, uint byteSize, uint alignBytes) {
 	immutable minAlign = state.profile.spillAlignment == 0 ? 8 : state.profile.spillAlignment;
 	immutable alignment = alignBytes > minAlign ? alignBytes : minAlign;
+	if (alignment > state.result.stackFrameAlignment) state.result.stackFrameAlignment = alignment;
 	immutable minBytes = state.profile.spillSlotBytes == 0 ? 8 : state.profile.spillSlotBytes;
 	immutable paddedBytes = cast(uint) fp.algorithms.alignUp(byteSize < minBytes ? minBytes : byteSize, minAlign);
 	immutable offset = cast(uint) fp.algorithms.alignUp(state.result.spillBytes, alignment);
@@ -1885,6 +1892,7 @@ private uint allocateSpillSlot(ref Allocator state, RegisterClass regClass) {
 	immutable alignment = regClass == RegisterClass.vector
 		? (state.profile.vectorSpillAlignment == 0 ? 16 : state.profile.vectorSpillAlignment)
 		: (state.profile.spillAlignment == 0 ? 8 : state.profile.spillAlignment);
+	if (alignment > state.result.stackFrameAlignment) state.result.stackFrameAlignment = alignment;
 	immutable offset = cast(uint) fp.algorithms.alignUp(state.result.spillBytes, alignment);
 	state.result.spillBytes = offset + slotBytes;
 	++state.result.spillSlotCount;
@@ -1898,11 +1906,13 @@ private bool layoutStackFrame(ref Allocator state) {
 	uint cursor = state.result.spillBytes;
 	foreach (ref slot; fp.dynarray.slice(state.result.stackAllocations)) {
 		immutable alignVal = slot.alignBytes == 0 ? 1 : slot.alignBytes;
+		if (alignVal > state.result.stackFrameAlignment) state.result.stackFrameAlignment = alignVal;
 		cursor = cast(uint) fp.algorithms.alignUp(cursor, alignVal);
 		slot.offset = cursor;
 		cursor += slot.sizeBytes;
 	}
-	state.result.stackFrameBytes = cast(uint) fp.algorithms.alignUp(cursor, 16);
+	immutable frameAlign = state.result.stackFrameAlignment > 16 ? state.result.stackFrameAlignment : 16;
+	state.result.stackFrameBytes = cast(uint) fp.algorithms.alignUp(cursor, frameAlign);
 	return true;
 }
 
@@ -1975,7 +1985,7 @@ version(unittest) {
 		~ "\tassembler : namespace = {\n\t\tregister : type = comptime_base_type(%64, %64)\n\t\tpin_register : (T: type, value: T, reg: register) -> register\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t}\n}\n";
 
 	private enum testStd = "std : namespace = {\n"
-		~ "\tu1 : alias = machine.u1\n\tu32 : alias = machine.u32\n\tu64 : alias = machine.u64\n\tf64 : alias = machine.f64\n\tpointer_sized : alias = machine.pointer_sized\n"
+		~ "\tu1 : alias = machine.u1\n\tu8 : alias = machine.u8\n\tu32 : alias = machine.u32\n\tu64 : alias = machine.u64\n\tf64 : alias = machine.f64\n\tpointer_sized : alias = machine.pointer_sized\n"
 		~ "\tnothing : void = void()\n"
 		~ "\tmeta : namespace = {\n\t\tentity : alias = compiler.entity\n\t}\n"
 		~ "\treturn : (T: deduced type, v: T) -> T\n\tblock_result : (T: deduced type, v: T) -> T\n"
@@ -1985,7 +1995,7 @@ version(unittest) {
 		~ "\tcomptime_to_runtime_t : type = (T: deduced type, v: T) -> T\n\t_ : type = compiler.never_comptime(comptime_to_runtime_t)\n\tcomptime_to_runtime : comptime_to_runtime_t\n"
 		~ "\tinteger : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t\tis_less : (T: deduced type, a: T, b: T) -> u1\n\t}\n"
 		~ "\tfloat : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t}\n"
-		~ "\tstack : namespace = {\n\t\tallocate : (T: type) -> _\n\t}\n"
+		~ "\tstack : namespace = {\n\t\tallocate : (T: type) -> _\n\t\tallocate_aligned : (T: type, a: pointer_sized) -> _\n\t}\n"
 		~ "\tpointers : namespace = {\n\t\tload : (T: deduced type, p: T) -> _\n\t\tstore : (T: deduced type, Tv: deduced type, p: T, v: Tv) -> Tv\n\t}\n}\n";
 
 	private struct Fixture {
@@ -2456,4 +2466,34 @@ version(unittest) {
 	assert(pArr.eightbytes[0] == SysVClass.sse, "f64[2] low eightbyte is SSE");
 	assert(pArr.eightbytes[1] == SysVClass.sse, "f64[2] high eightbyte is SSE");
 	assert(!classifySysV(fixture.evaluation, doir.core.resolution.builtinNamed(fixture.evaluation, "void")).isAggregate, "zero-size builtin void is not an aggregate");
+}
+
+@system unittest { // stack.allocate_aligned aligns slot offsets and bumps stackFrameAlignment and stackFrameBytes
+	Fixture fixture;
+	openFixture(fixture,
+		"u8_ptr : type = compiler.pointer(std.u8)\n"
+		~ "u64_ptr : type = compiler.pointer(std.u64)\n"
+		~ "aligned_fn : (v: std.u64) -> std.u64 = {\n"
+		~ "\tc64 : std.pointer_sized = 64\n"
+		~ "\tpad : u8_ptr = std.stack.allocate(std.u8)\n"
+		~ "\tslot : u64_ptr = std.stack.allocate_aligned(std.u64, c64)\n"
+		~ "\t_ : std.u64 = std.pointers.store(slot, v)\n"
+		~ "\tout : std.u64 = std.pointers.load(slot)\n"
+		~ "\t_ : _ = std.return(out)\n"
+		~ "}\n");
+	scope(exit) closeFixture(fixture);
+	immutable functionEntity = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program).related[2];
+	doir.core.lowering.LoweredFunction lowered;
+	scope(exit) doir.core.lowering.free(fixture.store, lowered);
+	assert(doir.core.lowering.lowerFunction(fixture.evaluation, functionEntity, null, lowered) == doir.core.lowering.Lowered.done, "lowers aligned_fn");
+	const profile = x64RegisterProfile();
+	AllocationResult result;
+	scope(exit) free(result);
+	assert(allocate(fixture.evaluation, lowered, profile, result), "allocates registers and aligned stack frame");
+	assert(fp.dynarray.size(result.stackAllocations) == 2, "records both stack allocations");
+	assert(result.stackAllocations[1].alignBytes == 64, "second slot carries 64-byte alignment");
+	assert((result.stackAllocations[1].offset & 63) == 0, "second slot offset is 64-byte aligned");
+	assert(result.stackFrameAlignment == 64, "frame records 64-byte required alignment");
+	assert((result.stackFrameBytes & 63) == 0, "frame size is a 64-byte multiple");
+	assert(result.stackFrameBytes >= 128, "frame size accommodates aligned slots");
 }

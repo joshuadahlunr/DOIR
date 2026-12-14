@@ -465,6 +465,8 @@ compiler : namespace = {
 		flags : word_t
 		address : word_t
 		size : word_t
+		// Highest alignment in bytes required by static slots placed in `s`, or `1` if none (`O-Format`, `MEM-Static`).
+		content_alignment : word_t
 		byte_at_t : type = (s: section, offset: pointer_sized) -> byte	// Comptime
 		byte_at : byte_at_t
 		// Appends every placed byte of `from` to `to`, so a writer copies a section without a loop over its bytes; a zero-filled `from` appends its size in zeros.
@@ -699,6 +701,8 @@ compiler : namespace = {
 		// Frame and callee-saved layout queries for `compiler_impl.prologue` and `epilogue` (`REG-Phys`).
 		frame_size_t : type = (function: entity) -> pointer_sized	// Comptime
 		frame_size : frame_size_t
+		// Required byte alignment of `function`'s local stack frame (`MEM-Stack`, `REG-Phys`).
+		frame_alignment : frame_size_t
 		callee_saved_count : frame_size_t
 		callee_saved_at_t : type = (function: entity, i: pointer_sized) -> register	// Comptime
 		callee_saved_at : callee_saved_at_t

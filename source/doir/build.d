@@ -3300,7 +3300,8 @@ private bool isAssemblerRuntimeBuiltin(const(char)[] path) {
 	return path == "indicate_return" || path == "argument_count" || path == "argument"
 		|| path == "assembler.register_for" || path == "assembler.return_register"
 		|| path == "assembler.placed_label" || path == "assembler.label_number"
-		|| path == "assembler.frame_size" || path == "assembler.callee_saved_count"
+		|| path == "assembler.frame_size" || path == "assembler.frame_alignment"
+		|| path == "assembler.callee_saved_count"
 		|| path == "assembler.callee_saved_at" || path == "assembler.stack_offset"
 		|| path == "assembler.pin_register" || path == "assembler.share_register";
 }

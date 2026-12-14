@@ -48,6 +48,16 @@ struct AttributesLog {
 	mixin doir.core.logs.Log!(ecrs.relation.Relation!2);
 }
 
+/// The explicit minimum alignments in bits `std.types.set_alignment_bits` applied to a type, each at a position (`S-Field`, `M-Lexical`).
+struct AlignmentLog {
+	mixin doir.core.logs.Log!ulong;
+}
+
+/// The explicit minimum alignment in bits of a frozen type, folded from `AlignmentLog` at freeze (`L-Freeze`, `S-Field`).
+struct FrozenAlignment {
+	ulong alignmentBits; /// Explicit minimum alignment in bits, or zero if none was applied.
+}
+
 
 // --- frozen ------------------------------------------------------------------
 
@@ -72,6 +82,7 @@ struct FrozenRoot {
 	static assert(ecrs.registry.hasRemapEntities!OverloadsLog, "OverloadsLog must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!OnLog, "OnLog must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!AttributesLog, "AttributesLog must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!AlignmentLog, "AlignmentLog must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!On, "On must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!Overloads, "Overloads must have remapEntities");
 }

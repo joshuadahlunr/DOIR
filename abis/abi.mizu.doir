@@ -103,13 +103,30 @@ export compiler_impl : namespace = {
 	// Frame setup below `function`'s entry label: pushes the local frame, return address, and used callee-saved registers onto Mizu's stack.
 	prologue : frame_t = {
 		zero : compiler.pointer_sized = 0
-		frame : compiler.pointer_sized = compiler.assembler.frame_size(function)
-		count : compiler.pointer_sized = compiler.assembler.callee_saved_count(function)
+		one : compiler.pointer_sized = 1
 		eight : compiler.pointer_sized = 8
+		frame : compiler.pointer_sized = compiler.assembler.frame_size(function)
+		align : compiler.pointer_sized = compiler.assembler.frame_alignment(function)
+		count : compiler.pointer_sized = compiler.assembler.callee_saved_count(function)
 		saved_bytes : compiler.pointer_sized = saved_bytes_loop(function, zero, count)
 		ra_end : compiler.pointer_sized = std.integer.add(frame, eight)
-		total : compiler.pointer_sized = std.integer.add(ra_end, saved_bytes)
-		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.stack_push_immediate, machine.x0, total)
+		base_total : compiler.pointer_sized = std.integer.add(ra_end, saved_bytes)
+		need_align : machine.u1 = std.integer.is_greater(align, eight)
+		al_blk : block = {
+			total : compiler.pointer_sized = std.integer.add(base_total, eight)
+			mask : compiler.pointer_sized = std.integer.subtract(align, one)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.stack_push_immediate, machine.x0, total)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_to_stack, machine.t16, machine.x0, machine.x0)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t15, mask)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.bitwise_and, machine.t15, machine.t16, machine.t15)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_push, machine.x0, machine.t15, machine.x0)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, base_total)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, machine.t15, machine.t16)
+		}
+		std_blk : block = {
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.stack_push_immediate, machine.x0, base_total)
+		}
+		_ : void = std.if(need_align, al_blk, std_blk)
 		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, frame)
 		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, machine.ra, machine.t16)
 		_ : void = save_callee_saved(function, zero, count, ra_end)
@@ -117,16 +134,28 @@ export compiler_impl : namespace = {
 	// Restores callee-saved registers and `ra`, then pops the active Mizu stack frame.
 	teardown_frame : frame_t = {
 		zero : compiler.pointer_sized = 0
-		frame : compiler.pointer_sized = compiler.assembler.frame_size(function)
-		count : compiler.pointer_sized = compiler.assembler.callee_saved_count(function)
 		eight : compiler.pointer_sized = 8
+		frame : compiler.pointer_sized = compiler.assembler.frame_size(function)
+		align : compiler.pointer_sized = compiler.assembler.frame_alignment(function)
+		count : compiler.pointer_sized = compiler.assembler.callee_saved_count(function)
 		saved_bytes : compiler.pointer_sized = saved_bytes_loop(function, zero, count)
 		ra_end : compiler.pointer_sized = std.integer.add(frame, eight)
-		total : compiler.pointer_sized = std.integer.add(ra_end, saved_bytes)
+		base_total : compiler.pointer_sized = std.integer.add(ra_end, saved_bytes)
 		_ : void = restore_callee_saved(function, zero, count, ra_end)
 		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, frame)
 		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, machine.ra, machine.t16, machine.x0)
-		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.stack_pop_immediate, machine.x0, total)
+		need_align : machine.u1 = std.integer.is_greater(align, eight)
+		al_blk : block = {
+			total : compiler.pointer_sized = std.integer.add(base_total, eight)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, base_total)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, machine.t15, machine.t16, machine.x0)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_pop, machine.x0, machine.t15, machine.x0)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.stack_pop_immediate, machine.x0, total)
+		}
+		std_blk : block = {
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.stack_pop_immediate, machine.x0, base_total)
+		}
+		_ : void = std.if(need_align, al_blk, std_blk)
 	}
 	// Teardown: restores callee-saved registers and `ra`, pops the frame, and returns.
 	epilogue : frame_t = {
