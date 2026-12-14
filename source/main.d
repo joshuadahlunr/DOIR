@@ -6,10 +6,10 @@
 ///                                   check and build each file, writing the files the builds ask for, relative to the working directory, only if every build succeeds (`O-Artifact`); exit 1 if any file has an error
 ///     doir check [-D"declaration"]... [--module-root dir] [--comptime-timeout seconds] file.doir...
 ///                                   check and evaluate each file as a build would, writing nothing
-///     doir module [-o out.bin.doir] [--module-root dir] [--strict-portable] [--bundle-deps] [-D"declaration"]... entry.doir
-///                                   link `entry.doir` and its directory-subtree `.doir` submodules into one unified `.bin.doir` library
-///     doir module --humanize [--interface-only] [-o out.doir] file.bin.doir
-///                                   emit human-readable formatted `.doir` source for a `.bin.doir` module
+///     doir --humanize [--interface-only] [-o out.doir] file.bin.doir
+///                                   convert a `.bin.doir` module back into human-readable formatted `.doir` source
+///     doir --debug-print [-D"declaration"]... [--module-root dir] [--comptime-timeout seconds] file.doir...
+///                                   evaluate each file without writing artifacts and print its IR with ECRS debugging annotations (`doir.printer.printDebug`)
 ///     doir lsp [--module-root dir]  serve the Language Server Protocol on stdin and stdout (`doir.lsp.server`)
 ///
 /// A `-D` declaration is one line of DOIR, `-D"platform_windows : compiler.pointer_sized = 1"` or `-D "..."`, appended to the builtin block (`doir.core.paste.appendText`), so it names only what that declares.
@@ -416,128 +416,122 @@ private fp.string.String preludeOf(const(char)[] executable) {
 	return fp.string.String.init;
 }
 
-// Parsed arguments for `doir module`.
-private struct ModuleArgs {
+// Parsed arguments for `doir --humanize`.
+private struct HumanizeArgs {
 	const(char)[] inputPath;
 	const(char)[] outputPath;
-	const(char)[] moduleRoot;
-	fp.dynarray.DynamicArray!(const(char)[]) defines;
-	double comptimeTimeout = 0;
-	doir.comptime.ComptimeHost comptimeHost = doir.comptime.ComptimeHost.auto_;
-	bool humanize = false;
 	bool interfaceOnly = false;
-	bool strictPortable = false;
-	bool bundleDeps = false;
 }
 
-private bool parseModuleArgs(ref ModuleArgs parsed, int argc, char** argv) {
+private bool parseHumanizeArgs(ref HumanizeArgs parsed, int argc, char** argv) {
 	for (int index = 2; index < argc; ++index) {
 		const argument = fp.string.slice(argv[index]);
-		if (argument == "--humanize") { parsed.humanize = true; continue; }
 		if (argument == "--interface-only") { parsed.interfaceOnly = true; continue; }
-		if (argument == "--strict-portable") { parsed.strictPortable = true; continue; }
-		if (argument == "--bundle-deps") { parsed.bundleDeps = true; continue; }
 		if (argument == "-o" || argument == "--output") {
 			if (++index < argc && fp.string.slice(argv[index]).length > 0) { parsed.outputPath = fp.string.slice(argv[index]); continue; }
-			cast(void) fp.io.print(fp.io.Console.error, "doir module: -o requires an output file path\n");
+			cast(void) fp.io.print(fp.io.Console.error, "doir --humanize: -o requires an output file path\n");
 			return false;
 		}
 		if (fp.string.startsWith(argument, "--output=")) {
 			parsed.outputPath = argument["--output=".length .. $];
 			if (parsed.outputPath.length > 0) continue;
-			cast(void) fp.io.print(fp.io.Console.error, "doir module: --output= requires a non-empty file path\n");
+			cast(void) fp.io.print(fp.io.Console.error, "doir --humanize: --output= requires a non-empty file path\n");
 			return false;
 		}
-		if (fp.string.startsWith(argument, "--module-root=")) {
-			parsed.moduleRoot = argument["--module-root=".length .. $];
-			if (parsed.moduleRoot.length > 0) continue;
-			cast(void) fp.io.print(fp.io.Console.error, "doir module: --module-root needs a directory path\n");
+		if (!fp.string.startsWith(argument, "-")) {
+			if (parsed.inputPath.length == 0) { parsed.inputPath = argument; continue; }
+			cast(void) fp.io.print(fp.io.Console.error, "doir --humanize: expected a single `.bin.doir` input file, got extra `", argument, "`\n");
 			return false;
 		}
-		if (argument == "--module-root") {
-			if (++index < argc && fp.string.slice(argv[index]).length > 0) { parsed.moduleRoot = fp.string.slice(argv[index]); continue; }
-			cast(void) fp.io.print(fp.io.Console.error, "doir module: --module-root needs a directory path\n");
-			return false;
-		}
-		if (!parseModuleExtraOption(parsed, argument, index, argc, argv)) return false;
+		cast(void) fp.io.print(fp.io.Console.error, "doir --humanize: unknown option `", argument, "`\n");
+		return false;
 	}
 	if (parsed.inputPath.length == 0) {
-		cast(void) fp.io.print(fp.io.Console.error, "usage: doir module [-o out.bin.doir] [--module-root dir] [--strict-portable] [--bundle-deps] entry.doir\n       doir module --humanize [--interface-only] [-o out.doir] file.bin.doir\n");
+		cast(void) fp.io.print(fp.io.Console.error, "usage: doir --humanize [--interface-only] [-o out.doir] file.bin.doir\n");
 		return false;
 	}
 	return true;
 }
 
-private bool parseModuleExtraOption(ref ModuleArgs parsed, const(char)[] argument, ref int index, int argc, char** argv) {
-	if (!fp.string.startsWith(argument, "-")) {
-		if (parsed.inputPath.length == 0) { parsed.inputPath = argument; return true; }
-		cast(void) fp.io.print(fp.io.Console.error, "doir module: expected a single input file, got extra `", argument, "`\n");
-		return false;
-	}
-	if (fp.string.startsWith(argument, "--comptime-host=")) {
-		if (doir.comptime.parseComptimeHost(argument[16 .. $], parsed.comptimeHost)) return true;
-		cast(void) fp.io.print(fp.io.Console.error, "doir module: --comptime-host expects jit, mizu, or auto\n");
-		return false;
-	}
-	if (argument == "--comptime-host") {
-		if (++index < argc && doir.comptime.parseComptimeHost(fp.string.slice(argv[index]), parsed.comptimeHost)) return true;
-		cast(void) fp.io.print(fp.io.Console.error, "doir module: --comptime-host expects jit, mizu, or auto\n");
-		return false;
-	}
-	if (argument == "--comptime-timeout") {
-		const seconds = ++index < argc ? fp.string.numbers.parseFloat(fp.string.slice(argv[index])) : typeof(fp.string.numbers.parseFloat("")).init;
-		if (!seconds.isNull && !(seconds.get.value <= 0) && seconds.get.value < 1e9) { parsed.comptimeTimeout = seconds.get.value; return true; }
-		cast(void) fp.io.print(fp.io.Console.error, "doir module: --comptime-timeout needs a positive number of seconds\n");
-		return false;
-	}
-	if (fp.string.startsWith(argument, "-D")) {
-		const(char)[] declaration = argument[2 .. $];
-		if (declaration.length == 0 && ++index < argc) declaration = fp.string.slice(argv[index]);
-		if (declaration.length > 0 && fp.dynarray.pushBack(parsed.defines, declaration)) return true;
-		cast(void) fp.io.print(fp.io.Console.error, "doir module: -D needs a declaration\n");
-		return false;
-	}
-	cast(void) fp.io.print(fp.io.Console.error, "doir module: unknown option `", argument, "`\n");
-	return false;
-}
-
-private int runModuleCommand(int argc, char** argv, const(char)[] preludeDir) {
-	ModuleArgs parsed;
-	scope(exit) fp.dynarray.free(parsed.defines);
-	if (!parseModuleArgs(parsed, argc, argv)) return 1;
-
+private int runHumanizeCommand(int argc, char** argv, const(char)[] preludeDir) {
+	HumanizeArgs parsed;
+	if (!parseHumanizeArgs(parsed, argc, argv)) return 1;
 	diagnose.Manager manager;
 	scope(exit) diagnose.free(manager);
-	if (parsed.humanize) {
-		fp.string.String text;
-		scope(exit) fp.string.free(text);
-		immutable view = parsed.interfaceOnly ? doir.printer.HumanizeView.interfaceOnly : doir.printer.HumanizeView.full;
-		if (!doir.modules.humanizeModule(parsed.inputPath, preludeDir, view, text, manager)) return printAll(manager);
-		const bytes = fp.string.slice(text);
-		if (parsed.outputPath.length > 0) {
-			if (!doir.module_cache.writeFileAtomic(parsed.outputPath, cast(const(ubyte)[]) bytes)) {
-				cast(void) fp.io.print(fp.io.Console.error, "doir module: cannot write `", parsed.outputPath, "`\n");
-				return 1;
-			}
-			return 0;
+	fp.string.String text;
+	scope(exit) fp.string.free(text);
+	immutable view = parsed.interfaceOnly ? doir.printer.HumanizeView.interfaceOnly : doir.printer.HumanizeView.full;
+	if (!doir.modules.humanizeModule(parsed.inputPath, preludeDir, view, text, manager)) return printAll(manager);
+	const bytes = fp.string.slice(text);
+	if (parsed.outputPath.length > 0) {
+		if (!doir.module_cache.writeFileAtomic(parsed.outputPath, cast(const(ubyte)[]) bytes)) {
+			cast(void) fp.io.print(fp.io.Console.error, "doir --humanize: cannot write `", parsed.outputPath, "`\n");
+			return 1;
 		}
-		return fp.io.writeAll(fp.io.Console.output, bytes) ? 0 : 1;
+		return 0;
 	}
+	return fp.io.writeAll(fp.io.Console.output, bytes) ? 0 : 1;
+}
 
-	doir.modules.ModuleBuildOptions options;
-	options.prelude = doir.build.Prelude(preludeDir, parsed.moduleRoot);
-	options.entryPath = parsed.inputPath;
-	options.outputPath = parsed.outputPath;
-	options.defines = fp.dynarray.slice(parsed.defines);
-	options.comptimeTimeout = parsed.comptimeTimeout;
-	options.comptimeHost = parsed.comptimeHost;
-	options.strictPortable = parsed.strictPortable;
-	options.bundleDeps = parsed.bundleDeps;
-	auto built = doir.modules.buildUnifiedModule(options, manager);
-	scope(exit) doir.modules.free(built);
-	immutable status = printAll(manager);
-	if (built.ok && status == 0) return 0;
-	return 1;
+private bool debugPrintOneFile(const(char)* path, ref const Inputs inputs, doir.build.Prelude prelude) {
+	const pathSlice = fp.string.slice(path);
+	diagnose.Manager manager;
+	scope(exit) diagnose.free(manager);
+	const read = fp.io.readFile(pathSlice);
+	if (read.isNull) {
+		if (!reportUnreadable(manager, path)) { cast(void) outOfMemory(); return false; }
+		cast(void) printAll(manager);
+		return false;
+	}
+	auto text = cast(fp.string.String) read.get;
+	scope(exit) fp.string.free(text);
+
+	doir.build.Build build;
+	scope(exit) doir.build.free(build);
+	if (!doir.build.open(build, prelude, pathSlice, fp.string.slice(text), doir.build.Role.program, fp.dynarray.slice(inputs.defines))) {
+		cast(void) outOfMemory();
+		return false;
+	}
+	build.ignoreBuildRequests = true;
+	build.comptime.timeout = inputs.comptimeTimeout;
+	build.comptime.host = inputs.comptimeHost;
+	immutable outcome = doir.build.evaluate(build);
+	if (outcome == doir.build.Outcome.refused) {
+		cast(void) outOfMemory();
+		return false;
+	}
+	if (build.subject != ecrs.registry.invalidEntity) {
+		const printedOpt = doir.printer.printDebug(*build.activeEngine.store, *build.activeStrings, build.subject, pathSlice, build.emit.lastPlaced);
+		if (printedOpt.isNull) {
+			cast(void) outOfMemory();
+			return false;
+		}
+		auto printed = cast(fp.string.String) printedOpt.get;
+		scope(exit) fp.string.free(printed);
+		if (!fp.io.writeAll(fp.io.Console.output, fp.string.slice(printed))) return false;
+	}
+	if (!doir.build.report(build, manager)) {
+		cast(void) outOfMemory();
+		return false;
+	}
+	return printAll(manager) == 0 && outcome != doir.build.Outcome.failed;
+}
+
+private int runDebugPrintCommand(int argc, char** argv, doir.build.Prelude prelude) {
+	Inputs inputs;
+	scope(exit) {
+		fp.dynarray.free(inputs.paths);
+		fp.dynarray.free(inputs.defines);
+	}
+	if (!readInputs(inputs, argc, argv, 2) || fp.dynarray.size(inputs.paths) == 0) {
+		cast(void) fp.io.print(fp.io.Console.error, "usage: doir --debug-print [-D\"declaration\"]... [--module-root dir] [--comptime-timeout seconds] file.doir...\n");
+		return 1;
+	}
+	prelude.moduleRoot = inputs.moduleRoot;
+	bool allOk = true;
+	foreach (path; fp.dynarray.slice(inputs.paths))
+		allOk &= debugPrintOneFile(path, inputs, prelude);
+	return allOk ? 0 : 1;
 }
 
 private int runTargetCommand(int argc, char** argv, doir.build.Prelude prelude) {
@@ -607,7 +601,7 @@ private int runTargetCommand(int argc, char** argv, doir.build.Prelude prelude) 
 /// Returns: Result of the operation.
 extern(C) int main(int argc, char** argv) {
 	if (argc < 2) {
-		cast(void) fp.io.print(fp.io.Console.error, "usage: doir [-D\"declaration\"]... [--module-root dir] [--comptime-timeout seconds] file.doir...\n       doir check [-D\"declaration\"]... [--module-root dir] [--comptime-timeout seconds] file.doir...\n       doir module [-o out.bin.doir] [--module-root dir] [--strict-portable] [--bundle-deps] entry.doir\n       doir module --humanize [--interface-only] [-o out.doir] file.bin.doir\n       doir lsp [--module-root dir]\n"); // failing either way
+		cast(void) fp.io.print(fp.io.Console.error, "usage: doir [-D\"declaration\"]... [--module-root dir] [--comptime-timeout seconds] file.doir...\n       doir check [-D\"declaration\"]... [--module-root dir] [--comptime-timeout seconds] file.doir...\n       doir --humanize [--interface-only] [-o out.doir] file.bin.doir\n       doir --debug-print [-D\"declaration\"]... [--module-root dir] [--comptime-timeout seconds] file.doir...\n       doir lsp [--module-root dir]\n"); // failing either way
 		return 1;
 	}
 	const mode = fp.string.slice(argv[1]);
@@ -617,7 +611,8 @@ extern(C) int main(int argc, char** argv) {
 		cast(void) fp.io.print(fp.io.Console.error, "doir: out of memory finding standard.doir\n"); // failing either way
 		return 1;
 	}
-	if (mode == "module") return runModuleCommand(argc, argv, fp.string.slice(prelude));
+	if (mode == "--humanize") return runHumanizeCommand(argc, argv, fp.string.slice(prelude));
+	if (mode == "--debug-print") return runDebugPrintCommand(argc, argv, doir.build.Prelude(fp.string.slice(prelude)));
 	if (mode == "run") return runTargetCommand(argc, argv, doir.build.Prelude(fp.string.slice(prelude)));
 	if (mode == "lsp") {
 		const(char)[] lspModuleRoot = null;

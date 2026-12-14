@@ -233,6 +233,16 @@ def check_build_script_and_linking():
 				return [f"build_script.doir: missing expected artifact `{artifact.name}`"]
 		if mod_path.read_bytes()[:8] != b"DOIM\x02\x00\x00\x00":
 			return ["build_script.doir: `.bin.doir` module header does not match `DOIM` format version 2"]
+		human_out = pathlib.Path(directory) / "humanized.doir"
+		ran_hum = subprocess.run([str(DOIR), "--humanize", "-o", str(human_out), str(mod_path)], capture_output=True, text=True, timeout=60)
+		if ran_hum.returncode != 0 or not human_out.exists():
+			return [f"build_script.doir: `doir --humanize -o` failed (exit {ran_hum.returncode}): {ran_hum.stderr.strip()}"]
+		hum_text = human_out.read_text(encoding="utf-8")
+		if "export used_add" not in hum_text or "std.integer.add" not in hum_text:
+			return [f"build_script.doir: `--humanize` output missing expected hydrated body:\n{hum_text}"]
+		ran_iface = subprocess.run([str(DOIR), "--humanize", "--interface-only", str(mod_path)], capture_output=True, text=True, timeout=60)
+		if ran_iface.returncode != 0 or "export used_add" not in ran_iface.stdout or "std.integer.add" in ran_iface.stdout:
+			return [f"build_script.doir: `--humanize --interface-only` gave unexpected output (exit {ran_iface.returncode}):\n{ran_iface.stdout}"]
 		problems = check_readelf(app_path, expect_dynamic=True, required_symbols=("write", "exit"))
 		if problems:
 			return problems
@@ -386,6 +396,28 @@ def check_dwarf_debug():
 		return []
 
 
+def check_debug_print():
+	"""Verifies `doir --debug-print` prints ECRS-annotated source IR and lowered flat-ANF IR without writing artifacts."""
+	with tempfile.TemporaryDirectory() as directory:
+		ran_prog = subprocess.run([str(DOIR), "--debug-print", str(NATIVE_DIR / "calls.doir")], cwd=directory, capture_output=True, text=True, timeout=60)
+		if ran_prog.returncode != 0:
+			return [f"--debug-print calls.doir failed (exit {ran_prog.returncode}): {ran_prog.stderr.strip()}"]
+		for token in ("// --- debug IR:", "type=#", "callee=#", "args=[", "// --- lowered flat-ANF IR", "reg="):
+			if token not in ran_prog.stdout:
+				return [f"--debug-print calls.doir missing `{token}`:\n{ran_prog.stdout[:1200]}"]
+		if list(pathlib.Path(directory).iterdir()):
+			return [f"--debug-print calls.doir unexpectedly wrote artifacts: {list(pathlib.Path(directory).iterdir())}"]
+		ran_lib = subprocess.run([str(DOIR), "--debug-print", str(NATIVE_DIR / "build_lib.doir")], cwd=directory, capture_output=True, text=True, timeout=60)
+		if ran_lib.returncode != 0 or "// --- debug IR:" not in ran_lib.stdout or "Export" not in ran_lib.stdout:
+			return [f"--debug-print build_lib.doir failed (exit {ran_lib.returncode}): {ran_lib.stderr.strip()}"]
+		ran_script = subprocess.run([str(DOIR), "--debug-print", str(NATIVE_DIR / "build_script.doir")], cwd=directory, capture_output=True, text=True, timeout=60)
+		if ran_script.returncode != 0 or "// --- debug IR:" not in ran_script.stdout:
+			return [f"--debug-print build_script.doir failed (exit {ran_script.returncode}): {ran_script.stderr.strip()}"]
+		if list(pathlib.Path(directory).iterdir()):
+			return [f"--debug-print build_script.doir unexpectedly wrote artifacts: {list(pathlib.Path(directory).iterdir())}"]
+	return []
+
+
 def main():
 	if not DOIR.exists():
 		print(f"native_run: {DOIR} is missing; build it with `dub build --config=doir --compiler=ldc2`", file=sys.stderr)
@@ -406,6 +438,7 @@ def main():
 		("build_script_opt.doir", check_build_script_optimize),
 		("higher_half_elf.doir", check_higher_half_elf),
 		("dwarf_debug.doir", check_dwarf_debug),
+		("--debug-print", check_debug_print),
 		("simd.doir", lambda: check_linux_elf("simd.doir", "simd ok\n", 42, ("write", "exit"), forbidden_opcodes=("pshufb", "pmulld", "pcmpeqq", "vfmadd213ps", "vfmadd213pd", "vcvtph2ps", "vcvtps2ph"))),
 		("simd_features.doir", lambda: check_linux_elf("simd_features.doir", "simd features ok\n", 42, ("write", "exit"), required_opcodes=("pshufb", "pmulld", "pcmpeqq", "vfmadd213ps", "vfmadd213pd", "vcvtph2ps", "vcvtps2ph"), required_cpu_flags=("ssse3", "sse4_1", "fma", "f16c"))),
 		("freestanding_elf.doir", check_freestanding_elf),

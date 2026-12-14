@@ -1,5 +1,5 @@
-/// Unified library linking (`doir module`) and `.bin.doir` humanization (`doir module --humanize`) (`roadmap.md` Phase 11).
-/// `buildUnifiedModule` evaluates a library entry file and merges every `.doir` submodule in its directory subtree (or all non-`std` dependencies under `--bundle-deps`) into one self-contained two-tier `.bin.doir` file while preserving `std` and unbundled peer libraries as external symbolic references.
+/// Unified library linking (`compiler.build.module`) and `.bin.doir` humanization (`doir --humanize`) (`roadmap.md` Phase 11).
+/// `buildUnifiedModule` evaluates a library entry file and merges every `.doir` submodule in its directory subtree (or all non-`std` dependencies under `bundleDeps`) into one self-contained two-tier `.bin.doir` file while preserving `std` and unbundled peer libraries as external symbolic references.
 /// `humanizeModule` loads a `.bin.doir` file (Tier 1 alone for `--interface-only`, or Tier 1 plus all hydrated Tier 2 bodies by default) and formats it back into human-readable `.doir` source via `doir.printer`.
 ///
 /// Examples:
@@ -14,21 +14,15 @@ module doir.modules;
 static import diagnose;
 static import doir.build;
 static import doir.comptime;
-static import doir.core.components.ast;
-static import doir.core.components.semantics;
 static import doir.core.evaluation;
-static import doir.core.imports;
 static import doir.core.modifiers;
 static import doir.core.modules;
-static import doir.core.strings;
 static import doir.module_cache;
 static import doir.printer;
-static import ecrs.context;
 static import ecrs.registry;
 static import fp.dynarray;
 static import fp.io;
 version(unittest) static import fp.io.directory;
-static import fp.pointer;
 static import fp.string;
 static import std.typecons;
 
@@ -185,36 +179,9 @@ private ModuleBuildResult finishUnifiedModule(ref doir.build.Build build, const 
 		return result;
 	}
 
-	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) extraRoots;
-	fp.dynarray.DynamicArray!(doir.core.modules.DepInput) externalDeps;
-	fp.dynarray.DynamicArray!(doir.core.modules.PastedInput) pasted;
-	fp.dynarray.DynamicArray!(fp.string.String) ownedStrings;
-	scope(exit) {
-		fp.dynarray.free(extraRoots);
-		fp.dynarray.free(externalDeps);
-		fp.dynarray.free(pasted);
-		foreach (ref item; fp.dynarray.slice(ownedStrings)) fp.string.free(item);
-		fp.dynarray.free(ownedStrings);
-	}
-	if (!partitionModuleImports(build, options.entryPath, fp.string.slice(outPath), options.bundleDeps, extraRoots, externalDeps, ownedStrings)) {
-		cast(void) reportSimpleError(manager, null, "failed to prepare submodules for unified `.bin.doir` linking", options.entryPath, "check that all imported submodules are valid and readable");
-		return result;
-	}
-	if (!collectAllPastedInputs(*evaluation, build.subject, fp.dynarray.slice(extraRoots), options.entryPath, pasted, ownedStrings)) {
-		cast(void) reportSimpleError(manager, null, "out of memory recording pasted files for module", options.entryPath, "free memory and retry");
-		return result;
-	}
-
-	doir.core.modules.WriteOptions writeOptions;
-	writeOptions.sourcePath = options.entryPath;
-	writeOptions.sourceHash = doir.core.modules.hashText(entrySlice);
-	writeOptions.pasted = fp.dynarray.slice(pasted);
-	writeOptions.dependencies = fp.dynarray.slice(externalDeps);
-	writeOptions.extraRoots = fp.dynarray.slice(extraRoots);
-	writeOptions.unified = true;
-	writeOptions.targetFingerprint = build.moduleCache.targetFingerprint != 0 ? build.moduleCache.targetFingerprint : evaluation.targetFingerprint;
-
-	const writtenOpt = doir.core.modules.writeModule(*evaluation, build.subject, writeOptions);
+	doir.module_cache.UnifiedModuleStats stats;
+	immutable bundling = options.bundleDeps ? doir.module_cache.DependencyBundling.allPeers : doir.module_cache.DependencyBundling.subtreeOnly;
+	const writtenOpt = doir.module_cache.serializeUnifiedModule(*evaluation, build.moduleCache, build.subject, options.entryPath, entrySlice, fp.string.slice(outPath), bundling, &stats);
 	if (writtenOpt.isNull) {
 		cast(void) reportSimpleError(manager, null, "failed to serialize unified `.bin.doir` module", options.entryPath, "check that all referenced external symbols belong to `std` or peer dependencies");
 		return result;
@@ -230,8 +197,8 @@ private ModuleBuildResult finishUnifiedModule(ref doir.build.Build build, const 
 	result.ok = true;
 	result.portable = written.portable;
 	result.interfaceHash = written.interfaceHash;
-	result.bundledModules = cast(uint) fp.dynarray.size(extraRoots);
-	result.externalDeps = cast(uint) fp.dynarray.size(externalDeps);
+	result.bundledModules = stats.bundledModules;
+	result.externalDeps = stats.externalDeps;
 	result.lazyBodies = written.lazyBodyCount;
 	result.writtenPath = outPath;
 	outPath = fp.string.String.init;
@@ -241,7 +208,7 @@ private ModuleBuildResult finishUnifiedModule(ref doir.build.Build build, const 
 
 // --- humanize mode -----------------------------------------------------------
 
-/// Loads a `.bin.doir` file (`modulePath`) and formats it back into human-readable `.doir` source in `outText` (`doir module --humanize`).
+/// Loads a `.bin.doir` file (`modulePath`) and formats it back into human-readable `.doir` source in `outText` (`doir --humanize`).
 /// When `view == HumanizeView.interfaceOnly`, only Tier 1 is loaded and function bodies are omitted; otherwise all Tier 2 bodies are hydrated before printing.
 ///
 /// Params:
@@ -276,7 +243,7 @@ bool humanizeModule(const(char)[] modulePath, const(char)[] preludeDirectory, do
 	const rawBytes = cast(const(ubyte)[]) fp.string.slice(rawOwned);
 	const headerOpt = doir.core.modules.readHeader(rawBytes);
 	if (headerOpt.isNull) {
-		cast(void) reportSimpleError(manager, "I-Import", "invalid or corrupted `.bin.doir` module file", modulePath, "pass a binary module built by `doir --module-root` or `doir module`");
+		cast(void) reportSimpleError(manager, "I-Import", "invalid or corrupted `.bin.doir` module file", modulePath, "pass a binary module built by `doir --module-root` or `compiler.build.module`");
 		return false;
 	}
 	auto header = cast(doir.core.modules.ModuleHeader) headerOpt.get;
@@ -312,183 +279,6 @@ bool humanizeModule(const(char)[] modulePath, const(char)[] preludeDirectory, do
 
 
 // --- helpers -----------------------------------------------------------------
-
-private bool partitionModuleImports(ref doir.build.Build build, const(char)[] entryPath, const(char)[] outputPath, bool bundleDeps, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) extraRoots, ref fp.dynarray.DynamicArray!(doir.core.modules.DepInput) externalDeps, ref fp.dynarray.DynamicArray!(fp.string.String) ownedStrings) {
-	auto evaluation = &build.semantics.evaluation;
-	immutable subjectLevel = doir.core.evaluation.levelOf(*evaluation, build.subject);
-	const normEntryOpt = doir.core.imports.normalizePath("", entryPath);
-	if (normEntryOpt.isNull) return false;
-	auto normEntry = cast(fp.string.String) normEntryOpt.get;
-	scope(exit) fp.string.free(normEntry);
-	const entryDir = directoryOf(fp.string.slice(normEntry));
-
-	foreach (ref imported; fp.dynarray.slice(evaluation.imports)) {
-		if (imported.level != subjectLevel || imported.root == build.subject) continue;
-		const importedPath = fp.string.slice(imported.path);
-		immutable inSubtree = isUnderDirectory(importedPath, entryDir);
-		immutable shouldBundle = bundleDeps || (inSubtree && !doir.core.modules.isBinaryModulePath(importedPath));
-		if (shouldBundle) {
-			if (!doir.core.modules.hydrateAll(*evaluation, imported.root)) return false;
-			if (!containsEntity(fp.dynarray.slice(extraRoots), imported.root))
-				if (!fp.dynarray.pushBack(extraRoots, imported.root)) return false;
-			continue;
-		}
-		if (!appendExternalPeerDep(build, imported.root, importedPath, outputPath, externalDeps, ownedStrings))
-			return false;
-	}
-	return true;
-}
-
-private bool appendExternalPeerDep(ref doir.build.Build build, ecrs.registry.EntityId depRoot, const(char)[] depPath, const(char)[] outputPath, ref fp.dynarray.DynamicArray!(doir.core.modules.DepInput) externalDeps, ref fp.dynarray.DynamicArray!(fp.string.String) ownedStrings) {
-	foreach (ref existing; fp.dynarray.slice(externalDeps))
-		if (existing.root == depRoot) return true;
-	ulong ifaceHash = 0;
-	if (const loaded = doir.core.modules.loadedHeaderOf(build.semantics.evaluation, depRoot))
-		ifaceHash = loaded.interfaceHash;
-	else {
-		const cached = doir.module_cache.interfaceHashOf(build.moduleCache, depRoot);
-		if (!cached.isNull) ifaceHash = cached.get;
-		else {
-			const probeOpt = doir.core.modules.writeModule(build.semantics.evaluation, depRoot);
-			if (!probeOpt.isNull) {
-				auto probe = cast(doir.core.modules.SerializedModule) probeOpt.get;
-				ifaceHash = probe.interfaceHash;
-				doir.core.modules.free(probe);
-			}
-		}
-	}
-	const relOpt = relativePathBetween(outputPath, depPath);
-	if (relOpt.isNull) return false;
-	auto ownedRel = cast(fp.string.String) relOpt.get;
-	if (!fp.dynarray.pushBack(ownedStrings, ownedRel)) {
-		fp.string.free(ownedRel);
-		return false;
-	}
-	const storedSlice = fp.string.slice(ownedStrings[fp.dynarray.size(ownedStrings) - 1]);
-	return fp.dynarray.pushBack(externalDeps, doir.core.modules.DepInput(storedSlice, depRoot, ifaceHash));
-}
-
-private bool collectAllPastedInputs(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId primaryRoot, const(ecrs.registry.EntityId)[] extraRoots, const(char)[] basePath, ref fp.dynarray.DynamicArray!(doir.core.modules.PastedInput) outPasted, ref fp.dynarray.DynamicArray!(fp.string.String) ownedStrings) {
-	if (!collectPastedFromRoot(evaluation, primaryRoot, basePath, outPasted, ownedStrings)) return false;
-	foreach (extra; extraRoots)
-		if (!collectPastedFromRoot(evaluation, extra, basePath, outPasted, ownedStrings)) return false;
-	return true;
-}
-
-private bool collectPastedFromRoot(ref const doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId root, const(char)[] basePath, ref fp.dynarray.DynamicArray!(doir.core.modules.PastedInput) outPasted, ref fp.dynarray.DynamicArray!(fp.string.String) ownedStrings) {
-	auto store = evaluation.store;
-	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) stack;
-	scope(exit) fp.dynarray.free(stack);
-	if (!fp.dynarray.pushBack(stack, root)) return false;
-	while (fp.dynarray.size(stack) > 0) {
-		immutable current = stack[fp.dynarray.size(stack) - 1];
-		fp.dynarray.removeLast(stack);
-		if (const pasted = ecrs.context.findComponent!(doir.core.components.semantics.Pasted)(*store, current)) {
-			if (const file = doir.core.evaluation.fileOf(evaluation, pasted.root)) {
-				const relOpt = relativePathBetween(basePath, fp.string.slice(file.path));
-				if (relOpt.isNull) return false;
-				auto owned = cast(fp.string.String) relOpt.get;
-				const relSlice = fp.string.slice(owned);
-				bool seen = false;
-				foreach (ref existing; fp.dynarray.slice(outPasted))
-					if (existing.path == relSlice) seen = true;
-				if (seen) fp.string.free(owned);
-				else {
-					if (!fp.dynarray.pushBack(ownedStrings, owned)) {
-						fp.string.free(owned);
-						return false;
-					}
-					const stored = fp.string.slice(ownedStrings[fp.dynarray.size(ownedStrings) - 1]);
-					immutable hash = doir.core.modules.hashText(fp.string.slice(file.text));
-					if (!fp.dynarray.pushBack(outPasted, doir.core.modules.PastedInput(stored, hash))) return false;
-				}
-			}
-		}
-		if (const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, current))
-			foreach (child; fp.dynarray.slice(block.related))
-				if (!fp.dynarray.pushBack(stack, child)) return false;
-	}
-	return true;
-}
-
-private bool containsEntity(const(ecrs.registry.EntityId)[] list, ecrs.registry.EntityId target) {
-	foreach (item; list)
-		if (item == target) return true;
-	return false;
-}
-
-private const(char)[] directoryOf(const(char)[] path) {
-	size_t end = path.length;
-	while (end > 0 && path[end - 1] != '/' && path[end - 1] != '\\') --end;
-	return end > 0 ? path[0 .. end - 1] : "";
-}
-
-private bool isUnderDirectory(const(char)[] path, const(char)[] dir) {
-	if (dir.length == 0) {
-		if (path.length > 0 && path[0] == '/') return false;
-		return !fp.string.startsWith(path, "../") && path != "..";
-	}
-	if (!fp.string.startsWith(path, dir)) return false;
-	return path.length > dir.length && path[dir.length] == '/';
-}
-
-private std.typecons.Nullable!(fp.string.String) relativePathBetween(const(char)[] baseFile, const(char)[] targetFile) {
-	if (targetFile.length > 0 && targetFile[0] == '/' && (baseFile.length == 0 || baseFile[0] != '/')) {
-		const copy = fp.string.clone(targetFile);
-		return copy.isNull ? typeof(return).init : typeof(return)(cast(fp.string.String) copy.get);
-	}
-	const baseDir = directoryOf(baseFile);
-	fp.dynarray.DynamicArray!(const(char)[]) baseParts;
-	fp.dynarray.DynamicArray!(const(char)[]) targetParts;
-	scope(exit) {
-		fp.dynarray.free(baseParts);
-		fp.dynarray.free(targetParts);
-	}
-	if (!splitSegments(baseDir, baseParts) || !splitSegments(targetFile, targetParts))
-		return typeof(return).init;
-	auto baseSlice = fp.dynarray.slice(baseParts);
-	auto targetSlice = fp.dynarray.slice(targetParts);
-	size_t sharedCount = 0;
-	while (sharedCount < baseSlice.length && sharedCount < targetSlice.length && baseSlice[sharedCount] == targetSlice[sharedCount])
-		++sharedCount;
-	fp.string.String result;
-	bool wroteAny = false;
-	foreach (_; sharedCount .. baseSlice.length) {
-		if ((wroteAny && !fp.string.append(result, '/')) || !fp.string.concatenate(result, "..")) {
-			fp.string.free(result);
-			return typeof(return).init;
-		}
-		wroteAny = true;
-	}
-	foreach (part; targetSlice[sharedCount .. $]) {
-		if ((wroteAny && !fp.string.append(result, '/')) || !fp.string.concatenate(result, part)) {
-			fp.string.free(result);
-			return typeof(return).init;
-		}
-		wroteAny = true;
-	}
-	return typeof(return)(result);
-}
-
-private bool splitSegments(const(char)[] path, ref fp.dynarray.DynamicArray!(const(char)[]) outParts) {
-	size_t index = 0;
-	while (index < path.length) {
-		while (index < path.length && (path[index] == '/' || path[index] == '\\')) ++index;
-		if (index >= path.length) break;
-		immutable start = index;
-		while (index < path.length && path[index] != '/' && path[index] != '\\') ++index;
-		if (!fp.dynarray.pushBack(outParts, path[start .. index])) return false;
-	}
-	return true;
-}
-
-private const(char)[] sensitivitySummary(uint mask) {
-	if (mask & doir.core.evaluation.TargetSensitivity.machineNamespace) return "reads target-specific `machine.*` declarations";
-	if (mask & doir.core.evaluation.TargetSensitivity.pointerWidth) return "queries pointer-width-dependent layout or optional numeric availability at comptime";
-	if (mask & doir.core.evaluation.TargetSensitivity.osNamespace) return "folds target-specific `std.os.*` declarations at comptime";
-	if (mask & doir.core.evaluation.TargetSensitivity.commandLineDefine) return "depends on command-line `-D` declarations";
-	return "imports a non-portable target-specific dependency";
-}
 
 private const(char)[] ownSlice(ref fp.dynarray.DynamicArray!(fp.string.String) storage, const(char)[] text) {
 	if (text.length == 0) return "";
@@ -540,9 +330,9 @@ private bool reportPortabilityError(ref const doir.build.Build build, ref fp.dyn
 	diagnose.Diagnostic diagnostic;
 	diagnostic.kind = diagnose.Kind.error;
 	diagnostic.code = "I-Import";
-	const reason = sensitivitySummary(evaluation.targetSensitivity);
-	diagnostic.message = fp.string.joined("I-Import: `--strict-portable` rejected module because it ", reason).get(fp.string.String.init);
-	diagnostic.note = fp.string.clone("keep portable libraries above `std` without reading target-specific `machine.*`, pointer-width layout, `-D` defines, or `std.os.*` at comptime, or omit `--strict-portable`").get(fp.string.String.init);
+	const reason = doir.module_cache.sensitivitySummary(evaluation.targetSensitivity);
+	diagnostic.message = fp.string.joined("I-Import: `strict_portable` rejected module because it ", reason).get(fp.string.String.init);
+	diagnostic.note = fp.string.clone("keep portable libraries above `std` without reading target-specific `machine.*`, pointer-width layout, `-D` defines, or `std.os.*` at comptime, or omit `strict_portable`").get(fp.string.String.init);
 	const siteLoc = doir.build.locate(build, evaluation.sensitivitySite);
 	if (!siteLoc.isNull) {
 		diagnose.Location ownedLoc = siteLoc.get;
@@ -587,11 +377,6 @@ private bool reportSimpleError(ref diagnose.Manager manager, const(char)[] code,
 	auto mirrored = defaultModuleOutputPath("pkg/sub/entry.doir", "out/mods", "pkg").get;
 	scope(exit) fp.string.free(mirrored);
 	assert(fp.string.slice(mirrored) == "out/mods/sub/entry.bin.doir", "mirrored output follows projectRoot");
-
-	assert(isUnderDirectory("pkg/sub/helper.doir", "pkg"), "subdirectory file is inside entry directory");
-	assert(!isUnderDirectory("other/lib.doir", "pkg"), "sibling directory file is outside entry directory");
-	assert(!isUnderDirectory("../ext/lib.doir", ""), "parent escape is outside empty root directory");
-	assert(isUnderDirectory("sub/helper.doir", ""), "relative child is inside empty root directory");
 }
 
 @system unittest { // Unified multi-file library, --strict-portable rejection, and --humanize full vs interface-only

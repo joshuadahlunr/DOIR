@@ -554,7 +554,7 @@ compiler : namespace = {
 		executable : target_build_t
 		native_library : target_build_t
 		object_file : target_build_t
-		module_build_t : type = (T: deduced type, source: T, output_path: byte_pointer) -> pointer_sized	// Comptime
+		module_build_t : type = (T: deduced type, source: T, output_path: byte_pointer, strict_portable: bit = 0, bundle_deps: bit = 0) -> pointer_sized	// Comptime
 		module : module_build_t
 		// Active output artifact kind for format writers: 0=executable, 1=PIE, 2=shared library, 3=relocatable object.
 		output_kind_t : type = () -> pointer_sized	// Comptime

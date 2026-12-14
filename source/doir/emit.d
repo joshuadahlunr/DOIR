@@ -350,6 +350,7 @@ struct EmitState {
 	size_t emittedFunctions = 0; /// Non-program function specializations emitted by the latest `emitProgram`.
 	size_t emittedCalls = 0; /// Direct call sites emitted by the latest `emitProgram`.
 	size_t emittedLabels = 0; /// Intra-function `place_label` statements emitted by the latest `emitProgram`.
+	const(doir.core.emission.PlacedObject)* lastPlaced = null; /// Borrowed placed object cached by `PlaceSections` during the latest descent, or null.
 	const(ecrs.registry.EntityId)[] exportedEntries = null; /// Routines exported by the active target across a `T-Bridge` or native library build (`O-Build`).
 	bool emitProgramRoot = true; /// True when the active target runs top-level program statements; false on non-host targets or native libraries.
 	bool useExportEntryHook = true; /// True when `exportedEntries` emit through `compiler_impl.export_entry` (`T-Bridge`); false for native `.so`/`.o` library exports.
@@ -822,6 +823,7 @@ private doir.passes.PassOutcome passInlineFunctions(ref doir.passes.PassContext 
 	state.emittedFunctions = 0;
 	state.emittedCalls = 0;
 	state.emittedLabels = 0;
+	state.lastPlaced = null;
 	if (state.hasBaseMark) doir.core.emission.rewind(*emission, state.baseMark);
 	if (!doir.core.emission.take(*emission, state.baseMark)) {
 		evaluation.refused = true;
@@ -963,6 +965,7 @@ private doir.passes.PassOutcome passPlaceSections(ref doir.passes.PassContext co
 		return doir.passes.PassOutcome.failed;
 	}
 	pipeline.placed = &placed.placed;
+	pipeline.state.lastPlaced = &placed.placed;
 	pipeline.sectionsPlaced = true;
 	return doir.passes.PassOutcome.done;
 }

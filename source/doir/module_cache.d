@@ -113,6 +113,18 @@ void free(ref BackendCacheMeta meta) {
 	meta = BackendCacheMeta.init;
 }
 
+/// Which imported peer libraries `serializeUnifiedModule` merges into the unified `.bin.doir`.
+enum DependencyBundling : ubyte {
+	subtreeOnly, /// Bundle `.doir` submodules in the entry directory subtree; keep out-of-subtree and `.bin.doir` peers external.
+	allPeers, /// Bundle all non-`std` peer dependencies into one self-contained `.bin.doir`.
+}
+
+/// Counts produced when serializing a unified `.bin.doir` library via `serializeUnifiedModule`.
+struct UnifiedModuleStats {
+	uint bundledModules = 0; /// Number of submodules merged into the unified `.bin.doir` (excluding the entry file).
+	uint externalDeps = 0; /// Number of unbundled external peer dependencies retained as symbolic references.
+}
+
 
 // --- lifecycle and path mirroring --------------------------------------------
 
@@ -829,6 +841,88 @@ private std.typecons.Nullable!ulong serializeAndWriteUserModule(ref ModuleCache 
 }
 
 
+// --- unified module serialization --------------------------------------------
+
+/// Explains why a module carries a non-zero `doir.core.evaluation.TargetSensitivity` bitmask.
+///
+/// Params:
+///   mask = Non-zero `TargetSensitivity` bitmask recorded during evaluation.
+///
+/// Returns: Human-readable reason string describing the highest-priority target sensitivity bit.
+///
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// assert(sensitivitySummary(doir.core.evaluation.TargetSensitivity.pointerWidth).length > 0);
+/// ---
+const(char)[] sensitivitySummary(uint mask) {
+	if (mask & doir.core.evaluation.TargetSensitivity.machineNamespace) return "reads target-specific `machine.*` declarations";
+	if (mask & doir.core.evaluation.TargetSensitivity.pointerWidth) return "queries pointer-width-dependent layout or optional numeric availability at comptime";
+	if (mask & doir.core.evaluation.TargetSensitivity.osNamespace) return "folds target-specific `std.os.*` declarations at comptime";
+	if (mask & doir.core.evaluation.TargetSensitivity.commandLineDefine) return "depends on command-line `-D` declarations";
+	return "imports a non-portable target-specific dependency";
+}
+
+/// Serializes an already-evaluated and frozen library `subject` into a unified two-tier `.bin.doir` payload.
+/// Merges all `.doir` submodules in `entryPath`'s directory subtree (or all non-`std` peer dependencies when `bundleDeps` is true) while keeping unbundled peers as symbolic external dependencies.
+///
+/// Params:
+///   evaluation = Evaluated store and import registry containing `subject`.
+///   cache = Module cache providing known interface hashes and target fingerprint.
+///   subject = Frozen root block entity of the library entry file.
+///   entryPath = Path to the entry `.doir` file.
+///   entryText = Source text of the entry file for `sourceHash`.
+///   outputPath = Destination `.bin.doir` path used for relative peer dependency paths.
+///   bundling = Whether to bundle only subtree `.doir` submodules or all non-`std` peer dependencies.
+///   stats = Optional output receiving counts of bundled submodules and external dependencies.
+///
+/// Returns: Serialized module owned by the caller (`doir.core.modules.free`), or empty `Nullable` on failure.
+///
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.registry;
+/// doir.core.evaluation.Evaluation evaluation;
+/// ModuleCache cache;
+/// assert(serializeUnifiedModule(evaluation, cache, ecrs.registry.invalidEntity, "entry.doir", "", "out.bin.doir").isNull);
+/// ---
+std.typecons.Nullable!(doir.core.modules.SerializedModule) serializeUnifiedModule(ref doir.core.evaluation.Evaluation evaluation, ref const ModuleCache cache, ecrs.registry.EntityId subject, const(char)[] entryPath, const(char)[] entryText, const(char)[] outputPath, DependencyBundling bundling = DependencyBundling.subtreeOnly, UnifiedModuleStats* stats = null) {
+	if (evaluation.store is null || subject == ecrs.registry.invalidEntity) return typeof(return).init;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) extraRoots;
+	fp.dynarray.DynamicArray!(doir.core.modules.DepInput) externalDeps;
+	fp.dynarray.DynamicArray!(doir.core.modules.PastedInput) pasted;
+	fp.dynarray.DynamicArray!(fp.string.String) ownedStrings;
+	scope(exit) {
+		fp.dynarray.free(extraRoots);
+		fp.dynarray.free(externalDeps);
+		fp.dynarray.free(pasted);
+		foreach (ref item; fp.dynarray.slice(ownedStrings)) fp.string.free(item);
+		fp.dynarray.free(ownedStrings);
+	}
+	if (!partitionUnifiedImports(evaluation, cache, subject, entryPath, outputPath, bundling == DependencyBundling.allPeers, extraRoots, externalDeps, ownedStrings))
+		return typeof(return).init;
+	if (!collectPastedInputs(evaluation, subject, entryPath, pasted, ownedStrings))
+		return typeof(return).init;
+	foreach (extra; fp.dynarray.slice(extraRoots))
+		if (!collectPastedInputs(evaluation, extra, entryPath, pasted, ownedStrings))
+			return typeof(return).init;
+
+	doir.core.modules.WriteOptions writeOptions;
+	writeOptions.sourcePath = entryPath;
+	writeOptions.sourceHash = doir.core.modules.hashText(entryText);
+	writeOptions.pasted = fp.dynarray.slice(pasted);
+	writeOptions.dependencies = fp.dynarray.slice(externalDeps);
+	writeOptions.extraRoots = fp.dynarray.slice(extraRoots);
+	writeOptions.unified = true;
+	writeOptions.targetFingerprint = cache.targetFingerprint != 0 ? cache.targetFingerprint : evaluation.targetFingerprint;
+	if (stats !is null) {
+		stats.bundledModules = cast(uint) fp.dynarray.size(extraRoots);
+		stats.externalDeps = cast(uint) fp.dynarray.size(externalDeps);
+	}
+	return doir.core.modules.writeModule(evaluation, subject, writeOptions);
+}
+
+
 // --- helpers -----------------------------------------------------------------
 
 private bool recordImportedRoot(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId root, const(char)[] canonical, size_t level) {
@@ -1007,6 +1101,81 @@ private bool appendDepForRoot(ref const ModuleCache cache, ecrs.registry.EntityI
 		return fp.dynarray.pushBack(outDeps, doir.core.modules.DepInput(relSlice, depRoot, item.interfaceHash));
 	}
 	return true;
+}
+
+private bool partitionUnifiedImports(ref doir.core.evaluation.Evaluation evaluation, ref const ModuleCache cache, ecrs.registry.EntityId subject, const(char)[] entryPath, const(char)[] outputPath, bool bundleDeps, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) extraRoots, ref fp.dynarray.DynamicArray!(doir.core.modules.DepInput) externalDeps, ref fp.dynarray.DynamicArray!(fp.string.String) ownedStrings) {
+	immutable subjectLevel = doir.core.evaluation.levelOf(evaluation, subject);
+	const normEntryOpt = doir.core.imports.normalizePath("", entryPath);
+	if (normEntryOpt.isNull) return false;
+	auto normEntry = cast(fp.string.String) normEntryOpt.get;
+	scope(exit) fp.string.free(normEntry);
+	const entryDir = directoryOf(fp.string.slice(normEntry));
+
+	foreach (ref imported; fp.dynarray.slice(evaluation.imports)) {
+		if (imported.level != subjectLevel || imported.root == subject) continue;
+		const importedPath = fp.string.slice(imported.path);
+		immutable inSubtree = isUnderDirectory(importedPath, entryDir);
+		immutable shouldBundle = bundleDeps || (inSubtree && !doir.core.modules.isBinaryModulePath(importedPath));
+		if (shouldBundle) {
+			if (!doir.core.modules.hydrateAll(evaluation, imported.root)) return false;
+			if (!containsEntity(fp.dynarray.slice(extraRoots), imported.root))
+				if (!fp.dynarray.pushBack(extraRoots, imported.root)) return false;
+			continue;
+		}
+		if (!appendExternalPeerDep(evaluation, cache, imported.root, importedPath, outputPath, externalDeps, ownedStrings))
+			return false;
+	}
+	return true;
+}
+
+private bool appendExternalPeerDep(ref doir.core.evaluation.Evaluation evaluation, ref const ModuleCache cache, ecrs.registry.EntityId depRoot, const(char)[] depPath, const(char)[] outputPath, ref fp.dynarray.DynamicArray!(doir.core.modules.DepInput) externalDeps, ref fp.dynarray.DynamicArray!(fp.string.String) ownedStrings) {
+	foreach (ref existing; fp.dynarray.slice(externalDeps))
+		if (existing.root == depRoot) return true;
+	ulong ifaceHash = 0;
+	if (const loaded = doir.core.modules.loadedHeaderOf(evaluation, depRoot))
+		ifaceHash = loaded.interfaceHash;
+	else {
+		const cached = interfaceHashOf(cache, depRoot);
+		if (!cached.isNull) ifaceHash = cached.get;
+		else {
+			const probeOpt = doir.core.modules.writeModule(evaluation, depRoot);
+			if (!probeOpt.isNull) {
+				auto probe = cast(doir.core.modules.SerializedModule) probeOpt.get;
+				ifaceHash = probe.interfaceHash;
+				doir.core.modules.free(probe);
+			}
+		}
+	}
+	const relOpt = relativePathFrom(outputPath, depPath);
+	if (relOpt.isNull) return false;
+	auto ownedRel = cast(fp.string.String) relOpt.get;
+	if (!fp.dynarray.pushBack(ownedStrings, ownedRel)) {
+		fp.string.free(ownedRel);
+		return false;
+	}
+	const storedSlice = fp.string.slice(ownedStrings[fp.dynarray.size(ownedStrings) - 1]);
+	return fp.dynarray.pushBack(externalDeps, doir.core.modules.DepInput(storedSlice, depRoot, ifaceHash));
+}
+
+private bool containsEntity(const(ecrs.registry.EntityId)[] list, ecrs.registry.EntityId target) {
+	foreach (item; list)
+		if (item == target) return true;
+	return false;
+}
+
+private const(char)[] directoryOf(const(char)[] path) {
+	size_t end = path.length;
+	while (end > 0 && path[end - 1] != '/' && path[end - 1] != '\\') --end;
+	return end > 0 ? path[0 .. end - 1] : "";
+}
+
+private bool isUnderDirectory(const(char)[] path, const(char)[] dir) {
+	if (dir.length == 0) {
+		if (path.length > 0 && path[0] == '/') return false;
+		return !fp.string.startsWith(path, "../") && path != "..";
+	}
+	if (!fp.string.startsWith(path, dir)) return false;
+	return path.length > dir.length && path[dir.length] == '/';
 }
 
 private std.typecons.Nullable!(fp.string.String) relativePathFrom(const(char)[] baseFile, const(char)[] targetFile) {
@@ -1333,4 +1502,9 @@ private bool decodeBackendProfiles(const(ubyte)[] data, ref size_t offset, ref B
 	auto stdPath = standardCachePath("out/mods").get;
 	scope(exit) fp.string.free(stdPath);
 	assert(fp.string.slice(stdPath) == "out/mods/_std/standard.bin.doir", "std cache path sits under _std/standard.bin.doir");
+
+	assert(isUnderDirectory("pkg/sub/helper.doir", "pkg"), "subdirectory file is inside entry directory");
+	assert(!isUnderDirectory("other/lib.doir", "pkg"), "sibling directory file is outside entry directory");
+	assert(!isUnderDirectory("../ext/lib.doir", ""), "parent escape is outside empty root directory");
+	assert(isUnderDirectory("sub/helper.doir", ""), "relative child is inside empty root directory");
 }

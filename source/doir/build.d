@@ -129,6 +129,8 @@ private struct BuildRequest {
 	ecrs.registry.EntityId targetRoot = ecrs.registry.invalidEntity;
 	fp.string.String sourcePath;
 	fp.string.String outputPath;
+	bool strictPortable = false;
+	bool bundleDeps = false;
 }
 
 /// One build's store, query engine and evaluation; it holds pointers into itself, so it must not move between `open` and `free`.
@@ -2098,9 +2100,9 @@ private const(char)[] directoryPartOf(const(char)[] path) {
 
 private doir.core.host.HookResult foldBuildRequest(ref Build build, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, const(char)[] path, const(doir.core.components.semantics.Comptime)[] given, doir.core.components.semantics.Comptime* result) {
 	immutable isModule = path == "build.module";
-	immutable expectedCount = isModule ? 2 : 3;
-	if (given.length != expectedCount) {
-		cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "O-Build: wrong argument count for `compiler.build.*`", "pass `(source, target, output_path)` or `(source, output_path)` for `compiler.build.module`");
+	immutable validCount = isModule ? (given.length >= 2 && given.length <= 4) : (given.length == 3);
+	if (!validCount) {
+		cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "O-Build: wrong argument count for `compiler.build.*`", "pass `(source, target, output_path)` or `(source, output_path[, strict_portable[, bundle_deps]])` for `compiler.build.module`");
 		return doir.core.host.HookResult.failed;
 	}
 	if (build.ignoreBuildRequests || build.role == Role.backends) {
@@ -2116,6 +2118,10 @@ private doir.core.host.HookResult foldBuildRequest(ref Build build, ref doir.cor
 	else return doir.core.host.HookResult.pending;
 	if (!fillBuildRequestSource(build, evaluation, call, given[0], request)) return doir.core.host.HookResult.failed;
 	if (!isModule && !fillBuildRequestTarget(build, evaluation, call, given[1], request)) {
+		fp.string.free(request.sourcePath);
+		return doir.core.host.HookResult.failed;
+	}
+	if (isModule && !fillModuleBuildFlags(evaluation, call, given[2 .. $], request)) {
 		fp.string.free(request.sourcePath);
 		return doir.core.host.HookResult.failed;
 	}
@@ -2146,6 +2152,24 @@ private doir.core.host.HookResult foldBuildRequest(ref Build build, ref doir.cor
 	}
 	*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 1UL, doir.core.components.semantics.ComptimeKind.integer);
 	return doir.core.host.HookResult.done;
+}
+
+private bool fillModuleBuildFlags(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] extra, ref BuildRequest request) {
+	if (extra.length >= 1) {
+		if (extra[0].kind != doir.core.components.semantics.ComptimeKind.integer) {
+			cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "O-Build: `strict_portable` must be a comptime bit (`0` or `1`)", "pass `0`/`1` or `std.false`/`std.true`");
+			return false;
+		}
+		request.strictPortable = extra[0].bits != 0;
+	}
+	if (extra.length >= 2) {
+		if (extra[1].kind != doir.core.components.semantics.ComptimeKind.integer) {
+			cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "O-Build: `bundle_deps` must be a comptime bit (`0` or `1`)", "pass `0`/`1` or `std.false`/`std.true`");
+			return false;
+		}
+		request.bundleDeps = extra[1].bits != 0;
+	}
+	return true;
 }
 
 private bool fillBuildRequestSource(ref const Build build, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ref const doir.core.components.semantics.Comptime sourceArg, ref BuildRequest request) {
@@ -2417,12 +2441,20 @@ private bool runModuleBuildRequest(ref Build parent, ref const BuildRequest requ
 		parent.semantics.evaluation.refused = true;
 		return false;
 	}
-	doir.core.modules.WriteOptions writeOpts;
-	writeOpts.sourcePath = fp.string.slice(sourcePath);
-	writeOpts.sourceHash = doir.core.modules.hashText(fp.string.slice(sourceText));
-	writeOpts.unified = true;
-	writeOpts.targetFingerprint = child.moduleCache.targetFingerprint != 0 ? child.moduleCache.targetFingerprint : childEval.targetFingerprint;
-	const writtenOpt = doir.core.modules.writeModule(*childEval, child.subject, writeOpts);
+	if (request.strictPortable && childEval.targetSensitivity != doir.core.evaluation.TargetSensitivity.none) {
+		const reason = doir.module_cache.sensitivitySummary(childEval.targetSensitivity);
+		const msgOpt = fp.string.joined("I-Import: `strict_portable` rejected module because it ", reason);
+		if (msgOpt.isNull) {
+			parent.semantics.evaluation.refused = true;
+			return false;
+		}
+		auto message = cast(fp.string.String) msgOpt.get;
+		scope(exit) fp.string.free(message);
+		cast(void) doir.core.evaluation.report(parent.semantics.evaluation, request.site, diagnose.Kind.error, fp.string.slice(message), "keep portable libraries above `std` without reading target-specific `machine.*`, pointer-width layout, `-D` defines, or `std.os.*` at comptime, or pass `0` for `strict_portable`");
+		return false;
+	}
+	immutable bundling = request.bundleDeps ? doir.module_cache.DependencyBundling.allPeers : doir.module_cache.DependencyBundling.subtreeOnly;
+	const writtenOpt = doir.module_cache.serializeUnifiedModule(*childEval, child.moduleCache, child.subject, fp.string.slice(sourcePath), fp.string.slice(sourceText), fp.string.slice(request.outputPath), bundling);
 	if (writtenOpt.isNull) {
 		cast(void) doir.core.evaluation.report(parent.semantics.evaluation, request.site, diagnose.Kind.error, "O-Build: failed to serialize `.bin.doir` module", "check that all referenced external symbols belong to `std` or peer modules");
 		return false;
@@ -4956,5 +4988,61 @@ version(unittest) private bool hasDiagnostic(ref const Build build, const(char)[
 		assert(open(escapeBuild, Prelude.init, "opt_block_freeze.doir", escapeProg), "opens OPT-Block M-Freeze escape test");
 		assert(evaluate(escapeBuild) == Outcome.failed, "OPT-Block pass mutating parent block outside rewriteRoot fails");
 		assert(hasDiagnostic(escapeBuild, "M-Freeze"), "OPT-Block escape reports M-Freeze diagnostic");
+	}
+}
+
+@system unittest { // compiler.build.module supports strict_portable and bundle_deps flags (O-Build)
+	enum baseDir = "bin/build_module_flags_test";
+	enum pkgDir = baseDir ~ "/pkg";
+	enum peerDir = baseDir ~ "/peer";
+	cast(void) fp.io.directory.createDirectory(baseDir);
+	cast(void) fp.io.directory.createDirectory(pkgDir);
+	cast(void) fp.io.directory.createDirectory(peerDir);
+	enum peerPath = peerDir ~ "/util.doir";
+	enum entryPath = pkgDir ~ "/entry.doir";
+	enum nonportPath = baseDir ~ "/nonport.doir";
+	scope(exit) {
+		cast(void) fp.io.removeFile(peerPath);
+		cast(void) fp.io.removeFile(entryPath);
+		cast(void) fp.io.removeFile(nonportPath);
+	}
+	assert(fp.io.writeFile(peerPath, "export seven : std.numbers.u64 = 7\n"), "writes out-of-subtree peer module");
+	assert(fp.io.writeFile(entryPath, "export peer : namespace = {\n\tp : std.c_string = \"../peer/util.doir\"\n\t_ : _ = std.import(p)\n}\n"
+		~ "export answer : std.numbers.u64 = peer.seven\n"), "writes entry module importing peer");
+	assert(fp.io.writeFile(nonportPath, "ptr_t : type = std.types.pointer(std.u8)\n"
+		~ "export bits : std.pointer_sized = std.types.size_bits(ptr_t)\n"), "writes non-portable module");
+
+	// 1. strict_portable=1, bundle_deps=1 bundles the out-of-subtree peer with zero external deps and marks portable.
+	{
+		enum script = "src : compiler.byte_pointer = \"pkg/entry.doir\"\n"
+			~ "out_path : compiler.byte_pointer = \"bundled.bin.doir\"\n"
+			~ "yes : compiler.bit = 1\n"
+			~ "_ : compiler.pointer_sized = compiler.build.module(src, out_path, yes, yes)\n";
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, baseDir ~ "/build_ok.doir", script), "opens bundled module build script");
+		assert(evaluate(build) == Outcome.built, "portable bundled module build script succeeds");
+		const arts = artifactsOf(build);
+		assert(arts.length == 1, "emits one .bin.doir artifact");
+		const bytes = doir.core.emission.contents(build.emission.sections[arts[0].section]);
+		auto header = doir.core.modules.readHeader(bytes).get;
+		scope(exit) doir.core.modules.free(header);
+		assert(doir.core.modules.isUnified(header), "module header is unified");
+		assert(doir.core.modules.isPortable(header), "module header is portable");
+		assert(fp.dynarray.size(header.dependencies) == 0, "bundle_deps=1 folds out-of-subtree peer into module");
+	}
+
+	// 2. strict_portable=1 rejects pointer-width query with I-Import and produces zero artifacts.
+	{
+		enum script = "src : compiler.byte_pointer = \"nonport.doir\"\n"
+			~ "out_path : compiler.byte_pointer = \"bad.bin.doir\"\n"
+			~ "yes : compiler.bit = 1\n"
+			~ "_ : compiler.pointer_sized = compiler.build.module(src, out_path, yes)\n";
+		Build build;
+		scope(exit) free(build);
+		assert(open(build, Prelude.init, baseDir ~ "/build_bad.doir", script), "opens strict-portable reject build script");
+		assert(evaluate(build) == Outcome.failed, "strict_portable=1 rejects target-sensitive module");
+		assert(hasDiagnostic(build, "I-Import"), "rejection reports I-Import diagnostic");
+		assert(artifactsOf(build).length == 0, "rejected module build produces no artifact");
 	}
 }

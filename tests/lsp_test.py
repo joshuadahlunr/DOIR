@@ -413,12 +413,23 @@ def test_cross_file_modules(server):
 		check("export scale : std.u8 = 77" in apply_edits(live_lib_text, renamed["changes"][lib_uri]), "rename did not update math_lib.doir", "declaration should rename to scale")
 		check("val : std.u8 = math.scale" in apply_edits(app_text, renamed["changes"][app_uri]), "rename did not update app.doir", "call site should rename to math.scale")
 
-		# 6. Source-less .bin.doir: build unified binary module, delete source, verify hover & null definition.
+		# 6. Source-less .bin.doir: build unified binary module via build script, delete source, verify hover & null definition.
 		bin_src = root / "bin_src.doir"
 		bin_src.write_text(lib_text, encoding="utf-8")
 		bin_mod = root / "bin_math.bin.doir"
-		built = subprocess.run([str(server), "module", "--strict-portable", "-o", str(bin_mod), str(bin_src)], capture_output=True, text=True, timeout=60)
-		check(built.returncode == 0 and bin_mod.exists(), f"doir module failed ({built.returncode}): {built.stderr}", "building .bin.doir for LSP binary hover test must succeed")
+		build_mod = root / "build_bin_mod.doir"
+		build_mod.write_text(
+			'src : compiler.byte_pointer = "bin_src.doir"\n'
+			'out : compiler.byte_pointer = "bin_math.bin.doir"\n'
+			"strict : compiler.bit = 1\n"
+			"_ : compiler.pointer_sized = compiler.build.module(src, out, strict)\n",
+			encoding="utf-8",
+		)
+		built = subprocess.run([str(server), str(build_mod)], cwd=root, capture_output=True, text=True, timeout=60)
+		build_mod.unlink()
+		check(built.returncode == 0 and bin_mod.exists(), f"compiler.build.module failed ({built.returncode}): {built.stderr}", "building .bin.doir for LSP binary hover test must succeed")
+		humanized = subprocess.run([str(server), "--humanize", "--interface-only", str(bin_mod)], capture_output=True, text=True, timeout=60)
+		check(humanized.returncode == 0 and "export factor" in humanized.stdout and "std.integer.add" not in humanized.stdout, f"doir --humanize --interface-only failed ({humanized.returncode}): {humanized.stdout!r} {humanized.stderr!r}", "--humanize --interface-only must render .bin.doir prototypes without bodies")
 		bin_src.unlink()
 		bin_app_path = root / "bin_app.doir"
 		bin_app_text = (

@@ -104,7 +104,7 @@ bool isPortable(ref const ModuleHeader header) {
 /// Params:
 ///   header = Module header to inspect.
 ///
-/// Returns: True when the module was produced by `doir module`.
+/// Returns: True when the module was produced as a unified library build (`compiler.build.module`).
 ///
 /// Examples:
 /// ---

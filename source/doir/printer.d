@@ -29,9 +29,11 @@ module doir.printer;
 
 static import doir.core.components.ast;
 static import doir.core.components.effects;
+static import doir.core.components.lowering;
 static import doir.core.components.semantics;
 static import doir.core.components.source;
 static import doir.core.components.types;
+static import doir.core.emission;
 static import doir.core.modules;
 static import doir.core.strings;
 static import doir.core.syntax.lexer;
@@ -191,12 +193,15 @@ private struct Printer {
 	bool attached; // the next token follows the last with no space, as a call's `(` follows its callee
 	bool humanize;
 	bool interfaceOnly;
+	bool debugMode;
+	size_t indent;
+	const(doir.core.emission.PlacedObject)* placed;
 }
 
 // Starts a token: a space after the last one on its line, unless it is attached.
 private bool space(ref Printer printer) {
 	immutable count = fp.string.size(printer.out_);
-	immutable separate = count && printer.out_[count - 1] != '\n' && !printer.attached;
+	immutable separate = count && printer.out_[count - 1] != '\n' && printer.out_[count - 1] != '\t' && !printer.attached;
 	printer.attached = false;
 	return !separate || fp.string.append(printer.out_, ' ');
 }
@@ -217,7 +222,11 @@ private bool appendName(ref Printer printer, doir.core.strings.StringId name, bo
 // A declaration's or parameter's own name, where a bare `_` spells none.
 private bool appendOwnName(ref Printer printer, ecrs.registry.EntityId entity) {
 	auto name = ecrs.context.findComponent!(doir.core.components.ast.Name)(*printer.store, entity);
-	return name is null ? tokens(printer, "_") : appendName(printer, name.value, doir.core.strings.text(*printer.strings, name.value) == "_");
+	if (name !is null) return appendName(printer, name.value, doir.core.strings.text(*printer.strings, name.value) == "_");
+	if (printer.debugMode && (ecrs.context.hasComponent!(doir.core.components.lowering.LoweredFrom)(*printer.store, entity)
+		|| ecrs.context.hasComponent!(doir.core.components.lowering.VirtualReg)(*printer.store, entity)))
+		return space(printer) && fp.string.append(printer.out_, "%", entity);
+	return tokens(printer, "_");
 }
 
 // The value of `typed`, a declaration or, if `parameter`, a parameter default, whose written type a NaN or an infinity's `N-Limits` call names.
@@ -246,7 +255,7 @@ private bool appendType(ref Printer printer, ecrs.registry.EntityId entity, bool
 		return appendName(printer, lookup.name, quote);
 	}
 	auto typeOf = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*printer.store, entity);
-	if (typeOf is null && printer.humanize) return tokens(printer, "_");
+	if (typeOf is null && (printer.humanize || printer.debugMode)) return tokens(printer, "_");
 	assert(typeOf !is null, "a typed declaration has neither LookupTypeOf nor an in-place TypeOf");
 	if (isFunctionTypeEntity(*printer.store, typeOf.type))
 		return appendFunctionType(printer, typeOf.type);
@@ -298,6 +307,7 @@ private bool appendResolvedEntity(ref Printer printer, ecrs.registry.EntityId en
 	if (!ecrs.context.hasComponent!(doir.core.components.ast.Name)(*store, target)) {
 		if (const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, target))
 			return appendPointerInformation(printer, *pointer);
+		if (printer.debugMode) return appendUnnamedDebugValue(printer, entity);
 		return tokens(printer, "_");
 	}
 	doir.core.strings.StringId[32] chain;
@@ -331,14 +341,21 @@ private bool appendFunctionType(ref Printer printer, ecrs.registry.EntityId func
 	++printer.depth;
 	scope(exit) --printer.depth;
 	if (!tokens(printer, "(")) return false;
+	if (printer.debugMode) printer.attached = true;
 	foreach (i, entry; fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(*printer.store, functionType).related)) {
-		if (i && !tokens(printer, ",")) return false;
-		if (!appendOwnName(printer, entry) || !tokens(printer, ":") || !appendType(printer, entry, true)) return false;
+		if (i) {
+			if (printer.debugMode) printer.attached = true;
+			if (!tokens(printer, ",")) return false;
+		}
+		if (!appendOwnName(printer, entry)) return false;
+		if (printer.debugMode) printer.attached = true;
+		if (!tokens(printer, ":") || !appendType(printer, entry, true)) return false;
 		if (auto constant = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*printer.store, entry)) {
 			if (!tokens(printer, "=") || !appendConstant(printer, entry, true, *constant)) return false;
 		} else if (auto value = ecrs.context.findComponent!(doir.core.components.ast.LookupValue)(*printer.store, entry))
 			if (!tokens(printer, "=") || !appendName(printer, value.name)) return false;
 	}
+	if (printer.debugMode) printer.attached = true;
 	if (!tokens(printer, ")")) return false;
 	if (auto lookup = ecrs.context.findComponent!(doir.core.components.ast.LookupFunctionReturn)(*printer.store, functionType)) return tokens(printer, "->") && appendName(printer, lookup.name);
 	if (auto returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*printer.store, functionType)) {
@@ -443,15 +460,29 @@ private bool appendResolvedCallValue(ref Printer printer, ecrs.registry.EntityId
 	if (!tokens(printer, "=") || (prefix.length && !tokens(printer, prefix)) || !appendResolvedEntity(printer, callee)) return false;
 	printer.attached = true;
 	if (!tokens(printer, "(")) return false;
+	if (printer.debugMode) printer.attached = true;
 	if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*printer.store, entity))
-		foreach (i, argument; fp.dynarray.slice(inputs.related))
-			if ((i && !tokens(printer, ",")) || !appendResolvedEntity(printer, argument)) return false;
+		foreach (i, argument; fp.dynarray.slice(inputs.related)) {
+			if (i) {
+				if (printer.debugMode) printer.attached = true;
+				if (!tokens(printer, ",")) return false;
+			}
+			if (!appendResolvedEntity(printer, argument)) return false;
+		}
+	if (printer.debugMode) printer.attached = true;
 	return tokens(printer, ")");
 }
 
 private bool appendHumanizedFallbackValue(ref Printer printer, ecrs.registry.EntityId entity) {
-	if (!printer.humanize || ecrs.context.hasComponent!(doir.core.components.semantics.LazyBody)(*printer.store, entity))
+	if ((!printer.humanize && !printer.debugMode) || ecrs.context.hasComponent!(doir.core.components.semantics.LazyBody)(*printer.store, entity))
 		return true;
+	if (printer.debugMode) {
+		if (const resolvedAlias = ecrs.context.findComponent!(doir.core.components.ast.Alias)(*printer.store, entity)) {
+			if (!ecrs.context.hasComponent!(doir.core.components.ast.LookupAlias)(*printer.store, entity)
+				&& resolvedAlias.target != ecrs.registry.invalidEntity && resolvedAlias.target != entity)
+				return tokens(printer, "=") && appendResolvedEntity(printer, resolvedAlias.target);
+		}
+	}
 	const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*printer.store, entity);
 	if (folded is null) return true;
 	if (folded.kind == doir.core.components.semantics.ComptimeKind.integer
@@ -465,6 +496,14 @@ private bool appendDeclarationValue(ref Printer printer, ecrs.registry.EntityId 
 	auto store = printer.store;
 	if (block !is null) {
 		if (isHumanizedFunctionBodyOmitted(printer, entity, set)) return true;
+		if (printer.debugMode) {
+			if (!tokens(printer, "= {") || !appendDebugAnnotation(printer, entity) || !fp.string.concatenate(printer.out_, "\n"))
+				return false;
+			++printer.indent;
+			immutable ok = appendDebugParamsLine(printer, entity) && appendBlock(printer, entity);
+			--printer.indent;
+			return ok && appendIndent(printer) && fp.string.concatenate(printer.out_, "}");
+		}
 		return tokens(printer, "= {\n") && appendBlock(printer, entity) && fp.string.concatenate(printer.out_, "}");
 	}
 	if (auto constant = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*store, entity))
@@ -474,11 +513,18 @@ private bool appendDeclarationValue(ref Printer printer, ecrs.registry.EntityId 
 		if (!tokens(printer, "=") || (prefix.length && !tokens(printer, prefix)) || !appendName(printer, callee.name)) return false;
 		printer.attached = true;
 		if (!tokens(printer, "(")) return false;
-		foreach (i, argument; fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.LookupFunctionInputs)(*store, entity).names))
-			if ((i && !tokens(printer, ",")) || !appendName(printer, argument)) return false;
+		if (printer.debugMode) printer.attached = true;
+		foreach (i, argument; fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.LookupFunctionInputs)(*store, entity).names)) {
+			if (i) {
+				if (printer.debugMode) printer.attached = true;
+				if (!tokens(printer, ",")) return false;
+			}
+			if (!appendName(printer, argument)) return false;
+		}
+		if (printer.debugMode) printer.attached = true;
 		return tokens(printer, ")");
 	}
-	if (printer.humanize)
+	if (printer.humanize || printer.debugMode)
 		if (auto resolvedCall = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, entity))
 			return appendResolvedCallValue(printer, entity, set, resolvedCall.callee);
 	if (reference !is null) return tokens(printer, "=") && appendName(printer, reference.name);
@@ -503,6 +549,7 @@ private bool appendDeclaration(ref Printer printer, ecrs.registry.EntityId entit
 			}
 		}
 	}
+	if (printer.debugMode && !appendIndent(printer)) return false;
 	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, entity);
 	immutable set = flags is null ? doir.core.components.ast.Flags.None : flags.flags;
 	if ((set & doir.core.components.ast.Flags.Export) && !tokens(printer, "export")) return false;
@@ -528,7 +575,11 @@ private bool appendDeclaration(ref Printer printer, ecrs.registry.EntityId entit
 
 	if (auto annotation = ecrs.context.findComponent!(doir.core.components.source.SourceAnnotation)(*store, entity))
 		if (!appendAnnotation(printer, *annotation)) return false;
-	if (!appendFrozenModifiersComment(printer, entity)) return false;
+	if (printer.debugMode) {
+		if (block is null && !appendDebugAnnotation(printer, entity)) return false;
+	} else if (!appendFrozenModifiersComment(printer, entity)) {
+		return false;
+	}
 	return fp.string.concatenate(printer.out_, "\n");
 }
 
@@ -605,7 +656,7 @@ private bool appendHumanizedHeader(ref fp.string.String out_, ref const doir.cor
 	return true;
 }
 
-/// Prints a loaded `.bin.doir` module block (`root`) as human-readable formatted `.doir` source with module metadata comments (`doir module --humanize`).
+/// Prints a loaded `.bin.doir` module block (`root`) as human-readable formatted `.doir` source with module metadata comments (`doir --humanize`).
 /// Reconstructs qualified names from resolved entity references when `Lookup*` components are absent, annotates frozen modifiers, and omits function bodies when `view == HumanizeView.interfaceOnly` or `LazyBody` is present.
 ///
 /// Params:
@@ -696,6 +747,380 @@ std.typecons.Nullable!(fp.string.String) printDeclaration(ref const ecrs.context
 	fp.string.free(out_);
 	if (copy.isNull && trimmed.length > 0) return typeof(return).init;
 	return typeof(return)(copy.isNull ? fp.string.String.init : cast(fp.string.String) copy.get);
+}
+
+
+// --- debug printing ----------------------------------------------------------
+
+private bool appendUnnamedDebugValue(ref Printer printer, ecrs.registry.EntityId entity) {
+	if (!space(printer)) return false;
+	if (const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*printer.store, entity)) {
+		if (folded.kind == doir.core.components.semantics.ComptimeKind.integer)
+			return fp.string.append(printer.out_, folded.bits);
+		if (folded.kind == doir.core.components.semantics.ComptimeKind.bytes) {
+			const rawBytes = doir.core.strings.text(*printer.strings, doir.core.strings.StringId(cast(uint) folded.bits));
+			const shown = rawBytes.length > 32 ? rawBytes[0 .. 32] : rawBytes;
+			return fp.string.concatenate(printer.out_, `"`) && appendEscaped(printer.out_, shown)
+				&& (rawBytes.length <= 32 || fp.string.concatenate(printer.out_, "..."))
+				&& fp.string.concatenate(printer.out_, `"`);
+		}
+		if (folded.kind == doir.core.components.semantics.ComptimeKind.staticPointer)
+			return fp.string.concatenate(printer.out_, "&") && appendShortEntity(printer, folded.entity);
+	}
+	return fp.string.append(printer.out_, "%", entity);
+}
+
+private bool appendIndent(ref Printer printer) {
+	foreach (_; 0 .. printer.indent)
+		if (!fp.string.append(printer.out_, '\t')) return false;
+	return true;
+}
+
+private const(char)[] pointerKindName(doir.core.components.types.PointerKind kind) {
+	final switch (kind) {
+		case doir.core.components.types.PointerKind.pointer: return "ptr";
+		case doir.core.components.types.PointerKind.array: return "array";
+		case doir.core.components.types.PointerKind.functionPointer: return "fnptr";
+		case doir.core.components.types.PointerKind.vector: return "vec";
+	}
+}
+
+private const(char)[] staticRoleName(doir.core.components.types.StaticRole role) {
+	final switch (role) {
+		case doir.core.components.types.StaticRole.zero: return "zero";
+		case doir.core.components.types.StaticRole.data: return "data";
+		case doir.core.components.types.StaticRole.readOnly: return "rodata";
+		case doir.core.components.types.StaticRole.threadLocal: return "tls";
+	}
+}
+
+private const(char)[] regionRoleName(doir.core.components.lowering.RegionRole role) {
+	final switch (role) {
+		case doir.core.components.lowering.RegionRole.statement: return "statement";
+		case doir.core.components.lowering.RegionRole.ifThen: return "if_then";
+		case doir.core.components.lowering.RegionRole.ifElse: return "if_else";
+		case doir.core.components.lowering.RegionRole.ifJoin: return "if_join";
+		case doir.core.components.lowering.RegionRole.loopHeader: return "loop_header";
+		case doir.core.components.lowering.RegionRole.loopBody: return "loop_body";
+		case doir.core.components.lowering.RegionRole.loopStep: return "loop_step";
+		case doir.core.components.lowering.RegionRole.loopExit: return "loop_exit";
+		case doir.core.components.lowering.RegionRole.loopBackEdge: return "loop_back_edge";
+	}
+}
+
+private const(char)[] effectKindName(doir.core.components.lowering.EffectKind kind) {
+	final switch (kind) {
+		case doir.core.components.lowering.EffectKind.pure_: return "pure";
+		case doir.core.components.lowering.EffectKind.memoryRead: return "mem_read";
+		case doir.core.components.lowering.EffectKind.memoryWrite: return "mem_write";
+		case doir.core.components.lowering.EffectKind.volatileIo: return "volatile_io";
+		case doir.core.components.lowering.EffectKind.atomic: return "atomic";
+		case doir.core.components.lowering.EffectKind.osEffect: return "os";
+		case doir.core.components.lowering.EffectKind.call: return "call";
+		case doir.core.components.lowering.EffectKind.bridgeBarrier: return "bridge";
+	}
+}
+
+private bool appendShortEntity(ref Printer printer, ecrs.registry.EntityId entity) {
+	if (entity == ecrs.registry.invalidEntity) return fp.string.concatenate(printer.out_, "#invalid");
+	if (!fp.string.append(printer.out_, "#", entity)) return false;
+	auto store = printer.store;
+	ecrs.registry.EntityId namedEntity = entity;
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.Name)(*store, namedEntity)) {
+		if (const made = ecrs.context.findComponent!(doir.core.components.semantics.MadeFor)(*store, namedEntity))
+			if (made.declaration != ecrs.registry.invalidEntity && made.declaration != namedEntity) namedEntity = made.declaration;
+	}
+	if (const nameComp = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, namedEntity)) {
+		const text = doir.core.strings.text(*printer.strings, nameComp.value);
+		if (text.length > 0) return fp.string.append(printer.out_, "(", text, ")");
+	}
+	if (const ptr = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, entity))
+		return fp.string.append(printer.out_, "(", pointerKindName(ptr.kind), ")");
+	return true;
+}
+
+private bool appendDebugFlags(ref Printer printer, ecrs.registry.EntityId entity) {
+	const frozen = ecrs.context.findComponent!(doir.core.components.effects.FrozenFlags)(*printer.store, entity);
+	const raw = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*printer.store, entity);
+	immutable mask = frozen !is null ? frozen.flags : (raw !is null ? raw.flags : doir.core.components.ast.Flags.None);
+	if (mask == doir.core.components.ast.Flags.None) return true;
+	static immutable ulong[20] flagBits = [
+		doir.core.components.ast.Flags.Valueless, doir.core.components.ast.Flags.Namespace,
+		doir.core.components.ast.Flags.Export, doir.core.components.ast.Flags.Comptime,
+		doir.core.components.ast.Flags.AlwaysComptime, doir.core.components.ast.Flags.NeverComptime,
+		doir.core.components.ast.Flags.Union, doir.core.components.ast.Flags.Packed,
+		doir.core.components.ast.Flags.Signed, doir.core.components.ast.Flags.Float,
+		doir.core.components.ast.Flags.BFloat, doir.core.components.ast.Flags.ReadOnly,
+		doir.core.components.ast.Flags.Inline, doir.core.components.ast.Flags.NeverInline,
+		doir.core.components.ast.Flags.Flatten, doir.core.components.ast.Flags.Tail,
+		doir.core.components.ast.Flags.Terminator, doir.core.components.ast.Flags.Pure,
+		doir.core.components.ast.Flags.Integer, doir.core.components.ast.Flags.Vector,
+	];
+	static immutable string[20] flagNames = [
+		"Valueless", "Namespace", "Export", "Comptime", "AlwaysComptime", "NeverComptime",
+		"Union", "Packed", "Signed", "Float", "BFloat", "ReadOnly", "Inline", "NeverInline",
+		"Flatten", "Tail", "Terminator", "Pure", "Integer", "Vector",
+	];
+	if (!fp.string.concatenate(printer.out_, frozen !is null ? " | flags(frozen)=[" : " | flags=[")) return false;
+	bool wroteAny = false;
+	foreach (index, bit; flagBits) {
+		if ((mask & bit) == 0) continue;
+		if ((wroteAny && !fp.string.concatenate(printer.out_, ", ")) || !fp.string.concatenate(printer.out_, flagNames[index]))
+			return false;
+		wroteAny = true;
+	}
+	return fp.string.concatenate(printer.out_, "]");
+}
+
+private bool appendDebugComptime(ref Printer printer, ref const doir.core.components.semantics.Comptime value) {
+	if (!fp.string.concatenate(printer.out_, " | comptime=")) return false;
+	final switch (value.kind) {
+		case doir.core.components.semantics.ComptimeKind.none:
+			return fp.string.concatenate(printer.out_, "void");
+		case doir.core.components.semantics.ComptimeKind.integer:
+			return fp.string.append(printer.out_, value.bits);
+		case doir.core.components.semantics.ComptimeKind.float_:
+			double asDouble;
+			asDouble = *cast(const(double)*) &value.bits;
+			if (asDouble != asDouble) return fp.string.concatenate(printer.out_, "nan");
+			return appendFloat(printer.out_, asDouble);
+		case doir.core.components.semantics.ComptimeKind.bytes:
+			const rawBytes = doir.core.strings.text(*printer.strings, doir.core.strings.StringId(cast(uint) value.bits));
+			const shown = rawBytes.length > 48 ? rawBytes[0 .. 48] : rawBytes;
+			if (!fp.string.concatenate(printer.out_, `"`) || !appendEscaped(printer.out_, shown)) return false;
+			if (rawBytes.length > 48 && !fp.string.concatenate(printer.out_, "...")) return false;
+			return fp.string.concatenate(printer.out_, `"`);
+		case doir.core.components.semantics.ComptimeKind.entity:
+			return appendShortEntity(printer, value.entity);
+		case doir.core.components.semantics.ComptimeKind.staticPointer:
+			return fp.string.concatenate(printer.out_, "static(") && appendShortEntity(printer, value.entity)
+				&& fp.string.append(printer.out_, "+", value.bits, ")");
+		case doir.core.components.semantics.ComptimeKind.pointer:
+			char[16] hexBuf;
+			formatHex64(value.bits, hexBuf);
+			return fp.string.append(printer.out_, "ptr(0x", hexBuf[], ", type=") && appendShortEntity(printer, value.entity)
+				&& fp.string.concatenate(printer.out_, ")");
+		case doir.core.components.semantics.ComptimeKind.vector:
+			const laneBytes = doir.core.strings.text(*printer.strings, doir.core.strings.StringId(cast(uint) value.bits));
+			return fp.string.concatenate(printer.out_, "vec(") && appendShortEntity(printer, value.entity)
+				&& fp.string.append(printer.out_, ", ", laneBytes.length, "B)");
+		case doir.core.components.semantics.ComptimeKind.coreAttribute:
+			immutable attrId = value.bits & 0xFFFF_FFFFUL;
+			return fp.string.append(printer.out_, "core_attr(id=", attrId, ", target=") && appendShortEntity(printer, value.entity)
+				&& fp.string.concatenate(printer.out_, ")");
+	}
+}
+
+private bool appendDebugMetadataInfo(ref Printer printer, ecrs.registry.EntityId entity) {
+	auto store = printer.store;
+	if (const sym = ecrs.context.findComponent!(doir.core.components.types.SymbolName)(*store, entity)) {
+		const symText = doir.core.strings.text(*printer.strings, sym.value);
+		if (symText.length > 0 && !fp.string.append(printer.out_, ` | sym="`, symText, `"`)) return false;
+	}
+	if (const imported = ecrs.context.findComponent!(doir.core.components.types.ImportedFrom)(*store, entity)) {
+		if (!fp.string.concatenate(printer.out_, " | import=") || !appendShortEntity(printer, imported.library)) return false;
+	}
+	if (const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*store, entity)) {
+		if (!fp.string.append(printer.out_, " | static=", staticRoleName(slot.role), "(", slot.sizeBytes, "B, align=", slot.alignBytes, "B)"))
+			return false;
+	}
+	if (const linker = ecrs.context.findComponent!(doir.core.components.types.LinkerMetadata)(*store, entity)) {
+		if (linker.binding == doir.core.components.types.LinkerBinding.weak && !fp.string.concatenate(printer.out_, " | weak")) return false;
+		if (linker.visibility == doir.core.components.types.LinkerVisibility.hidden && !fp.string.concatenate(printer.out_, " | hidden")) return false;
+		if (linker.visibility == doir.core.components.types.LinkerVisibility.protected_ && !fp.string.concatenate(printer.out_, " | protected")) return false;
+		if (linker.sectionGroup != doir.core.strings.unnamed)
+			if (!fp.string.append(printer.out_, ` | group="`, doir.core.strings.text(*printer.strings, linker.sectionGroup), `"`)) return false;
+		if (linker.symbolVersion != doir.core.strings.unnamed)
+			if (!fp.string.append(printer.out_, ` | ver="`, doir.core.strings.text(*printer.strings, linker.symbolVersion), `"`)) return false;
+		if (linker.initializationPriority != 0 && !fp.string.append(printer.out_, " | init_prio=", linker.initializationPriority)) return false;
+	}
+	return true;
+}
+
+private bool appendDebugLoweringInfo(ref Printer printer, ecrs.registry.EntityId entity) {
+	auto store = printer.store;
+	if (const from = ecrs.context.findComponent!(doir.core.components.lowering.LoweredFrom)(*store, entity)) {
+		if (!fp.string.concatenate(printer.out_, " | from=") || !appendShortEntity(printer, from.source)) return false;
+		if (from.role != doir.core.components.lowering.RegionRole.statement)
+			if (!fp.string.append(printer.out_, ":", regionRoleName(from.role))) return false;
+	}
+	if (const effect = ecrs.context.findComponent!(doir.core.components.lowering.EffectEdge)(*store, entity)) {
+		if (!fp.string.append(printer.out_, " | effect=", effectKindName(effect.kind))) return false;
+		if (effect.previous != ecrs.registry.invalidEntity)
+			if (!fp.string.append(printer.out_, "(prev=#", effect.previous, ")")) return false;
+	}
+	if (const vreg = ecrs.context.findComponent!(doir.core.components.lowering.VirtualReg)(*store, entity))
+		if (!fp.string.append(printer.out_, " | vreg=v", vreg.id)) return false;
+	if (const preg = ecrs.context.findComponent!(doir.core.components.lowering.PhysicalReg)(*store, entity)) {
+		if (preg.kind == doir.core.components.lowering.PhysicalReg.Kind.spill) {
+			if (!fp.string.append(printer.out_, " | reg=spill(", preg.value, ")")) return false;
+		} else if (!fp.string.append(printer.out_, " | reg=r", preg.value)) {
+			return false;
+		}
+	}
+	if (const span = ecrs.context.findComponent!(doir.core.components.lowering.CodeSpan)(*store, entity))
+		if (!fp.string.append(printer.out_, " | span=sec", span.section, "[", span.startOffset, "..", span.endOffset, "]")) return false;
+	if (printer.placed !is null) {
+		foreach (ref target; fp.dynarray.slice(printer.placed.callTargets)) {
+			if (target.call != entity) continue;
+			if (!fp.string.concatenate(printer.out_, " | target_sym=") || !appendShortEntity(printer, target.symbol)) return false;
+			break;
+		}
+	}
+	return true;
+}
+
+private bool appendDebugTypeInfo(ref Printer printer, ecrs.registry.EntityId entity) {
+	auto store = printer.store;
+	if (const typeOf = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, entity)) {
+		if (!fp.string.concatenate(printer.out_, " | type=") || !appendShortEntity(printer, typeOf.type)) return false;
+	}
+	if (const typeDef = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*store, entity)) {
+		if (!fp.string.append(printer.out_, " | layout=", typeDef.size, "b/align=", typeDef.alignment, "b")) return false;
+		if (typeDef.unique != 0 && !fp.string.append(printer.out_, "/uniq=", typeDef.unique)) return false;
+	}
+	if (const pointerInfo = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, entity)) {
+		if (!fp.string.append(printer.out_, " | ", pointerKindName(pointerInfo.kind), "=(") || !appendShortEntity(printer, pointerInfo.pointee)) return false;
+		if (pointerInfo.elementCount > 0 && !fp.string.append(printer.out_, ", ", pointerInfo.elementCount)) return false;
+		if (!fp.string.concatenate(printer.out_, ")")) return false;
+	}
+	if (const field = ecrs.context.findComponent!(doir.core.components.types.FieldLayout)(*store, entity))
+		if (!fp.string.append(printer.out_, " | offset=", field.offsetBits, "b")) return false;
+	return true;
+}
+
+private bool appendDebugCallInfo(ref Printer printer, ecrs.registry.EntityId entity) {
+	auto store = printer.store;
+	if (const resolvedAlias = ecrs.context.findComponent!(doir.core.components.ast.Alias)(*store, entity)) {
+		if (!fp.string.concatenate(printer.out_, " | alias=") || !appendShortEntity(printer, resolvedAlias.target)) return false;
+	}
+	if (const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, entity)) {
+		if (!fp.string.concatenate(printer.out_, " | callee=") || !appendShortEntity(printer, call.callee)) return false;
+		if (const arguments = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, entity)) {
+			if (!fp.string.concatenate(printer.out_, " args=[")) return false;
+			foreach (index, argument; fp.dynarray.slice(arguments.related))
+				if ((index && !fp.string.concatenate(printer.out_, ", ")) || !appendShortEntity(printer, argument)) return false;
+			if (!fp.string.concatenate(printer.out_, "]")) return false;
+		}
+	}
+	return true;
+}
+
+private bool appendDebugAnnotation(ref Printer printer, ecrs.registry.EntityId entity) {
+	auto store = printer.store;
+	if (!fp.string.append(printer.out_, " // #", entity)) return false;
+	if (!appendDebugTypeInfo(printer, entity) || !appendDebugFlags(printer, entity) || !appendDebugCallInfo(printer, entity))
+		return false;
+	if (const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, entity))
+		if (!appendDebugComptime(printer, *folded)) return false;
+	if (ecrs.context.hasComponent!(doir.core.components.semantics.Runtime)(*store, entity))
+		if (!fp.string.concatenate(printer.out_, " | runtime")) return false;
+	return appendDebugMetadataInfo(printer, entity) && appendDebugLoweringInfo(printer, entity);
+}
+
+private const(doir.core.components.ast.FunctionInputs)* findDebugInputs(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	if (isFunctionTypeEntity(store, entity))
+		return ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(store, entity);
+	if (const typeOf = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(store, entity)) {
+		immutable signature = doir.core.types.through(store, typeOf.type);
+		if (isFunctionTypeEntity(store, signature))
+			return ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(store, signature);
+	}
+	return null;
+}
+
+private bool appendDebugParamsLine(ref Printer printer, ecrs.registry.EntityId entity) {
+	auto store = printer.store;
+	const inputs = findDebugInputs(*store, entity);
+	if (inputs is null || fp.dynarray.size(inputs.related) == 0) return true;
+	if (!appendIndent(printer) || !fp.string.concatenate(printer.out_, "// params: ")) return false;
+	foreach (index, parameter; fp.dynarray.slice(inputs.related)) {
+		if (index && !fp.string.concatenate(printer.out_, ", ")) return false;
+		if (!appendShortEntity(printer, parameter)) return false;
+		if (const paramType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter))
+			if (!fp.string.concatenate(printer.out_, ":") || !appendShortEntity(printer, paramType.type)) return false;
+		if (const vreg = ecrs.context.findComponent!(doir.core.components.lowering.VirtualReg)(*store, parameter))
+			if (!fp.string.append(printer.out_, "@v", vreg.id)) return false;
+		if (const preg = ecrs.context.findComponent!(doir.core.components.lowering.PhysicalReg)(*store, parameter)) {
+			if (preg.kind == doir.core.components.lowering.PhysicalReg.Kind.spill) {
+				if (!fp.string.append(printer.out_, "@spill(", preg.value, ")")) return false;
+			} else if (!fp.string.append(printer.out_, "@r", preg.value)) {
+				return false;
+			}
+		}
+	}
+	return fp.string.concatenate(printer.out_, "\n");
+}
+
+private bool appendDebugPlaced(ref Printer printer, ref const doir.core.emission.PlacedObject placed) {
+	const symbols = fp.dynarray.slice(placed.symbols);
+	if (!fp.string.append(printer.out_, "// --- lowered flat-ANF IR (", symbols.length, " symbols) ---\n")) return false;
+	foreach (index, ref symbol; symbols) {
+		const kindText = symbol.isImported ? "import" : (symbol.entity == placed.entry ? "entry" : (symbol.isExported ? "export" : "local"));
+		if (!fp.string.append(printer.out_, "// symbol[", index, "] #", symbol.entity, ` "`, fp.string.slice(symbol.name), `" (`, kindText, ", sec=", symbol.section, " offset=", symbol.offset, " size=", symbol.size))
+			return false;
+		const libPath = fp.string.slice(symbol.libraryPath);
+		if (libPath.length > 0 && !fp.string.append(printer.out_, `, lib="`, libPath, `"`)) return false;
+		if (symbol.loweredRoot != ecrs.registry.invalidEntity && !fp.string.append(printer.out_, ", lowered=#", symbol.loweredRoot))
+			return false;
+		if (!fp.string.concatenate(printer.out_, ")\n")) return false;
+		if (symbol.loweredRoot == ecrs.registry.invalidEntity) continue;
+		printer.indent = 1;
+		immutable ok = appendDebugParamsLine(printer, symbol.loweredRoot)
+			&& (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*printer.store, symbol.loweredRoot)
+				|| appendBlock(printer, symbol.loweredRoot));
+		printer.indent = 0;
+		if (!ok) return false;
+	}
+	return true;
+}
+
+/// Prints the IR block rooted at `root` with inline ECRS debugging annotations (`doir --debug-print`): entity IDs, resolved types and layouts, field offsets, flags, aliases, resolved callees and argument IDs, folded comptime values, runtime markers, symbol/linker metadata, provenance, registers, code spans, and (when `placed` is provided) every placed symbol's lowered flat-ANF IR.
+///
+/// Params:
+///   store = Entity store holding the evaluated IR.
+///   strings = Interned string table for `store`.
+///   root = Root block entity to print.
+///   label = Optional source path or title for the header comment.
+///   placed = Optional placed object whose lowered flat-ANF bodies and call targets are appended.
+///
+/// Returns: Owned annotated IR text, or empty `Nullable` on allocation refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.components.ast;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// static import fp.string;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// auto root = doir.core.builders.createRoot(store);
+/// immutable decl = doir.core.builders.pushConstant(root, doir.core.strings.intern(strings, "answer"), doir.core.strings.intern(strings, "std.u8"), doir.core.components.ast.integerConstant(42));
+/// assert(decl != ecrs.registry.invalidEntity);
+/// auto text = printDebug(store, strings, root.block, "demo.doir").get;
+/// scope(exit) fp.string.free(text);
+/// assert(fp.string.contains(fp.string.slice(text), "answer : std.u8 = 42 // #"));
+/// ---
+std.typecons.Nullable!(fp.string.String) printDebug(ref const ecrs.context.Context store, ref const doir.core.strings.Strings strings, ecrs.registry.EntityId root, const(char)[] label = null, const(doir.core.emission.PlacedObject)* placed = null) {
+	auto printer = Printer(&store, &strings);
+	printer.debugMode = true;
+	printer.placed = placed;
+	scope(exit) fp.string.free(printer.out_);
+	bool ok = label.length > 0
+		? fp.string.append(printer.out_, "// --- debug IR: ", label, " (root=#", root, ") ---\n")
+		: fp.string.append(printer.out_, "// --- debug IR (root=#", root, ") ---\n");
+	if (ok && ecrs.context.hasComponent!(doir.core.components.ast.Block)(store, root))
+		ok = appendBlock(printer, root);
+	if (ok && placed !is null)
+		ok = appendDebugPlaced(printer, *placed);
+	if (!ok) return typeof(return).init;
+	fp.string.String output = printer.out_;
+	printer.out_ = fp.string.String.init;
+	return typeof(return)(output);
 }
 
 
@@ -850,4 +1275,67 @@ version(unittest) {
 	assert(fp.string.slice(again) == "nan : f64 = std.numbers.not_a_number(f64)\n", "fp.string.slice(again) == \"nan : f64 = std.numbers.not_a_...");
 	immutable call = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, reparsedRoot).related[0];
 	assert(doir.core.strings.text(strings, ecrs.context.getComponent!(doir.core.components.ast.LookupCall)(store, call).name) == "std.numbers.not_a_number", "doir.core.strings.text(strings, ecrs.context.getComponent...");
+}
+
+@system unittest { // printDebug annotates entity IDs, types, layouts, comptime values, lowered IR, and handles refusal
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+
+	auto root = doir.core.builders.createRoot(store);
+	immutable typeU64 = ecrs.context.addEntity(store);
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Name)(store, typeU64, doir.core.components.ast.Name(doir.core.strings.intern(strings, "u64"))), "sets u64 name");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(store, typeU64, doir.core.components.ast.TypeDefinition(64, 64, 0)), "sets u64 layout");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Flags)(store, typeU64, doir.core.components.ast.Flags(doir.core.components.ast.Flags.Integer)), "sets u64 flags");
+
+	immutable answer = doir.core.builders.pushConstant(root, doir.core.strings.intern(strings, "answer"), doir.core.strings.intern(strings, "u64"), doir.core.components.ast.integerConstant(42));
+	assert(ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(store, answer, doir.core.components.ast.TypeOf([typeU64])), "sets answer type");
+	assert(ecrs.context.setComponent!(doir.core.components.semantics.Comptime)(store, answer, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 42, doir.core.components.semantics.ComptimeKind.integer)), "sets answer comptime value");
+	assert(ecrs.context.setComponent!(doir.core.components.lowering.PhysicalReg)(store, answer, doir.core.components.lowering.PhysicalReg(3, doir.core.components.lowering.PhysicalReg.Kind.register)), "sets answer physical register");
+
+	// Build a minimal lowered flat-ANF symbol inside a PlacedObject.
+	immutable loweredRoot = ecrs.context.addEntity(store);
+	immutable loweredStmt = ecrs.context.addEntity(store);
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Name)(store, loweredStmt, doir.core.components.ast.Name(doir.core.strings.intern(strings, "t0"))), "sets lowered statement name");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(store, loweredStmt, doir.core.components.ast.TypeOf([typeU64])), "sets lowered statement type");
+	assert(ecrs.context.setComponent!(doir.core.components.lowering.LoweredFrom)(store, loweredStmt, doir.core.components.lowering.LoweredFrom([answer], doir.core.components.lowering.RegionRole.statement)), "sets lowered provenance");
+	assert(ecrs.context.setComponent!(doir.core.components.lowering.CodeSpan)(store, loweredStmt, doir.core.components.lowering.CodeSpan(0, 4, 12)), "sets lowered code span");
+	doir.core.components.ast.Block loweredBlock;
+	assert(fp.dynarray.pushBack(loweredBlock.related, loweredStmt), "appends lowered statement");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Block)(store, loweredRoot, loweredBlock), "attaches lowered block");
+
+	doir.core.emission.PlacedObject placed;
+	scope(exit) doir.core.emission.free(placed);
+	placed.entry = answer;
+	doir.core.emission.PlacedSymbol symbol;
+	symbol.entity = answer;
+	symbol.loweredRoot = loweredRoot;
+	symbol.name = fp.string.clone("entry").get;
+	symbol.size = 16;
+	assert(fp.dynarray.pushBack(placed.symbols, symbol), "pushes placed symbol");
+
+	auto text = printDebug(store, strings, root.block, "demo.doir", &placed).get;
+	scope(exit) fp.string.free(text);
+	const slice = fp.string.slice(text);
+	assert(fp.string.contains(slice, "// --- debug IR: demo.doir (root=#"), "includes header comment");
+	assert(fp.string.contains(slice, "answer : u64 = 42 // #"), "annotates constant declaration");
+	assert(fp.string.contains(slice, "type=#"), "shows resolved type entity");
+	assert(fp.string.contains(slice, "comptime=42"), "shows folded comptime value");
+	assert(fp.string.contains(slice, "reg=r3"), "shows physical register");
+	assert(fp.string.contains(slice, "// --- lowered flat-ANF IR (1 symbols) ---"), "includes lowered flat-ANF section");
+	assert(fp.string.contains(slice, "span=sec0[4..12]"), "shows code span on lowered statement");
+	assert(fp.string.contains(slice, "from=#"), "shows provenance on lowered statement");
+
+	// Allocation refusal returns null cleanly without leaking.
+	for (size_t count = 0;; ++count) {
+		assert(count < 500, "printDebug refusal loop bounded");
+		auto previous = fp.testing.limitAllocations(count);
+		auto attempt = printDebug(store, strings, root.block, "demo.doir", &placed);
+		fp.testing.restoreAllocator(previous);
+		if (attempt.isNull) continue;
+		scope(exit) fp.string.free(attempt.get);
+		assert(fp.string.slice(attempt.get) == slice, "printDebug output matches after refusal retries");
+		break;
+	}
 }
