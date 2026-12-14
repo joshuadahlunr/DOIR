@@ -1,0 +1,582 @@
+// backends: backends.linux_elf.doir
+// End-to-end Linux x86-64 System V AMD64 aggregate ABI and C variadics test against a real C shared library and libc `snprintf`.
+
+abi_lib_name : std.c_string = "libsysv_abi_test.so"
+abi_lib : std.library = std.load_library(abi_lib_name)
+libc_name : std.c_string = "libc.so.6"
+libc : std.library = std.load_library(libc_name)
+
+Int8 : type = { a : std.numbers.i32 ; b : std.numbers.i32 ; }
+Int12 : type = { a : std.numbers.i32 ; b : std.numbers.i32 ; c : std.numbers.i32 ; }
+Int16 : type = { a : std.numbers.i64 ; b : std.numbers.i64 ; }
+Flt16 : type = { x : std.numbers.f64 ; y : std.numbers.f64 ; }
+Vec4f : type = { a : std.numbers.f32 ; b : std.numbers.f32 ; c : std.numbers.f32 ; d : std.numbers.f32 ; }
+MixIF : type = { k : std.numbers.i64 ; v : std.numbers.f64 ; }
+MixFI : type = { v : std.numbers.f64 ; k : std.numbers.i64 ; }
+MixSub : type = { a : std.numbers.i32 ; b : std.numbers.f32 ; c : std.numbers.f64 ; }
+Big24 : type = { a : std.numbers.i64 ; b : std.numbers.i64 ; c : std.numbers.i64 ; }
+Big32 : type = { a : std.numbers.f64 ; b : std.numbers.f64 ; c : std.numbers.f64 ; d : std.numbers.f64 ; }
+
+Int8_ptr : type = std.types.pointer(Int8)
+Int12_ptr : type = std.types.pointer(Int12)
+Int16_ptr : type = std.types.pointer(Int16)
+Flt16_ptr : type = std.types.pointer(Flt16)
+Vec4f_ptr : type = std.types.pointer(Vec4f)
+MixIF_ptr : type = std.types.pointer(MixIF)
+MixFI_ptr : type = std.types.pointer(MixFI)
+MixSub_ptr : type = std.types.pointer(MixSub)
+Big24_ptr : type = std.types.pointer(Big24)
+Big32_ptr : type = std.types.pointer(Big32)
+
+cb_big24_t : type = (m: MixFI, b: Big24) -> Big24
+cb_big24_ptr : type = std.types.function_pointer(cb_big24_t)
+cb_mix_fi_t : type = (m: MixIF, v: Int12) -> MixFI
+cb_mix_fi_ptr : type = std.types.function_pointer(cb_mix_fi_t)
+
+c_add_int8_t : type = (x: Int8, y: Int8) -> Int8
+c_add_int8 : c_add_int8_t
+_ : c_add_int8_t = std.functions.load_from_library(abi_lib, c_add_int8)
+
+c_add_int12_t : type = (x: Int12, y: Int12) -> Int12
+c_add_int12 : c_add_int12_t
+_ : c_add_int12_t = std.functions.load_from_library(abi_lib, c_add_int12)
+
+c_add_int16_t : type = (x: Int16, y: Int16) -> Int16
+c_add_int16 : c_add_int16_t
+_ : c_add_int16_t = std.functions.load_from_library(abi_lib, c_add_int16)
+
+c_add_flt16_t : type = (x: Flt16, y: Flt16) -> Flt16
+c_add_flt16 : c_add_flt16_t
+_ : c_add_flt16_t = std.functions.load_from_library(abi_lib, c_add_flt16)
+
+c_add_vec4f_t : type = (x: Vec4f, y: Vec4f) -> Vec4f
+c_add_vec4f : c_add_vec4f_t
+_ : c_add_vec4f_t = std.functions.load_from_library(abi_lib, c_add_vec4f)
+
+c_bump_mix_if_t : type = (m: MixIF, dk: std.numbers.i64, dv: std.numbers.f64) -> MixIF
+c_bump_mix_if : c_bump_mix_if_t
+_ : c_bump_mix_if_t = std.functions.load_from_library(abi_lib, c_bump_mix_if)
+
+c_bump_mix_fi_t : type = (m: MixFI, dv: std.numbers.f64, dk: std.numbers.i64) -> MixFI
+c_bump_mix_fi : c_bump_mix_fi_t
+_ : c_bump_mix_fi_t = std.functions.load_from_library(abi_lib, c_bump_mix_fi)
+
+c_bump_mix_sub_t : type = (m: MixSub) -> MixSub
+c_bump_mix_sub : c_bump_mix_sub_t
+_ : c_bump_mix_sub_t = std.functions.load_from_library(abi_lib, c_bump_mix_sub)
+
+c_check_rollback_t : type = (a0: std.numbers.i64, a1: std.numbers.i64, a2: std.numbers.i64, a3: std.numbers.i64, a4: std.numbers.i64, rolled: Int16, a5: std.numbers.i64) -> std.numbers.i64
+c_check_rollback : c_check_rollback_t
+_ : c_check_rollback_t = std.functions.load_from_library(abi_lib, c_check_rollback)
+
+c_add_big24_t : type = (x: Big24, y: Big24) -> Big24
+c_add_big24 : c_add_big24_t
+_ : c_add_big24_t = std.functions.load_from_library(abi_lib, c_add_big24)
+
+c_add_big32_t : type = (x: Big32, y: Big32) -> Big32
+c_add_big32 : c_add_big32_t
+_ : c_add_big32_t = std.functions.load_from_library(abi_lib, c_add_big32)
+
+c_invoke_doir_big24_t : type = (cb: cb_big24_ptr, m: MixFI, b: Big24) -> Big24
+c_invoke_doir_big24 : c_invoke_doir_big24_t
+_ : c_invoke_doir_big24_t = std.functions.load_from_library(abi_lib, c_invoke_doir_big24)
+
+c_invoke_doir_mix_fi_t : type = (cb: cb_mix_fi_ptr, m: MixIF, v: Int12) -> MixFI
+c_invoke_doir_mix_fi : c_invoke_doir_mix_fi_t
+_ : c_invoke_doir_mix_fi_t = std.functions.load_from_library(abi_lib, c_invoke_doir_mix_fi)
+
+snprintf_t : type = (buf: std.byte_pointer, cap: std.pointer_sized, fmt: std.byte_pointer, rest: pack) -> std.numbers.i32
+snprintf : snprintf_t
+_ : snprintf_t = std.functions.load_from_library(libc, snprintf)
+
+strcmp_t : type = (left: std.byte_pointer, right: std.byte_pointer) -> std.numbers.i32
+strcmp : strcmp_t
+_ : strcmp_t = std.functions.load_from_library(libc, strcmp)
+
+// DOIR callbacks invoked directly from C to verify callee-side SysV aggregate unpacking and `sret`.
+doir_cb_big24 : cb_big24_t = {
+	mp : MixFI_ptr = std.stack.allocate(MixFI)
+	bp : Big24_ptr = std.stack.allocate(Big24)
+	_ : MixFI = std.pointers.store(mp, m)
+	_ : Big24 = std.pointers.store(bp, b)
+	fk : std.meta.entity = std.meta.entity_of(MixFI.k)
+	fv : std.meta.entity = std.meta.entity_of(MixFI.v)
+	fa : std.meta.entity = std.meta.entity_of(Big24.a)
+	fb : std.meta.entity = std.meta.entity_of(Big24.b)
+	fc : std.meta.entity = std.meta.entity_of(Big24.c)
+	mk : std.numbers.i64 = std.pointers.load_field(mp, fk)
+	mv : std.numbers.f64 = std.pointers.load_field(mp, fv)
+	mv_i : std.numbers.i64 = std.numbers.float_convert(mv)
+	ba : std.numbers.i64 = std.pointers.load_field(bp, fa)
+	bb : std.numbers.i64 = std.pointers.load_field(bp, fb)
+	bc : std.numbers.i64 = std.pointers.load_field(bp, fc)
+	ra : std.numbers.i64 = std.integer.add(ba, mk)
+	rb : std.numbers.i64 = std.integer.add(bb, mv_i)
+	rc : std.numbers.i64 = std.integer.add(bc, ra)
+	out : Big24 = Big24(ra, rb, rc)
+	_ : _ = std.return(out)
+}
+
+doir_cb_mix_fi : cb_mix_fi_t = {
+	mp : MixIF_ptr = std.stack.allocate(MixIF)
+	vp : Int12_ptr = std.stack.allocate(Int12)
+	_ : MixIF = std.pointers.store(mp, m)
+	_ : Int12 = std.pointers.store(vp, v)
+	fk : std.meta.entity = std.meta.entity_of(MixIF.k)
+	fv : std.meta.entity = std.meta.entity_of(MixIF.v)
+	fa : std.meta.entity = std.meta.entity_of(Int12.a)
+	fb : std.meta.entity = std.meta.entity_of(Int12.b)
+	fc : std.meta.entity = std.meta.entity_of(Int12.c)
+	mk : std.numbers.i64 = std.pointers.load_field(mp, fk)
+	mv : std.numbers.f64 = std.pointers.load_field(mp, fv)
+	va : std.numbers.i32 = std.pointers.load_field(vp, fa)
+	vb : std.numbers.i32 = std.pointers.load_field(vp, fb)
+	vc : std.numbers.i32 = std.pointers.load_field(vp, fc)
+	s1 : std.numbers.i32 = std.integer.add(va, vb)
+	s2 : std.numbers.i32 = std.integer.add(s1, vc)
+	s2_64 : std.numbers.i64 = std.numbers.widen(s2)
+	rk : std.numbers.i64 = std.integer.add(mk, s2_64)
+	rv_add : std.numbers.f64 = std.numbers.float_convert(va)
+	rv : std.numbers.f64 = std.float.add(mv, rv_add)
+	out : MixFI = MixFI(rv, rk)
+	_ : _ = std.return(out)
+}
+
+check_small_structs_t : type = () -> std.u1
+_ : type = std.types.never_comptime(check_small_structs_t)
+check_small_structs : check_small_structs_t = {
+	c1_32 : std.numbers.i32 = 1
+	c2_32 : std.numbers.i32 = 2
+	c3_32 : std.numbers.i32 = 3
+	c4_32 : std.numbers.i32 = 4
+	c5_32 : std.numbers.i32 = 5
+	c6_32 : std.numbers.i32 = 6
+	c7_32 : std.numbers.i32 = 7
+	c9_32 : std.numbers.i32 = 9
+	c10_32 : std.numbers.i32 = 10
+	c100_64 : std.numbers.i64 = 100
+	c200_64 : std.numbers.i64 = 200
+	c300_64 : std.numbers.i64 = 300
+	c400_64 : std.numbers.i64 = 400
+	c500_64 : std.numbers.i64 = 500
+	i1 : std.numbers.i32 = std.comptime_to_runtime(c1_32)
+	i2 : std.numbers.i32 = std.comptime_to_runtime(c2_32)
+	i3 : std.numbers.i32 = std.comptime_to_runtime(c3_32)
+	i4 : std.numbers.i32 = std.comptime_to_runtime(c4_32)
+	i5 : std.numbers.i32 = std.comptime_to_runtime(c5_32)
+	i6 : std.numbers.i32 = std.comptime_to_runtime(c6_32)
+	i7 : std.numbers.i32 = std.comptime_to_runtime(c7_32)
+	i9 : std.numbers.i32 = std.comptime_to_runtime(c9_32)
+	i10 : std.numbers.i32 = std.comptime_to_runtime(c10_32)
+	l100 : std.numbers.i64 = std.comptime_to_runtime(c100_64)
+	l200 : std.numbers.i64 = std.comptime_to_runtime(c200_64)
+	l300 : std.numbers.i64 = std.comptime_to_runtime(c300_64)
+	l400 : std.numbers.i64 = std.comptime_to_runtime(c400_64)
+	l500 : std.numbers.i64 = std.comptime_to_runtime(c500_64)
+
+	// 8B integer struct.
+	s8_a : Int8 = Int8(i1, i2)
+	s8_b : Int8 = Int8(i3, i4)
+	s8_r : Int8 = c_add_int8(s8_a, s8_b)
+	p8 : Int8_ptr = std.stack.allocate(Int8)
+	_ : Int8 = std.pointers.store(p8, s8_r)
+	f8a : std.meta.entity = std.meta.entity_of(Int8.a)
+	f8b : std.meta.entity = std.meta.entity_of(Int8.b)
+	r8a : std.numbers.i32 = std.pointers.load_field(p8, f8a)
+	r8b : std.numbers.i32 = std.pointers.load_field(p8, f8b)
+	ok8a : std.u1 = std.integer.is_equal(r8a, i4)
+	ok8b : std.u1 = std.integer.is_equal(r8b, i6)
+	ok8 : std.u1 = std.logical_and(ok8a, ok8b)
+
+	// 12B integer struct.
+	s12_a : Int12 = Int12(i1, i2, i3)
+	s12_b : Int12 = Int12(i4, i5, i6)
+	s12_r : Int12 = c_add_int12(s12_a, s12_b)
+	p12 : Int12_ptr = std.stack.allocate(Int12)
+	_ : Int12 = std.pointers.store(p12, s12_r)
+	f12a : std.meta.entity = std.meta.entity_of(Int12.a)
+	f12b : std.meta.entity = std.meta.entity_of(Int12.b)
+	f12c : std.meta.entity = std.meta.entity_of(Int12.c)
+	r12a : std.numbers.i32 = std.pointers.load_field(p12, f12a)
+	r12b : std.numbers.i32 = std.pointers.load_field(p12, f12b)
+	r12c : std.numbers.i32 = std.pointers.load_field(p12, f12c)
+	ok12a : std.u1 = std.integer.is_equal(r12a, i5)
+	ok12b : std.u1 = std.integer.is_equal(r12b, i7)
+	ok12c : std.u1 = std.integer.is_equal(r12c, i9)
+	ok12ab : std.u1 = std.logical_and(ok12a, ok12b)
+	ok12 : std.u1 = std.logical_and(ok12ab, ok12c)
+
+	// 16B integer struct.
+	s16_a : Int16 = Int16(l100, l200)
+	s16_b : Int16 = Int16(l300, l300)
+	s16_r : Int16 = c_add_int16(s16_a, s16_b)
+	p16 : Int16_ptr = std.stack.allocate(Int16)
+	_ : Int16 = std.pointers.store(p16, s16_r)
+	f16a : std.meta.entity = std.meta.entity_of(Int16.a)
+	f16b : std.meta.entity = std.meta.entity_of(Int16.b)
+	r16a : std.numbers.i64 = std.pointers.load_field(p16, f16a)
+	r16b : std.numbers.i64 = std.pointers.load_field(p16, f16b)
+	ok16a : std.u1 = std.integer.is_equal(r16a, l400)
+	ok16b : std.u1 = std.integer.is_equal(r16b, l500)
+	ok16 : std.u1 = std.logical_and(ok16a, ok16b)
+
+	// 16B float (`{f64, f64}`) and 16B four-`f32` (`{f32, f32, f32, f32}`) structs.
+	cf1 : std.numbers.f64 = 1.5
+	cf2 : std.numbers.f64 = 2.25
+	cf3 : std.numbers.f64 = 3.5
+	cf4 : std.numbers.f64 = 4.75
+	cf5 : std.numbers.f64 = 5.0
+	cf7 : std.numbers.f64 = 7.0
+	d1 : std.numbers.f64 = std.comptime_to_runtime(cf1)
+	d2 : std.numbers.f64 = std.comptime_to_runtime(cf2)
+	d3 : std.numbers.f64 = std.comptime_to_runtime(cf3)
+	d4 : std.numbers.f64 = std.comptime_to_runtime(cf4)
+	d5 : std.numbers.f64 = std.comptime_to_runtime(cf5)
+	d7 : std.numbers.f64 = std.comptime_to_runtime(cf7)
+	sf_a : Flt16 = Flt16(d1, d2)
+	sf_b : Flt16 = Flt16(d3, d4)
+	sf_r : Flt16 = c_add_flt16(sf_a, sf_b)
+	pf16 : Flt16_ptr = std.stack.allocate(Flt16)
+	_ : Flt16 = std.pointers.store(pf16, sf_r)
+	ffx : std.meta.entity = std.meta.entity_of(Flt16.x)
+	ffy : std.meta.entity = std.meta.entity_of(Flt16.y)
+	rfx : std.numbers.f64 = std.pointers.load_field(pf16, ffx)
+	rfy : std.numbers.f64 = std.pointers.load_field(pf16, ffy)
+	okfx : std.u1 = std.float.is_equal(rfx, d5)
+	okfy : std.u1 = std.float.is_equal(rfy, d7)
+	okf16 : std.u1 = std.logical_and(okfx, okfy)
+
+	cs1 : std.numbers.f32 = 1.0
+	cs2 : std.numbers.f32 = 2.0
+	cs3 : std.numbers.f32 = 3.0
+	cs4 : std.numbers.f32 = 4.0
+	cs10 : std.numbers.f32 = 10.0
+	cs11 : std.numbers.f32 = 11.0
+	cs12 : std.numbers.f32 = 12.0
+	cs13 : std.numbers.f32 = 13.0
+	cs14 : std.numbers.f32 = 14.0
+	v1 : std.numbers.f32 = std.comptime_to_runtime(cs1)
+	v2 : std.numbers.f32 = std.comptime_to_runtime(cs2)
+	v3 : std.numbers.f32 = std.comptime_to_runtime(cs3)
+	v4 : std.numbers.f32 = std.comptime_to_runtime(cs4)
+	v10 : std.numbers.f32 = std.comptime_to_runtime(cs10)
+	v11 : std.numbers.f32 = std.comptime_to_runtime(cs11)
+	v12 : std.numbers.f32 = std.comptime_to_runtime(cs12)
+	v13 : std.numbers.f32 = std.comptime_to_runtime(cs13)
+	v14 : std.numbers.f32 = std.comptime_to_runtime(cs14)
+	sv_a : Vec4f = Vec4f(v1, v2, v3, v4)
+	sv_b : Vec4f = Vec4f(v10, v10, v10, v10)
+	sv_r : Vec4f = c_add_vec4f(sv_a, sv_b)
+	pv4 : Vec4f_ptr = std.stack.allocate(Vec4f)
+	_ : Vec4f = std.pointers.store(pv4, sv_r)
+	fva : std.meta.entity = std.meta.entity_of(Vec4f.a)
+	fvb : std.meta.entity = std.meta.entity_of(Vec4f.b)
+	fvc : std.meta.entity = std.meta.entity_of(Vec4f.c)
+	fvd : std.meta.entity = std.meta.entity_of(Vec4f.d)
+	rva : std.numbers.f32 = std.pointers.load_field(pv4, fva)
+	rvb : std.numbers.f32 = std.pointers.load_field(pv4, fvb)
+	rvc : std.numbers.f32 = std.pointers.load_field(pv4, fvc)
+	rvd : std.numbers.f32 = std.pointers.load_field(pv4, fvd)
+	okva : std.u1 = std.float.is_equal(rva, v11)
+	okvb : std.u1 = std.float.is_equal(rvb, v12)
+	okvc : std.u1 = std.float.is_equal(rvc, v13)
+	okvd : std.u1 = std.float.is_equal(rvd, v14)
+	okv0 : std.u1 = std.logical_and(okva, okvb)
+	okv1 : std.u1 = std.logical_and(okvc, okvd)
+	okv4 : std.u1 = std.logical_and(okv0, okv1)
+
+	q0 : std.u1 = std.logical_and(ok8, ok12)
+	q1 : std.u1 = std.logical_and(ok16, okf16)
+	q2 : std.u1 = std.logical_and(q0, q1)
+	all_small : std.u1 = std.logical_and(q2, okv4)
+	_ : _ = std.return(all_small)
+}
+
+check_mixed_and_large_t : type = () -> std.u1
+_ : type = std.types.never_comptime(check_mixed_and_large_t)
+check_mixed_and_large : check_mixed_and_large_t = {
+	c1_64 : std.numbers.i64 = 1
+	c2_64 : std.numbers.i64 = 2
+	c3_64 : std.numbers.i64 = 3
+	c4_64 : std.numbers.i64 = 4
+	c5_64 : std.numbers.i64 = 5
+	c6_64 : std.numbers.i64 = 6
+	c7_64 : std.numbers.i64 = 7
+	c8_64 : std.numbers.i64 = 8
+	c10_64 : std.numbers.i64 = 10
+	c11_64 : std.numbers.i64 = 11
+	c12_64 : std.numbers.i64 = 12
+	c15_64 : std.numbers.i64 = 15
+	c20_64 : std.numbers.i64 = 20
+	c30_64 : std.numbers.i64 = 30
+	c40_64 : std.numbers.i64 = 40
+	c50_64 : std.numbers.i64 = 50
+	c60_64 : std.numbers.i64 = 60
+	c70_64 : std.numbers.i64 = 70
+	c80_64 : std.numbers.i64 = 80
+	c90_64 : std.numbers.i64 = 90
+	c_rb_exp : std.numbers.i64 = 885
+	l1 : std.numbers.i64 = std.comptime_to_runtime(c1_64)
+	l2 : std.numbers.i64 = std.comptime_to_runtime(c2_64)
+	l3 : std.numbers.i64 = std.comptime_to_runtime(c3_64)
+	l4 : std.numbers.i64 = std.comptime_to_runtime(c4_64)
+	l5 : std.numbers.i64 = std.comptime_to_runtime(c5_64)
+	l6 : std.numbers.i64 = std.comptime_to_runtime(c6_64)
+	l7 : std.numbers.i64 = std.comptime_to_runtime(c7_64)
+	l8 : std.numbers.i64 = std.comptime_to_runtime(c8_64)
+	l10 : std.numbers.i64 = std.comptime_to_runtime(c10_64)
+	l11 : std.numbers.i64 = std.comptime_to_runtime(c11_64)
+	l12 : std.numbers.i64 = std.comptime_to_runtime(c12_64)
+	l15 : std.numbers.i64 = std.comptime_to_runtime(c15_64)
+	l20 : std.numbers.i64 = std.comptime_to_runtime(c20_64)
+	l30 : std.numbers.i64 = std.comptime_to_runtime(c30_64)
+	l40 : std.numbers.i64 = std.comptime_to_runtime(c40_64)
+	l50 : std.numbers.i64 = std.comptime_to_runtime(c50_64)
+	l60 : std.numbers.i64 = std.comptime_to_runtime(c60_64)
+	l70 : std.numbers.i64 = std.comptime_to_runtime(c70_64)
+	l80 : std.numbers.i64 = std.comptime_to_runtime(c80_64)
+	l90 : std.numbers.i64 = std.comptime_to_runtime(c90_64)
+	e_rb : std.numbers.i64 = std.comptime_to_runtime(c_rb_exp)
+
+	cf1 : std.numbers.f64 = 1.5
+	cf2 : std.numbers.f64 = 2.0
+	cf3 : std.numbers.f64 = 3.5
+	cf4 : std.numbers.f64 = 4.0
+	cf5 : std.numbers.f64 = 5.5
+	cf6 : std.numbers.f64 = 6.0
+	cf8 : std.numbers.f64 = 8.0
+	cf10 : std.numbers.f64 = 10.0
+	cf11 : std.numbers.f64 = 11.0
+	cf12 : std.numbers.f64 = 12.0
+	cf14 : std.numbers.f64 = 14.0
+	d1 : std.numbers.f64 = std.comptime_to_runtime(cf1)
+	d2 : std.numbers.f64 = std.comptime_to_runtime(cf2)
+	d3 : std.numbers.f64 = std.comptime_to_runtime(cf3)
+	d4 : std.numbers.f64 = std.comptime_to_runtime(cf4)
+	d5 : std.numbers.f64 = std.comptime_to_runtime(cf5)
+	d6 : std.numbers.f64 = std.comptime_to_runtime(cf6)
+	d8 : std.numbers.f64 = std.comptime_to_runtime(cf8)
+	d10 : std.numbers.f64 = std.comptime_to_runtime(cf10)
+	d11 : std.numbers.f64 = std.comptime_to_runtime(cf11)
+	d12 : std.numbers.f64 = std.comptime_to_runtime(cf12)
+	d14 : std.numbers.f64 = std.comptime_to_runtime(cf14)
+
+	// Mixed `{i64, f64}` (`rdi`, `xmm0`) -> (`rax`, `xmm0`).
+	mif0 : MixIF = MixIF(l10, d1)
+	mif1 : MixIF = c_bump_mix_if(mif0, l5, d2)
+	pmif : MixIF_ptr = std.stack.allocate(MixIF)
+	_ : MixIF = std.pointers.store(pmif, mif1)
+	fk_if : std.meta.entity = std.meta.entity_of(MixIF.k)
+	fv_if : std.meta.entity = std.meta.entity_of(MixIF.v)
+	rk_if : std.numbers.i64 = std.pointers.load_field(pmif, fk_if)
+	rv_if : std.numbers.f64 = std.pointers.load_field(pmif, fv_if)
+	ok_if_k : std.u1 = std.integer.is_equal(rk_if, l15)
+	ok_if_v : std.u1 = std.float.is_equal(rv_if, d3)
+	ok_if : std.u1 = std.logical_and(ok_if_k, ok_if_v)
+
+	// Mixed `{f64, i64}` (`xmm0`, `rdi`) -> (`xmm0`, `rax`).
+	mfi0 : MixFI = MixFI(d3, l7)
+	mfi1 : MixFI = c_bump_mix_fi(mfi0, d2, l5)
+	pmfi : MixFI_ptr = std.stack.allocate(MixFI)
+	_ : MixFI = std.pointers.store(pmfi, mfi1)
+	fv_fi : std.meta.entity = std.meta.entity_of(MixFI.v)
+	fk_fi : std.meta.entity = std.meta.entity_of(MixFI.k)
+	rv_fi : std.numbers.f64 = std.pointers.load_field(pmfi, fv_fi)
+	rk_fi : std.numbers.i64 = std.pointers.load_field(pmfi, fk_fi)
+	ok_fi_v : std.u1 = std.float.is_equal(rv_fi, d5)
+	ok_fi_k : std.u1 = std.integer.is_equal(rk_fi, l12)
+	ok_fi : std.u1 = std.logical_and(ok_fi_v, ok_fi_k)
+
+	// Intra-eightbyte mixed `{i32, f32, f64}` -> `[INTEGER, SSE]`.
+	c7_32 : std.numbers.i32 = 7
+	c17_32 : std.numbers.i32 = 17
+	cf_s1 : std.numbers.f32 = 1.25
+	cf_s2 : std.numbers.f32 = 1.75
+	cf_d1 : std.numbers.f64 = 1.75
+	i7 : std.numbers.i32 = std.comptime_to_runtime(c7_32)
+	i17 : std.numbers.i32 = std.comptime_to_runtime(c17_32)
+	s1 : std.numbers.f32 = std.comptime_to_runtime(cf_s1)
+	s2 : std.numbers.f32 = std.comptime_to_runtime(cf_s2)
+	d175 : std.numbers.f64 = std.comptime_to_runtime(cf_d1)
+	ms0 : MixSub = MixSub(i7, s1, d175)
+	ms1 : MixSub = c_bump_mix_sub(ms0)
+	pms : MixSub_ptr = std.stack.allocate(MixSub)
+	_ : MixSub = std.pointers.store(pms, ms1)
+	fma : std.meta.entity = std.meta.entity_of(MixSub.a)
+	fmb : std.meta.entity = std.meta.entity_of(MixSub.b)
+	fmc : std.meta.entity = std.meta.entity_of(MixSub.c)
+	rma : std.numbers.i32 = std.pointers.load_field(pms, fma)
+	rmb : std.numbers.f32 = std.pointers.load_field(pms, fmb)
+	rmc : std.numbers.f64 = std.pointers.load_field(pms, fmc)
+	ok_msa : std.u1 = std.integer.is_equal(rma, i17)
+	ok_msb : std.u1 = std.float.is_equal(rmb, s2)
+	ok_msc : std.u1 = std.float.is_equal(rmc, d4)
+	ok_ms0 : std.u1 = std.logical_and(ok_msa, ok_msb)
+	ok_ms : std.u1 = std.logical_and(ok_ms0, ok_msc)
+
+	// Register-availability rollback: 5 GPRs used, 16B `Int16` rolls back to stack, `a5` stays in `r9`.
+	// 1*1 + 2*2 + 3*3 + 4*4 + 5*5 + 7*10 + 8*20 + 6*100 = 55 + 70 + 160 + 600 = 885.
+	rb_s : Int16 = Int16(l7, l8)
+	rb_got : std.numbers.i64 = c_check_rollback(l1, l2, l3, l4, l5, rb_s, l6)
+	ok_rb : std.u1 = std.integer.is_equal(rb_got, e_rb)
+
+	// 24B `MEMORY`-class struct (stack pass + hidden `sret`).
+	b24_x : Big24 = Big24(l10, l20, l30)
+	b24_y : Big24 = Big24(l40, l50, l60)
+	b24_r : Big24 = c_add_big24(b24_x, b24_y)
+	p24 : Big24_ptr = std.stack.allocate(Big24)
+	_ : Big24 = std.pointers.store(p24, b24_r)
+	f24a : std.meta.entity = std.meta.entity_of(Big24.a)
+	f24b : std.meta.entity = std.meta.entity_of(Big24.b)
+	f24c : std.meta.entity = std.meta.entity_of(Big24.c)
+	r24a : std.numbers.i64 = std.pointers.load_field(p24, f24a)
+	r24b : std.numbers.i64 = std.pointers.load_field(p24, f24b)
+	r24c : std.numbers.i64 = std.pointers.load_field(p24, f24c)
+	ok24a : std.u1 = std.integer.is_equal(r24a, l50)
+	ok24b : std.u1 = std.integer.is_equal(r24b, l70)
+	ok24c : std.u1 = std.integer.is_equal(r24c, l90)
+	ok24_0 : std.u1 = std.logical_and(ok24a, ok24b)
+	ok24 : std.u1 = std.logical_and(ok24_0, ok24c)
+
+	// 32B `MEMORY`-class float struct (stack pass + hidden `sret`).
+	b32_x : Big32 = Big32(d2, d4, d6, d8)
+	b32_y : Big32 = Big32(d8, d6, d6, d6)
+	b32_r : Big32 = c_add_big32(b32_x, b32_y)
+	p32 : Big32_ptr = std.stack.allocate(Big32)
+	_ : Big32 = std.pointers.store(p32, b32_r)
+	f32a : std.meta.entity = std.meta.entity_of(Big32.a)
+	f32b : std.meta.entity = std.meta.entity_of(Big32.b)
+	f32c : std.meta.entity = std.meta.entity_of(Big32.c)
+	f32d : std.meta.entity = std.meta.entity_of(Big32.d)
+	r32a : std.numbers.f64 = std.pointers.load_field(p32, f32a)
+	r32b : std.numbers.f64 = std.pointers.load_field(p32, f32b)
+	r32c : std.numbers.f64 = std.pointers.load_field(p32, f32c)
+	r32d : std.numbers.f64 = std.pointers.load_field(p32, f32d)
+	ok32a : std.u1 = std.float.is_equal(r32a, d10)
+	ok32b : std.u1 = std.float.is_equal(r32b, d10)
+	ok32c : std.u1 = std.float.is_equal(r32c, d12)
+	ok32d : std.u1 = std.float.is_equal(r32d, d14)
+	ok32_0 : std.u1 = std.logical_and(ok32a, ok32b)
+	ok32_1 : std.u1 = std.logical_and(ok32c, ok32d)
+	ok32 : std.u1 = std.logical_and(ok32_0, ok32_1)
+
+	// C -> DOIR callbacks verifying callee-side SysV aggregate unpacking and `sret`.
+	cb1_ct : cb_big24_ptr = std.functions.address(doir_cb_big24)
+	cb1 : cb_big24_ptr = std.comptime_to_runtime(cb1_ct)
+	m_cb1 : MixFI = MixFI(d6, l10)
+	b_cb1 : Big24 = Big24(l20, l30, l40)
+	// ra = 20+10 = 30, rb = 30+6 = 36, rc = 40+30 = 70.
+	c36_64 : std.numbers.i64 = 36
+	l36 : std.numbers.i64 = std.comptime_to_runtime(c36_64)
+	cb1_r : Big24 = c_invoke_doir_big24(cb1, m_cb1, b_cb1)
+	_ : Big24 = std.pointers.store(p24, cb1_r)
+	cr1a : std.numbers.i64 = std.pointers.load_field(p24, f24a)
+	cr1b : std.numbers.i64 = std.pointers.load_field(p24, f24b)
+	cr1c : std.numbers.i64 = std.pointers.load_field(p24, f24c)
+	okcb1a : std.u1 = std.integer.is_equal(cr1a, l30)
+	okcb1b : std.u1 = std.integer.is_equal(cr1b, l36)
+	okcb1c : std.u1 = std.integer.is_equal(cr1c, l70)
+	okcb1_0 : std.u1 = std.logical_and(okcb1a, okcb1b)
+	okcb1 : std.u1 = std.logical_and(okcb1_0, okcb1c)
+
+	cb2_ct : cb_mix_fi_ptr = std.functions.address(doir_cb_mix_fi)
+	cb2 : cb_mix_fi_ptr = std.comptime_to_runtime(cb2_ct)
+	c2_32 : std.numbers.i32 = 2
+	c3_32 : std.numbers.i32 = 3
+	c4_32 : std.numbers.i32 = 4
+	i2_32 : std.numbers.i32 = std.comptime_to_runtime(c2_32)
+	i3_32 : std.numbers.i32 = std.comptime_to_runtime(c3_32)
+	i4_32 : std.numbers.i32 = std.comptime_to_runtime(c4_32)
+	v12_cb : Int12 = Int12(i2_32, i3_32, i4_32)
+	m_cb2 : MixIF = MixIF(l11, d8)
+	// rk = 11 + (2+3+4) = 20, rv = 8.0 + 2.0 = 10.0.
+	cb2_r : MixFI = c_invoke_doir_mix_fi(cb2, m_cb2, v12_cb)
+	_ : MixFI = std.pointers.store(pmfi, cb2_r)
+	cr2v : std.numbers.f64 = std.pointers.load_field(pmfi, fv_fi)
+	cr2k : std.numbers.i64 = std.pointers.load_field(pmfi, fk_fi)
+	okcb2v : std.u1 = std.float.is_equal(cr2v, d10)
+	okcb2k : std.u1 = std.integer.is_equal(cr2k, l20)
+	okcb2 : std.u1 = std.logical_and(okcb2v, okcb2k)
+
+	g0 : std.u1 = std.logical_and(ok_if, ok_fi)
+	g1 : std.u1 = std.logical_and(ok_ms, ok_rb)
+	g2 : std.u1 = std.logical_and(ok24, ok32)
+	g3 : std.u1 = std.logical_and(okcb1, okcb2)
+	h0 : std.u1 = std.logical_and(g0, g1)
+	h1 : std.u1 = std.logical_and(g2, g3)
+	all_mix : std.u1 = std.logical_and(h0, h1)
+	_ : _ = std.return(all_mix)
+}
+
+check_variadics_t : type = () -> std.u1
+_ : type = std.types.never_comptime(check_variadics_t)
+check_variadics : check_variadics_t = {
+	c128 : std.pointer_sized = 128
+	buf_t : type = std.types.array(std.u8, c128)
+	buf_ptr_t : type = std.types.pointer(buf_t)
+	buf_arr : buf_ptr_t = std.stack.allocate(buf_t)
+	buf : std.byte_pointer = std.reinterpret_bits(buf_arr)
+	cap : std.pointer_sized = std.comptime_to_runtime(c128)
+
+	fmt_lit : std.byte_pointer = "i=%d u=%u f32=%.2f f64=%.2f s=%s"
+	fmt_ro : std.byte_pointer = std.static.allocate_read_only(fmt_lit)
+	fmt : std.byte_pointer = std.comptime_to_runtime(fmt_ro)
+	hi_lit : std.byte_pointer = "DOIR"
+	hi_ro : std.byte_pointer = std.static.allocate_read_only(hi_lit)
+	hi : std.byte_pointer = std.comptime_to_runtime(hi_ro)
+	exp_lit : std.byte_pointer = "i=-7 u=500 f32=1.25 f64=3.50 s=DOIR"
+	exp_ro : std.byte_pointer = std.static.allocate_read_only(exp_lit)
+	exp : std.byte_pointer = std.comptime_to_runtime(exp_ro)
+
+	ci8 : std.numbers.i8 = -7
+	cu16 : std.numbers.u16 = 500
+	cf32 : std.numbers.f32 = 1.25
+	cf64 : std.numbers.f64 = 3.5
+	c35 : std.numbers.i32 = 35
+	c0 : std.numbers.i32 = 0
+	vi8 : std.numbers.i8 = std.comptime_to_runtime(ci8)
+	vu16 : std.numbers.u16 = std.comptime_to_runtime(cu16)
+	vf32 : std.numbers.f32 = std.comptime_to_runtime(cf32)
+	vf64 : std.numbers.f64 = std.comptime_to_runtime(cf64)
+	e35 : std.numbers.i32 = std.comptime_to_runtime(c35)
+	z32 : std.numbers.i32 = std.comptime_to_runtime(c0)
+
+	written : std.numbers.i32 = snprintf(buf, cap, fmt, vi8, vu16, vf32, vf64, hi)
+	cmp : std.numbers.i32 = strcmp(buf, exp)
+	ok_len : std.u1 = std.integer.is_equal(written, e35)
+	ok_str : std.u1 = std.integer.is_equal(cmp, z32)
+	ok_var : std.u1 = std.logical_and(ok_len, ok_str)
+	_ : _ = std.return(ok_var)
+}
+
+ok_s : std.u1 = check_small_structs()
+ok_m : std.u1 = check_mixed_and_large()
+ok_v : std.u1 = check_variadics()
+ok_sm : std.u1 = std.logical_and(ok_s, ok_m)
+ok : std.u1 = std.logical_and(ok_sm, ok_v)
+
+msg_ok_lit : std.byte_pointer = "sysv_abi ok\n"
+msg_ok : std.byte_pointer = std.static.allocate_read_only(msg_ok_lit)
+msg_bad_lit : std.byte_pointer = "sysv_abi FAIL\n"
+msg_bad : std.byte_pointer = std.static.allocate_read_only(msg_bad_lit)
+stdout : std.pointer_difference = std.os.files.standard_output()
+pass_blk : block = {
+	s : std.byte_pointer = std.comptime_to_runtime(msg_ok)
+	n : std.pointer_sized = 12
+	n_rt : std.pointer_sized = std.comptime_to_runtime(n)
+	_ : std.pointer_difference = std.os.files.write(stdout, s, n_rt)
+	c0 : std.u8 = 0
+	z : std.u8 = std.comptime_to_runtime(c0)
+	_ : _ = std.block_result(z)
+}
+fail_blk : block = {
+	s : std.byte_pointer = std.comptime_to_runtime(msg_bad)
+	n : std.pointer_sized = 14
+	n_rt : std.pointer_sized = std.comptime_to_runtime(n)
+	_ : std.pointer_difference = std.os.files.write(stdout, s, n_rt)
+	c1 : std.u8 = 1
+	e : std.u8 = std.comptime_to_runtime(c1)
+	_ : _ = std.block_result(e)
+}
+exit_code : std.u8 = std.if(ok, pass_blk, fail_blk)
+_ : void = std.os.process.exit(exit_code)

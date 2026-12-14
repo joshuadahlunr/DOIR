@@ -174,6 +174,8 @@ struct AllocationResult {
 	uint spillSlotCount = 0; /// Number of scalar stack spill slots assigned.
 	uint spillBytes = 0; /// Total byte size reserved for scalar spill slots.
 	uint stackFrameBytes = 0; /// Total aligned local frame bytes (spills plus `std.stack.allocate` slots).
+	uint sretSlotOffset = uint.max; /// Frame byte offset storing the incoming hidden `sret` pointer (`uint.max` when unused).
+	bool hasSret = false; /// True when the function returns a System V `MEMORY`-class aggregate through hidden `rdi`.
 	bool usedProvenanceRoles = false; /// True when `LoweredFrom.role` loop metadata was available.
 
 	/// Remaps every entity id held inside `stackAllocations` and `assignments` (`E-Remap`).
@@ -502,6 +504,232 @@ bool buildRegisterProfile(
 		if (range.kind == RegisterRangeKind.calleeSaved || range.kind == RegisterRangeKind.floatCalleeSaved || range.kind == RegisterRangeKind.vectorCalleeSaved)
 			foreach (uint reg; range.first .. range.last + 1) pushMaskBit(owned.calleeSavedMask, reg);
 	return true;
+}
+
+/// System V AMD64 psABI §3.2.3 eightbyte parameter and return classification.
+enum SysVClass : ubyte {
+	noClass = 0, /// Unpopulated padding or empty eightbyte.
+	sse = 1, /// Floating-point or vector eightbyte passed in XMM registers.
+	integer = 2, /// Integer, pointer, or mixed eightbyte passed in GPRs.
+	memory = 3, /// Passed on the stack and returned through hidden `sret` in `rdi`.
+}
+
+/// System V AMD64 psABI §3.2.3 aggregate passing and return plan.
+struct SysVAggregatePlan {
+	SysVClass[2] eightbytes = [SysVClass.noClass, SysVClass.noClass]; /// Classification of up to two 8-byte chunks.
+	uint byteSize = 0; /// Storage size in bytes (`storage(T) / 8`).
+	uint alignBytes = 1; /// Alignment in bytes (`storedAlignment(T) / 8`).
+	ubyte eightbyteCount = 0; /// Number of register eightbytes (`0`, `1`, or `2`).
+	bool isAggregate = false; /// True when the type is a struct, union, or fixed-size array.
+	bool isMemory = false; /// True when passed on stack or returned via hidden `sret`.
+}
+
+/// Whether `profile` describes the 64-bit System V AMD64 calling convention (`rdi..r9`, `xmm0..xmm7`, separate banks).
+///
+/// Params:
+///   profile = Target register profile.
+///
+/// Returns: `true` for System V AMD64 profiles.
+/// Examples:
+/// ---
+/// const sysv = x64RegisterProfile(X64Abi.systemV);
+/// const win = x64RegisterProfile(X64Abi.win64);
+/// assert(isSysV64Profile(sysv));
+/// assert(!isSysV64Profile(win));
+/// ---
+bool isSysV64Profile(ref const RegisterProfile profile) {
+	return !profile.unifiedArgSlots && profile.generalArgRegs.length == 6 && profile.spillSlotBytes == 8;
+}
+
+/// Whether `typeEntity` is a memory-backed aggregate value type (struct, union, or fixed-size array).
+///
+/// Params:
+///   evaluation = Core evaluation owning the entity store.
+///   typeEntity = Type entity to inspect.
+///
+/// Returns: `true` when values of `typeEntity` live in frame-backed aggregate slots.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(!isAggregateValueType(evaluation, ecrs.registry.invalidEntity));
+/// ---
+bool isAggregateValueType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity) {
+	if (typeEntity == ecrs.registry.invalidEntity) return false;
+	immutable resolved = doir.core.types.demandThrough(evaluation, typeEntity);
+	if (resolved == ecrs.registry.invalidEntity) return false;
+	if (resolved == doir.core.resolution.builtinNamed(evaluation, "void")
+		|| resolved == doir.core.resolution.builtinNamed(evaluation, "type")
+		|| resolved == doir.core.resolution.builtinNamed(evaluation, "block")
+		|| resolved == doir.core.resolution.builtinNamed(evaluation, "namespace")
+		|| resolved == doir.core.resolution.builtinNamed(evaluation, "pack")
+		|| resolved == doir.core.resolution.builtinNamed(evaluation, "deduced_type")
+		|| resolved == doir.core.resolution.builtinNamed(evaluation, "alias"))
+		return false;
+	immutable shape = doir.core.types.shapeOf(*evaluation.store, resolved);
+	bool isAgg = shape == doir.core.types.Shape.aggregate;
+	if (!isAgg && shape == doir.core.types.Shape.pointer) {
+		const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, resolved);
+		isAgg = pointer !is null && pointer.kind == doir.core.components.types.PointerKind.array;
+	}
+	if (!isAgg) return false;
+	immutable layout = doir.core.types.layoutOf(evaluation, resolved, doir.core.positions.end);
+	return !layout.isNull && layout.get.size > 0;
+}
+
+/// Returns the resolved return type entity of function `routine`, or `invalidEntity` if none.
+///
+/// Params:
+///   evaluation = Core evaluation owning the entity store.
+///   routine = Function declaration entity.
+///
+/// Returns: Resolved return type entity, or `invalidEntity`.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(functionReturnTypeOf(evaluation, ecrs.registry.invalidEntity) == ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId functionReturnTypeOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId routine) {
+	if (routine == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, routine);
+	if (declared is null) return ecrs.registry.invalidEntity;
+	immutable fnType = doir.core.types.demandThrough(evaluation, declared.type);
+	const returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*evaluation.store, fnType);
+	return returned is null ? ecrs.registry.invalidEntity : doir.core.types.demandThrough(evaluation, returned.type);
+}
+
+private SysVClass mergeSysVClass(SysVClass first, SysVClass second) {
+	if (first == second) return first;
+	if (first == SysVClass.noClass) return second;
+	if (second == SysVClass.noClass) return first;
+	if (first == SysVClass.memory || second == SysVClass.memory) return SysVClass.memory;
+	if (first == SysVClass.integer || second == SysVClass.integer) return SysVClass.integer;
+	return SysVClass.sse;
+}
+
+private void mergeSysVSpan(ulong baseBitOffset, doir.core.types.Layout layout, SysVClass leafClass, ref SysVAggregatePlan plan) {
+	immutable alignBits = layout.alignment;
+	if ((baseBitOffset % 8) != 0 || (alignBits >= 8 && (baseBitOffset % alignBits) != 0)) {
+		plan.isMemory = true;
+		return;
+	}
+	immutable byteStart = baseBitOffset / 8;
+	immutable byteSpan = doir.core.types.storage(layout) / 8;
+	immutable byteEnd = byteSpan == 0 ? byteStart : byteStart + byteSpan - 1;
+	foreach (chunk; byteStart / 8 .. byteEnd / 8 + 1)
+		if (chunk < 2) plan.eightbytes[cast(size_t) chunk] = mergeSysVClass(plan.eightbytes[cast(size_t) chunk], leafClass);
+}
+
+// bounded: max aggregate nesting depth 32
+private void classifySysVFields(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity, ulong baseBitOffset, ref SysVAggregatePlan plan, size_t depth) {
+	if (plan.isMemory || depth >= 32) {
+		plan.isMemory = true;
+		return;
+	}
+	immutable resolved = doir.core.types.demandThrough(evaluation, typeEntity);
+	immutable layout = doir.core.types.layoutOf(evaluation, resolved, doir.core.positions.end);
+	if (layout.isNull) { plan.isMemory = true; return; }
+	if (layout.get.size == 0) return;
+	immutable shape = doir.core.types.shapeOf(*evaluation.store, resolved);
+	if (shape == doir.core.types.Shape.base) {
+		immutable flags = doir.core.types.flagsAt(evaluation, resolved, doir.core.positions.end);
+		immutable leafClass = ((flags & doir.core.components.ast.Flags.Float) != 0 && layout.get.size >= 32) ? SysVClass.sse : SysVClass.integer;
+		mergeSysVSpan(baseBitOffset, layout.get, leafClass, plan);
+		return;
+	}
+	if (shape == doir.core.types.Shape.pointer) {
+		const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, resolved);
+		if (pointer is null) return;
+		if (pointer.kind == doir.core.components.types.PointerKind.array) {
+			immutable elemType = doir.core.types.demandThrough(evaluation, pointer.pointee);
+			immutable elemLayout = doir.core.types.layoutOf(evaluation, elemType, doir.core.positions.end);
+			if (elemLayout.isNull) { plan.isMemory = true; return; }
+			immutable elemStride = doir.core.types.stride(elemLayout.get);
+			foreach (index; 0 .. pointer.elementCount) {
+				classifySysVFields(evaluation, elemType, baseBitOffset + index * elemStride, plan, depth + 1);
+				if (plan.isMemory) return;
+			}
+			return;
+		}
+		immutable ptrClass = pointer.kind == doir.core.components.types.PointerKind.vector ? SysVClass.sse : SysVClass.integer;
+		mergeSysVSpan(baseBitOffset, layout.get, ptrClass, plan);
+		return;
+	}
+	if (shape != doir.core.types.Shape.aggregate) return;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
+	fp.dynarray.DynamicArray!ulong offsets;
+	scope(exit) { fp.dynarray.free(fields); fp.dynarray.free(offsets); }
+	if (!doir.core.types.fieldsOf(evaluation, resolved, fields)
+		|| !fp.dynarray.resize(offsets, fp.dynarray.size(fields))
+		|| !doir.core.types.offsetsOf(evaluation, resolved, fp.dynarray.slice(offsets), doir.core.positions.end)) {
+		plan.isMemory = true;
+		return;
+	}
+	const offsetSlice = fp.dynarray.slice(offsets);
+	foreach (i, fieldEntity; fp.dynarray.slice(fields)) {
+		const fieldType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, fieldEntity);
+		if (fieldType is null || i >= offsetSlice.length) continue;
+		classifySysVFields(evaluation, fieldType.type, baseBitOffset + offsetSlice[i], plan, depth + 1);
+		if (plan.isMemory) return;
+	}
+}
+
+/// Classifies `typeEntity` according to System V AMD64 psABI §3.2.3 (`INTEGER`, `SSE`, or `MEMORY`).
+///
+/// Params:
+///   evaluation = Core evaluation owning the entity store.
+///   typeEntity = Type entity to classify.
+///
+/// Returns: Aggregate classification plan (`isAggregate == false` for non-aggregate types).
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(!classifySysV(evaluation, ecrs.registry.invalidEntity).isAggregate);
+/// ---
+SysVAggregatePlan classifySysV(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity) {
+	SysVAggregatePlan plan;
+	if (!isAggregateValueType(evaluation, typeEntity)) return plan;
+	immutable resolved = doir.core.types.demandThrough(evaluation, typeEntity);
+	immutable layout = doir.core.types.layoutOf(evaluation, resolved, doir.core.positions.end);
+	if (layout.isNull) return plan;
+	plan.isAggregate = true;
+	plan.byteSize = cast(uint) (doir.core.types.storage(layout.get) / 8);
+	plan.alignBytes = cast(uint) (doir.core.types.storedAlignment(layout.get) / 8);
+	if (plan.alignBytes == 0) plan.alignBytes = 1;
+	if (plan.byteSize == 0) return plan;
+	if (plan.byteSize > 16) {
+		plan.isMemory = true;
+		plan.eightbytes = [SysVClass.memory, SysVClass.memory];
+		return plan;
+	}
+	classifySysVFields(evaluation, resolved, 0, plan, 0);
+	if (plan.isMemory || plan.eightbytes[0] == SysVClass.memory || plan.eightbytes[1] == SysVClass.memory) {
+		plan.isMemory = true;
+		plan.eightbytes = [SysVClass.memory, SysVClass.memory];
+		plan.eightbyteCount = 0;
+		return plan;
+	}
+	plan.eightbyteCount = plan.byteSize <= 8 ? 1 : 2;
+	if (plan.eightbyteCount == 2 && plan.eightbytes[1] == SysVClass.noClass) plan.eightbyteCount = 1;
+	if (plan.eightbyteCount == 1 && plan.eightbytes[0] == SysVClass.noClass) plan.eightbyteCount = 0;
+	return plan;
 }
 
 /// Classifies resolved type `type` into its target register bank (`general`, `floating`, or `vector`).
@@ -869,6 +1097,8 @@ private struct ValueEntry {
 	uint ufParent = 0;
 	uint hintReg = noRegisterHint;
 	uint pinnedReg = noRegisterHint;
+	uint aggregateBytes = 0;
+	uint aggregateAlign = 1;
 	RegisterClass regClass = RegisterClass.general;
 }
 
@@ -889,6 +1119,8 @@ private struct Interval {
 	uint end = 0;
 	uint hintReg = noRegisterHint;
 	uint pinnedReg = noRegisterHint;
+	uint aggregateBytes = 0;
+	uint aggregateAlign = 1;
 	ecrs.registry.EntityId pinSite = ecrs.registry.invalidEntity;
 	doir.core.components.lowering.PhysicalReg assigned;
 	RegisterClass regClass = RegisterClass.general;
@@ -1114,13 +1346,44 @@ private bool isCallClobberingStatement(ref const Allocator state, ecrs.registry.
 	return path.length != 0 && doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null;
 }
 
+private void advanceSysVAggregateCounters(ref const SysVAggregatePlan plan, ref size_t genArg, ref size_t floatArg) {
+	if (plan.isMemory || plan.eightbyteCount == 0) return;
+	size_t needGpr = 0, needXmm = 0;
+	foreach (i; 0 .. plan.eightbyteCount) {
+		if (plan.eightbytes[i] == SysVClass.sse) ++needXmm;
+		else if (plan.eightbytes[i] == SysVClass.integer) ++needGpr;
+	}
+	if (genArg + needGpr <= 6 && floatArg + needXmm <= 8) {
+		genArg += needGpr;
+		floatArg += needXmm;
+	}
+}
+
 private bool discoverValues(ref Allocator state) {
 	auto evaluation = state.evaluation;
 	auto store = evaluation.store;
 	size_t genArg = 0, floatArg = 0, vectorArg = 0, unifiedArg = 0;
+	immutable sysv64 = isSysV64Profile(*state.profile);
+	if (sysv64 && state.lowered.source != evaluation.program) {
+		immutable retPlan = classifySysV(*evaluation, functionReturnTypeOf(*evaluation, state.lowered.source));
+		if (retPlan.isAggregate && retPlan.isMemory) {
+			state.result.hasSret = true;
+			state.result.sretSlotOffset = allocateSpillSlot(state, RegisterClass.general);
+			genArg = 1;
+		}
+	}
 	foreach (parameter; fp.dynarray.slice(state.lowered.parameters)) {
 		if (!producesRuntimeValue(*evaluation, parameter, null, null)) continue;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
+		immutable aggPlan = classifySysV(*evaluation, declared.type);
+		if (aggPlan.isAggregate) {
+			if (aggPlan.byteSize == 0) continue;
+			if (sysv64) advanceSysVAggregateCounters(aggPlan, genArg, floatArg);
+			immutable aggIdx = cast(uint) fp.dynarray.size(state.values);
+			if (!fp.dynarray.pushBack(state.values, ValueEntry(parameter, ecrs.registry.invalidEntity, 0, aggIdx, noRegisterHint, noRegisterHint, aggPlan.byteSize, aggPlan.alignBytes, RegisterClass.general)))
+				return refuse(state);
+			continue;
+		}
 		immutable regClass = registerClassOf(*evaluation, declared.type);
 		uint hint = noRegisterHint;
 		if (regClass == RegisterClass.vector && !state.profile.vectorSharesFloatBank) {
@@ -1140,7 +1403,7 @@ private bool discoverValues(ref Allocator state) {
 			++genArg;
 		}
 		immutable index = cast(uint) fp.dynarray.size(state.values);
-		if (!fp.dynarray.pushBack(state.values, ValueEntry(parameter, ecrs.registry.invalidEntity, 0, index, hint, noRegisterHint, regClass))) return refuse(state);
+		if (!fp.dynarray.pushBack(state.values, ValueEntry(parameter, ecrs.registry.invalidEntity, 0, index, hint, noRegisterHint, 0, 1, regClass))) return refuse(state);
 	}
 	return discoverStatements(state);
 }
@@ -1166,9 +1429,11 @@ private bool discoverStatements(ref Allocator state) {
 			if (!recordStackAllocation(state, statement)) return false;
 		if (!producesRuntimeValue(*evaluation, statement, path, builtin)) continue;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
-		immutable regClass = registerClassOf(*evaluation, declared.type);
+		immutable aggPlan = classifySysV(*evaluation, declared.type);
+		if (aggPlan.isAggregate && aggPlan.byteSize == 0) continue;
+		immutable regClass = aggPlan.isAggregate ? RegisterClass.general : registerClassOf(*evaluation, declared.type);
 		immutable index = cast(uint) fp.dynarray.size(state.values);
-		if (!fp.dynarray.pushBack(state.values, ValueEntry(statement, ecrs.registry.invalidEntity, pos, index, noRegisterHint, noRegisterHint, regClass))) return refuse(state);
+		if (!fp.dynarray.pushBack(state.values, ValueEntry(statement, ecrs.registry.invalidEntity, pos, index, noRegisterHint, noRegisterHint, aggPlan.isAggregate ? aggPlan.byteSize : 0, aggPlan.isAggregate ? aggPlan.alignBytes : 1, regClass))) return refuse(state);
 	}
 	return true;
 }
@@ -1362,12 +1627,16 @@ private bool buildIntervals(ref Allocator state) {
 			fresh.end = state.values[i].defPos;
 			fresh.hintReg = state.values[root].hintReg;
 			fresh.pinnedReg = state.values[root].pinnedReg;
+			fresh.aggregateBytes = state.values[i].aggregateBytes;
+			fresh.aggregateAlign = state.values[i].aggregateAlign;
 			fresh.pinSite = state.values[root].pinSite;
 			fresh.regClass = state.values[root].regClass;
 			if (!fp.dynarray.pushBack(state.intervals, fresh)) return refuse(state);
 		} else {
 			auto iv = &state.intervals[intervalIndex];
 			if (state.values[i].defPos < iv.start) iv.start = state.values[i].defPos;
+			if (state.values[i].aggregateBytes > iv.aggregateBytes) iv.aggregateBytes = state.values[i].aggregateBytes;
+			if (state.values[i].aggregateAlign > iv.aggregateAlign) iv.aggregateAlign = state.values[i].aggregateAlign;
 			if (state.values[i].defPos > iv.end) iv.end = state.values[i].defPos;
 		}
 	}
@@ -1464,6 +1733,12 @@ private bool runLinearScan(ref Allocator state) {
 	foreach (index; fp.dynarray.slice(state.order)) {
 		auto iv = &state.intervals[index];
 		expireOldIntervals(state, iv.start, inUse);
+		if (iv.aggregateBytes > 0) {
+			immutable aggOffset = allocateAggregateSlot(state, iv.aggregateBytes, iv.aggregateAlign);
+			iv.assigned = doir.core.components.lowering.PhysicalReg(aggOffset, doir.core.components.lowering.PhysicalReg.Kind.spill);
+			iv.isAssigned = true;
+			continue;
+		}
 		if (iv.pinnedReg != noRegisterHint) {
 			assert(!inUse[iv.pinnedReg], "pinned register must be free after conflict validation and lookahead");
 			iv.assigned = doir.core.components.lowering.PhysicalReg(iv.pinnedReg, doir.core.components.lowering.PhysicalReg.Kind.register);
@@ -1586,6 +1861,17 @@ private bool spillInterval(ref Allocator state, size_t intervalIndex, ref bool[m
 	iv.assigned = doir.core.components.lowering.PhysicalReg(slotOffset, doir.core.components.lowering.PhysicalReg.Kind.spill);
 	iv.isAssigned = true;
 	return true;
+}
+
+private uint allocateAggregateSlot(ref Allocator state, uint byteSize, uint alignBytes) {
+	immutable minAlign = state.profile.spillAlignment == 0 ? 8 : state.profile.spillAlignment;
+	immutable alignment = alignBytes > minAlign ? alignBytes : minAlign;
+	immutable minBytes = state.profile.spillSlotBytes == 0 ? 8 : state.profile.spillSlotBytes;
+	immutable paddedBytes = cast(uint) fp.algorithms.alignUp(byteSize < minBytes ? minBytes : byteSize, minAlign);
+	immutable offset = cast(uint) fp.algorithms.alignUp(state.result.spillBytes, alignment);
+	state.result.spillBytes = offset + paddedBytes;
+	++state.result.spillSlotCount;
+	return offset;
 }
 
 private uint allocateSpillSlot(ref Allocator state, RegisterClass regClass) {
@@ -2099,4 +2385,71 @@ version(unittest) {
 	const pregB = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(fixture.store, paramB, profile.targetIndex);
 	assert(pregB !is null, "parameter b receives a physical assignment");
 	assert(pregB.kind == doir.core.components.lowering.PhysicalReg.Kind.spill || isCalleeSaved(profile, pregB.value), "live value crossing ExtraSuccessor avoids caller-saved registers");
+}
+
+@system unittest { // System V AMD64 psABI §3.2.3 aggregate classifier covers int/float/mixed/large/array/unaligned-packed layouts
+	Fixture fixture;
+	openFixture(fixture, "Int8 : type = { a : machine.i32 ; b : machine.i32 ; }\n"
+		~ "Int12 : type = { a : machine.i32 ; b : machine.i32 ; c : machine.i32 ; }\n"
+		~ "Flt16 : type = { x : machine.f64 ; y : machine.f64 ; }\n"
+		~ "MixIF : type = { k : machine.i64 ; v : machine.f64 ; }\n"
+		~ "MixFI : type = { v : machine.f64 ; k : machine.i64 ; }\n"
+		~ "MixSub : type = { a : machine.i32 ; b : machine.f32 ; c : machine.f64 ; }\n"
+		~ "Big24 : type = { a : machine.i64 ; b : machine.i64 ; c : machine.i64 ; }\n"
+		~ "Unaligned : type = { pad : machine.u8 ; wide : machine.u64 ; }\n"
+		~ "ArrF64 : type = compiler.pointer(machine.f64)\n");
+	scope(exit) closeFixture(fixture);
+
+	const decls = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program).related);
+	immutable pInt8 = classifySysV(fixture.evaluation, decls[0]);
+	assert(pInt8.isAggregate, "Int8 is an aggregate");
+	assert(!pInt8.isMemory, "Int8 fits in registers");
+	assert(pInt8.byteSize == 8, "Int8 is 8 bytes");
+	assert(pInt8.eightbyteCount == 1, "Int8 uses one eightbyte");
+	assert(pInt8.eightbytes[0] == SysVClass.integer, "Int8 classifies as INTEGER");
+
+	immutable pInt12 = classifySysV(fixture.evaluation, decls[1]);
+	assert(pInt12.byteSize == 12, "Int12 is 12 bytes");
+	assert(pInt12.eightbyteCount == 2, "Int12 uses two eightbytes");
+	assert(pInt12.eightbytes[0] == SysVClass.integer, "Int12 low eightbyte is INTEGER");
+	assert(pInt12.eightbytes[1] == SysVClass.integer, "Int12 high eightbyte is INTEGER");
+
+	immutable pFlt16 = classifySysV(fixture.evaluation, decls[2]);
+	assert(pFlt16.eightbyteCount == 2, "Flt16 uses two eightbytes");
+	assert(pFlt16.eightbytes[0] == SysVClass.sse, "Flt16 first eightbyte is SSE");
+	assert(pFlt16.eightbytes[1] == SysVClass.sse, "Flt16 second eightbyte is SSE");
+
+	immutable pMixIF = classifySysV(fixture.evaluation, decls[3]);
+	assert(pMixIF.eightbytes[0] == SysVClass.integer, "MixIF first eightbyte is INTEGER");
+	assert(pMixIF.eightbytes[1] == SysVClass.sse, "MixIF second eightbyte is SSE");
+
+	immutable pMixFI = classifySysV(fixture.evaluation, decls[4]);
+	assert(pMixFI.eightbytes[0] == SysVClass.sse, "MixFI first eightbyte is SSE");
+	assert(pMixFI.eightbytes[1] == SysVClass.integer, "MixFI second eightbyte is INTEGER");
+
+	immutable pMixSub = classifySysV(fixture.evaluation, decls[5]);
+	assert(pMixSub.eightbytes[0] == SysVClass.integer, "INTEGER dominates SSE within one eightbyte");
+	assert(pMixSub.eightbytes[1] == SysVClass.sse, "MixSub second eightbyte stays SSE");
+
+	immutable pBig24 = classifySysV(fixture.evaluation, decls[6]);
+	assert(pBig24.isMemory, "24-byte struct classifies as MEMORY");
+	assert(pBig24.byteSize == 24, "Big24 reports 24 bytes");
+
+	immutable unalignedEntity = doir.core.types.demandThrough(fixture.evaluation, decls[7]);
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Flags)(fixture.store, unalignedEntity, doir.core.components.ast.Flags(doir.core.components.ast.Flags.Packed)), "marks Unaligned packed");
+	immutable pUnaligned = classifySysV(fixture.evaluation, unalignedEntity);
+	assert(pUnaligned.isMemory, "packed struct with unaligned 8-byte field classifies as MEMORY");
+
+	immutable arrEntity = doir.core.types.demandThrough(fixture.evaluation, decls[8]);
+	doir.core.components.types.PointerInformation arrInfo = ecrs.context.getComponent!(doir.core.components.types.PointerInformation)(fixture.store, arrEntity);
+	arrInfo.kind = doir.core.components.types.PointerKind.array;
+	arrInfo.elementCount = 2;
+	assert(ecrs.context.setComponent!(doir.core.components.types.PointerInformation)(fixture.store, arrEntity, arrInfo), "marks fixed f64[2] array");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(fixture.store, arrEntity, doir.core.components.ast.TypeDefinition(128, 64, doir.core.components.ast.ReservedUnique.structural)), "sets array layout");
+	immutable pArr = classifySysV(fixture.evaluation, arrEntity);
+	assert(!pArr.isMemory, "16-byte f64[2] array passes in SSE registers");
+	assert(pArr.eightbyteCount == 2, "f64[2] uses two eightbytes");
+	assert(pArr.eightbytes[0] == SysVClass.sse, "f64[2] low eightbyte is SSE");
+	assert(pArr.eightbytes[1] == SysVClass.sse, "f64[2] high eightbyte is SSE");
+	assert(!classifySysV(fixture.evaluation, doir.core.resolution.builtinNamed(fixture.evaluation, "void")).isAggregate, "zero-size builtin void is not an aggregate");
 }

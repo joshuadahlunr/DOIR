@@ -172,6 +172,38 @@ def check_hex_flat_parity():
 		return []
 
 
+def check_sysv_abi():
+	"""Builds `sysv_abi.doir`, compiles `sysv_abi_helper.c` into `libsysv_abi_test.so`, and verifies full System V AMD64 aggregate & C variadic ABI parity."""
+	source = NATIVE_DIR / "sysv_abi.doir"
+	helper_c = NATIVE_DIR / "sysv_abi_helper.c"
+	with tempfile.TemporaryDirectory() as directory:
+		built = build_program(source, directory)
+		if built.returncode != 0:
+			return [f"sysv_abi.doir: build failed (exit {built.returncode}): {built.stderr.strip()}"]
+		binary = pathlib.Path(directory) / "program"
+		if not binary.exists():
+			return ["sysv_abi.doir: build produced no `program` ELF artifact"]
+		problems = check_readelf(binary, expect_dynamic=True, required_symbols=("c_add_int8", "c_add_big24", "snprintf", "write", "exit"))
+		if problems:
+			return problems
+		cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+		if can_execute_linux_x64() and cc is not None:
+			so_path = pathlib.Path(directory) / "libsysv_abi_test.so"
+			compiled = subprocess.run([cc, "-shared", "-fPIC", "-O2", str(helper_c), "-o", str(so_path)], capture_output=True, text=True, timeout=30)
+			if compiled.returncode != 0:
+				return [f"sysv_abi.doir: failed to compile `sysv_abi_helper.c`: {compiled.stderr.strip()}"]
+			os.chmod(binary, 0o755)
+			env = os.environ.copy()
+			existing_ld = env.get("LD_LIBRARY_PATH", "")
+			env["LD_LIBRARY_PATH"] = f"{directory}:{existing_ld}" if existing_ld else directory
+			ran = subprocess.run([str(binary)], env=env, capture_output=True, text=True, timeout=30)
+			if ran.stdout != "sysv_abi ok\n":
+				problems.append(f"sysv_abi.doir: stdout was {ran.stdout!r}, expected 'sysv_abi ok\\n'")
+			if ran.returncode != 0:
+				problems.append(f"sysv_abi.doir: exit code was {ran.returncode}, expected 0")
+		return problems
+
+
 def check_reject_linux_flat():
 	"""Verifies Linux paired with `format.flat.doir` is rejected under `O-Format`."""
 	source = NATIVE_DIR / "reject_linux_flat.doir"
@@ -199,6 +231,7 @@ def main():
 		("atomics.doir", lambda: check_linux_elf("atomics.doir", "atomics ok\n", 0, ("write", "exit"), required_opcodes=("cmpxchg16b", "mfence"), required_cpu_flags=("cx16",))),
 		("tls.doir", lambda: check_linux_elf("tls.doir", "tls ok\n", 0, ("write", "exit", "pthread_create", "pthread_join"), expect_tls=True)),
 		("fp_tail.doir", lambda: check_linux_elf("fp_tail.doir", "fp_tail ok\n", 0, ("write", "exit"))),
+		("sysv_abi.doir", check_sysv_abi),
 		("simd.doir", lambda: check_linux_elf("simd.doir", "simd ok\n", 42, ("write", "exit"), forbidden_opcodes=("pshufb", "pmulld", "pcmpeqq", "vfmadd213ps", "vfmadd213pd", "vcvtph2ps", "vcvtps2ph"))),
 		("simd_features.doir", lambda: check_linux_elf("simd_features.doir", "simd features ok\n", 42, ("write", "exit"), required_opcodes=("pshufb", "pmulld", "pcmpeqq", "vfmadd213ps", "vfmadd213pd", "vcvtph2ps", "vcvtps2ph"), required_cpu_flags=("ssse3", "sse4_1", "fma", "f16c"))),
 		("freestanding_elf.doir", check_freestanding_elf),

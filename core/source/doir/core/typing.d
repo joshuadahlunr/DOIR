@@ -577,6 +577,59 @@ private void reportUnsolved(ref doir.core.evaluation.Evaluation evaluation, ecrs
 	reportBuilt(evaluation, call, parts[], entities[], unsolvedHint, related[]);
 }
 
+// Types a call to a bodyless external C variadic prototype whose final parameter is `pack` (`F-Pack`, SysV C variadics).
+private Typed typeExternalVariadicCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId callee, ecrs.registry.EntityId functionType, const(ecrs.registry.EntityId)[] parameters, const(ecrs.registry.EntityId)[] explicit) {
+	auto store = evaluation.store;
+	immutable explicitCount = explicit.length;
+	immutable fixedCount = explicitCount > 0 ? explicitCount - 1 : 0;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, call);
+	const passed = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	if (passed.length < fixedCount) {
+		ecrs.registry.EntityId[maxParameters] fixedArgs;
+		if (!argumentsOf(evaluation, call, callee, explicit[0 .. fixedCount], fixedArgs)) return Typed.failed;
+		return Typed.failed;
+	}
+	Bindings bindings;
+	if (fixedCount > 0) {
+		immutable argued = bindArguments(evaluation, call, parameters, explicit[0 .. fixedCount], passed[0 .. fixedCount], bindings);
+		if (argued != Typed.typed) return argued;
+	}
+	immutable typeBuiltin = doir.core.resolution.builtinNamed(evaluation, "type");
+	immutable deducedBuiltin = doir.core.resolution.builtinNamed(evaluation, "deduced_type");
+	immutable blockBuiltin = doir.core.resolution.builtinNamed(evaluation, "block");
+	immutable nsBuiltin = doir.core.resolution.builtinNamed(evaluation, "namespace");
+	immutable packBuiltin = doir.core.resolution.builtinNamed(evaluation, "pack");
+	immutable voidBuiltin = doir.core.resolution.builtinNamed(evaluation, "void");
+	foreach (argument; passed[fixedCount .. $]) {
+		immutable actual = typeOf(evaluation, argument);
+		if (actual == ecrs.registry.invalidEntity) return Typed.pending;
+		if (generic(evaluation, actual)) return Typed.perSpecialization;
+		immutable alwaysCt = (doir.core.types.flagsAt(evaluation, actual, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0;
+		if (actual == typeBuiltin || actual == deducedBuiltin || actual == blockBuiltin || actual == nsBuiltin || actual == packBuiltin || actual == voidBuiltin
+			|| alwaysCt || doir.core.types.shapeOf(*store, actual) == doir.core.types.Shape.function_) {
+			cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "F-Pack: external variadic call argument must be a runtime value", "pass scalar, pointer, or aggregate values to C variadic functions");
+			return Typed.failed;
+		}
+	}
+	solveByAssertions(evaluation, callee, parameters, bindings);
+	immutable resulted = bindResult(evaluation, call, callee, functionType, parameters, bindings);
+	if (resulted != Typed.typed) return resulted;
+	foreach (parameter; parameters)
+		if (deduced(evaluation, parameter) && boundTo(bindings, parameter) == ecrs.registry.invalidEntity) {
+			reportUnsolved(evaluation, call, callee, parameter);
+			return Typed.failed;
+		}
+	return Typed.typed;
+}
+
+private bool isExternalVariadicPrototype(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee, ecrs.registry.EntityId functionType) {
+	if (doir.core.evaluation.hasBody(*evaluation.store, callee)) return false;
+	char[128] builtinBuf;
+	if (doir.core.profile.builtinPath(evaluation, callee, builtinBuf).length != 0) return false;
+	immutable flags = doir.core.types.flagsAt(evaluation, functionType, doir.core.positions.end);
+	return (flags & (doir.core.components.ast.Flags.Comptime | doir.core.components.ast.Flags.AlwaysComptime)) == 0;
+}
+
 // Whether `call` spreads values into `last`, a trailing pack: extra arguments, or one non-pack in its place, which the core does not type yet (F-Pack).
 private bool spreadsIntoPack(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId last, size_t count) {
 	auto store = evaluation.store;
@@ -615,6 +668,14 @@ private Typed typeFunctionCall(ref doir.core.evaluation.Evaluation evaluation, e
 	immutable bindForm = bindArgumentsFormOf(evaluation, callee);
 	if (bindForm != BindArgumentsForm.none)
 		return typeBindArgumentsCall(evaluation, call, callee, functionType, parameters, bindForm);
+	if (count > 0 && isPackParameter(evaluation, explicit[count - 1]) && isExternalVariadicPrototype(evaluation, callee, functionType)) {
+		const passedInputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, call);
+		const passedSlice = passedInputs is null ? null : fp.dynarray.slice(passedInputs.related);
+		immutable packBuiltin = doir.core.resolution.builtinNamed(evaluation, "pack");
+		immutable forwardPack = passedSlice.length == count && typeOf(evaluation, passedSlice[$ - 1]) == packBuiltin;
+		if (!forwardPack)
+			return typeExternalVariadicCall(evaluation, call, callee, functionType, parameters, explicit[0 .. count]);
+	}
 	if (count > 0 && spreadsIntoPack(evaluation, call, explicit[count - 1], count)) return Typed.pending;
 	ecrs.registry.EntityId[maxParameters] arguments;
 	if (!argumentsOf(evaluation, call, callee, explicit[0 .. count], arguments)) return Typed.failed;
