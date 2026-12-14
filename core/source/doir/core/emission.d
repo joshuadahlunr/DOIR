@@ -23,6 +23,7 @@ static import doir.core.folding;
 static import doir.core.host;
 static import doir.core.profile;
 static import doir.core.resolution;
+static import doir.core.std.memory;
 static import doir.core.strings;
 static import doir.core.types;
 static import ecrs.context;
@@ -53,11 +54,13 @@ enum BitOrder : ubyte {
 	leastSignificantFirst, /// `compiler.assembler.least_significant_first`, as ARM and RISC-V lay out a word.
 }
 
-/// The relocation encodings of `compiler.relocate` (`reference/compiler.doir`, `O-Reloc`).
+/// The relocation encodings of `compiler.relocate` (`reference/compiler.doir`, `O-Reloc`, `MEM-TLS`).
 enum RelocationKind : ulong {
 	absolute64 = 0, /// 64-bit absolute target address plus signed addend.
 	absolute32 = 1, /// 32-bit absolute target address plus signed addend.
 	pcRelative32 = 2, /// 32-bit signed displacement from the patch site to the target plus signed addend.
+	threadLocalOffset32 = 3, /// 32-bit signed offset from the thread pointer or TLS base (`MEM-TLS`).
+	threadLocalIndirectOffset32 = 4, /// 32-bit PC-relative GOT slot for initial-exec TLS (`R_X86_64_GOTTPOFF`).
 }
 
 /// One relocation recorded against a section or contribution (`O-Reloc`).
@@ -609,8 +612,12 @@ bool placeSections(ref doir.core.evaluation.Evaluation evaluation, ref const Emi
 	if (!placeStaticSlots(evaluation, emission, target, output)) return abortPlacement(output);
 	if (!placeImportedSymbols(evaluation, importedCallees, fp.dynarray.slice(pendingRelocs), output)) return abortPlacement(output);
 	assignSectionAddresses(emission, output);
-	immutable bigEndian = targetByteOrder(evaluation, target) != 0;
-	if (!resolveRelocations(evaluation, fp.dynarray.slice(pendingRelocs), bigEndian, output)) return abortPlacement(output);
+	RelocationContext context;
+	context.bigEndian = targetByteOrder(evaluation, target) != 0;
+	context.tlsDataSection = findObjectSection(evaluation, emission, target, "thread_local_data");
+	context.tlsZeroSection = findObjectSection(evaluation, emission, target, "thread_local_zero");
+	context.tlsNegativeOffset = targetObjectInteger(evaluation, target, "tls_negative_offset", 1) != 0;
+	if (!resolveRelocations(evaluation, fp.dynarray.slice(pendingRelocs), context, output)) return abortPlacement(output);
 	output.ok = true;
 	return true;
 }
@@ -1412,8 +1419,8 @@ private doir.core.host.HookResult relocate(ref Fold fold) {
 	immutable hasTarget = (targetArg.kind == doir.core.components.semantics.ComptimeKind.entity || targetArg.kind == doir.core.components.semantics.ComptimeKind.staticPointer) && targetArg.entity != ecrs.registry.invalidEntity;
 	if (offset.isNull || !hasTarget || kind.isNull || addend.isNull)
 		return reject(fold, "O-Reloc: `compiler.relocate` expects a section, byte offset, target entity, relocation kind, and addend", "pass a section, offset, entity handle, `compiler.relocations.*` kind, and signed addend");
-	if (kind.get > RelocationKind.pcRelative32)
-		return reject(fold, "O-Reloc: unknown relocation kind", "use `compiler.relocations.absolute_64`, `absolute_32`, or `pc_relative_32`");
+	if (kind.get > RelocationKind.threadLocalIndirectOffset32)
+		return reject(fold, "O-Reloc: unknown relocation kind", "use a `compiler.relocations.*` kind");
 	immutable entry = Relocation([fold.call, targetArg.entity], cast(size_t) integerAt(fold, 0).get, offset.get, cast(RelocationKind) kind.get, cast(long) addend.get);
 	auto targetList = fold.emission.activeContribution !is null ? &fold.emission.activeContribution.relocations : &fold.emission.relocations;
 	if (!fp.dynarray.pushBack(*targetList, entry)) return refuse(fold);
@@ -1671,6 +1678,12 @@ private bool placeSectionPointers(ref doir.core.evaluation.Evaluation evaluation
 	return true;
 }
 
+private bool hasNonZeroByte(const(ubyte)[] bytes) {
+	foreach (value; bytes)
+		if (value != 0) return true;
+	return false;
+}
+
 private bool placeStaticSlots(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ecrs.registry.EntityId target, ref PlacedObject output) {
 	auto store = evaluation.store;
 	immutable compId = ecrs.registry.componentId!(doir.core.components.types.StaticSlot)();
@@ -1679,9 +1692,15 @@ private bool placeStaticSlots(ref doir.core.evaluation.Evaluation evaluation, re
 	immutable roSec = findObjectSection(evaluation, emission, target, "read_only");
 	immutable dataSec = findObjectSection(evaluation, emission, target, "data");
 	immutable zeroSec = findObjectSection(evaluation, emission, target, "zero");
+	immutable tlsDataSec = findObjectSection(evaluation, emission, target, "thread_local_data");
+	immutable tlsZeroSec = findObjectSection(evaluation, emission, target, "thread_local_zero");
 	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
 		if (owner == ecrs.registry.invalidEntity) continue;
 		const slot = ecrs.context.getComponent!(doir.core.components.types.StaticSlot)(*store, owner);
+		const(ubyte)[] comptimeBytes = null;
+		if (slot.role == doir.core.components.types.StaticRole.zero || slot.role == doir.core.components.types.StaticRole.threadLocal)
+			comptimeBytes = doir.core.std.memory.findStaticBytes(evaluation.comptimeMemory, owner);
+		immutable bool initialized = fp.dynarray.size(slot.bytes) != 0 || hasNonZeroByte(comptimeBytes);
 		size_t secIdx = fp.pointer.notFound;
 		final switch (slot.role) {
 			case doir.core.components.types.StaticRole.readOnly:
@@ -1691,7 +1710,13 @@ private bool placeStaticSlots(ref doir.core.evaluation.Evaluation evaluation, re
 				secIdx = dataSec;
 				break;
 			case doir.core.components.types.StaticRole.zero:
-				secIdx = zeroSec;
+				if (initialized && dataSec != fp.pointer.notFound) secIdx = dataSec;
+				else secIdx = zeroSec;
+				break;
+			case doir.core.components.types.StaticRole.threadLocal:
+				if (initialized && tlsDataSec != fp.pointer.notFound) secIdx = tlsDataSec;
+				else if (tlsZeroSec != fp.pointer.notFound) secIdx = tlsZeroSec;
+				else secIdx = tlsDataSec;
 				break;
 		}
 		if (secIdx == fp.pointer.notFound || secIdx >= fp.dynarray.size(output.sections)) continue;
@@ -1702,7 +1727,7 @@ private bool placeStaticSlots(ref doir.core.evaluation.Evaluation evaluation, re
 			return false;
 		}
 		immutable offset = placedSize(*placedSec);
-		if (!appendStaticPayload(*placedSec, slot)) {
+		if (!appendStaticPayload(*placedSec, slot, comptimeBytes)) {
 			evaluation.refused = true;
 			return false;
 		}
@@ -1711,13 +1736,14 @@ private bool placeStaticSlots(ref doir.core.evaluation.Evaluation evaluation, re
 	return true;
 }
 
-private bool appendStaticPayload(ref PlacedSection section, ref const doir.core.components.types.StaticSlot slot) {
+private bool appendStaticPayload(ref PlacedSection section, ref const doir.core.components.types.StaticSlot slot, const(ubyte)[] comptimeBytes) {
 	immutable sizeBytes = slot.sizeBytes == 0 ? 1 : slot.sizeBytes;
 	if ((section.flags & SectionFlags.zeroFilled) != 0) {
 		section.reserved += sizeBytes;
 		return true;
 	}
-	const initial = fp.dynarray.slice(slot.bytes);
+	const slotBytes = fp.dynarray.slice(slot.bytes);
+	const initial = slotBytes.length != 0 ? slotBytes : comptimeBytes;
 	immutable copyLen = initial.length < sizeBytes ? initial.length : cast(size_t) sizeBytes;
 	if (copyLen != 0 && !fp.dynarray.concatenate(section.bytes, initial[0 .. copyLen])) return false;
 	immutable pad = sizeBytes - copyLen;
@@ -1838,7 +1864,14 @@ private void assignSectionAddresses(ref const Emission emission, ref PlacedObjec
 	}
 }
 
-private bool resolveRelocations(ref doir.core.evaluation.Evaluation evaluation, const(Relocation)[] pendingRelocs, bool bigEndian, ref PlacedObject output) {
+private struct RelocationContext {
+	bool bigEndian = false;
+	size_t tlsDataSection = fp.pointer.notFound;
+	size_t tlsZeroSection = fp.pointer.notFound;
+	bool tlsNegativeOffset = true;
+}
+
+private bool resolveRelocations(ref doir.core.evaluation.Evaluation evaluation, const(Relocation)[] pendingRelocs, ref const RelocationContext context, ref PlacedObject output) {
 	foreach (ref reloc; pendingRelocs) {
 		if (reloc.section >= fp.dynarray.size(output.sections)) {
 			cast(void) doir.core.evaluation.report(evaluation, reloc.site, diagnose.Kind.error, "O-Reloc: relocation refers to an unknown section", "pass a section created by `compiler.sections.make`");
@@ -1849,19 +1882,47 @@ private bool resolveRelocations(ref doir.core.evaluation.Evaluation evaluation, 
 			cast(void) doir.core.evaluation.report(evaluation, reloc.site, diagnose.Kind.error, "O-Reloc: relocation targets a symbol with no placed definition or import", "relocate only against a defined function, static slot, section pointer, or imported symbol");
 			return false;
 		}
-		if (targetSym.isImported) {
+		if (targetSym.isImported || reloc.kind == RelocationKind.threadLocalIndirectOffset32) {
 			if (!fp.dynarray.pushBack(output.relocations, reloc)) {
 				evaluation.refused = true;
 				return false;
 			}
 			continue;
 		}
-		if (!patchRelocation(evaluation, reloc, *targetSym, bigEndian, output)) return false;
+		if (!patchRelocation(evaluation, reloc, *targetSym, context, output)) return false;
 	}
 	return true;
 }
 
-private bool patchRelocation(ref doir.core.evaluation.Evaluation evaluation, ref const Relocation reloc, ref const PlacedSymbol targetSym, bool bigEndian, ref PlacedObject output) {
+private long computeTlsOffset(ref const RelocationContext context, ref const PlacedSymbol targetSym, ref const PlacedObject output) {
+	immutable bool hasTdata = context.tlsDataSection != fp.pointer.notFound
+		&& context.tlsDataSection < fp.dynarray.size(output.sections)
+		&& placedSize(output.sections[context.tlsDataSection]) != 0;
+	immutable bool hasTbss = context.tlsZeroSection != fp.pointer.notFound
+		&& context.tlsZeroSection < fp.dynarray.size(output.sections)
+		&& placedSize(output.sections[context.tlsZeroSection]) != 0;
+	ulong tlsBaseAddr = output.sections[targetSym.section].address;
+	if (hasTdata) tlsBaseAddr = output.sections[context.tlsDataSection].address;
+	else if (hasTbss) tlsBaseAddr = output.sections[context.tlsZeroSection].address;
+	ulong tlsEndAddr = tlsBaseAddr;
+	if (hasTdata) {
+		immutable tdataEnd = output.sections[context.tlsDataSection].address + placedSize(output.sections[context.tlsDataSection]);
+		if (tdataEnd > tlsEndAddr) tlsEndAddr = tdataEnd;
+	}
+	if (hasTbss) {
+		immutable tbssEnd = output.sections[context.tlsZeroSection].address + placedSize(output.sections[context.tlsZeroSection]);
+		if (tbssEnd > tlsEndAddr) tlsEndAddr = tbssEnd;
+	}
+	immutable ulong symAddr = output.sections[targetSym.section].address + targetSym.offset;
+	immutable ulong symTlsOffset = symAddr - tlsBaseAddr;
+	if (!context.tlsNegativeOffset)
+		return cast(long) symTlsOffset;
+	immutable ulong rawTlsSize = tlsEndAddr - tlsBaseAddr;
+	immutable ulong alignedTlsSize = fp.algorithms.alignUp(rawTlsSize, 16);
+	return cast(long) symTlsOffset - cast(long) alignedTlsSize;
+}
+
+private bool patchRelocation(ref doir.core.evaluation.Evaluation evaluation, ref const Relocation reloc, ref const PlacedSymbol targetSym, ref const RelocationContext context, ref PlacedObject output) {
 	auto sec = &output.sections[reloc.section];
 	auto buffer = fp.dynarray.slice(sec.bytes);
 	immutable ulong targetAddr = output.sections[targetSym.section].address + targetSym.offset;
@@ -1892,10 +1953,20 @@ private bool patchRelocation(ref doir.core.evaluation.Evaluation evaluation, ref
 			}
 			encoded = cast(uint) cast(int) disp;
 			break;
+		case RelocationKind.threadLocalOffset32:
+			immutable long tlsDisp = computeTlsOffset(context, targetSym, output) + reloc.addend;
+			if (tlsDisp < int.min || tlsDisp > int.max) {
+				cast(void) doir.core.evaluation.report(evaluation, reloc.site, diagnose.Kind.error, "O-Reloc: 32-bit TLS offset displacement is out of signed 32-bit range", "keep the static TLS segment under 2 GiB");
+				return false;
+			}
+			encoded = cast(uint) cast(int) tlsDisp;
+			break;
+		case RelocationKind.threadLocalIndirectOffset32:
+			return false;
 	}
 	immutable pos = cast(size_t) reloc.offset;
 	foreach (byteIdx; 0 .. width) {
-		immutable shift = (bigEndian ? (width - 1 - byteIdx) : byteIdx) * 8;
+		immutable shift = (context.bigEndian ? (width - 1 - byteIdx) : byteIdx) * 8;
 		buffer[pos + byteIdx] = cast(ubyte) ((encoded >> shift) & 0xFF);
 	}
 	return true;
@@ -1942,6 +2013,31 @@ private size_t findObjectSection(ref doir.core.evaluation.Evaluation evaluation,
 		}
 	}
 	return fp.pointer.notFound;
+}
+
+private ulong targetObjectInteger(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, string memberRole, ulong fallback) {
+	if (target == ecrs.registry.invalidEntity || evaluation.strings is null) return fallback;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, target);
+	if (block is null) return fallback;
+	foreach (entry; fp.dynarray.slice(block.related)) {
+		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, entry);
+		if (named is null || doir.core.strings.text(*evaluation.strings, named.value) != "object") continue;
+		const nsBlock = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, entry);
+		if (nsBlock is null) continue;
+		foreach (member; fp.dynarray.slice(nsBlock.related)) {
+			const memberName = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, member);
+			if (memberName is null || doir.core.strings.text(*evaluation.strings, memberName.value) != memberRole) continue;
+			immutable directTarget = doir.core.types.through(*evaluation.store, member);
+			if (const directValue = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, directTarget)) {
+				if (directValue.kind == doir.core.components.semantics.ComptimeKind.integer) return directValue.bits;
+			}
+			const resolved = doir.core.resolution.alpha(evaluation, member, member, null);
+			immutable targetEntity = resolved.outcome == doir.core.resolution.Outcome.found ? doir.core.types.demandThrough(evaluation, resolved.entity) : doir.core.types.demandThrough(evaluation, member);
+			const foundValue = doir.core.folding.valueOf(evaluation, targetEntity);
+			if (!foundValue.isNull && foundValue.get.kind == doir.core.components.semantics.ComptimeKind.integer) return foundValue.get.bits;
+		}
+	}
+	return fallback;
 }
 
 private ulong targetByteOrder(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target) {

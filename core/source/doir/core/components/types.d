@@ -161,14 +161,15 @@ struct ImportedFrom {
 	mixin ecrs.relation.Relates!("library", "site");
 }
 
-/// Which object section holds a static storage slot (`MEM-Static`, `MEM-String`).
+/// Which object section holds a static storage slot (`MEM-Static`, `MEM-String`, `MEM-TLS`).
 enum StaticRole : ubyte {
 	zero, /// Zero-initialized writable static storage (`object.zero`).
 	data, /// Initialized writable static storage (`object.data`).
 	readOnly, /// Initialized read-only static storage (`object.read_only`).
+	threadLocal, /// Per-thread writable storage (`object.thread_local_data` / `object.thread_local_zero`, `MEM-TLS`).
 }
 
-/// Static storage allocated by `std.static.allocate` or `std.static.allocate_read_only` (`MEM-Static`, `MEM-String`).
+/// Static storage allocated by `std.static.allocate`, `allocate_read_only`, or `allocate_thread_local` (`MEM-Static`, `MEM-String`, `MEM-TLS`).
 struct StaticSlot {
 	mixin ecrs.relation.Relates!("type", "site");
 	StaticRole role = StaticRole.zero; /// Which object section holds this slot.

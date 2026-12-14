@@ -140,10 +140,11 @@ host_services : namespace = {
 
 	is_comptime_evaluation : () -> std.u1
 
-	// Static storage slots (`MEM-Static`, `MEM-String`).
+	// Static storage slots (`MEM-Static`, `MEM-String`, `MEM-TLS`).
 	static : namespace = {
 		allocate : (T: compiler.entity) -> std.byte_pointer
 		allocate_read_only : (T: compiler.entity, value: compiler.entity) -> std.byte_pointer
+		allocate_thread_local : (T: compiler.entity) -> std.byte_pointer
 	}
 
 	// Comptime stack and heap memory (`MEM-Comptime`, `MEM-Heap`).

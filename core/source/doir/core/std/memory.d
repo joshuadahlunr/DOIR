@@ -558,6 +558,34 @@ ubyte* registerStatic(ref ComptimeMemory memory, ecrs.registry.EntityId slotEnti
 	return storage;
 }
 
+/// Returns the live comptime byte slice for `slotEntity` if it was materialized in `memory`, or `null` if untouched at comptime (`MEM-Static`, `MEM-TLS`).
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   slotEntity = Entity id of the `StaticSlot`.
+///
+/// Returns: Current comptime bytes of `slotEntity`, or `null` if not registered.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ubyte* slot = registerStatic(memory, 11, null, 4, 4, AccessMode.readWrite);
+/// assert(slot !is null);
+/// slot[0] = 0x5A;
+/// const found = findStaticBytes(memory, 11);
+/// assert(found.length == 4);
+/// assert(found[0] == 0x5A);
+/// assert(findStaticBytes(memory, 99).length == 0);
+/// ---
+const(ubyte)[] findStaticBytes(ref const ComptimeMemory memory, ecrs.registry.EntityId slotEntity) @trusted {
+	if (slotEntity == ecrs.registry.invalidEntity) return null;
+	foreach (ref region; fp.dynarray.slice(memory.regions))
+		if (region.live && region.staticEntity == slotEntity && region.base !is null)
+			return region.base[0 .. region.size];
+	return null;
+}
+
 /// Registers a read-only NUL-terminated copy of `text` in comptime memory (`MEM-String`), rejecting any subsequent store with `MemoryFault.writeToReadOnly`.
 ///
 /// Params:

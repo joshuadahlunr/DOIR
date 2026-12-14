@@ -27,6 +27,18 @@ export object : namespace = {
 	zero_alignment : compiler.pointer_sized = 16
 	zero : compiler.section = compiler.sections.make(zero_name, zero_flags, zero_alignment)
 
+	tdata_name : compiler.byte_pointer = ".tdata"
+	tdata_flags : compiler.pointer_sized = 2
+	tdata_alignment : compiler.pointer_sized = 4096
+	thread_local_data : compiler.section = compiler.sections.make(tdata_name, tdata_flags, tdata_alignment)
+
+	tbss_name : compiler.byte_pointer = ".tbss"
+	tbss_flags : compiler.pointer_sized = 6
+	tbss_alignment : compiler.pointer_sized = 16
+	thread_local_zero : compiler.section = compiler.sections.make(tbss_name, tbss_flags, tbss_alignment)
+
+	tls_negative_offset : compiler.pointer_sized = 1
+
 	dynamic_imports : compiler.pointer_sized = 1
 }
 
@@ -734,11 +746,34 @@ export compiler_impl : namespace = {
 		data_size : compiler.pointer_sized = compiler.sections.size(object.data)
 		zero_vaddr : compiler.pointer_sized = compiler.sections.address(object.zero)
 		zero_size : compiler.pointer_sized = compiler.sections.size(object.zero)
+		tdata_vaddr : compiler.pointer_sized = compiler.sections.address(object.thread_local_data)
+		tdata_size : compiler.pointer_sized = compiler.sections.size(object.thread_local_data)
+		tbss_vaddr : compiler.pointer_sized = compiler.sections.address(object.thread_local_zero)
+		tbss_size : compiler.pointer_sized = compiler.sections.size(object.thread_local_zero)
 
 		has_ro : machine.u1 = std.integer.is_greater(ro_size, zero)
 		has_data : machine.u1 = std.integer.is_greater(data_size, zero)
 		has_zero : machine.u1 = std.integer.is_greater(zero_size, zero)
 		has_rw : machine.u1 = std.logical_or(has_data, has_zero)
+		has_tdata : machine.u1 = std.integer.is_greater(tdata_size, zero)
+		has_tbss : machine.u1 = std.integer.is_greater(tbss_size, zero)
+		has_tls : machine.u1 = std.logical_or(has_tdata, has_tbss)
+
+		// Compute unified TLS template virtual address and 16-byte-aligned memory size covering `.tdata` and `.tbss`.
+		tls_vaddr : compiler.pointer_sized = elf_writer.pick_word(has_tdata, tdata_vaddr, tbss_vaddr)
+		tls_raw_with_tdata : block = {
+			both_tls : block = {
+				tbss_end : compiler.pointer_sized = std.integer.add(tbss_vaddr, tbss_size)
+				span : compiler.pointer_sized = std.integer.subtract(tbss_end, tdata_vaddr)
+				_ : _ = std.block_result(span)
+			}
+			only_tdata : block = { _ : _ = std.block_result(tdata_size) ; }
+			sz : compiler.pointer_sized = std.if(has_tbss, both_tls, only_tdata)
+			_ : _ = std.block_result(sz)
+		}
+		tls_raw_only_tbss : block = { _ : _ = std.block_result(tbss_size) ; }
+		tls_raw_memsz : compiler.pointer_sized = std.if(has_tdata, tls_raw_with_tdata, tls_raw_only_tbss)
+		tls_memsz : compiler.pointer_sized = elf_writer.align_up(tls_raw_memsz, %16)
 
 		// Compute unified RW segment virtual address and memory size covering `.data` and `.bss`.
 		rw_vaddr_data : block = { _ : _ = std.block_result(data_vaddr) ; }
@@ -837,6 +872,8 @@ export compiler_impl : namespace = {
 		rw_add_y : block = { _ : _ = std.block_result(one) ; }
 		rw_add_n : block = { _ : _ = std.block_result(zero) ; }
 		rw_ph : compiler.pointer_sized = std.if(has_rw, rw_add_y, rw_add_n)
+		tdata_ph : compiler.pointer_sized = elf_writer.pick_word(has_tdata, one, zero)
+		tls_ph : compiler.pointer_sized = elf_writer.pick_word(has_tls, one, zero)
 		dyn_ph_y : block = {
 			five_v : compiler.pointer_sized = 5
 			_ : _ = std.block_result(five_v)
@@ -845,7 +882,9 @@ export compiler_impl : namespace = {
 		dyn_ph : compiler.pointer_sized = std.if(is_dynamic, dyn_ph_y, dyn_ph_n)
 		ph_base : compiler.pointer_sized = std.integer.add(three, ro_ph)
 		ph_base2 : compiler.pointer_sized = std.integer.add(ph_base, rw_ph)
-		phnum : compiler.pointer_sized = std.integer.add(ph_base2, dyn_ph)
+		ph_base3 : compiler.pointer_sized = std.integer.add(ph_base2, tdata_ph)
+		ph_base4 : compiler.pointer_sized = std.integer.add(ph_base3, tls_ph)
+		phnum : compiler.pointer_sized = std.integer.add(ph_base4, dyn_ph)
 		phtab_size : compiler.pointer_sized = std.integer.multiply(phnum, phdr_sz)
 		after_phdrs : compiler.pointer_sized = std.integer.add(ehdr_sz, phtab_size)
 
@@ -1038,6 +1077,7 @@ export compiler_impl : namespace = {
 		text_off_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
 		ro_off_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
 		rw_off_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		tls_off_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
 		cursor_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
 		first_page : compiler.pointer_sized = elf_writer.align_up(meta_end, page)
 		_ : compiler.pointer_sized = std.pointers.store(cursor_cell, first_page)
@@ -1079,6 +1119,16 @@ export compiler_impl : namespace = {
 
 		rw_off : compiler.pointer_sized = std.pointers.load(cursor_cell)
 		_ : compiler.pointer_sized = std.pointers.store(rw_off_cell, rw_off)
+		advance_rw_file : block = {
+			c : compiler.pointer_sized = std.pointers.load(cursor_cell)
+			raw_end : compiler.pointer_sized = std.integer.add(c, data_size)
+			aligned_end : compiler.pointer_sized = elf_writer.align_up(raw_end, page)
+			_ : compiler.pointer_sized = std.pointers.store(cursor_cell, aligned_end)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(has_data, advance_rw_file, skip_dyn)
+		tls_off : compiler.pointer_sized = std.pointers.load(cursor_cell)
+		_ : compiler.pointer_sized = std.pointers.store(tls_off_cell, tls_off)
 
 		plt_off : compiler.pointer_sized = std.pointers.load(plt_off_cell)
 		dyn_off : compiler.pointer_sized = std.pointers.load(dyn_off_cell)
@@ -1125,12 +1175,23 @@ export compiler_impl : namespace = {
 			_ : _ = std.block_result(nothing)
 		}
 		_ : void = std.if(has_rw, emit_rw_phdr, skip_dyn)
+		emit_tdata_load_phdr : block = {
+			_ : void = elf_writer.emit_phdr(file, is_64, one, four, tls_off, tdata_vaddr, tdata_size, tdata_size, page)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(has_tdata, emit_tdata_load_phdr, skip_dyn)
 
 		emit_post_phdrs : block = {
 			_ : void = elf_writer.emit_phdr(file, is_64, two, six, dyn_off, dyn_vaddr, dyn_sz, dyn_sz, word_sz)
 			_ : _ = std.block_result(nothing)
 		}
 		_ : void = std.if(is_dynamic, emit_post_phdrs, skip_dyn)
+		emit_tls_phdr : block = {
+			tls_file_off : compiler.pointer_sized = elf_writer.pick_word(has_tdata, tls_off, zero)
+			_ : void = elf_writer.emit_phdr(file, is_64, seven, four, tls_file_off, tls_vaddr, tdata_size, tls_memsz, %16)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(has_tls, emit_tls_phdr, skip_dyn)
 		_ : void = elf_writer.emit_phdr(file, is_64, pt_gnu_stack, six, zero, zero, zero, zero, %16)
 
 		// Copy page 0 dynamic tables, `.plt`, and `.dynamic` + `.got` when dynamic.
@@ -1171,6 +1232,13 @@ export compiler_impl : namespace = {
 			_ : _ = std.block_result(nothing)
 		}
 		_ : void = std.if(has_data, copy_rw_data, skip_dyn)
+
+		copy_tdata : block = {
+			_ : void = elf_writer.pad_to(file, tls_off)
+			_ : compiler.section = compiler.sections.copy(file, object.thread_local_data)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(has_tdata, copy_tdata, skip_dyn)
 
 		// Patch unresolved import relocations against the `.plt` stubs.
 		patch_all_relocs : block = {
@@ -1228,6 +1296,8 @@ export compiler_impl : namespace = {
 		s_rodata : compiler.byte_pointer = ".rodata"
 		s_data : compiler.byte_pointer = ".data"
 		s_bss : compiler.byte_pointer = ".bss"
+		s_tdata : compiler.byte_pointer = ".tdata"
+		s_tbss : compiler.byte_pointer = ".tbss"
 		s_shstrtab : compiler.byte_pointer = ".shstrtab"
 
 		nm_interp : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_interp)
@@ -1250,6 +1320,8 @@ export compiler_impl : namespace = {
 		nm_rodata : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_rodata)
 		nm_data : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_data)
 		nm_bss : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_bss)
+		nm_tdata : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_tdata)
+		nm_tbss : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_tbss)
 		nm_shstrtab : compiler.pointer_sized = elf_writer.emit_cstr(shstr_sec, s_shstrtab)
 
 		shstr_off : compiler.pointer_sized = compiler.sections.size(file)
@@ -1349,6 +1421,29 @@ export compiler_impl : namespace = {
 			_ : _ = std.block_result(nothing)
 		}
 		_ : void = std.if(has_zero, emit_bss_shdr, skip_dyn)
+
+		shf_tls_wa : compiler.pointer_sized = 1027
+		emit_tdata_shdr : block = {
+			_ : void = elf_writer.emit_shdr_head(file, is_64, nm_tdata, one, shf_tls_wa, tdata_vaddr, tls_off)
+			_ : void = elf_writer.emit_shdr_tail(file, is_64, tdata_size, zero, zero, %16, zero)
+			c : compiler.pointer_sized = std.pointers.load(sh_count_cell)
+			nc : compiler.pointer_sized = std.integer.add(c, one)
+			_ : compiler.pointer_sized = std.pointers.store(sh_count_cell, nc)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(has_tdata, emit_tdata_shdr, skip_dyn)
+
+		emit_tbss_shdr : block = {
+			tbss_off_with : compiler.pointer_sized = std.integer.add(tls_off, tdata_size)
+			tbss_off : compiler.pointer_sized = elf_writer.pick_word(has_tdata, tbss_off_with, shstr_off)
+			_ : void = elf_writer.emit_shdr_head(file, is_64, nm_tbss, eight, shf_tls_wa, tbss_vaddr, tbss_off)
+			_ : void = elf_writer.emit_shdr_tail(file, is_64, tbss_size, zero, zero, %16, zero)
+			c : compiler.pointer_sized = std.pointers.load(sh_count_cell)
+			nc : compiler.pointer_sized = std.integer.add(c, one)
+			_ : compiler.pointer_sized = std.pointers.store(sh_count_cell, nc)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.if(has_tbss, emit_tbss_shdr, skip_dyn)
 
 		// Final section header: `.shstrtab`.
 		shstrndx : compiler.pointer_sized = std.pointers.load(sh_count_cell)

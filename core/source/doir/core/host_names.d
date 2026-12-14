@@ -103,6 +103,7 @@ static immutable string[] hookNames = [
 	"is_comptime_evaluation",
 	"static.allocate",
 	"static.allocate_read_only",
+	"static.allocate_thread_local",
 	"stack.load",
 	"stack.store",
 	"stack.push",

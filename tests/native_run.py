@@ -28,7 +28,7 @@ def build_program(source_path, out_dir):
 	return subprocess.run([str(DOIR), str(source_path)], cwd=out_dir, capture_output=True, text=True, timeout=120)
 
 
-def check_readelf(binary_path, expect_dynamic, required_symbols=()):
+def check_readelf(binary_path, expect_dynamic, required_symbols=(), expect_tls=False):
 	"""Runs `readelf -a` when available and checks dynamic/freestanding ELF invariants."""
 	readelf = shutil.which("readelf")
 	if readelf is None:
@@ -57,6 +57,11 @@ def check_readelf(binary_path, expect_dynamic, required_symbols=()):
 			problems.append(f"{binary_path.name}: freestanding ELF unexpectedly contains `PT_INTERP`")
 		if "There is no dynamic section in this file." not in text:
 			problems.append(f"{binary_path.name}: freestanding ELF unexpectedly contains a dynamic section")
+	if expect_tls:
+		if "  TLS " not in text:
+			problems.append(f"{binary_path.name}: ELF is missing `PT_TLS` program header")
+		if ".tdata" not in text or ".tbss" not in text:
+			problems.append(f"{binary_path.name}: ELF is missing `.tdata`/`.tbss` TLS sections")
 	return problems
 
 
@@ -92,7 +97,7 @@ def check_disasm_opcodes(binary_path, required_opcodes=(), forbidden_opcodes=())
 	return problems
 
 
-def check_linux_elf(name, expected_stdout, expected_code, required_symbols, required_opcodes=(), forbidden_opcodes=(), required_cpu_flags=()):
+def check_linux_elf(name, expected_stdout, expected_code, required_symbols, required_opcodes=(), forbidden_opcodes=(), required_cpu_flags=(), expect_tls=False):
 	"""Builds, inspects with `readelf`/`objdump`, and runs one Linux x86-64 dynamic ELF test program."""
 	source = NATIVE_DIR / name
 	with tempfile.TemporaryDirectory() as directory:
@@ -105,7 +110,7 @@ def check_linux_elf(name, expected_stdout, expected_code, required_symbols, requ
 		raw = binary.read_bytes()
 		if raw[:4] != b"\x7fELF":
 			return [f"{name}: output does not start with ELF magic"]
-		problems = check_readelf(binary, expect_dynamic=True, required_symbols=required_symbols)
+		problems = check_readelf(binary, expect_dynamic=True, required_symbols=required_symbols, expect_tls=expect_tls)
 		if problems:
 			return problems
 		problems = check_disasm_opcodes(binary, required_opcodes=required_opcodes, forbidden_opcodes=forbidden_opcodes)
@@ -192,6 +197,7 @@ def main():
 		("defer.doir", lambda: check_linux_elf("defer.doir", "defer ok\n", 0, ("write", "exit"))),
 		("optimize.doir", lambda: check_linux_elf("optimize.doir", "optimize ok\n", 0, ("write", "exit"))),
 		("atomics.doir", lambda: check_linux_elf("atomics.doir", "atomics ok\n", 0, ("write", "exit"), required_opcodes=("cmpxchg16b", "mfence"), required_cpu_flags=("cx16",))),
+		("tls.doir", lambda: check_linux_elf("tls.doir", "tls ok\n", 0, ("write", "exit", "pthread_create", "pthread_join"), expect_tls=True)),
 		("simd.doir", lambda: check_linux_elf("simd.doir", "simd ok\n", 42, ("write", "exit"), forbidden_opcodes=("pshufb", "pmulld", "pcmpeqq", "vfmadd213ps", "vfmadd213pd", "vcvtph2ps", "vcvtps2ph"))),
 		("simd_features.doir", lambda: check_linux_elf("simd_features.doir", "simd features ok\n", 42, ("write", "exit"), required_opcodes=("pshufb", "pmulld", "pcmpeqq", "vfmadd213ps", "vfmadd213pd", "vcvtph2ps", "vcvtps2ph"), required_cpu_flags=("ssse3", "sse4_1", "fma", "f16c"))),
 		("freestanding_elf.doir", check_freestanding_elf),

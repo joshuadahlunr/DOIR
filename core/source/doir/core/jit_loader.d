@@ -375,6 +375,8 @@ private bool patchRelocations(ref const doir.core.emission.PlacedObject placed, 
 				if (delta < int.min || delta > int.max) return false;
 				writeLittleEndian32(base + patchOffset, cast(uint) cast(int) delta);
 				break;
+			case doir.core.emission.RelocationKind.threadLocalOffset32, doir.core.emission.RelocationKind.threadLocalIndirectOffset32:
+				return false;
 		}
 	}
 	return true;

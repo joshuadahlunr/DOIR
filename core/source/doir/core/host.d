@@ -557,6 +557,7 @@ HookResult setSymbolName(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	return HookResult.done;
 }
 
+// wrapper: public API entry for `std.static.allocate`
 /// Allocates a zero-initialized static storage slot for `T` (`MEM-Static`), memoized per `(call, T)`.
 ///
 /// Params:
@@ -581,6 +582,38 @@ HookResult setSymbolName(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 /// assert(staticAllocate(evaluation, ecrs.context.addEntity(store), ecrs.context.addEntity(store), null, output) == HookResult.failed);
 /// ---
 HookResult staticAllocate(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] given, ref doir.core.components.semantics.Comptime result) {
+	return allocateTypedStaticSlot(evaluation, site, call, given, doir.core.components.types.StaticRole.zero, result);
+}
+
+// wrapper: public API entry for `std.static.allocate_thread_local`
+/// Allocates a thread-local storage slot for `T` (`MEM-TLS`), memoized per `(call, T)`.
+///
+/// Params:
+///   evaluation = Core evaluation owning the store.
+///   site = Enclosing evaluation site.
+///   call = Call entity owning the static slot.
+///   given = `[T]` type argument.
+///   result = Receives `ComptimeKind.staticPointer` targeting the `StaticSlot` entity.
+///
+/// Returns: `HookResult.done` on success, `HookResult.failed` on non-type, always-comptime type, or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.semantics;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// doir.core.components.semantics.Comptime output;
+/// assert(staticAllocateThreadLocal(evaluation, ecrs.context.addEntity(store), ecrs.context.addEntity(store), null, output) == HookResult.failed);
+/// ---
+HookResult staticAllocateThreadLocal(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] given, ref doir.core.components.semantics.Comptime result) {
+	return allocateTypedStaticSlot(evaluation, site, call, given, doir.core.components.types.StaticRole.threadLocal, result);
+}
+
+private HookResult allocateTypedStaticSlot(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] given, doir.core.components.types.StaticRole role, ref doir.core.components.semantics.Comptime result) {
 	immutable typeEntity = typeArgument(evaluation, site, given, 0);
 	if (typeEntity == ecrs.registry.invalidEntity) return HookResult.failed;
 	if ((doir.core.types.flagsAt(evaluation, typeEntity, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0) {
@@ -593,13 +626,13 @@ HookResult staticAllocate(ref doir.core.evaluation.Evaluation evaluation, ecrs.r
 	immutable alignBytes = layout.get.alignment == 0 ? 1UL : doir.core.types.storedAlignment(layout.get) / 8;
 	immutable effectiveSize = sizeBytes == 0 ? 1UL : sizeBytes;
 	immutable effectiveAlign = alignBytes == 0 ? 1UL : alignBytes;
-	immutable existing = findZeroStaticSlot(*evaluation.store, call, typeEntity);
+	immutable existing = findStaticSlotByRole(*evaluation.store, call, typeEntity, role);
 	if (existing != ecrs.registry.invalidEntity) {
 		result = doir.core.components.semantics.Comptime([existing], 0, doir.core.components.semantics.ComptimeKind.staticPointer);
 		return HookResult.done;
 	}
 	fp.dynarray.DynamicArray!ubyte emptyBytes;
-	return createStaticSlot(evaluation, site, call, typeEntity, doir.core.components.types.StaticRole.zero, effectiveSize, effectiveAlign, emptyBytes, result);
+	return createStaticSlot(evaluation, site, call, typeEntity, role, effectiveSize, effectiveAlign, emptyBytes, result);
 }
 
 /// Allocates an initialized read-only static storage slot for a comptime scalar or string literal (`MEM-Static`, `MEM-String`).
@@ -728,14 +761,14 @@ private ecrs.registry.EntityId findMatchingLibrary(ref const ecrs.context.Contex
 	return ecrs.registry.invalidEntity;
 }
 
-private ecrs.registry.EntityId findZeroStaticSlot(ref const ecrs.context.Context store, ecrs.registry.EntityId call, ecrs.registry.EntityId typeEntity) {
+private ecrs.registry.EntityId findStaticSlotByRole(ref const ecrs.context.Context store, ecrs.registry.EntityId call, ecrs.registry.EntityId typeEntity, doir.core.components.types.StaticRole role) {
 	immutable compId = ecrs.registry.componentId!(doir.core.components.types.StaticSlot)();
 	auto storage = compId == fp.pointer.notFound ? null : ecrs.context.getStorage(store, compId);
 	if (storage is null) return ecrs.registry.invalidEntity;
 	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
 		if (owner == ecrs.registry.invalidEntity) continue;
 		const slot = ecrs.context.getComponent!(doir.core.components.types.StaticSlot)(store, owner);
-		if (slot.role == doir.core.components.types.StaticRole.zero && slot.site == call && slot.type == typeEntity) return owner;
+		if (slot.role == role && slot.site == call && slot.type == typeEntity) return owner;
 	}
 	return ecrs.registry.invalidEntity;
 }
@@ -813,6 +846,11 @@ private extern(C) HookResult staticAllocateHook(void* host, ecrs.registry.Entity
 // wrapper: C-ABI table entry for `static.allocate_read_only`
 private extern(C) HookResult staticAllocateReadOnlyHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
 	return staticAllocateReadOnly(evaluationOf(host), site, call, argumentsOf(arguments, count), *result);
+}
+
+// wrapper: C-ABI table entry for `static.allocate_thread_local`
+private extern(C) HookResult staticAllocateThreadLocalHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	return staticAllocateThreadLocal(evaluationOf(host), site, call, argumentsOf(arguments, count), *result);
 }
 
 
@@ -961,6 +999,7 @@ static immutable Entry[] entries = [
 	Entry("is_comptime_evaluation", &doir.core.host_reflection.isComptimeEvaluationHook),
 	Entry("static.allocate", &staticAllocateHook),
 	Entry("static.allocate_read_only", &staticAllocateReadOnlyHook),
+	Entry("static.allocate_thread_local", &staticAllocateThreadLocalHook),
 	Entry("stack.load", &doir.core.host_memory.stackLoadHook),
 	Entry("stack.store", &doir.core.host_memory.stackStoreHook),
 	Entry("stack.push", &doir.core.host_memory.stackPushHook),
@@ -1200,6 +1239,13 @@ Hook findCompilerBuiltin(const(char)[] path) {
 	assert(roSlot.role == doir.core.components.types.StaticRole.readOnly, "slot role is readOnly");
 	assert(roSlot.sizeBytes == 6, "includes terminating zero byte");
 	assert(roSlot.bytes[5] == 0, "null-terminated");
+	immutable callC = ecrs.context.addEntity(store);
+	doir.core.components.semantics.Comptime tlsSlot, tlsSlotAgain;
+	assert(staticAllocateThreadLocal(evaluation, site, callC, allocArg[], tlsSlot) == HookResult.done, "allocates TLS static slot");
+	assert(tlsSlot.kind == doir.core.components.semantics.ComptimeKind.staticPointer, "TLS returns staticPointer");
+	assert(ecrs.context.getComponent!(doir.core.components.types.StaticSlot)(store, tlsSlot.entity).role == doir.core.components.types.StaticRole.threadLocal, "TLS slot role is threadLocal");
+	assert(staticAllocateThreadLocal(evaluation, site, callC, allocArg[], tlsSlotAgain) == HookResult.done, "memoizes TLS static slot per call and type");
+	assert(tlsSlotAgain.entity == tlsSlot.entity, "memoized TLS slot reuses entity");
 
 	// Allocation refusal fails cleanly without leaking.
 	immutable newPath = doir.core.strings.intern(strings, "librefuse.so");

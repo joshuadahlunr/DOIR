@@ -185,6 +185,25 @@ export mizu : namespace = {
 		_ : compiler.pointer_sized = emit_opcode(instructions.core.debug_print, machine.x0, a, machine.x0)
 	}
 
+	// Forks a Mizu thread or coroutine starting at label `destination` and returns its handle (`MEM-TLS`).
+	fork_to_label_t : type = (destination: compiler.label) -> machine.pointer_sized
+	_ : type = compiler.never_comptime(fork_to_label_t)
+	fork_to_label : fork_to_label_t = {
+		number : compiler.pointer_sized = compiler.assembler.label_number(destination)
+		out : compiler.assembler.register = compiler.assembler.return_register(machine.pointer_sized)
+		_ : compiler.pointer_sized = emit_immediate(instructions.core.find_label, machine.t15, number)
+		_ : compiler.pointer_sized = emit_opcode(instructions.parallel.fork_to, out, machine.t15, machine.x0)
+	}
+
+	// Waits for Mizu thread or coroutine `handle` to halt without clobbering the caller's handle register.
+	join_thread_t : type = (handle: machine.pointer_sized) -> void
+	_ : type = compiler.never_comptime(join_thread_t)
+	join_thread : join_thread_t = {
+		h : compiler.assembler.register = compiler.assembler.register_for(machine.pointer_sized, handle)
+		_ : compiler.pointer_sized = emit_opcode(instructions.core.add, machine.t15, h, machine.x0)
+		_ : compiler.pointer_sized = emit_opcode(instructions.parallel.join_thread, machine.x0, machine.t15, machine.x0)
+	}
+
 	// Returns 1 if `reg` is a Mizu 128-bit vector register (`>= 256`), else 0.
 	is_vreg_t : type = (reg: compiler.assembler.register) -> machine.u1
 	_ : type = compiler.never_comptime(is_vreg_t)
@@ -466,8 +485,42 @@ export mizu : namespace = {
 	}
 }
 
-// ISA-level vector constant loader merged with `abis/abi.mizu.doir`'s `compiler_impl` (`R-Merge`, `SIMD-Vector`).
+// ISA-level static, TLS, and vector constant loaders merged with `abis/abi.mizu.doir`'s `compiler_impl` (`R-Merge`, `MEM-Static`, `MEM-TLS`, `SIMD-Vector`).
 export compiler_impl : namespace = {
+	// Loads the runtime address of static target `target` into `out` via `load_static_base` + relocated offset (`MEM-Static`).
+	load_static_address_t : type = (target: compiler.entity, out: compiler.assembler.register)
+	_ : type = compiler.never_comptime(load_static_address_t)
+	load_static_address : load_static_address_t = {
+		%64 : compiler.pointer_sized = 64
+		%32 : compiler.pointer_sized = 32
+		%16 : compiler.pointer_sized = 16
+		%0 : compiler.pointer_sized = 0
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.load_static_base, out, machine.x0, machine.x0)
+		_ : compiler.pointer_sized = compiler.emit_bits(object.code, instructions.core.load_immediate, %64)
+		_ : compiler.pointer_sized = compiler.emit_bits(object.code, machine.t15, %16)
+		pos : compiler.pointer_sized = compiler.position(object.code)
+		_ : compiler.pointer_sized = compiler.emit_bits(object.code, %0, %32)
+		_ : compiler.pointer_sized = compiler.emit_bits(object.code, %0, %16)
+		_ : compiler.pointer_sized = compiler.relocate(object.code, pos, target, compiler.relocations.absolute_32, %0)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, out, out, machine.t15)
+	}
+
+	// Loads the calling thread's runtime address of TLS target `target` into `out` via `load_tls_base` + relocated offset (`MEM-TLS`).
+	load_thread_local_address : load_static_address_t = {
+		%64 : compiler.pointer_sized = 64
+		%32 : compiler.pointer_sized = 32
+		%16 : compiler.pointer_sized = 16
+		%0 : compiler.pointer_sized = 0
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.load_tls_base, out, machine.x0, machine.x0)
+		_ : compiler.pointer_sized = compiler.emit_bits(object.code, instructions.core.load_immediate, %64)
+		_ : compiler.pointer_sized = compiler.emit_bits(object.code, machine.t15, %16)
+		pos : compiler.pointer_sized = compiler.position(object.code)
+		_ : compiler.pointer_sized = compiler.emit_bits(object.code, %0, %32)
+		_ : compiler.pointer_sized = compiler.emit_bits(object.code, %0, %16)
+		_ : compiler.pointer_sized = compiler.relocate(object.code, pos, target, compiler.relocations.thread_local_offset_32, %0)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, out, out, machine.t15)
+	}
+
 	load_vector_constant_t : type = (out: compiler.assembler.register, lo: compiler.pointer_sized, hi: compiler.pointer_sized)
 	_ : type = compiler.never_comptime(load_vector_constant_t)
 	load_vector_constant : load_vector_constant_t = {

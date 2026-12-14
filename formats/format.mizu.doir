@@ -1,7 +1,7 @@
-// Mizu's portable binary (rules O-Format, O-Section): a 16-byte header, the program's opcodes, an all-zero opcode that ends them, then the bytes the program finds at the bottom of its stack (`mizu.portable_format`).
-// Only Mizu loads it, so it pairs with the Mizu machine (`mizu.doir`) and any operating system that needs no loader of its own (rule OS-Target).
-// What its header needs of the machine, `table_hash` and `format_version`, and the path it writes, `output_path`, it reads from names the backends file defines beside the paste (rule O-Artifact).
-// Constants, data and zeros all become the stack's first bytes, so the three roles share one section; code is a section apart, since the terminator goes between.
+// Mizu's portable binary format (`O-Format`, `O-Section`, `MEM-Static`, `MEM-TLS`): 16-byte header, opcodes, zero terminator, and trailing stack/static/TLS segments.
+// Pairs with `architecture.mizu.doir` and any OS needing no native loader (`OS-Target`).
+// Reads `table_hash`, `format_version`, and `output_path` from the pasting backend (`O-Artifact`).
+// Emits legacy stack-only layout when static and TLS are empty, or a `PortableSegmentHeader` (`flags = 1`) otherwise.
 
 export object : namespace = {
 	code_name : compiler.byte_pointer = "code"
@@ -14,16 +14,34 @@ export object : namespace = {
 	stack_alignment : compiler.pointer_sized = 8
 	stack : compiler.section = compiler.sections.make(stack_name, stack_flags, stack_alignment)
 
-	// The roles of `reference/format.doir` beside `code`, all the stack's first bytes; zeros are written out, so `reserve` fills them.
-	read_only : alias = stack
-	data : alias = stack
-	zero : alias = stack
+	static_name : compiler.byte_pointer = "static"
+	static_flags : compiler.pointer_sized = 2	// writable
+	static_alignment : compiler.pointer_sized = 16
+	static_base : compiler.pointer_sized = 0
+	static_data : compiler.section = compiler.sections.make(static_name, static_flags, static_alignment)
+	_ : compiler.section = compiler.sections.set_address(static_data, static_base)
 
+	// Shared static roles all live in `static_data` starting at offset 0 from `staticBase`.
+	read_only : alias = static_data
+	data : alias = static_data
+	zero : alias = static_data
+
+	tdata_name : compiler.byte_pointer = "tdata"
+	tdata_flags : compiler.pointer_sized = 2	// writable
+	tdata_alignment : compiler.pointer_sized = 16
+	thread_local_data : compiler.section = compiler.sections.make(tdata_name, tdata_flags, tdata_alignment)
+
+	tbss_name : compiler.byte_pointer = "tbss"
+	tbss_flags : compiler.pointer_sized = 6	// writable + zero-filled
+	tbss_alignment : compiler.pointer_sized = 16
+	thread_local_zero : compiler.section = compiler.sections.make(tbss_name, tbss_flags, tbss_alignment)
+
+	tls_negative_offset : compiler.pointer_sized = 0
 	dynamic_imports : compiler.pointer_sized = 0
 }
 
 export compiler_impl : namespace = {
-	// Writes the header, the code, the terminator and the stack's first bytes as one file, little-endian as Mizu reads them.
+	// Writes the header, code, terminator, and stack/static/TLS segments to `output_path`.
 	write_object : () -> compiler.pointer_sized = {
 		file_name : compiler.byte_pointer = "mizu"
 		file_flags : compiler.pointer_sized = 0
@@ -31,18 +49,63 @@ export compiler_impl : namespace = {
 		file : compiler.section = compiler.sections.make(file_name, file_flags, file_alignment)
 		%64 : compiler.pointer_sized = 64
 		%16 : compiler.pointer_sized = 16
+		%15 : compiler.pointer_sized = 15
 		%0 : compiler.pointer_sized = 0
+		%1 : compiler.pointer_sized = 1
 		magic : compiler.byte_pointer = "MIZU"
+
+		// Measure segment sizes via scratch copies so direct calls without `place_sections` (`opcodes.doir`) still succeed.
+		n_st : compiler.byte_pointer = "mizu_st"
+		n_sd : compiler.byte_pointer = "mizu_sd"
+		n_td : compiler.byte_pointer = "mizu_td"
+		n_tb : compiler.byte_pointer = "mizu_tb"
+		s_stack : compiler.section = compiler.sections.make(n_st, %0, %1)
+		s_static : compiler.section = compiler.sections.make(n_sd, %0, %1)
+		s_tdata : compiler.section = compiler.sections.make(n_td, %0, %1)
+		s_tbss : compiler.section = compiler.sections.make(n_tb, %0, %1)
+		_ : compiler.section = compiler.sections.copy(s_stack, object.stack)
+		_ : compiler.section = compiler.sections.copy(s_static, object.static_data)
+		_ : compiler.section = compiler.sections.copy(s_tdata, object.thread_local_data)
+		_ : compiler.section = compiler.sections.copy(s_tbss, object.thread_local_zero)
+		stack_sz : compiler.pointer_sized = compiler.position(s_stack)
+		static_sz : compiler.pointer_sized = compiler.position(s_static)
+		tdata_sz : compiler.pointer_sized = compiler.position(s_tdata)
+		tbss_sz : compiler.pointer_sized = compiler.position(s_tbss)
+		tdata_plus : compiler.pointer_sized = std.integer.add(tdata_sz, %15)
+		mask15 : compiler.pointer_sized = std.bitwise_not(%15)
+		tdata_aligned : compiler.pointer_sized = std.bitwise_and(tdata_plus, mask15)
+		tls_total_sz : compiler.pointer_sized = std.integer.add(tdata_aligned, tbss_sz)
+		seg_sum : compiler.pointer_sized = std.integer.add(static_sz, tls_total_sz)
+		has_segments : machine.u1 = std.integer.is_greater(seg_sum, %0)
+
+		seg_flag_y : block = { _ : _ = std.block_result(%1) ; }
+		seg_flag_n : block = { _ : _ = std.block_result(%0) ; }
+		header_flags : compiler.pointer_sized = std.if(has_segments, seg_flag_y, seg_flag_n)
+
 		_ : compiler.pointer_sized = compiler.emit_bits(file, table_hash, %64)
 		_ : compiler.byte = compiler.emit_bytes(file, magic)
 		_ : compiler.pointer_sized = compiler.emit_bits(file, format_version, %16)
-		_ : compiler.pointer_sized = compiler.emit_bits(file, %0, %16)
+		_ : compiler.pointer_sized = compiler.emit_bits(file, header_flags, %16)
 		_ : compiler.section = compiler.sections.copy(file, object.code)
 		_ : compiler.pointer_sized = compiler.emit_bits(file, %0, %64)
 		_ : compiler.pointer_sized = compiler.emit_bits(file, %0, %64)
-		_ : compiler.section = compiler.sections.copy(file, object.stack)
+
+		emit_segmented : block = {
+			_ : compiler.pointer_sized = compiler.emit_bits(file, stack_sz, %64)
+			_ : compiler.pointer_sized = compiler.emit_bits(file, static_sz, %64)
+			_ : compiler.pointer_sized = compiler.emit_bits(file, static_sz, %64)
+			_ : compiler.pointer_sized = compiler.emit_bits(file, tdata_sz, %64)
+			_ : compiler.pointer_sized = compiler.emit_bits(file, tls_total_sz, %64)
+			_ : compiler.section = compiler.sections.copy(file, object.stack)
+			_ : compiler.section = compiler.sections.copy(file, object.static_data)
+			_ : compiler.section = compiler.sections.copy(file, object.thread_local_data)
+		}
+		emit_legacy : block = {
+			_ : compiler.section = compiler.sections.copy(file, object.stack)
+		}
+		_ : void = std.if(has_segments, emit_segmented, emit_legacy)
+
 		_ : compiler.section = compiler.emit_artifact(file, output_path)
-		files : compiler.pointer_sized = 1
-		_ : _ = std.return(files)
+		_ : _ = std.return(%1)
 	}
 }

@@ -1432,6 +1432,49 @@ export compiler_impl : namespace = {
 		_ : void = std.if(wide, emit64, emit32)
 	}
 
+	// Loads the calling thread's runtime address of TLS target `target` via `%fs:0 + tpoff32` (64-bit) or `%gs:0 + tpoff32` (32-bit) (`MEM-TLS`).
+	load_thread_local_address : load_static_address_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		four : compiler.pointer_sized = 4
+		op8b : compiler.pointer_sized = 0x8B
+		op8d : compiler.pointer_sized = 0x8D
+		sib24 : compiler.pointer_sized = 0x24
+		wide : machine.u1 = x64.is_64()
+		emit64 : block = {
+			p64 : compiler.pointer_sized = 0x64
+			sib25 : compiler.pointer_sized = 0x25
+			_ : compiler.pointer_sized = x64.emit_byte(p64)
+			_ : compiler.pointer_sized = x64.emit_rex(one, out, machine.rax)
+			_ : compiler.pointer_sized = x64.emit_byte(op8b)
+			_ : compiler.pointer_sized = x64.emit_modrm(zero, out, machine.rsp)
+			_ : compiler.pointer_sized = x64.emit_byte(sib25)
+			_ : compiler.pointer_sized = x64.emit_u32(zero)
+		}
+		emit32 : block = {
+			p65 : compiler.pointer_sized = 0x65
+			_ : compiler.pointer_sized = x64.emit_byte(p65)
+			_ : compiler.pointer_sized = x64.emit_byte(op8b)
+			_ : compiler.pointer_sized = x64.emit_modrm(zero, out, machine.ebp)
+			_ : compiler.pointer_sized = x64.emit_u32(zero)
+		}
+		_ : void = std.if(wide, emit64, emit32)
+		_ : compiler.pointer_sized = x64.emit_rex(one, out, out)
+		_ : compiler.pointer_sized = x64.emit_byte(op8d)
+		_ : compiler.pointer_sized = x64.emit_modrm(two, out, out)
+		lo : compiler.pointer_sized = x64.low3(out)
+		need_sib : machine.u1 = std.integer.is_equal(lo, four)
+		put_sib : block = {
+			_ : compiler.pointer_sized = x64.emit_byte(sib24)
+		}
+		no_sib : block = {}
+		_ : void = std.if(need_sib, put_sib, no_sib)
+		pos : compiler.pointer_sized = compiler.position(object.code)
+		_ : compiler.pointer_sized = x64.emit_u32(zero)
+		_ : compiler.pointer_sized = compiler.relocate(object.code, pos, target, compiler.relocations.thread_local_offset_32, zero)
+	}
+
 	// Size in bytes of one x86 indirect GOT/IAT jump stub (`ff 25 <disp32/imm32>`) (`O-Format`).
 	import_stub_size : compiler.pointer_sized = 6
 

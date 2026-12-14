@@ -2643,7 +2643,7 @@ version(unittest) {
 	assert(bytes.length == 16 + 4 * 16 + 16, "the header, two loads, the add, the halt and the terminator");
 	assert(bytes[16] == 0x06, "the constant loads its low half");
 	assert(bytes[32] == 0x07, "then its high half");
-	assert(bytes[48] == 0x25, "then adds");
+	assert(bytes[48] == 0x27, "then adds");
 	assert(bytes[56] == 2, "into t1");
 	assert(bytes[58] == 1, "t0");
 	assert(bytes[60] == 1, "plus t0");
@@ -2682,7 +2682,7 @@ version(unittest) {
 	size_t labels = 0, branches = 0;
 	for (size_t at = 16; at + 16 <= bytes.length; at += 16) {
 		labels += bytes[at] == 0x01;
-		branches += bytes[at] == 0x1e;
+		branches += bytes[at] == 0x20;
 	}
 	assert(labels == 2, "two labels are marked in the code");
 	assert(branches == 1, "and one conditional branch reaches one of them");

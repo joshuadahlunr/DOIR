@@ -1,0 +1,221 @@
+// backends: backends.linux_elf.doir
+// End-to-end Linux x86-64 test for `MEM-TLS` (`PT_TLS`, `.tdata`, `.tbss`, `%fs:tpoff`, 4 OS threads).
+
+u64_ptr : type = std.types.pointer(std.numbers.u64)
+pair_t : type = {
+	a : std.numbers.u64
+	b : std.numbers.u64
+}
+pair_ptr : type = std.types.pointer(pair_t)
+
+seed_u64_t : type = (slot: u64_ptr, value: std.numbers.u64) -> std.numbers.u64
+_ : type = std.types.always_comptime(seed_u64_t)
+seed_u64 : seed_u64_t = {
+	out : std.numbers.u64 = std.pointers.store(slot, value)
+	_ : _ = std.return(out)
+}
+
+// Comptime-initialized TLS slot (`.tdata`) and zero-initialized TLS slots (`.tbss`).
+tls_init_slot : u64_ptr = std.static.allocate_thread_local(std.numbers.u64)
+c_init_500 : std.numbers.u64 = 500
+_ : std.numbers.u64 = seed_u64(tls_init_slot, c_init_500)
+
+tls_zero_slot : u64_ptr = std.static.allocate_thread_local(std.numbers.u64)
+tls_pair_slot : pair_ptr = std.static.allocate_thread_local(pair_t)
+
+// Shared static slots (`.data` and `.bss`) visible across all threads.
+shared_init_slot : u64_ptr = std.static.allocate(std.numbers.u64)
+c_shared_1000 : std.numbers.u64 = 1000
+_ : std.numbers.u64 = seed_u64(shared_init_slot, c_shared_1000)
+shared_sum_slot : u64_ptr = std.static.allocate(std.numbers.u64)
+
+worker : std.os.threads.entry_t = {
+	c0 : std.numbers.u64 = 0
+	c1 : std.numbers.u64 = 1
+	c500 : std.numbers.u64 = 500
+	c1000 : std.numbers.u64 = 1000
+	c10000 : std.numbers.u64 = 10000
+	zero : std.numbers.u64 = std.comptime_to_runtime(c0)
+	one : std.numbers.u64 = std.comptime_to_runtime(c1)
+	five_hundred : std.numbers.u64 = std.comptime_to_runtime(c500)
+	thousand : std.numbers.u64 = std.comptime_to_runtime(c1000)
+	ten_thousand : std.numbers.u64 = std.comptime_to_runtime(c10000)
+
+	tid : std.numbers.u64 = std.reinterpret_bits(argument)
+	ti_ptr : u64_ptr = std.comptime_to_runtime(tls_init_slot)
+	tz_ptr : u64_ptr = std.comptime_to_runtime(tls_zero_slot)
+	tp_ptr : pair_ptr = std.comptime_to_runtime(tls_pair_slot)
+	sum_ptr : u64_ptr = std.comptime_to_runtime(shared_sum_slot)
+
+	// Verify fresh thread received `.tdata` template (500) and zeroed `.tbss` (0).
+	init_seen : std.numbers.u64 = std.pointers.load(ti_ptr)
+	zero_seen : std.numbers.u64 = std.pointers.load(tz_ptr)
+	f_a : std.meta.entity = std.meta.entity_of(pair_t.a)
+	f_b : std.meta.entity = std.meta.entity_of(pair_t.b)
+	pa_seen : std.numbers.u64 = std.pointers.load_field(tp_ptr, f_a)
+	pb_seen : std.numbers.u64 = std.pointers.load_field(tp_ptr, f_b)
+	ok_init : std.u1 = std.integer.is_equal(init_seen, five_hundred)
+	ok_zero : std.u1 = std.integer.is_equal(zero_seen, zero)
+	ok_pa : std.u1 = std.integer.is_equal(pa_seen, zero)
+	ok_pb : std.u1 = std.integer.is_equal(pb_seen, zero)
+	ok_01 : std.u1 = std.logical_and(ok_init, ok_zero)
+	ok_23 : std.u1 = std.logical_and(ok_pa, ok_pb)
+	ok_fresh : std.u1 = std.logical_and(ok_01, ok_23)
+
+	// Mutate thread-private TLS slots without synchronization; must not alias other threads.
+	tag_val : std.numbers.u64 = std.integer.multiply(tid, thousand)
+	_ : std.numbers.u64 = std.pointers.store(ti_ptr, tag_val)
+	_ : std.numbers.u64 = std.pointers.store_field(tp_ptr, f_a, tid)
+
+	i_cell : u64_ptr = std.stack.allocate(std.numbers.u64)
+	_ : std.numbers.u64 = std.pointers.store(i_cell, zero)
+	more : block = {
+		cur : std.numbers.u64 = std.pointers.load(i_cell)
+		go : std.u1 = std.integer.is_less(cur, five_hundred)
+		_ : _ = std.block_result(go)
+	}
+	step : block = {
+		cur_z : std.numbers.u64 = std.pointers.load(tz_ptr)
+		nxt_z : std.numbers.u64 = std.integer.add(cur_z, tid)
+		_ : std.numbers.u64 = std.pointers.store(tz_ptr, nxt_z)
+		cur_b : std.numbers.u64 = std.pointers.load_field(tp_ptr, f_b)
+		nxt_b : std.numbers.u64 = std.integer.add(cur_b, one)
+		_ : std.numbers.u64 = std.pointers.store_field(tp_ptr, f_b, nxt_b)
+		cur_i : std.numbers.u64 = std.pointers.load(i_cell)
+		nxt_i : std.numbers.u64 = std.integer.add(cur_i, one)
+		_ : std.numbers.u64 = std.pointers.store(i_cell, nxt_i)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(more, step)
+
+	final_ti : std.numbers.u64 = std.pointers.load(ti_ptr)
+	final_tz : std.numbers.u64 = std.pointers.load(tz_ptr)
+	final_pa : std.numbers.u64 = std.pointers.load_field(tp_ptr, f_a)
+	final_pb : std.numbers.u64 = std.pointers.load_field(tp_ptr, f_b)
+	ok_ti : std.u1 = std.integer.is_equal(final_ti, tag_val)
+	ok_pa2 : std.u1 = std.integer.is_equal(final_pa, tid)
+	ok_post : std.u1 = std.logical_and(ok_ti, ok_pa2)
+	ok_all : std.u1 = std.logical_and(ok_fresh, ok_post)
+	bonus_y : block = { _ : _ = std.block_result(ten_thousand) ; }
+	bonus_n : block = { _ : _ = std.block_result(zero) ; }
+	bonus : std.numbers.u64 = std.if(ok_all, bonus_y, bonus_n)
+	part1 : std.numbers.u64 = std.integer.add(bonus, final_tz)
+	contrib : std.numbers.u64 = std.integer.add(part1, final_pb)
+	_ : std.numbers.u64 = std.atomics.fetch_add(sum_ptr, contrib, std.atomics.sequentially_consistent)
+	_ : _ = std.return(std.nothing)
+}
+
+run_tls_t : type = () -> std.u1
+_ : type = std.types.never_comptime(run_tls_t)
+run_tls : run_tls_t = {
+	c0 : std.numbers.u64 = 0
+	c1 : std.numbers.u64 = 1
+	c2 : std.numbers.u64 = 2
+	c3 : std.numbers.u64 = 3
+	c4 : std.numbers.u64 = 4
+	c11 : std.numbers.u64 = 11
+	c22 : std.numbers.u64 = 22
+	c500 : std.numbers.u64 = 500
+	c777 : std.numbers.u64 = 777
+	c888 : std.numbers.u64 = 888
+	c1000 : std.numbers.u64 = 1000
+	c47000 : std.numbers.u64 = 47000
+	zero : std.numbers.u64 = std.comptime_to_runtime(c0)
+	v1 : std.numbers.u64 = std.comptime_to_runtime(c1)
+	v2 : std.numbers.u64 = std.comptime_to_runtime(c2)
+	v3 : std.numbers.u64 = std.comptime_to_runtime(c3)
+	v4 : std.numbers.u64 = std.comptime_to_runtime(c4)
+	v11 : std.numbers.u64 = std.comptime_to_runtime(c11)
+	v22 : std.numbers.u64 = std.comptime_to_runtime(c22)
+	five_hundred : std.numbers.u64 = std.comptime_to_runtime(c500)
+	v777 : std.numbers.u64 = std.comptime_to_runtime(c777)
+	v888 : std.numbers.u64 = std.comptime_to_runtime(c888)
+	thousand : std.numbers.u64 = std.comptime_to_runtime(c1000)
+	expected_sum : std.numbers.u64 = std.comptime_to_runtime(c47000)
+
+	ti_ptr : u64_ptr = std.comptime_to_runtime(tls_init_slot)
+	tz_ptr : u64_ptr = std.comptime_to_runtime(tls_zero_slot)
+	tp_ptr : pair_ptr = std.comptime_to_runtime(tls_pair_slot)
+	si_ptr : u64_ptr = std.comptime_to_runtime(shared_init_slot)
+	sum_ptr : u64_ptr = std.comptime_to_runtime(shared_sum_slot)
+
+	// Main thread checks initial TLS/static values and writes its own private TLS values.
+	m_init : std.numbers.u64 = std.pointers.load(ti_ptr)
+	m_zero : std.numbers.u64 = std.pointers.load(tz_ptr)
+	m_shared : std.numbers.u64 = std.pointers.load(si_ptr)
+	ok_m0 : std.u1 = std.integer.is_equal(m_init, five_hundred)
+	ok_m1 : std.u1 = std.integer.is_equal(m_zero, zero)
+	ok_m2 : std.u1 = std.integer.is_equal(m_shared, thousand)
+
+	f_a : std.meta.entity = std.meta.entity_of(pair_t.a)
+	f_b : std.meta.entity = std.meta.entity_of(pair_t.b)
+	_ : std.numbers.u64 = std.pointers.store(ti_ptr, v777)
+	_ : std.numbers.u64 = std.pointers.store(tz_ptr, v888)
+	_ : std.numbers.u64 = std.pointers.store_field(tp_ptr, f_a, v11)
+	_ : std.numbers.u64 = std.pointers.store_field(tp_ptr, f_b, v22)
+
+	// Spawn 4 OS threads passing tid 1..4 in the opaque argument pointer.
+	wfn_ct : std.os.threads.entry_pointer = std.functions.address(worker)
+	wfn : std.os.threads.entry_pointer = std.comptime_to_runtime(wfn_ct)
+	a1 : std.byte_pointer = std.reinterpret_bits(v1)
+	a2 : std.byte_pointer = std.reinterpret_bits(v2)
+	a3 : std.byte_pointer = std.reinterpret_bits(v3)
+	a4 : std.byte_pointer = std.reinterpret_bits(v4)
+	t1 : std.os.handle = std.os.threads.create(wfn, a1)
+	t2 : std.os.handle = std.os.threads.create(wfn, a2)
+	t3 : std.os.handle = std.os.threads.create(wfn, a3)
+	t4 : std.os.handle = std.os.threads.create(wfn, a4)
+	_ : std.os.result = std.os.threads.join(t1)
+	_ : std.os.result = std.os.threads.join(t2)
+	_ : std.os.result = std.os.threads.join(t3)
+	_ : std.os.result = std.os.threads.join(t4)
+
+	// Main thread's TLS slots must remain untouched after all workers finish.
+	after_ti : std.numbers.u64 = std.pointers.load(ti_ptr)
+	after_tz : std.numbers.u64 = std.pointers.load(tz_ptr)
+	after_pa : std.numbers.u64 = std.pointers.load_field(tp_ptr, f_a)
+	after_pb : std.numbers.u64 = std.pointers.load_field(tp_ptr, f_b)
+	got_sum : std.numbers.u64 = std.atomics.load(sum_ptr, std.atomics.sequentially_consistent)
+
+	ok_a0 : std.u1 = std.integer.is_equal(after_ti, v777)
+	ok_a1 : std.u1 = std.integer.is_equal(after_tz, v888)
+	ok_a2 : std.u1 = std.integer.is_equal(after_pa, v11)
+	ok_a3 : std.u1 = std.integer.is_equal(after_pb, v22)
+	ok_sum : std.u1 = std.integer.is_equal(got_sum, expected_sum)
+
+	p0 : std.u1 = std.logical_and(ok_m0, ok_m1)
+	p1 : std.u1 = std.logical_and(p0, ok_m2)
+	p2 : std.u1 = std.logical_and(ok_a0, ok_a1)
+	p3 : std.u1 = std.logical_and(ok_a2, ok_a3)
+	p4 : std.u1 = std.logical_and(p2, p3)
+	p5 : std.u1 = std.logical_and(p1, p4)
+	all_ok : std.u1 = std.logical_and(p5, ok_sum)
+	_ : _ = std.return(all_ok)
+}
+
+ok : std.u1 = run_tls()
+msg_ok_lit : std.byte_pointer = "tls ok\n"
+msg_ok : std.byte_pointer = std.static.allocate_read_only(msg_ok_lit)
+msg_bad_lit : std.byte_pointer = "tls FAIL\n"
+msg_bad : std.byte_pointer = std.static.allocate_read_only(msg_bad_lit)
+stdout : std.pointer_difference = std.os.files.standard_output()
+pass_blk : block = {
+	s : std.byte_pointer = std.comptime_to_runtime(msg_ok)
+	n : std.pointer_sized = 7
+	n_rt : std.pointer_sized = std.comptime_to_runtime(n)
+	_ : std.pointer_difference = std.os.files.write(stdout, s, n_rt)
+	c0 : std.u8 = 0
+	z : std.u8 = std.comptime_to_runtime(c0)
+	_ : _ = std.block_result(z)
+}
+fail_blk : block = {
+	s : std.byte_pointer = std.comptime_to_runtime(msg_bad)
+	n : std.pointer_sized = 9
+	n_rt : std.pointer_sized = std.comptime_to_runtime(n)
+	_ : std.pointer_difference = std.os.files.write(stdout, s, n_rt)
+	c1 : std.u8 = 1
+	e : std.u8 = std.comptime_to_runtime(c1)
+	_ : _ = std.block_result(e)
+}
+exit_code : std.u8 = std.if(ok, pass_blk, fail_blk)
+_ : void = std.os.process.exit(exit_code)

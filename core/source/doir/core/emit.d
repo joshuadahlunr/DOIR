@@ -1104,9 +1104,15 @@ private doir.core.lowering.Lowered tryEmitComptimeToRuntimeConstant(ref ActiveFu
 	}
 	if (constant.kind == doir.core.components.semantics.ComptimeKind.staticPointer) {
 		handled = true;
-		immutable staticHook = findTargetHook(evaluation, active.key.target, "load_static_address");
-		if (staticHook == ecrs.registry.invalidEntity)
+		const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*evaluation.store, constant.entity);
+		immutable bool isTls = slot !is null && slot.role == doir.core.components.types.StaticRole.threadLocal;
+		immutable hookName = isTls ? "load_thread_local_address" : "load_static_address";
+		immutable staticHook = findTargetHook(evaluation, active.key.target, hookName);
+		if (staticHook == ecrs.registry.invalidEntity) {
+			if (isTls)
+				return failEmit(evaluation, statement, "MEM-TLS: target backend has no `compiler_impl.load_thread_local_address`", "implement `compiler_impl.load_thread_local_address` in the target architecture");
 			return emitComptimeIntToRuntime(active, evaluation, statement, constant.bits);
+		}
 		prepareStatementDestination(active, evaluation, statement);
 		immutable outReg = assignReturnReg(active);
 		doir.core.components.semantics.Comptime[2] hookArgs = [
@@ -1761,6 +1767,22 @@ private doir.core.host.HookResult materializeConstantInScratch(ref ActiveFunctio
 		bits = constant.entity;
 	} else if (constant.kind == doir.core.components.semantics.ComptimeKind.coreAttribute) {
 		bits = cast(ulong) constant.entity | ((constant.bits & 0xFFFF_FFFFUL) << 32);
+	} else if (constant.kind == doir.core.components.semantics.ComptimeKind.staticPointer && active.standalone is null) {
+		const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*evaluation.store, constant.entity);
+		immutable bool isTls = slot !is null && slot.role == doir.core.components.types.StaticRole.threadLocal;
+		immutable hookName = isTls ? "load_thread_local_address" : "load_static_address";
+		immutable staticHook = findTargetHook(evaluation, active.key.target, hookName);
+		if (staticHook != ecrs.registry.invalidEntity) {
+			immutable scratch = takeScratchClamped(active, doir.core.regalloc.RegisterClass.general);
+			doir.core.components.semantics.Comptime[2] hookArgs = [
+				doir.core.components.semantics.Comptime([constant.entity], 0, doir.core.components.semantics.ComptimeKind.entity),
+				doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], scratch, doir.core.components.semantics.ComptimeKind.integer),
+			];
+			immutable ran = runHook(active, evaluation, call, staticHook, hookArgs[], ecrs.registry.invalidEntity);
+			if (ran != doir.core.lowering.Lowered.done) return doir.core.host.HookResult.failed;
+			result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], scratch, doir.core.components.semantics.ComptimeKind.integer);
+			return doir.core.host.HookResult.done;
+		}
 	} else if (constant.kind == doir.core.components.semantics.ComptimeKind.staticPointer
 		|| constant.kind == doir.core.components.semantics.ComptimeKind.bytes) {
 		if (active.standalone is null || active.standalone.registerComptimeConstant is null

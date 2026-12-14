@@ -66,6 +66,9 @@ export compiler_impl : namespace = {
 	_ : type = compiler.never_comptime(load_static_address_t)
 	load_static_address : load_static_address_t
 
+	// Loads the calling thread's runtime address of thread-local target entity `target` into `out` (`MEM-TLS`).
+	load_thread_local_address : load_static_address_t
+
 	// Size in bytes of one indirect import stub emitted by `emit_import_stub` (`O-Format`).
 	import_stub_size : compiler.pointer_sized = 0
 	// Emits an indirect jump stub into `section` transferring control from `stub_address` through pointer slot `slot_address` (`O-Format`).
@@ -185,5 +188,5 @@ export std : namespace = {
 //   vector.shift_left, shift_right, is_equal, is_less, add_would_overflow, subtract_would_overflow, multiply_would_overflow, shift_left_would_overflow
 //   vector.convert_lanes, promote_lanes, pack_lanes
 
-// Planned Phase 15.5b hardware hooks (`MEM-Volatile`, `MEM-Atomic`, `MEM-TLS`):
-//   pointers.load_volatile, pointers.store_volatile, atomics.*, compiler_impl.load_thread_local_address
+// Optional hardware volatile and atomic hooks (`MEM-Volatile`, `MEM-Atomic`):
+//   pointers.load_volatile, pointers.store_volatile, atomics.*

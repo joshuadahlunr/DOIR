@@ -1,0 +1,76 @@
+// Mizu end-to-end test for `MEM-Static` and `MEM-TLS` (shared static segment + per-thread TLS isolation).
+// expect: u64 = 1033,
+
+u64_ptr : type = std.types.pointer(std.numbers.u64)
+
+c_ro_400 : std.numbers.u64 = 400
+ro_slot : u64_ptr = std.static.allocate_read_only(c_ro_400)
+shared_slot : u64_ptr = std.static.allocate(std.numbers.u64)
+
+seed_u64_t : type = (slot: u64_ptr, value: std.numbers.u64) -> std.numbers.u64
+_ : type = std.types.always_comptime(seed_u64_t)
+seed_u64 : seed_u64_t = {
+	out : std.numbers.u64 = std.pointers.store(slot, value)
+	_ : _ = std.return(out)
+}
+
+tls_init_slot : u64_ptr = std.static.allocate_thread_local(std.numbers.u64)
+c_tls_300 : std.numbers.u64 = 300
+_ : std.numbers.u64 = seed_u64(tls_init_slot, c_tls_300)
+tls_zero_slot : u64_ptr = std.static.allocate_thread_local(std.numbers.u64)
+
+run_tls_t : type = () -> std.numbers.u64
+_ : type = std.types.never_comptime(run_tls_t)
+run_tls : run_tls_t = {
+	c0 : std.numbers.u64 = 0
+	c111 : std.numbers.u64 = 111
+	c222 : std.numbers.u64 = 222
+	c888 : std.numbers.u64 = 888
+	c999 : std.numbers.u64 = 999
+	zero : std.numbers.u64 = std.comptime_to_runtime(c0)
+	v111 : std.numbers.u64 = std.comptime_to_runtime(c111)
+	v222 : std.numbers.u64 = std.comptime_to_runtime(c222)
+	v888 : std.numbers.u64 = std.comptime_to_runtime(c888)
+	v999 : std.numbers.u64 = std.comptime_to_runtime(c999)
+
+	ro_p : u64_ptr = std.comptime_to_runtime(ro_slot)
+	sh_p : u64_ptr = std.comptime_to_runtime(shared_slot)
+	ti_p : u64_ptr = std.comptime_to_runtime(tls_init_slot)
+	tz_p : u64_ptr = std.comptime_to_runtime(tls_zero_slot)
+
+	// Main thread overwrites its own TLS slots before forking child.
+	_ : std.numbers.u64 = std.pointers.store(ti_p, v111)
+	_ : std.numbers.u64 = std.pointers.store(tz_p, v222)
+
+	// Keep `child_lbl` in the explicit CFG so register allocation preserves live values across fork.
+	never : std.u1 = std.integer.is_not_equal(zero, zero)
+	_ : std.byte_pointer = std.jump_to_if(never, child_lbl)
+	child_handle : std.pointer_sized = mizu.fork_to_label(child_lbl)
+	_ : std.byte_pointer = std.jump_to(parent_lbl)
+
+	child_lbl : std.label = std.place_label()
+	c_ti_p : u64_ptr = std.comptime_to_runtime(tls_init_slot)
+	c_tz_p : u64_ptr = std.comptime_to_runtime(tls_zero_slot)
+	c_ti : std.numbers.u64 = std.pointers.load(c_ti_p)
+	c_tz : std.numbers.u64 = std.pointers.load(c_tz_p)
+	c_ro : std.numbers.u64 = std.pointers.load(ro_p)
+	_ : std.numbers.u64 = std.pointers.store(c_ti_p, v999)
+	_ : std.numbers.u64 = std.pointers.store(c_tz_p, v888)
+	c_s1 : std.numbers.u64 = std.integer.add(c_ti, c_tz)
+	c_sum : std.numbers.u64 = std.integer.add(c_s1, c_ro)
+	_ : std.numbers.u64 = std.atomics.store(sh_p, c_sum, std.atomics.sequentially_consistent)
+	_ : void = std.halt()
+
+	parent_lbl : std.label = std.place_label()
+	_ : void = mizu.join_thread(child_handle)
+	m_ti : std.numbers.u64 = std.pointers.load(ti_p)
+	m_tz : std.numbers.u64 = std.pointers.load(tz_p)
+	got_sh : std.numbers.u64 = std.atomics.load(sh_p, std.atomics.sequentially_consistent)
+	m_s1 : std.numbers.u64 = std.integer.add(m_ti, m_tz)
+	total : std.numbers.u64 = std.integer.add(m_s1, got_sh)
+	_ : _ = std.return(total)
+}
+
+ans : std.numbers.u64 = run_tls()
+_ : void = mizu.debug_print(ans)
+_ : void = std.halt()

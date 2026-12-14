@@ -76,7 +76,7 @@ RunResult runPortableBytes(const(ubyte)[] bytes, ulong deadlineNs = 0) @trusted 
 	}
 	auto loaded = decodedOpt.get;
 	decodedOpt.nullify();
-	scope(exit) fp.dynarray.free(loaded.program);
+	scope(exit) mizu.portable_format.free(loaded);
 	auto program = fp.dynarray.slice(loaded.program);
 	if (program.length == 0) {
 		outcome.errorMessage = "Mizu binary contains no instructions";

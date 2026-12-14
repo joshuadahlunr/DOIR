@@ -2080,6 +2080,9 @@ std : namespace = {
 		allocate_read_only_t : type = (T: deduced type, value: T) -> _
 		_ : type = types.always_comptime(allocate_read_only_t)
 		export allocate_read_only : allocate_read_only_t
+
+		// Allocates per-thread storage in `object.thread_local_data` / `object.thread_local_zero` (`MEM-TLS`); each OS or Mizu thread receives an independent copy of `T`.
+		export allocate_thread_local : allocate_t
 	}
 
 	// Lock-free atomic memory operations parameterized by C11 memory orderings (`MEM-Atomic`).
