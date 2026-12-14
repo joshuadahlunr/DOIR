@@ -572,9 +572,13 @@ private ecrs.registry.EntityId findTypeForAttributeId(ref const doir.core.evalua
 private bool hasCoreAstAttribute(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ulong coreId, doir.core.positions.Position at) {
 	auto store = evaluation.store;
 	alias Core = doir.core.components.types.CoreAttributeId;
-	if (coreId == Core.location)
-		return ecrs.context.hasComponent!(doir.core.components.source.SourceSpan)(*store, target)
-			|| ecrs.context.hasComponent!(doir.core.components.types.SourceLocationValue)(*store, target);
+	if (coreId == Core.location) {
+		if (ecrs.context.hasComponent!(doir.core.components.types.SourceLocationValue)(*store, target)
+			|| ecrs.context.hasComponent!(doir.core.components.source.SourceAnnotation)(*store, target))
+			return true;
+		const range = doir.core.locations.rootRange(*store, target);
+		return !range.isNull && doir.core.evaluation.fileOf(evaluation, range.get.root) !is null;
+	}
 	if (coreId == Core.flags)
 		return doir.core.types.flagsAt(evaluation, target, at) != 0
 			|| ecrs.context.hasComponent!(doir.core.components.ast.Flags)(*store, target)
@@ -928,33 +932,15 @@ private doir.core.host.HookResult projectCoreAstField(ref doir.core.evaluation.E
 }
 
 private doir.core.host.HookResult projectLocationField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
-	if (const locVal = ecrs.context.findComponent!(doir.core.components.types.SourceLocationValue)(*evaluation.store, target)) {
-		if (fieldName == "file") {
-			outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], locVal.file.value, doir.core.components.semantics.ComptimeKind.bytes);
-			return doir.core.host.HookResult.done;
-		}
-		if (fieldName == "byte_start" || fieldName == "start_byte") {
-			outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], locVal.startByte, doir.core.components.semantics.ComptimeKind.integer);
-			return doir.core.host.HookResult.done;
-		}
-		if (fieldName == "byte_end" || fieldName == "end_byte") {
-			outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], locVal.endByte, doir.core.components.semantics.ComptimeKind.integer);
-			return doir.core.host.HookResult.done;
-		}
-	}
+	if (const locVal = ecrs.context.findComponent!(doir.core.components.types.SourceLocationValue)(*evaluation.store, target))
+		return projectStoredLocationField(*locVal, fieldName, outValue);
+	if (const annotated = ecrs.context.findComponent!(doir.core.components.source.SourceAnnotation)(*evaluation.store, target))
+		return projectAnnotatedLocationField(evaluation, *annotated, fieldName, outValue);
 	const range = doir.core.locations.rootRange(*evaluation.store, target);
 	if (range.isNull) return doir.core.host.HookResult.pending;
 	const file = doir.core.evaluation.fileOf(evaluation, range.get.root);
 	if (file is null) return doir.core.host.HookResult.pending;
-	if (fieldName == "file") {
-		immutable fileId = doir.core.strings.intern(*evaluation.strings, fp.string.slice(file.path));
-		if (fileId == doir.core.strings.refused) {
-			evaluation.refused = true;
-			return doir.core.host.HookResult.failed;
-		}
-		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], fileId.value, doir.core.components.semantics.ComptimeKind.bytes);
-		return doir.core.host.HookResult.done;
-	}
+	if (fieldName == "file") return projectInternedBytes(evaluation, fp.string.slice(file.path), outValue);
 	if (fieldName == "byte_start" || fieldName == "start_byte") {
 		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], range.get.start, doir.core.components.semantics.ComptimeKind.integer);
 		return doir.core.host.HookResult.done;
@@ -963,7 +949,57 @@ private doir.core.host.HookResult projectLocationField(ref doir.core.evaluation.
 		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], range.get.end, doir.core.components.semantics.ComptimeKind.integer);
 		return doir.core.host.HookResult.done;
 	}
+	if (fieldName == "start_line" || fieldName == "start_column") {
+		const text = fp.string.slice(file.text);
+		ulong line = 1;
+		ulong col = 1;
+		if (range.get.end <= text.length) {
+			const resolved = diagnose.resolve(diagnose.Location(diagnose.ByteRange(fp.string.slice(file.path), range.get.start, range.get.end)), text);
+			line = resolved.lineColumn.start.line;
+			col = resolved.lineColumn.start.column;
+		}
+		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], fieldName == "start_line" ? line : col, doir.core.components.semantics.ComptimeKind.integer);
+		return doir.core.host.HookResult.done;
+	}
 	return doir.core.host.HookResult.pending;
+}
+
+private doir.core.host.HookResult projectStoredLocationField(ref const doir.core.components.types.SourceLocationValue locVal, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+	if (fieldName == "file") {
+		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], locVal.file.value, doir.core.components.semantics.ComptimeKind.bytes);
+		return doir.core.host.HookResult.done;
+	}
+	ulong number = 0;
+	if (fieldName == "byte_start" || fieldName == "start_byte") number = locVal.startByte;
+	else if (fieldName == "byte_end" || fieldName == "end_byte") number = locVal.endByte;
+	else if (fieldName == "start_line") number = locVal.startLine;
+	else if (fieldName == "start_column") number = locVal.startColumn;
+	else return doir.core.host.HookResult.pending;
+	outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], number, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
+}
+
+private doir.core.host.HookResult projectAnnotatedLocationField(ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.components.source.SourceAnnotation annotated, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+	const lc = annotated.location;
+	if (fieldName == "file") return projectInternedBytes(evaluation, lc.file, outValue);
+	ulong number = 0;
+	if (fieldName == "start_line") number = lc.start.line;
+	else if (fieldName == "start_column") number = lc.start.column;
+	else if (fieldName != "byte_start" && fieldName != "start_byte" && fieldName != "byte_end" && fieldName != "end_byte")
+		return doir.core.host.HookResult.pending;
+	outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], number, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
+}
+
+private doir.core.host.HookResult projectInternedBytes(ref doir.core.evaluation.Evaluation evaluation, const(char)[] text, ref doir.core.components.semantics.Comptime outValue) {
+	if (evaluation.strings is null) return doir.core.host.HookResult.pending;
+	immutable id = doir.core.strings.intern(*evaluation.strings, text);
+	if (id == doir.core.strings.refused) {
+		evaluation.refused = true;
+		return doir.core.host.HookResult.failed;
+	}
+	outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], id.value, doir.core.components.semantics.ComptimeKind.bytes);
+	return doir.core.host.HookResult.done;
 }
 
 // Whether `typeEntity`'s size or alignment depends on the target's pointer width (`M-Portable`).

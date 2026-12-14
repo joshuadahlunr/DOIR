@@ -211,6 +211,8 @@ compiler : namespace = {
 				file : byte_pointer
 				byte_start : pointer_sized
 				byte_end : pointer_sized
+				start_line : pointer_sized
+				start_column : pointer_sized
 			}
 			location_entity : entity = entity_of(location)
 			_ : entity = set_attribute_id(location_entity, id_location)

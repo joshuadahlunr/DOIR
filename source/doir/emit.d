@@ -864,9 +864,33 @@ private doir.passes.PassOutcome passAssignRegisters(ref doir.passes.PassContext 
 			return doir.passes.PassOutcome.failed;
 		}
 		if (!allocated.ok) return doir.passes.PassOutcome.failed;
+		if (!mirrorSourcePhysicalRegs(*context.evaluation, allocated.allocation, context.targetIndex))
+			return doir.passes.PassOutcome.failed;
 	}
 	pipeline.registersAssigned = true;
 	return doir.passes.PassOutcome.done;
+}
+
+private bool mirrorSourcePhysicalRegs(ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.regalloc.AllocationResult allocation, size_t targetIndex) {
+	uint calleeSavedCount = 0;
+	foreach (reg; 0 .. doir.core.regalloc.maxPhysicalRegs) {
+		if ((allocation.usedCalleeSavedMask[reg / 64] & (1UL << (reg % 64))) != 0)
+			++calleeSavedCount;
+	}
+	immutable int frameBase = cast(int) (calleeSavedCount * 8 + allocation.stackFrameBytes);
+	auto store = evaluation.store;
+	foreach (ref item; fp.dynarray.slice(allocation.assignments)) {
+		const prov = ecrs.context.findComponent!(doir.core.components.lowering.LoweredFrom)(*store, item.entity);
+		if (prov is null || prov.source == ecrs.registry.invalidEntity || prov.source == item.entity) continue;
+		doir.core.components.lowering.PhysicalReg mirrored = item.physicalReg;
+		if (mirrored.kind == doir.core.components.lowering.PhysicalReg.Kind.spill)
+			mirrored.value = cast(uint) (cast(int) mirrored.value - frameBase);
+		if (!doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, prov.source, targetIndex, mirrored)) {
+			evaluation.refused = true;
+			return false;
+		}
+	}
+	return true;
 }
 
 private doir.passes.PassOutcome passMaterializeImmediates(ref doir.passes.PassContext context, ref bool) @trusted {
@@ -929,7 +953,8 @@ private doir.passes.PassOutcome passPlaceSections(ref doir.passes.PassContext co
 	}
 	if (placed.outcome != doir.core.lowering.Lowered.done)
 		return toPassOutcome(mapCoreOutcome(*context.evaluation, placed.outcome, placed.pendingAt, placed.pendingReason));
-	if (!doir.core.emission.syncPlacedSections(*pipeline.emission, placed.placed)) {
+	if (!doir.core.emission.syncPlacedSections(*pipeline.emission, placed.placed)
+		|| !doir.core.emission.stampCodeSpans(*context.evaluation, placed.placed, context.targetIndex)) {
 		context.evaluation.refused = true;
 		return doir.passes.PassOutcome.failed;
 	}
@@ -1270,8 +1295,31 @@ private doir.core.lowering.Lowered collectReachable(ref doir.query.QueryEngine e
 		}
 		if (!enqueueFunctionAddresses(evaluation, lowered.lowered.root, current.target, current.targetIndex, worklist))
 			return refuseEmit(evaluation);
+		if (!enqueueExceptionPersonality(evaluation, current.routine, current.target, current.targetIndex, worklist, imports))
+			return refuseEmit(evaluation);
 	}
 	return doir.core.lowering.Lowered.done;
+}
+
+private bool enqueueExceptionPersonality(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId routine, ecrs.registry.EntityId target, size_t targetIndex, ref fp.dynarray.DynamicArray!FunctionKey worklist, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) imports) {
+	if (routine == ecrs.registry.invalidEntity) return true;
+	auto store = evaluation.store;
+	const personality = ecrs.context.findComponent!(doir.core.components.types.ExceptionPersonality)(*store, routine);
+	if (personality is null || personality.personalityFunction == ecrs.registry.invalidEntity) return true;
+	immutable targetFn = doir.core.types.through(*store, personality.personalityFunction);
+	if (ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*store, targetFn)) {
+		foreach (existing; fp.dynarray.slice(imports))
+			if (existing == targetFn) return true;
+		return fp.dynarray.pushBack(imports, targetFn);
+	}
+	if (!doir.core.evaluation.hasBody(*store, targetFn)) return true;
+	FunctionKey key;
+	key.routine = targetFn;
+	key.target = target;
+	key.targetIndex = targetIndex;
+	foreach (ref existing; fp.dynarray.slice(worklist))
+		if (doir.core.emit.functionKeysEqual(existing, key)) return true;
+	return fp.dynarray.pushBack(worklist, key);
 }
 
 private bool enqueueFunctionAddresses(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId loweredRoot, ecrs.registry.EntityId target, size_t targetIndex, ref fp.dynarray.DynamicArray!FunctionKey worklist) {

@@ -1560,7 +1560,7 @@ private bool registerNativeComptimeConstant(void* rawRuntime, ref const doir.cor
 	if (runtime is null) return false;
 	if (constant.kind == doir.core.components.semantics.ComptimeKind.bytes) {
 		if (runtime.comptime.comptimeMode) {
-			address = constant.bits;
+			address = doir.core.components.semantics.comptimeBytesTag | (constant.bits & 0xFFFF_FFFFUL);
 			return true;
 		}
 		if (evaluation.strings is null) return false;

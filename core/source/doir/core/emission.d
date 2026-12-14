@@ -15,6 +15,7 @@ module doir.core.emission;
 
 static import diagnose;
 static import doir.core.components.ast;
+static import doir.core.components.lowering;
 static import doir.core.components.semantics;
 static import doir.core.components.types;
 static import doir.core.diagnostics;
@@ -74,6 +75,14 @@ struct Relocation {
 	long addend; /// Signed byte addend added to the target address.
 }
 
+/// Emitted byte range recorded for one entity inside a `Contribution` or `PlacedObject` (`AT-Core` ID 17).
+struct SpanEntry {
+	mixin ecrs.relation.Relates!"entity";
+	size_t section; /// Index of the section in `Emission.sections`.
+	ulong startOffset; /// Inclusive byte offset inside the contribution (or placed section).
+	ulong endOffset; /// Exclusive byte offset inside the contribution (or placed section).
+}
+
 /// Isolated bytes written by one function or contribution to a single section (`O-Fixup`).
 struct SectionContribution {
 	mixin ecrs.relation.Relates!"lastWrite";
@@ -85,12 +94,13 @@ struct SectionContribution {
 	bool partialReported; /// Whether an `O-Fixup` diagnostic was already reported for `partial`.
 }
 
-/// Everything one query-owned emission unit wrote: isolated per-section byte buffers and relocations (`O-Fixup`, `O-Reloc`).
+/// Everything one query-owned emission unit wrote: isolated per-section byte buffers, relocations, and entity spans (`O-Fixup`, `O-Reloc`, `AT-Core`).
 struct Contribution {
 	fp.dynarray.DynamicArray!SectionContribution sections; /// Per-section buffers written by this contribution; owned.
 	fp.dynarray.DynamicArray!Relocation relocations; /// Relocations emitted against this contribution; owned.
+	fp.dynarray.DynamicArray!SpanEntry spans; /// Per-entity emitted byte spans within this contribution; owned.
 
-	/// Remaps every entity id held inside `sections` and `relocations` (`E-Remap`).
+	/// Remaps every entity id held inside `sections`, `relocations`, and `spans` (`E-Remap`).
 	///
 	/// Params:
 	///   self = Contribution to remap in place.
@@ -107,9 +117,10 @@ struct Contribution {
 	static void remapEntities(ref Contribution self, const(ecrs.registry.EntityId)[] remap) @nogc nothrow {
 		foreach (ref part; fp.dynarray.slice(self.sections)) SectionContribution.remapEntities(part, remap);
 		foreach (ref reloc; fp.dynarray.slice(self.relocations)) Relocation.remapEntities(reloc, remap);
+		foreach (ref span; fp.dynarray.slice(self.spans)) SpanEntry.remapEntities(span, remap);
 	}
 
-	/// Hashes section bytes and relocations for `fp.lifecycle.contentHash`.
+	/// Hashes section bytes, relocations, and spans for `fp.lifecycle.contentHash`.
 	///
 	/// Params:
 	///   self = Contribution to hash.
@@ -133,6 +144,12 @@ struct Contribution {
 			hash = fp.algorithms.combine(hash, reloc.target);
 			hash = fp.algorithms.combine(hash, cast(ulong) reloc.kind);
 			hash = fp.algorithms.combine(hash, cast(ulong) reloc.addend);
+		}
+		foreach (ref span; fp.dynarray.slice(self.spans)) {
+			hash = fp.algorithms.combine(hash, span.entity);
+			hash = fp.algorithms.combine(hash, span.section);
+			hash = fp.algorithms.combine(hash, span.startOffset);
+			hash = fp.algorithms.combine(hash, span.endOffset);
 		}
 		return cast(size_t) hash;
 	}
@@ -220,15 +237,16 @@ struct PlacedContribution {
 	const(Contribution)* contribution = null; /// Borrowed isolated contribution emitted for `symbol`.
 }
 
-/// Complete placed object for one target (`roadmap.md` Phase 9): placed sections, symbols, and remaining unresolved import relocations.
+/// Complete placed object for one target (`roadmap.md` Phase 9): placed sections, symbols, remaining unresolved import relocations, and entity code spans.
 struct PlacedObject {
 	mixin ecrs.relation.Relates!"entry" EntryRel;
 	fp.dynarray.DynamicArray!PlacedSection sections; /// Placed sections in handle order; owned.
 	fp.dynarray.DynamicArray!PlacedSymbol symbols; /// Defined and imported symbols; owned.
 	fp.dynarray.DynamicArray!Relocation relocations; /// Unresolved relocations (imports) remaining for the format writer; owned.
+	fp.dynarray.DynamicArray!SpanEntry spans; /// Placed per-entity byte spans (`CodeSpan` ID 17); owned.
 	bool ok = false; /// True when placement and internal relocation resolution succeeded.
 
-	/// Remaps every entity id held inside `entry`, `symbols`, and `relocations` (`E-Remap`).
+	/// Remaps every entity id held inside `entry`, `symbols`, `relocations`, and `spans` (`E-Remap`).
 	///
 	/// Params:
 	///   self = Placed object to remap in place.
@@ -247,9 +265,10 @@ struct PlacedObject {
 		EntryRel.remapEntities(self, remap);
 		foreach (ref sym; fp.dynarray.slice(self.symbols)) PlacedSymbol.remapEntities(sym, remap);
 		foreach (ref reloc; fp.dynarray.slice(self.relocations)) Relocation.remapEntities(reloc, remap);
+		foreach (ref span; fp.dynarray.slice(self.spans)) SpanEntry.remapEntities(span, remap);
 	}
 
-	/// Hashes placed sections, symbols, and relocations for `fp.lifecycle.contentHash`.
+	/// Hashes placed sections, symbols, relocations, and spans for `fp.lifecycle.contentHash`.
 	///
 	/// Params:
 	///   self = Placed object to hash.
@@ -283,6 +302,12 @@ struct PlacedObject {
 			hash = fp.algorithms.combine(hash, reloc.section);
 			hash = fp.algorithms.combine(hash, reloc.offset);
 			hash = fp.algorithms.combine(hash, reloc.target);
+		}
+		foreach (ref span; fp.dynarray.slice(self.spans)) {
+			hash = fp.algorithms.combine(hash, span.entity);
+			hash = fp.algorithms.combine(hash, span.section);
+			hash = fp.algorithms.combine(hash, span.startOffset);
+			hash = fp.algorithms.combine(hash, span.endOffset);
 		}
 		return cast(size_t) hash;
 	}
@@ -593,6 +618,7 @@ void free(ref PlacedObject placed) {
 	fp.dynarray.free(placed.sections);
 	fp.dynarray.free(placed.symbols);
 	fp.dynarray.free(placed.relocations);
+	fp.dynarray.free(placed.spans);
 	placed = PlacedObject.init;
 }
 
@@ -653,6 +679,15 @@ bool placedEqual(ref const PlacedObject first, ref const PlacedObject second) {
 		if (leftRel[i].section != rightRel[i].section || leftRel[i].offset != rightRel[i].offset
 			|| leftRel[i].target != rightRel[i].target || leftRel[i].kind != rightRel[i].kind
 			|| leftRel[i].addend != rightRel[i].addend)
+			return false;
+	return spansEqual(fp.dynarray.slice(first.spans), fp.dynarray.slice(second.spans));
+}
+
+private bool spansEqual(const(SpanEntry)[] left, const(SpanEntry)[] right) {
+	if (left.length != right.length) return false;
+	foreach (i; 0 .. left.length)
+		if (left[i].entity != right[i].entity || left[i].section != right[i].section
+			|| left[i].startOffset != right[i].startOffset || left[i].endOffset != right[i].endOffset)
 			return false;
 	return true;
 }
@@ -737,7 +772,80 @@ bool syncPlacedSections(ref Emission emission, ref const PlacedObject placed) {
 	return true;
 }
 
-/// Frees every section buffer and relocation list owned by `contribution`, leaving it empty.
+/// Records or merges an emitted byte span `[startOffset, endOffset)` in `section` for `entity` inside `contribution` (`AT-Core` ID 17).
+///
+/// Params:
+///   contribution = Isolated contribution receiving the span.
+///   entity = Entity that emitted bytes in `[startOffset, endOffset)`.
+///   section = Target section handle.
+///   startOffset = Inclusive starting byte offset within the contribution.
+///   endOffset = Exclusive ending byte offset within the contribution.
+///
+/// Returns: False on allocation refusal.
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// static import fp.dynarray;
+/// Contribution contribution;
+/// scope(exit) free(contribution);
+/// assert(recordSpan(contribution, ecrs.registry.EntityId(3), 0, 4, 12));
+/// assert(recordSpan(contribution, ecrs.registry.EntityId(3), 0, 12, 20));
+/// assert(fp.dynarray.size(contribution.spans) == 1);
+/// assert(contribution.spans[0].startOffset == 4);
+/// assert(contribution.spans[0].endOffset == 20);
+/// ---
+bool recordSpan(ref Contribution contribution, ecrs.registry.EntityId entity, size_t section, ulong startOffset, ulong endOffset) {
+	if (entity == ecrs.registry.invalidEntity || endOffset <= startOffset) return true;
+	foreach (ref existing; fp.dynarray.slice(contribution.spans)) {
+		if (existing.entity != entity || existing.section != section) continue;
+		if (startOffset < existing.startOffset) existing.startOffset = startOffset;
+		if (endOffset > existing.endOffset) existing.endOffset = endOffset;
+		return true;
+	}
+	return fp.dynarray.pushBack(contribution.spans, SpanEntry([entity], section, startOffset, endOffset));
+}
+
+/// Stamps target-keyed `CodeSpan` components (pinned core attribute ID 17) onto every entity recorded in `placed.spans` (`AT-Core`).
+///
+/// Params:
+///   evaluation = Active evaluation owning the entity store.
+///   placed = Placed object whose adjusted entity spans to stamp.
+///   targetIndex = Per-target component index.
+///
+/// Returns: False on allocation refusal.
+/// Examples:
+/// ---
+/// static import doir.core.components.lowering;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import fp.dynarray;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable entity = ecrs.context.addEntity(store);
+/// PlacedObject placed;
+/// scope(exit) free(placed);
+/// assert(fp.dynarray.pushBack(placed.spans, SpanEntry([entity], 0, 8, 24)));
+/// assert(stampCodeSpans(evaluation, placed, 0));
+/// const stamped = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.CodeSpan)(store, entity, 0);
+/// assert(stamped !is null);
+/// assert(stamped.startOffset == 8);
+/// assert(stamped.endOffset == 24);
+/// ---
+bool stampCodeSpans(ref doir.core.evaluation.Evaluation evaluation, ref const PlacedObject placed, size_t targetIndex) {
+	auto store = evaluation.store;
+	foreach (ref span; fp.dynarray.slice(placed.spans)) {
+		if (span.entity == ecrs.registry.invalidEntity) continue;
+		if (!doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.CodeSpan)(*store, span.entity, targetIndex, doir.core.components.lowering.CodeSpan(span.section, span.startOffset, span.endOffset))) {
+			evaluation.refused = true;
+			return false;
+		}
+	}
+	return true;
+}
+
+/// Frees every section buffer, relocation list, and span list owned by `contribution`, leaving it empty.
 ///
 /// Params:
 ///   contribution = The contribution to free.
@@ -751,6 +859,7 @@ void free(ref Contribution contribution) {
 	foreach (ref part; fp.dynarray.slice(contribution.sections)) fp.dynarray.free(part.bytes);
 	fp.dynarray.free(contribution.sections);
 	fp.dynarray.free(contribution.relocations);
+	fp.dynarray.free(contribution.spans);
 	contribution = Contribution.init;
 }
 
@@ -785,7 +894,7 @@ bool contributionEqual(ref const Contribution first, ref const Contribution seco
 			|| leftRelocs[i].target != rightRelocs[i].target || leftRelocs[i].kind != rightRelocs[i].kind
 			|| leftRelocs[i].addend != rightRelocs[i].addend)
 			return false;
-	return true;
+	return spansEqual(fp.dynarray.slice(first.spans), fp.dynarray.slice(second.spans));
 }
 
 /// Appends every byte buffer and relocation in `contribution` onto `emission`'s sections, adjusting relocation offsets by each section's starting size.
@@ -1912,6 +2021,28 @@ private bool placeContributions(ref doir.core.evaluation.Evaluation evaluation, 
 					return false;
 				}
 			}
+			if (!appendContributionSpans(evaluation, *item.contribution, item.symbol, part.section, startOffset, partSize, output.spans))
+				return false;
+		}
+	}
+	return true;
+}
+
+private bool appendContributionSpans(ref doir.core.evaluation.Evaluation evaluation, ref const Contribution contribution, ecrs.registry.EntityId symbol, size_t section, ulong startOffset, ulong partSize, ref fp.dynarray.DynamicArray!SpanEntry output) {
+	bool sawSymbol = false;
+	foreach (ref span; fp.dynarray.slice(contribution.spans)) {
+		if (span.section != section) continue;
+		if (span.entity == symbol) sawSymbol = true;
+		SpanEntry adjusted = SpanEntry([span.entity], section, span.startOffset + startOffset, span.endOffset + startOffset);
+		if (!fp.dynarray.pushBack(output, adjusted)) {
+			evaluation.refused = true;
+			return false;
+		}
+	}
+	if (!sawSymbol && symbol != ecrs.registry.invalidEntity && partSize > 0) {
+		if (!fp.dynarray.pushBack(output, SpanEntry([symbol], section, startOffset, startOffset + partSize))) {
+			evaluation.refused = true;
+			return false;
 		}
 	}
 	return true;
@@ -2530,4 +2661,5 @@ version(unittest) {
 	assert(fp.string.slice(reported[0].hint).length != 0, "and a hint");
 	immutable ubyte[5] expected = ['h', 'i', 0, 0, 0];
 	assert(contents(fixture.emission.sections[2]) == expected[], "the file holds the bytes, then the zeros");
+	static assert(ecrs.registry.hasRemapEntities!SpanEntry, "SpanEntry remaps its entity id");
 }

@@ -876,23 +876,63 @@ private doir.core.lowering.Lowered emitFunctionBody(ref ActiveFunction active, r
 		immutable polled = emitComptimeHelper(active, evaluation, active.key.routine, "poll");
 		if (polled != doir.core.lowering.Lowered.done) return polled;
 	}
-	bool endedWithReturn = false;
+	auto emission = active.state.emission;
+	auto contribution = emission !is null ? emission.activeContribution : null;
+	immutable codeSec = (emission !is null && contribution !is null)
+		? findTargetCodeSection(evaluation, *emission, active.key.target) : fp.pointer.notFound;
+	bool endedWithReturn;
+	endedWithReturn = false;
+	immutable bodyOutcome = emitFunctionStatements(active, evaluation, statements, contribution, codeSec, endedWithReturn);
+	if (bodyOutcome != doir.core.lowering.Lowered.done) return bodyOutcome;
+	if ((isStandalone || !isProgram) && !endedWithReturn) {
+		immutable epi = emitFunctionEpilogue(active, evaluation, isComptime);
+		if (epi != doir.core.lowering.Lowered.done) return epi;
+	}
+	if (codeSec != fp.pointer.notFound && !recordFunctionSpan(*contribution, active, codeSec))
+		return refuseEmit(evaluation);
+	return doir.core.lowering.Lowered.done;
+}
+
+private doir.core.lowering.Lowered emitFunctionEpilogue(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, bool isComptime) {
+	if (isComptime && active.standalone.hasComptimeMemory) {
+		immutable exited = emitComptimeHelper(active, evaluation, active.key.routine, "exit_frame");
+		if (exited != doir.core.lowering.Lowered.done) return exited;
+	}
+	immutable epilogue = findTargetHook(evaluation, active.key.target, "epilogue");
+	if (epilogue == ecrs.registry.invalidEntity)
+		return failEmit(evaluation, active.key.routine, "T-Sig: the host target has no `compiler_impl.epilogue`, so this function cannot return", "give the machine a `compiler_impl.epilogue` body");
+	doir.core.components.semantics.Comptime[1] frameArg = [doir.core.components.semantics.Comptime([active.key.routine], 0, doir.core.components.semantics.ComptimeKind.entity)];
+	return runHook(active, evaluation, active.key.routine, epilogue, frameArg[], ecrs.registry.invalidEntity);
+}
+
+private doir.core.lowering.Lowered emitFunctionStatements(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, const(ecrs.registry.EntityId)[] statements, doir.core.emission.Contribution* contribution, size_t codeSec, ref bool endedWithReturn) {
 	foreach (statement; statements) {
+		immutable beforeOff = codeSec != fp.pointer.notFound ? contributionSectionSize(*contribution, codeSec) : 0UL;
 		immutable emitted = emitStatement(active, evaluation, statement, endedWithReturn);
 		if (emitted != doir.core.lowering.Lowered.done) return emitted;
-	}
-	if ((isStandalone || !isProgram) && !endedWithReturn) {
-		if (isComptime && active.standalone.hasComptimeMemory) {
-			immutable exited = emitComptimeHelper(active, evaluation, active.key.routine, "exit_frame");
-			if (exited != doir.core.lowering.Lowered.done) return exited;
-		}
-		immutable epilogue = findTargetHook(evaluation, active.key.target, "epilogue");
-		if (epilogue == ecrs.registry.invalidEntity)
-			return failEmit(evaluation, active.key.routine, "T-Sig: the host target has no `compiler_impl.epilogue`, so this function cannot return", "give the machine a `compiler_impl.epilogue` body");
-		doir.core.components.semantics.Comptime[1] frameArg = [doir.core.components.semantics.Comptime([active.key.routine], 0, doir.core.components.semantics.ComptimeKind.entity)];
-		return runHook(active, evaluation, active.key.routine, epilogue, frameArg[], ecrs.registry.invalidEntity);
+		if (codeSec != fp.pointer.notFound && !recordStatementSpan(*contribution, evaluation, statement, codeSec, beforeOff))
+			return refuseEmit(evaluation);
 	}
 	return doir.core.lowering.Lowered.done;
+}
+
+private bool recordStatementSpan(ref doir.core.emission.Contribution contribution, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, size_t codeSec, ulong beforeOff) {
+	immutable afterOff = contributionSectionSize(contribution, codeSec);
+	if (afterOff <= beforeOff) return true;
+	if (!doir.core.emission.recordSpan(contribution, statement, codeSec, beforeOff, afterOff)) return false;
+	const prov = ecrs.context.findComponent!(doir.core.components.lowering.LoweredFrom)(*evaluation.store, statement);
+	if (prov !is null && prov.source != ecrs.registry.invalidEntity && prov.source != statement)
+		return doir.core.emission.recordSpan(contribution, prov.source, codeSec, beforeOff, afterOff);
+	return true;
+}
+
+private bool recordFunctionSpan(ref doir.core.emission.Contribution contribution, ref const ActiveFunction active, size_t codeSec) {
+	immutable totalOff = contributionSectionSize(contribution, codeSec);
+	if (totalOff == 0) return true;
+	if (!doir.core.emission.recordSpan(contribution, active.symbolEntity, codeSec, 0, totalOff)) return false;
+	if (active.key.routine != active.symbolEntity)
+		return doir.core.emission.recordSpan(contribution, active.key.routine, codeSec, 0, totalOff);
+	return true;
 }
 
 private struct StackParam {

@@ -320,6 +320,72 @@ def check_higher_half_elf():
 		return []
 
 
+def check_dwarf_debug():
+	"""Builds `dwarf_debug.doir` with `format.elf_dwarf.doir` and verifies `.eh_frame`, `llvm-dwarfdump --verify`, and `gdb -batch`."""
+	source = NATIVE_DIR / "dwarf_debug.doir"
+	lines = source.read_text(encoding="utf-8").splitlines()
+	bp_entry_line = next(i + 1 for i, text in enumerate(lines) if "sum_ab : i64 =" in text)
+	bp_ret_line = next(i + 1 for i, text in enumerate(lines) if "std.return(final_val)" in text)
+	with tempfile.TemporaryDirectory() as directory:
+		built = build_program(source, directory)
+		if built.returncode != 0:
+			return [f"dwarf_debug.doir: build failed (exit {built.returncode}): {built.stderr.strip()}"]
+		binary = pathlib.Path(directory) / "program"
+		if not binary.exists():
+			return ["dwarf_debug.doir: missing expected `program` artifact"]
+		problems = check_readelf(binary, expect_dynamic=True, required_symbols=("write", "exit"))
+		if problems:
+			return problems
+		dwarfdump = shutil.which("llvm-dwarfdump")
+		if dwarfdump is not None:
+			verified = subprocess.run([dwarfdump, "--verify", str(binary)], capture_output=True, text=True, timeout=30)
+			if verified.returncode != 0 or "No errors." not in verified.stdout:
+				return [f"dwarf_debug.doir: `llvm-dwarfdump --verify` failed (exit {verified.returncode}): {verified.stdout.strip()} {verified.stderr.strip()}"]
+			eh = subprocess.run([dwarfdump, "--eh-frame", str(binary)], capture_output=True, text=True, timeout=30)
+			if eh.returncode != 0:
+				return [f"dwarf_debug.doir: `llvm-dwarfdump --eh-frame` failed: {eh.stderr.strip()}"]
+			for token in ('Augmentation:          "zR"', 'Augmentation:          "zPR"', "Personality Address:", "FDE cie="):
+				if token not in eh.stdout:
+					return [f"dwarf_debug.doir: `llvm-dwarfdump --eh-frame` missing `{token}`:\n{eh.stdout}"]
+		if can_execute_linux_x64():
+			os.chmod(binary, 0o755)
+			ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+			if ran.stdout != "dwarf ok\n" or ran.returncode != 0:
+				return [f"dwarf_debug.doir: native execution failed (exit {ran.returncode}, stdout={ran.stdout!r})"]
+			gdb = shutil.which("gdb")
+			if gdb is not None:
+				gdb_cmd = [
+					gdb, "-nx", "-batch",
+					"-ex", f"break dwarf_debug.doir:{bp_entry_line}",
+					"-ex", f"break dwarf_debug.doir:{bp_ret_line}",
+					"-ex", "run",
+					"-ex", "bt",
+					"-ex", "print a",
+					"-ex", "print b",
+					"-ex", "print pt->x",
+					"-ex", "print pt->y",
+					"-ex", "continue",
+					"-ex", "print final_val",
+					"-ex", "continue",
+					str(binary),
+				]
+				dbg = subprocess.run(gdb_cmd, capture_output=True, text=True, timeout=30)
+				if dbg.returncode != 0:
+					return [f"dwarf_debug.doir: `gdb -batch` failed (exit {dbg.returncode}): {dbg.stderr.strip()}\n{dbg.stdout}"]
+				for expected in (
+					"compute_sum",
+					f"dwarf_debug.doir:{bp_entry_line}",
+					"$1 = 10",
+					"$2 = 20",
+					"$3 = 3",
+					"$4 = 4",
+					"$5 = 37",
+				):
+					if expected not in dbg.stdout:
+						return [f"dwarf_debug.doir: `gdb -batch` output missing `{expected}`:\n{dbg.stdout}"]
+		return []
+
+
 def main():
 	if not DOIR.exists():
 		print(f"native_run: {DOIR} is missing; build it with `dub build --config=doir --compiler=ldc2`", file=sys.stderr)
@@ -339,6 +405,7 @@ def main():
 		("build_script.doir", check_build_script_and_linking),
 		("build_script_opt.doir", check_build_script_optimize),
 		("higher_half_elf.doir", check_higher_half_elf),
+		("dwarf_debug.doir", check_dwarf_debug),
 		("simd.doir", lambda: check_linux_elf("simd.doir", "simd ok\n", 42, ("write", "exit"), forbidden_opcodes=("pshufb", "pmulld", "pcmpeqq", "vfmadd213ps", "vfmadd213pd", "vcvtph2ps", "vcvtps2ph"))),
 		("simd_features.doir", lambda: check_linux_elf("simd_features.doir", "simd features ok\n", 42, ("write", "exit"), required_opcodes=("pshufb", "pmulld", "pcmpeqq", "vfmadd213ps", "vfmadd213pd", "vcvtph2ps", "vcvtps2ph"), required_cpu_flags=("ssse3", "sse4_1", "fma", "f16c"))),
 		("freestanding_elf.doir", check_freestanding_elf),

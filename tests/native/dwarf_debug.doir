@@ -1,0 +1,72 @@
+// backends: backends.linux_elf_dwarf.doir
+// Native ELF64 DWARF v4 + `.eh_frame` debug fixture (`roadmap.md` Phase 18).
+i64 : alias = std.numbers.i64
+
+point_t : type = {
+	x : i64
+	y : i64
+}
+point_ptr : type = std.types.pointer(point_t)
+fld_x : std.meta.entity = std.meta.entity_of(point_t.x)
+fld_y : std.meta.entity = std.meta.entity_of(point_t.y)
+
+// Custom unwind personality function attached to `compute_sum` via `exception_personality` (ID 20).
+personality_t : type = () -> i64
+_ : type = std.types.never_comptime(personality_t)
+_ : type = std.functions.never_inline(personality_t)
+my_personality : personality_t = {
+	zero : i64 = 0
+	rzero : i64 = std.comptime_to_runtime(zero)
+	_ : _ = std.return(rzero)
+}
+
+compute_sum_t : type = (a: i64, b: i64, pt: point_ptr) -> i64
+_ : type = std.types.never_comptime(compute_sum_t)
+_ : type = std.functions.never_inline(compute_sum_t)
+compute_sum : compute_sum_t = {
+	sum_ab : i64 = std.integer.add(a, b)
+	px : i64 = std.pointers.load_field(pt, fld_x)
+	py : i64 = std.pointers.load_field(pt, fld_y)
+	total : i64 = std.integer.add(sum_ab, px)
+	final_val : i64 = std.integer.add(total, py)
+	_ : _ = std.return(final_val)
+}
+_ : compute_sum_t = std.functions.set_exception_personality(compute_sum, my_personality)
+
+// Runtime entry: allocates a `point_t`, calls `compute_sum`, and prints `"dwarf ok\n"`.
+pt : point_ptr = std.stack.allocate(point_t)
+c3 : i64 = 3
+c4 : i64 = 4
+r3 : i64 = std.comptime_to_runtime(c3)
+r4 : i64 = std.comptime_to_runtime(c4)
+_ : i64 = std.pointers.store_field(pt, fld_x, r3)
+_ : i64 = std.pointers.store_field(pt, fld_y, r4)
+c10 : i64 = 10
+c20 : i64 = 20
+r10 : i64 = std.comptime_to_runtime(c10)
+r20 : i64 = std.comptime_to_runtime(c20)
+res : i64 = compute_sum(r10, r20, pt)
+c37 : i64 = 37
+r37 : i64 = std.comptime_to_runtime(c37)
+ok : std.u1 = std.integer.is_equal(res, r37)
+
+msg_lit : std.byte_pointer = "dwarf ok\n"
+msg_static : std.byte_pointer = std.static.allocate_read_only(msg_lit)
+msg : std.byte_pointer = std.comptime_to_runtime(msg_static)
+len_c : std.pointer_sized = 9
+len_rt : std.pointer_sized = std.comptime_to_runtime(len_c)
+stdout : std.pointer_difference = std.os.files.standard_output()
+_ : std.pointer_difference = std.os.files.write(stdout, msg, len_rt)
+
+pass_blk : block = {
+	z : std.u8 = 0
+	rz : std.u8 = std.comptime_to_runtime(z)
+	_ : _ = std.block_result(rz)
+}
+fail_blk : block = {
+	f : std.u8 = 1
+	rf : std.u8 = std.comptime_to_runtime(f)
+	_ : _ = std.block_result(rf)
+}
+exit_code : std.u8 = std.if(ok, pass_blk, fail_blk)
+_ : void = std.os.process.exit(exit_code)

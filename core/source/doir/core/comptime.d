@@ -472,11 +472,7 @@ private extern(C) bool dispatchStatementHook(
 				session.hookPending = true;
 				return false;
 			}
-			if (folded.kind == doir.core.components.semantics.ComptimeKind.coreAttribute) {
-				*resultBits = cast(ulong) folded.entity | ((folded.bits & 0xFFFF_FFFFUL) << 32);
-				return true;
-			}
-			*resultBits = folded.kind == doir.core.components.semantics.ComptimeKind.entity ? cast(ulong) folded.entity : folded.bits;
+			*resultBits = encodeComptimeRegisterBits(folded);
 			return true;
 		case doir.core.folding.Folding.pending:
 			*isPending = true;
@@ -486,6 +482,14 @@ private extern(C) bool dispatchStatementHook(
 			session.hookFailed = true;
 			return false;
 	}
+}
+
+private ulong encodeComptimeRegisterBits(ref const doir.core.components.semantics.Comptime value) {
+	if (value.kind == doir.core.components.semantics.ComptimeKind.coreAttribute)
+		return cast(ulong) value.entity | ((value.bits & 0xFFFF_FFFFUL) << 32);
+	if (value.kind == doir.core.components.semantics.ComptimeKind.bytes)
+		return doir.core.components.semantics.comptimeBytesTag | (value.bits & 0xFFFF_FFFFUL);
+	return value.kind == doir.core.components.semantics.ComptimeKind.entity ? cast(ulong) value.entity : value.bits;
 }
 
 private doir.core.components.semantics.Comptime reconstructOperand(
@@ -507,6 +511,8 @@ private doir.core.components.semantics.Comptime reconstructOperand(
 	if (isEntityType(evaluation, type))
 		return doir.core.components.semantics.Comptime([cast(ecrs.registry.EntityId) bits], 0, doir.core.components.semantics.ComptimeKind.entity);
 	if (doir.core.types.shapeOf(*store, type) == doir.core.types.Shape.pointer) {
+		if ((bits & doir.core.components.semantics.comptimeBytesTag) != 0 && isBytePointerType(evaluation, type))
+			return doir.core.components.semantics.Comptime([type], bits & 0xFFFF_FFFFUL, doir.core.components.semantics.ComptimeKind.bytes);
 		if (bits == 0 || (memory !is null && doir.core.std.memory.ownsAddress(*memory, cast(const(ubyte)*) cast(size_t) bits)))
 			return doir.core.components.semantics.Comptime([type], bits, doir.core.components.semantics.ComptimeKind.pointer);
 		if (isBytePointerType(evaluation, type))
@@ -557,10 +563,7 @@ private bool splitCallArguments(
 			if (output.runtimeArgCount >= output.runtimeArgs.length) return false;
 			immutable argType = valueTypeOf(evaluation, boundValue, paramType);
 			output.argClasses[output.runtimeArgCount] = doir.core.regalloc.registerClassOf(evaluation, argType);
-			if (boundValue.kind == doir.core.components.semantics.ComptimeKind.coreAttribute)
-				output.runtimeArgs[output.runtimeArgCount++] = cast(ulong) boundValue.entity | ((boundValue.bits & 0xFFFF_FFFFUL) << 32);
-			else
-				output.runtimeArgs[output.runtimeArgCount++] = boundValue.kind == doir.core.components.semantics.ComptimeKind.entity ? cast(ulong) boundValue.entity : boundValue.bits;
+			output.runtimeArgs[output.runtimeArgCount++] = encodeComptimeRegisterBits(boundValue);
 		}
 	}
 	if (nextValue != values.length) return false;
@@ -656,6 +659,10 @@ private doir.core.host.HookResult writeReturnValue(
 				result = doir.core.components.semantics.Comptime([cast(ecrs.registry.EntityId) rawResult], 0, doir.core.components.semantics.ComptimeKind.entity);
 			return doir.core.host.HookResult.done;
 		case ReturnCategory.pointer:
+			if ((rawResult & doir.core.components.semantics.comptimeBytesTag) != 0 && isBytePointerType(evaluation, returnKind.type)) {
+				result = doir.core.components.semantics.Comptime([returnKind.type], rawResult & 0xFFFF_FFFFUL, doir.core.components.semantics.ComptimeKind.bytes);
+				return doir.core.host.HookResult.done;
+			}
 			immutable owned = rawResult != 0 && memory !is null && doir.core.std.memory.ownsAddress(*memory, cast(const(ubyte)*) cast(size_t) rawResult);
 			immutable ptrKind = (!owned && rawResult != 0 && isBytePointerType(evaluation, returnKind.type))
 				? doir.core.components.semantics.ComptimeKind.bytes : doir.core.components.semantics.ComptimeKind.pointer;
@@ -913,4 +920,74 @@ version(unittest) {
 	assert(evaluate(runner, evaluation, outDecl, spinFn, timeoutArg[], ignored) == doir.core.host.HookResult.failed, "timeout fails");
 	assert(fp.dynarray.size(evaluation.diagnostics) == 1, "one diagnostic reported");
 	assert(fp.string.startsWith(fp.string.slice(evaluation.diagnostics[0].message), "IL-Steps:"), "reports IL-Steps");
+}
+
+@system unittest { // StringId(0) comptime byte strings survive VM register round-trips without colliding with null pointers
+	enum testBuiltin = "type : type = {}\nblock : type = {}\nvoid : type = {}\ndeduced_type : type = {}\npack : type = {}\nalias : type = {}\nnamespace : type = {}\n_ : type = {}\n"
+		~ "compiler : namespace = {\n"
+		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tbfloat_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
+		~ "\t%8 : pointer_sized = 8\n\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n\tbyte : type = base_type(%8, %8)\n"
+		~ "\tentity : type = comptime_base_type(%64, %64)\n\tnever_comptime : (T: type) -> type\n"
+		~ "\tpointer : (T: type) -> type\n\tbyte_pointer : type = pointer(byte)\n}\n";
+	enum testStd = "std : namespace = {\n"
+		~ "\tu1 : alias = machine.u1\n\tu8 : alias = machine.u8\n\tu64 : alias = machine.u64\n\tpointer_sized : alias = machine.pointer_sized\n"
+		~ "\tmeta : namespace = {\n\t\tentity : alias = compiler.entity\n\t}\n"
+		~ "\treturn : (T: deduced type, v: T) -> T\n\tblock_result : (T: deduced type, v: T) -> T\n"
+		~ "\tpointers : namespace = {\n\t\tnull : (Tptr: deduced type) -> Tptr\n\t\tis_null : (Tptr: deduced type, p: Tptr) -> u1\n\t}\n}\n";
+
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	doir.core.positions.Positions positions;
+	scope(exit) doir.core.positions.free(positions);
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
+	scope(exit) doir.core.evaluation.free(evaluation);
+
+	immutable zeroId = doir.core.strings.intern(strings, "first.doir");
+	assert(zeroId.value == 0, "first interned string gets StringId(0)");
+
+	immutable source = "echo : (s: compiler.byte_pointer) -> compiler.byte_pointer = {\n"
+		~ "\t_ : _ = std.return(s)\n}\n"
+		~ "null_check : (s: compiler.byte_pointer) -> std.u1 = {\n"
+		~ "\tr : std.u1 = std.pointers.is_null(s)\n\t_ : _ = std.return(r)\n}\n"
+		~ "make_null : () -> compiler.byte_pointer = {\n"
+		~ "\tn : compiler.byte_pointer = std.pointers.null()\n\t_ : _ = std.return(n)\n}\n";
+	immutable program = doir.core.parse.parse(store, strings, positions, source).get.root;
+	immutable stdRoot = doir.core.parse.parse(store, strings, positions, testStd).get.root;
+	immutable machineRoot = doir.core.parse.parse(store, strings, positions, doir.core.machine.source).get.root;
+	immutable builtinRoot = doir.core.parse.parse(store, strings, positions, testBuiltin).get.root;
+	assert(doir.core.evaluation.addLevel(evaluation, program), "adds program");
+	assert(doir.core.evaluation.addLevel(evaluation, stdRoot), "adds std");
+	assert(doir.core.evaluation.addLevel(evaluation, machineRoot), "adds machine");
+	assert(doir.core.evaluation.addLevel(evaluation, builtinRoot), "adds builtin");
+
+	ComptimeRunner runner;
+	scope(exit) free(runner);
+	runner.host = ComptimeHost.mizu;
+	installComptimeHook(evaluation, runner);
+
+	foreach_reverse (level; fp.dynarray.slice(evaluation.levels))
+		assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => doir.core.semantics.evaluate(state, declaration, null))(evaluation, level), "evaluates cleanly");
+
+	const decls = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(store, program).related);
+	immutable echoFn = decls[0];
+	immutable nullCheckFn = decls[1];
+	immutable makeNullFn = decls[2];
+	immutable bytePtrType = ecrs.context.getComponent!(doir.core.components.ast.FunctionReturn)(store, ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(store, echoFn).type).type;
+
+	doir.core.components.semantics.Comptime[1] zeroArg = [doir.core.components.semantics.Comptime([bytePtrType], zeroId.value, doir.core.components.semantics.ComptimeKind.bytes)];
+	doir.core.components.semantics.Comptime echoed;
+	assert(evaluate(runner, evaluation, echoFn, echoFn, zeroArg[], echoed) == doir.core.host.HookResult.done, "echo folds StringId(0)");
+	assert(echoed.kind == doir.core.components.semantics.ComptimeKind.bytes, "StringId(0) stays ComptimeKind.bytes");
+	assert(echoed.bits == 0, "StringId(0) preserves id 0");
+
+	doir.core.components.semantics.Comptime isNullResult;
+	assert(evaluate(runner, evaluation, nullCheckFn, nullCheckFn, zeroArg[], isNullResult) == doir.core.host.HookResult.done, "null_check folds StringId(0)");
+	assert(isNullResult.bits == 0, "StringId(0) is not reported as null");
+
+	doir.core.components.semantics.Comptime nullResult;
+	assert(evaluate(runner, evaluation, makeNullFn, makeNullFn, null, nullResult) == doir.core.host.HookResult.done, "make_null folds");
+	assert(nullResult.kind == doir.core.components.semantics.ComptimeKind.pointer, "null remains ComptimeKind.pointer");
+	assert(nullResult.bits == 0, "null address is zero");
 }
