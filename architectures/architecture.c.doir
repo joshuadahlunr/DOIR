@@ -1,0 +1,453 @@
+// Portable ISO C11 target architecture for DOIR (`T-Sig`, `T-Optional`, `I-Extern`, `O-Format`).
+// Emits structured C11 source directly from lowered flat-ANF ECRS IR without register allocation.
+// Pair in a backends file with `abi.c.doir`, `os.c.doir`, and `format.c.doir`.
+
+// Portable 64-bit scalar types, dummy register placeholders, and structured pass schedules (`T-Sig`, `L-Lower`).
+export machine : namespace = {
+	%1 : compiler.pointer_sized = 1
+	%8 : compiler.pointer_sized = 8
+	%16 : compiler.pointer_sized = 16
+	%32 : compiler.pointer_sized = 32
+	%64 : compiler.pointer_sized = 64
+
+	// Scalar integer types (`T-Sig`, `T-Optional`).
+	u1 : type = compiler.base_type(%1, %1)
+	u8 : type = compiler.base_type(%8, %8)
+	u16 : type = compiler.base_type(%16, %16)
+	u32 : type = compiler.base_type(%32, %32)
+	u64 : type = compiler.base_type(%64, %64)
+	pointer_sized : alias = u64
+
+	i8 : type = compiler.signed_base_type(%8, %8)
+	i16 : type = compiler.signed_base_type(%16, %16)
+	i32 : type = compiler.signed_base_type(%32, %32)
+	i64 : type = compiler.signed_base_type(%64, %64)
+	pointer_difference : alias = i64
+
+	// Floating-point scalar types (`T-Optional`, `N-Float`).
+	f16 : type = compiler.float_base_type(%16, %16)
+	bf16 : type = compiler.bfloat_base_type(%16, %16)
+	f32 : type = compiler.float_base_type(%32, %32)
+	f64 : type = compiler.float_base_type(%64, %64)
+
+	// Target byte order (`0` little-endian) for comptime memory and static initializers (`T-Sig`, `H-Target`).
+	byte_order : compiler.pointer_sized = 0
+
+	// Placeholder registers for ABI registration closure (`REG-Phys`); C11 skips register allocation.
+	r0 : compiler.assembler.register = 0
+	r1 : compiler.assembler.register = 1
+
+	// Structured lowering schedules: defer lowering and function inlining, then ECRS placement and C11 emission (`L-Lower`).
+	std_schedule : compiler.byte_pointer = "sequential(lower_defers, inline_functions)"
+	schedule : compiler.byte_pointer = "sequential(place_sections, write_object)"
+}
+
+// ISA-level static-address and import-stub hooks (`T-Sig`, `O-Format`).
+export compiler_impl : namespace = {
+	load_static_address_t : type = (target: compiler.entity, out: compiler.assembler.register)
+	_ : type = compiler.never_comptime(load_static_address_t)
+	load_static_address : load_static_address_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	load_thread_local_address : load_static_address_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+
+	import_stub_size : compiler.pointer_sized = 0
+	import_stub_t : type = (section: compiler.section, stub_address: compiler.pointer_sized, slot_address: compiler.pointer_sized) -> compiler.pointer_sized
+	emit_import_stub : import_stub_t = {
+		zero : compiler.pointer_sized = 0
+		_ : _ = compiler.return(zero)
+	}
+}
+
+// Structured primitive stubs kept intact in lowered IR for `format.c.doir` (`T-Sig`, `I-Extern`).
+// Operations omitted here (such as `would_overflow.*` and `vector.*`) use `std/standard.emulated.doir` automatically.
+export std : namespace = {
+	// Level-1 ECRS reflection helpers matching `reference/architecture.doir`.
+	meta : namespace = {
+		entity_of : (T: deduced type, value: T) -> compiler.entity
+		type_of : (e: compiler.entity) -> compiler.entity = {
+			info : compiler.attributes.core.type_of = compiler.attributes.get(e, compiler.attributes.core.id_type_of)
+			fld : compiler.entity = compiler.entity_of(compiler.attributes.core.type_of.type_entity)
+			out : compiler.entity = compiler.field_of(info, fld)
+			_ : _ = compiler.return(out)
+		}
+		types : namespace = {
+			size_bits : (e: compiler.entity) -> compiler.pointer_sized = {
+				info : compiler.attributes.core.type_definition = compiler.attributes.get(e, compiler.attributes.core.id_type_definition)
+				fld : compiler.entity = compiler.entity_of(compiler.attributes.core.type_definition.size_bits)
+				out : compiler.pointer_sized = compiler.field_of(info, fld)
+				_ : _ = compiler.return(out)
+			}
+			align_bits : (e: compiler.entity) -> compiler.pointer_sized = {
+				info : compiler.attributes.core.type_definition = compiler.attributes.get(e, compiler.attributes.core.id_type_definition)
+				fld : compiler.entity = compiler.entity_of(compiler.attributes.core.type_definition.alignment_bits)
+				out : compiler.pointer_sized = compiler.field_of(info, fld)
+				_ : _ = compiler.return(out)
+			}
+			stride_bits : (e: compiler.entity) -> compiler.pointer_sized = {
+				info : compiler.attributes.core.type_definition = compiler.attributes.get(e, compiler.attributes.core.id_type_definition)
+				fld : compiler.entity = compiler.entity_of(compiler.attributes.core.type_definition.stride_bits)
+				out : compiler.pointer_sized = compiler.field_of(info, fld)
+				_ : _ = compiler.return(out)
+			}
+			pointed_to_type : (e: compiler.entity) -> compiler.entity = {
+				info : compiler.attributes.core.pointer_information = compiler.attributes.get(e, compiler.attributes.core.id_pointer_information)
+				fld : compiler.entity = compiler.entity_of(compiler.attributes.core.pointer_information.pointee)
+				out : compiler.entity = compiler.field_of(info, fld)
+				_ : _ = compiler.return(out)
+			}
+			field_offset_bits : (e: compiler.entity, field: compiler.entity) -> compiler.pointer_sized = {
+				info : compiler.attributes.core.field_layout = compiler.attributes.get(field, compiler.attributes.core.id_field_layout)
+				fld : compiler.entity = compiler.entity_of(compiler.attributes.core.field_layout.offset_bits)
+				out : compiler.pointer_sized = compiler.field_of(info, fld)
+				_ : _ = compiler.return(out)
+			}
+		}
+		numbers : namespace = {
+			has_flag : (e: compiler.entity, mask: compiler.u64) -> machine.u1 = {
+				has_f : machine.u1 = compiler.attributes.has(e, compiler.attributes.core.id_flags)
+				yes_blk : block = {
+					info : compiler.attributes.core.flags = compiler.attributes.get(e, compiler.attributes.core.id_flags)
+					fld : compiler.entity = compiler.entity_of(compiler.attributes.core.flags.bits)
+					bits : compiler.u64 = compiler.field_of(info, fld)
+					masked : compiler.u64 = std.bitwise_and(bits, mask)
+					zero : compiler.u64 = 0
+					nz : machine.u1 = std.integer.is_not_equal(masked, zero)
+					_ : _ = compiler.block_result(nz)
+				}
+				no_blk : block = {
+					zero : machine.u1 = 0
+					_ : _ = compiler.block_result(zero)
+				}
+				out : machine.u1 = std.if(has_f, yes_blk, no_blk)
+				_ : _ = compiler.return(out)
+			}
+			is_float : (e: compiler.entity) -> machine.u1 = {
+				out : machine.u1 = has_flag(e, compiler.attributes.flag_bits.float_flag)
+				_ : _ = compiler.return(out)
+			}
+			is_signed : (e: compiler.entity) -> machine.u1 = {
+				out : machine.u1 = has_flag(e, compiler.attributes.flag_bits.signed_flag)
+				_ : _ = compiler.return(out)
+			}
+		}
+	}
+
+	// Width and floating-point conversions (`N-Convert`, `N-FloatConvert`).
+	numbers : namespace = {
+		widen : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		truncate : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		float_convert : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+	}
+
+	reinterpret_bits : (Tin: deduced type, in: Tin, Tout: deduced type) -> Tout = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	copy : (T: type, v: T) -> T = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	comptime_to_runtime_t : type = (T: deduced type, v: T) -> T
+	_ : type = compiler.never_comptime(comptime_to_runtime_t)
+	comptime_to_runtime : comptime_to_runtime_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+
+	// Control-flow terminators, structured branches, labels, and jumps (`B-Inline`, `B-Defer`, `B-If`, `B-Loop`, `B-Label`).
+	run_block : (body: block) -> _
+	defer : (body: block) -> void
+	if : (condition: machine.u1, then: block, else: block) -> _
+	while : (condition: block, body: block) -> _
+	for : (init: block, condition: block, step: block, body: block) -> _
+	return : (T: deduced type, value: T) -> T
+	block_result : (T: deduced type, value: T) -> T
+
+	place_label_t : type = () -> compiler.label
+	_ : type = compiler.never_comptime(place_label_t)
+	place_label : place_label_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	halt_t : type = ()
+	_ : type = compiler.never_comptime(halt_t)
+	_ : type = compiler.mark_terminator(halt_t)
+	halt : halt_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	jump_relative_t : type = (instructions_to_jump: machine.pointer_sized) -> compiler.byte_pointer
+	_ : type = compiler.never_comptime(jump_relative_t)
+	_ : type = compiler.mark_terminator(jump_relative_t)
+	jump_relative : jump_relative_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	jump_to_t : type = (destination: compiler.label) -> compiler.byte_pointer
+	_ : type = compiler.never_comptime(jump_to_t)
+	_ : type = compiler.mark_terminator(jump_to_t)
+	jump_to : jump_to_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	jump_relative_if_t : type = (condition: machine.u1, instructions_to_jump: machine.pointer_sized) -> compiler.byte_pointer
+	_ : type = compiler.never_comptime(jump_relative_if_t)
+	jump_relative_if : jump_relative_if_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	jump_to_if_t : type = (condition: machine.u1, destination: compiler.label) -> compiler.byte_pointer
+	_ : type = compiler.never_comptime(jump_to_if_t)
+	jump_to_if : jump_to_if_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+
+	// Pointer, volatile MMIO, and packed bitfield memory operations (`MEM-Load`, `MEM-Volatile`, `MEM-Field`).
+	pointers : namespace = {
+		load : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr) -> Tvalue = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		store : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue) -> Tvalue = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		load_volatile : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr) -> Tvalue = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		store_volatile : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue) -> Tvalue = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		offset : (Tptr: deduced type, pointer: Tptr, byte_offset: machine.pointer_difference) -> Tptr = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		element_pointer : (Tptr: deduced type, pointer: Tptr, index: machine.pointer_sized) -> Tptr = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		difference : (Tptr: deduced type, a: Tptr, b: Tptr) -> machine.pointer_difference = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		is_null : (Tptr: deduced type, pointer: Tptr) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		load_field : (Tptr: deduced type, Tvalue: deduced type, object_ptr: Tptr, field: compiler.entity) -> Tvalue = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		store_field : (Tptr: deduced type, Tvalue: deduced type, object_ptr: Tptr, field: compiler.entity, value: Tvalue) -> Tvalue = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		null : (Tptr: deduced type) -> Tptr = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+	}
+
+	types : namespace = {
+		field_pointer : (Tret: deduced type, Tobj: deduced type, object_ptr: Tobj, field: compiler.entity) -> Tret = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+	}
+
+	// Runtime stack operations lowered directly to C11 frame variables and scratch stack (`MEM-Stack`).
+	stack : namespace = {
+		load : (T: deduced type, stack_offset: machine.pointer_sized) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		store : (T: deduced type, value: T, stack_offset: machine.pointer_sized) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		push : (amount: machine.pointer_sized, alignment: machine.pointer_sized) -> compiler.byte_pointer = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		pop : (amount: machine.pointer_sized) -> compiler.byte_pointer = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		allocate : (T: type) -> _ = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		top : () -> compiler.byte_pointer = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+	}
+
+	// C11 `<stdatomic.h>` lock-free atomic primitives (`MEM-Atomic`).
+	atomics : namespace = {
+		fence : (order: compiler.atomic_ordering) -> void = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		load : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, order: compiler.atomic_ordering) -> Tvalue = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		store : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, order: compiler.atomic_ordering) -> Tvalue = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		exchange : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, order: compiler.atomic_ordering) -> Tvalue = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		compare_exchange_strong : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, expected: Tptr, desired: Tvalue, success_order: compiler.atomic_ordering, failure_order: compiler.atomic_ordering) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		compare_exchange_weak : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, expected: Tptr, desired: Tvalue, success_order: compiler.atomic_ordering, failure_order: compiler.atomic_ordering) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		compare_exchange_128 : (Tptr: deduced type, Tword: deduced type, pointer: Tptr, expected: Tptr, desired_lo: Tword, desired_hi: Tword, success_order: compiler.atomic_ordering, failure_order: compiler.atomic_ordering) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		fetch_add : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, order: compiler.atomic_ordering) -> Tvalue = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		fetch_subtract : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, order: compiler.atomic_ordering) -> Tvalue = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		fetch_and : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, order: compiler.atomic_ordering) -> Tvalue = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		fetch_or : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, order: compiler.atomic_ordering) -> Tvalue = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		fetch_xor : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, order: compiler.atomic_ordering) -> Tvalue = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+	}
+
+	// Native integer arithmetic and comparison primitives (`N-Kind`).
+	integer : namespace = {
+		is_equal : (T: deduced type, a: T, b: T) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		is_not_equal : (T: deduced type, a: T, b: T) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		is_less : (T: deduced type, a: T, b: T) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		is_less_equal : (T: deduced type, a: T, b: T) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		is_greater : (T: deduced type, a: T, b: T) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		is_greater_equal : (T: deduced type, a: T, b: T) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		add : (T: deduced type, a: T, b: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		subtract : (T: deduced type, a: T, b: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		multiply : (T: deduced type, a: T, b: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		divide : (T: deduced type, a: T, b: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		remainder : (T: deduced type, a: T, b: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		negate : (T: deduced type, v: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		max : (T: deduced type, a: T, b: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		min : (T: deduced type, a: T, b: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		is_negative : (T: deduced type, v: T) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		is_positive : (T: deduced type, v: T) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+	}
+
+	// Native IEEE-754 floating-point operations covering `f16`, `bf16`, `f32`, and `f64` (`N-Float`).
+	float : namespace = {
+		is_equal : (T: deduced type, a: T, b: T) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		is_not_equal : (T: deduced type, a: T, b: T) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		is_less : (T: deduced type, a: T, b: T) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		is_less_equal : (T: deduced type, a: T, b: T) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		is_greater : (T: deduced type, a: T, b: T) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		is_greater_equal : (T: deduced type, a: T, b: T) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		add : (T: deduced type, a: T, b: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		subtract : (T: deduced type, a: T, b: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		multiply : (T: deduced type, a: T, b: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		divide : (T: deduced type, a: T, b: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		remainder : (T: deduced type, a: T, b: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		negate : (T: deduced type, v: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		max : (T: deduced type, a: T, b: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		min : (T: deduced type, a: T, b: T) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		is_negative : (T: deduced type, v: T) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		is_positive : (T: deduced type, v: T) -> machine.u1 = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+	}
+
+	square_root : (T: deduced type, v: T) -> T = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	is_infinite : (T: deduced type, v: T) -> machine.u1 = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	is_not_a_number : (T: deduced type, v: T) -> machine.u1 = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+
+	// Shift, bitwise, and boolean logic primitives.
+	shift_left : (T: deduced type, a: T, b: T) -> T = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	shift_right : (T: deduced type, a: T, b: T) -> T = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	bitwise_xor : (T: deduced type, a: T, b: T) -> T = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	bitwise_or : (T: deduced type, a: T, b: T) -> T = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	bitwise_and : (T: deduced type, a: T, b: T) -> T = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	bitwise_not : (T: deduced type, v: T) -> T = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	logical_not : (v: machine.u1) -> machine.u1 = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	logical_and : (a: machine.u1, b: machine.u1) -> machine.u1 = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	logical_or : (a: machine.u1, b: machine.u1) -> machine.u1 = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+}

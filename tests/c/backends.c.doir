@@ -1,0 +1,19 @@
+// Portable ISO C11 backend wiring (`architecture.c.doir` + `abi.c.doir` + `os.c.doir` + `format.c.doir`).
+c11_target : namespace = {
+	arch_path : compiler.byte_pointer = "../../architectures/architecture.c.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "../../abis/abi.c.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "../../os/os.c.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	output_path : compiler.byte_pointer = "program.c"
+	header_path : compiler.byte_pointer = ""
+	format_path : compiler.byte_pointer = "../../formats/format.c.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+}
+
+export targets : namespace = {
+	export c11 : compiler.level = compiler.levels.make(c11_target)
+	_ : compiler.level = compiler.levels.lower_to(c11, compiler.levels.builtin, c11_target.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, c11, c11_target.machine.std_schedule)
+}

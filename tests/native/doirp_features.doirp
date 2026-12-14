@@ -1,0 +1,146 @@
+// backends: backends.linux_elf_dwarf.doir
+// End-to-end DOIR+ program exercising operator-free function-call syntax: structs, namespaces, `tail`, `inline`, pipes, backtick infix, `std.defer`, and `.doirp` DWARF debugging.
+
+i64 : alias = std.numbers.i64
+u8 : alias = std.numbers.u8
+vec2_t : type = {
+	x : i64
+	y : i64
+}
+vec2_ptr : type = std.types.pointer(vec2_t)
+i64_ptr : type = std.types.pointer(i64)
+ps_ptr : type = std.types.pointer(std.pointer_sized)
+u8_ptr : type = std.types.pointer(u8)
+
+math : namespace = {
+	export add_pair := (a: i64, b: i64) -> i64 => a `std.integer.add` b
+
+	// Mutual O(1) tail recursion written directly with `tail` call modifier.
+	export count_even := (n: i64, acc: i64) -> i64 => {
+		done := n `std.integer.is_equal` (0 : i64)
+		std.if(done, {
+			std.return(acc)
+		}, {
+			tail count_odd(n `std.integer.subtract` (1 : i64), acc `std.integer.add` (1 : i64))
+		})
+		acc
+	}
+
+	export count_odd := (n: i64, acc: i64) -> i64 => {
+		done := n `std.integer.is_equal` (0 : i64)
+		std.if(done, {
+			std.return(acc)
+		}, {
+			tail count_even(n `std.integer.subtract` (1 : i64), acc `std.integer.add` (2 : i64))
+		})
+		acc
+	}
+
+	// Mutates a struct via `load_field`/`store_field`, runs a stack-cell `std.while`, and calls `inline add_pair`.
+	export scale_and_sum := (pt: vec2_ptr, factor: i64) -> i64 => {
+		fx := std.meta.entity_of(vec2_t.x)
+		fy := std.meta.entity_of(vec2_t.y)
+		px : i64 = std.pointers.load_field(pt, fx)
+		py : i64 = std.pointers.load_field(pt, fy)
+		std.pointers.store_field(pt, fx, px `std.integer.multiply` factor)
+		std.pointers.store_field(pt, fy, py `std.integer.multiply` factor)
+
+		total_cell : i64_ptr = std.stack.allocate(i64)
+		i_cell : i64_ptr = std.stack.allocate(i64)
+		std.pointers.store(total_cell, 0 : i64)
+		std.pointers.store(i_cell, 0 : i64)
+		std.while({
+			cur_i : i64 = std.pointers.load(i_cell)
+			cur_i `std.integer.is_less` (4 : i64)
+		}, {
+			cur_t : i64 = std.pointers.load(total_cell)
+			cur_i : i64 = std.pointers.load(i_cell)
+			std.pointers.store(total_cell, cur_t `std.integer.add` cur_i)
+			std.pointers.store(i_cell, cur_i `std.integer.add` (1 : i64))
+			std.block_result(std.nothing)
+		})
+
+		sx : i64 = std.pointers.load_field(pt, fx)
+		sy : i64 = std.pointers.load_field(pt, fy)
+		sum_xy := inline add_pair(sx, sy)
+		total : i64 = std.pointers.load(total_cell)
+		result := sum_xy `std.integer.add` total
+		result
+	}
+
+	// Exercises pointer element iteration, `|>`, and `std.defer`.
+	export sum_array_with_defer := (arr: i64_ptr, len: std.pointer_sized, out_flag: i64_ptr) -> i64 => {
+		std.defer({
+			std.pointers.store(out_flag, 99 : i64)
+			std.block_result(std.nothing)
+		})
+		idx_cell : ps_ptr = std.stack.allocate(std.pointer_sized)
+		acc_cell : i64_ptr = std.stack.allocate(i64)
+		std.pointers.store(idx_cell, 0 : std.pointer_sized)
+		std.pointers.store(acc_cell, 0 : i64)
+		std.while({
+			cur : std.pointer_sized = std.pointers.load(idx_cell)
+			cur `std.integer.is_less` len
+		}, {
+			cur : std.pointer_sized = std.pointers.load(idx_cell)
+			acc : i64 = std.pointers.load(acc_cell)
+			elem : i64 = std.pointers.element_pointer(arr, cur) |> std.pointers.load()
+			std.pointers.store(acc_cell, acc `std.integer.add` elem)
+			std.pointers.store(idx_cell, cur `std.integer.add` (1 : std.pointer_sized))
+			std.block_result(std.nothing)
+		})
+		final_acc : i64 = std.pointers.load(acc_cell)
+		final_acc
+	}
+}
+
+// Comptime evaluation of a DOIR+ function using auto `comptime_to_runtime_if_needed`.
+c10 : i64 = 10
+c32 : i64 = 32
+ct_42 := math.add_pair(c10, c32)
+
+run_all_t : type = () -> std.u1
+std.types.never_comptime(run_all_t)
+run_all : run_all_t = {
+	pt : vec2_ptr = std.stack.allocate(vec2_t)
+	std.pointers.store_field(pt, std.meta.entity_of(vec2_t.x), 3 : i64)
+	std.pointers.store_field(pt, std.meta.entity_of(vec2_t.y), 5 : i64)
+	// (3*4 + 5*4) + (0+1+2+3) = 32 + 6 = 38
+	scaled := math.scale_and_sum(pt, 4 : i64)
+	ok1 := scaled `std.integer.is_equal` (38 : i64)
+
+	// Array element pointer & defer
+	arr_ty : type = std.types.array(i64, 3 : std.pointer_sized)
+	arr_raw : std.types.pointer(arr_ty) = std.stack.allocate(arr_ty)
+	arr : i64_ptr = std.reinterpret_bits(arr_raw)
+	std.pointers.element_pointer(arr, 0 : std.pointer_sized) |> std.pointers.store(10 : i64)
+	std.pointers.element_pointer(arr, 1 : std.pointer_sized) |> std.pointers.store(20 : i64)
+	std.pointers.element_pointer(arr, 2 : std.pointer_sized) |> std.pointers.store(30 : i64)
+	flag_cell : i64_ptr = std.stack.allocate(i64)
+	std.pointers.store(flag_cell, 0 : i64)
+	arr_sum := math.sum_array_with_defer(arr, 3 : std.pointer_sized, flag_cell)
+	ok2 := arr_sum `std.integer.is_equal` (60 : i64)
+	flag_val : i64 = std.pointers.load(flag_cell)
+	ok3 := flag_val `std.integer.is_equal` (99 : i64)
+
+	// Direct tail recursion across 100,000 frames: 50000*1 + 50000*2 = 150000
+	tail_res := math.count_even(100000 : i64, 0 : i64)
+	ok4 := tail_res `std.integer.is_equal` (150000 : i64)
+
+	// Pipe + comptime folded value check
+	rt_42 := std.comptime_to_runtime(ct_42)
+	ok5 := rt_42 |> std.integer.is_equal(42 : i64)
+
+	ok1 `std.logical_and` ok2 `std.logical_and` ok3 `std.logical_and` ok4 `std.logical_and` ok5
+}
+
+passed := run_all()
+std.if(passed, {
+	msg_ct : u8_ptr = std.static.allocate_read_only("doirp ok\n" : std.c_string)
+	msg := std.comptime_to_runtime(msg_ct)
+	out_fd := std.os.files.standard_output()
+	std.os.files.write(out_fd, msg, std.comptime_to_runtime(9 : std.pointer_sized))
+	std.os.process.exit(std.comptime_to_runtime(0 : u8))
+}, {
+	std.os.process.exit(std.comptime_to_runtime(1 : u8))
+})

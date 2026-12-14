@@ -288,6 +288,7 @@ compiler : namespace = {
 				kind : byte
 				bits : u64
 				entity_reference : entity
+				bytes_value : byte_pointer
 			}
 			comptime_value_entity : entity = entity_of(comptime_value)
 			_ : entity = set_attribute_id(comptime_value_entity, id_comptime_value)
@@ -540,6 +541,11 @@ compiler : namespace = {
 		// The host root's entry (L-Entry), which a writer makes the image's entry point.
 		entry_t : type = () -> entity	// Comptime
 		entry : entry_t
+		// Detached lowered flat-ANF block root of a defined symbol (with parameters/return on it), or `invalid_entity` for imports and statics (`O-Format`).
+		entity_map_t : type = (target: entity) -> entity	// Comptime
+		lowered_body : entity_map_t
+		// Resolved target symbol entity for a direct call statement inside a lowered body, or `invalid_entity` for primitives and indirect calls (`O-Format`).
+		call_target : entity_map_t
 	}
 
 	// Top-level DOIR build script orchestration (`O-Build`).

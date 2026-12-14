@@ -599,7 +599,8 @@ private bool hasCoreTypeAttribute(ref doir.core.evaluation.Evaluation evaluation
 	if (coreId == Core.pointerInformation) return ecrs.context.hasComponent!(doir.core.components.types.PointerInformation)(*store, target);
 	if (coreId == Core.callInformation) return ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, target);
 	if (coreId == Core.functionSignature)
-		return ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(*store, target)
+		return (ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(*store, target)
+				|| ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, target))
 			&& ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(*store, target)
 			&& !ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, target);
 	if (coreId == Core.comptimeValue)
@@ -1086,7 +1087,7 @@ private doir.core.host.HookResult projectCoreTypeField(ref doir.core.evaluation.
 		return doir.core.host.HookResult.done;
 	}
 	if (coreId == Core.comptimeValue)
-		return projectComptimeValueField(*store, target, targetIndex, fieldName, outValue);
+		return projectComptimeValueField(evaluation, target, targetIndex, fieldName, outValue);
 	if (coreId == Core.fieldLayout && fieldName == "offset_bits") {
 		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, target);
 		if (parent !is null && dependsOnPointerWidth(evaluation, parent.parent, 0))
@@ -1103,11 +1104,12 @@ private doir.core.host.HookResult projectCoreTypeField(ref doir.core.evaluation.
 	return doir.core.host.HookResult.pending;
 }
 
-private doir.core.host.HookResult projectComptimeValueField(ref const ecrs.context.Context store, ecrs.registry.EntityId target, uint targetIndex, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+private doir.core.host.HookResult projectComptimeValueField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, uint targetIndex, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+	auto store = evaluation.store;
 	doir.core.components.semantics.Comptime value;
-	if (const folded = doir.core.components.lowering.findPerTarget!(doir.core.components.semantics.Comptime)(store, target, targetIndex)) {
+	if (const folded = doir.core.components.lowering.findPerTarget!(doir.core.components.semantics.Comptime)(*store, target, targetIndex)) {
 		value = *folded;
-	} else if (const literal = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(store, target)) {
+	} else if (const literal = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*store, target)) {
 		value = comptimeFromLiteral(*literal);
 	} else {
 		return doir.core.host.HookResult.pending;
@@ -1115,7 +1117,12 @@ private doir.core.host.HookResult projectComptimeValueField(ref const ecrs.conte
 	if (fieldName == "kind") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], comptimeKindCode(value.kind), doir.core.components.semantics.ComptimeKind.integer);
 	else if (fieldName == "bits") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], value.bits, doir.core.components.semantics.ComptimeKind.integer);
 	else if (fieldName == "entity_reference") outValue = doir.core.components.semantics.Comptime([value.entity], 0, doir.core.components.semantics.ComptimeKind.entity);
-	else return doir.core.host.HookResult.pending;
+	else if (fieldName == "bytes_value") {
+		if (value.kind == doir.core.components.semantics.ComptimeKind.bytes || value.kind == doir.core.components.semantics.ComptimeKind.vector)
+			outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], value.bits, doir.core.components.semantics.ComptimeKind.bytes);
+		else
+			return projectInternedBytes(evaluation, null, outValue);
+	} else return doir.core.host.HookResult.pending;
 	return doir.core.host.HookResult.done;
 }
 

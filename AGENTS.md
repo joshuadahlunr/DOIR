@@ -43,6 +43,8 @@ Three reference codebases guide implementation (`rustc-architecture.md` summariz
 | Mizu instruction table | `dub build --config=gen-mizu --compiler=ldc2 && bin/gen-mizu --check architectures/architecture.mizu.instructions.doir` (write it without `--check` after Mizu changes) |
 | Mizu programs | `uv run tests/mizu_run.py` (build `bin/doir` first; runs on MizuRunner, `$MIZU_RUNNER` or `mizu` on `PATH`, else skipped) |
 | Native x86-64 programs | `uv run tests/native_run.py` (build `bin/doir` first) |
+| Portable C11 programs | `uv run tests/c_run.py` (build `bin/doir` first) |
+| DOIR+ preprocessor | `uv run tests/doirp_run.py` (build `bin/doir` first) |
 | Multi-target & bridges | `python3 tests/multitarget_run.py` (build `bin/doir` first) |
 | Standard library & `std.os` | `python3 tests/std_run.py` (build `bin/doir` first) |
 | Full JIT C99 embedding (`libdoir`) | `python3 tests/embed_full_test.py` |
@@ -110,7 +112,7 @@ DOIR's debug and unittest builds are optimized, since Mizu's dispatch needs tail
 - `doir.spec.md`: The normative language specification (`docs/minimal-core-spec.md` is its companion interface blueprint for pinned ECRS IDs, `[STD-Machine]`, and pure-DOIR libraries).
   Cite rule tags (`M-Flag`, `R-Unqual`, `L-Stage`, `D-Deduce`, …) in code and commits; rule tags do not count toward the 25-word comment cap.
 - `std/standard.doir` and `std/standard.os.doir` (pasted into `std` as `std.os`): The canonical interfaces; `std/standard.emulated.doir` holds the software bodies.
-  A target is an architecture ISA (`architectures/architecture.x86.doir`, `architectures/architecture.x86.64.doir`, `architectures/architecture.mizu.doir`, matching `reference/architecture.doir`), a calling-convention ABI (`abis/abi.x86_64.sysv.doir`, `abis/abi.x86_64.win64.doir`, `abis/abi.x86_32.sysv.doir`, `abis/abi.mizu.doir`, matching `reference/abi.doir`), an operating system (`os/os.linux.doir`, `os.windows.doir`, `os.freestanding.doir`, matching `reference/operating_system.doir`), and an executable format (`formats/format.elf.doir`, `format.pe.doir`, `format.flat.doir`, `format.hex.doir`, `format.mizu.doir`, `format.jit.doir`, matching `reference/format.doir`) pasted into one backend namespace (`OS-Target`); never put format sections or headers in an OS, ABI, or architecture (`O-Format`).
+  A target is an architecture ISA (`architectures/architecture.x86.doir`, `architectures/architecture.x86.64.doir`, `architectures/architecture.mizu.doir`, `architectures/architecture.c.doir`, matching `reference/architecture.doir`), a calling-convention ABI (`abis/abi.x86_64.sysv.doir`, `abis/abi.x86_64.win64.doir`, `abis/abi.x86_32.sysv.doir`, `abis/abi.mizu.doir`, `abis/abi.c.doir`, matching `reference/abi.doir`), an operating system (`os/os.linux.doir`, `os.windows.doir`, `os.freestanding.doir`, `os.c.doir`, matching `reference/operating_system.doir`), and an executable format (`formats/format.elf.doir`, `format.pe.doir`, `format.flat.doir`, `format.hex.doir`, `format.mizu.doir`, `format.jit.doir`, `format.c.doir`, matching `reference/format.doir`) pasted into one backend namespace (`OS-Target`); never put format sections or headers in an OS, ABI, or architecture (`O-Format`).
   `tests/legacy/` keeps the legacy compiler's programs, which do not build here.
 - If code contradicts `doir.spec.md`, the spec wins unless recorded in Part III (Divergences).
 - `roadmap.md` is the build plan; `rustc-architecture.md`, `roslyn-architecture.md`, and `ir-design.md` are references, not mandates.

@@ -1,0 +1,166 @@
+// Portable C11 operating-system layer (`OS-Sig`, `OS-Target`): all 43 `std.os` primitives kept flat for `format.c.doir`.
+// `format.c.doir` emits portable POSIX and Windows C11 runtime helpers implementing each `std.os.*` call.
+// Pair in a backends file with `architecture.c.doir`, `abi.c.doir`, and `format.c.doir`.
+
+instant : type = {
+	seconds : machine.pointer_sized
+	nanoseconds : machine.pointer_sized
+}
+instant_pointer : type = compiler.pointer(instant)
+
+// The 43 required `std.os` primitives kept intact in lowered IR (`OS-Sig`, `I-Extern`).
+export std : namespace = {
+	os : namespace = {
+		files : namespace = {
+			standard_input : () -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			standard_output : () -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			standard_error : () -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			open : (path: compiler.byte_pointer, flags: machine.pointer_sized, permissions: machine.pointer_sized) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			close : (h: machine.pointer_difference) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			read : (h: machine.pointer_difference, buffer: compiler.byte_pointer, length: machine.pointer_sized) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			write : (h: machine.pointer_difference, buffer: compiler.byte_pointer, length: machine.pointer_sized) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			seek : (h: machine.pointer_difference, offset: machine.pointer_difference, origin: machine.pointer_sized) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			remove : (path: compiler.byte_pointer) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			rename : (from: compiler.byte_pointer, to: compiler.byte_pointer) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+		}
+
+		directories : namespace = {
+			create : (path: compiler.byte_pointer, permissions: machine.pointer_sized) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			remove : (path: compiler.byte_pointer) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			open : (path: compiler.byte_pointer) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			next : (h: machine.pointer_difference, buffer: compiler.byte_pointer, capacity: machine.pointer_sized) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			close : (h: machine.pointer_difference) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			current : (buffer: compiler.byte_pointer, capacity: machine.pointer_sized) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			change : (path: compiler.byte_pointer) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+		}
+
+		process : namespace = {
+			exit_t : type = (status: machine.u8) -> void
+			_ : type = compiler.mark_terminator(exit_t)
+			exit : exit_t = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			argument_count : () -> machine.pointer_sized = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			argument : (index: machine.pointer_sized, buffer: compiler.byte_pointer, capacity: machine.pointer_sized) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			environment : (name: compiler.byte_pointer, buffer: compiler.byte_pointer, capacity: machine.pointer_sized) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+		}
+
+		memory : namespace = {
+			page_size : () -> machine.pointer_sized = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			map : (length: machine.pointer_sized, protection: machine.pointer_sized) -> compiler.byte_pointer = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			unmap : (address: compiler.byte_pointer, length: machine.pointer_sized) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			protect : (address: compiler.byte_pointer, length: machine.pointer_sized, protection: machine.pointer_sized) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+		}
+
+		time : namespace = {
+			monotonic : (out: instant_pointer) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			wall_clock : (out: instant_pointer) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			sleep : (seconds: machine.pointer_sized, nanoseconds: machine.pointer_sized) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+		}
+
+		threads : namespace = {
+			start : (entry_address: compiler.byte_pointer, argument: compiler.byte_pointer) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			join : (thread: machine.pointer_difference) -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			yield : () -> machine.pointer_difference = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			create_lock : () -> compiler.byte_pointer = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			free_lock : (obj: compiler.byte_pointer) -> void = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			acquire : (obj: compiler.byte_pointer) -> void = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			release : (obj: compiler.byte_pointer) -> void = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			create_condition : () -> compiler.byte_pointer = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			free_condition : (obj: compiler.byte_pointer) -> void = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			wait : (condition: compiler.byte_pointer, lock: compiler.byte_pointer) -> void = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			wake_one : (obj: compiler.byte_pointer) -> void = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			wake_all : (obj: compiler.byte_pointer) -> void = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+		}
+
+		heap : namespace = {
+			allocate : (size: machine.pointer_sized, alignment: machine.pointer_sized) -> compiler.byte_pointer = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			reallocate : (p: compiler.byte_pointer, size: machine.pointer_sized, alignment: machine.pointer_sized) -> compiler.byte_pointer = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+			free : (p: compiler.byte_pointer) -> void = {
+				_ : compiler.pointer_sized = compiler.position(object.code)
+			}
+		}
+	}
+}

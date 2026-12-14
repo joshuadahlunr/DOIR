@@ -22,6 +22,7 @@ module doir.core.types;
 static import diagnose;
 static import doir.core.components.ast;
 static import doir.core.components.effects;
+static import doir.core.components.lowering;
 static import doir.core.components.semantics;
 static import doir.core.components.types;
 static import doir.core.evaluation;
@@ -45,6 +46,21 @@ version(unittest) static import fp.testing;
 
 // --- shapes and flags --------------------------------------------------------
 
+private bool isDetachedLoweredRoot(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	return ecrs.context.hasComponent!(doir.core.components.ast.Block)(store, entity)
+		&& ecrs.context.hasComponent!(doir.core.components.ast.FunctionInputs)(store, entity)
+		&& !ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(store, entity)
+		&& !ecrs.context.hasComponent!(doir.core.components.ast.Parent)(store, entity);
+}
+
+private bool isDetachedLoweredEntity(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	if (ecrs.context.hasComponent!(doir.core.components.lowering.LoweredFrom)(store, entity)) return true;
+	if (isDetachedLoweredRoot(store, entity)) return true;
+	if (const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(store, entity))
+		return isDetachedLoweredRoot(store, parent.parent);
+	return false;
+}
+
 /// Evaluates `e` if nothing has asked what it is yet, so what a reader needs of it, such as a base type's folded layout or a field's resolved type, is there (`R-Order`).
 /// One already being evaluated is read as it stands, so a reader inside its own evaluation asks nothing twice.
 /// A failure is reported by the evaluation; it returns nothing.
@@ -65,6 +81,7 @@ version(unittest) static import fp.testing;
 /// ---
 void demand(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
 	if (entity == ecrs.registry.invalidEntity) return;
+	if (isDetachedLoweredEntity(*evaluation.store, entity)) return;
 	if (doir.core.evaluation.stateOf(evaluation, entity, doir.core.evaluation.Question.value) != doir.core.evaluation.State.unasked) return;
 	// A caller that memoizes each declaration's answer evaluates it, so the writes and reads are that answer's.
 	if (evaluation.demand.ensureEvaluated !is null && evaluation.demand.ensureEvaluated(evaluation.demand.context, entity)) return;
@@ -1012,4 +1029,24 @@ version(unittest) {
 	assert(!v3Layout.isNull, "vec3<f32> layout succeeds");
 	assert(v3Layout.get == Layout(96, 128), "vec3<f32> has size 96 bits and align 128 bits");
 	assert(stride(v3Layout.get) == 128, "vec3<f32> has stride 128 bits");
+}
+
+@system unittest { // demand skips detached lowered IR entities so attribute inspection never comptime-folds lowered runtime statements
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	auto evaluation = doir.core.evaluation.Evaluation(&store);
+	scope(exit) doir.core.evaluation.free(evaluation);
+	immutable root = ecrs.context.addEntity(store);
+	ecrs.context.addComponent!(doir.core.components.ast.Block)(store, root);
+	ecrs.context.addComponent!(doir.core.components.ast.FunctionInputs)(store, root);
+	immutable stmt = ecrs.context.addEntity(store);
+	*ecrs.context.addComponent!(doir.core.components.ast.Parent)(store, stmt) = doir.core.components.ast.Parent([root]);
+	immutable provenanceStmt = ecrs.context.addEntity(store);
+	*ecrs.context.addComponent!(doir.core.components.lowering.LoweredFrom)(store, provenanceStmt) = doir.core.components.lowering.LoweredFrom([root], doir.core.components.lowering.RegionRole.statement);
+	demand(evaluation, root);
+	demand(evaluation, stmt);
+	demand(evaluation, provenanceStmt);
+	assert(doir.core.evaluation.stateOf(evaluation, root, doir.core.evaluation.Question.value) == doir.core.evaluation.State.unasked, "detached lowered root is not semantically evaluated");
+	assert(doir.core.evaluation.stateOf(evaluation, stmt, doir.core.evaluation.Question.value) == doir.core.evaluation.State.unasked, "detached lowered child statement is not semantically evaluated");
+	assert(doir.core.evaluation.stateOf(evaluation, provenanceStmt, doir.core.evaluation.Question.value) == doir.core.evaluation.State.unasked, "entity with LoweredFrom is not semantically evaluated");
 }

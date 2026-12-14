@@ -454,6 +454,7 @@ private Folding dispatch(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	if (inlineBoot != Folding.notACall) return inlineBoot;
 	char[128] compilerPathBuf;
 	const compilerPath = doir.core.profile.builtinPath(evaluation, callee, compilerPathBuf);
+	if (compilerPath == "return" || compilerPath == "block_result") return Folding.pending;
 	if (auto compilerHook = doir.core.host.findCompilerBuiltin(compilerPath))
 		return fromHookResult(compilerHook(&evaluation, site, declaration, callee, values.ptr, values.length, &result));
 	if (isHookedBuiltin(evaluation, callee)) return foldBuiltin(evaluation, site, declaration, callee, values, result);
@@ -646,7 +647,7 @@ private Folding runDeclarations(ref doir.core.evaluation.Evaluation evaluation, 
 			auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, entity);
 			auto arguments = inputs is null ? null : fp.dynarray.slice(inputs.related);
 			char[128] builtinBuf;
-			immutable isTerminator = path == terminator || (terminator == "return" && path.length == 0 && doir.core.profile.builtinPath(evaluation, resolvedCallee, builtinBuf) == "return");
+			immutable isTerminator = path == terminator || (path.length == 0 && doir.core.profile.builtinPath(evaluation, resolvedCallee, builtinBuf) == terminator);
 			if (isTerminator) {
 				const handed = arguments.length != 1 ? typeof(valueIn(evaluation, null, entity)).init : valueIn(evaluation, &frame, arguments[0]);
 				if (handed.isNull) return Folding.pending;
@@ -892,8 +893,12 @@ bool isRuntimeCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry
 	if (calleeFlags(evaluation, declaration) & doir.core.components.ast.Flags.NeverComptime) return true;
 	// A block's terminator hands its value back where lowering splices the block, and control flow runs blocks (B-Inline, B-If, B-Loop).
 	char[256] buffer;
-	const path = pathBelowStd(evaluation, through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, declaration).callee), buffer);
+	immutable callee = through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, declaration).callee);
+	const path = pathBelowStd(evaluation, callee, buffer);
 	if (path == "block_result" || path == "return" || path == "if" || path == "while" || path == "for") return true;
+	char[128] builtinBuf;
+	const builtinPath = doir.core.profile.builtinPath(evaluation, callee, builtinBuf);
+	if (builtinPath == "block_result" || builtinPath == "return") return true;
 	auto inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, declaration);
 	if (inputs is null) return false;
 	foreach (argument; fp.dynarray.slice(inputs.related))
@@ -942,7 +947,7 @@ version(unittest) {
 	static import doir.core.parse;
 	static import doir.core.semantics;
 
-	private enum builtinText = "type : type = {}\ndeduced_type : type = {}\nnamespace : type = {}\nblock : type = {}\ncompiler : namespace = {\n\tentity : type = {}\n\tbase_type : type\n\tpointer : type\n\t%1b : u64 = 1\n\t%64b : u64 = 64\n\tbit : type = base_type(%1b, %1b)\n\tu64 : type = base_type(%64b, %64b)\n\tfield_of : (T: deduced type, value: T, field: entity) -> _\n"
+	private enum builtinText = "type : type = {}\ndeduced_type : type = {}\nnamespace : type = {}\nblock : type = {}\ncompiler : namespace = {\n\tentity : type = {}\n\tbase_type : type\n\tpointer : type\n\t%1b : u64 = 1\n\t%64b : u64 = 64\n\tbit : type = base_type(%1b, %1b)\n\tu64 : type = base_type(%64b, %64b)\n\treturn : (T: deduced type, value: T) -> T\n\tblock_result : (T: deduced type, value: T) -> T\n\tfield_of : (T: deduced type, value: T, field: entity) -> _\n"
 		~ "\tattributes : namespace = {\n\t\thas : (target: entity, id: u64) -> bit\n\t\tget : (target: entity, id: u64) -> _\n\t\tflags : type = {\n\t\t\tbits : u64\n\t\t}\n\t\ttype_definition : type = {\n\t\t\tsize_bits : u64\n\t\t\talign_bits : u64\n\t\t\tstride_bits : u64\n\t\t\tunique : u64\n\t\t}\n\t}\n"
 		~ "\tbuilder : namespace = {\n\t\tapply_flag : (target: entity, flag_bit: u64) -> entity\n\t}\n}\n";
 
@@ -1105,4 +1110,23 @@ version(unittest) {
 	assert(calls == 1, "the hook runs once for the one call");
 	assert(through(store, entries[2]) == entries[0], "the type the hook hands back is aliased (A-Bind)");
 	assert(fp.dynarray.size(evaluation.diagnostics) == 0, "folding through the hook reports nothing");
+}
+
+@system unittest { // `compiler.block_result` terminates a spliced `std.if` block during comptime folding without invoking `builtinHook` (C-Splice, H-Boot)
+	static extern(C) doir.core.host.HookResult rejectBuiltin(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)*, size_t, doir.core.components.semantics.Comptime*) @nogc nothrow {
+		doir.core.evaluation.pending(*cast(doir.core.evaluation.Evaluation*) host, call, "unexpected builtinHook call");
+		return doir.core.host.HookResult.pending;
+	}
+	Fixture fixture;
+	setUp(fixture, "choose : (flag: std.u1) -> std.u8 = {\n"
+		~ "\tyes : block = {\n\t\ta : std.u8 = 7\n\t\t_ : _ = compiler.block_result(a)\n\t}\n"
+		~ "\tno : block = {\n\t\tb : std.u8 = 9\n\t\t_ : _ = compiler.block_result(b)\n\t}\n"
+		~ "\tout : std.u8 = std.if(flag, yes, no)\n\t_ : _ = compiler.return(out)\n}\n"
+		~ "f0 : std.u1 = 0\nr0 : std.u8 = choose(f0)\n");
+	scope(exit) tearDown(fixture);
+	fixture.evaluation.program = fixture.root;
+	fixture.evaluation.builtinHook = &rejectBuiltin;
+	assert(doir.core.semantics.evaluate(fixture.evaluation, entry(fixture, 2), null), "comptime call using compiler.block_result evaluates");
+	assert(fixture.evaluation.pendingAt == ecrs.registry.invalidEntity, "compiler.block_result folds without pending or calling builtinHook");
+	assert(valueOf(fixture.evaluation, entry(fixture, 2)).get.bits == 9, "else branch result is returned");
 }

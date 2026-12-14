@@ -1,0 +1,63 @@
+// Portable C11 ABI layer (`T-Sig`, `REG-Phys`): delegates calling convention and stack layout to the C compiler.
+// Pair in a backends file with `architecture.c.doir`, `os.c.doir`, and `format.c.doir`.
+
+// Minimal register-class closure merged into `machine` (`R-Merge`, `REG-Phys`).
+export machine : namespace = {
+	_ : compiler.assembler.register = compiler.assembler.caller_saved_registers(r0, r1)
+	_ : compiler.assembler.register = compiler.assembler.begin_register_allocation()
+}
+
+// Required calling-convention hook stubs merged into `compiler_impl` (`T-Sig`).
+// C11 emits structured C functions and calls directly in `format.c.doir`, so machine emitters never execute.
+export compiler_impl : namespace = {
+	frame_t : type = (function: compiler.entity)
+	_ : type = compiler.never_comptime(frame_t)
+	prologue : frame_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	epilogue : frame_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+
+	pass_arguments_t : type = (call: compiler.entity, index: machine.pointer_sized)
+	_ : type = compiler.never_comptime(pass_arguments_t)
+	pass_arguments : pass_arguments_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+
+	transfer_t : type = (function: compiler.entity, call: compiler.entity)
+	_ : type = compiler.never_comptime(transfer_t)
+	call : transfer_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	tail_call : transfer_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+
+	indirect_transfer_t : type = (target_register: compiler.assembler.register, call: compiler.entity)
+	_ : type = compiler.never_comptime(indirect_transfer_t)
+	call_indirect : indirect_transfer_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	tail_call_indirect : indirect_transfer_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+
+	emit_return_t : type = (T: deduced type, value: T, function: compiler.entity)
+	_ : type = compiler.never_comptime(emit_return_t)
+	emit_return : emit_return_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+
+	spill_t : type = (T: type, register: compiler.assembler.register, offset: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(spill_t)
+	load_spill : spill_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	store_spill : spill_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	load_stack_argument : spill_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+}

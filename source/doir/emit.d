@@ -251,10 +251,17 @@ struct EmittedResult {
 	}
 }
 
+/// Whether `PlaceSections` gathers machine-code contributions (`binary`) or only lowered IR and static symbols (`structured`).
+enum PlaceMode : ubyte {
+	binary, /// Gather per-function `EmitFunction` contributions for native/VM targets.
+	structured, /// Skip `EmitFunction` and expose lowered IR bodies directly for high-level targets (e.g. C11).
+}
+
 /// Bit-moveable memoization key for `PlaceSections`: one program root placed onto one target backend.
 struct PlaceKey {
 	mixin ecrs.relation.Relates!("program", "target");
 	size_t targetIndex = 0; /// Per-target component index.
+	PlaceMode mode = PlaceMode.binary; /// Binary vs structured placement mode.
 }
 
 /// Memoized value of `PlaceSections`: placed sections, symbols, and remaining unresolved import relocations.
@@ -942,11 +949,8 @@ private doir.passes.PassOutcome passPlaceSections(ref doir.passes.PassContext co
 	auto pipeline = cast(EmitPipeline*) context.driver;
 	if (pipeline is null || pipeline.state is null || pipeline.emission is null) return doir.passes.PassOutcome.done;
 	if (!pipeline.inlined || pipeline.state.runtimeLines == 0 || pipeline.sectionsPlaced) return doir.passes.PassOutcome.done;
-	if (!pipeline.loweredFunctions) {
-		cast(void) failEmit(*context.evaluation, context.edgeSite, "L-Lower: `place_sections` requires `lower_functions` to run first", "add `lower_functions` before `place_sections` in the lowering schedule");
-		return doir.passes.PassOutcome.failed;
-	}
-	const placed = doir.query.query!PlaceSections(*context.engine, PlaceKey([context.program, context.target], context.targetIndex));
+	immutable mode = pipeline.loweredFunctions ? PlaceMode.binary : PlaceMode.structured;
+	const placed = doir.query.query!PlaceSections(*context.engine, PlaceKey([context.program, context.target], context.targetIndex, mode));
 	if (placed is null) {
 		context.evaluation.refused = true;
 		return doir.passes.PassOutcome.failed;
@@ -1168,10 +1172,12 @@ private PlacedResult computePlaceSections(ref doir.query.QueryEngine engine, Pla
 	fp.dynarray.DynamicArray!FunctionKey worklist;
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) imports;
 	fp.dynarray.DynamicArray!(doir.core.emission.PlacedContribution) items;
+	fp.dynarray.DynamicArray!(doir.core.emission.PlacedCallTarget) callTargets;
 	scope(exit) {
 		fp.dynarray.free(worklist);
 		fp.dynarray.free(imports);
 		fp.dynarray.free(items);
+		fp.dynarray.free(callTargets);
 	}
 	immutable discovered = collectReachable(engine, *state, *evaluation, programKey, worklist, imports, false);
 	if (discovered != doir.core.lowering.Lowered.done) {
@@ -1185,29 +1191,11 @@ private PlacedResult computePlaceSections(ref doir.query.QueryEngine engine, Pla
 		}
 		return result;
 	}
-	foreach (fnKey; fp.dynarray.slice(worklist)) {
-		const emitted = doir.query.query!EmitFunction(engine, fnKey);
-		if (emitted is null) {
-			doir.query.fail(engine);
-			result.outcome = doir.core.lowering.Lowered.failed;
-			return result;
-		}
-		if (emitted.outcome != doir.core.lowering.Lowered.done) {
-			result.outcome = emitted.outcome;
-			result.pendingAt = emitted.pendingAt;
-			result.pendingReason = emitted.pendingReason;
-			return result;
-		}
-		const slot = doir.core.emit.ensureSlot(state.core, *evaluation, fnKey);
-		if (slot is null || !fp.dynarray.pushBack(items, doir.core.emission.PlacedContribution(slot.symbol, &emitted.contribution))) {
-			doir.query.fail(engine);
-			result.outcome = doir.core.lowering.Lowered.failed;
-			return result;
-		}
-	}
+	if (!collectPlacedItems(engine, *state, *evaluation, key, fp.dynarray.slice(worklist), items, callTargets, result))
+		return result;
 	immutable useExportEntry = !state.emitProgramRoot && state.exportedEntries.length > 0;
 	immutable entrySymbol = useExportEntry ? state.exportedEntries[0] : key.program;
-	immutable ok = doir.core.emission.placeSections(*evaluation, *emission, key.target, entrySymbol, fp.dynarray.slice(items), fp.dynarray.slice(imports), result.placed);
+	immutable ok = doir.core.emission.placeSections(*evaluation, *emission, key.target, entrySymbol, fp.dynarray.slice(items), fp.dynarray.slice(imports), result.placed, fp.dynarray.slice(callTargets));
 	result.outcome = ok ? doir.core.lowering.Lowered.done : doir.core.lowering.Lowered.failed;
 	transferDiagnostics(engine, *evaluation, reported);
 	if (evaluation.refused) {
@@ -1215,6 +1203,70 @@ private PlacedResult computePlaceSections(ref doir.query.QueryEngine engine, Pla
 		doir.query.fail(engine);
 	}
 	return result;
+}
+
+private bool collectPlacedItems(ref doir.query.QueryEngine engine, ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, PlaceKey key, const(FunctionKey)[] worklist, ref fp.dynarray.DynamicArray!(doir.core.emission.PlacedContribution) items, ref fp.dynarray.DynamicArray!(doir.core.emission.PlacedCallTarget) callTargets, ref PlacedResult result) {
+	foreach (fnKey; worklist) {
+		const lowered = doir.query.query!LowerFunction(engine, fnKey);
+		if (lowered is null) {
+			doir.query.fail(engine);
+			result.outcome = doir.core.lowering.Lowered.failed;
+			return false;
+		}
+		if (lowered.outcome != doir.core.lowering.Lowered.done) {
+			result.outcome = lowered.outcome;
+			result.pendingAt = lowered.pendingAt;
+			result.pendingReason = lowered.pendingReason;
+			return false;
+		}
+		const(doir.core.emission.Contribution)* contrib = null;
+		if (key.mode == PlaceMode.binary) {
+			const emitted = doir.query.query!EmitFunction(engine, fnKey);
+			if (emitted is null) {
+				doir.query.fail(engine);
+				result.outcome = doir.core.lowering.Lowered.failed;
+				return false;
+			}
+			if (emitted.outcome != doir.core.lowering.Lowered.done) {
+				result.outcome = emitted.outcome;
+				result.pendingAt = emitted.pendingAt;
+				result.pendingReason = emitted.pendingReason;
+				return false;
+			}
+			contrib = &emitted.contribution;
+		}
+		const slot = doir.core.emit.ensureSlot(state.core, evaluation, fnKey);
+		if (slot is null || !fp.dynarray.pushBack(items, doir.core.emission.PlacedContribution(slot.symbol, contrib, lowered.lowered.root))) {
+			doir.query.fail(engine);
+			result.outcome = doir.core.lowering.Lowered.failed;
+			return false;
+		}
+		if (!collectCallTargets(state, evaluation, fnKey, lowered.lowered, callTargets)) {
+			doir.query.fail(engine);
+			result.outcome = doir.core.lowering.Lowered.failed;
+			return false;
+		}
+	}
+	return true;
+}
+
+private bool collectCallTargets(ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, FunctionKey callerKey, ref const doir.core.lowering.LoweredFunction lowered, ref fp.dynarray.DynamicArray!(doir.core.emission.PlacedCallTarget) callTargets) {
+	foreach (ref calleeRef; fp.dynarray.slice(lowered.callees)) {
+		ecrs.registry.EntityId targetSym = ecrs.registry.invalidEntity;
+		if (ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*evaluation.store, calleeRef.routine)) {
+			targetSym = calleeRef.routine;
+		} else {
+			FunctionKey calleeKey;
+			if (!doir.core.emit.buildCalleeKey(lowered, calleeRef, callerKey.target, callerKey.targetIndex, calleeKey))
+				continue;
+			const calleeSlot = doir.core.emit.ensureSlot(state.core, evaluation, calleeKey);
+			if (calleeSlot is null) return false;
+			targetSym = calleeSlot.symbol;
+		}
+		if (!fp.dynarray.pushBack(callTargets, doir.core.emission.PlacedCallTarget([calleeRef.callSite, targetSym])))
+			return false;
+	}
+	return true;
 }
 
 

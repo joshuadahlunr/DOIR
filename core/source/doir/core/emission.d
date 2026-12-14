@@ -221,7 +221,7 @@ enum OutputKind : ubyte {
 
 /// One symbol in a `PlacedObject`: a defined function, static slot, section pointer, entry point, or dynamic library import (`O-Format`).
 struct PlacedSymbol {
-	mixin ecrs.relation.Relates!"entity";
+	mixin ecrs.relation.Relates!("entity", "loweredRoot");
 	fp.string.String name; /// ABI symbol name (`M-SymbolName` or declared name); owned.
 	size_t section; /// Defining section handle (0 for imported symbols).
 	ulong offset; /// Byte offset inside `section` (0 for imported symbols).
@@ -231,19 +231,26 @@ struct PlacedSymbol {
 	fp.string.String libraryPath; /// Library loader path for imported symbols; owned.
 }
 
-/// Input pairing one emitted symbol entity with its isolated `Contribution` for `placeSections`.
-struct PlacedContribution {
-	ecrs.registry.EntityId symbol = ecrs.registry.invalidEntity; /// Function or entry entity represented by `contribution`.
-	const(Contribution)* contribution = null; /// Borrowed isolated contribution emitted for `symbol`.
+/// Resolved direct call target pairing one lowered call statement entity with its `PlacedSymbol` target entity (`O-Format`).
+struct PlacedCallTarget {
+	mixin ecrs.relation.Relates!("call", "symbol");
 }
 
-/// Complete placed object for one target (`roadmap.md` Phase 9): placed sections, symbols, remaining unresolved import relocations, and entity code spans.
+/// Input pairing one emitted symbol entity with its isolated `Contribution` and detached lowered root for `placeSections`.
+struct PlacedContribution {
+	ecrs.registry.EntityId symbol = ecrs.registry.invalidEntity; /// Function or entry entity represented by `contribution`.
+	const(Contribution)* contribution = null; /// Borrowed isolated contribution emitted for `symbol`, or null for high-level ECRS backends.
+	ecrs.registry.EntityId loweredRoot = ecrs.registry.invalidEntity; /// Detached lowered flat-ANF block root of `symbol`, or `invalidEntity`.
+}
+
+/// Complete placed object for one target (`roadmap.md` Phase 9): placed sections, symbols, remaining unresolved import relocations, entity code spans, and resolved direct call targets.
 struct PlacedObject {
 	mixin ecrs.relation.Relates!"entry" EntryRel;
 	fp.dynarray.DynamicArray!PlacedSection sections; /// Placed sections in handle order; owned.
 	fp.dynarray.DynamicArray!PlacedSymbol symbols; /// Defined and imported symbols; owned.
 	fp.dynarray.DynamicArray!Relocation relocations; /// Unresolved relocations (imports) remaining for the format writer; owned.
 	fp.dynarray.DynamicArray!SpanEntry spans; /// Placed per-entity byte spans (`CodeSpan` ID 17); owned.
+	fp.dynarray.DynamicArray!PlacedCallTarget callTargets; /// Direct lowered call statements resolved to their target symbols; owned.
 	bool ok = false; /// True when placement and internal relocation resolution succeeded.
 
 	/// Remaps every entity id held inside `entry`, `symbols`, `relocations`, and `spans` (`E-Remap`).
@@ -266,6 +273,7 @@ struct PlacedObject {
 		foreach (ref sym; fp.dynarray.slice(self.symbols)) PlacedSymbol.remapEntities(sym, remap);
 		foreach (ref reloc; fp.dynarray.slice(self.relocations)) Relocation.remapEntities(reloc, remap);
 		foreach (ref span; fp.dynarray.slice(self.spans)) SpanEntry.remapEntities(span, remap);
+		foreach (ref callTarget; fp.dynarray.slice(self.callTargets)) PlacedCallTarget.remapEntities(callTarget, remap);
 	}
 
 	/// Hashes placed sections, symbols, relocations, and spans for `fp.lifecycle.contentHash`.
@@ -291,6 +299,7 @@ struct PlacedObject {
 		}
 		foreach (ref sym; fp.dynarray.slice(self.symbols)) {
 			hash = fp.algorithms.combine(hash, sym.entity);
+			hash = fp.algorithms.combine(hash, sym.loweredRoot);
 			hash = fp.algorithms.combine(hash, sym.section);
 			hash = fp.algorithms.combine(hash, sym.offset);
 			hash = fp.algorithms.combine(hash, sym.size);
@@ -308,6 +317,10 @@ struct PlacedObject {
 			hash = fp.algorithms.combine(hash, span.section);
 			hash = fp.algorithms.combine(hash, span.startOffset);
 			hash = fp.algorithms.combine(hash, span.endOffset);
+		}
+		foreach (ref callTarget; fp.dynarray.slice(self.callTargets)) {
+			hash = fp.algorithms.combine(hash, callTarget.call);
+			hash = fp.algorithms.combine(hash, callTarget.symbol);
 		}
 		return cast(size_t) hash;
 	}
@@ -619,6 +632,7 @@ void free(ref PlacedObject placed) {
 	fp.dynarray.free(placed.symbols);
 	fp.dynarray.free(placed.relocations);
 	fp.dynarray.free(placed.spans);
+	fp.dynarray.free(placed.callTargets);
 	placed = PlacedObject.init;
 }
 
@@ -665,7 +679,8 @@ bool placedEqual(ref const PlacedObject first, ref const PlacedObject second) {
 	const rightSym = fp.dynarray.slice(second.symbols);
 	if (leftSym.length != rightSym.length) return false;
 	foreach (i; 0 .. leftSym.length) {
-		if (leftSym[i].entity != rightSym[i].entity || leftSym[i].section != rightSym[i].section
+		if (leftSym[i].entity != rightSym[i].entity || leftSym[i].loweredRoot != rightSym[i].loweredRoot
+			|| leftSym[i].section != rightSym[i].section
 			|| leftSym[i].offset != rightSym[i].offset || leftSym[i].size != rightSym[i].size
 			|| leftSym[i].isImported != rightSym[i].isImported || leftSym[i].isExported != rightSym[i].isExported
 			|| fp.string.slice(leftSym[i].name) != fp.string.slice(rightSym[i].name)
@@ -680,7 +695,16 @@ bool placedEqual(ref const PlacedObject first, ref const PlacedObject second) {
 			|| leftRel[i].target != rightRel[i].target || leftRel[i].kind != rightRel[i].kind
 			|| leftRel[i].addend != rightRel[i].addend)
 			return false;
-	return spansEqual(fp.dynarray.slice(first.spans), fp.dynarray.slice(second.spans));
+	return spansEqual(fp.dynarray.slice(first.spans), fp.dynarray.slice(second.spans))
+		&& callTargetsEqual(fp.dynarray.slice(first.callTargets), fp.dynarray.slice(second.callTargets));
+}
+
+private bool callTargetsEqual(const(PlacedCallTarget)[] left, const(PlacedCallTarget)[] right) {
+	if (left.length != right.length) return false;
+	foreach (i; 0 .. left.length)
+		if (left[i].call != right[i].call || left[i].symbol != right[i].symbol)
+			return false;
+	return true;
 }
 
 private bool spansEqual(const(SpanEntry)[] left, const(SpanEntry)[] right) {
@@ -702,6 +726,7 @@ private bool spansEqual(const(SpanEntry)[] left, const(SpanEntry)[] right) {
 ///   contributions = Ordered emitted function contributions (entry first).
 ///   importedCallees = Referenced `ImportedFrom` prototype entities discovered during lowering.
 ///   output = Output `PlacedObject` populated on success (freed on failure).
+///   callTargets = Optional direct lowered call-to-symbol mappings for structured source/IR backends.
 ///
 /// Returns: True if placement and internal relocation resolution succeeded, false on error or refusal.
 /// Examples:
@@ -719,16 +744,20 @@ private bool spansEqual(const(SpanEntry)[] left, const(SpanEntry)[] right) {
 /// assert(placeSections(evaluation, emission, root, root, null, null, placed));
 /// assert(placed.ok);
 /// ---
-bool placeSections(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ecrs.registry.EntityId target, ecrs.registry.EntityId entry, const(PlacedContribution)[] contributions, const(ecrs.registry.EntityId)[] importedCallees, ref PlacedObject output) {
+bool placeSections(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ecrs.registry.EntityId target, ecrs.registry.EntityId entry, const(PlacedContribution)[] contributions, const(ecrs.registry.EntityId)[] importedCallees, ref PlacedObject output, const(PlacedCallTarget)[] callTargets = null) {
 	free(output);
 	output.entry = entry;
 	fp.dynarray.DynamicArray!Relocation pendingRelocs;
 	scope(exit) fp.dynarray.free(pendingRelocs);
 	if (!seedPlacedSections(evaluation, emission, output, pendingRelocs)) return abortPlacement(output);
 	if (!placeSectionPointers(evaluation, output)) return abortPlacement(output);
-	if (!placeContributions(evaluation, emission, contributions, output, pendingRelocs)) return abortPlacement(output);
+	if (!placeContributions(evaluation, emission, target, contributions, output, pendingRelocs)) return abortPlacement(output);
 	if (!placeStaticSlots(evaluation, emission, target, output)) return abortPlacement(output);
 	if (!placeImportedSymbols(evaluation, importedCallees, fp.dynarray.slice(pendingRelocs), output)) return abortPlacement(output);
+	if (callTargets.length != 0 && !fp.dynarray.concatenate(output.callTargets, callTargets)) {
+		evaluation.refused = true;
+		return abortPlacement(output);
+	}
 	assignSectionAddresses(emission, output);
 	RelocationContext context;
 	context.bigEndian = targetByteOrder(evaluation, target) != 0;
@@ -1133,7 +1162,7 @@ doir.core.host.HookResult foldWith(ref doir.core.evaluation.Evaluation evaluatio
 		case Builtin.setAddress: return setAddress(state);
 		case Builtin.sectionsCount, Builtin.sectionsAt, Builtin.sectionsName, Builtin.sectionsFlags, Builtin.sectionsAddress, Builtin.sectionsSize, Builtin.sectionsByteAt:
 			return foldSectionQuery(state, builtin);
-		case Builtin.symbolsCount, Builtin.symbolsAt, Builtin.symbolsName, Builtin.symbolsSection, Builtin.symbolsOffset, Builtin.symbolsSize, Builtin.symbolsIsImported, Builtin.symbolsIsExported, Builtin.symbolsLibraryPath, Builtin.symbolsLibraryPathCount, Builtin.symbolsLibraryPathAt, Builtin.symbolsEntry:
+		case Builtin.symbolsCount, Builtin.symbolsAt, Builtin.symbolsName, Builtin.symbolsSection, Builtin.symbolsOffset, Builtin.symbolsSize, Builtin.symbolsIsImported, Builtin.symbolsIsExported, Builtin.symbolsLibraryPath, Builtin.symbolsLibraryPathCount, Builtin.symbolsLibraryPathAt, Builtin.symbolsEntry, Builtin.symbolsLoweredBody, Builtin.symbolsCallTarget:
 			return foldSymbolQuery(state, builtin);
 		case Builtin.buildOutputKind, Builtin.buildOutputPath:
 			return foldBuildOutputQuery(state, builtin);
@@ -1278,6 +1307,8 @@ private enum Builtin : ubyte {
 	symbolsLibraryPathCount,
 	symbolsLibraryPathAt,
 	symbolsEntry,
+	symbolsLoweredBody,
+	symbolsCallTarget,
 	buildOutputKind,
 	buildOutputPath,
 	relocationsCount,
@@ -1298,7 +1329,7 @@ private static immutable string[Builtin.max + 1] builtinNames = [
 	"", "sections.make", "emit", "emit_bytes", "emit_bits", "reserve", "position", "patch", "emit_artifact",
 	"assembler.bit_order", "sections.copy", "sections.pointer_at", "relocate", "sections.set_address",
 	"sections.count", "sections.at", "sections.name", "sections.flags", "sections.address", "sections.size", "sections.byte_at",
-	"symbols.count", "symbols.at", "symbols.name", "symbols.section", "symbols.offset", "symbols.size", "symbols.is_imported", "symbols.is_exported", "symbols.library_path", "symbols.library_path_count", "symbols.library_path_at", "symbols.entry",
+	"symbols.count", "symbols.at", "symbols.name", "symbols.section", "symbols.offset", "symbols.size", "symbols.is_imported", "symbols.is_exported", "symbols.library_path", "symbols.library_path_count", "symbols.library_path_at", "symbols.entry", "symbols.lowered_body", "symbols.call_target",
 	"build.output_kind", "build.output_path",
 	"relocations.count", "relocations.section", "relocations.offset", "relocations.kind", "relocations.addend", "relocations.target",
 	"artifacts.count", "artifacts.size", "artifacts.slice", "artifacts.path", "artifacts.byte_at", "artifacts.copy",
@@ -1309,7 +1340,7 @@ private static immutable size_t[Builtin.max + 1] arities = [
 	0, 3, 2, 2, 3, 2, 1, 3, 2,
 	1, 2, 2, 5, 2,
 	0, 1, 1, 1, 1, 1, 2,
-	0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 0,
+	0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 0, 1, 1,
 	0, 0,
 	0, 1, 1, 1, 1, 1,
 	0, 1, 1, 1, 2, 2,
@@ -1754,11 +1785,19 @@ private doir.core.host.HookResult foldSymbolQuery(ref Fold fold, Builtin builtin
 			return reject(fold, "O-Format: `compiler.symbols.at` index out of bounds", "pass an index below `compiler.symbols.count()`");
 		return entityResult(fold, placed.symbols[cast(size_t) index.get].entity);
 	}
+	if (builtin == Builtin.symbolsCallTarget) {
+		if (fold.arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity)
+			return reject(fold, "O-Format: `compiler.symbols.call_target` expects a call entity", "pass a lowered call statement entity");
+		foreach (ref mapping; fp.dynarray.slice(placed.callTargets))
+			if (mapping.call == fold.arguments[0].entity) return entityResult(fold, mapping.symbol);
+		return entityResult(fold, ecrs.registry.invalidEntity);
+	}
 	if (fold.arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity)
 		return reject(fold, "O-Format: symbol accessor expects a symbol entity", "pass an entity from `compiler.symbols.at` or `compiler.symbols.entry`");
 	const sym = findPlacedSymbol(*placed, fold.arguments[0].entity);
 	if (sym is null)
 		return reject(fold, "O-Format: this entity is not a symbol in the placed object", "pass an entity returned by `compiler.symbols.at` or `compiler.symbols.entry`");
+	if (builtin == Builtin.symbolsLoweredBody) return entityResult(fold, sym.loweredRoot);
 	if (builtin == Builtin.symbolsName) return stringResult(fold, fp.string.slice(sym.name));
 	if (builtin == Builtin.symbolsSection) return done(fold, sym.section);
 	if (builtin == Builtin.symbolsOffset) return done(fold, sym.offset);
@@ -1989,9 +2028,16 @@ private bool appendStaticPayload(ref PlacedSection section, ref const doir.core.
 	return true;
 }
 
-private bool placeContributions(ref doir.core.evaluation.Evaluation evaluation, ref const Emission, const(PlacedContribution)[] contributions, ref PlacedObject output, ref fp.dynarray.DynamicArray!Relocation pendingRelocs) {
+private bool placeContributions(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ecrs.registry.EntityId target, const(PlacedContribution)[] contributions, ref PlacedObject output, ref fp.dynarray.DynamicArray!Relocation pendingRelocs) {
+	immutable codeSec = findObjectSection(evaluation, emission, target, "code");
 	foreach (ref item; contributions) {
-		if (item.contribution is null) continue;
+		if (item.contribution is null) {
+			if (item.symbol != ecrs.registry.invalidEntity && findPlacedSymbol(output, item.symbol) is null) {
+				immutable sec = codeSec == fp.pointer.notFound ? 0 : codeSec;
+				if (!addPlacedSymbol(evaluation, output, item.symbol, sec, 0, 0, false, null, item.loweredRoot)) return false;
+			}
+			continue;
+		}
 		bool recordedSymbol = false;
 		foreach (ref part; fp.dynarray.slice(item.contribution.sections)) {
 			if (part.section >= fp.dynarray.size(output.sections)) continue;
@@ -2004,7 +2050,7 @@ private bool placeContributions(ref doir.core.evaluation.Evaluation evaluation, 
 			immutable startOffset = placedSize(*placedSec);
 			immutable partSize = (placedSec.flags & SectionFlags.zeroFilled) != 0 ? part.reserved : fp.dynarray.size(part.bytes);
 			if (!recordedSymbol && item.symbol != ecrs.registry.invalidEntity && findPlacedSymbol(output, item.symbol) is null) {
-				if (!addPlacedSymbol(evaluation, output, item.symbol, part.section, startOffset, partSize, false, null)) return false;
+				if (!addPlacedSymbol(evaluation, output, item.symbol, part.section, startOffset, partSize, false, null, item.loweredRoot)) return false;
 				recordedSymbol = true;
 			}
 			if ((placedSec.flags & SectionFlags.zeroFilled) != 0) placedSec.reserved += part.reserved;
@@ -2085,10 +2131,11 @@ private bool isRootExportedSymbol(ref doir.core.evaluation.Evaluation evaluation
 	return false;
 }
 
-private bool addPlacedSymbol(ref doir.core.evaluation.Evaluation evaluation, ref PlacedObject output, ecrs.registry.EntityId entity, size_t section, ulong offset, ulong symSize, bool isImported, const(char)[] libPath) {
+private bool addPlacedSymbol(ref doir.core.evaluation.Evaluation evaluation, ref PlacedObject output, ecrs.registry.EntityId entity, size_t section, ulong offset, ulong symSize, bool isImported, const(char)[] libPath, ecrs.registry.EntityId loweredRoot = ecrs.registry.invalidEntity) {
 	const nameText = symbolNameText(evaluation, entity, output.entry);
 	PlacedSymbol sym;
 	sym.entity = entity;
+	sym.loweredRoot = loweredRoot;
 	sym.section = section;
 	sym.offset = offset;
 	sym.size = symSize;
@@ -2662,4 +2709,5 @@ version(unittest) {
 	immutable ubyte[5] expected = ['h', 'i', 0, 0, 0];
 	assert(contents(fixture.emission.sections[2]) == expected[], "the file holds the bytes, then the zeros");
 	static assert(ecrs.registry.hasRemapEntities!SpanEntry, "SpanEntry remaps its entity id");
+	static assert(ecrs.registry.hasRemapEntities!PlacedCallTarget, "PlacedCallTarget remaps its entity ids");
 }

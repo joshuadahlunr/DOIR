@@ -252,6 +252,7 @@ Lowered lowerFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.regis
 	immutable result = lowerBlockEntity(state, routine, 0, RegionMode.functionBody, yield);
 	if (result != Lowered.done) return abortLowering(evaluation, lowered, result);
 
+	if (!attachLoweredSignature(state, lowered)) return abortLowering(evaluation, lowered);
 	validateInvariants(*store, lowered);
 	return Lowered.done;
 }
@@ -327,8 +328,25 @@ Lowered lowerProgram(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 		if (loweredLine != Lowered.done) return abortLowering(evaluation, lowered, loweredLine);
 	}
 
+	if (!attachLoweredSignature(state, lowered)) return abortLowering(evaluation, lowered);
 	validateInvariants(*store, lowered);
 	return Lowered.done;
+}
+
+private bool attachLoweredSignature(ref State state, ref LoweredFunction lowered) {
+	if (lowered.root == ecrs.registry.invalidEntity) return true;
+	doir.core.components.ast.FunctionInputs inputs;
+	foreach (parameter; fp.dynarray.slice(lowered.parameters)) {
+		if (!fp.dynarray.pushBack(inputs.related, parameter)) {
+			fp.dynarray.free(inputs.related);
+			return false;
+		}
+	}
+	if (!setDetached!(doir.core.components.ast.FunctionInputs)(state, lowered.root, inputs)) {
+		fp.dynarray.free(inputs.related);
+		return false;
+	}
+	return setDetached!(doir.core.components.ast.FunctionReturn)(state, lowered.root, doir.core.components.ast.FunctionReturn([lowered.returnType]));
 }
 
 /// Removes every detached entity owned by `lowered` from `store` and frees all owned arrays, leaving `lowered` empty.
