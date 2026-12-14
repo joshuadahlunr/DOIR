@@ -1099,6 +1099,8 @@ private bool producesRuntimeValue(ref doir.core.evaluation.Evaluation evaluation
 }
 
 private bool isCallClobberingStatement(ref const Allocator state, ecrs.registry.EntityId statement, ecrs.registry.EntityId callee, const(char)[] path, const(char)[] builtin) {
+	if (ecrs.context.hasComponent!(doir.core.components.lowering.ExtraSuccessor)(*state.evaluation.store, statement)) return true;
+	if (ecrs.context.hasComponent!(doir.core.components.types.BoundQuery)(*state.evaluation.store, callee)) return true;
 	if (path == "float.remainder" || fp.string.startsWith(path, "os.")) return true;
 	if (builtin.length != 0 && builtin != "assembler.share_register" && builtin != "assembler.pin_register") return true;
 	if (state.lowered.isComptime && (fp.string.startsWith(path, "stack.") || path == "pointers.load" || path == "pointers.store" || path == "pointers.load_field" || path == "pointers.store_field" || path == "pointers.difference"))
@@ -1311,6 +1313,14 @@ private bool collectLoops(ref Allocator state) {
 	state.result.usedProvenanceRoles = state.lowered.provenanceRecorded;
 	foreach (i, statement; statements) {
 		immutable pos = cast(uint) (i + 1);
+		if (const extra = ecrs.context.findComponent!(doir.core.components.lowering.ExtraSuccessor)(*store, statement)) {
+			foreach (extraTarget; fp.dynarray.slice(extra.related)) {
+				immutable resolvedTarget = resolveLabelArgument(*store, extraTarget);
+				immutable extraPos = labelPositionOf(state, resolvedTarget);
+				if (extraPos != 0 && extraPos <= pos)
+					if (!fp.dynarray.pushBack(state.loops, LoopRange(extraPos, pos))) return refuse(state);
+			}
+		}
 		immutable callee = doir.core.types.through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, statement).callee);
 		char[256] buffer;
 		const path = doir.core.folding.stdPath(*evaluation, callee, buffer);
@@ -2043,4 +2053,41 @@ version(unittest) {
 	ptrInfo.elementCount = 4;
 	assert(ecrs.context.setComponent!(doir.core.components.types.PointerInformation)(fixture.store, v4Def, ptrInfo), "writes vector PointerInformation");
 	assert(registerClassOf(fixture.evaluation, root.related[3]) == RegisterClass.vector, "vector type uses vector bank");
+}
+
+@system unittest { // CFG-Edge: ExtraSuccessor statements clobber caller-saved regs across forward unwind edges and extend intervals across backward edges
+	Fixture fixture;
+	openFixture(fixture, "unwind_live : (a: std.u64, b: std.u64) -> std.u64 = {\n"
+		~ "\tloop_top : std.meta.entity = std.place_label()\n"
+		~ "\tsum : std.u64 = std.integer.add(a, b)\n"
+		~ "\tnext : std.u64 = std.integer.add(sum, a)\n"
+		~ "\tlanding : std.meta.entity = std.place_label()\n"
+		~ "\tout : std.u64 = std.integer.add(next, b)\n"
+		~ "\t_ : _ = std.return(out)\n}\n");
+	scope(exit) closeFixture(fixture);
+
+	immutable fnEntity = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program).related[0];
+	const bodyStmts = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fnEntity).related);
+	immutable loopTop = bodyStmts[0];
+	immutable sumStmt = bodyStmts[1];
+	immutable nextStmt = bodyStmts[2];
+	immutable landing = bodyStmts[3];
+	auto sumExtra = ecrs.context.ensureComponent!(doir.core.components.lowering.ExtraSuccessor)(fixture.store, sumStmt);
+	assert(sumExtra !is null, "creates forward ExtraSuccessor component");
+	assert(fp.dynarray.pushBack(sumExtra.related, landing), "attaches forward landing pad ExtraSuccessor");
+	auto backExtra = ecrs.context.ensureComponent!(doir.core.components.lowering.ExtraSuccessor)(fixture.store, nextStmt);
+	assert(backExtra !is null, "creates backward ExtraSuccessor component");
+	assert(fp.dynarray.pushBack(backExtra.related, loopTop), "attaches backward loop ExtraSuccessor");
+
+	doir.core.lowering.LoweredFunction lowered;
+	scope(exit) doir.core.lowering.free(fixture.store, lowered);
+	assert(doir.core.lowering.lowerFunction(fixture.evaluation, fnEntity, null, lowered) == doir.core.lowering.Lowered.done, "lowers function");
+	const profile = x64RegisterProfile(X64Abi.systemV);
+	AllocationResult allocated;
+	scope(exit) free(allocated);
+	assert(allocate(fixture.evaluation, lowered, profile, allocated), "allocates registers with ExtraSuccessor");
+	immutable paramB = lowered.parameters[1];
+	const pregB = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(fixture.store, paramB, profile.targetIndex);
+	assert(pregB !is null, "parameter b receives a physical assignment");
+	assert(pregB.kind == doir.core.components.lowering.PhysicalReg.Kind.spill || isCalleeSaved(profile, pregB.value), "live value crossing ExtraSuccessor avoids caller-saved registers");
 }

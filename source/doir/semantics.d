@@ -135,6 +135,8 @@ bool attach(ref Semantics semantics, ref doir.query.QueryEngine engine, const(ec
 		&demandValue,
 		&createOwned,
 		&recordQueryRead,
+		null,
+		null,
 		&readOverloadsAt,
 		&resolveOverloadCallback,
 		&checkBlockTermCallback,

@@ -763,13 +763,51 @@ private doir.core.lowering.Lowered fromPassOutcome(doir.passes.PassOutcome outco
 	}
 }
 
-private doir.passes.PassOutcome passInlineFunctions(ref doir.passes.PassContext context, ref bool) @trusted {
+private struct BlockPassHookState {
+	doir.passes.PassContext* context = null;
+	bool* changed = null;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) executed;
+}
+
+// wrapper: `DemandHooks.runBlockPasses` callback running per-block `OPT-Block` schedules once before lowering flattens an annotated block
+private bool runSingleBlockPassHook(void* rawState, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block) @trusted {
+	auto hookState = cast(BlockPassHookState*) rawState;
+	if (hookState is null || hookState.context is null || hookState.context.registry is null) return true;
+	foreach (seen; fp.dynarray.slice(hookState.executed))
+		if (seen == block) return true;
+	if (!fp.dynarray.pushBack(hookState.executed, block)) {
+		evaluation.refused = true;
+		return false;
+	}
+	bool localChanged;
+	localChanged = false;
+	immutable outcome = doir.passes.runSingleBlockPass(*hookState.context.registry, *hookState.context, block, localChanged);
+	if (localChanged && hookState.changed !is null) *hookState.changed = true;
+	return outcome == doir.passes.PassOutcome.done;
+}
+
+private doir.passes.PassOutcome passInlineFunctions(ref doir.passes.PassContext context, ref bool changed) @trusted {
 	auto pipeline = cast(EmitPipeline*) context.driver;
 	if (pipeline is null || pipeline.state is null || pipeline.emission is null) return doir.passes.PassOutcome.done;
 	if (pipeline.inlined) return doir.passes.PassOutcome.done;
 	auto state = pipeline.state;
 	auto emission = pipeline.emission;
 	auto evaluation = context.evaluation;
+	BlockPassHookState blockHookState;
+	blockHookState.context = &context;
+	blockHookState.changed = &changed;
+	scope(exit) fp.dynarray.free(blockHookState.executed);
+	immutable savedBlockHook = evaluation.demand.runBlockPasses;
+	void* savedBlockContext;
+	savedBlockContext = evaluation.demand.blockPassesContext;
+	if (context.registry !is null) {
+		evaluation.demand.runBlockPasses = &runSingleBlockPassHook;
+		evaluation.demand.blockPassesContext = &blockHookState;
+	}
+	scope(exit) {
+		evaluation.demand.runBlockPasses = savedBlockHook;
+		evaluation.demand.blockPassesContext = savedBlockContext;
+	}
 	state.emission = emission;
 	state.runtimeLines = 0;
 	state.emittedFunctions = 0;

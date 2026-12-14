@@ -16,11 +16,13 @@ static import diagnose;
 static import doir.comptime;
 static import doir.core.components.ast;
 static import doir.core.components.semantics;
+static import doir.core.components.types;
 static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
 static import doir.core.limits;
+static import doir.core.locations;
 static import doir.core.positions;
 static import doir.core.profile;
 static import doir.core.resolution;
@@ -31,6 +33,7 @@ static import doir.tower;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
+static import ecrs.storage;
 static import fp.dynarray;
 static import fp.pointer;
 static import fp.string;
@@ -102,6 +105,7 @@ struct PassEntry {
 	size_t level = 0; /// Tower level index declaring `functionEntity` (`0` for compiler-provided entries).
 	CompilerPassFn passHandler = null; /// Handler when `kind == PassKind.compilerPass`.
 	CompilerCheckFn checkHandler = null; /// Handler when `kind == PassKind.compilerCheck`.
+	bool imported = false; /// True when bound inside a frozen module imported via `std.import`.
 }
 
 /// Unified registry holding compiler-provided passes, built-in checks, and user `bind_pass` functions; owned, freed by `free`.
@@ -114,6 +118,7 @@ struct PassContext {
 	doir.query.QueryEngine* engine = null; /// Active build query engine.
 	doir.core.evaluation.Evaluation* evaluation = null; /// Active evaluation owning store, strings, and diagnostics.
 	const(doir.tower.Tower)* tower = null; /// Finished tower for `L-Bind` visibility validation.
+	const(PassRegistry)* registry = null; /// Active pass registry for per-block `BlockPasses` dispatch (`OPT-Block`).
 	doir.comptime.Host* comptime = null; /// Comptime host executing `bind_pass` user DOIR functions.
 	void* driver = null; /// Opaque pointer to the build's emission pipeline state for compiler passes.
 	ecrs.registry.EntityId program = ecrs.registry.invalidEntity; /// Active program root entity.
@@ -311,7 +316,7 @@ private bool isIdentStart(char character) {
 }
 
 private bool isIdentCont(char character) {
-	return isIdentStart(character) || (character >= '0' && character <= '9');
+	return isIdentStart(character) || (character >= '0' && character <= '9') || character == '.';
 }
 
 private NodeKind combinatorKind(const(char)[] name) {
@@ -462,7 +467,7 @@ bool registerBoundPasses(ref PassRegistry registry, ref const doir.tower.Tower t
 		if (find(registry, text) !is null) continue;
 		auto owned = fp.string.clone(text);
 		if (owned.isNull && text.length > 0) return false;
-		auto entry = PassEntry([item.subject, item.site], owned.isNull ? fp.string.String.init : owned.get, PassKind.boundFunction, item.level, null, null);
+		auto entry = PassEntry([item.subject, item.site], owned.isNull ? fp.string.String.init : owned.get, PassKind.boundFunction, item.level, null, null, item.imported);
 		if (!fp.dynarray.pushBack(registry.entries, entry)) {
 			fp.string.free(entry.name);
 			return false;
@@ -553,7 +558,7 @@ bool validateBoundSignature(ref doir.core.evaluation.Evaluation evaluation, ecrs
 /// assert(visibleForEdge(tower, entry, 0, 0));
 /// ---
 bool visibleForEdge(ref const doir.tower.Tower tower, ref const PassEntry entry, size_t fromLevel, size_t toLevel) {
-	if (entry.kind != PassKind.boundFunction) return true;
+	if (entry.kind != PassKind.boundFunction || entry.imported) return true;
 	immutable count = fp.dynarray.size(tower.levels);
 	if (toLevel >= count || fromLevel >= count) return false;
 	if (entry.level == toLevel || entry.level == fromLevel) return true;
@@ -678,6 +683,131 @@ PassOutcome runSchedule(ref const PassRegistry registry, ref PassContext context
 		return PassOutcome.failed;
 	}
 	return executeNode(registry, context, ast, ast.root, WalkMode.whole, ecrs.registry.invalidEntity, changed);
+}
+
+/// Runs any per-block `BlockPasses` schedules (`OPT-Block`, core attribute ID 18) attached to blocks inside `root`, scoping each schedule strictly to its annotated block.
+///
+/// Params:
+///   registry = Unified pass registry.
+///   context = Active lowering context.
+///   root = Root block to scan for annotated blocks.
+///   changed = Set to true if any block pass mutated the store or returned non-zero.
+///
+/// Returns: Execution outcome (`done`, `pending`, or `failed`).
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// PassRegistry registry;
+/// scope(exit) free(registry);
+/// PassContext context;
+/// context.evaluation = &evaluation;
+/// bool changed;
+/// changed = false;
+/// assert(runBlockPasses(registry, context, ecrs.context.addEntity(store), changed) == PassOutcome.done);
+/// ---
+PassOutcome runBlockPasses(ref const PassRegistry registry, ref PassContext context, ecrs.registry.EntityId root, ref bool changed) {
+	assert(context.evaluation !is null, "runBlockPasses requires a non-null evaluation");
+	if (root == ecrs.registry.invalidEntity || context.evaluation.strings is null) return PassOutcome.done;
+	auto store = context.evaluation.store;
+	immutable compId = ecrs.registry.componentId!(doir.core.components.types.BlockPasses)();
+	if (compId == fp.pointer.notFound || ecrs.context.getStorage(*store, compId) is null)
+		return PassOutcome.done;
+	return walkBlockPasses(registry, context, root, 0, changed);
+}
+
+private size_t levelContainingEntity(ref const doir.tower.Tower tower, ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	ecrs.registry.EntityId current = entity;
+	foreach (step; 0 .. doir.core.locations.maxClimb) {
+		immutable level = doir.tower.levelOfRoot(tower, current);
+		if (level != fp.pointer.notFound) return level;
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(store, current);
+		if (parent is null) break;
+		current = parent.parent;
+	}
+	return fp.pointer.notFound;
+}
+
+/// Executes the `BlockPasses` schedule attached directly to `block` (if any), scoping IR mutations strictly inside `block` (`OPT-Block`, `M-Freeze`).
+///
+/// Params:
+///   registry = Unified pass registry.
+///   context = Active pass execution context.
+///   block = Annotated block entity to optimize.
+///   changed = Set to true if any block pass mutated the store.
+///
+/// Returns: Overall pass outcome (`done`, `pending`, or `failed`).
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// PassRegistry registry;
+/// scope(exit) free(registry);
+/// PassContext context;
+/// context.evaluation = &evaluation;
+/// bool changed;
+/// changed = false;
+/// assert(runSingleBlockPass(registry, context, ecrs.context.addEntity(store), changed) == PassOutcome.done);
+/// ---
+PassOutcome runSingleBlockPass(ref const PassRegistry registry, ref PassContext context, ecrs.registry.EntityId block, ref bool changed) {
+	assert(context.evaluation !is null, "runSingleBlockPass requires a non-null evaluation");
+	if (block == ecrs.registry.invalidEntity || context.evaluation.strings is null) return PassOutcome.done;
+	auto store = context.evaluation.store;
+	const attached = ecrs.context.findComponent!(doir.core.components.types.BlockPasses)(*store, block);
+	if (attached is null) return PassOutcome.done;
+	const scheduleText = doir.core.strings.text(*context.evaluation.strings, attached.passNames);
+	if (scheduleText.length == 0) return PassOutcome.done;
+	immutable savedRoot = context.activeRoot;
+	immutable savedSite = context.edgeSite;
+	immutable savedFrom = context.fromLevel;
+	immutable savedHasRuntime = context.hasRuntimeCode;
+	context.activeRoot = block;
+	context.edgeSite = block;
+	if (context.tower !is null) {
+		immutable blockLevel = levelContainingEntity(*context.tower, *store, block);
+		if (blockLevel != fp.pointer.notFound) context.fromLevel = blockLevel;
+	}
+	context.hasRuntimeCode = true;
+	scope(exit) {
+		context.activeRoot = savedRoot;
+		context.edgeSite = savedSite;
+		context.fromLevel = savedFrom;
+		context.hasRuntimeCode = savedHasRuntime;
+	}
+	return runSchedule(registry, context, scheduleText, changed);
+}
+
+// bounded: `doir.core.limits.maxNesting`, the maximum block nesting depth
+private PassOutcome walkBlockPasses(ref const PassRegistry registry, ref PassContext context, ecrs.registry.EntityId block, size_t depth, ref bool changed) {
+	if (depth >= doir.core.limits.maxNesting) return PassOutcome.done;
+	immutable singleOutcome = runSingleBlockPass(registry, context, block, changed);
+	if (singleOutcome != PassOutcome.done) return singleOutcome;
+	auto store = context.evaluation.store;
+	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, block);
+	if (entries is null) return PassOutcome.done;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) snapshot;
+	scope(exit) fp.dynarray.free(snapshot);
+	foreach (child; fp.dynarray.slice(entries.related)) {
+		if (isNestedLevelRoot(context, child)) continue;
+		if (!fp.dynarray.pushBack(snapshot, child)) {
+			context.evaluation.refused = true;
+			return PassOutcome.failed;
+		}
+	}
+	foreach (child; fp.dynarray.slice(snapshot)) {
+		if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, child)) continue;
+		immutable nested = walkBlockPasses(registry, context, child, depth + 1, changed);
+		if (nested != PassOutcome.done) return nested;
+	}
+	return PassOutcome.done;
 }
 
 

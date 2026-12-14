@@ -392,6 +392,7 @@ package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesHasHook
 	if (count != 2 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity || arguments[1].kind != doir.core.components.semantics.ComptimeKind.integer)
 		return doir.core.host.HookResult.pending;
 	immutable target = doir.core.types.demandThrough(*evaluation, arguments[0].entity);
+	if (!doir.core.evaluation.recordRead(*evaluation, target)) return doir.core.host.HookResult.failed;
 	immutable attrId = arguments[1].bits;
 	immutable at = readPositionFor(*evaluation, site, target);
 	immutable present = isCoreAttributeId(attrId)
@@ -407,6 +408,7 @@ package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesGetHook
 	if (count != 2 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity || arguments[1].kind != doir.core.components.semantics.ComptimeKind.integer)
 		return doir.core.host.HookResult.pending;
 	immutable target = doir.core.types.demandThrough(*evaluation, arguments[0].entity);
+	if (!doir.core.evaluation.recordRead(*evaluation, target)) return doir.core.host.HookResult.failed;
 	immutable attrId = arguments[1].bits;
 	immutable at = readPositionFor(*evaluation, site, target);
 	if (isCoreAttributeId(attrId)) {
@@ -512,7 +514,7 @@ private bool isFrozenTarget(ref const doir.core.evaluation.Evaluation evaluation
 	immutable siteRoot = doir.core.modifiers.rootOf(*evaluation.store, site);
 	immutable targetRoot = doir.core.modifiers.rootOf(*evaluation.store, target);
 	if (targetRoot == ecrs.registry.invalidEntity || siteRoot == targetRoot) return false;
-	if (evaluation.rewriteRoot != ecrs.registry.invalidEntity && targetRoot == evaluation.rewriteRoot) return false;
+	if (evaluation.rewriteRoot != ecrs.registry.invalidEntity && isWithinScope(*evaluation.store, target, evaluation.rewriteRoot)) return false;
 	if (ecrs.context.hasComponent!(doir.core.components.effects.FrozenRoot)(*evaluation.store, targetRoot)) return true;
 	if (siteRoot == ecrs.registry.invalidEntity) return false;
 	immutable siteLevel = doir.core.evaluation.levelOf(evaluation, siteRoot);
@@ -842,6 +844,7 @@ private struct ScanResult {
 private ScanResult scanAttribute(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId scopeEntity, ulong attributeId, size_t wantedIndex) {
 	ScanResult scan;
 	auto store = evaluation.store;
+	cast(void) doir.core.evaluation.recordRead(evaluation, scopeEntity != ecrs.registry.invalidEntity ? scopeEntity : evaluation.program);
 	immutable compId = isCoreAttributeId(attributeId)
 		? storageComponentIdForCore(attributeId, evaluation.activeTarget)
 		: ecrs.registry.componentId!(doir.core.components.effects.AttributesLog)();
@@ -854,6 +857,7 @@ private ScanResult scanAttribute(ref doir.core.evaluation.Evaluation evaluation,
 			? hasCoreAttribute(evaluation, owner, attributeId, at)
 			: hasUserAttributeById(evaluation, owner, attributeId, at);
 		if (!matched) continue;
+		cast(void) doir.core.evaluation.recordRead(evaluation, owner);
 		if (scan.count == wantedIndex) {
 			scan.found = owner;
 			return scan;
@@ -865,6 +869,7 @@ private ScanResult scanAttribute(ref doir.core.evaluation.Evaluation evaluation,
 
 private doir.core.host.HookResult projectCoreField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, doir.core.components.semantics.Comptime handle, ecrs.registry.EntityId field, ref doir.core.components.semantics.Comptime outValue) {
 	if (evaluation.strings is null) return doir.core.host.HookResult.pending;
+	if (!doir.core.evaluation.recordRead(evaluation, handle.entity)) return doir.core.host.HookResult.failed;
 	const fieldNameComp = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, field);
 	if (fieldNameComp is null) return doir.core.host.HookResult.pending;
 	const fieldName = doir.core.strings.text(*evaluation.strings, fieldNameComp.value);

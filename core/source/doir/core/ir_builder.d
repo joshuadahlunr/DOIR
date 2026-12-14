@@ -1346,9 +1346,23 @@ private doir.core.host.HookResult indexedHook(alias queryFn)(void* host, const(d
 	auto evaluation = evaluationOf(host);
 	if (count != 2 || arguments is null || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity || arguments[1].kind != doir.core.components.semantics.ComptimeKind.integer)
 		return doir.core.host.HookResult.pending;
+	if (!doir.core.evaluation.recordRead(*evaluation, arguments[0].entity)) return doir.core.host.HookResult.failed;
 	immutable entity = queryFn(*evaluation.store, arguments[0].entity, cast(size_t) arguments[1].bits);
+	if (entity != ecrs.registry.invalidEntity && !doir.core.evaluation.recordRead(*evaluation, entity))
+		return doir.core.host.HookResult.failed;
 	*result = doir.core.components.semantics.Comptime([entity], 0, doir.core.components.semantics.ComptimeKind.entity);
 	return doir.core.host.HookResult.done;
+}
+
+private bool isWithinRewriteScope(ref const ecrs.context.Context store, ecrs.registry.EntityId target, ecrs.registry.EntityId scopeRoot) {
+	ecrs.registry.EntityId cursor = target;
+	foreach (climb; 0 .. 2 * doir.core.limits.maxChain) {
+		if (cursor == scopeRoot) return true;
+		const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(store, cursor);
+		if (parent is null) return false;
+		cursor = parent.parent;
+	}
+	return false;
 }
 
 private bool checkMutationAllowed(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target) {
@@ -1359,8 +1373,8 @@ private bool checkMutationAllowed(ref doir.core.evaluation.Evaluation evaluation
 	if (target == ecrs.registry.invalidEntity) return false;
 	immutable targetRoot = doir.core.modifiers.rootOf(*evaluation.store, target);
 	if (evaluation.rewriteRoot != ecrs.registry.invalidEntity) {
-		if (targetRoot != evaluation.rewriteRoot && targetRoot != ecrs.registry.invalidEntity) {
-			cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-Freeze: `compiler.builder` cannot mutate an entity outside the active rewrite level", "only mutate entities inside the level being lowered");
+		if (!isWithinRewriteScope(*evaluation.store, target, evaluation.rewriteRoot) && targetRoot != ecrs.registry.invalidEntity) {
+			cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-Freeze: `compiler.builder` cannot mutate an entity outside the active rewrite scope", "only mutate entities inside the level or block being lowered");
 			return false;
 		}
 		return true;

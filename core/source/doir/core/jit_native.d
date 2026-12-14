@@ -1480,6 +1480,13 @@ private bool isNativeStatementHook(void* rawRuntime, ecrs.registry.EntityId stat
 		}
 	}
 	if (runtime.comptime.statementCallback is null) return false;
+	if (runtime.evaluation !is null && runtime.evaluation.store !is null) {
+		if (const callComp = ecrs.context.findComponent!(doir.core.components.ast.Call)(*runtime.evaluation.store, statement)) {
+			immutable callee = doir.core.types.through(*runtime.evaluation.store, callComp.callee);
+			if (ecrs.context.hasComponent!(doir.core.components.types.BoundQuery)(*runtime.evaluation.store, callee))
+				return true;
+		}
+	}
 	if (builtin.length != 0 && builtin != "assembler.share_register" && builtin != "assembler.pin_register")
 		return true;
 	if (path.length == 0 || doir.core.lowering.isIntrinsicPrimitive(path)) return false;
@@ -1803,6 +1810,27 @@ private bool placeNativeSlot(ref NativeJitRuntime runtime, ref doir.core.evaluat
 	return doir.core.emission.placeSections(evaluation, runtime.emission, runtime.targetRoot, symEntity, items[], null, placed);
 }
 
+private bool emitAndPlaceNativeSlot(ref NativeJitRuntime runtime, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId symEntity, ref const doir.core.lowering.LoweredFunction lowered, const(doir.core.regalloc.AllocationResult)* allocation, const(doir.core.regalloc.RegisterProfile)* profile, ref doir.core.emit.StandaloneHooks hooks, ref doir.core.emission.PlacedObject placed, ref uint codeSize) @trusted {
+	doir.core.evaluation.WriteLog* savedWrites;
+	savedWrites = evaluation.writes;
+	immutable savedLogOwner = evaluation.logOwner;
+	immutable savedRecordRead = evaluation.demand.recordRead;
+	evaluation.writes = null;
+	evaluation.logOwner = ecrs.registry.invalidEntity;
+	evaluation.demand.recordRead = null;
+	scope(exit) {
+		evaluation.writes = savedWrites;
+		evaluation.logOwner = savedLogOwner;
+		evaluation.demand.recordRead = savedRecordRead;
+	}
+	doir.core.emission.Contribution contribution;
+	scope(exit) doir.core.emission.free(contribution);
+	immutable emitted = doir.core.emit.emitStandaloneFunction(runtime.emitState, evaluation, runtime.emission, runtime.targetRoot, lowered.source, symEntity, lowered, *allocation, *profile, contribution, &hooks);
+	if (emitted != doir.core.lowering.Lowered.done) return false;
+	codeSize = cast(uint) (fp.dynarray.size(contribution.sections) > 0 ? fp.dynarray.size(contribution.sections[0].bytes) : 0);
+	return placeNativeSlot(runtime, evaluation, symEntity, contribution, placed);
+}
+
 private bool nativeCompileSlot(void* raw, size_t slot, ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.lowering.LoweredFunction lowered, const(doir.core.regalloc.AllocationResult)* allocation, const(doir.core.regalloc.RegisterProfile)* profile, ref doir.core.jit.JitCompiledSlot output) @trusted {
 	auto runtime = cast(NativeJitRuntime*) raw;
 	if (runtime is null || allocation is null || profile is null || slot >= fp.dynarray.size(runtime.slots))
@@ -1843,15 +1871,12 @@ private bool nativeCompileSlot(void* raw, size_t slot, ref doir.core.evaluation.
 	hooks.registerAssert = &registerNativeAssert;
 	hooks.registerComptimeConstant = &registerNativeComptimeConstant;
 
-	doir.core.emission.Contribution contribution;
-	scope(exit) doir.core.emission.free(contribution);
-	immutable symEntity = runtime.slots[slot].symbolEntity;
-	immutable emitted = doir.core.emit.emitStandaloneFunction(runtime.emitState, evaluation, runtime.emission, runtime.targetRoot, lowered.source, symEntity, lowered, *allocation, *profile, contribution, &hooks);
-	if (emitted != doir.core.lowering.Lowered.done) return false;
-
 	doir.core.emission.PlacedObject placed;
 	scope(exit) doir.core.emission.free(placed);
-	if (!placeNativeSlot(*runtime, evaluation, symEntity, contribution, placed))
+	immutable symEntity = runtime.slots[slot].symbolEntity;
+	uint codeSize;
+	codeSize = 0;
+	if (!emitAndPlaceNativeSlot(*runtime, evaluation, symEntity, lowered, allocation, profile, hooks, placed, codeSize))
 		return false;
 
 	doir.core.jit_loader.LoadedImage image;
@@ -1867,7 +1892,7 @@ private bool nativeCompileSlot(void* raw, size_t slot, ref doir.core.evaluation.
 	runtime.slotJumpTable[slot] = image.entryAddress;
 
 	output.entry = guardedEntryAddress(runtime.slab, slot);
-	output.codeSize = cast(uint) (fp.dynarray.size(contribution.sections) > 0 ? fp.dynarray.size(contribution.sections[0].bytes) : 0);
+	output.codeSize = codeSize;
 	output.isNativeEntry = true;
 	return true;
 }

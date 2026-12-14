@@ -221,17 +221,26 @@ alias IndexBlockHook = bool function(void* context, ecrs.registry.EntityId block
 /// Callback recording an entity read for memoized queries (`Q-Library`); returns false on allocation refusal.
 alias ReadEntityHook = bool function(void* context, ecrs.registry.EntityId entity) @nogc nothrow;
 
-/// Thin demand-hook table separating zero-overhead `DOIRcore` (`WaterfallDemand`, all hooks null)
-/// from memoized incremental `DOIR` (`QueryDemand`, backed by `doir.semantics.Semantics`).
+/// Callback evaluating a `compiler.levels.bind_query` function through the memoized query engine (`Q-Library`, `M-Freeze`).
+alias BoundQueryHook = doir.core.host.HookResult function(void* context, ref Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId routine, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @nogc nothrow;
+
+/// Callback executing `BlockPasses` (`OPT-Block`) attached to `block` immediately before lowering flattens it; returns false on pass error or refusal.
+alias BlockPassesHook = bool function(void* context, ref Evaluation evaluation, ecrs.registry.EntityId block) @nogc nothrow;
+
+/// Thin demand-hook table separating zero-overhead `DOIRcore` (`WaterfallDemand`, all hooks null) from memoized incremental `DOIR` (`QueryDemand`, backed by `doir.semantics.Semantics`).
 struct DemandHooks {
 	void* context = null; /// Borrowed demand-engine context forwarded to every non-null hook.
 	DemandHook ensureEvaluated = null; /// Evaluates another declaration on demand (`R-Order`, `Q-Cycle`).
 	CreateHook createEntity = null; /// Creates a query-owned entity derived from an origin (`IR-Determinism`).
 	ReadEntityHook recordRead = null; /// Records an entity read into the active memoized query (`Q-Library`).
+	BoundQueryHook evalBoundQuery = null; /// Evaluates a `bind_query` function through the memoized query engine (`Q-Library`).
+	void* boundQueryContext = null; /// Context forwarded to `evalBoundQuery` (e.g. `doir.build.Build*`).
 	OverloadsHook readOverloads = null; /// Collects visible overload-set members at a position (`TF-Overload`).
 	ResolveOverloadHook resolveOverload = null; /// Resolves an overload-set call at `(call, position)` (`TF-Overload`).
 	BlockCheckHook checkBlock = null; /// Validates block termination (`WF-Term`, `L-Entry`).
 	IndexBlockHook indexBlock = null; /// Builds and checks a block's `NameIndex` (`WF-Unique`, `R-Merge`).
+	BlockPassesHook runBlockPasses = null; /// Runs per-block `BlockPasses` schedules immediately before lowering flattens `block` (`OPT-Block`).
+	void* blockPassesContext = null; /// Context forwarded to `runBlockPasses`.
 }
 
 /// A memoized aggregate layout in bits for an entity read at `doir.core.positions.end`.

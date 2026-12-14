@@ -735,6 +735,39 @@ private ecrs.registry.EntityId emitCallStatement(ref State state, ecrs.registry.
 	return statement;
 }
 
+private bool propagateExtraSuccessors(ref State state, ecrs.registry.EntityId source, ecrs.registry.EntityId statement) {
+	auto store = state.evaluation.store;
+	const existing = ecrs.context.findComponent!(doir.core.components.lowering.ExtraSuccessor)(*store, source);
+	if (existing is null || fp.dynarray.size(existing.related) == 0) return true;
+	doir.core.components.lowering.ExtraSuccessor copied;
+	bool ownsCopied = true;
+	scope(exit) if (ownsCopied) copied.finalize();
+	foreach (rawTarget; fp.dynarray.slice(existing.related)) {
+		ecrs.registry.EntityId mapped = doir.core.types.through(*store, rawTarget);
+		if (const bound = findBinding(state, rawTarget)) {
+			if (bound.loweredEntity != ecrs.registry.invalidEntity) mapped = bound.loweredEntity;
+			else if (bound.kind == BindingKind.comptime && bound.value.kind == doir.core.components.semantics.ComptimeKind.entity) mapped = bound.value.entity;
+		} else if (const boundThrough = findBinding(state, mapped)) {
+			if (boundThrough.loweredEntity != ecrs.registry.invalidEntity) mapped = boundThrough.loweredEntity;
+			else if (boundThrough.kind == BindingKind.comptime && boundThrough.value.kind == doir.core.components.semantics.ComptimeKind.entity) mapped = boundThrough.value.entity;
+		}
+		if (!fp.dynarray.pushBack(copied.related, mapped)) {
+			state.evaluation.refused = true;
+			return false;
+		}
+	}
+	if (!ecrs.context.setComponent!(doir.core.components.lowering.ExtraSuccessor)(*store, statement, copied)) {
+		state.evaluation.refused = true;
+		return false;
+	}
+	ownsCopied = false;
+	if (!doir.core.evaluation.wrote!(doir.core.components.lowering.ExtraSuccessor)(*state.evaluation, statement)) {
+		state.evaluation.refused = true;
+		return false;
+	}
+	return true;
+}
+
 private bool populateCall(ref State state, ecrs.registry.EntityId statement, ecrs.registry.EntityId callee, ecrs.registry.EntityId resultType, const(ecrs.registry.EntityId)[] arguments) {
 	doir.core.components.ast.FunctionInputs inputs;
 	bool owned = true;
@@ -950,6 +983,10 @@ private Lowered lowerBlockEntity(ref State state, ecrs.registry.EntityId blockEn
 	}
 	auto store = state.evaluation.store;
 	if (!doir.core.evaluation.read(*state.evaluation, state.reads, blockEntity)) return Lowered.failed;
+	if (state.mode == LowerMode.runtime && state.evaluation.demand.runBlockPasses !is null && ecrs.context.hasComponent!(doir.core.components.types.BlockPasses)(*store, blockEntity)) {
+		if (!state.evaluation.demand.runBlockPasses(state.evaluation.demand.blockPassesContext, *state.evaluation, blockEntity))
+			return Lowered.failed;
+	}
 	if (!precreateLabels(state, blockEntity)) return Lowered.failed;
 	immutable entryCount = fp.dynarray.size(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, blockEntity).related);
 	foreach (i; 0 .. entryCount) {
@@ -1467,6 +1504,8 @@ private Lowered lowerCallOrFold(ref State state, ecrs.registry.EntityId line, ec
 		if (state.mode == LowerMode.comptime) return emitFlatCall(state, line, callee, given);
 		return foldCallLine(state, line, given, true);
 	}
+	if (state.mode == LowerMode.comptime && ecrs.context.hasComponent!(doir.core.components.types.BoundQuery)(*store, callee))
+		return emitFlatCall(state, line, callee, given);
 	immutable deferHook = state.dynamicDepth > 0 && isEffectfulHook(path);
 	immutable isHostExternal = path.length == 0 && !doir.core.evaluation.hasBody(*store, callee)
 		&& evaluation.externalHook !is null && evaluation.externalHook(evaluation.externalContext, callee);
@@ -1790,7 +1829,7 @@ private Lowered emitFlatCall(ref State state, ecrs.registry.EntityId line, ecrs.
 	}
 	immutable resultType = resolvedLineType(state, line);
 	immutable statement = emitCallStatement(state, line, callee, resultType, operands[0 .. given.length]);
-	if (statement == ecrs.registry.invalidEntity) return Lowered.failed;
+	if (statement == ecrs.registry.invalidEntity || !propagateExtraSuccessors(state, line, statement)) return Lowered.failed;
 	if (resultType == ecrs.registry.invalidEntity || resultType == state.handles.voidType) return Lowered.done;
 	return pushBinding(state, Binding(line, statement, resultType, doir.core.components.semantics.Comptime.init, BindingKind.runtime)) ? Lowered.done : Lowered.failed;
 }
@@ -1957,7 +1996,7 @@ private Lowered emitDirectUserCall(ref State state, ecrs.registry.EntityId line,
 	}
 	immutable resultType = resolvedLineType(state, line);
 	immutable statement = emitCallStatement(state, line, callee, resultType, runtimeArgs[0 .. runtimeCount]);
-	if (statement == ecrs.registry.invalidEntity) return Lowered.failed;
+	if (statement == ecrs.registry.invalidEntity || !propagateExtraSuccessors(state, line, statement)) return Lowered.failed;
 	immutable keyCount = fp.dynarray.size(state.lowered.calleeKeys) - keyStart;
 	if (!fp.dynarray.pushBack(state.lowered.callees, CalleeReference([statement, callee], keyStart, keyCount)))
 		return refuseLowering(*state.evaluation);
@@ -2181,4 +2220,41 @@ version(unittest) {
 	static assert(ecrs.registry.hasRemapEntities!KeyEntry, "KeyEntry implements remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!CalleeReference, "CalleeReference implements remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!LoweredFunction, "LoweredFunction implements remapEntities");
+}
+
+@system unittest { // CFG-Edge: ExtraSuccessor labels propagate onto lowered statements with remapped detached label entities
+	Fixture fixture;
+	openFixture(fixture, "unwind_demo : (x: std.u64) -> std.u64 = {\n"
+		~ "\tone : std.u64 = 1\n\tone_rt : std.u64 = std.comptime_to_runtime(one)\n"
+		~ "\tsum : std.u64 = std.integer.add(x, one_rt)\n"
+		~ "\tlanding : std.meta.entity = std.place_label()\n"
+		~ "\t_ : _ = std.return(sum)\n}\n");
+	scope(exit) closeFixture(fixture);
+
+	immutable fnEntity = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program).related[0];
+	const bodyStmts = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fnEntity).related);
+	immutable sumStmt = bodyStmts[2];
+	immutable landingStmt = bodyStmts[3];
+	auto extra = ecrs.context.ensureComponent!(doir.core.components.lowering.ExtraSuccessor)(fixture.store, sumStmt);
+	assert(extra !is null, "creates ExtraSuccessor component");
+	assert(fp.dynarray.pushBack(extra.related, landingStmt), "attaches ExtraSuccessor landing label");
+
+	LoweredFunction lowered;
+	scope(exit) free(fixture.store, lowered);
+	assert(lowerFunction(fixture.evaluation, fnEntity, null, lowered) == Lowered.done, "lowers function with ExtraSuccessor");
+	const statements = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, lowered.root).related);
+	ecrs.registry.EntityId loweredLabel = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId loweredTarget = ecrs.registry.invalidEntity;
+	foreach (statement; statements) {
+		char[256] pathBuf;
+		immutable callee = ecrs.context.getComponent!(doir.core.components.ast.Call)(fixture.store, statement).callee;
+		if (doir.core.folding.stdPath(fixture.evaluation, callee, pathBuf) == "place_label")
+			loweredLabel = statement;
+		if (const propagated = ecrs.context.findComponent!(doir.core.components.lowering.ExtraSuccessor)(fixture.store, statement)) {
+			assert(fp.dynarray.size(propagated.related) == 1, "one ExtraSuccessor propagated");
+			loweredTarget = propagated.related[0];
+		}
+	}
+	assert(loweredLabel != ecrs.registry.invalidEntity, "lowered landing label exists");
+	assert(loweredTarget == loweredLabel, "ExtraSuccessor target remapped to detached lowered label");
 }

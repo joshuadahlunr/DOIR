@@ -611,6 +611,33 @@ private bool foldTypedCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.
 	}
 }
 
+private enum CallOutcome : ubyte {
+	done,
+	failed,
+	notACall,
+}
+
+private CallOutcome evaluateCallDeclaration(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, doir.core.evaluation.ReadLog* log) {
+	if (!checkTailPlacement(evaluation, declaration, log)) return CallOutcome.failed;
+	final switch (doir.core.typing.typeCall(evaluation, declaration, log)) {
+		case doir.core.typing.Typed.typed:
+			if (!checkCallOrder(evaluation, declaration, log)) return CallOutcome.failed;
+			if (!checkTailReturnType(evaluation, declaration, log)) return CallOutcome.failed;
+			if (!checkDeferBlock(evaluation, declaration, log)) return CallOutcome.failed;
+			return foldTypedCall(evaluation, declaration) ? CallOutcome.done : CallOutcome.failed;
+		case doir.core.typing.Typed.failed: return CallOutcome.failed;
+		case doir.core.typing.Typed.perSpecialization:
+			if (!checkCallOrder(evaluation, declaration, log)) return CallOutcome.failed;
+			if (!doir.core.folding.isPerCall(evaluation, declaration)) doir.core.evaluation.pending(evaluation, declaration, "this call is typed per specialization of its enclosing function");
+			return CallOutcome.done;
+		case doir.core.typing.Typed.pending:
+			if (!checkCallOrder(evaluation, declaration, log)) return CallOutcome.failed;
+			doir.core.evaluation.pending(evaluation, declaration, "the core cannot type this call yet");
+			return CallOutcome.done;
+		case doir.core.typing.Typed.notACall: return CallOutcome.notACall;
+	}
+}
+
 // What a declaration means; false if that cannot be worked out, reported.
 private bool evaluateDeclaration(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, doir.core.evaluation.ReadLog* log) {
 	if (!doir.core.resolution.resolveDeclaration(evaluation, declaration, log) || !doir.core.bootstrap.reserveBuiltinType(evaluation, declaration)) return false;
@@ -634,23 +661,10 @@ private bool evaluateDeclaration(ref doir.core.evaluation.Evaluation evaluation,
 			return true;
 		case doir.core.typing.Typed.notACall: break;
 	}
-	if (!checkTailPlacement(evaluation, declaration, log)) return false;
-	final switch (doir.core.typing.typeCall(evaluation, declaration, log)) {
-		case doir.core.typing.Typed.typed:
-			if (!checkCallOrder(evaluation, declaration, log)) return false;
-			if (!checkTailReturnType(evaluation, declaration, log)) return false;
-			if (!checkDeferBlock(evaluation, declaration, log)) return false;
-			return foldTypedCall(evaluation, declaration);
-		case doir.core.typing.Typed.failed: return false;
-		case doir.core.typing.Typed.perSpecialization:
-			if (!checkCallOrder(evaluation, declaration, log)) return false;
-			if (!doir.core.folding.isPerCall(evaluation, declaration)) doir.core.evaluation.pending(evaluation, declaration, "this call is typed per specialization of its enclosing function");
-			return true;
-		case doir.core.typing.Typed.pending:
-			if (!checkCallOrder(evaluation, declaration, log)) return false;
-			doir.core.evaluation.pending(evaluation, declaration, "the core cannot type this call yet");
-			return true;
-		case doir.core.typing.Typed.notACall: break;
+	final switch (evaluateCallDeclaration(evaluation, declaration, log)) {
+		case CallOutcome.done: return true;
+		case CallOutcome.failed: return false;
+		case CallOutcome.notACall: break;
 	}
 	final switch (evaluateLookupValue(evaluation, declaration, log)) {
 		case ValueRefStatus.done: return true;

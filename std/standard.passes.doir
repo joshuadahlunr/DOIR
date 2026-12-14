@@ -1002,7 +1002,30 @@ passes : namespace = {
 		_ : _ = std.return(out)
 	}
 
-	// Walks `block`-typed arguments of a runtime call under `caller_block` and `defer_head`.
+	// Enters `arg` for defer lowering when `arg` is a `block`-typed entity.
+	walk_one_block_arg_t : type = (arg: compiler.entity, caller_block: compiler.entity, defer_head: compiler.entity) -> void
+	_ : type = compiler.always_comptime(walk_one_block_arg_t)
+	_ : type = std.functions.never_inline(walk_one_block_arg_t)
+	walk_one_block_arg : walk_one_block_arg_t = {
+		blk_ty : compiler.entity = compiler.entity_of(block)
+		has_b : std.u1 = compiler.attributes.has(arg, compiler.attributes.core.id_block)
+		check_b : block = {
+			arg_ty : compiler.entity = safe_type_of(arg)
+			is_blk : std.u1 = compiler.handle_equal(arg_ty, blk_ty)
+			enter_b : block = {
+				_ : void = enter_block_defers(arg, caller_block, defer_head)
+				_ : _ = std.block_result(std.nothing)
+			}
+			skip_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			_ : void = std.if(is_blk, enter_b, skip_b)
+			_ : _ = std.block_result(std.nothing)
+		}
+		skip_arg : block = { _ : _ = std.block_result(std.nothing) ; }
+		_ : void = std.if(has_b, check_b, skip_arg)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Walks `block`-typed arguments of a runtime call under `caller_block` and `defer_head`, honoring comptime `std.if` (`C-Splice`).
 	walk_block_args_t : type = (call_stmt: compiler.entity, caller_block: compiler.entity, defer_head: compiler.entity) -> void
 	_ : type = compiler.always_comptime(walk_block_args_t)
 	_ : type = std.functions.never_inline(walk_block_args_t)
@@ -1010,39 +1033,76 @@ passes : namespace = {
 		ps_ptr : type = std.types.pointer(compiler.pointer_sized)
 		zero_c : compiler.pointer_sized = 0
 		one_c : compiler.pointer_sized = 1
+		two_c : compiler.pointer_sized = 2
+		three_c : compiler.pointer_sized = 3
 		zero : compiler.pointer_sized = std.comptime_to_runtime(zero_c)
 		one : compiler.pointer_sized = std.comptime_to_runtime(one_c)
+		two : compiler.pointer_sized = std.comptime_to_runtime(two_c)
+		three : compiler.pointer_sized = std.comptime_to_runtime(three_c)
 		total : compiler.pointer_sized = arg_count_of(call_stmt)
-		arg_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
-		_ : compiler.pointer_sized = std.pointers.store(arg_slot, zero)
-		blk_ty : compiler.entity = compiler.entity_of(block)
-		has_more : block = {
-			cur : compiler.pointer_sized = std.pointers.load(arg_slot)
-			more : std.u1 = std.integer.is_less(cur, total)
-			_ : _ = std.block_result(more)
-		}
-		step : block = {
-			cur : compiler.pointer_sized = std.pointers.load(arg_slot)
-			arg : compiler.entity = compiler.builder.argument_at(call_stmt, cur)
-			has_b : std.u1 = compiler.attributes.has(arg, compiler.attributes.core.id_block)
-			check_b : block = {
-				arg_ty : compiler.entity = safe_type_of(arg)
-				is_blk : std.u1 = compiler.handle_equal(arg_ty, blk_ty)
-				enter_b : block = {
-					_ : void = enter_block_defers(arg, caller_block, defer_head)
-					_ : _ = std.block_result(std.nothing)
+		callee : compiler.entity = callee_of(call_stmt)
+		if_ent : compiler.entity = compiler.entity_of(std.if)
+		is_if_callee : std.u1 = compiler.handle_equal(callee, if_ent)
+		has_three : std.u1 = std.integer.is_equal(total, three)
+		is_if : std.u1 = std.logical_and(is_if_callee, has_three)
+		try_splice : block = {
+			cond : compiler.entity = compiler.builder.argument_at(call_stmt, zero)
+			has_cv : std.u1 = compiler.attributes.has(cond, compiler.attributes.core.id_comptime_value)
+			check_cv : block = {
+				cv : compiler.attributes.core.comptime_value = compiler.attributes.get(cond, compiler.attributes.core.id_comptime_value)
+				kind_field : compiler.entity = compiler.entity_of(compiler.attributes.core.comptime_value.kind)
+				bits_field : compiler.entity = compiler.entity_of(compiler.attributes.core.comptime_value.bits)
+				kind : compiler.byte = compiler.field_of(cv, kind_field)
+				is_int : std.u1 = std.integer.is_equal(kind, compiler.attributes.comptime_kind.integer)
+				take_branch : block = {
+					bits : compiler.u64 = compiler.field_of(cv, bits_field)
+					zero64_c : compiler.u64 = 0
+					zero64 : compiler.u64 = std.comptime_to_runtime(zero64_c)
+					cond_true : std.u1 = std.integer.is_not_equal(bits, zero64)
+					walk_then : block = {
+						then_arg : compiler.entity = compiler.builder.argument_at(call_stmt, one)
+						_ : void = walk_one_block_arg(then_arg, caller_block, defer_head)
+						_ : _ = std.block_result(std.nothing)
+					}
+					walk_else : block = {
+						else_arg : compiler.entity = compiler.builder.argument_at(call_stmt, two)
+						_ : void = walk_one_block_arg(else_arg, caller_block, defer_head)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(cond_true, walk_then, walk_else)
+					_ : _ = std.block_result(std.true)
 				}
-				skip_b : block = { _ : _ = std.block_result(std.nothing) ; }
-				_ : void = std.if(is_blk, enter_b, skip_b)
+				not_int : block = { _ : _ = std.block_result(std.false) ; }
+				res : std.u1 = std.if(is_int, take_branch, not_int)
+				_ : _ = std.block_result(res)
+			}
+			no_cv : block = { _ : _ = std.block_result(std.false) ; }
+			res : std.u1 = std.if(has_cv, check_cv, no_cv)
+			_ : _ = std.block_result(res)
+		}
+		not_if : block = { _ : _ = std.block_result(std.false) ; }
+		spliced : std.u1 = std.if(is_if, try_splice, not_if)
+		walk_all : block = {
+			arg_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(arg_slot, zero)
+			has_more : block = {
+				cur : compiler.pointer_sized = std.pointers.load(arg_slot)
+				more : std.u1 = std.integer.is_less(cur, total)
+				_ : _ = std.block_result(more)
+			}
+			step : block = {
+				cur : compiler.pointer_sized = std.pointers.load(arg_slot)
+				arg : compiler.entity = compiler.builder.argument_at(call_stmt, cur)
+				_ : void = walk_one_block_arg(arg, caller_block, defer_head)
+				next_i : compiler.pointer_sized = std.integer.add(cur, one)
+				_ : compiler.pointer_sized = std.pointers.store(arg_slot, next_i)
 				_ : _ = std.block_result(std.nothing)
 			}
-			skip_arg : block = { _ : _ = std.block_result(std.nothing) ; }
-			_ : void = std.if(has_b, check_b, skip_arg)
-			next_i : compiler.pointer_sized = std.integer.add(cur, one)
-			_ : compiler.pointer_sized = std.pointers.store(arg_slot, next_i)
+			_ : void = std.while(has_more, step)
 			_ : _ = std.block_result(std.nothing)
 		}
-		_ : void = std.while(has_more, step)
+		skip_all : block = { _ : _ = std.block_result(std.nothing) ; }
+		_ : void = std.if(spliced, skip_all, walk_all)
 		_ : _ = std.return(std.nothing)
 	}
 

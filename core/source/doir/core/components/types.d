@@ -283,6 +283,9 @@ struct FieldLayout {
 	size_t offsetBits = 0; /// Bit offset of the field within its enclosing aggregate.
 }
 
+/// Marker attached to a function bound via `compiler.levels.bind_query` so calls dispatch through the memoized query engine (`Q-Library`, `M-Freeze`).
+struct BoundQuery {}
+
 /// Per-block optimization pass schedule attached to a block entity (`OPT-Block`, `AT-Core` ID 18).
 struct BlockPasses {
 	doir.core.strings.StringId passNames = doir.core.strings.unnamed; /// Interned pass schedule expression.

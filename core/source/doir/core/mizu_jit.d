@@ -1751,6 +1751,8 @@ private bool emitStatement(ref Emitter emitter, ecrs.registry.EntityId statement
 
 private bool emitCallOrHook(ref Emitter emitter, ecrs.registry.EntityId statement, ecrs.registry.EntityId callee, const(char)[] path) {
 	if (fp.string.startsWith(path, "os.")) return emitOsCall(emitter, statement, path);
+	if (emitter.runtime.statementCallback !is null && ecrs.context.hasComponent!(doir.core.components.types.BoundQuery)(*emitter.evaluation.store, callee))
+		return emitStatementHookCall(emitter, statement, "bind_query");
 	if (path.length != 0 && doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null) {
 		if (emitter.runtime.statementCallback !is null)
 			return emitStatementHookCall(emitter, statement, path);

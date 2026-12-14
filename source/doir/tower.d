@@ -83,11 +83,24 @@ struct Edge {
 	bool explicit; /// Written as a `lower_to` call at `site`, its pass list the declaration `passes` names; implicit edges have neither.
 }
 
-/// A check a level is given (`L-Sema`), or a function `bind_pass` names (`L-Bind`).
+/// A check a level is given (`L-Sema`), or a function `bind_pass` / `bind_query` names (`L-Bind`, `Q-Library`).
 struct Named {
 	mixin ecrs.relation.Relates!("site", "subject");
-	doir.core.strings.StringId name; /// The check's or pass's name, the bytes of the string it folds to.
+	doir.core.strings.StringId name; /// The check's, pass's, or query's name, the bytes of the string it folds to.
 	size_t level; /// For a check, the index of the level it analyses; for a bound function, the index of the level it is declared in.
+	bool imported; /// True when bound inside a frozen module loaded via `std.import`.
+}
+
+/// Whether a registered binding is a lowering/check pass (`bind_pass`) or memoized query (`bind_query`).
+enum BindingKind : ubyte {
+	pass, /// Bound via `compiler.levels.bind_pass`.
+	query, /// Bound via `compiler.levels.bind_query`.
+}
+
+/// Whether a registered binding came from a tower level file or an imported library (`std.import`).
+enum BindingSource : ubyte {
+	level, /// Declared directly inside a tower level file.
+	imported, /// Declared inside a frozen module loaded via `std.import`.
 }
 
 /// A tower call the scan read, with the callee and the arguments it resolved them to, so evaluation folds the call without resolving them again from a level that cannot see them (`L-Scan`).
@@ -102,6 +115,7 @@ struct Tower {
 	fp.dynarray.DynamicArray!Edge edges; /// Every edge, explicit and implicit.
 	fp.dynarray.DynamicArray!Named checks; /// The checks the levels are given, in the order they are written.
 	fp.dynarray.DynamicArray!Named bound; /// The functions `bind_pass` names, in the order they are written.
+	fp.dynarray.DynamicArray!Named boundQueries; /// The functions `bind_query` names (`Q-Library`), in the order they are written.
 	fp.dynarray.DynamicArray!size_t targets; /// The levels with an explicit edge onto `builtin` (`L-Lower`), by index.
 	fp.dynarray.DynamicArray!size_t hosts; /// The targets `set_host` names, by index.
 	fp.dynarray.DynamicArray!size_t jitBackends; /// The levels `compiler.jit_backend` names, by index.
@@ -165,6 +179,7 @@ void free(ref Tower tower) {
 	fp.dynarray.free(tower.edges);
 	fp.dynarray.free(tower.checks);
 	fp.dynarray.free(tower.bound);
+	fp.dynarray.free(tower.boundQueries);
 	fp.dynarray.free(tower.targets);
 	fp.dynarray.free(tower.hosts);
 	fp.dynarray.free(tower.jitBackends);
@@ -547,7 +562,7 @@ doir.core.host.HookResult fold(ref const Tower tower, ref doir.core.evaluation.E
 	}
 	size_t arity = 0;
 	if (name == "make" || name == "set_host" || name == "jit_backend") arity = 1;
-	else if (name == "check" || name == "bind_pass") arity = 2;
+	else if (name == "check" || name == "bind_pass" || name == "bind_query") arity = 2;
 	else if (name == "lower_to") arity = 3;
 	if (arity == 0 || arguments.length != arity || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity) {
 		doir.core.evaluation.pending(evaluation, call, "this tower builtin is not recognized by the tower scan");
@@ -558,13 +573,14 @@ doir.core.host.HookResult fold(ref const Tower tower, ref doir.core.evaluation.E
 }
 
 // bounded: `doir.core.limits.maxNesting`, the maximum namespace nesting depth
-/// Registers every resolved `compiler.levels.bind_pass` call inside a spliced `.bin.doir` module rooted at `root` into `tower.bound`.
+/// Registers every resolved `compiler.levels.bind_pass` and `bind_query` call inside a spliced `.bin.doir` module rooted at `root` into `tower`.
 ///
 /// Params:
-///   tower = Tower whose `bound` list receives discovered passes.
+///   tower = Tower whose `bound` and `boundQueries` lists receive discovered bindings.
 ///   evaluation = Active evaluation holding the spliced entities.
 ///   root = Root block entity of the spliced `.bin.doir` module.
 ///   levelIndex = Tower level index owning `root`.
+///   source = Whether `root` is a tower level or an imported library (`BindingSource.imported`).
 ///   depth = Current recursion depth (bounded by `doir.core.limits.maxNesting`).
 ///
 /// Returns: True on success, false on allocation refusal.
@@ -581,29 +597,58 @@ doir.core.host.HookResult fold(ref const Tower tower, ref doir.core.evaluation.E
 /// immutable root = ecrs.context.addEntity(store);
 /// assert(scanCachedBoundPasses(tower, evaluation, root, 0));
 /// ---
-bool scanCachedBoundPasses(ref Tower tower, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId root, size_t levelIndex, size_t depth = 0) {
+bool scanCachedBoundPasses(ref Tower tower, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId root, size_t levelIndex, BindingSource source = BindingSource.level, size_t depth = 0) {
 	if (depth >= doir.core.limits.maxNesting || evaluation.store is null) return true;
 	auto store = evaluation.store;
 	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, root);
 	if (entries is null) return true;
 	foreach (entity; fp.dynarray.slice(entries.related)) {
-		if (!recordCachedBoundPass(tower, evaluation, entity, levelIndex)) return false;
+		if (!recordCachedBoundPass(tower, evaluation, entity, levelIndex, source)) return false;
 		const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, entity);
 		if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Namespace) != 0
 			&& ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, entity)) {
-			if (!scanCachedBoundPasses(tower, evaluation, entity, levelIndex, depth + 1)) return false;
+			if (!scanCachedBoundPasses(tower, evaluation, entity, levelIndex, source, depth + 1)) return false;
 		}
 	}
 	return true;
 }
 
-private bool recordCachedBoundPass(ref Tower tower, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, size_t levelIndex) {
+/// Registers a dynamically folded `bind_pass` or `bind_query` binding (e.g. from an imported library) into `tower` if not already registered.
+///
+/// Params:
+///   tower = Tower receiving the binding.
+///   site = Call site entity.
+///   targetFn = Bound function entity.
+///   nameId = Interned pass or query name.
+///   levelIndex = Owning tower level index.
+///   kind = Pass or query binding kind.
+///   source = Whether the binding came from a tower level or an imported library.
+///
+/// Returns: True on success, false on allocation refusal.
+/// Examples:
+/// ---
+/// static import doir.core.strings;
+/// static import ecrs.registry;
+/// Tower tower;
+/// scope(exit) free(tower);
+/// assert(registerDynamicBinding(tower, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, doir.core.strings.StringId(1), 0, BindingKind.pass, BindingSource.imported));
+/// ---
+bool registerDynamicBinding(ref Tower tower, ecrs.registry.EntityId site, ecrs.registry.EntityId targetFn, doir.core.strings.StringId nameId, size_t levelIndex, BindingKind kind, BindingSource source) {
+	if (nameId == doir.core.strings.unnamed) return true;
+	auto list = kind == BindingKind.pass ? &tower.bound : &tower.boundQueries;
+	foreach (ref existing; fp.dynarray.slice(*list))
+		if (existing.name == nameId) return true;
+	return fp.dynarray.pushBack(*list, Named([site, targetFn], nameId, levelIndex, source == BindingSource.imported));
+}
+
+private bool recordCachedBoundPass(ref Tower tower, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, size_t levelIndex, BindingSource source) {
 	auto store = evaluation.store;
 	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, entity);
 	if (call is null) return true;
 	immutable callee = doir.core.types.through(*store, call.callee);
 	char[128] pathBuf;
-	if (doir.core.profile.builtinPath(evaluation, callee, pathBuf) != "levels.bind_pass") return true;
+	const path = doir.core.profile.builtinPath(evaluation, callee, pathBuf);
+	if (path != "levels.bind_pass" && path != "levels.bind_query") return true;
 	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, entity);
 	if (inputs is null || fp.dynarray.size(inputs.related) != 2) return true;
 	immutable targetFn = doir.core.types.through(*store, inputs.related[0]);
@@ -615,10 +660,8 @@ private bool recordCachedBoundPass(ref Tower tower, ref doir.core.evaluation.Eva
 	} else if (const literal = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*store, nameDecl)) {
 		if (literal.kind == doir.core.components.ast.ConstantVal.Kind.bytes) nameId = literal.bytesValue;
 	}
-	if (nameId == doir.core.strings.unnamed) return true;
-	foreach (ref existing; fp.dynarray.slice(tower.bound))
-		if (existing.name == nameId) return true;
-	return fp.dynarray.pushBack(tower.bound, Named([entity, targetFn], nameId, levelIndex));
+	immutable kind = path == "levels.bind_query" ? BindingKind.query : BindingKind.pass;
+	return registerDynamicBinding(tower, entity, targetFn, nameId, levelIndex, kind, source);
 }
 
 
@@ -627,9 +670,9 @@ private bool recordCachedBoundPass(ref Tower tower, ref doir.core.evaluation.Eva
 private enum Pass : ubyte { levels, calls }
 
 // The tower calls the scan reads, by the callee spelled out.
-private enum Call : ubyte { none, make, thisFile, lowerTo, check, bindPass, setHost, bundle, jitBackend }
+private enum Call : ubyte { none, make, thisFile, lowerTo, check, bindPass, bindQuery, setHost, bundle, jitBackend }
 
-private static immutable string[Call.max + 1] callNames = ["", "compiler.levels.make", "compiler.levels.this_file", "compiler.levels.lower_to", "compiler.levels.check", "compiler.levels.bind_pass", "compiler.levels.set_host", "compiler.levels.bundle", "compiler.jit_backend"];
+private static immutable string[Call.max + 1] callNames = ["", "compiler.levels.make", "compiler.levels.this_file", "compiler.levels.lower_to", "compiler.levels.check", "compiler.levels.bind_pass", "compiler.levels.bind_query", "compiler.levels.set_host", "compiler.levels.bundle", "compiler.jit_backend"];
 
 // A name an entity writes.
 private struct Use {
@@ -729,6 +772,7 @@ private string belowScopeMessage(ref Scan scan, Call call) {
 		case Call.make, Call.thisFile, Call.lowerTo, Call.setHost, Call.bundle, Call.jitBackend: return "L-Scan: the scan reads this call before anything runs, so it cannot be written below level scope";
 		case Call.check: return "L-Sema: a level's checks are found without running anything, so this check cannot be written below level scope";
 		case Call.bindPass: return "L-Bind: a bound pass is found without running anything, so this bind_pass cannot be written below level scope";
+		case Call.bindQuery: return "Q-Library: a bound query is found without running anything, so this bind_query cannot be written below level scope";
 	}
 }
 
@@ -761,7 +805,8 @@ private bool read(ref Scan scan, ecrs.registry.EntityId entity, Call call) {
 		case Call.thisFile: return scan.record(entity, call, null);
 		case Call.lowerTo: return scan.readLowerTo(entity, arguments);
 		case Call.check: return scan.readCheck(entity, arguments);
-		case Call.bindPass: return scan.readBindPass(entity, arguments);
+		case Call.bindPass: return scan.readBindPass(entity, arguments, BindingKind.pass);
+		case Call.bindQuery: return scan.readBindPass(entity, arguments, BindingKind.query);
 		case Call.setHost:
 			if (arguments.length != 1) return scan.fail(entity, "T-Value: set_host takes the one level that runs the program's root", "pass the target that is the host, as in `compiler.levels.set_host(mizu)`");
 			immutable led = scan.levelNamed(entity, arguments[0]);
@@ -823,13 +868,14 @@ private bool readCheck(ref Scan scan, ecrs.registry.EntityId entity, const(doir.
 	return scan.record(entity, Call.check, written[]) && fp.dynarray.pushBack(scan.tower.checks, Named([entity, ecrs.registry.invalidEntity], name, led.level));
 }
 
-private bool readBindPass(ref Scan scan, ecrs.registry.EntityId entity, const(doir.core.strings.StringId)[] arguments) {
-	if (arguments.length != 2) return scan.fail(entity, "L-Bind: bind_pass takes the function and the name it binds", "write `compiler.levels.bind_pass(function, name)`");
+private bool readBindPass(ref Scan scan, ecrs.registry.EntityId entity, const(doir.core.strings.StringId)[] arguments, BindingKind kind) {
+	immutable isQuery = kind == BindingKind.query;
+	if (arguments.length != 2) return scan.fail(entity, isQuery ? "Q-Library: bind_query takes the function and the name it binds" : "L-Bind: bind_pass takes the function and the name it binds", isQuery ? "write `compiler.levels.bind_query(function, name)`" : "write `compiler.levels.bind_pass(function, name)`");
 	immutable function_ = scan.resolve(entity, arguments[0]);
 	if (function_.declaration == ecrs.registry.invalidEntity || !doir.core.evaluation.hasBody(*scan.store, function_.declaration) || scan.isNamespace(function_.declaration))
-		return scan.fail(entity, "L-Bind: bind_pass binds a function, and this names none", "pass a function declared with a body, as in `compiler.levels.bind_pass(forbid_recursion, name)`");
+		return scan.fail(entity, isQuery ? "Q-Library: bind_query binds a function, and this names none" : "L-Bind: bind_pass binds a function, and this names none", "pass a function declared with a body, as in `compiler.levels.bind_pass(forbid_recursion, name)`");
 	immutable name = scan.stringNamed(entity, arguments[1]);
-	if (name == doir.core.strings.unnamed) return scan.fail(entity, "L-Bind: a bound pass's name must fold without running anything, and this one does not", "name a declaration whose value is a string literal, as in `name : compiler.byte_pointer = \"forbidRecursion\"`");
+	if (name == doir.core.strings.unnamed) return scan.fail(entity, isQuery ? "Q-Library: a bound query's name must fold without running anything, and this one does not" : "L-Bind: a bound pass's name must fold without running anything, and this one does not", "name a declaration whose value is a string literal, as in `name : compiler.byte_pointer = \"forbidRecursion\"`");
 	const text = doir.core.strings.text(*scan.strings, name);
 	foreach (provided; providedNames)
 		if (text == provided) return scan.fail(entity, "L-Bind: this name is a check or pass the compiler provides, so bind_pass cannot bind it", "choose a name the compiler does not provide, such as one prefixed with the library's own");
@@ -838,8 +884,15 @@ private bool readBindPass(ref Scan scan, ecrs.registry.EntityId entity, const(do
 			immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([other.site], "the name is first bound here")];
 			return scan.fail(entity, "L-Bind: this name is already bound to another function", "bind each function under a name of its own", related[]);
 		}
+	foreach (ref other; fp.dynarray.slice(scan.tower.boundQueries))
+		if (other.name == name) {
+			immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([other.site], "the name is first bound here")];
+			return scan.fail(entity, "Q-Library: this name is already bound to another query", "bind each function under a name of its own", related[]);
+		}
 	immutable ecrs.registry.EntityId[2] written = [function_.declaration, scan.resolve(entity, arguments[1]).declaration];
-	return scan.record(entity, Call.bindPass, written[]) && fp.dynarray.pushBack(scan.tower.bound, Named([entity, function_.declaration], name, scan.levelContaining(function_.declaration)));
+	auto targetList = isQuery ? &scan.tower.boundQueries : &scan.tower.bound;
+	return scan.record(entity, isQuery ? Call.bindQuery : Call.bindPass, written[])
+		&& fp.dynarray.pushBack(*targetList, Named([entity, function_.declaration], name, scan.levelContaining(function_.declaration), false));
 }
 
 private bool readBundle(ref Scan scan, ecrs.registry.EntityId entity, const(doir.core.strings.StringId)[] arguments) {
@@ -883,6 +936,35 @@ private bool readImport(ref Scan scan, ecrs.registry.EntityId entity) {
 	return scan.importMakesNoLevel(entity, doir.core.strings.text(*scan.strings, path));
 }
 
+private bool hasTowerCallOutsideComments(const(char)[] text, const(char)[] needle) {
+	size_t lineStart = 0;
+	while (lineStart < text.length) {
+		size_t lineEnd = lineStart;
+		bool inString = false;
+		bool escaped = false;
+		size_t codeEnd = text.length;
+		while (lineEnd < text.length && text[lineEnd] != '\n') {
+			immutable character = text[lineEnd];
+			if (codeEnd == text.length) {
+				if (inString) {
+					if (escaped) escaped = false;
+					else if (character == '\\') escaped = true;
+					else if (character == '"') inString = false;
+				} else if (character == '"') {
+					inString = true;
+				} else if (character == '/' && lineEnd + 1 < text.length && text[lineEnd + 1] == '/') {
+					codeEnd = lineEnd;
+				}
+			}
+			++lineEnd;
+		}
+		const code = text[lineStart .. (codeEnd < lineEnd ? codeEnd : lineEnd)];
+		if (fp.string.find(code, needle) != fp.pointer.notFound) return true;
+		lineStart = lineEnd + 1;
+	}
+	return false;
+}
+
 private bool importMakesNoLevel(ref Scan scan, ecrs.registry.EntityId site, const(char)[] path) {
 	auto file = doir.core.evaluation.fileOf(*scan.evaluation, scan.rootOf(site));
 	if (file is null) return true;
@@ -894,7 +976,7 @@ private bool importMakesNoLevel(ref Scan scan, ecrs.registry.EntityId site, cons
 	scope(exit) fp.string.free(read.get);
 	const text = fp.string.slice(read.get);
 	foreach (i, name; callNames) {
-		if (i == 0 || fp.string.find(text, name) == fp.pointer.notFound) continue;
+		if (i == 0 || i == Call.bindPass || i == Call.bindQuery || !hasTowerCallOutsideComments(text, name)) continue;
 		return scan.fail(site, "L-Scan: an imported file arrives finished, so the tower call in it cannot shape this build's tower", "paste the file with compiler.paste_file instead, or move the call into a file the build names");
 	}
 	return true;

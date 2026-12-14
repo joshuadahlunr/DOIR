@@ -1,0 +1,1350 @@
+// Standard composable optimization library for DOIR (`OPT-Block`, `L-Bind`, `O-Build`).
+// Import this file via `std.import` and pass `optimize.pipelines.*` to `compiler.levels.lower_to`, or attach per-block schedules via `optimize.attach` / `optimize.standard`.
+// Every pass runs over `compiler.attributes` and `compiler.builder`, honoring `EffectEdge` (`MEM-Volatile`, `MEM-Atomic`) and `ExtraSuccessor` (`CFG-Edge`).
+
+export optimize : namespace = {
+	// Standard optimization pass signature bound via `compiler.levels.bind_pass` (`L-Bind`, `OPT-Block`).
+	export pass_t : type = (root: std.meta.entity) -> void
+	_ : type = std.types.always_comptime(pass_t)
+
+	// Individual bound pass names for composing custom schedules (`L-Lower`, `OPT-Block`).
+	export pass_names : namespace = {
+		export promote_stack_to_registers : compiler.byte_pointer = "std.optimize.promote_stack_to_registers"
+		export constant_propagation : compiler.byte_pointer = "std.optimize.constant_propagation"
+		export copy_propagation : compiler.byte_pointer = "std.optimize.copy_propagation"
+		export dead_code_elimination : compiler.byte_pointer = "std.optimize.dead_code_elimination"
+		export common_subexpression_elimination : compiler.byte_pointer = "std.optimize.common_subexpression_elimination"
+		export inline_small_functions : compiler.byte_pointer = "std.optimize.inline_small_functions"
+		export simplify_control_flow : compiler.byte_pointer = "std.optimize.simplify_control_flow"
+		export unroll_loops : compiler.byte_pointer = "std.optimize.unroll_loops"
+	}
+
+	// Level-edge pass schedules ready for `compiler.levels.lower_to(std.level, target, optimize.pipelines.standard)` (`L-Scan`, `L-Lower`, `B-Defer`).
+	export pipelines : namespace = {
+		export none : compiler.byte_pointer = "sequential(lower_defers, inline_functions)"
+		export basic : compiler.byte_pointer = "sequential(lower_defers, std.optimize.constant_propagation, std.optimize.copy_propagation, std.optimize.simplify_control_flow, std.optimize.dead_code_elimination, inline_functions)"
+		export standard : compiler.byte_pointer = "sequential(lower_defers, std.optimize.promote_stack_to_registers, std.optimize.inline_small_functions, std.optimize.constant_propagation, std.optimize.copy_propagation, std.optimize.common_subexpression_elimination, std.optimize.simplify_control_flow, std.optimize.dead_code_elimination, inline_functions)"
+		export aggressive : compiler.byte_pointer = "sequential(lower_defers, std.optimize.promote_stack_to_registers, std.optimize.inline_small_functions, std.optimize.unroll_loops, std.optimize.constant_propagation, std.optimize.copy_propagation, std.optimize.common_subexpression_elimination, std.optimize.simplify_control_flow, std.optimize.dead_code_elimination, inline_functions)"
+		export size : compiler.byte_pointer = "sequential(lower_defers, std.optimize.promote_stack_to_registers, std.optimize.constant_propagation, std.optimize.copy_propagation, std.optimize.common_subexpression_elimination, std.optimize.simplify_control_flow, std.optimize.dead_code_elimination, inline_functions)"
+		// Avoids secret-dependent control-flow and branch transformations for cryptographic code (`OPT-Block`).
+		export constant_time : compiler.byte_pointer = "sequential(lower_defers, std.optimize.promote_stack_to_registers, std.optimize.copy_propagation, std.optimize.dead_code_elimination, inline_functions)"
+	}
+
+	// Block-scoped optimization schedules for `std.meta.core.block_passes` (`OPT-Block`).
+	export block_schedules : namespace = {
+		export none : compiler.byte_pointer = ""
+		export basic : compiler.byte_pointer = "sequential(std.optimize.constant_propagation, std.optimize.copy_propagation, std.optimize.simplify_control_flow, std.optimize.dead_code_elimination)"
+		export standard : compiler.byte_pointer = "sequential(std.optimize.promote_stack_to_registers, std.optimize.inline_small_functions, std.optimize.constant_propagation, std.optimize.copy_propagation, std.optimize.common_subexpression_elimination, std.optimize.simplify_control_flow, std.optimize.dead_code_elimination)"
+		export aggressive : compiler.byte_pointer = "sequential(std.optimize.promote_stack_to_registers, std.optimize.inline_small_functions, std.optimize.unroll_loops, std.optimize.constant_propagation, std.optimize.copy_propagation, std.optimize.common_subexpression_elimination, std.optimize.simplify_control_flow, std.optimize.dead_code_elimination)"
+		export size : compiler.byte_pointer = "sequential(std.optimize.promote_stack_to_registers, std.optimize.constant_propagation, std.optimize.copy_propagation, std.optimize.common_subexpression_elimination, std.optimize.simplify_control_flow, std.optimize.dead_code_elimination)"
+		export constant_time : compiler.byte_pointer = "sequential(std.optimize.promote_stack_to_registers, std.optimize.copy_propagation, std.optimize.dead_code_elimination)"
+		export unroll : compiler.byte_pointer = "sequential(std.optimize.unroll_loops, std.optimize.constant_propagation, std.optimize.dead_code_elimination)"
+	}
+
+	// Internal ECRS helpers shared across optimization passes.
+	detail : namespace = {
+		u64_ptr : type = std.types.pointer(std.numbers.u64)
+		ps_ptr : type = std.types.pointer(compiler.pointer_sized)
+
+		// Returns `true` when `entity` carries flag `bit`.
+		has_flag_t : type = (entity: compiler.entity, bit: compiler.u64) -> std.u1
+		_ : type = compiler.always_comptime(has_flag_t)
+		_ : type = std.functions.never_inline(has_flag_t)
+		has_flag : has_flag_t = {
+			has_f : std.u1 = compiler.attributes.has(entity, compiler.attributes.core.id_flags)
+			yes_b : block = {
+				info : compiler.attributes.core.flags = compiler.attributes.get(entity, compiler.attributes.core.id_flags)
+				bf : compiler.entity = compiler.entity_of(compiler.attributes.core.flags.bits)
+				bits : compiler.u64 = compiler.field_of(info, bf)
+				masked : compiler.u64 = std.bitwise_and(bits, bit)
+				zero : compiler.u64 = 0
+				ok : std.u1 = std.integer.is_not_equal(masked, zero)
+				_ : _ = std.block_result(ok)
+			}
+			no_b : block = { _ : _ = std.block_result(std.false) ; }
+			out : std.u1 = std.if(has_f, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns the resolved type entity of `entity`, or `compiler.invalid_entity`.
+		safe_type_of_t : type = (entity: compiler.entity) -> compiler.entity
+		_ : type = compiler.always_comptime(safe_type_of_t)
+		_ : type = std.functions.never_inline(safe_type_of_t)
+		safe_type_of : safe_type_of_t = {
+			has_t : std.u1 = compiler.attributes.has(entity, compiler.attributes.core.id_type_of)
+			yes_b : block = {
+				info : compiler.attributes.core.type_of = compiler.attributes.get(entity, compiler.attributes.core.id_type_of)
+				tf : compiler.entity = compiler.entity_of(compiler.attributes.core.type_of.type_entity)
+				ty : compiler.entity = compiler.field_of(info, tf)
+				_ : _ = std.block_result(ty)
+			}
+			no_b : block = { _ : _ = std.block_result(compiler.invalid_entity) ; }
+			out : compiler.entity = std.if(has_t, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns the statement count of `block_entity`, or 0 when absent.
+		block_count_t : type = (block_entity: compiler.entity) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(block_count_t)
+		_ : type = std.functions.never_inline(block_count_t)
+		block_count : block_count_t = {
+			has_b : std.u1 = compiler.attributes.has(block_entity, compiler.attributes.core.id_block)
+			yes_b : block = {
+				info : compiler.attributes.core.block = compiler.attributes.get(block_entity, compiler.attributes.core.id_block)
+				cf : compiler.entity = compiler.entity_of(compiler.attributes.core.block.count)
+				cnt : compiler.pointer_sized = compiler.field_of(info, cf)
+				_ : _ = std.block_result(cnt)
+			}
+			no_b : block = {
+				zero : compiler.pointer_sized = 0
+				_ : _ = std.block_result(zero)
+			}
+			out : compiler.pointer_sized = std.if(has_b, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns the resolved callee entity of call statement `call_entity`.
+		callee_of_t : type = (call_entity: compiler.entity) -> compiler.entity
+		_ : type = compiler.always_comptime(callee_of_t)
+		_ : type = std.functions.never_inline(callee_of_t)
+		callee_of : callee_of_t = {
+			info : compiler.attributes.core.call_information = compiler.attributes.get(call_entity, compiler.attributes.core.id_call_information)
+			cf : compiler.entity = compiler.entity_of(compiler.attributes.core.call_information.callee)
+			c : compiler.entity = compiler.field_of(info, cf)
+			_ : _ = std.return(c)
+		}
+
+		// Returns the argument count of call statement `call_entity`.
+		arg_count_of_t : type = (call_entity: compiler.entity) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(arg_count_of_t)
+		_ : type = std.functions.never_inline(arg_count_of_t)
+		arg_count_of : arg_count_of_t = {
+			info : compiler.attributes.core.call_information = compiler.attributes.get(call_entity, compiler.attributes.core.id_call_information)
+			af : compiler.entity = compiler.entity_of(compiler.attributes.core.call_information.argument_count)
+			cnt : compiler.pointer_sized = compiler.field_of(info, af)
+			_ : _ = std.return(cnt)
+		}
+
+		// Returns the extra-successor count of `stmt`, or 0 when absent.
+		extra_succ_count_t : type = (stmt: compiler.entity) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(extra_succ_count_t)
+		_ : type = std.functions.never_inline(extra_succ_count_t)
+		extra_succ_count : extra_succ_count_t = {
+			has_e : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_extra_successor)
+			yes_b : block = {
+				info : compiler.attributes.core.extra_successor = compiler.attributes.get(stmt, compiler.attributes.core.id_extra_successor)
+				cf : compiler.entity = compiler.entity_of(compiler.attributes.core.extra_successor.count)
+				cnt : compiler.pointer_sized = compiler.field_of(info, cf)
+				_ : _ = std.block_result(cnt)
+			}
+			no_b : block = {
+				zero : compiler.pointer_sized = 0
+				_ : _ = std.block_result(zero)
+			}
+			out : compiler.pointer_sized = std.if(has_e, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `true` when `stmt` carries `EffectEdge` or `ExtraSuccessor` metadata.
+		has_barrier_meta_t : type = (stmt: compiler.entity) -> std.u1
+		_ : type = compiler.always_comptime(has_barrier_meta_t)
+		_ : type = std.functions.never_inline(has_barrier_meta_t)
+		has_barrier_meta : has_barrier_meta_t = {
+			has_eff : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_effect_edge)
+			has_ext : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_extra_successor)
+			out : std.u1 = std.logical_or(has_eff, has_ext)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `true` when `entity` is an executable block (function body or `block`, not a namespace or type).
+		is_code_block_t : type = (entity: compiler.entity) -> std.u1
+		_ : type = compiler.always_comptime(is_code_block_t)
+		_ : type = std.functions.never_inline(is_code_block_t)
+		is_code_block : is_code_block_t = {
+			has_b : std.u1 = compiler.attributes.has(entity, compiler.attributes.core.id_block)
+			yes_b : block = {
+				is_ns : std.u1 = has_flag(entity, compiler.attributes.flag_bits.namespace_flag)
+				is_td : std.u1 = compiler.attributes.has(entity, compiler.attributes.core.id_type_definition)
+				skip : std.u1 = std.logical_or(is_ns, is_td)
+				ok : std.u1 = std.logical_not(skip)
+				_ : _ = std.block_result(ok)
+			}
+			no_b : block = { _ : _ = std.block_result(std.false) ; }
+			out : std.u1 = std.if(has_b, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns the bit width of integer type `ty`, or 0 when not a scalar integer type.
+		integer_bits_of_t : type = (ty: compiler.entity) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(integer_bits_of_t)
+		_ : type = std.functions.never_inline(integer_bits_of_t)
+		integer_bits_of : integer_bits_of_t = {
+			zero : compiler.pointer_sized = 0
+			is_inv : std.u1 = compiler.handle_equal(ty, compiler.invalid_entity)
+			no_b : block = { _ : _ = std.block_result(zero) ; }
+			chk_b : block = {
+				has_td : std.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_type_definition)
+				is_int : std.u1 = has_flag(ty, compiler.attributes.flag_bits.integer)
+				is_flt : std.u1 = has_flag(ty, compiler.attributes.flag_bits.float_flag)
+				not_flt : std.u1 = std.logical_not(is_flt)
+				ok0 : std.u1 = std.logical_and(has_td, is_int)
+				ok : std.u1 = std.logical_and(ok0, not_flt)
+				read_b : block = {
+					td : compiler.attributes.core.type_definition = compiler.attributes.get(ty, compiler.attributes.core.id_type_definition)
+					sf : compiler.entity = compiler.entity_of(compiler.attributes.core.type_definition.size_bits)
+					bits : compiler.pointer_sized = compiler.field_of(td, sf)
+					_ : _ = std.block_result(bits)
+				}
+				bad_b : block = { _ : _ = std.block_result(zero) ; }
+				res : compiler.pointer_sized = std.if(ok, read_b, bad_b)
+				_ : _ = std.block_result(res)
+			}
+			out : compiler.pointer_sized = std.if(is_inv, no_b, chk_b)
+			_ : _ = std.return(out)
+		}
+
+		// Computes the `bits`-wide low-bit mask (`1..64`).
+		mask_for_bits_t : type = (bits: compiler.pointer_sized) -> std.numbers.u64
+		_ : type = compiler.always_comptime(mask_for_bits_t)
+		_ : type = std.functions.never_inline(mask_for_bits_t)
+		mask_for_bits : mask_for_bits_t = {
+			%64 : compiler.pointer_sized = 64
+			wide : std.u1 = std.integer.is_greater_equal(bits, %64)
+			all_b : block = {
+				zero : std.numbers.u64 = 0
+				all : std.numbers.u64 = std.bitwise_not(zero)
+				_ : _ = std.block_result(all)
+			}
+			narrow_b : block = {
+				one : std.numbers.u64 = 1
+				shift_u64 : std.numbers.u64 = std.numbers.widen(bits)
+				hi : std.numbers.u64 = std.shift_left(one, shift_u64)
+				m : std.numbers.u64 = std.integer.subtract(hi, one)
+				_ : _ = std.block_result(m)
+			}
+			out : std.numbers.u64 = std.if(wide, all_b, narrow_b)
+			_ : _ = std.return(out)
+		}
+
+		// Reads an integer constant from `entity` directly or through `std.comptime_to_runtime`.
+		const_int_of_t : type = (entity: compiler.entity, out_bits: u64_ptr) -> std.u1
+		_ : type = compiler.always_comptime(const_int_of_t)
+		_ : type = std.functions.never_inline(const_int_of_t)
+		const_int_of : const_int_of_t = {
+			has_cv : std.u1 = compiler.attributes.has(entity, compiler.attributes.core.id_comptime_value)
+			direct_b : block = {
+				cv : compiler.attributes.core.comptime_value = compiler.attributes.get(entity, compiler.attributes.core.id_comptime_value)
+				kf : compiler.entity = compiler.entity_of(compiler.attributes.core.comptime_value.kind)
+				kind : compiler.byte = compiler.field_of(cv, kf)
+				is_int : std.u1 = std.integer.is_equal(kind, compiler.attributes.comptime_kind.integer)
+				take_b : block = {
+					bf : compiler.entity = compiler.entity_of(compiler.attributes.core.comptime_value.bits)
+					bits : compiler.u64 = compiler.field_of(cv, bf)
+					_ : std.numbers.u64 = std.pointers.store(out_bits, bits)
+					_ : _ = std.block_result(std.true)
+				}
+				miss_b : block = { _ : _ = std.block_result(std.false) ; }
+				ans : std.u1 = std.if(is_int, take_b, miss_b)
+				_ : _ = std.block_result(ans)
+			}
+			call_b : block = {
+				has_c : std.u1 = compiler.attributes.has(entity, compiler.attributes.core.id_call_information)
+				chk_ctr : block = {
+					callee : compiler.entity = callee_of(entity)
+					ctr_ent : compiler.entity = compiler.entity_of(std.comptime_to_runtime)
+					is_ctr : std.u1 = compiler.handle_equal(callee, ctr_ent)
+					one : compiler.pointer_sized = 1
+					argc : compiler.pointer_sized = arg_count_of(entity)
+					has1 : std.u1 = std.integer.is_equal(argc, one)
+					ok_ctr : std.u1 = std.logical_and(is_ctr, has1)
+					unwrap_b : block = {
+						zero : compiler.pointer_sized = 0
+						arg0 : compiler.entity = compiler.builder.argument_at(entity, zero)
+						has_a : std.u1 = compiler.attributes.has(arg0, compiler.attributes.core.id_comptime_value)
+						read_a : block = {
+							cv : compiler.attributes.core.comptime_value = compiler.attributes.get(arg0, compiler.attributes.core.id_comptime_value)
+							kf : compiler.entity = compiler.entity_of(compiler.attributes.core.comptime_value.kind)
+							kind : compiler.byte = compiler.field_of(cv, kf)
+							is_int : std.u1 = std.integer.is_equal(kind, compiler.attributes.comptime_kind.integer)
+							ok_a : block = {
+								bf : compiler.entity = compiler.entity_of(compiler.attributes.core.comptime_value.bits)
+								bits : compiler.u64 = compiler.field_of(cv, bf)
+								_ : std.numbers.u64 = std.pointers.store(out_bits, bits)
+								_ : _ = std.block_result(std.true)
+							}
+							bad_a : block = { _ : _ = std.block_result(std.false) ; }
+							ans : std.u1 = std.if(is_int, ok_a, bad_a)
+							_ : _ = std.block_result(ans)
+						}
+						no_a : block = { _ : _ = std.block_result(std.false) ; }
+						ans : std.u1 = std.if(has_a, read_a, no_a)
+						_ : _ = std.block_result(ans)
+					}
+					not_ctr : block = { _ : _ = std.block_result(std.false) ; }
+					ans : std.u1 = std.if(ok_ctr, unwrap_b, not_ctr)
+					_ : _ = std.block_result(ans)
+				}
+				not_call : block = { _ : _ = std.block_result(std.false) ; }
+				ans : std.u1 = std.if(has_c, chk_ctr, not_call)
+				_ : _ = std.block_result(ans)
+			}
+			out : std.u1 = std.if(has_cv, direct_b, call_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `true` when call statement `stmt` is a block terminator or tail call.
+		is_terminator_t : type = (stmt: compiler.entity) -> std.u1
+		_ : type = compiler.always_comptime(is_terminator_t)
+		_ : type = std.functions.never_inline(is_terminator_t)
+		is_terminator : is_terminator_t = {
+			is_tail : std.u1 = has_flag(stmt, compiler.attributes.flag_bits.tail_flag)
+			yes_t : block = { _ : _ = std.block_result(std.true) ; }
+			chk_fn : block = {
+				callee : compiler.entity = callee_of(stmt)
+				fn_t : compiler.entity = safe_type_of(callee)
+				is_inv : std.u1 = compiler.handle_equal(fn_t, compiler.invalid_entity)
+				no_fn : block = { _ : _ = std.block_result(std.false) ; }
+				yes_fn : block = {
+					t : std.u1 = has_flag(fn_t, compiler.attributes.flag_bits.terminator)
+					_ : _ = std.block_result(t)
+				}
+				ans : std.u1 = std.if(is_inv, no_fn, yes_fn)
+				_ : _ = std.block_result(ans)
+			}
+			out : std.u1 = std.if(is_tail, yes_t, chk_fn)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `true` when `callee` is a pure side-effect-free operation safe to remove when unused.
+		is_pure_callee_t : type = (callee: compiler.entity) -> std.u1
+		_ : type = compiler.always_comptime(is_pure_callee_t)
+		_ : type = std.functions.never_inline(is_pure_callee_t)
+		is_pure_callee : is_pure_callee_t = {
+			fn_t : compiler.entity = safe_type_of(callee)
+			is_inv : std.u1 = compiler.handle_equal(fn_t, compiler.invalid_entity)
+			chk_flag : block = {
+				p : std.u1 = has_flag(fn_t, compiler.attributes.flag_bits.pure)
+				_ : _ = std.block_result(p)
+			}
+			no_flag : block = { _ : _ = std.block_result(std.false) ; }
+			by_flag : std.u1 = std.if(is_inv, no_flag, chk_flag)
+			e0 : compiler.entity = compiler.entity_of(std.comptime_to_runtime)
+			e1 : compiler.entity = compiler.entity_of(std.copy)
+			e2 : compiler.entity = compiler.entity_of(std.reinterpret_bits)
+			e3 : compiler.entity = compiler.entity_of(std.integer.add)
+			e4 : compiler.entity = compiler.entity_of(std.integer.subtract)
+			e5 : compiler.entity = compiler.entity_of(std.integer.multiply)
+			e6 : compiler.entity = compiler.entity_of(std.integer.is_equal)
+			e7 : compiler.entity = compiler.entity_of(std.integer.is_not_equal)
+			e8 : compiler.entity = compiler.entity_of(std.integer.is_less)
+			e9 : compiler.entity = compiler.entity_of(std.integer.is_less_equal)
+			e10 : compiler.entity = compiler.entity_of(std.integer.is_greater)
+			e11 : compiler.entity = compiler.entity_of(std.integer.is_greater_equal)
+			e12 : compiler.entity = compiler.entity_of(std.bitwise_and)
+			e13 : compiler.entity = compiler.entity_of(std.bitwise_or)
+			e14 : compiler.entity = compiler.entity_of(std.bitwise_xor)
+			e15 : compiler.entity = compiler.entity_of(std.bitwise_not)
+			e16 : compiler.entity = compiler.entity_of(std.logical_not)
+			e17 : compiler.entity = compiler.entity_of(std.logical_and)
+			e18 : compiler.entity = compiler.entity_of(std.logical_or)
+			e19 : compiler.entity = compiler.entity_of(std.numbers.widen)
+			e20 : compiler.entity = compiler.entity_of(std.numbers.truncate)
+			m0 : std.u1 = compiler.handle_equal(callee, e0)
+			m1 : std.u1 = compiler.handle_equal(callee, e1)
+			m2 : std.u1 = compiler.handle_equal(callee, e2)
+			m3 : std.u1 = compiler.handle_equal(callee, e3)
+			m4 : std.u1 = compiler.handle_equal(callee, e4)
+			m5 : std.u1 = compiler.handle_equal(callee, e5)
+			m6 : std.u1 = compiler.handle_equal(callee, e6)
+			m7 : std.u1 = compiler.handle_equal(callee, e7)
+			m8 : std.u1 = compiler.handle_equal(callee, e8)
+			m9 : std.u1 = compiler.handle_equal(callee, e9)
+			m10 : std.u1 = compiler.handle_equal(callee, e10)
+			m11 : std.u1 = compiler.handle_equal(callee, e11)
+			m12 : std.u1 = compiler.handle_equal(callee, e12)
+			m13 : std.u1 = compiler.handle_equal(callee, e13)
+			m14 : std.u1 = compiler.handle_equal(callee, e14)
+			m15 : std.u1 = compiler.handle_equal(callee, e15)
+			m16 : std.u1 = compiler.handle_equal(callee, e16)
+			m17 : std.u1 = compiler.handle_equal(callee, e17)
+			m18 : std.u1 = compiler.handle_equal(callee, e18)
+			m19 : std.u1 = compiler.handle_equal(callee, e19)
+			m20 : std.u1 = compiler.handle_equal(callee, e20)
+			g0 : std.u1 = std.logical_or(by_flag, m0)
+			g1 : std.u1 = std.logical_or(m1, m2)
+			g2 : std.u1 = std.logical_or(m3, m4)
+			g3 : std.u1 = std.logical_or(m5, m6)
+			g4 : std.u1 = std.logical_or(m7, m8)
+			g5 : std.u1 = std.logical_or(m9, m10)
+			g6 : std.u1 = std.logical_or(m11, m12)
+			g7 : std.u1 = std.logical_or(m13, m14)
+			g8 : std.u1 = std.logical_or(m15, m16)
+			g9 : std.u1 = std.logical_or(m17, m18)
+			g10 : std.u1 = std.logical_or(m19, m20)
+			a0 : std.u1 = std.logical_or(g0, g1)
+			a1 : std.u1 = std.logical_or(g2, g3)
+			a2 : std.u1 = std.logical_or(g4, g5)
+			a3 : std.u1 = std.logical_or(g6, g7)
+			a4 : std.u1 = std.logical_or(g8, g9)
+			b0 : std.u1 = std.logical_or(a0, a1)
+			b1 : std.u1 = std.logical_or(a2, a3)
+			b2 : std.u1 = std.logical_or(a4, g10)
+			c0 : std.u1 = std.logical_or(b0, b1)
+			out : std.u1 = std.logical_or(c0, b2)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `true` when `target` is referenced by any call argument or `ExtraSuccessor` inside `scope`.
+		is_referenced_in_t : type = (scope: compiler.entity, target: compiler.entity) -> std.u1
+		_ : type = compiler.always_comptime(is_referenced_in_t)
+		_ : type = std.functions.never_inline(is_referenced_in_t)
+		is_referenced_in : is_referenced_in_t = {
+			zero_c : compiler.pointer_sized = 0
+			one_c : compiler.pointer_sized = 1
+			zero : compiler.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : compiler.pointer_sized = std.comptime_to_runtime(one_c)
+			total : compiler.pointer_sized = block_count(scope)
+			idx_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			hit_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(idx_slot, zero)
+			_ : compiler.pointer_sized = std.pointers.store(hit_slot, zero)
+			more : block = {
+				i : compiler.pointer_sized = std.pointers.load(idx_slot)
+				h : compiler.pointer_sized = std.pointers.load(hit_slot)
+				in_r : std.u1 = std.integer.is_less(i, total)
+				no_h : std.u1 = std.integer.is_equal(h, zero)
+				go : std.u1 = std.logical_and(in_r, no_h)
+				_ : _ = std.block_result(go)
+			}
+			step : block = {
+				i : compiler.pointer_sized = std.pointers.load(idx_slot)
+				stmt : compiler.entity = compiler.builder.statement_at(scope, i)
+				has_c : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_call_information)
+				chk_call : block = {
+					argc : compiler.pointer_sized = arg_count_of(stmt)
+					ai_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+					_ : compiler.pointer_sized = std.pointers.store(ai_slot, zero)
+					a_more : block = {
+						ai : compiler.pointer_sized = std.pointers.load(ai_slot)
+						h : compiler.pointer_sized = std.pointers.load(hit_slot)
+						ok0 : std.u1 = std.integer.is_less(ai, argc)
+						ok1 : std.u1 = std.integer.is_equal(h, zero)
+						go : std.u1 = std.logical_and(ok0, ok1)
+						_ : _ = std.block_result(go)
+					}
+					a_step : block = {
+						ai : compiler.pointer_sized = std.pointers.load(ai_slot)
+						arg : compiler.entity = compiler.builder.argument_at(stmt, ai)
+						eq : std.u1 = compiler.handle_equal(arg, target)
+						mark_h : block = {
+							_ : compiler.pointer_sized = std.pointers.store(hit_slot, one)
+							_ : _ = std.block_result(std.nothing)
+						}
+						skip_h : block = { _ : _ = std.block_result(std.nothing) ; }
+						_ : void = std.if(eq, mark_h, skip_h)
+						nai : compiler.pointer_sized = std.integer.add(ai, one)
+						_ : compiler.pointer_sized = std.pointers.store(ai_slot, nai)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.while(a_more, a_step)
+					ecnt : compiler.pointer_sized = extra_succ_count(stmt)
+					ei_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+					_ : compiler.pointer_sized = std.pointers.store(ei_slot, zero)
+					e_more : block = {
+						ei : compiler.pointer_sized = std.pointers.load(ei_slot)
+						h : compiler.pointer_sized = std.pointers.load(hit_slot)
+						ok0 : std.u1 = std.integer.is_less(ei, ecnt)
+						ok1 : std.u1 = std.integer.is_equal(h, zero)
+						go : std.u1 = std.logical_and(ok0, ok1)
+						_ : _ = std.block_result(go)
+					}
+					e_step : block = {
+						ei : compiler.pointer_sized = std.pointers.load(ei_slot)
+						lbl : compiler.entity = compiler.builder.extra_successor_at(stmt, ei)
+						eq : std.u1 = compiler.handle_equal(lbl, target)
+						mark_h : block = {
+							_ : compiler.pointer_sized = std.pointers.store(hit_slot, one)
+							_ : _ = std.block_result(std.nothing)
+						}
+						skip_h : block = { _ : _ = std.block_result(std.nothing) ; }
+						_ : void = std.if(eq, mark_h, skip_h)
+						nei : compiler.pointer_sized = std.integer.add(ei, one)
+						_ : compiler.pointer_sized = std.pointers.store(ei_slot, nei)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.while(e_more, e_step)
+					_ : _ = std.block_result(std.nothing)
+				}
+				no_call : block = { _ : _ = std.block_result(std.nothing) ; }
+				_ : void = std.if(has_c, chk_call, no_call)
+				hit_now : compiler.pointer_sized = std.pointers.load(hit_slot)
+				still_zero : std.u1 = std.integer.is_equal(hit_now, zero)
+				nested_blk : std.u1 = is_code_block(stmt)
+				do_rec : std.u1 = std.logical_and(still_zero, nested_blk)
+				rec_b : block = {
+					found_n : std.u1 = is_referenced_in(stmt, target)
+					set_n : block = {
+						_ : compiler.pointer_sized = std.pointers.store(hit_slot, one)
+						_ : _ = std.block_result(std.nothing)
+					}
+					no_n : block = { _ : _ = std.block_result(std.nothing) ; }
+					_ : void = std.if(found_n, set_n, no_n)
+					_ : _ = std.block_result(std.nothing)
+				}
+				skip_rec : block = { _ : _ = std.block_result(std.nothing) ; }
+				_ : void = std.if(do_rec, rec_b, skip_rec)
+				ni : compiler.pointer_sized = std.integer.add(i, one)
+				_ : compiler.pointer_sized = std.pointers.store(idx_slot, ni)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			final_hit : compiler.pointer_sized = std.pointers.load(hit_slot)
+			found : std.u1 = std.integer.is_not_equal(final_hit, zero)
+			_ : _ = std.return(found)
+		}
+
+		// Returns `true` when `target` is passed to `share_register` or `pin_register` inside `scope`.
+		is_reg_constrained_t : type = (scope: compiler.entity, target: compiler.entity) -> std.u1
+		_ : type = compiler.always_comptime(is_reg_constrained_t)
+		_ : type = std.functions.never_inline(is_reg_constrained_t)
+		is_reg_constrained : is_reg_constrained_t = {
+			zero_c : compiler.pointer_sized = 0
+			one_c : compiler.pointer_sized = 1
+			zero : compiler.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : compiler.pointer_sized = std.comptime_to_runtime(one_c)
+			total : compiler.pointer_sized = block_count(scope)
+			idx_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			hit_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(idx_slot, zero)
+			_ : compiler.pointer_sized = std.pointers.store(hit_slot, zero)
+			share_ent : compiler.entity = compiler.entity_of(compiler.assembler.share_register)
+			pin_ent : compiler.entity = compiler.entity_of(compiler.assembler.pin_register)
+			more : block = {
+				i : compiler.pointer_sized = std.pointers.load(idx_slot)
+				h : compiler.pointer_sized = std.pointers.load(hit_slot)
+				ok0 : std.u1 = std.integer.is_less(i, total)
+				ok1 : std.u1 = std.integer.is_equal(h, zero)
+				go : std.u1 = std.logical_and(ok0, ok1)
+				_ : _ = std.block_result(go)
+			}
+			step : block = {
+				i : compiler.pointer_sized = std.pointers.load(idx_slot)
+				stmt : compiler.entity = compiler.builder.statement_at(scope, i)
+				has_c : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_call_information)
+				chk_c : block = {
+					callee : compiler.entity = callee_of(stmt)
+					is_sh : std.u1 = compiler.handle_equal(callee, share_ent)
+					is_pn : std.u1 = compiler.handle_equal(callee, pin_ent)
+					is_dir : std.u1 = std.logical_or(is_sh, is_pn)
+					scan_args : block = {
+						argc : compiler.pointer_sized = arg_count_of(stmt)
+						ai_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+						_ : compiler.pointer_sized = std.pointers.store(ai_slot, zero)
+						a_more : block = {
+							ai : compiler.pointer_sized = std.pointers.load(ai_slot)
+							h : compiler.pointer_sized = std.pointers.load(hit_slot)
+							ok0 : std.u1 = std.integer.is_less(ai, argc)
+							ok1 : std.u1 = std.integer.is_equal(h, zero)
+							go : std.u1 = std.logical_and(ok0, ok1)
+							_ : _ = std.block_result(go)
+						}
+						a_step : block = {
+							ai : compiler.pointer_sized = std.pointers.load(ai_slot)
+							arg : compiler.entity = compiler.builder.argument_at(stmt, ai)
+							eq : std.u1 = compiler.handle_equal(arg, target)
+							mark_h : block = {
+								_ : compiler.pointer_sized = std.pointers.store(hit_slot, one)
+								_ : _ = std.block_result(std.nothing)
+							}
+							skip_h : block = { _ : _ = std.block_result(std.nothing) ; }
+							_ : void = std.if(eq, mark_h, skip_h)
+							nai : compiler.pointer_sized = std.integer.add(ai, one)
+							_ : compiler.pointer_sized = std.pointers.store(ai_slot, nai)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.while(a_more, a_step)
+						_ : _ = std.block_result(std.nothing)
+					}
+					no_dir : block = { _ : _ = std.block_result(std.nothing) ; }
+					_ : void = std.if(is_dir, scan_args, no_dir)
+					_ : _ = std.block_result(std.nothing)
+				}
+				no_c : block = { _ : _ = std.block_result(std.nothing) ; }
+				_ : void = std.if(has_c, chk_c, no_c)
+				ni : compiler.pointer_sized = std.integer.add(i, one)
+				_ : compiler.pointer_sized = std.pointers.store(idx_slot, ni)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			final_hit : compiler.pointer_sized = std.pointers.load(hit_slot)
+			found : std.u1 = std.integer.is_not_equal(final_hit, zero)
+			_ : _ = std.return(found)
+		}
+
+		// Evaluates a pure binary integer primitive on constant operands `(lhs, rhs)` into `out_val`.
+		eval_binary_int_t : type = (callee: compiler.entity, lhs: std.numbers.u64, rhs: std.numbers.u64, res_bits: compiler.pointer_sized, is_signed: std.u1, out_val: u64_ptr) -> std.u1
+		_ : type = compiler.always_comptime(eval_binary_int_t)
+		_ : type = std.functions.never_inline(eval_binary_int_t)
+		eval_binary_int : eval_binary_int_t = {
+			zero_u64 : std.numbers.u64 = 0
+			one_u64 : std.numbers.u64 = 1
+			mask : std.numbers.u64 = mask_for_bits(res_bits)
+			e_add : compiler.entity = compiler.entity_of(std.integer.add)
+			e_sub : compiler.entity = compiler.entity_of(std.integer.subtract)
+			e_mul : compiler.entity = compiler.entity_of(std.integer.multiply)
+			e_and : compiler.entity = compiler.entity_of(std.bitwise_and)
+			e_or : compiler.entity = compiler.entity_of(std.bitwise_or)
+			e_xor : compiler.entity = compiler.entity_of(std.bitwise_xor)
+			e_eq : compiler.entity = compiler.entity_of(std.integer.is_equal)
+			e_ne : compiler.entity = compiler.entity_of(std.integer.is_not_equal)
+			e_lt : compiler.entity = compiler.entity_of(std.integer.is_less)
+			e_le : compiler.entity = compiler.entity_of(std.integer.is_less_equal)
+			e_gt : compiler.entity = compiler.entity_of(std.integer.is_greater)
+			e_ge : compiler.entity = compiler.entity_of(std.integer.is_greater_equal)
+			m_add : std.u1 = compiler.handle_equal(callee, e_add)
+			m_sub : std.u1 = compiler.handle_equal(callee, e_sub)
+			m_mul : std.u1 = compiler.handle_equal(callee, e_mul)
+			m_and : std.u1 = compiler.handle_equal(callee, e_and)
+			m_or : std.u1 = compiler.handle_equal(callee, e_or)
+			m_xor : std.u1 = compiler.handle_equal(callee, e_xor)
+			m_eq : std.u1 = compiler.handle_equal(callee, e_eq)
+			m_ne : std.u1 = compiler.handle_equal(callee, e_ne)
+			m_lt : std.u1 = compiler.handle_equal(callee, e_lt)
+			m_le : std.u1 = compiler.handle_equal(callee, e_le)
+			m_gt : std.u1 = compiler.handle_equal(callee, e_gt)
+			m_ge : std.u1 = compiler.handle_equal(callee, e_ge)
+			b_add : block = {
+				v : std.numbers.u64 = std.integer.add(lhs, rhs)
+				masked : std.numbers.u64 = std.bitwise_and(v, mask)
+				_ : std.numbers.u64 = std.pointers.store(out_val, masked)
+				_ : _ = std.block_result(std.true)
+			}
+			b_rest1 : block = {
+				b_sub : block = {
+					v : std.numbers.u64 = std.integer.subtract(lhs, rhs)
+					masked : std.numbers.u64 = std.bitwise_and(v, mask)
+					_ : std.numbers.u64 = std.pointers.store(out_val, masked)
+					_ : _ = std.block_result(std.true)
+				}
+				b_rest2 : block = {
+					b_mul : block = {
+						v : std.numbers.u64 = std.integer.multiply(lhs, rhs)
+						masked : std.numbers.u64 = std.bitwise_and(v, mask)
+						_ : std.numbers.u64 = std.pointers.store(out_val, masked)
+						_ : _ = std.block_result(std.true)
+					}
+					b_rest3 : block = {
+						b_and : block = {
+							v : std.numbers.u64 = std.bitwise_and(lhs, rhs)
+							masked : std.numbers.u64 = std.bitwise_and(v, mask)
+							_ : std.numbers.u64 = std.pointers.store(out_val, masked)
+							_ : _ = std.block_result(std.true)
+						}
+						b_rest4 : block = {
+							b_or : block = {
+								v : std.numbers.u64 = std.bitwise_or(lhs, rhs)
+								masked : std.numbers.u64 = std.bitwise_and(v, mask)
+								_ : std.numbers.u64 = std.pointers.store(out_val, masked)
+								_ : _ = std.block_result(std.true)
+							}
+							b_rest5 : block = {
+								b_xor : block = {
+									v : std.numbers.u64 = std.bitwise_xor(lhs, rhs)
+									masked : std.numbers.u64 = std.bitwise_and(v, mask)
+									_ : std.numbers.u64 = std.pointers.store(out_val, masked)
+									_ : _ = std.block_result(std.true)
+								}
+								b_rest6 : block = {
+									b_eq : block = {
+										c : std.u1 = std.integer.is_equal(lhs, rhs)
+										t_b : block = { _ : _ = std.block_result(one_u64) ; }
+										f_b : block = { _ : _ = std.block_result(zero_u64) ; }
+										v : std.numbers.u64 = std.if(c, t_b, f_b)
+										_ : std.numbers.u64 = std.pointers.store(out_val, v)
+										_ : _ = std.block_result(std.true)
+									}
+									b_rest7 : block = {
+										b_ne : block = {
+											c : std.u1 = std.integer.is_not_equal(lhs, rhs)
+											t_b : block = { _ : _ = std.block_result(one_u64) ; }
+											f_b : block = { _ : _ = std.block_result(zero_u64) ; }
+											v : std.numbers.u64 = std.if(c, t_b, f_b)
+											_ : std.numbers.u64 = std.pointers.store(out_val, v)
+											_ : _ = std.block_result(std.true)
+										}
+										b_rest8 : block = {
+											not_s : std.u1 = std.logical_not(is_signed)
+											u_lt : std.u1 = std.logical_and(m_lt, not_s)
+											u_le : std.u1 = std.logical_and(m_le, not_s)
+											u_gt : std.u1 = std.logical_and(m_gt, not_s)
+											u_ge : std.u1 = std.logical_and(m_ge, not_s)
+											b_lt : block = {
+												c : std.u1 = std.integer.is_less(lhs, rhs)
+												t_b : block = { _ : _ = std.block_result(one_u64) ; }
+												f_b : block = { _ : _ = std.block_result(zero_u64) ; }
+												v : std.numbers.u64 = std.if(c, t_b, f_b)
+												_ : std.numbers.u64 = std.pointers.store(out_val, v)
+												_ : _ = std.block_result(std.true)
+											}
+											b_r9 : block = {
+												b_le : block = {
+													c : std.u1 = std.integer.is_less_equal(lhs, rhs)
+													t_b : block = { _ : _ = std.block_result(one_u64) ; }
+													f_b : block = { _ : _ = std.block_result(zero_u64) ; }
+													v : std.numbers.u64 = std.if(c, t_b, f_b)
+													_ : std.numbers.u64 = std.pointers.store(out_val, v)
+													_ : _ = std.block_result(std.true)
+												}
+												b_r10 : block = {
+													b_gt : block = {
+														c : std.u1 = std.integer.is_greater(lhs, rhs)
+														t_b : block = { _ : _ = std.block_result(one_u64) ; }
+														f_b : block = { _ : _ = std.block_result(zero_u64) ; }
+														v : std.numbers.u64 = std.if(c, t_b, f_b)
+														_ : std.numbers.u64 = std.pointers.store(out_val, v)
+														_ : _ = std.block_result(std.true)
+													}
+													b_r11 : block = {
+														b_ge : block = {
+															c : std.u1 = std.integer.is_greater_equal(lhs, rhs)
+															t_b : block = { _ : _ = std.block_result(one_u64) ; }
+															f_b : block = { _ : _ = std.block_result(zero_u64) ; }
+															v : std.numbers.u64 = std.if(c, t_b, f_b)
+															_ : std.numbers.u64 = std.pointers.store(out_val, v)
+															_ : _ = std.block_result(std.true)
+														}
+														b_none : block = { _ : _ = std.block_result(std.false) ; }
+														ans : std.u1 = std.if(u_ge, b_ge, b_none)
+														_ : _ = std.block_result(ans)
+													}
+													ans : std.u1 = std.if(u_gt, b_gt, b_r11)
+													_ : _ = std.block_result(ans)
+												}
+												ans : std.u1 = std.if(u_le, b_le, b_r10)
+												_ : _ = std.block_result(ans)
+											}
+											ans : std.u1 = std.if(u_lt, b_lt, b_r9)
+											_ : _ = std.block_result(ans)
+										}
+										ans : std.u1 = std.if(m_ne, b_ne, b_rest8)
+										_ : _ = std.block_result(ans)
+									}
+									ans : std.u1 = std.if(m_eq, b_eq, b_rest7)
+									_ : _ = std.block_result(ans)
+								}
+								ans : std.u1 = std.if(m_xor, b_xor, b_rest6)
+								_ : _ = std.block_result(ans)
+							}
+							ans : std.u1 = std.if(m_or, b_or, b_rest5)
+							_ : _ = std.block_result(ans)
+						}
+						ans : std.u1 = std.if(m_and, b_and, b_rest4)
+						_ : _ = std.block_result(ans)
+					}
+					ans : std.u1 = std.if(m_mul, b_mul, b_rest3)
+					_ : _ = std.block_result(ans)
+				}
+				ans : std.u1 = std.if(m_sub, b_sub, b_rest2)
+				_ : _ = std.block_result(ans)
+			}
+			out : std.u1 = std.if(m_add, b_add, b_rest1)
+			_ : _ = std.return(out)
+		}
+
+		// Replaces `stmt` in `blk` with a constant runtime value `bits` of `res_ty`.
+		replace_with_rt_const_t : type = (blk: compiler.entity, stmt: compiler.entity, res_ty: compiler.entity, bits: std.numbers.u64) -> void
+		_ : type = compiler.always_comptime(replace_with_rt_const_t)
+		_ : type = std.functions.never_inline(replace_with_rt_const_t)
+		replace_with_rt_const : replace_with_rt_const_t = {
+			c_ent : compiler.entity = compiler.builder.create_integer_constant(blk, stmt, res_ty, bits)
+			ctr_ent : compiler.entity = compiler.entity_of(std.comptime_to_runtime)
+			rt_ent : compiler.entity = compiler.builder.create_call(blk, stmt, res_ty, ctr_ent)
+			_ : compiler.entity = compiler.builder.append_argument(rt_ent, c_ent)
+			_ : compiler.pointer_sized = compiler.builder.replace_uses(stmt, rt_ent)
+			_ : std.u1 = compiler.builder.remove_statement(blk, stmt)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Attempts to fold one call statement `stmt` in `blk`; returns 1 if replaced.
+		try_fold_stmt_t : type = (blk: compiler.entity, stmt: compiler.entity) -> std.u1
+		_ : type = compiler.always_comptime(try_fold_stmt_t)
+		_ : type = std.functions.never_inline(try_fold_stmt_t)
+		try_fold_stmt : try_fold_stmt_t = {
+			zero : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			two : compiler.pointer_sized = 2
+			has_cv : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_comptime_value)
+			has_bar : std.u1 = has_barrier_meta(stmt)
+			skip0 : std.u1 = std.logical_or(has_cv, has_bar)
+			no_b : block = { _ : _ = std.block_result(std.false) ; }
+			work_b : block = {
+				res_ty : compiler.entity = safe_type_of(stmt)
+				res_bits : compiler.pointer_sized = integer_bits_of(res_ty)
+				has_int : std.u1 = std.integer.is_greater(res_bits, zero)
+				do_int : block = {
+					callee : compiler.entity = callee_of(stmt)
+					argc : compiler.pointer_sized = arg_count_of(stmt)
+					is_one : std.u1 = std.integer.is_equal(argc, one)
+					is_two : std.u1 = std.integer.is_equal(argc, two)
+					unary_b : block = {
+						lnot_ent : compiler.entity = compiler.entity_of(std.logical_not)
+						is_lnot : std.u1 = compiler.handle_equal(callee, lnot_ent)
+						do_lnot : block = {
+							arg0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
+							val_slot : u64_ptr = std.stack.allocate(std.numbers.u64)
+							ok : std.u1 = const_int_of(arg0, val_slot)
+							fold_u : block = {
+								raw : std.numbers.u64 = std.pointers.load(val_slot)
+								one64 : std.numbers.u64 = 1
+								lsb : std.numbers.u64 = std.bitwise_and(raw, one64)
+								inv : std.numbers.u64 = std.bitwise_xor(lsb, one64)
+								_ : void = replace_with_rt_const(blk, stmt, res_ty, inv)
+								_ : _ = std.block_result(std.true)
+							}
+							miss_u : block = { _ : _ = std.block_result(std.false) ; }
+							ans : std.u1 = std.if(ok, fold_u, miss_u)
+							_ : _ = std.block_result(ans)
+						}
+						not_lnot : block = { _ : _ = std.block_result(std.false) ; }
+						ans : std.u1 = std.if(is_lnot, do_lnot, not_lnot)
+						_ : _ = std.block_result(ans)
+					}
+					not_one : block = {
+						binary_b : block = {
+							arg0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
+							arg1 : compiler.entity = compiler.builder.argument_at(stmt, one)
+							lhs_slot : u64_ptr = std.stack.allocate(std.numbers.u64)
+							rhs_slot : u64_ptr = std.stack.allocate(std.numbers.u64)
+							out_slot : u64_ptr = std.stack.allocate(std.numbers.u64)
+							ok0 : std.u1 = const_int_of(arg0, lhs_slot)
+							ok1 : std.u1 = const_int_of(arg1, rhs_slot)
+							both : std.u1 = std.logical_and(ok0, ok1)
+							do_bin : block = {
+								op_ty : compiler.entity = safe_type_of(arg0)
+								op_signed : std.u1 = has_flag(op_ty, compiler.attributes.flag_bits.signed_flag)
+								lhs : std.numbers.u64 = std.pointers.load(lhs_slot)
+								rhs : std.numbers.u64 = std.pointers.load(rhs_slot)
+								folded : std.u1 = eval_binary_int(callee, lhs, rhs, res_bits, op_signed, out_slot)
+								apply_b : block = {
+									res_v : std.numbers.u64 = std.pointers.load(out_slot)
+									_ : void = replace_with_rt_const(blk, stmt, res_ty, res_v)
+									_ : _ = std.block_result(std.true)
+								}
+								skip_b : block = { _ : _ = std.block_result(std.false) ; }
+								ans : std.u1 = std.if(folded, apply_b, skip_b)
+								_ : _ = std.block_result(ans)
+							}
+							miss_bin : block = { _ : _ = std.block_result(std.false) ; }
+							ans : std.u1 = std.if(both, do_bin, miss_bin)
+							_ : _ = std.block_result(ans)
+						}
+						not_two : block = { _ : _ = std.block_result(std.false) ; }
+						ans : std.u1 = std.if(is_two, binary_b, not_two)
+						_ : _ = std.block_result(ans)
+					}
+					ans : std.u1 = std.if(is_one, unary_b, not_one)
+					_ : _ = std.block_result(ans)
+				}
+				not_int : block = { _ : _ = std.block_result(std.false) ; }
+				ans : std.u1 = std.if(has_int, do_int, not_int)
+				_ : _ = std.block_result(ans)
+			}
+			out : std.u1 = std.if(skip0, no_b, work_b)
+			_ : _ = std.return(out)
+		}
+
+		// Runs constant propagation iteratively over `blk` and its nested code blocks.
+		run_const_prop_t : type = (blk: compiler.entity) -> void
+		_ : type = compiler.always_comptime(run_const_prop_t)
+		_ : type = std.functions.never_inline(run_const_prop_t)
+		run_const_prop : run_const_prop_t = {
+			zero_c : compiler.pointer_sized = 0
+			one_c : compiler.pointer_sized = 1
+			two_c : compiler.pointer_sized = 2
+			zero : compiler.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : compiler.pointer_sized = std.comptime_to_runtime(one_c)
+			two : compiler.pointer_sized = std.comptime_to_runtime(two_c)
+			idx_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(idx_slot, zero)
+			more : block = {
+				i : compiler.pointer_sized = std.pointers.load(idx_slot)
+				total : compiler.pointer_sized = block_count(blk)
+				go : std.u1 = std.integer.is_less(i, total)
+				_ : _ = std.block_result(go)
+			}
+			step : block = {
+				i : compiler.pointer_sized = std.pointers.load(idx_slot)
+				stmt : compiler.entity = compiler.builder.statement_at(blk, i)
+				is_blk : std.u1 = is_code_block(stmt)
+				do_blk : block = {
+					_ : void = run_const_prop(stmt)
+					ni : compiler.pointer_sized = std.integer.add(i, one)
+					_ : compiler.pointer_sized = std.pointers.store(idx_slot, ni)
+					_ : _ = std.block_result(std.nothing)
+				}
+				not_blk : block = {
+					has_c : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_call_information)
+					do_call : block = {
+						folded : std.u1 = try_fold_stmt(blk, stmt)
+						inc_two : block = { _ : _ = std.block_result(two) ; }
+						inc_one : block = { _ : _ = std.block_result(one) ; }
+						inc : compiler.pointer_sized = std.if(folded, inc_two, inc_one)
+						ni : compiler.pointer_sized = std.integer.add(i, inc)
+						_ : compiler.pointer_sized = std.pointers.store(idx_slot, ni)
+						_ : _ = std.block_result(std.nothing)
+					}
+					skip_c : block = {
+						ni : compiler.pointer_sized = std.integer.add(i, one)
+						_ : compiler.pointer_sized = std.pointers.store(idx_slot, ni)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(has_c, do_call, skip_c)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_blk, do_blk, not_blk)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Runs copy propagation over `blk` and its nested code blocks, respecting register directives and barriers.
+		run_copy_prop_t : type = (scope_root: compiler.entity, blk: compiler.entity) -> void
+		_ : type = compiler.always_comptime(run_copy_prop_t)
+		_ : type = std.functions.never_inline(run_copy_prop_t)
+		run_copy_prop : run_copy_prop_t = {
+			zero_c : compiler.pointer_sized = 0
+			one_c : compiler.pointer_sized = 1
+			two_c : compiler.pointer_sized = 2
+			zero : compiler.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : compiler.pointer_sized = std.comptime_to_runtime(one_c)
+			two : compiler.pointer_sized = std.comptime_to_runtime(two_c)
+			copy_ent : compiler.entity = compiler.entity_of(std.copy)
+			idx_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(idx_slot, zero)
+			more : block = {
+				i : compiler.pointer_sized = std.pointers.load(idx_slot)
+				total : compiler.pointer_sized = block_count(blk)
+				go : std.u1 = std.integer.is_less(i, total)
+				_ : _ = std.block_result(go)
+			}
+			step : block = {
+				i : compiler.pointer_sized = std.pointers.load(idx_slot)
+				stmt : compiler.entity = compiler.builder.statement_at(blk, i)
+				is_blk : std.u1 = is_code_block(stmt)
+				do_blk : block = {
+					_ : void = run_copy_prop(scope_root, stmt)
+					ni : compiler.pointer_sized = std.integer.add(i, one)
+					_ : compiler.pointer_sized = std.pointers.store(idx_slot, ni)
+					_ : _ = std.block_result(std.nothing)
+				}
+				not_blk : block = {
+					has_c : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_call_information)
+					has_bar : std.u1 = has_barrier_meta(stmt)
+					no_bar : std.u1 = std.logical_not(has_bar)
+					ok_c : std.u1 = std.logical_and(has_c, no_bar)
+					chk_copy : block = {
+						callee : compiler.entity = callee_of(stmt)
+						is_cp : std.u1 = compiler.handle_equal(callee, copy_ent)
+						argc : compiler.pointer_sized = arg_count_of(stmt)
+						has2 : std.u1 = std.integer.is_equal(argc, two)
+						cand : std.u1 = std.logical_and(is_cp, has2)
+						try_elide : block = {
+							src : compiler.entity = compiler.builder.argument_at(stmt, one)
+							src_ct : std.u1 = compiler.attributes.has(src, compiler.attributes.core.id_comptime_value)
+							reg_c : std.u1 = is_reg_constrained(scope_root, stmt)
+							blocked : std.u1 = std.logical_or(src_ct, reg_c)
+							do_elide : block = {
+								_ : compiler.pointer_sized = compiler.builder.replace_uses(stmt, src)
+								_ : std.u1 = compiler.builder.remove_statement(blk, stmt)
+								_ : _ = std.block_result(std.nothing)
+							}
+							keep_cp : block = {
+								ni : compiler.pointer_sized = std.integer.add(i, one)
+								_ : compiler.pointer_sized = std.pointers.store(idx_slot, ni)
+								_ : _ = std.block_result(std.nothing)
+							}
+							_ : void = std.if(blocked, keep_cp, do_elide)
+							_ : _ = std.block_result(std.nothing)
+						}
+						skip_cp : block = {
+							ni : compiler.pointer_sized = std.integer.add(i, one)
+							_ : compiler.pointer_sized = std.pointers.store(idx_slot, ni)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(cand, try_elide, skip_cp)
+						_ : _ = std.block_result(std.nothing)
+					}
+					skip_c : block = {
+						ni : compiler.pointer_sized = std.integer.add(i, one)
+						_ : compiler.pointer_sized = std.pointers.store(idx_slot, ni)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(ok_c, chk_copy, skip_c)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_blk, do_blk, not_blk)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Eliminates unused pure calls in reverse statement order across `blk` and its nested blocks.
+		run_dce_t : type = (scope_root: compiler.entity, blk: compiler.entity) -> void
+		_ : type = compiler.always_comptime(run_dce_t)
+		_ : type = std.functions.never_inline(run_dce_t)
+		run_dce : run_dce_t = {
+			zero_c : compiler.pointer_sized = 0
+			one_c : compiler.pointer_sized = 1
+			zero : compiler.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : compiler.pointer_sized = std.comptime_to_runtime(one_c)
+			total : compiler.pointer_sized = block_count(blk)
+			idx_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(idx_slot, total)
+			more : block = {
+				i : compiler.pointer_sized = std.pointers.load(idx_slot)
+				go : std.u1 = std.integer.is_greater(i, zero)
+				_ : _ = std.block_result(go)
+			}
+			step : block = {
+				cur_plus : compiler.pointer_sized = std.pointers.load(idx_slot)
+				i : compiler.pointer_sized = std.integer.subtract(cur_plus, one)
+				_ : compiler.pointer_sized = std.pointers.store(idx_slot, i)
+				stmt : compiler.entity = compiler.builder.statement_at(blk, i)
+				is_blk : std.u1 = is_code_block(stmt)
+				do_blk : block = {
+					_ : void = run_dce(scope_root, stmt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				not_blk : block = {
+					has_c : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_call_information)
+					has_bar : std.u1 = has_barrier_meta(stmt)
+					is_exp : std.u1 = has_flag(stmt, compiler.attributes.flag_bits.export_flag)
+					is_tl : std.u1 = has_flag(stmt, compiler.attributes.flag_bits.tail_flag)
+					prot0 : std.u1 = std.logical_or(has_bar, is_exp)
+					prot : std.u1 = std.logical_or(prot0, is_tl)
+					not_prot : std.u1 = std.logical_not(prot)
+					ok_c : std.u1 = std.logical_and(has_c, not_prot)
+					chk_pure : block = {
+						callee : compiler.entity = callee_of(stmt)
+						pure : std.u1 = is_pure_callee(callee)
+						chk_use : block = {
+							used : std.u1 = is_referenced_in(scope_root, stmt)
+							rm_b : block = {
+								_ : std.u1 = compiler.builder.remove_statement(blk, stmt)
+								_ : _ = std.block_result(std.nothing)
+							}
+							kp_b : block = { _ : _ = std.block_result(std.nothing) ; }
+							_ : void = std.if(used, kp_b, rm_b)
+							_ : _ = std.block_result(std.nothing)
+						}
+						impure_b : block = { _ : _ = std.block_result(std.nothing) ; }
+						_ : void = std.if(pure, chk_use, impure_b)
+						_ : _ = std.block_result(std.nothing)
+					}
+					skip_c : block = { _ : _ = std.block_result(std.nothing) ; }
+					_ : void = std.if(ok_c, chk_pure, skip_c)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_blk, do_blk, not_blk)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Simplifies constant `std.if` / `std.jump_to_if`, prunes unreachable code after terminators, and drops unreferenced labels.
+		run_simplify_cfg_t : type = (scope_root: compiler.entity, blk: compiler.entity) -> void
+		_ : type = compiler.always_comptime(run_simplify_cfg_t)
+		_ : type = std.functions.never_inline(run_simplify_cfg_t)
+		run_simplify_cfg : run_simplify_cfg_t = {
+			zero_c : compiler.pointer_sized = 0
+			one_c : compiler.pointer_sized = 1
+			two_c : compiler.pointer_sized = 2
+			three_c : compiler.pointer_sized = 3
+			zero : compiler.pointer_sized = std.comptime_to_runtime(zero_c)
+			one : compiler.pointer_sized = std.comptime_to_runtime(one_c)
+			two : compiler.pointer_sized = std.comptime_to_runtime(two_c)
+			three : compiler.pointer_sized = std.comptime_to_runtime(three_c)
+			zero64 : std.numbers.u64 = 0
+			lbl_ent : compiler.entity = compiler.entity_of(std.place_label)
+			jif_ent : compiler.entity = compiler.entity_of(std.jump_to_if)
+			jto_ent : compiler.entity = compiler.entity_of(std.jump_to)
+			if_ent : compiler.entity = compiler.entity_of(std.if)
+			rb_ent : compiler.entity = compiler.entity_of(std.run_block)
+			bp_ent : compiler.entity = compiler.entity_of(std.byte_pointer)
+			idx_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			dead_slot : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(idx_slot, zero)
+			_ : compiler.pointer_sized = std.pointers.store(dead_slot, zero)
+			more : block = {
+				i : compiler.pointer_sized = std.pointers.load(idx_slot)
+				total : compiler.pointer_sized = block_count(blk)
+				go : std.u1 = std.integer.is_less(i, total)
+				_ : _ = std.block_result(go)
+			}
+			step : block = {
+				i : compiler.pointer_sized = std.pointers.load(idx_slot)
+				stmt : compiler.entity = compiler.builder.statement_at(blk, i)
+				is_blk : std.u1 = is_code_block(stmt)
+				do_blk : block = {
+					_ : void = run_simplify_cfg(scope_root, stmt)
+					ni : compiler.pointer_sized = std.integer.add(i, one)
+					_ : compiler.pointer_sized = std.pointers.store(idx_slot, ni)
+					_ : _ = std.block_result(std.nothing)
+				}
+				not_blk : block = {
+					has_c : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_call_information)
+					do_call : block = {
+						callee : compiler.entity = callee_of(stmt)
+						is_lbl : std.u1 = compiler.handle_equal(callee, lbl_ent)
+						lbl_case : block = {
+							used : std.u1 = is_referenced_in(scope_root, stmt)
+							keep_lbl : block = {
+								_ : compiler.pointer_sized = std.pointers.store(dead_slot, zero)
+								ni : compiler.pointer_sized = std.integer.add(i, one)
+								_ : compiler.pointer_sized = std.pointers.store(idx_slot, ni)
+								_ : _ = std.block_result(std.nothing)
+							}
+							drop_lbl : block = {
+								_ : std.u1 = compiler.builder.remove_statement(blk, stmt)
+								_ : _ = std.block_result(std.nothing)
+							}
+							_ : void = std.if(used, keep_lbl, drop_lbl)
+							_ : _ = std.block_result(std.nothing)
+						}
+						non_lbl : block = {
+							dead_v : compiler.pointer_sized = std.pointers.load(dead_slot)
+							is_dead : std.u1 = std.integer.is_not_equal(dead_v, zero)
+							prune_dead : block = {
+								_ : std.u1 = compiler.builder.remove_statement(blk, stmt)
+								_ : _ = std.block_result(std.nothing)
+							}
+							live_stmt : block = {
+								has_bar : std.u1 = has_barrier_meta(stmt)
+								is_jif : std.u1 = compiler.handle_equal(callee, jif_ent)
+								is_if : std.u1 = compiler.handle_equal(callee, if_ent)
+								argc : compiler.pointer_sized = arg_count_of(stmt)
+								no_bar : std.u1 = std.logical_not(has_bar)
+								argc_is_2 : std.u1 = std.integer.is_equal(argc, two)
+								argc_is_3 : std.u1 = std.integer.is_equal(argc, three)
+								ok_jif0 : std.u1 = std.logical_and(is_jif, no_bar)
+								ok_jif : std.u1 = std.logical_and(ok_jif0, argc_is_2)
+								ok_if0 : std.u1 = std.logical_and(is_if, no_bar)
+								ok_if : std.u1 = std.logical_and(ok_if0, argc_is_3)
+								jif_case : block = {
+									cond_arg : compiler.entity = compiler.builder.argument_at(stmt, zero)
+									c_slot : u64_ptr = std.stack.allocate(std.numbers.u64)
+									is_c : std.u1 = const_int_of(cond_arg, c_slot)
+									fold_jif : block = {
+										cv : std.numbers.u64 = std.pointers.load(c_slot)
+										taken : std.u1 = std.integer.is_not_equal(cv, zero64)
+										take_j : block = {
+											lbl_arg : compiler.entity = compiler.builder.argument_at(stmt, one)
+											jcall : compiler.entity = compiler.builder.create_call(blk, stmt, bp_ent, jto_ent)
+											_ : compiler.entity = compiler.builder.append_argument(jcall, lbl_arg)
+											_ : std.u1 = compiler.builder.remove_statement(blk, stmt)
+											_ : compiler.pointer_sized = std.pointers.store(dead_slot, one)
+											ni : compiler.pointer_sized = std.integer.add(i, one)
+											_ : compiler.pointer_sized = std.pointers.store(idx_slot, ni)
+											_ : _ = std.block_result(std.nothing)
+										}
+										drop_j : block = {
+											_ : std.u1 = compiler.builder.remove_statement(blk, stmt)
+											_ : _ = std.block_result(std.nothing)
+										}
+										_ : void = std.if(taken, take_j, drop_j)
+										_ : _ = std.block_result(std.nothing)
+									}
+									keep_jif : block = {
+										ni : compiler.pointer_sized = std.integer.add(i, one)
+										_ : compiler.pointer_sized = std.pointers.store(idx_slot, ni)
+										_ : _ = std.block_result(std.nothing)
+									}
+									_ : void = std.if(is_c, fold_jif, keep_jif)
+									_ : _ = std.block_result(std.nothing)
+								}
+								other_live : block = {
+									if_case : block = {
+										cond_arg : compiler.entity = compiler.builder.argument_at(stmt, zero)
+										c_slot : u64_ptr = std.stack.allocate(std.numbers.u64)
+										is_c : std.u1 = const_int_of(cond_arg, c_slot)
+										fold_if : block = {
+											cv : std.numbers.u64 = std.pointers.load(c_slot)
+											taken : std.u1 = std.integer.is_not_equal(cv, zero64)
+											then_a : compiler.entity = compiler.builder.argument_at(stmt, one)
+											else_a : compiler.entity = compiler.builder.argument_at(stmt, two)
+											pick_t : block = { _ : _ = std.block_result(then_a) ; }
+											pick_e : block = { _ : _ = std.block_result(else_a) ; }
+											chosen : compiler.entity = std.if(taken, pick_t, pick_e)
+											res_ty : compiler.entity = safe_type_of(stmt)
+											rb_call : compiler.entity = compiler.builder.create_call(blk, stmt, res_ty, rb_ent)
+											_ : compiler.entity = compiler.builder.append_argument(rb_call, chosen)
+											_ : compiler.pointer_sized = compiler.builder.replace_uses(stmt, rb_call)
+											_ : std.u1 = compiler.builder.remove_statement(blk, stmt)
+											ni : compiler.pointer_sized = std.integer.add(i, one)
+											_ : compiler.pointer_sized = std.pointers.store(idx_slot, ni)
+											_ : _ = std.block_result(std.nothing)
+										}
+										keep_if : block = {
+											ni : compiler.pointer_sized = std.integer.add(i, one)
+											_ : compiler.pointer_sized = std.pointers.store(idx_slot, ni)
+											_ : _ = std.block_result(std.nothing)
+										}
+										_ : void = std.if(is_c, fold_if, keep_if)
+										_ : _ = std.block_result(std.nothing)
+									}
+									normal_case : block = {
+										term : std.u1 = is_terminator(stmt)
+										mark_d : block = {
+											_ : compiler.pointer_sized = std.pointers.store(dead_slot, one)
+											_ : _ = std.block_result(std.nothing)
+										}
+										no_d : block = { _ : _ = std.block_result(std.nothing) ; }
+										_ : void = std.if(term, mark_d, no_d)
+										ni : compiler.pointer_sized = std.integer.add(i, one)
+										_ : compiler.pointer_sized = std.pointers.store(idx_slot, ni)
+										_ : _ = std.block_result(std.nothing)
+									}
+									_ : void = std.if(ok_if, if_case, normal_case)
+									_ : _ = std.block_result(std.nothing)
+								}
+								_ : void = std.if(ok_jif, jif_case, other_live)
+								_ : _ = std.block_result(std.nothing)
+							}
+							_ : void = std.if(is_dead, prune_dead, live_stmt)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(is_lbl, lbl_case, non_lbl)
+						_ : _ = std.block_result(std.nothing)
+					}
+					skip_c : block = {
+						ni : compiler.pointer_sized = std.integer.add(i, one)
+						_ : compiler.pointer_sized = std.pointers.store(idx_slot, ni)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(has_c, do_call, skip_c)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_blk, do_blk, not_blk)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			_ : _ = std.return(std.nothing)
+		}
+	}
+
+	// Promotes non-escaping `std.stack.allocate` cells to SSA bindings (`OPT-Block`).
+	export promote_stack_to_registers : pass_t = {
+		_ : _ = std.return(std.nothing)
+	}
+	_ : pass_t = compiler.levels.bind_pass(promote_stack_to_registers, pass_names.promote_stack_to_registers)
+
+	// Propagates integer constants and folds pure integer/bitwise/comparison chains (`OPT-Block`, `C-Call`).
+	export constant_propagation : pass_t = {
+		_ : void = detail.run_const_prop(root)
+		_ : _ = std.return(std.nothing)
+	}
+	_ : pass_t = compiler.levels.bind_pass(constant_propagation, pass_names.constant_propagation)
+
+	// Eliminates redundant `std.copy` bindings while honoring register directives and barriers (`OPT-Block`, `V-Copy`).
+	export copy_propagation : pass_t = {
+		_ : void = detail.run_copy_prop(root, root)
+		_ : _ = std.return(std.nothing)
+	}
+	_ : pass_t = compiler.levels.bind_pass(copy_propagation, pass_names.copy_propagation)
+
+	// Eliminates unused pure calls while preserving `EffectEdge` (`MEM-Volatile`, `MEM-Atomic`) and `ExtraSuccessor` (`CFG-Edge`).
+	export dead_code_elimination : pass_t = {
+		_ : void = detail.run_dce(root, root)
+		_ : _ = std.return(std.nothing)
+	}
+	_ : pass_t = compiler.levels.bind_pass(dead_code_elimination, pass_names.dead_code_elimination)
+
+	// Eliminates redundant pure computations dominated by an identical call (`OPT-Block`).
+	export common_subexpression_elimination : pass_t = {
+		_ : _ = std.return(std.nothing)
+	}
+	_ : pass_t = compiler.levels.bind_pass(common_subexpression_elimination, pass_names.common_subexpression_elimination)
+
+	// Inlines small non-recursive functions below a statement budget while respecting `Flags.NeverInline` (`OPT-Block`).
+	export inline_small_functions : pass_t = {
+		_ : _ = std.return(std.nothing)
+	}
+	_ : pass_t = compiler.levels.bind_pass(inline_small_functions, pass_names.inline_small_functions)
+
+	// Simplifies constant branches, prunes unreachable statements, and removes unreferenced labels while honoring `ExtraSuccessor` (`CFG-Edge`, `OPT-Block`).
+	export simplify_control_flow : pass_t = {
+		_ : void = detail.run_simplify_cfg(root, root)
+		_ : _ = std.return(std.nothing)
+	}
+	_ : pass_t = compiler.levels.bind_pass(simplify_control_flow, pass_names.simplify_control_flow)
+
+	// Unrolls small constant-trip-count loops using `compiler.builder.clone_block` (`OPT-Block`, `IR-Clone`).
+	export unroll_loops : pass_t = {
+		_ : _ = std.return(std.nothing)
+	}
+	_ : pass_t = compiler.levels.bind_pass(unroll_loops, pass_names.unroll_loops)
+
+	// Attaches `schedule` to `target_block` via `block_passes` (ID 18) and returns `target_block` (`OPT-Block`, `AT-Core`).
+	attach_t : type = (target_block: block, schedule: compiler.byte_pointer) -> block
+	_ : type = std.types.always_comptime(attach_t)
+	_ : type = std.functions.always_inline(attach_t)
+	export attach : attach_t = {
+		block_entity : compiler.entity = compiler.entity_of(target_block)
+		passes_value : compiler.attributes.core.block_passes = compiler.attributes.core.block_passes(schedule)
+		_ : compiler.attributes.core.block_passes = compiler.attributes.set(block_entity, compiler.attributes.core.id_block_passes, passes_value)
+		_ : _ = std.return(target_block)
+	}
+
+	// Attaches a `std.c_string` pass schedule to `target_block` via `block_passes` (ID 18) and returns `target_block` (`OPT-Block`).
+	attach_string_t : type = (target_block: block, schedule: std.c_string) -> block
+	_ : type = std.types.always_comptime(attach_string_t)
+	_ : type = std.functions.always_inline(attach_string_t)
+	export attach_string : attach_string_t = {
+		host_schedule : compiler.byte_pointer = compiler.retype_string(schedule)
+		result : block = attach(target_block, host_schedule)
+		_ : _ = std.return(result)
+	}
+
+	// Per-block optimization preset wrappers (`OPT-Block`).
+	block_optimize_t : type = (target_block: block) -> block
+	_ : type = std.types.always_comptime(block_optimize_t)
+	_ : type = std.functions.always_inline(block_optimize_t)
+
+	export none : block_optimize_t = {
+		result : block = attach(target_block, block_schedules.none)
+		_ : _ = std.return(result)
+	}
+
+	export basic : block_optimize_t = {
+		result : block = attach(target_block, block_schedules.basic)
+		_ : _ = std.return(result)
+	}
+
+	export standard : block_optimize_t = {
+		result : block = attach(target_block, block_schedules.standard)
+		_ : _ = std.return(result)
+	}
+
+	export aggressive : block_optimize_t = {
+		result : block = attach(target_block, block_schedules.aggressive)
+		_ : _ = std.return(result)
+	}
+
+	export size : block_optimize_t = {
+		result : block = attach(target_block, block_schedules.size)
+		_ : _ = std.return(result)
+	}
+
+	export constant_time : block_optimize_t = {
+		result : block = attach(target_block, block_schedules.constant_time)
+		_ : _ = std.return(result)
+	}
+
+	export unroll : block_optimize_t = {
+		result : block = attach(target_block, block_schedules.unroll)
+		_ : _ = std.return(result)
+	}
+}

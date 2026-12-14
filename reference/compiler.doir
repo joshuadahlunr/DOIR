@@ -555,6 +555,8 @@ compiler : namespace = {
 		// Binds `name` to the function `f` as a check or pass, as the compiler binds its own, and returns `f` (L-Bind).
 		bind_pass_t : type = (T: deduced type, f: T, name: byte_pointer) -> T	// Comptime
 		bind_pass : bind_pass_t
+		// Binds `name` to the read-only function `f` as a memoized incremental query with automatic ECRS read tracking and early cutoff (`Q-Library`, `M-Freeze`).
+		bind_query : bind_pass_t
 		// The builtin block as a level: a level that lowers onto it with passes is a target.
 		builtin : level
 		// Marks the target that runs the program's root as a script (L-Entry).

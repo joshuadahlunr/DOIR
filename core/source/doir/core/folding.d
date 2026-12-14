@@ -20,6 +20,7 @@ module doir.core.folding;
 static import diagnose;
 static import doir.core.components.ast;
 static import doir.core.components.semantics;
+static import doir.core.components.types;
 static import doir.core.evaluation;
 static import doir.core.host;
 static import doir.core.host_names;
@@ -434,26 +435,17 @@ private Folding dispatch(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 		return foldAggregateConstructor(evaluation, site, declaration, callee, values, depth, result);
 	}
 	immutable lookup = hookOf(evaluation, callee);
-	if (lookup.hook !is null) {
-		final switch (lookup.hook(&evaluation, site, declaration, callee, values.ptr, values.length, &result)) {
-			case doir.core.host.HookResult.done: return Folding.folded;
-			case doir.core.host.HookResult.failed: return Folding.failed;
-			case doir.core.host.HookResult.pending: return Folding.pending;
-		}
-	}
+	if (lookup.hook !is null) return fromHookResult(lookup.hook(&evaluation, site, declaration, callee, values.ptr, values.length, &result));
 	if (lookup.listed) return Folding.pending;
 	immutable inlineBoot = foldInlineBootstrap(evaluation, site, callee, values, result);
 	if (inlineBoot != Folding.notACall) return inlineBoot;
 	char[128] compilerPathBuf;
 	const compilerPath = doir.core.profile.builtinPath(evaluation, callee, compilerPathBuf);
-	if (auto compilerHook = doir.core.host.findCompilerBuiltin(compilerPath)) {
-		final switch (compilerHook(&evaluation, site, declaration, callee, values.ptr, values.length, &result)) {
-			case doir.core.host.HookResult.done: return Folding.folded;
-			case doir.core.host.HookResult.failed: return Folding.failed;
-			case doir.core.host.HookResult.pending: return Folding.pending;
-		}
-	}
+	if (auto compilerHook = doir.core.host.findCompilerBuiltin(compilerPath))
+		return fromHookResult(compilerHook(&evaluation, site, declaration, callee, values.ptr, values.length, &result));
 	if (isHookedBuiltin(evaluation, callee)) return foldBuiltin(evaluation, site, declaration, callee, values, result);
+	immutable boundQuery = foldBoundQuery(evaluation, site, declaration, callee, values, result);
+	if (boundQuery != Folding.notACall) return boundQuery;
 	immutable inlined = inline(evaluation, site, declaration, callee, values, sources, depth + 1, result);
 	// A body the core cannot fold runs whole on the comptime host, once per evaluation, not per nested call (C-Interpret).
 	if (inlined != Folding.pending || depth != 0 || evaluation.comptimeHook is null) return inlined;
@@ -461,11 +453,22 @@ private Folding dispatch(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 		return inlined;
 	if (!doir.core.evaluation.hasBody(*evaluation.store, callee)) return inlined;
 	if (!doir.core.evaluation.ensureBodyHydrated(evaluation, callee)) return Folding.failed;
-	final switch (evaluation.comptimeHook(&evaluation, site, declaration, callee, values.ptr, values.length, &result)) {
+	return fromHookResult(evaluation.comptimeHook(&evaluation, site, declaration, callee, values.ptr, values.length, &result));
+}
+
+private Folding fromHookResult(doir.core.host.HookResult outcome) {
+	final switch (outcome) {
 		case doir.core.host.HookResult.done: return Folding.folded;
 		case doir.core.host.HookResult.failed: return Folding.failed;
 		case doir.core.host.HookResult.pending: return Folding.pending;
 	}
+}
+
+// Dispatches a `compiler.levels.bind_query` call through `evaluation.demand.evalBoundQuery` (`Q-Library`).
+private Folding foldBoundQuery(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId declaration, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)[] values, ref doir.core.components.semantics.Comptime result) {
+	if (evaluation.demand.evalBoundQuery is null || !ecrs.context.hasComponent!(doir.core.components.types.BoundQuery)(*evaluation.store, callee))
+		return Folding.notACall;
+	return fromHookResult(evaluation.demand.evalBoundQuery(evaluation.demand.boundQueryContext, evaluation, site, declaration, callee, values.ptr, values.length, &result));
 }
 
 // Folds a comptime aggregate constructor, recording field values in `ComptimeAggregate` for `compiler.field_of` and `compiler.attributes.set` (`TF-Construct`, `AT-Core`).
@@ -919,7 +922,9 @@ version(unittest) {
 	static import doir.core.parse;
 	static import doir.core.semantics;
 
-	private enum builtinText = "type : type = {}\ndeduced_type : type = {}\nnamespace : type = {}\nblock : type = {}\ncompiler : namespace = {\n\tentity : type = {}\n\tbase_type : type\n\tpointer : type\n\t%1b : u64 = 1\n\t%64b : u64 = 64\n\tbit : type = base_type(%1b, %1b)\n\tu64 : type = base_type(%64b, %64b)\n\tfield_of : (T: deduced type, value: T, field: entity) -> _\n\tattributes : namespace = {\n\t\thas : (target: entity, id: u64) -> bit\n\t\tget : (target: entity, id: u64) -> _\n\t\tflags : type = {\n\t\t\tbits : u64\n\t\t}\n\t\ttype_definition : type = {\n\t\t\tsize_bits : u64\n\t\t\talign_bits : u64\n\t\t\tstride_bits : u64\n\t\t\tunique : u64\n\t\t}\n\t}\n\tbuilder : namespace = {\n\t\tapply_flag : (target: entity, flag_bit: u64) -> entity\n\t}\n}\n";
+	private enum builtinText = "type : type = {}\ndeduced_type : type = {}\nnamespace : type = {}\nblock : type = {}\ncompiler : namespace = {\n\tentity : type = {}\n\tbase_type : type\n\tpointer : type\n\t%1b : u64 = 1\n\t%64b : u64 = 64\n\tbit : type = base_type(%1b, %1b)\n\tu64 : type = base_type(%64b, %64b)\n\tfield_of : (T: deduced type, value: T, field: entity) -> _\n"
+		~ "\tattributes : namespace = {\n\t\thas : (target: entity, id: u64) -> bit\n\t\tget : (target: entity, id: u64) -> _\n\t\tflags : type = {\n\t\t\tbits : u64\n\t\t}\n\t\ttype_definition : type = {\n\t\t\tsize_bits : u64\n\t\t\talign_bits : u64\n\t\t\tstride_bits : u64\n\t\t\tunique : u64\n\t\t}\n\t}\n"
+		~ "\tbuilder : namespace = {\n\t\tapply_flag : (target: entity, flag_bit: u64) -> entity\n\t}\n}\n";
 
 	// A std with the hooks and a wrapper of each kind the tests fold, over two integer types.
 	private enum stdText = "%1 : std.u64 = 1\n%8 : std.u64 = 8\n%64 : std.u64 = 64\n"
@@ -927,7 +932,9 @@ version(unittest) {
 		~ "\tmeta : namespace = {\n\t\tentity : type = {}\n\t\tentity_of : (T: deduced type, v: T) -> entity\n\t\tfrom_entity : (e: entity) -> type\n"
 		~ "\t\ttypes : namespace = {\n\t\t\tpointer : (e: entity) -> entity\n"
 		~ "\t\t\tpacked : (e: entity) -> entity = {\n\t\t\t\tbit : u64 = 128\n\t\t\t\tout : entity = compiler.builder.apply_flag(e, bit)\n\t\t\t\t_ : _ = std.return(out)\n\t\t\t}\n"
-		~ "\t\t\tis_packed : (e: entity) -> u1 = {\n\t\t\t\tid : u64 = 2\n\t\t\t\thas_f : u1 = compiler.attributes.has(e, id)\n\t\t\t\tcheck : block = {\n\t\t\t\t\tinfo : compiler.attributes.flags = compiler.attributes.get(e, id)\n\t\t\t\t\tbits_field : entity = entity_of(compiler.attributes.flags.bits)\n\t\t\t\t\tbits : u64 = compiler.field_of(info, bits_field)\n\t\t\t\t\tmask : u64 = 128\n\t\t\t\t\tmasked : u64 = std.bitwise_and(bits, mask)\n\t\t\t\t\tzero : u64 = 0\n\t\t\t\t\tmatches : u1 = std.integer.is_not_equal(masked, zero)\n\t\t\t\t\t_ : _ = std.block_result(matches)\n\t\t\t\t}\n\t\t\t\tabsent : block = {\n\t\t\t\t\tno : u1 = 0\n\t\t\t\t\t_ : _ = std.block_result(no)\n\t\t\t\t}\n\t\t\t\tout : u1 = std.if(has_f, check, absent)\n\t\t\t\t_ : _ = std.return(out)\n\t\t\t}\n"
+		~ "\t\t\tis_packed : (e: entity) -> u1 = {\n\t\t\t\tid : u64 = 2\n\t\t\t\thas_f : u1 = compiler.attributes.has(e, id)\n"
+		~ "\t\t\t\tcheck : block = {\n\t\t\t\t\tinfo : compiler.attributes.flags = compiler.attributes.get(e, id)\n\t\t\t\t\tbits_field : entity = entity_of(compiler.attributes.flags.bits)\n\t\t\t\t\tbits : u64 = compiler.field_of(info, bits_field)\n\t\t\t\t\tmask : u64 = 128\n\t\t\t\t\tmasked : u64 = std.bitwise_and(bits, mask)\n\t\t\t\t\tzero : u64 = 0\n\t\t\t\t\tmatches : u1 = std.integer.is_not_equal(masked, zero)\n\t\t\t\t\t_ : _ = std.block_result(matches)\n\t\t\t\t}\n"
+		~ "\t\t\t\tabsent : block = {\n\t\t\t\t\tno : u1 = 0\n\t\t\t\t\t_ : _ = std.block_result(no)\n\t\t\t\t}\n\t\t\t\tout : u1 = std.if(has_f, check, absent)\n\t\t\t\t_ : _ = std.return(out)\n\t\t\t}\n"
 		~ "\t\t\tis_same_type : (a: entity, b: entity) -> u1\n"
 		~ "\t\t\tsize_bits : (e: entity) -> u64 = {\n\t\t\t\tid : u64 = 8\n\t\t\t\tinfo : compiler.attributes.type_definition = compiler.attributes.get(e, id)\n\t\t\t\tsize_field : entity = entity_of(compiler.attributes.type_definition.size_bits)\n\t\t\t\tout : u64 = compiler.field_of(info, size_field)\n\t\t\t\t_ : _ = std.return(out)\n\t\t\t}\n"
 		~ "\t\t}\n\t}\n"

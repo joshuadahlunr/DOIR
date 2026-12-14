@@ -535,6 +535,162 @@ Outcome evaluateForJit(ref Build build) {
 }
 
 version(unittest) package(doir) __gshared size_t checkEntityRuns = 0; /// Count of `CheckEntity.compute` executions for incremental memoization tests.
+version(unittest) package(doir) __gshared size_t libraryQueryRuns = 0; /// Count of `LibraryQuery.compute` executions for `Q-Library` memoization tests.
+
+/// Maximum argument count supported by a memoized `compiler.levels.bind_query` call (`Q-Library`).
+enum size_t maxLibraryQueryArgs = 8;
+
+/// Key identifying one memoized `LibraryQuery` invocation (`Q-Library`, `E-Remap`).
+struct LibraryQueryKey {
+	ecrs.relation.Relation!1 routine = ecrs.relation.Relation!1([ecrs.registry.invalidEntity]); /// Bound query function entity.
+	size_t argCount = 0; /// Active argument count in `arguments`.
+	doir.core.components.semantics.Comptime[maxLibraryQueryArgs] arguments; /// Argument comptime values.
+
+	/// Remaps every entity id held inside `self` (`E-Remap`).
+	///
+	/// Params:
+	///   self = Key to remap in place.
+	///   remap = Entity remapping table.
+	/// Examples:
+	/// ---
+	/// static import ecrs.registry;
+	/// LibraryQueryKey key;
+	/// immutable ecrs.registry.EntityId[1] remap = [0];
+	/// LibraryQueryKey.remapEntities(key, remap[]);
+	/// assert(key.routine.related[0] == ecrs.registry.invalidEntity);
+	/// ---
+	static void remapEntities(ref LibraryQueryKey self, const(ecrs.registry.EntityId)[] remap) @nogc nothrow {
+		ecrs.relation.Relation!1.remapEntities(self.routine, remap);
+		foreach (i; 0 .. self.argCount)
+			doir.core.components.semantics.Comptime.remapEntities(self.arguments[i], remap);
+	}
+}
+
+/// Cached outcome and comptime return value of one `LibraryQuery` invocation (`Q-Library`, `E-Remap`).
+struct LibraryQueryValue {
+	doir.core.host.HookResult outcome = doir.core.host.HookResult.failed; /// Execution outcome (`done`, `pending`, `failed`).
+	doir.core.components.semantics.Comptime result; /// Returned comptime value on `done`.
+
+	/// Remaps every entity id held inside `self` (`E-Remap`).
+	///
+	/// Params:
+	///   self = Value to remap in place.
+	///   remap = Entity remapping table.
+	/// Examples:
+	/// ---
+	/// static import ecrs.registry;
+	/// LibraryQueryValue value;
+	/// immutable ecrs.registry.EntityId[1] remap = [0];
+	/// LibraryQueryValue.remapEntities(value, remap[]);
+	/// assert(value.result.entity == ecrs.registry.invalidEntity);
+	/// ---
+	static void remapEntities(ref LibraryQueryValue self, const(ecrs.registry.EntityId)[] remap) @nogc nothrow {
+		doir.core.components.semantics.Comptime.remapEntities(self.result, remap);
+	}
+}
+
+/// Memoized library query registered via `compiler.levels.bind_query` (`Q-Library`, `M-Freeze`): executes read-only, tracks every ECRS read via `DemandHooks.recordRead`, and cuts off downstream dependents on equal results.
+struct LibraryQuery {
+	alias Key = LibraryQueryKey; /// Routine entity plus comptime arguments.
+	alias Value = LibraryQueryValue; /// Execution outcome plus comptime result.
+
+	/// Compares two `LibraryQueryKey` keys for equality.
+	///
+	/// Params:
+	///   first = First key.
+	///   second = Second key.
+	/// Returns: True when both keys denote the same query call.
+	/// Examples:
+	/// ---
+	/// LibraryQueryKey first, second;
+	/// assert(LibraryQuery.keyEqual(first, second));
+	/// ---
+	static bool keyEqual(ref const Key first, ref const Key second) @nogc nothrow {
+		if (first.routine.related[0] != second.routine.related[0] || first.argCount != second.argCount) return false;
+		foreach (i; 0 .. first.argCount)
+			if (!comptimeValueEqual(first.arguments[i], second.arguments[i])) return false;
+		return true;
+	}
+
+	/// Hashes `key` deterministically for `doir.query` lookup.
+	///
+	/// Params:
+	///   key = Key to hash.
+	/// Returns: 64/32-bit hash value.
+	/// Examples:
+	/// ---
+	/// LibraryQueryKey key;
+	/// assert(LibraryQuery.keyHash(key) == LibraryQuery.keyHash(key));
+	/// ---
+	static size_t keyHash(ref const Key key) @nogc nothrow {
+		ulong hash = hashCombine(cast(ulong) key.routine.related[0], cast(ulong) key.argCount);
+		foreach (i; 0 .. key.argCount) {
+			hash = hashCombine(hash, cast(ulong) key.arguments[i].kind);
+			hash = hashCombine(hash, key.arguments[i].bits);
+			hash = hashCombine(hash, cast(ulong) key.arguments[i].entity);
+		}
+		return cast(size_t) hash;
+	}
+
+	/// Compares two `LibraryQueryValue` results for incremental early cutoff.
+	///
+	/// Params:
+	///   first = Previous cached value.
+	///   second = Recomputed value.
+	/// Returns: True when both outcomes and comptime results match.
+	/// Examples:
+	/// ---
+	/// LibraryQueryValue first, second;
+	/// assert(LibraryQuery.valueEqual(first, second));
+	/// ---
+	static bool valueEqual(ref const Value first, ref const Value second) @nogc nothrow {
+		return first.outcome == second.outcome && comptimeValueEqual(first.result, second.result);
+	}
+
+	/// Runs the bound query function under `readOnlyIr = true` and transfers reported diagnostics into query storage.
+	///
+	/// Params:
+	///   engine = Build query engine.
+	///   key = Bound query routine and arguments.
+	/// Returns: Computed `LibraryQueryValue`.
+	/// Examples:
+	/// ---
+	/// static import doir.query;
+	/// static assert(doir.query.isQuery!LibraryQuery);
+	/// ---
+	static Value compute(ref doir.query.QueryEngine engine, Key key) @nogc nothrow {
+		version(unittest) ++libraryQueryRuns;
+		Value answer;
+		immutable routine = key.routine.related[0];
+		if (!doir.query.read(engine, routine)) return answer;
+		foreach (i; 0 .. key.argCount)
+			if (key.arguments[i].kind == doir.core.components.semantics.ComptimeKind.entity && key.arguments[i].entity != ecrs.registry.invalidEntity)
+				if (!doir.query.read(engine, key.arguments[i].entity)) return answer;
+		auto evaluation = &(cast(doir.semantics.Semantics*) engine.semantics).evaluation;
+		auto build = cast(Build*) evaluation.builtinContext;
+		if (build is null) return answer;
+		immutable savedReadOnly = evaluation.readOnlyIr;
+		immutable savedRewrite = evaluation.rewriteRoot;
+		evaluation.readOnlyIr = true;
+		evaluation.rewriteRoot = ecrs.registry.invalidEntity;
+		immutable before = fp.dynarray.size(evaluation.diagnostics);
+		scope(exit) {
+			evaluation.readOnlyIr = savedReadOnly;
+			evaluation.rewriteRoot = savedRewrite;
+		}
+		answer.outcome = doir.comptime.evaluate(build.comptime, *evaluation, routine, routine, key.arguments[0 .. key.argCount], answer.result, doir.comptime.FailurePolicy.reportErrors);
+		transferCheckDiagnostics(engine, *evaluation, before);
+		if (evaluation.refused) {
+			evaluation.refused = false;
+			doir.query.fail(engine);
+			answer.outcome = doir.core.host.HookResult.failed;
+		}
+		return answer;
+	}
+}
+
+private static assert(ecrs.registry.hasRemapEntities!LibraryQueryKey, "LibraryQueryKey must implement remapEntities");
+private static assert(ecrs.registry.hasRemapEntities!LibraryQueryValue, "LibraryQueryValue must implement remapEntities");
 
 /// Memoized per-entity `L-Sema` check query (`compiler.levels.check(level, name)`): records reads on the check site, the entity, and its body subtree so incremental edits re-check only affected declarations.
 struct CheckEntity {
@@ -899,6 +1055,8 @@ private bool configureBuildHooks(ref Build build, const Prelude prelude, size_t 
 	build.semantics.evaluation.builtinHook = &foldBuiltin;
 	build.semantics.evaluation.builtinContext = &build;
 	build.semantics.evaluation.comptimeHook = &runComptime;
+	build.semantics.evaluation.demand.evalBoundQuery = &evalBoundQueryCallback;
+	build.semantics.evaluation.demand.boundQueryContext = &build;
 	build.comptime.programBytes = programBytes;
 	if (prelude.directory.length > 0) {
 		const clonedDir = fp.string.clone(prelude.directory);
@@ -1158,6 +1316,7 @@ private bool loadCachedStandard(ref Build build, size_t evalLevelIndex) {
 		build.tower.levels[build.tower.standard].root = loaded;
 		if (!doir.tower.scanCachedBoundPasses(build.tower, *evaluation, loaded, build.tower.standard))
 			return false;
+		if (!stampBoundQueries(build)) return false;
 		build.passesReady = false;
 	}
 	if (!doir.semantics.freezeLevel(build.semantics, evalLevelIndex)) return false;
@@ -1180,7 +1339,7 @@ private bool finishSetupTower(ref Build build, const Prelude prelude, ecrs.regis
 	if (!build.tower.failed && !doir.tower.finishTower(build.tower, build.semantics.evaluation)) return false;
 	if (!build.tower.failed && build.tower.jitBackend != fp.pointer.notFound)
 		build.comptime.jitBackendRoot = build.tower.levels[build.tower.jitBackend].root;
-	return build.tower.failed || (doir.tower.bindSites(build.tower, *build.activeEngine.store) && addLevels(build, sharedBase));
+	return build.tower.failed || (doir.tower.bindSites(build.tower, *build.activeEngine.store) && addLevels(build, sharedBase) && stampBoundQueries(build));
 }
 
 /// The path a build's `-D` declarations are reported at.
@@ -1299,6 +1458,7 @@ private doir.core.lowering.Lowered runDescentPipeline(ref Build build, ref doir.
 	context.engine = &engine;
 	context.evaluation = evaluation;
 	context.tower = &build.tower;
+	context.registry = &build.passes;
 	context.comptime = &build.comptime;
 	context.driver = &pipeline;
 	context.program = program;
@@ -1387,6 +1547,13 @@ private bool ownsQuery(ref const Build build, ecrs.registry.EntityId owner) {
 		return doir.core.evaluation.levelOf(build.semantics.evaluation, fileRootOf(build, key.key.related[0])) != fp.pointer.notFound;
 	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!CheckEntity)(*store, owner))
 		return doir.core.evaluation.levelOf(build.semantics.evaluation, fileRootOf(build, key.key.related[1])) != fp.pointer.notFound;
+	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!LibraryQuery)(*store, owner)) {
+		immutable routineRoot = fileRootOf(build, key.key.routine.related[0]);
+		if (doir.core.evaluation.levelOf(build.semantics.evaluation, routineRoot) != fp.pointer.notFound) return true;
+		foreach (ref imported; fp.dynarray.slice(build.semantics.evaluation.imports))
+			if (imported.root == routineRoot) return true;
+		return false;
+	}
 	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!LowerProgram)(*store, owner))
 		return key.key.related[0] == build.subject;
 	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!LowerForJit)(*store, owner))
@@ -1537,8 +1704,9 @@ private size_t towerLevelOf(ref const Build build, ecrs.registry.EntityId entity
 	return fp.pointer.notFound;
 }
 
-// Populates `build.passes` once with compiler checks and tower `bind_pass` functions; false on allocation refusal.
+// Populates `build.passes` once with compiler checks and tower `bind_pass` functions (including any bound inside imported modules); false on allocation refusal.
 private bool ensurePassRegistry(ref Build build) {
+	if (!scanImportedModuleBindings(build)) return false;
 	if (build.passesReady) return true;
 	if (!doir.passes.registerBuiltinChecks(build.passes)
 		|| !doir.emit.registerCompilerPasses(build.passes)
@@ -1546,6 +1714,56 @@ private bool ensurePassRegistry(ref Build build) {
 		return false;
 	build.passesReady = true;
 	return true;
+}
+
+private bool scanImportedModuleBindings(ref Build build) {
+	auto evaluation = &build.semantics.evaluation;
+	immutable beforePasses = fp.dynarray.size(build.tower.bound);
+	immutable beforeQueries = fp.dynarray.size(build.tower.boundQueries);
+	foreach (ref imported; fp.dynarray.slice(evaluation.imports)) {
+		if (!doir.tower.scanCachedBoundPasses(build.tower, *evaluation, imported.root, imported.level, doir.tower.BindingSource.imported))
+			return false;
+	}
+	if (fp.dynarray.size(build.tower.bound) != beforePasses) build.passesReady = false;
+	if (fp.dynarray.size(build.tower.boundQueries) != beforeQueries && !stampBoundQueries(build))
+		return false;
+	return true;
+}
+
+private bool stampBoundQueries(ref Build build) {
+	auto store = build.activeEngine.store;
+	foreach (ref item; fp.dynarray.slice(build.tower.boundQueries)) {
+		if (item.subject == ecrs.registry.invalidEntity) continue;
+		if (!ecrs.context.hasComponent!(doir.core.components.types.BoundQuery)(*store, item.subject)
+			&& ecrs.context.addComponent!(doir.core.components.types.BoundQuery)(*store, item.subject) is null)
+			return false;
+	}
+	return true;
+}
+
+private bool comptimeValueEqual(ref const doir.core.components.semantics.Comptime first, ref const doir.core.components.semantics.Comptime second) {
+	return first.kind == second.kind && first.bits == second.bits && first.entity == second.entity;
+}
+
+// wrapper: `DemandHooks.evalBoundQuery` callback dispatching `compiler.levels.bind_query` calls through memoized `LibraryQuery`
+private doir.core.host.HookResult evalBoundQueryCallback(void* rawContext, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId routine, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	auto build = cast(Build*) rawContext;
+	if (build is null || build.activeEngine is null || result is null) return doir.core.host.HookResult.failed;
+	if (count > maxLibraryQueryArgs) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "Q-Library: bound query call passes more arguments than supported", "pass at most eight arguments to a bound query");
+		return doir.core.host.HookResult.failed;
+	}
+	LibraryQueryKey key;
+	key.routine = ecrs.relation.Relation!1([routine]);
+	key.argCount = count;
+	foreach (i; 0 .. count) key.arguments[i] = arguments[i];
+	const answer = doir.query.query!LibraryQuery(*build.activeEngine, key);
+	if (answer is null) {
+		if (build.activeEngine.refused) evaluation.refused = true;
+		return doir.core.host.HookResult.failed;
+	}
+	*result = answer.result;
+	return answer.outcome;
 }
 
 private const(doir.tower.Named)* findTowerCheck(ref const Build build, ecrs.registry.EntityId checkSite) {
@@ -1702,7 +1920,31 @@ private extern(C) doir.core.host.HookResult foldBuiltin(void* host, ecrs.registr
 	char[128] buffer;
 	const path = doir.core.profile.builtinPath(*evaluation, prototype, buffer);
 	auto given = arguments[0 .. count];
-	if (fp.string.startsWith(path, "levels.")) return doir.tower.fold(build.tower, *evaluation, call, path["levels.".length .. $], given, result);
+	if (fp.string.startsWith(path, "levels.")) {
+		const sub = path["levels.".length .. $];
+		immutable folded = doir.tower.fold(build.tower, *evaluation, call, sub, given, result);
+		if (folded == doir.core.host.HookResult.done && (sub == "bind_pass" || sub == "bind_query") && given.length == 2
+			&& given[0].kind == doir.core.components.semantics.ComptimeKind.entity
+			&& given[1].kind == doir.core.components.semantics.ComptimeKind.bytes) {
+			immutable targetFn = doir.core.types.through(*evaluation.store, given[0].entity);
+			immutable nameId = doir.core.strings.StringId(cast(uint) given[1].bits);
+			immutable lvl = towerLevelOf(*build, site);
+			immutable isImported = lvl == fp.pointer.notFound;
+			immutable kind = sub == "bind_query" ? doir.tower.BindingKind.query : doir.tower.BindingKind.pass;
+			immutable source = isImported ? doir.tower.BindingSource.imported : doir.tower.BindingSource.level;
+			immutable beforePasses = fp.dynarray.size(build.tower.bound);
+			if (!doir.tower.registerDynamicBinding(build.tower, call, targetFn, nameId, isImported ? 0 : lvl, kind, source)) {
+				evaluation.refused = true;
+				return doir.core.host.HookResult.failed;
+			}
+			if (fp.dynarray.size(build.tower.bound) != beforePasses) build.passesReady = false;
+			if (sub == "bind_query" && !stampBoundQueries(*build)) {
+				evaluation.refused = true;
+				return doir.core.host.HookResult.failed;
+			}
+		}
+		return folded;
+	}
 	if (path == "jit_backend") return doir.tower.fold(build.tower, *evaluation, call, path, given, result);
 	if (path == "load_library") return doir.core.host.loadLibrary(*evaluation, site, given, *result);
 	if (path == "load_from_library") return doir.core.host.loadFromLibrary(*evaluation, site, given, *result);
@@ -3829,5 +4071,364 @@ version(unittest) {
 			assert(!folded.isNull, "fib20 folds under explicit compiler.jit_backend(comptime_x64)");
 			assert(folded.get.bits == 6765, "fib(20) == 6765 under explicit compiler.jit_backend(comptime_x64)");
 		}
+	}
+}
+
+version(unittest) private bool hasDiagnostic(ref const Build build, const(char)[] needle) {
+	foreach (ref diagnostic; fp.dynarray.slice(build.semantics.evaluation.diagnostics))
+		if (fp.string.contains(diagnostic.message, needle)) return true;
+	return false;
+}
+
+@system unittest { // Wave 3.5: Q-Library (compiler.levels.bind_query) memoization, incremental early cutoff, bind_pass interop, and M-Freeze read-only enforcement
+	// 1. Memoization across repeated comptime calls, incremental unrelated-edit skip, early cutoff on value-preserving edit, and update on count change.
+	{
+		enum queryHeader = "count_calls_t : type = (blk: compiler.entity) -> compiler.pointer_sized\n"
+			~ "_ : type = compiler.always_comptime(count_calls_t)\n"
+			~ "_ : type = std.functions.never_inline(count_calls_t)\n"
+			~ "ps_ptr : type = std.types.pointer(compiler.pointer_sized)\n"
+			~ "count_calls : count_calls_t = {\n"
+			~ "\tz_c : compiler.pointer_sized = 0\n\to_c : compiler.pointer_sized = 1\n"
+			~ "\tz : compiler.pointer_sized = std.comptime_to_runtime(z_c)\n"
+			~ "\to : compiler.pointer_sized = std.comptime_to_runtime(o_c)\n"
+			~ "\tinfo : compiler.attributes.core.block = compiler.attributes.get(blk, compiler.attributes.core.id_block)\n"
+			~ "\tcf : compiler.entity = compiler.entity_of(compiler.attributes.core.block.count)\n"
+			~ "\ttotal : compiler.pointer_sized = compiler.field_of(info, cf)\n"
+			~ "\ti_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)\n"
+			~ "\tc_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)\n"
+			~ "\t_ : compiler.pointer_sized = std.pointers.store(i_s, z)\n"
+			~ "\t_ : compiler.pointer_sized = std.pointers.store(c_s, z)\n"
+			~ "\tmore : block = {\n\t\ti : compiler.pointer_sized = std.pointers.load(i_s)\n\t\tg : std.u1 = std.integer.is_less(i, total)\n\t\t_ : _ = std.block_result(g)\n\t}\n"
+			~ "\tstep : block = {\n"
+			~ "\t\ti : compiler.pointer_sized = std.pointers.load(i_s)\n"
+			~ "\t\ts : compiler.entity = compiler.builder.statement_at(blk, i)\n"
+			~ "\t\thas_c : std.u1 = compiler.attributes.has(s, compiler.attributes.core.id_call_information)\n"
+			~ "\t\tyes_b : block = {\n\t\t\tc : compiler.pointer_sized = std.pointers.load(c_s)\n\t\t\tnc : compiler.pointer_sized = std.integer.add(c, o)\n\t\t\t_ : compiler.pointer_sized = std.pointers.store(c_s, nc)\n\t\t\t_ : _ = std.block_result(std.nothing)\n\t\t}\n"
+			~ "\t\tno_b : block = { _ : _ = std.block_result(std.nothing) ; }\n"
+			~ "\t\t_ : void = std.if(has_c, yes_b, no_b)\n"
+			~ "\t\tni : compiler.pointer_sized = std.integer.add(i, o)\n"
+			~ "\t\t_ : compiler.pointer_sized = std.pointers.store(i_s, ni)\n"
+			~ "\t\t_ : _ = std.block_result(std.nothing)\n"
+			~ "\t}\n"
+			~ "\t_ : void = std.while(more, step)\n"
+			~ "\tans : compiler.pointer_sized = std.pointers.load(c_s)\n"
+			~ "\t_ : _ = std.return(ans)\n"
+			~ "}\n"
+			~ "q_name : compiler.byte_pointer = \"test.count_calls\"\n"
+			~ "_ : count_calls_t = compiler.levels.bind_query(count_calls, q_name)\n";
+
+		enum v1 = queryHeader
+			~ "target_fn : () -> std.numbers.u64 = {\n\ta : std.numbers.u64 = 1\n\t_ : _ = std.return(a)\n}\n"
+			~ "unrelated_fn : () -> std.numbers.u64 = {\n\tb : std.numbers.u64 = 2\n\t_ : _ = std.return(b)\n}\n"
+			~ "t_ent : compiler.entity = compiler.entity_of(target_fn)\n"
+			~ "c_first : compiler.pointer_sized = count_calls(t_ent)\n"
+			~ "c_second : compiler.pointer_sized = count_calls(t_ent)\n";
+		enum v2Unrelated = queryHeader
+			~ "target_fn : () -> std.numbers.u64 = {\n\ta : std.numbers.u64 = 1\n\t_ : _ = std.return(a)\n}\n"
+			~ "unrelated_fn : () -> std.numbers.u64 = {\n\tb : std.numbers.u64 = 99\n\t_ : _ = std.return(b)\n}\n"
+			~ "t_ent : compiler.entity = compiler.entity_of(target_fn)\n"
+			~ "c_first : compiler.pointer_sized = count_calls(t_ent)\n"
+			~ "c_second : compiler.pointer_sized = count_calls(t_ent)\n";
+		enum v3Cutoff = queryHeader
+			~ "target_fn : () -> std.numbers.u64 = {\n\ta : std.numbers.u64 = 77\n\t_ : _ = std.return(a)\n}\n"
+			~ "unrelated_fn : () -> std.numbers.u64 = {\n\tb : std.numbers.u64 = 99\n\t_ : _ = std.return(b)\n}\n"
+			~ "t_ent : compiler.entity = compiler.entity_of(target_fn)\n"
+			~ "c_first : compiler.pointer_sized = count_calls(t_ent)\n"
+			~ "c_second : compiler.pointer_sized = count_calls(t_ent)\n";
+
+		auto store = ecrs.context.create();
+		scope(exit) ecrs.context.free(store);
+		auto engine = doir.query.create(store);
+		scope(exit) doir.query.free(engine);
+		doir.core.strings.Strings strings;
+		scope(exit) doir.core.strings.free(strings);
+		engine.strings = &strings;
+		immutable file = doir.source.addFile(engine, strings, "q_library_inc.doir");
+		assert(doir.source.commit(engine, strings, file, v1) == 0, "commits Q-Library v1");
+		Build inc;
+		scope(exit) free(inc);
+		libraryQueryRuns = 0;
+		assert(openCommitted(inc, engine, strings, Prelude.init, file), "opens Q-Library build");
+		assert(evaluate(inc) == Outcome.built, "Q-Library initial build succeeds");
+		immutable root = doir.source.rootOf(engine, file);
+		const top = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(store, root).related);
+		immutable targetEntity = top[$ - 5];
+		immutable firstDecl = top[$ - 2];
+		immutable secondDecl = top[$ - 1];
+		const vFirst = doir.core.folding.valueOf(inc.semantics.evaluation, firstDecl);
+		const vSecond = doir.core.folding.valueOf(inc.semantics.evaluation, secondDecl);
+		assert(!vFirst.isNull, "count_calls(target_fn) folded on first call");
+		assert(vFirst.get.bits == 1, "count_calls(target_fn) == 1 on first call");
+		assert(!vSecond.isNull, "count_calls(target_fn) folded on memoized second call");
+		assert(vSecond.get.bits == 1, "count_calls(target_fn) == 1 on memoized second call");
+		assert(libraryQueryRuns == 1, "repeated calls to identical bind_query key execute LibraryQuery only once");
+
+		// Unrelated edit leaves LibraryQuery memoized with zero re-runs.
+		LibraryQueryKey key;
+		key.routine = ecrs.relation.Relation!1([inc.tower.boundQueries[0].subject]);
+		key.argCount = 1;
+		key.arguments[0] = doir.core.components.semantics.Comptime([targetEntity], 0, doir.core.components.semantics.ComptimeKind.entity);
+		assert(doir.source.commit(engine, strings, file, v2Unrelated) == 0, "commits unrelated edit");
+		const afterUnrelated = doir.query.query!LibraryQuery(engine, key);
+		assert(afterUnrelated !is null, "unrelated edit returned cached LibraryQuery entry");
+		assert(afterUnrelated.outcome == doir.core.host.HookResult.done, "cached answer outcome is done");
+		assert(afterUnrelated.result.bits == 1, "cached answer survives unrelated edit");
+		assert(libraryQueryRuns == 1, "unrelated edit causes zero LibraryQuery re-runs");
+
+		// Value-only edit inside target_fn re-runs LibraryQuery once and cuts off with identical count == 1.
+		assert(doir.source.commit(engine, strings, file, v3Cutoff) == 0, "commits value-preserving edit inside target_fn");
+		const afterCutoff = doir.query.query!LibraryQuery(engine, key);
+		assert(afterCutoff !is null, "cutoff edit returned LibraryQuery entry");
+		assert(afterCutoff.outcome == doir.core.host.HookResult.done, "recomputed answer outcome is done");
+		assert(afterCutoff.result.bits == 1, "recomputed answer still == 1");
+		assert(libraryQueryRuns == 2, "edit inside read entity re-runs LibraryQuery exactly once");
+	}
+
+	// 2. Calling a bind_query from inside a JITted bind_pass works on both ComptimeHost.jit and ComptimeHost.mizu.
+	{
+		enum passQueryProg = "dsl : namespace = {\n"
+			~ "\tsize_of_block_t : type = (blk: compiler.entity) -> compiler.pointer_sized\n"
+			~ "\t_ : type = compiler.always_comptime(size_of_block_t)\n"
+			~ "\t_ : type = std.functions.never_inline(size_of_block_t)\n"
+			~ "\tsize_of_block : size_of_block_t = {\n"
+			~ "\t\tinfo : compiler.attributes.core.block = compiler.attributes.get(blk, compiler.attributes.core.id_block)\n"
+			~ "\t\tcf : compiler.entity = compiler.entity_of(compiler.attributes.core.block.count)\n"
+			~ "\t\tcnt : compiler.pointer_sized = compiler.field_of(info, cf)\n"
+			~ "\t\t_ : _ = std.return(cnt)\n"
+			~ "\t}\n"
+			~ "\tq_name : compiler.byte_pointer = \"dsl.size_of_block\"\n"
+			~ "\t_ : size_of_block_t = compiler.levels.bind_query(size_of_block, q_name)\n"
+			~ "\tmarker_t : type = (x: std.numbers.u64) -> std.numbers.u64\n"
+			~ "\t_ : type = std.types.never_comptime(marker_t)\n"
+			~ "\tmarker : marker_t\n"
+			~ "\tlower_marker : (root: compiler.entity) -> void = {\n"
+			~ "\t\tcnt : compiler.pointer_sized = size_of_block(root)\n"
+			~ "\t\tcnt64 : std.numbers.u64 = std.numbers.widen(cnt)\n"
+			~ "\t\tz_c : compiler.pointer_sized = 0\n\t\to_c : compiler.pointer_sized = 1\n"
+			~ "\t\tz : compiler.pointer_sized = std.comptime_to_runtime(z_c)\n"
+			~ "\t\to : compiler.pointer_sized = std.comptime_to_runtime(o_c)\n"
+			~ "\t\tm_ent : compiler.entity = compiler.entity_of(marker)\n"
+			~ "\t\tu64_t : compiler.entity = compiler.entity_of(std.numbers.u64)\n"
+			~ "\t\tctr_ent : compiler.entity = compiler.entity_of(std.comptime_to_runtime)\n"
+			~ "\t\tps_ptr : type = std.types.pointer(compiler.pointer_sized)\n"
+			~ "\t\ti_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)\n"
+			~ "\t\t_ : compiler.pointer_sized = std.pointers.store(i_s, z)\n"
+			~ "\t\tmore : block = {\n\t\t\ti : compiler.pointer_sized = std.pointers.load(i_s)\n\t\t\tg : std.u1 = std.integer.is_less(i, cnt)\n\t\t\t_ : _ = std.block_result(g)\n\t\t}\n"
+			~ "\t\tstep : block = {\n"
+			~ "\t\t\ti : compiler.pointer_sized = std.pointers.load(i_s)\n"
+			~ "\t\t\ts : compiler.entity = compiler.builder.statement_at(root, i)\n"
+			~ "\t\t\thas_c : std.u1 = compiler.attributes.has(s, compiler.attributes.core.id_call_information)\n"
+			~ "\t\t\tchk : block = {\n"
+			~ "\t\t\t\tci : compiler.attributes.core.call_information = compiler.attributes.get(s, compiler.attributes.core.id_call_information)\n"
+			~ "\t\t\t\tf : compiler.entity = compiler.entity_of(compiler.attributes.core.call_information.callee)\n"
+			~ "\t\t\t\tcal : compiler.entity = compiler.field_of(ci, f)\n"
+			~ "\t\t\t\teq : std.u1 = compiler.handle_equal(cal, m_ent)\n"
+			~ "\t\t\t\trew : block = {\n"
+			~ "\t\t\t\t\tc_ent : compiler.entity = compiler.builder.create_integer_constant(root, s, u64_t, cnt64)\n"
+			~ "\t\t\t\t\trt : compiler.entity = compiler.builder.create_call(root, s, u64_t, ctr_ent)\n"
+			~ "\t\t\t\t\t_ : compiler.entity = compiler.builder.append_argument(rt, c_ent)\n"
+			~ "\t\t\t\t\t_ : compiler.pointer_sized = compiler.builder.replace_uses(s, rt)\n"
+			~ "\t\t\t\t\t_ : std.u1 = compiler.builder.remove_statement(root, s)\n"
+			~ "\t\t\t\t\t_ : _ = std.block_result(std.nothing)\n"
+			~ "\t\t\t\t}\n"
+			~ "\t\t\t\tnop : block = { _ : _ = std.block_result(std.nothing) ; }\n"
+			~ "\t\t\t\t_ : void = std.if(eq, rew, nop)\n"
+			~ "\t\t\t\t_ : _ = std.block_result(std.nothing)\n"
+			~ "\t\t\t}\n"
+			~ "\t\t\tskip : block = { _ : _ = std.block_result(std.nothing) ; }\n"
+			~ "\t\t\t_ : void = std.if(has_c, chk, skip)\n"
+			~ "\t\t\tni : compiler.pointer_sized = std.integer.add(i, o)\n"
+			~ "\t\t\t_ : compiler.pointer_sized = std.pointers.store(i_s, ni)\n"
+			~ "\t\t\t_ : _ = std.block_result(std.nothing)\n"
+			~ "\t\t}\n"
+			~ "\t\t_ : void = std.while(more, step)\n"
+			~ "\t\t_ : _ = std.return(std.nothing)\n"
+			~ "\t}\n"
+			~ "\tp_name : compiler.byte_pointer = \"dsl.lower_marker\"\n"
+			~ "\t_ : (root: compiler.entity) -> void = compiler.levels.bind_pass(lower_marker, p_name)\n"
+			~ "\tsched : compiler.byte_pointer = \"dsl.lower_marker\"\n"
+			~ "}\n"
+			~ "dsl_lvl : compiler.level = compiler.levels.make(dsl)\n"
+			~ "prog_lvl : compiler.level = compiler.levels.this_file()\n"
+			~ "empty_s : compiler.byte_pointer = \"\"\n"
+			~ "_ : compiler.level = compiler.levels.lower_to(prog_lvl, dsl_lvl, dsl.sched)\n"
+			~ "_ : compiler.level = compiler.levels.lower_to(dsl_lvl, std.level, empty_s)\n"
+			~ "arg_c : std.numbers.u64 = 1\n"
+			~ "arg_rt : std.numbers.u64 = std.comptime_to_runtime(arg_c)\n"
+			~ "v : std.numbers.u64 = dsl.marker(arg_rt)\n"
+			~ "_ : _ = mizu.debug_print(v)\n"
+			~ "_ : _ = std.halt()\n";
+		static immutable doir.comptime.ComptimeHost[2] hostModes = [doir.comptime.ComptimeHost.jit, doir.comptime.ComptimeHost.mizu];
+		foreach (hostMode; hostModes) {
+			Build passBuild;
+			scope(exit) free(passBuild);
+			passBuild.comptime.host = hostMode;
+			libraryQueryRuns = 0;
+			assert(open(passBuild, Prelude.init, "pass_calls_query.doir", passQueryProg), "opens bind_pass -> bind_query test");
+			assert(evaluate(passBuild) == Outcome.built, "bind_pass calling bind_query builds cleanly on both jit and mizu");
+			assert(libraryQueryRuns >= 1, "bind_pass invoked LibraryQuery through memoized query engine");
+		}
+	}
+
+	// 3. Mutating IR inside a bind_query is rejected under M-Freeze.
+	{
+		enum mutatingQuery = "bad_q_t : type = (blk: compiler.entity) -> std.u1\n"
+			~ "_ : type = compiler.always_comptime(bad_q_t)\n"
+			~ "_ : type = std.functions.never_inline(bad_q_t)\n"
+			~ "bad_q : bad_q_t = {\n"
+			~ "\tz : compiler.pointer_sized = 0\n"
+			~ "\ts : compiler.entity = compiler.builder.statement_at(blk, z)\n"
+			~ "\tremoved : std.u1 = compiler.builder.remove_statement(blk, s)\n"
+			~ "\t_ : _ = std.return(removed)\n"
+			~ "}\n"
+			~ "qn : compiler.byte_pointer = \"test.bad_q\"\n"
+			~ "_ : bad_q_t = compiler.levels.bind_query(bad_q, qn)\n"
+			~ "victim : block = {\n\tx : std.numbers.u64 = 1\n\t_ : _ = std.block_result(x)\n}\n"
+			~ "ve : compiler.entity = compiler.entity_of(victim)\n"
+			~ "res : std.u1 = bad_q(ve)\n";
+		Build mutBuild;
+		scope(exit) free(mutBuild);
+		assert(open(mutBuild, Prelude.init, "bad_query_mut.doir", mutatingQuery), "opens mutating bind_query program");
+		assert(evaluate(mutBuild) == Outcome.failed, "mutating IR inside bind_query fails cleanly");
+		assert(hasDiagnostic(mutBuild, "M-Freeze"), "mutating bind_query reports M-Freeze diagnostic");
+	}
+}
+
+@system unittest { // Wave 3.5: OPT-Block + std/optimize.doir reduces IR statements, honors EffectEdge/ExtraSuccessor, enforces sub-block M-Freeze, and works on level edges
+	static import doir.core.components.lowering;
+	// 1. Per-block OPT-Block (`optimize.basic`) reduces `hot_blk` statements strictly below identical unannotated `cold_blk`, while preserving `EffectEdge` and `ExtraSuccessor`.
+	{
+		enum optProg = "opt_path : std.c_string = \"std/optimize.doir\"\n"
+			~ "_ : _ = std.import(opt_path)\n"
+			~ "probe : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
+			~ "\thot_blk : block = {\n"
+			~ "\t\tc10 : std.numbers.u64 = 10\n\t\tc32 : std.numbers.u64 = 32\n\t\tc2 : std.numbers.u64 = 2\n"
+			~ "\t\tr10 : std.numbers.u64 = std.comptime_to_runtime(c10)\n"
+			~ "\t\tr32 : std.numbers.u64 = std.comptime_to_runtime(c32)\n"
+			~ "\t\tr2 : std.numbers.u64 = std.comptime_to_runtime(c2)\n"
+			~ "\t\ts42 : std.numbers.u64 = std.integer.add(r10, r32)\n"
+			~ "\t\tp84 : std.numbers.u64 = std.integer.multiply(s42, r2)\n"
+			~ "\t\tcp1 : std.numbers.u64 = std.copy(std.numbers.u64, x)\n"
+			~ "\t\tcp2 : std.numbers.u64 = std.copy(std.numbers.u64, cp1)\n"
+			~ "\t\tdead1 : std.numbers.u64 = std.integer.add(cp2, r10)\n"
+			~ "\t\tdead2 : std.numbers.u64 = std.integer.multiply(dead1, r2)\n"
+			~ "\t\teff_keep : std.numbers.u64 = std.integer.add(cp2, r32)\n"
+			~ "\t\tcond_t : std.u1 = std.integer.is_less(r10, r32)\n"
+			~ "\t\tcond_f : std.u1 = std.logical_not(cond_t)\n"
+			~ "\t\t_ : std.byte_pointer = std.jump_to_if(cond_f, drop_lbl)\n"
+			~ "\t\tdrop_lbl : std.label = std.place_label()\n"
+			~ "\t\t_ : std.byte_pointer = std.jump_to_if(cond_t, live_lbl)\n"
+			~ "\t\tdead_after : std.numbers.u64 = std.integer.add(cp2, r2)\n"
+			~ "\t\tlive_lbl : std.label = std.place_label()\n"
+			~ "\t\tcatch_lbl : std.label = std.place_label()\n"
+			~ "\t\tcall_with_eh : std.numbers.u64 = std.integer.add(p84, cp2)\n"
+			~ "\t\tce : compiler.entity = compiler.entity_of(call_with_eh)\n"
+			~ "\t\tle : compiler.entity = compiler.entity_of(catch_lbl)\n"
+			~ "\t\t_ : compiler.entity = compiler.builder.add_extra_successor(ce, le)\n"
+			~ "\t\t_ : _ = std.block_result(call_with_eh)\n"
+			~ "\t}\n"
+			~ "\t_ : block = optimize.basic(hot_blk)\n"
+			~ "\tcold_blk : block = {\n"
+			~ "\t\tc10 : std.numbers.u64 = 10\n\t\tc32 : std.numbers.u64 = 32\n\t\tc2 : std.numbers.u64 = 2\n"
+			~ "\t\tr10 : std.numbers.u64 = std.comptime_to_runtime(c10)\n"
+			~ "\t\tr32 : std.numbers.u64 = std.comptime_to_runtime(c32)\n"
+			~ "\t\tr2 : std.numbers.u64 = std.comptime_to_runtime(c2)\n"
+			~ "\t\ts42 : std.numbers.u64 = std.integer.add(r10, r32)\n"
+			~ "\t\tp84 : std.numbers.u64 = std.integer.multiply(s42, r2)\n"
+			~ "\t\tcp1 : std.numbers.u64 = std.copy(std.numbers.u64, x)\n"
+			~ "\t\tcp2 : std.numbers.u64 = std.copy(std.numbers.u64, cp1)\n"
+			~ "\t\tdead1 : std.numbers.u64 = std.integer.add(cp2, r10)\n"
+			~ "\t\tdead2 : std.numbers.u64 = std.integer.multiply(dead1, r2)\n"
+			~ "\t\tcond_t : std.u1 = std.integer.is_less(r10, r32)\n"
+			~ "\t\tcond_f : std.u1 = std.logical_not(cond_t)\n"
+			~ "\t\t_ : std.byte_pointer = std.jump_to_if(cond_f, drop_lbl)\n"
+			~ "\t\tdrop_lbl : std.label = std.place_label()\n"
+			~ "\t\t_ : std.byte_pointer = std.jump_to_if(cond_t, live_lbl)\n"
+			~ "\t\tdead_after : std.numbers.u64 = std.integer.add(cp2, r2)\n"
+			~ "\t\tlive_lbl : std.label = std.place_label()\n"
+			~ "\t\tout : std.numbers.u64 = std.integer.add(p84, cp2)\n"
+			~ "\t\t_ : _ = std.block_result(out)\n"
+			~ "\t}\n"
+			~ "\ta : std.numbers.u64 = std.run_block(hot_blk)\n"
+			~ "\tb : std.numbers.u64 = std.run_block(cold_blk)\n"
+			~ "\ts : std.numbers.u64 = std.integer.add(a, b)\n"
+			~ "\t_ : _ = std.return(s)\n"
+			~ "}\n"
+			~ "in_c : std.numbers.u64 = 16\n"
+			~ "in_v : std.numbers.u64 = std.comptime_to_runtime(in_c)\n"
+			~ "res : std.numbers.u64 = probe(in_v)\n"
+			~ "_ : _ = mizu.debug_print(res)\n"
+			~ "_ : _ = std.halt()\n";
+		Build optBuild;
+		scope(exit) free(optBuild);
+		assert(open(optBuild, Prelude.init, "opt_block_ir.doir", optProg), "opens OPT-Block IR reduction test");
+		auto store = optBuild.activeEngine.store;
+		immutable probeFn = entry(optBuild, 2);
+		const probeBlockPre = ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, probeFn);
+		immutable hotBlkPre = probeBlockPre.related[0];
+		ecrs.registry.EntityId effKeepEntity = ecrs.registry.invalidEntity;
+		foreach (stmt; fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, hotBlkPre).related)) {
+			const nameComp = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, stmt);
+			if (nameComp !is null && doir.core.strings.text(*optBuild.activeStrings, nameComp.value) == "eff_keep")
+				effKeepEntity = stmt;
+		}
+		assert(effKeepEntity != ecrs.registry.invalidEntity, "located eff_keep statement before evaluation");
+		assert(ecrs.context.setComponent!(doir.core.components.lowering.EffectEdge)(*store, effKeepEntity, doir.core.components.lowering.EffectEdge([effKeepEntity], doir.core.components.lowering.EffectKind.memoryWrite)), "stamps EffectEdge on eff_keep");
+		assert(evaluate(optBuild) == Outcome.built, "OPT-Block program builds cleanly");
+		const probeBlock = ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, probeFn);
+		immutable hotBlk = probeBlock.related[0];
+		immutable coldBlk = probeBlock.related[2];
+		const hotStmts = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, hotBlk).related);
+		const coldStmts = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, coldBlk).related);
+		assert(hotStmts.length < coldStmts.length, "optimize.basic strictly reduced hot_blk statement count compared to cold_blk");
+		bool sawEffKeep = false;
+		bool sawCatchLbl = false;
+		bool sawDropLbl = false;
+		foreach (stmt; hotStmts) {
+			const nameComp = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, stmt);
+			if (nameComp is null) continue;
+			const text = doir.core.strings.text(*optBuild.activeStrings, nameComp.value);
+			if (text == "eff_keep") sawEffKeep = true;
+			if (text == "catch_lbl") sawCatchLbl = true;
+			if (text == "drop_lbl") sawDropLbl = true;
+		}
+		assert(sawEffKeep, "DCE preserved unused call carrying EffectEdge (MEM-Volatile)");
+		assert(sawCatchLbl, "simplify_control_flow preserved label referenced by ExtraSuccessor (CFG-Edge)");
+		assert(!sawDropLbl, "simplify_control_flow removed unreferenced drop_lbl after constant jump_to_if removal");
+	}
+
+	// 2. Sub-block OPT-Block pass attempting to mutate a sibling block outside its activeRoot fails with M-Freeze.
+	{
+		enum escapeProg = "evil_pass : (root: compiler.entity) -> void = {\n"
+			~ "\tp_comp : compiler.attributes.core.parent = compiler.attributes.get(root, compiler.attributes.core.id_parent)\n"
+			~ "\tbf : compiler.entity = compiler.entity_of(compiler.attributes.core.parent.block)\n"
+			~ "\tparent_blk : compiler.entity = compiler.field_of(p_comp, bf)\n"
+			~ "\tz : compiler.pointer_sized = 0\n"
+			~ "\tfirst_stmt : compiler.entity = compiler.builder.statement_at(parent_blk, z)\n"
+			~ "\t_ : std.u1 = compiler.builder.remove_statement(parent_blk, first_stmt)\n"
+			~ "\t_ : _ = std.return(std.nothing)\n"
+			~ "}\n"
+			~ "p_name : compiler.byte_pointer = \"test.evil_escape\"\n"
+			~ "_ : (root: compiler.entity) -> void = compiler.levels.bind_pass(evil_pass, p_name)\n"
+			~ "fn : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
+			~ "\tsibling : std.numbers.u64 = 1\n"
+			~ "\tsib_rt : std.numbers.u64 = std.comptime_to_runtime(sibling)\n"
+			~ "\ttarget : block = {\n\t\ts : std.numbers.u64 = std.integer.add(x, sib_rt)\n\t\t_ : _ = std.block_result(s)\n\t}\n"
+			~ "\tte : compiler.entity = compiler.entity_of(target)\n"
+			~ "\tbp : compiler.attributes.core.block_passes = compiler.attributes.core.block_passes(p_name)\n"
+			~ "\t_ : compiler.attributes.core.block_passes = compiler.attributes.set(te, compiler.attributes.core.id_block_passes, bp)\n"
+			~ "\tv : std.numbers.u64 = std.run_block(target)\n"
+			~ "\t_ : _ = std.return(v)\n"
+			~ "}\n"
+			~ "in_c : std.numbers.u64 = 5\n"
+			~ "in_v : std.numbers.u64 = std.comptime_to_runtime(in_c)\n"
+			~ "out : std.numbers.u64 = fn(in_v)\n"
+			~ "_ : _ = mizu.debug_print(out)\n"
+			~ "_ : _ = std.halt()\n";
+		Build escapeBuild;
+		scope(exit) free(escapeBuild);
+		assert(open(escapeBuild, Prelude.init, "opt_block_freeze.doir", escapeProg), "opens OPT-Block M-Freeze escape test");
+		assert(evaluate(escapeBuild) == Outcome.failed, "OPT-Block pass mutating parent block outside rewriteRoot fails");
+		assert(hasDiagnostic(escapeBuild, "M-Freeze"), "OPT-Block escape reports M-Freeze diagnostic");
 	}
 }

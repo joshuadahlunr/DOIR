@@ -156,8 +156,10 @@ void free(ref Host host) {
 doir.core.host.HookResult evaluate(ref Host host, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId routine, const(doir.core.components.semantics.Comptime)[] values, ref doir.core.components.semantics.Comptime result, FailurePolicy policy = FailurePolicy.softenToPending) {
 	host.runner.timeout = host.timeout;
 	host.runner.programBytes = host.programBytes;
-	host.runner.nesting = host.nesting;
-	host.runner.runs = host.runs;
+	if (host.runner.nesting == 0) {
+		host.runner.nesting = host.nesting;
+		host.runner.runs = host.runs;
+	}
 	host.runner.host = host.host;
 
 	ecrs.registry.EntityId selectedTarget = ecrs.registry.invalidEntity;
@@ -178,7 +180,7 @@ doir.core.host.HookResult evaluate(ref Host host, ref doir.core.evaluation.Evalu
 		}
 	}
 	if (useNative) {
-		if (host.nativeCtx.evaluation !is &evaluation || host.nativeCtx.targetRoot != selectedTarget) {
+		if (host.runner.nesting == 0 && (host.nativeCtx.evaluation !is &evaluation || host.nativeCtx.targetRoot != selectedTarget)) {
 			doir.core.comptime.free(host.runner);
 			host.runner.timeout = host.timeout;
 			host.runner.programBytes = host.programBytes;
