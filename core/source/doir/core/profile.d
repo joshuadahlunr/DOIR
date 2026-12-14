@@ -44,8 +44,8 @@ enum Profile : ubyte {
 /// The builtins that build a tower, below `compiler`.
 static immutable string[7] towerBuiltins = ["levels.make", "levels.lower_to", "levels.check", "levels.bind_pass", "levels.set_host", "levels.bundle", "jit_backend"];
 
-/// The output builtins and the namespaces of them, below `compiler` (`O-Section`, `O-Bits`, `O-Fixup`, `O-Artifact`, `O-Format`).
-static immutable string[13] outputBuiltins = ["emit_artifact", "emit", "emit_bytes", "emit_bits", "reserve", "position", "patch", "relocate", "sections.", "relocations.", "symbols.", "artifacts.", "assembler.bit_order"];
+/// The output builtins and the namespaces of them, below `compiler` (`O-Section`, `O-Bits`, `O-Fixup`, `O-Artifact`, `O-Format`, `O-Build`).
+static immutable string[14] outputBuiltins = ["emit_artifact", "emit", "emit_bytes", "emit_bits", "reserve", "position", "patch", "relocate", "sections.", "relocations.", "symbols.", "artifacts.", "build.", "assembler.bit_order"];
 
 /// The path of `entity` below the builtin block's `compiler` namespace, such as `sections.make`, written into `buffer`.
 /// Returns an empty slice if it is not there, or if the path does not fit `buffer`.

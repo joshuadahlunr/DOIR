@@ -1,0 +1,60 @@
+// Standalone PIE executable fixture built via `compiler.build.executable`, verifying `.init_array` priority order.
+
+u64_ptr : type = std.types.pointer(std.numbers.u64)
+state_slot : u64_ptr = std.static.allocate(std.numbers.u64)
+
+ctor_t : type = () -> void
+_ : type = std.types.never_comptime(ctor_t)
+
+// Runs first (priority 101): writes `10` into `state_slot`.
+ctor_first : ctor_t = {
+	c10 : std.numbers.u64 = 10
+	r10 : std.numbers.u64 = std.comptime_to_runtime(c10)
+	slot : u64_ptr = std.comptime_to_runtime(state_slot)
+	cur : std.numbers.u64 = std.pointers.load(slot)
+	nxt : std.numbers.u64 = std.integer.add(cur, r10)
+	_ : std.numbers.u64 = std.pointers.store(slot, nxt)
+	_ : _ = std.return(std.nothing)
+}
+p101 : compiler.i32 = 101
+_ : ctor_t = std.functions.set_initialization_priority(ctor_first, p101)
+
+// Runs second (priority 200): multiplies `state_slot` by `3` (`10 * 3 == 30`, confirming order and single run).
+ctor_second : ctor_t = {
+	c3 : std.numbers.u64 = 3
+	r3 : std.numbers.u64 = std.comptime_to_runtime(c3)
+	slot : u64_ptr = std.comptime_to_runtime(state_slot)
+	cur : std.numbers.u64 = std.pointers.load(slot)
+	nxt : std.numbers.u64 = std.integer.multiply(cur, r3)
+	_ : std.numbers.u64 = std.pointers.store(slot, nxt)
+	_ : _ = std.return(std.nothing)
+}
+p200 : compiler.i32 = 200
+_ : ctor_t = std.functions.set_initialization_priority(ctor_second, p200)
+
+slot_rt : u64_ptr = std.comptime_to_runtime(state_slot)
+seen : std.numbers.u64 = std.pointers.load(slot_rt)
+c30 : std.numbers.u64 = 30
+r30 : std.numbers.u64 = std.comptime_to_runtime(c30)
+ok : std.u1 = std.integer.is_equal(seen, r30)
+
+msg_lit : std.byte_pointer = "build_app ok\n"
+msg_static : std.byte_pointer = std.static.allocate_read_only(msg_lit)
+msg : std.byte_pointer = std.comptime_to_runtime(msg_static)
+len_c : std.pointer_sized = 13
+len_rt : std.pointer_sized = std.comptime_to_runtime(len_c)
+stdout : std.pointer_difference = std.os.files.standard_output()
+_ : std.pointer_difference = std.os.files.write(stdout, msg, len_rt)
+
+pass_blk : block = {
+	z : std.u8 = 0
+	rz : std.u8 = std.comptime_to_runtime(z)
+	_ : _ = std.block_result(rz)
+}
+fail_blk : block = {
+	f : std.u8 = 1
+	rf : std.u8 = std.comptime_to_runtime(f)
+	_ : _ = std.block_result(rf)
+}
+exit_code : std.u8 = std.if(ok, pass_blk, fail_blk)
+_ : void = std.os.process.exit(exit_code)

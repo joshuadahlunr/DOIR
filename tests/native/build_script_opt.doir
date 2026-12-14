@@ -1,0 +1,11 @@
+// backends: backends.linux_elf_custom_sched.doir
+// Build script importing `std/optimize.doir` and wiring `optimize.pipelines.basic` onto `targets.linux` (`O-Build`).
+
+opt_path : std.byte_pointer = "../../std/optimize.doir"
+_ : std.pointer_sized = std.import(opt_path)
+sched : compiler.byte_pointer = optimize.pipelines.basic
+_ : compiler.level = compiler.levels.lower_to(std.level, targets.linux, sched)
+
+app_src : compiler.byte_pointer = "build_app.doir"
+app_out : compiler.byte_pointer = "built_opt_app"
+_ : compiler.pointer_sized = compiler.build.executable(app_src, targets.linux, app_out)

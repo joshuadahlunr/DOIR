@@ -522,13 +522,38 @@ compiler : namespace = {
 		section : section_t
 		word_t : type = (symbol: entity) -> pointer_sized	// Comptime
 		offset : word_t
+		// Placed byte length of a defined function or static slot (`O-Format`).
+		size : word_t
 		// 1 for a prototype bound by `load_from_library` (FP-Load), 0 for a definition in this object.
 		is_imported : word_t
+		// 1 for a root `export` declaration (`O-Visibility`), 0 for internal or imported symbols.
+		is_exported : word_t
 		// The path `load_library` bound an imported symbol's library through.
 		library_path : name_t
+		// Count of candidate loader paths passed to `load_library` (`FP-Library`).
+		library_path_count : word_t
+		// Candidate loader path `index` passed to `load_library` (`FP-Library`).
+		library_path_at_t : type = (symbol: entity, index: pointer_sized) -> byte_pointer	// Comptime
+		library_path_at : library_path_at_t
 		// The host root's entry (L-Entry), which a writer makes the image's entry point.
 		entry_t : type = () -> entity	// Comptime
 		entry : entry_t
+	}
+
+	// Top-level DOIR build script orchestration (`O-Build`).
+	build : namespace = {
+		target_build_t : type = (T: deduced type, source: T, target: level, output_path: byte_pointer) -> pointer_sized	// Comptime
+		executable : target_build_t
+		native_library : target_build_t
+		object_file : target_build_t
+		module_build_t : type = (T: deduced type, source: T, output_path: byte_pointer) -> pointer_sized	// Comptime
+		module : module_build_t
+		// Active output artifact kind for format writers: 0=executable, 1=PIE, 2=shared library, 3=relocatable object.
+		output_kind_t : type = () -> pointer_sized	// Comptime
+		output_kind : output_kind_t
+		// Output path configured by `compiler.build.*`, or empty when using the format default.
+		output_path_t : type = () -> byte_pointer	// Comptime
+		output_path : output_path_t
 	}
 
 	// The thin artifacts the bundle's targets emitted (O-Bundle), slice by slice in the order `levels.bundle` names them, for its `write_bundle`.

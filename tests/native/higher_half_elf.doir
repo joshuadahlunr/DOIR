@@ -1,0 +1,12 @@
+// backends: backends.higher_half_elf.doir
+// Bare-metal custom memory map test placing `.text` at higher-half `0xFFFFFFFF80100000` (`O-Linker`).
+kmain : (x: std.pointer_sized) -> std.pointer_sized = {
+	c1 : std.pointer_sized = 1
+	r1 : std.pointer_sized = std.comptime_to_runtime(c1)
+	out : std.pointer_sized = std.integer.add(x, r1)
+	_ : _ = std.return(out)
+}
+c41 : std.pointer_sized = 41
+r41 : std.pointer_sized = std.comptime_to_runtime(c41)
+res : std.pointer_sized = kmain(r41)
+_ : _ = std.return(res)

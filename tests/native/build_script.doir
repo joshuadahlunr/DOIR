@@ -1,0 +1,14 @@
+// backends: backends.linux_elf.doir
+// Top-level DOIR build script (`O-Build`) producing PIE executable, `.so`, `.o`, and `.bin.doir` module in one run.
+
+app_src : compiler.byte_pointer = "build_app.doir"
+app_out : compiler.byte_pointer = "built_app"
+lib_src : compiler.byte_pointer = "build_lib.doir"
+so_out : compiler.byte_pointer = "libdoir_build_test.so"
+obj_out : compiler.byte_pointer = "doir_build_lib.o"
+mod_out : compiler.byte_pointer = "doir_build_lib.bin.doir"
+
+_ : compiler.pointer_sized = compiler.build.executable(app_src, targets.linux, app_out)
+_ : compiler.pointer_sized = compiler.build.native_library(lib_src, targets.linux, so_out)
+_ : compiler.pointer_sized = compiler.build.object_file(lib_src, targets.linux, obj_out)
+_ : compiler.pointer_sized = compiler.build.module(lib_src, mod_out)

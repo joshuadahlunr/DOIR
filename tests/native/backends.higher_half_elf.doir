@@ -1,0 +1,24 @@
+// Bare-metal higher-half x86-64 ELF64 backend with custom `.text` address (`O-Linker`).
+x64_higher_half_elf : namespace = {
+	arch_path : compiler.byte_pointer = "../../architectures/architecture.x86.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "../../abis/abi.x86_64.sysv.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "../../os/os.freestanding.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	output_path : compiler.byte_pointer = "kernel.elf"
+	elf_machine : compiler.pointer_sized = 62
+	elf_osabi : compiler.pointer_sized = 0
+	elf_interpreter : compiler.byte_pointer = ""
+	elf_reloc_glob_dat : compiler.pointer_sized = 6
+	format_path : compiler.byte_pointer = "../../formats/format.elf.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+	kernel_base : compiler.pointer_sized = 0xFFFFFFFF80100000
+	_ : compiler.section = compiler.sections.set_address(object.code, kernel_base)
+}
+
+export targets : namespace = {
+	export kernel : compiler.level = compiler.levels.make(x64_higher_half_elf)
+	_ : compiler.level = compiler.levels.lower_to(kernel, compiler.levels.builtin, x64_higher_half_elf.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, kernel, x64_higher_half_elf.machine.std_schedule)
+}

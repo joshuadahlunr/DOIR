@@ -39,6 +39,7 @@ static import doir.semantics;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
+static import ecrs.storage;
 static import fp.algorithms;
 static import fp.dynarray;
 static import fp.lifecycle;
@@ -342,8 +343,9 @@ struct EmitState {
 	size_t emittedFunctions = 0; /// Non-program function specializations emitted by the latest `emitProgram`.
 	size_t emittedCalls = 0; /// Direct call sites emitted by the latest `emitProgram`.
 	size_t emittedLabels = 0; /// Intra-function `place_label` statements emitted by the latest `emitProgram`.
-	const(ecrs.registry.EntityId)[] exportedEntries = null; /// Routines exported by the active target across a `T-Bridge`.
-	bool emitProgramRoot = true; /// True when the active target runs top-level program statements; false on non-host targets exporting bridge entries.
+	const(ecrs.registry.EntityId)[] exportedEntries = null; /// Routines exported by the active target across a `T-Bridge` or native library build (`O-Build`).
+	bool emitProgramRoot = true; /// True when the active target runs top-level program statements; false on non-host targets or native libraries.
+	bool useExportEntryHook = true; /// True when `exportedEntries` emit through `compiler_impl.export_entry` (`T-Bridge`); false for native `.so`/`.o` library exports.
 	doir.core.lowering.BridgePredicate isBridgeCall = null; /// Optional predicate identifying cross-target bridge calls (`T-Order`, `T-Bridge`).
 	ecrs.registry.EntityId function(void* context, ecrs.registry.EntityId callSite, ecrs.registry.EntityId callee) @nogc nothrow resolveBridgeHook = null; /// Optional resolver returning `compiler_impl.bridges.<peer>.call` for cross-target calls (`T-Bridge`).
 	void* bridgeContext = null; /// Opaque context forwarded to `isBridgeCall` and `resolveBridgeHook`.
@@ -1091,11 +1093,13 @@ private EmittedResult computeEmitFunction(ref doir.query.QueryEngine engine, Fun
 	}
 	doir.core.emit.StandaloneHooks hooks;
 	bool useHooks = false;
-	foreach (exported; state.exportedEntries) {
-		if (exported == key.routine) {
-			hooks.isExportedEntry = true;
-			useHooks = true;
-			break;
+	if (state.useExportEntryHook) {
+		foreach (exported; state.exportedEntries) {
+			if (exported == key.routine) {
+				hooks.isExportedEntry = true;
+				useHooks = true;
+				break;
+			}
 		}
 	}
 	if (state.resolveBridgeHook !is null) {
@@ -1197,23 +1201,35 @@ private EmitState* emitStateOf(ref doir.semantics.Semantics semantics) {
 }
 
 
-private bool seedWorklist(ref const EmitState state, FunctionKey rootKey, ref fp.dynarray.DynamicArray!FunctionKey worklist) {
+private bool enqueueRoutineKey(ecrs.registry.EntityId routine, FunctionKey rootKey, ref fp.dynarray.DynamicArray!FunctionKey worklist) {
+	FunctionKey entryKey;
+	entryKey.routine = routine;
+	entryKey.target = rootKey.target;
+	entryKey.targetIndex = rootKey.targetIndex;
+	foreach (ref existing; fp.dynarray.slice(worklist))
+		if (doir.core.emit.functionKeysEqual(existing, entryKey)) return true;
+	return fp.dynarray.pushBack(worklist, entryKey);
+}
+
+private bool seedWorklist(ref const EmitState state, ref const doir.core.evaluation.Evaluation evaluation, FunctionKey rootKey, ref fp.dynarray.DynamicArray!FunctionKey worklist) {
 	if (state.emitProgramRoot && !fp.dynarray.pushBack(worklist, rootKey)) return false;
-	foreach (exported; state.exportedEntries) {
-		FunctionKey exportKey;
-		exportKey.routine = exported;
-		exportKey.target = rootKey.target;
-		exportKey.targetIndex = rootKey.targetIndex;
-		bool seenExport = false;
-		foreach (ref existing; fp.dynarray.slice(worklist))
-			if (doir.core.emit.functionKeysEqual(existing, exportKey)) seenExport = true;
-		if (!seenExport && !fp.dynarray.pushBack(worklist, exportKey)) return false;
+	foreach (exported; state.exportedEntries)
+		if (!enqueueRoutineKey(exported, rootKey, worklist)) return false;
+	// Keep `.init_array` / `.fini_array` constructors and destructors reachable (`O-Linker`).
+	immutable metaId = ecrs.registry.componentId!(doir.core.components.types.LinkerMetadata)();
+	auto metaStorage = metaId == fp.pointer.notFound ? null : ecrs.context.getStorage(*evaluation.store, metaId);
+	if (metaStorage !is null) {
+		foreach (owner; ecrs.storage.slotOwnersOf(*metaStorage)) {
+			if (owner == ecrs.registry.invalidEntity || !doir.core.evaluation.hasBody(*evaluation.store, owner)) continue;
+			const meta = ecrs.context.getComponent!(doir.core.components.types.LinkerMetadata)(*evaluation.store, owner);
+			if (meta.initializationPriority != 0 && !enqueueRoutineKey(owner, rootKey, worklist)) return false;
+		}
 	}
 	return true;
 }
 
 private doir.core.lowering.Lowered collectReachable(ref doir.query.QueryEngine engine, ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, FunctionKey rootKey, ref fp.dynarray.DynamicArray!FunctionKey worklist, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) imports, bool recordStats) {
-	if (!seedWorklist(state, rootKey, worklist)) return refuseEmit(evaluation);
+	if (!seedWorklist(state, evaluation, rootKey, worklist)) return refuseEmit(evaluation);
 	if (!state.emitProgramRoot) {
 		if (recordStats) state.runtimeLines = state.exportedEntries.length;
 		if (fp.dynarray.size(worklist) == 0) return doir.core.lowering.Lowered.done;

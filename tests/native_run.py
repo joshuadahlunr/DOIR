@@ -217,6 +217,109 @@ def check_reject_linux_flat():
 		return []
 
 
+def check_build_script_and_linking():
+	"""Builds `build_script.doir` (`O-Build`) producing PIE executable, `.so`, `.o`, and `.bin.doir`, then verifies mixed-C `--gc-sections`, weak override, COMDAT, hidden visibility, symbol versioning, and `dlopen`/`dlsym`."""
+	source = NATIVE_DIR / "build_script.doir"
+	with tempfile.TemporaryDirectory() as directory:
+		built = build_program(source, directory)
+		if built.returncode != 0:
+			return [f"build_script.doir: build failed (exit {built.returncode}): {built.stderr.strip()}"]
+		app_path = pathlib.Path(directory) / "built_app"
+		so_path = pathlib.Path(directory) / "libdoir_build_test.so"
+		obj_path = pathlib.Path(directory) / "doir_build_lib.o"
+		mod_path = pathlib.Path(directory) / "doir_build_lib.bin.doir"
+		for artifact in (app_path, so_path, obj_path, mod_path):
+			if not artifact.exists():
+				return [f"build_script.doir: missing expected artifact `{artifact.name}`"]
+		if mod_path.read_bytes()[:8] != b"DOIM\x02\x00\x00\x00":
+			return ["build_script.doir: `.bin.doir` module header does not match `DOIM` format version 2"]
+		problems = check_readelf(app_path, expect_dynamic=True, required_symbols=("write", "exit"))
+		if problems:
+			return problems
+		readelf = shutil.which("readelf")
+		if readelf is not None:
+			for target_bin, expected_tokens in (
+				(app_path, ("DYN", "PIE", "INIT_ARRAY")),
+				(obj_path, ("REL", ".text.used_add", ".text.unused_dead_fn", "GROUP", "COMDAT", ".init_array", ".fini_array", "WEAK", "HIDDEN")),
+				(so_path, ("DYN", ".gnu.version", ".gnu.version_d", "DOIR_1.0", "INIT_ARRAY", "FINI_ARRAY", "used_add", "versioned_api")),
+			):
+				ran = subprocess.run([readelf, "-W", "-a", str(target_bin)], capture_output=True, text=True, timeout=30)
+				if ran.returncode != 0 or ran.stderr.strip():
+					return [f"build_script.doir: `readelf -a {target_bin.name}` failed: {ran.stderr.strip()}"]
+				for token in expected_tokens:
+					if token not in ran.stdout:
+						return [f"build_script.doir: `readelf -a {target_bin.name}` missing expected token `{token}`"]
+		cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+		nm = shutil.which("nm")
+		if can_execute_linux_x64():
+			os.chmod(app_path, 0o755)
+			ran_app = subprocess.run([str(app_path)], capture_output=True, text=True, timeout=30)
+			if ran_app.stdout != "build_app ok\n" or ran_app.returncode != 0:
+				return [f"build_script.doir: `built_app` returned {ran_app.returncode}, stdout={ran_app.stdout!r}"]
+			if cc is not None:
+				mixed_bin = pathlib.Path(directory) / "mixed_app"
+				linked = subprocess.run([cc, "-O2", "-Wl,--gc-sections", str(NATIVE_DIR / "mixed_link_main.c"), str(obj_path), "-o", str(mixed_bin)], capture_output=True, text=True, timeout=30)
+				if linked.returncode != 0:
+					return [f"build_script.doir: mixed-C link failed: {linked.stderr.strip()}"]
+				ran_mixed = subprocess.run([str(mixed_bin)], capture_output=True, text=True, timeout=30)
+				if ran_mixed.stdout != "mixed_link ok\n" or ran_mixed.returncode != 0:
+					return [f"build_script.doir: `mixed_app` returned {ran_mixed.returncode}, stdout={ran_mixed.stdout!r}, stderr={ran_mixed.stderr!r}"]
+				if nm is not None:
+					syms = subprocess.run([nm, str(mixed_bin)], capture_output=True, text=True, timeout=30)
+					if "unused_dead_fn" in syms.stdout:
+						return ["build_script.doir: `unused_dead_fn` was not dead-stripped by `--gc-sections`"]
+				dl_bin = pathlib.Path(directory) / "dlopen_app"
+				comp_dl = subprocess.run([cc, "-O2", str(NATIVE_DIR / "dlopen_so_main.c"), "-ldl", "-o", str(dl_bin)], capture_output=True, text=True, timeout=30)
+				if comp_dl.returncode != 0:
+					return [f"build_script.doir: compiling `dlopen_so_main.c` failed: {comp_dl.stderr.strip()}"]
+				ran_dl = subprocess.run([str(dl_bin), str(so_path)], capture_output=True, text=True, timeout=30)
+				if ran_dl.stdout != "dlopen_so ok\n" or ran_dl.returncode != 0:
+					return [f"build_script.doir: `dlopen_app` returned {ran_dl.returncode}, stdout={ran_dl.stdout!r}, stderr={ran_dl.stderr!r}"]
+		return []
+
+
+def check_build_script_optimize():
+	"""Builds `build_script_opt.doir` importing `std/optimize.doir` (`optimize.pipelines.basic`) and runs the resulting PIE binary."""
+	source = NATIVE_DIR / "build_script_opt.doir"
+	with tempfile.TemporaryDirectory() as directory:
+		built = build_program(source, directory)
+		if built.returncode != 0:
+			return [f"build_script_opt.doir: build failed (exit {built.returncode}): {built.stderr.strip()}"]
+		app_path = pathlib.Path(directory) / "built_opt_app"
+		if not app_path.exists():
+			return ["build_script_opt.doir: missing expected artifact `built_opt_app`"]
+		problems = check_readelf(app_path, expect_dynamic=True, required_symbols=("write", "exit"))
+		if problems:
+			return problems
+		if can_execute_linux_x64():
+			os.chmod(app_path, 0o755)
+			ran = subprocess.run([str(app_path)], capture_output=True, text=True, timeout=30)
+			if ran.stdout != "build_app ok\n" or ran.returncode != 0:
+				return [f"build_script_opt.doir: `built_opt_app` returned {ran.returncode}, stdout={ran.stdout!r}"]
+		return []
+
+
+def check_higher_half_elf():
+	"""Verifies custom freestanding bare-metal section placement at `0xffffffff80100000` (`O-Linker`)."""
+	source = NATIVE_DIR / "higher_half_elf.doir"
+	with tempfile.TemporaryDirectory() as directory:
+		built = build_program(source, directory)
+		if built.returncode != 0:
+			return [f"higher_half_elf.doir: build failed (exit {built.returncode}): {built.stderr.strip()}"]
+		binary = pathlib.Path(directory) / "kernel.elf"
+		if not binary.exists():
+			return ["higher_half_elf.doir: missing `kernel.elf` artifact"]
+		problems = check_readelf(binary, expect_dynamic=False)
+		if problems:
+			return problems
+		readelf = shutil.which("readelf")
+		if readelf is not None:
+			ran = subprocess.run([readelf, "-S", "-l", str(binary)], capture_output=True, text=True, timeout=30)
+			if "ffffffff80100000" not in ran.stdout.lower():
+				return ["higher_half_elf.doir: `.text` / entry was not placed at `0xffffffff80100000`"]
+		return []
+
+
 def main():
 	if not DOIR.exists():
 		print(f"native_run: {DOIR} is missing; build it with `dub build --config=doir --compiler=ldc2`", file=sys.stderr)
@@ -232,6 +335,10 @@ def main():
 		("tls.doir", lambda: check_linux_elf("tls.doir", "tls ok\n", 0, ("write", "exit", "pthread_create", "pthread_join"), expect_tls=True)),
 		("fp_tail.doir", lambda: check_linux_elf("fp_tail.doir", "fp_tail ok\n", 0, ("write", "exit"))),
 		("sysv_abi.doir", check_sysv_abi),
+		("multipath_lib.doir", lambda: check_linux_elf("multipath_lib.doir", "multipath ok\n", 0, ("write", "exit", "dlopen", "dlsym"))),
+		("build_script.doir", check_build_script_and_linking),
+		("build_script_opt.doir", check_build_script_optimize),
+		("higher_half_elf.doir", check_higher_half_elf),
 		("simd.doir", lambda: check_linux_elf("simd.doir", "simd ok\n", 42, ("write", "exit"), forbidden_opcodes=("pshufb", "pmulld", "pcmpeqq", "vfmadd213ps", "vfmadd213pd", "vcvtph2ps", "vcvtps2ph"))),
 		("simd_features.doir", lambda: check_linux_elf("simd_features.doir", "simd features ok\n", 42, ("write", "exit"), required_opcodes=("pshufb", "pmulld", "pcmpeqq", "vfmadd213ps", "vfmadd213pd", "vcvtph2ps", "vcvtps2ph"), required_cpu_flags=("ssse3", "sse4_1", "fma", "f16c"))),
 		("freestanding_elf.doir", check_freestanding_elf),

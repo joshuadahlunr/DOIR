@@ -21,6 +21,8 @@ static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
+static import doir.core.modifiers;
+static import doir.core.positions;
 static import doir.core.profile;
 static import doir.core.resolution;
 static import doir.core.std.memory;
@@ -192,13 +194,23 @@ struct PlacedSection {
 	fp.dynarray.DynamicArray!ubyte bytes; /// Placed and internally relocated bytes; owned, empty when zero-filled.
 }
 
+/// Native output artifact kind configured by `compiler.build.*` (`O-Build`, `O-Format`).
+enum OutputKind : ubyte {
+	executable = 0, /// Fixed-address or default executable (`ET_EXEC` / freestanding).
+	pieExecutable = 1, /// Position-independent dynamic executable (`ET_DYN` + `PT_INTERP`).
+	sharedLibrary = 2, /// Dynamic shared library (`.so` / `.dll` / `.dylib`, `ET_DYN`).
+	objectFile = 3, /// Relocatable object file (`.o` / `.obj`, `ET_REL`).
+}
+
 /// One symbol in a `PlacedObject`: a defined function, static slot, section pointer, entry point, or dynamic library import (`O-Format`).
 struct PlacedSymbol {
 	mixin ecrs.relation.Relates!"entity";
 	fp.string.String name; /// ABI symbol name (`M-SymbolName` or declared name); owned.
 	size_t section; /// Defining section handle (0 for imported symbols).
 	ulong offset; /// Byte offset inside `section` (0 for imported symbols).
+	ulong size; /// Byte length of the symbol's contribution or static slot (0 for imported symbols).
 	bool isImported; /// True when bound by `load_from_library` (`FP-Load`).
+	bool isExported; /// True when declared `export` at the build root (`O-Visibility`).
 	fp.string.String libraryPath; /// Library loader path for imported symbols; owned.
 }
 
@@ -262,7 +274,9 @@ struct PlacedObject {
 			hash = fp.algorithms.combine(hash, sym.entity);
 			hash = fp.algorithms.combine(hash, sym.section);
 			hash = fp.algorithms.combine(hash, sym.offset);
+			hash = fp.algorithms.combine(hash, sym.size);
 			hash = fp.algorithms.combine(hash, sym.isImported ? 1UL : 0UL);
+			hash = fp.algorithms.combine(hash, sym.isExported ? 1UL : 0UL);
 			hash = fp.algorithms.combine(hash, fp.algorithms.hashBytes(cast(const(ubyte)[]) fp.string.slice(sym.name)));
 		}
 		foreach (ref reloc; fp.dynarray.slice(self.relocations)) {
@@ -325,6 +339,8 @@ struct Emission {
 	fp.dynarray.DynamicArray!Relocation relocations; /// Relocations emitted directly on sections or appended from contributions; owned.
 	Contribution* activeContribution = null; /// Active isolated contribution while `EmitFunction` runs, or null for direct section writes.
 	const(PlacedObject)* placed = null; /// Active placed object while `compiler_impl.write_object` runs, or null before placement.
+	fp.string.String outputPathOverride; /// Output path set by `compiler.build.*`, or empty for the format's default; owned.
+	OutputKind outputKind = OutputKind.executable; /// Requested output artifact kind (`O-Build`).
 	BitOrder bitOrder; /// The order declared at `bitOrderSite`, or `undeclared`.
 }
 
@@ -379,6 +395,8 @@ void free(ref Emission emission) {
 	fp.dynarray.free(emission.relocations);
 	emission.activeContribution = null;
 	emission.placed = null;
+	fp.string.free(emission.outputPathOverride);
+	emission.outputKind = OutputKind.executable;
 	emission.bitOrder = BitOrder.undeclared;
 }
 
@@ -413,6 +431,70 @@ bool addThinArtifact(ref Emission emission, size_t slice, const(char)[] path, co
 	if (!fp.dynarray.pushBack(emission.thinArtifacts, thin)) {
 		fp.string.free(thin.path);
 		fp.dynarray.free(thin.bytes);
+		return false;
+	}
+	return true;
+}
+
+/// Copies a raw byte buffer as an emitted artifact at `path` into `destination`, rejecting path collisions (`O-Artifact`, `O-Build`).
+///
+/// Params:
+///   evaluation = Active evaluation for reporting path collisions or allocation refusal.
+///   destination = Build-level emission receiving the artifact.
+///   site = Declaration entity in `evaluation`'s store requesting the artifact.
+///   path = Relative output path (without `..` components).
+///   bytes = Complete artifact payload bytes.
+///
+/// Returns: True on success, false on path collision or refusal.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// Emission destination;
+/// scope(exit) free(destination);
+/// immutable ubyte[2] data = [1, 2];
+/// assert(addRawArtifact(evaluation, destination, ecrs.context.addEntity(store), "out.bin", data[]));
+/// ---
+bool addRawArtifact(ref doir.core.evaluation.Evaluation evaluation, ref Emission destination, ecrs.registry.EntityId site, const(char)[] path, const(ubyte)[] bytes) {
+	foreach (ref existing; fp.dynarray.slice(destination.artifacts)) {
+		if (fp.string.slice(existing.path) != path) continue;
+		auto message = fp.string.joined("O-Artifact: two builds both write `", path, "`, and each file is written once");
+		if (message.isNull) {
+			evaluation.refused = true;
+			return false;
+		}
+		scope(exit) fp.string.free(message.get);
+		const doir.core.diagnostics.Related[1] first = [doir.core.diagnostics.Related([existing.site], "the path is first written here")];
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, fp.string.slice(message.get), "give each output a distinct path", first[]);
+		return false;
+	}
+	Section copiedSec;
+	copiedSec.made = site;
+	copiedSec.lastWrite = site;
+	copiedSec.alignment = 1;
+	if (bytes.length > 0 && !fp.dynarray.concatenate(copiedSec.bytes, bytes)) {
+		evaluation.refused = true;
+		return false;
+	}
+	immutable newSecIdx = fp.dynarray.size(destination.sections);
+	if (!fp.dynarray.pushBack(destination.sections, copiedSec)) {
+		fp.dynarray.free(copiedSec.bytes);
+		evaluation.refused = true;
+		return false;
+	}
+	const copiedPath = fp.string.clone(path);
+	if (copiedPath.isNull && path.length > 0) {
+		evaluation.refused = true;
+		return false;
+	}
+	Artifact added = Artifact([site], copiedPath.isNull ? fp.string.String.init : cast(fp.string.String) copiedPath.get, newSecIdx);
+	if (!fp.dynarray.pushBack(destination.artifacts, added)) {
+		fp.string.free(added.path);
+		evaluation.refused = true;
 		return false;
 	}
 	return true;
@@ -558,7 +640,8 @@ bool placedEqual(ref const PlacedObject first, ref const PlacedObject second) {
 	if (leftSym.length != rightSym.length) return false;
 	foreach (i; 0 .. leftSym.length) {
 		if (leftSym[i].entity != rightSym[i].entity || leftSym[i].section != rightSym[i].section
-			|| leftSym[i].offset != rightSym[i].offset || leftSym[i].isImported != rightSym[i].isImported
+			|| leftSym[i].offset != rightSym[i].offset || leftSym[i].size != rightSym[i].size
+			|| leftSym[i].isImported != rightSym[i].isImported || leftSym[i].isExported != rightSym[i].isExported
 			|| fp.string.slice(leftSym[i].name) != fp.string.slice(rightSym[i].name)
 			|| fp.string.slice(leftSym[i].libraryPath) != fp.string.slice(rightSym[i].libraryPath))
 			return false;
@@ -617,6 +700,7 @@ bool placeSections(ref doir.core.evaluation.Evaluation evaluation, ref const Emi
 	context.tlsDataSection = findObjectSection(evaluation, emission, target, "thread_local_data");
 	context.tlsZeroSection = findObjectSection(evaluation, emission, target, "thread_local_zero");
 	context.tlsNegativeOffset = targetObjectInteger(evaluation, target, "tls_negative_offset", 1) != 0;
+	context.keepAllRelocations = emission.outputKind == OutputKind.objectFile || targetObjectInteger(evaluation, target, "relocatable", 0) != 0;
 	if (!resolveRelocations(evaluation, fp.dynarray.slice(pendingRelocs), context, output)) return abortPlacement(output);
 	output.ok = true;
 	return true;
@@ -940,8 +1024,10 @@ doir.core.host.HookResult foldWith(ref doir.core.evaluation.Evaluation evaluatio
 		case Builtin.setAddress: return setAddress(state);
 		case Builtin.sectionsCount, Builtin.sectionsAt, Builtin.sectionsName, Builtin.sectionsFlags, Builtin.sectionsAddress, Builtin.sectionsSize, Builtin.sectionsByteAt:
 			return foldSectionQuery(state, builtin);
-		case Builtin.symbolsCount, Builtin.symbolsAt, Builtin.symbolsName, Builtin.symbolsSection, Builtin.symbolsOffset, Builtin.symbolsIsImported, Builtin.symbolsLibraryPath, Builtin.symbolsEntry:
+		case Builtin.symbolsCount, Builtin.symbolsAt, Builtin.symbolsName, Builtin.symbolsSection, Builtin.symbolsOffset, Builtin.symbolsSize, Builtin.symbolsIsImported, Builtin.symbolsIsExported, Builtin.symbolsLibraryPath, Builtin.symbolsLibraryPathCount, Builtin.symbolsLibraryPathAt, Builtin.symbolsEntry:
 			return foldSymbolQuery(state, builtin);
+		case Builtin.buildOutputKind, Builtin.buildOutputPath:
+			return foldBuildOutputQuery(state, builtin);
 		case Builtin.relocationsCount, Builtin.relocationsSection, Builtin.relocationsOffset, Builtin.relocationsKind, Builtin.relocationsAddend, Builtin.relocationsTarget:
 			return foldRelocationQuery(state, builtin);
 		case Builtin.artifactsCount, Builtin.artifactsSize, Builtin.artifactsSlice, Builtin.artifactsPath, Builtin.artifactsByteAt, Builtin.artifactsCopy:
@@ -1076,9 +1162,15 @@ private enum Builtin : ubyte {
 	symbolsName,
 	symbolsSection,
 	symbolsOffset,
+	symbolsSize,
 	symbolsIsImported,
+	symbolsIsExported,
 	symbolsLibraryPath,
+	symbolsLibraryPathCount,
+	symbolsLibraryPathAt,
 	symbolsEntry,
+	buildOutputKind,
+	buildOutputPath,
 	relocationsCount,
 	relocationsSection,
 	relocationsOffset,
@@ -1097,7 +1189,8 @@ private static immutable string[Builtin.max + 1] builtinNames = [
 	"", "sections.make", "emit", "emit_bytes", "emit_bits", "reserve", "position", "patch", "emit_artifact",
 	"assembler.bit_order", "sections.copy", "sections.pointer_at", "relocate", "sections.set_address",
 	"sections.count", "sections.at", "sections.name", "sections.flags", "sections.address", "sections.size", "sections.byte_at",
-	"symbols.count", "symbols.at", "symbols.name", "symbols.section", "symbols.offset", "symbols.is_imported", "symbols.library_path", "symbols.entry",
+	"symbols.count", "symbols.at", "symbols.name", "symbols.section", "symbols.offset", "symbols.size", "symbols.is_imported", "symbols.is_exported", "symbols.library_path", "symbols.library_path_count", "symbols.library_path_at", "symbols.entry",
+	"build.output_kind", "build.output_path",
 	"relocations.count", "relocations.section", "relocations.offset", "relocations.kind", "relocations.addend", "relocations.target",
 	"artifacts.count", "artifacts.size", "artifacts.slice", "artifacts.path", "artifacts.byte_at", "artifacts.copy",
 ];
@@ -1107,7 +1200,8 @@ private static immutable size_t[Builtin.max + 1] arities = [
 	0, 3, 2, 2, 3, 2, 1, 3, 2,
 	1, 2, 2, 5, 2,
 	0, 1, 1, 1, 1, 1, 2,
-	0, 1, 1, 1, 1, 1, 1, 0,
+	0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 0,
+	0, 0,
 	0, 1, 1, 1, 1, 1,
 	0, 1, 1, 1, 2, 2,
 ];
@@ -1164,11 +1258,15 @@ private std.typecons.Nullable!ulong integerAt(ref Fold fold, size_t i) {
 	return typeof(return)(argument.bits);
 }
 
-// The text of string argument `i`; null if it is not a string.
+// The text of string argument `i`; null if it is not a string (empty strings return a non-null zero-length slice).
 private const(char)[] bytesAt(ref Fold fold, size_t i) {
+	static immutable char[1] emptyText = ['\0'];
 	const argument = fold.arguments[i];
 	if (argument.kind != doir.core.components.semantics.ComptimeKind.bytes || fold.evaluation.strings is null) return null;
-	return doir.core.strings.text(*fold.evaluation.strings, doir.core.strings.StringId(cast(uint) argument.bits));
+	immutable id = doir.core.strings.StringId(cast(uint) argument.bits);
+	if (id == doir.core.strings.unnamed) return emptyText[0 .. 0];
+	const text = doir.core.strings.text(*fold.evaluation.strings, id);
+	return text.length == 0 ? emptyText[0 .. 0] : text;
 }
 
 // The section argument `i` names; null, reported, if it names none.
@@ -1534,7 +1632,7 @@ private doir.core.host.HookResult foldSectionQuery(ref Fold fold, Builtin builti
 	return done(fold, byteVal);
 }
 
-// Folds `compiler.symbols.{count, at, name, section, offset, is_imported, library_path, entry}` (`O-Format`).
+// Folds `compiler.symbols.{count, at, name, section, offset, size, is_imported, is_exported, library_path, library_path_count, library_path_at, entry}` (`O-Format`, `O-Visibility`, `FP-Library`).
 private doir.core.host.HookResult foldSymbolQuery(ref Fold fold, Builtin builtin) {
 	if (fold.emission.placed is null)
 		return reject(fold, "O-Format: symbol queries are available only after `place_sections` inside `compiler_impl.write_object`", "read symbols inside `compiler_impl.write_object`");
@@ -1555,8 +1653,34 @@ private doir.core.host.HookResult foldSymbolQuery(ref Fold fold, Builtin builtin
 	if (builtin == Builtin.symbolsName) return stringResult(fold, fp.string.slice(sym.name));
 	if (builtin == Builtin.symbolsSection) return done(fold, sym.section);
 	if (builtin == Builtin.symbolsOffset) return done(fold, sym.offset);
+	if (builtin == Builtin.symbolsSize) return done(fold, sym.size);
 	if (builtin == Builtin.symbolsIsImported) return done(fold, sym.isImported ? 1 : 0);
+	if (builtin == Builtin.symbolsIsExported) return done(fold, sym.isExported ? 1 : 0);
+	if (builtin == Builtin.symbolsLibraryPathCount) return foldSymbolLibraryPaths(fold, sym.entity, true);
+	if (builtin == Builtin.symbolsLibraryPathAt) return foldSymbolLibraryPaths(fold, sym.entity, false);
 	return stringResult(fold, fp.string.slice(sym.libraryPath));
+}
+
+private doir.core.host.HookResult foldSymbolLibraryPaths(ref Fold fold, ecrs.registry.EntityId symEntity, bool countOnly) {
+	const imported = ecrs.context.findComponent!(doir.core.components.types.ImportedFrom)(*fold.evaluation.store, symEntity);
+	if (imported is null) {
+		if (countOnly) return done(fold, 0);
+		return reject(fold, "FP-Library: `library_path_at` called on a non-imported symbol", "check `compiler.symbols.library_path_count` before calling `library_path_at`");
+	}
+	const library = ecrs.context.findComponent!(doir.core.components.types.Library)(*fold.evaluation.store, imported.library);
+	const paths = library is null ? null : fp.dynarray.slice(library.paths);
+	if (countOnly) return done(fold, paths.length);
+	const index = integerAt(fold, 1);
+	if (index.isNull || index.get >= paths.length)
+		return reject(fold, "FP-Library: `library_path_at` index out of bounds", "pass an index below `compiler.symbols.library_path_count(sym)`");
+	return stringResult(fold, fold.evaluation.strings is null ? null : doir.core.strings.text(*fold.evaluation.strings, paths[cast(size_t) index.get]));
+}
+
+// Folds `compiler.build.output_kind` and `compiler.build.output_path` for format writers (`O-Build`, `O-Format`).
+private doir.core.host.HookResult foldBuildOutputQuery(ref Fold fold, Builtin builtin) {
+	if (builtin == Builtin.buildOutputKind)
+		return done(fold, cast(ulong) fold.emission.outputKind);
+	return stringResult(fold, fp.string.slice(fold.emission.outputPathOverride));
 }
 
 // Folds `compiler.relocations.{count, section, offset, kind, addend, target}` (`O-Format`).
@@ -1673,7 +1797,7 @@ private bool placeSectionPointers(ref doir.core.evaluation.Evaluation evaluation
 		if (owner == ecrs.registry.invalidEntity) continue;
 		const pointer = ecrs.context.getComponent!(doir.core.components.types.SectionPointer)(*store, owner);
 		if (pointer.section >= fp.dynarray.size(output.sections)) continue;
-		if (!addPlacedSymbol(evaluation, output, owner, pointer.section, pointer.offset, false, null)) return false;
+		if (!addPlacedSymbol(evaluation, output, owner, pointer.section, pointer.offset, 0, false, null)) return false;
 	}
 	return true;
 }
@@ -1731,7 +1855,8 @@ private bool placeStaticSlots(ref doir.core.evaluation.Evaluation evaluation, re
 			evaluation.refused = true;
 			return false;
 		}
-		if (!addPlacedSymbol(evaluation, output, owner, secIdx, offset, false, null)) return false;
+		immutable slotSize = slot.sizeBytes == 0 ? 1 : slot.sizeBytes;
+		if (!addPlacedSymbol(evaluation, output, owner, secIdx, offset, slotSize, false, null)) return false;
 	}
 	return true;
 }
@@ -1768,8 +1893,9 @@ private bool placeContributions(ref doir.core.evaluation.Evaluation evaluation, 
 				return false;
 			}
 			immutable startOffset = placedSize(*placedSec);
+			immutable partSize = (placedSec.flags & SectionFlags.zeroFilled) != 0 ? part.reserved : fp.dynarray.size(part.bytes);
 			if (!recordedSymbol && item.symbol != ecrs.registry.invalidEntity && findPlacedSymbol(output, item.symbol) is null) {
-				if (!addPlacedSymbol(evaluation, output, item.symbol, part.section, startOffset, false, null)) return false;
+				if (!addPlacedSymbol(evaluation, output, item.symbol, part.section, startOffset, partSize, false, null)) return false;
 				recordedSymbol = true;
 			}
 			if ((placedSec.flags & SectionFlags.zeroFilled) != 0) placedSec.reserved += part.reserved;
@@ -1809,16 +1935,34 @@ private bool recordImportedEntity(ref doir.core.evaluation.Evaluation evaluation
 	const library = ecrs.context.findComponent!(doir.core.components.types.Library)(*evaluation.store, imported.library);
 	if (library !is null && fp.dynarray.size(library.paths) != 0 && evaluation.strings !is null)
 		libPath = doir.core.strings.text(*evaluation.strings, library.paths[0]);
-	return addPlacedSymbol(evaluation, output, entity, 0, 0, true, libPath);
+	return addPlacedSymbol(evaluation, output, entity, 0, 0, 0, true, libPath);
 }
 
-private bool addPlacedSymbol(ref doir.core.evaluation.Evaluation evaluation, ref PlacedObject output, ecrs.registry.EntityId entity, size_t section, ulong offset, bool isImported, const(char)[] libPath) {
+private bool isRootExportedSymbol(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
+	if (entity == ecrs.registry.invalidEntity || evaluation.program == ecrs.registry.invalidEntity) return false;
+	auto store = evaluation.store;
+	if (doir.core.modifiers.rootOf(*store, entity) == evaluation.program
+		&& (doir.core.types.flagsAt(evaluation, entity, doir.core.positions.end) & doir.core.components.ast.Flags.Export) != 0)
+		return true;
+	const rootBlock = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, evaluation.program);
+	if (rootBlock is null) return false;
+	foreach (entry; fp.dynarray.slice(rootBlock.related)) {
+		if ((doir.core.types.flagsAt(evaluation, entry, doir.core.positions.end) & doir.core.components.ast.Flags.Export) == 0)
+			continue;
+		if (doir.core.types.through(*store, entry) == entity) return true;
+	}
+	return false;
+}
+
+private bool addPlacedSymbol(ref doir.core.evaluation.Evaluation evaluation, ref PlacedObject output, ecrs.registry.EntityId entity, size_t section, ulong offset, ulong symSize, bool isImported, const(char)[] libPath) {
 	const nameText = symbolNameText(evaluation, entity, output.entry);
 	PlacedSymbol sym;
 	sym.entity = entity;
 	sym.section = section;
 	sym.offset = offset;
+	sym.size = symSize;
 	sym.isImported = isImported;
+	sym.isExported = !isImported && isRootExportedSymbol(evaluation, entity);
 	if (nameText.length != 0) {
 		const copied = fp.string.clone(nameText);
 		if (copied.isNull) {
@@ -1869,6 +2013,7 @@ private struct RelocationContext {
 	size_t tlsDataSection = fp.pointer.notFound;
 	size_t tlsZeroSection = fp.pointer.notFound;
 	bool tlsNegativeOffset = true;
+	bool keepAllRelocations = false;
 }
 
 private bool resolveRelocations(ref doir.core.evaluation.Evaluation evaluation, const(Relocation)[] pendingRelocs, ref const RelocationContext context, ref PlacedObject output) {
@@ -1882,7 +2027,7 @@ private bool resolveRelocations(ref doir.core.evaluation.Evaluation evaluation, 
 			cast(void) doir.core.evaluation.report(evaluation, reloc.site, diagnose.Kind.error, "O-Reloc: relocation targets a symbol with no placed definition or import", "relocate only against a defined function, static slot, section pointer, or imported symbol");
 			return false;
 		}
-		if (targetSym.isImported || reloc.kind == RelocationKind.threadLocalIndirectOffset32) {
+		if (context.keepAllRelocations || targetSym.isImported || reloc.kind == RelocationKind.threadLocalIndirectOffset32) {
 			if (!fp.dynarray.pushBack(output.relocations, reloc)) {
 				evaluation.refused = true;
 				return false;

@@ -407,11 +407,28 @@ private bool isLabelPlacement(ref doir.core.evaluation.Evaluation evaluation, ec
 
 private enum BlockKind : ubyte { exempt, block, programRoot }
 
+private bool hasBuildScriptCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block) {
+	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(*evaluation.store, block);
+	if (entries is null) return false;
+	foreach (statement; fp.dynarray.slice(entries.related)) {
+		const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*evaluation.store, statement);
+		if (call is null) continue;
+		immutable callee = doir.core.types.through(*evaluation.store, call.callee);
+		char[128] buffer;
+		if (fp.string.startsWith(doir.core.profile.builtinPath(evaluation, callee, buffer), "build."))
+			return true;
+	}
+	return false;
+}
+
 // Classifies `block` for `WF-Term`: executable function/`block` body, required program entry root, or exempt.
 private BlockKind terminationKind(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId block) {
 	auto store = evaluation.store;
-	if (doir.core.evaluation.levelOf(evaluation, block) != fp.pointer.notFound)
-		return (evaluation.requireEntryTerminator && block == evaluation.program) ? BlockKind.programRoot : BlockKind.exempt;
+	if (doir.core.evaluation.levelOf(evaluation, block) != fp.pointer.notFound) {
+		if (!evaluation.requireEntryTerminator || block != evaluation.program || hasBuildScriptCall(evaluation, block))
+			return BlockKind.exempt;
+		return BlockKind.programRoot;
+	}
 	const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, block);
 	if (flags !is null && (flags.flags & doir.core.components.ast.Flags.Namespace) != 0) return BlockKind.exempt;
 	if (doir.core.types.shapeOf(*store, block) == doir.core.types.Shape.aggregate) return BlockKind.exempt;

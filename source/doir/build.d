@@ -30,12 +30,15 @@ static import doir.core.emit;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
+static import doir.core.imports;
 static import doir.core.jit_loader;
 static import doir.core.limits;
 static import doir.core.locations;
 static import doir.core.lowering;
+static import doir.core.modifiers;
 static import doir.core.modules;
 static import doir.core.paste;
+static import doir.core.positions;
 static import doir.core.profile;
 static import doir.core.regalloc;
 static import doir.core.strings;
@@ -118,6 +121,16 @@ enum Outcome : ubyte {
 	refused, /// An allocation was refused, so some answer may be missing.
 }
 
+private struct BuildRequest {
+	enum Kind : ubyte { executable, nativeLibrary, objectFile, module_ }
+	Kind kind = Kind.executable;
+	ecrs.registry.EntityId site = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId sourceEntity = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId targetRoot = ecrs.registry.invalidEntity;
+	fp.string.String sourcePath;
+	fp.string.String outputPath;
+}
+
 /// One build's store, query engine and evaluation; it holds pointers into itself, so it must not move between `open` and `free`.
 struct Build {
 	ecrs.context.Context store; /// Holds every file's entities when `owned` is true; owned.
@@ -157,6 +170,15 @@ struct Build {
 	ecrs.registry.EntityId subject = ecrs.registry.invalidEntity; /// The root of the file the build is for.
 	ecrs.registry.EntityId topSlot = ecrs.registry.invalidEntity; /// Reserved level-0 slot for `openSharedBase`.
 	Role role = Role.program; /// Role of `subject` in this build.
+	fp.dynarray.DynamicArray!BuildRequest buildRequests; /// Pending child builds requested by `compiler.build.*` (`O-Build`); owned.
+	fp.dynarray.DynamicArray!(fp.string.String) definesOwned; /// Owned copies of `-D` declarations inherited by `compiler.build.*` child builds.
+	fp.string.String explicitBackendsPath; /// Explicit backends file path passed to a child build; owned.
+	fp.string.String explicitBackendsText; /// Explicit backends file text passed to a child build; owned.
+	fp.string.String explicitTargetName; /// Target namespace name selected by `compiler.build.*` when a backends file declares multiple targets; owned.
+	fp.string.String explicitStdSchedule; /// Explicit `std -> target` lowering schedule inherited from a build script; owned.
+	fp.dynarray.DynamicArray!(fp.string.String) extraPassImports; /// Extra pass-module paths imported by the parent build script for `explicitStdSchedule`; owned.
+	bool ignoreBuildRequests; /// True when evaluating a build script solely for its target definitions (`O-Build`).
+	bool emitAsLibrary; /// True when emitting root `export` / linker-metadata functions without a program root (`O-Build`).
 	bool unreadable; /// Whether a file every build has could not be read, which is reported.
 	bool owned; /// True when `open` created `store`, `strings` and `engine`.
 }
@@ -403,6 +425,19 @@ void free(ref Build build) {
 	fp.string.free(build.backendsTextOwned);
 	fp.dynarray.free(build.cachedBackendBytes);
 	fp.dynarray.free(build.committedFiles);
+	foreach (ref request; fp.dynarray.slice(build.buildRequests)) {
+		fp.string.free(request.sourcePath);
+		fp.string.free(request.outputPath);
+	}
+	fp.dynarray.free(build.buildRequests);
+	foreach (ref def; fp.dynarray.slice(build.definesOwned)) fp.string.free(def);
+	fp.dynarray.free(build.definesOwned);
+	fp.string.free(build.explicitBackendsPath);
+	fp.string.free(build.explicitBackendsText);
+	fp.string.free(build.explicitTargetName);
+	fp.string.free(build.explicitStdSchedule);
+	foreach (ref extra; fp.dynarray.slice(build.extraPassImports)) fp.string.free(extra);
+	fp.dynarray.free(build.extraPassImports);
 	if (build.owned) {
 		if (build.engine.store !is null) doir.query.free(build.engine);
 		doir.core.strings.free(build.strings);
@@ -465,8 +500,17 @@ Outcome evaluate(ref Build build) {
 		if (!doir.multitarget.analyzeLiveness(build.multiTargetPlan, build.tower, *evaluation, build.subject)) evaluation.refused = true;
 	checkFormatImports(build);
 	immutable lowers = evaluation.program != ecrs.registry.invalidEntity && fp.dynarray.size(build.tower.levels) > build.tower.host;
-	if (lowers && !evaluation.refused && evaluation.pendingAt == ecrs.registry.invalidEntity && !reportedError(build))
-		if (doir.query.query!LowerProgram(*engine, LowerProgram.Key([build.subject, build.tower.levels[build.tower.host].root])) is null) evaluation.refused = true;
+	if (fp.dynarray.size(build.buildRequests) > 0) {
+		if (!evaluation.refused && evaluation.pendingAt == ecrs.registry.invalidEntity && !reportedError(build))
+			cast(void) executeBuildRequests(build);
+	} else if (lowers && !evaluation.refused && evaluation.pendingAt == ecrs.registry.invalidEntity && !reportedError(build)) {
+		if (fp.dynarray.size(build.extraPassImports) > 0 && !loadExtraPassImports(build))
+			evaluation.refused = true;
+		else if (build.emitAsLibrary)
+			runLibraryEmission(build);
+		else if (doir.query.query!LowerProgram(*engine, LowerProgram.Key([build.subject, build.tower.levels[build.tower.host].root])) is null)
+			evaluation.refused = true;
+	}
 	if (!gatherDiagnostics(build)) evaluation.refused = true;
 	cast(void) doir.core.emission.finishContributions(*evaluation, build.emission); // what it finds is reported
 	if (evaluation.refused || engine.refused) return Outcome.refused;
@@ -1129,6 +1173,19 @@ private bool attachCommittedSubject(ref Build build, ecrs.registry.EntityId subj
 
 // Queues the backends file, deferring parse when the module cache can probe `_backends/<hash>-<stem>.bin.doir`.
 private StandardLoad queueOrDeferBackends(ref Build build, const Prelude prelude, const(char)[] path, const(char)[] text, bool sharedBase, ref PendingFile[4] pending, ref size_t pendingCount, ref size_t backendsSlot, ref fp.string.String backendsOwnedText) {
+	if (fp.string.size(build.explicitBackendsPath) > 0) {
+		if (fp.string.size(build.explicitBackendsText) > 0) {
+			backendsSlot = pendingCount++;
+			pending[backendsSlot] = PendingFile(fp.string.String.init, fp.string.String.init, fp.string.slice(build.explicitBackendsPath), fp.string.slice(build.explicitBackendsText));
+			return StandardLoad.queued;
+		}
+		auto explicitCopy = fp.string.clone(fp.string.slice(build.explicitBackendsPath));
+		if (explicitCopy.isNull) return StandardLoad.failed;
+		immutable queuedExplicit = queueReadFile(build, pending, pendingCount, explicitCopy.get);
+		if (queuedExplicit.isNull) return StandardLoad.failed;
+		backendsSlot = queuedExplicit.get;
+		return StandardLoad.queued;
+	}
 	auto backends = sharedBase ? fp.string.joined(prelude.directory, "reference/backends.doir").get(fp.string.String.init) : backendsPath(prelude, path, text);
 	if (backends.isNull) return StandardLoad.failed;
 	if (doir.module_cache.isEnabled(build.moduleCache)) {
@@ -1258,6 +1315,7 @@ private bool setupBuild(ref Build build, const Prelude prelude, const(char)[] pa
 	if (subjectSlot != fp.pointer.notFound) build.subject = roots[subjectSlot];
 	else if (subjectFile != ecrs.registry.invalidEntity && !attachCommittedSubject(build, subjectFile, path, text)) return false;
 	if (!sharedBase && role == Role.program) build.semantics.evaluation.program = build.subject; // only a program's root runs (L-Entry)
+	if (defines.length && !saveDefines(build, defines)) return false;
 	if (defines.length && !addDefines(build, builtin, defines)) return false;
 	if (build.unreadable || hasSyntaxErrors(build)) return true;
 
@@ -1324,9 +1382,34 @@ private bool loadCachedStandard(ref Build build, size_t evalLevelIndex) {
 	return true;
 }
 
+// Narrows a multi-target backends file to the single target requested by `compiler.build.*` (`O-Build`).
+private void selectExplicitTarget(ref Build build) {
+	if (build.tower.failed || fp.string.size(build.explicitTargetName) == 0 || fp.dynarray.size(build.tower.targets) <= 1)
+		return;
+	const wanted = fp.string.slice(build.explicitTargetName);
+	size_t chosen = fp.pointer.notFound;
+	foreach (targetIdx; fp.dynarray.slice(build.tower.targets)) {
+		if (targetIdx >= fp.dynarray.size(build.tower.levels)) continue;
+		const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*build.activeEngine.store, build.tower.levels[targetIdx].root);
+		if (named !is null && doir.core.strings.text(*build.activeStrings, named.value) == wanted) {
+			chosen = targetIdx;
+			break;
+		}
+	}
+	if (chosen == fp.pointer.notFound) return;
+	fp.dynarray.clear(build.tower.targets);
+	cast(void) fp.dynarray.pushBack(build.tower.targets, chosen);
+	fp.dynarray.clear(build.tower.hosts);
+	cast(void) fp.dynarray.pushBack(build.tower.hosts, chosen);
+	fp.dynarray.clear(build.tower.bundleSlices);
+	build.tower.bundled = false;
+	build.tower.bundleLevel = fp.pointer.notFound;
+}
+
 // Scans and finishes the tower, adding the default backend if needed, binds its sites, and adds evaluation levels; false on refusal.
 private bool finishSetupTower(ref Build build, const Prelude prelude, ecrs.registry.EntityId builtin, const(ecrs.registry.EntityId)[] files, ecrs.registry.EntityId standardRoot, bool sharedBase) {
 	if (!doir.tower.readTower(build.tower, build.semantics.evaluation, builtin, files)) return false;
+	selectExplicitTarget(build);
 	if (!build.tower.failed && fp.dynarray.size(build.tower.targets) == 0) {
 		auto defaultPath = fp.string.joined(prelude.directory, "reference/default_backend.doir");
 		if (defaultPath.isNull) return false;
@@ -1468,8 +1551,9 @@ private doir.core.lowering.Lowered runDescentPipeline(ref Build build, ref doir.
 	const edges = fp.dynarray.slice(build.tower.edges);
 	foreach (edgeIndex; fp.dynarray.slice(pathEdges)) {
 		const edge = &edges[edgeIndex];
-		if (!edge.explicit) continue;
-		const schedule = passesOf(build, *edge);
+		immutable useExplicitStd = edge.from == build.tower.standard && fp.string.size(build.explicitStdSchedule) > 0;
+		if (!edge.explicit && !useExplicitStd) continue;
+		const schedule = useExplicitStd ? fp.string.slice(build.explicitStdSchedule) : passesOf(build, *edge);
 		context.edgeSite = edge.site != ecrs.registry.invalidEntity ? edge.site : target;
 		context.fromLevel = edge.from;
 		context.toLevel = edge.to;
@@ -1946,6 +2030,11 @@ private extern(C) doir.core.host.HookResult foldBuiltin(void* host, ecrs.registr
 		return folded;
 	}
 	if (path == "jit_backend") return doir.tower.fold(build.tower, *evaluation, call, path, given, result);
+	if (fp.string.startsWith(path, "build.")) {
+		if (path == "build.output_kind" || path == "build.output_path")
+			return doir.core.emission.foldWith(*evaluation, *activeEmissionForSite(*build, site), call, prototype, given, result);
+		return foldBuildRequest(*build, *evaluation, call, path, given, result);
+	}
 	if (path == "load_library") return doir.core.host.loadLibrary(*evaluation, site, given, *result);
 	if (path == "load_from_library") return doir.core.host.loadFromLibrary(*evaluation, site, given, *result);
 	if (path == "set_symbol_name") return doir.core.host.setSymbolName(*evaluation, site, given, *result);
@@ -1971,6 +2060,438 @@ private extern(C) doir.core.host.HookResult foldBuiltin(void* host, ecrs.registr
 	if (fp.string.startsWith(path, "assembler.") && path != "assembler.bit_order")
 		return foldRegisterRange(*build, *evaluation, site, path, given, result);
 	return doir.core.emission.foldWith(*evaluation, *activeEmissionForSite(*build, site), call, prototype, given, result);
+}
+
+// --- top-level DOIR build scripts (`O-Build`, `O-Visibility`, `O-Linker`) ----
+
+private bool saveDefines(ref Build build, const(char[])[] defines) {
+	foreach (defineLine; defines) {
+		const copied = fp.string.clone(defineLine);
+		if (copied.isNull && defineLine.length > 0) return false;
+		if (!fp.dynarray.pushBack(build.definesOwned, copied.isNull ? fp.string.String.init : cast(fp.string.String) copied.get)) {
+			if (!copied.isNull) {
+				auto owned = cast(fp.string.String) copied.get;
+				fp.string.free(owned);
+			}
+			return false;
+		}
+	}
+	return true;
+}
+
+private bool isSafeOutputPath(const(char)[] path) {
+	if (path.length == 0 || path[0] == '/' || path[0] == '\\') return false;
+	size_t segmentStart = 0;
+	foreach (i, character; path) {
+		if (character != '/' && character != '\\') continue;
+		if (path[segmentStart .. i] == "..") return false;
+		segmentStart = i + 1;
+	}
+	return path[segmentStart .. $] != "..";
+}
+
+private const(char)[] directoryPartOf(const(char)[] path) {
+	size_t splitAt = path.length;
+	while (splitAt > 0 && path[splitAt - 1] != '/' && path[splitAt - 1] != '\\') --splitAt;
+	return path[0 .. splitAt];
+}
+
+private doir.core.host.HookResult foldBuildRequest(ref Build build, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, const(char)[] path, const(doir.core.components.semantics.Comptime)[] given, doir.core.components.semantics.Comptime* result) {
+	immutable isModule = path == "build.module";
+	immutable expectedCount = isModule ? 2 : 3;
+	if (given.length != expectedCount) {
+		cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "O-Build: wrong argument count for `compiler.build.*`", "pass `(source, target, output_path)` or `(source, output_path)` for `compiler.build.module`");
+		return doir.core.host.HookResult.failed;
+	}
+	if (build.ignoreBuildRequests || build.role == Role.backends) {
+		*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 1UL, doir.core.components.semantics.ComptimeKind.integer);
+		return doir.core.host.HookResult.done;
+	}
+	BuildRequest request;
+	request.site = call;
+	if (path == "build.executable") request.kind = BuildRequest.Kind.executable;
+	else if (path == "build.native_library") request.kind = BuildRequest.Kind.nativeLibrary;
+	else if (path == "build.object_file") request.kind = BuildRequest.Kind.objectFile;
+	else if (isModule) request.kind = BuildRequest.Kind.module_;
+	else return doir.core.host.HookResult.pending;
+	if (!fillBuildRequestSource(build, evaluation, call, given[0], request)) return doir.core.host.HookResult.failed;
+	if (!isModule && !fillBuildRequestTarget(build, evaluation, call, given[1], request)) {
+		fp.string.free(request.sourcePath);
+		return doir.core.host.HookResult.failed;
+	}
+	const outputArg = given[isModule ? 1 : 2];
+	if (outputArg.kind != doir.core.components.semantics.ComptimeKind.bytes || evaluation.strings is null) {
+		fp.string.free(request.sourcePath);
+		cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "O-Build: output path must be a comptime string", "pass a relative path literal such as `\"out/program\"`");
+		return doir.core.host.HookResult.failed;
+	}
+	const outputText = doir.core.strings.text(*evaluation.strings, doir.core.strings.StringId(cast(uint) outputArg.bits));
+	if (!isSafeOutputPath(outputText)) {
+		fp.string.free(request.sourcePath);
+		cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "O-Artifact: build output path must be a non-empty relative path without `..`", "pass a relative output path under the build output directory");
+		return doir.core.host.HookResult.failed;
+	}
+	const copiedOut = fp.string.clone(outputText);
+	if (copiedOut.isNull) {
+		fp.string.free(request.sourcePath);
+		evaluation.refused = true;
+		return doir.core.host.HookResult.failed;
+	}
+	request.outputPath = cast(fp.string.String) copiedOut.get;
+	if (!fp.dynarray.pushBack(build.buildRequests, request)) {
+		fp.string.free(request.sourcePath);
+		fp.string.free(request.outputPath);
+		evaluation.refused = true;
+		return doir.core.host.HookResult.failed;
+	}
+	*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], 1UL, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
+}
+
+private bool fillBuildRequestSource(ref const Build build, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ref const doir.core.components.semantics.Comptime sourceArg, ref BuildRequest request) {
+	if (sourceArg.kind == doir.core.components.semantics.ComptimeKind.bytes && evaluation.strings !is null) {
+		const rawPath = doir.core.strings.text(*evaluation.strings, doir.core.strings.StringId(cast(uint) sourceArg.bits));
+		if (rawPath.length == 0) {
+			cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "O-Build: source file path must not be empty", "pass a readable `.doir` source path or `compiler.levels.this_file()`");
+			return false;
+		}
+		const subjectFile = doir.core.evaluation.fileOf(evaluation, build.subject);
+		const baseDir = subjectFile is null ? null : directoryPartOf(fp.string.slice(subjectFile.path));
+		const normalized = doir.core.imports.normalizePath(baseDir, rawPath);
+		if (normalized.isNull) {
+			evaluation.refused = true;
+			return false;
+		}
+		request.sourcePath = cast(fp.string.String) normalized.get;
+		return true;
+	}
+	if (sourceArg.kind == doir.core.components.semantics.ComptimeKind.entity && sourceArg.entity != ecrs.registry.invalidEntity) {
+		request.sourceEntity = doir.core.types.through(*evaluation.store, sourceArg.entity);
+		return true;
+	}
+	cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "O-Build: source must be a comptime file path or `compiler.levels.this_file()`", "pass a string literal path or level entity");
+	return false;
+}
+
+private bool fillBuildRequestTarget(ref const Build build, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ref const doir.core.components.semantics.Comptime targetArg, ref BuildRequest request) {
+	if (targetArg.kind != doir.core.components.semantics.ComptimeKind.entity || targetArg.entity == ecrs.registry.invalidEntity) {
+		cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "O-Build: target must be a `compiler.level` declared with `compiler.levels.make`", "pass a target level such as `targets.linux`");
+		return false;
+	}
+	immutable resolved = doir.core.types.through(*evaluation.store, targetArg.entity);
+	if (doir.tower.levelOfRoot(build.tower, resolved) != fp.pointer.notFound) {
+		request.targetRoot = resolved;
+		return true;
+	}
+	const folded = doir.core.folding.valueOf(evaluation, resolved);
+	if (!folded.isNull) {
+		immutable foldedValue = folded.get;
+		if (foldedValue.kind == doir.core.components.semantics.ComptimeKind.entity
+			&& doir.tower.levelOfRoot(build.tower, foldedValue.entity) != fp.pointer.notFound) {
+			request.targetRoot = foldedValue.entity;
+			return true;
+		}
+	}
+	cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "O-Build: target does not name a registered backend level", "declare the target with `compiler.levels.make` and lower it onto `compiler.levels.builtin`");
+	return false;
+}
+
+private bool executeBuildRequests(ref Build build) {
+	foreach (ref request; fp.dynarray.slice(build.buildRequests)) {
+		immutable ok = request.kind == BuildRequest.Kind.module_
+			? runModuleBuildRequest(build, request)
+			: runNativeBuildRequest(build, request);
+		if (!ok) return false;
+	}
+	return true;
+}
+
+private bool readRequestSource(ref Build build, ref const BuildRequest request, ref fp.string.String outPath, ref fp.string.String outText) {
+	auto evaluation = &build.semantics.evaluation;
+	if (request.sourceEntity != ecrs.registry.invalidEntity) {
+		const sourceFile = doir.core.evaluation.fileOf(*evaluation, fileRootOf(build, request.sourceEntity));
+		if (sourceFile is null) {
+			cast(void) doir.core.evaluation.report(*evaluation, request.site, diagnose.Kind.error, "O-Build: source entity has no backing DOIR file", "pass a file path or `compiler.levels.this_file()`");
+			return false;
+		}
+		const copiedPath = fp.string.clone(fp.string.slice(sourceFile.path));
+		const copiedText = fp.string.clone(fp.string.slice(sourceFile.text));
+		if (copiedPath.isNull || copiedText.isNull) {
+			if (!copiedPath.isNull) { auto ownedPath = cast(fp.string.String) copiedPath.get; fp.string.free(ownedPath); }
+			if (!copiedText.isNull) { auto ownedText = cast(fp.string.String) copiedText.get; fp.string.free(ownedText); }
+			evaluation.refused = true;
+			return false;
+		}
+		outPath = cast(fp.string.String) copiedPath.get;
+		outText = cast(fp.string.String) copiedText.get;
+		return true;
+	}
+	const srcSlice = fp.string.slice(request.sourcePath);
+	const readOpt = evaluation.readFile(srcSlice);
+	if (readOpt.isNull) {
+		cast(void) doir.core.evaluation.report(*evaluation, request.site, diagnose.Kind.error, "O-Build: cannot read source file named by `compiler.build.*`", "check that the source path exists relative to the build script");
+		return false;
+	}
+	const copiedPath = fp.string.clone(srcSlice);
+	if (copiedPath.isNull) {
+		auto ownedSource = cast(fp.string.String) readOpt.get;
+		fp.string.free(ownedSource);
+		evaluation.refused = true;
+		return false;
+	}
+	outPath = cast(fp.string.String) copiedPath.get;
+	outText = cast(fp.string.String) readOpt.get;
+	return true;
+}
+
+private bool copyChildDiagnostics(ref Build parent, ref const Build child, ecrs.registry.EntityId site) {
+	bool reportedAny = false;
+	foreach (ref diagnostic; fp.dynarray.slice(child.semantics.evaluation.diagnostics)) {
+		if (diagnostic.kind != diagnose.Kind.error) continue;
+		reportedAny = true;
+		if (!doir.core.evaluation.report(parent.semantics.evaluation, site, diagnose.Kind.error, fp.string.slice(diagnostic.message), fp.string.slice(diagnostic.hint)))
+			return false;
+	}
+	if (!reportedAny) {
+		const hint = child.semantics.evaluation.pendingReason.length != 0
+			? child.semantics.evaluation.pendingReason
+			: "check diagnostics in the source file named by `compiler.build.*`";
+		return doir.core.evaluation.report(parent.semantics.evaluation, site, diagnose.Kind.error, "O-Build: child build failed", hint);
+	}
+	return true;
+}
+
+private bool configureChildTargetAndPasses(ref Build parent, ref Build child, ref const BuildRequest request) {
+	const targetFileRoot = fileRootOf(parent, request.targetRoot);
+	const targetFile = doir.core.evaluation.fileOf(parent.semantics.evaluation, targetFileRoot);
+	if (targetFile !is null) {
+		const pathCopy = fp.string.clone(fp.string.slice(targetFile.path));
+		const textCopy = fp.string.clone(fp.string.slice(targetFile.text));
+		if (pathCopy.isNull || textCopy.isNull) {
+			if (!pathCopy.isNull) { auto ownedPath = cast(fp.string.String) pathCopy.get; fp.string.free(ownedPath); }
+			if (!textCopy.isNull) { auto ownedText = cast(fp.string.String) textCopy.get; fp.string.free(ownedText); }
+			return false;
+		}
+		child.explicitBackendsPath = cast(fp.string.String) pathCopy.get;
+		child.explicitBackendsText = cast(fp.string.String) textCopy.get;
+	}
+	if (const targetNameComp = ecrs.context.findComponent!(doir.core.components.ast.Name)(*parent.activeEngine.store, request.targetRoot)) {
+		const tname = doir.core.strings.text(*parent.activeStrings, targetNameComp.value);
+		if (tname.length != 0) {
+			const nameCopy = fp.string.clone(tname);
+			if (nameCopy.isNull) return false;
+			child.explicitTargetName = cast(fp.string.String) nameCopy.get;
+		}
+	}
+	foreach (ref edge; fp.dynarray.slice(parent.tower.edges)) {
+		if (!edge.explicit || edge.from != parent.tower.standard) continue;
+		if (edge.to >= fp.dynarray.size(parent.tower.levels) || parent.tower.levels[edge.to].root != request.targetRoot) continue;
+		const sched = passesOf(parent, edge);
+		if (sched.length == 0) continue;
+		const schedCopy = fp.string.clone(sched);
+		if (schedCopy.isNull) return false;
+		fp.string.free(child.explicitStdSchedule);
+		child.explicitStdSchedule = cast(fp.string.String) schedCopy.get;
+	}
+	foreach (ref imported; fp.dynarray.slice(parent.semantics.evaluation.imports)) {
+		bool hasPass = false;
+		foreach (ref bound; fp.dynarray.slice(parent.tower.bound)) {
+			if (within(parent, bound.site, imported.root)) {
+				hasPass = true;
+				break;
+			}
+		}
+		if (!hasPass) continue;
+		const impCopy = fp.string.clone(fp.string.slice(imported.path));
+		if (impCopy.isNull || !fp.dynarray.pushBack(child.extraPassImports, cast(fp.string.String) impCopy.get)) {
+			if (!impCopy.isNull) { auto ownedImport = cast(fp.string.String) impCopy.get; fp.string.free(ownedImport); }
+			return false;
+		}
+	}
+	return true;
+}
+
+private bool runNativeBuildRequest(ref Build parent, ref const BuildRequest request) {
+	fp.string.String sourcePath, sourceText;
+	scope(exit) {
+		fp.string.free(sourcePath);
+		fp.string.free(sourceText);
+	}
+	if (!readRequestSource(parent, request, sourcePath, sourceText)) return false;
+
+	Build child;
+	scope(exit) free(child);
+	child.ignoreBuildRequests = true;
+	child.emitAsLibrary = request.kind == BuildRequest.Kind.nativeLibrary || request.kind == BuildRequest.Kind.objectFile;
+	if (!configureChildTargetAndPasses(parent, child, request)) {
+		parent.semantics.evaluation.refused = true;
+		return false;
+	}
+	final switch (request.kind) {
+		case BuildRequest.Kind.executable:
+			child.emission.outputKind = doir.core.emission.OutputKind.pieExecutable;
+			break;
+		case BuildRequest.Kind.nativeLibrary:
+			child.emission.outputKind = doir.core.emission.OutputKind.sharedLibrary;
+			break;
+		case BuildRequest.Kind.objectFile:
+			child.emission.outputKind = doir.core.emission.OutputKind.objectFile;
+			break;
+		case BuildRequest.Kind.module_:
+			break;
+	}
+	const outCopy = fp.string.clone(fp.string.slice(request.outputPath));
+	if (outCopy.isNull) {
+		parent.semantics.evaluation.refused = true;
+		return false;
+	}
+	child.emission.outputPathOverride = cast(fp.string.String) outCopy.get;
+
+	fp.dynarray.DynamicArray!(const(char)[]) defineSlices;
+	scope(exit) fp.dynarray.free(defineSlices);
+	foreach (ref def; fp.dynarray.slice(parent.definesOwned))
+		if (!fp.dynarray.pushBack(defineSlices, fp.string.slice(def))) {
+			parent.semantics.evaluation.refused = true;
+			return false;
+		}
+	const prelude = Prelude(fp.string.slice(parent.preludeDirOwned), fp.string.slice(parent.moduleCache.rootDir), fp.string.slice(parent.moduleCache.projectDir));
+	if (!open(child, prelude, fp.string.slice(sourcePath), fp.string.slice(sourceText), Role.program, fp.dynarray.slice(defineSlices), parent.activeEngine.workers)) {
+		parent.semantics.evaluation.refused = true;
+		return false;
+	}
+	child.comptime.timeout = parent.comptime.timeout;
+	child.comptime.host = parent.comptime.host;
+	immutable outcome = evaluate(child);
+	if (outcome == Outcome.refused) {
+		parent.semantics.evaluation.refused = true;
+		return false;
+	}
+	if (outcome != Outcome.built) {
+		cast(void) copyChildDiagnostics(parent, child, request.site);
+		return false;
+	}
+	foreach (ref artifact; artifactsOf(child)) {
+		const bytes = doir.core.emission.contents(child.emission.sections[artifact.section]);
+		if (!doir.core.emission.addRawArtifact(parent.semantics.evaluation, parent.emission, request.site, fp.string.slice(artifact.path), bytes))
+			return false;
+	}
+	return true;
+}
+
+private bool runModuleBuildRequest(ref Build parent, ref const BuildRequest request) {
+	fp.string.String sourcePath, sourceText;
+	scope(exit) {
+		fp.string.free(sourcePath);
+		fp.string.free(sourceText);
+	}
+	if (!readRequestSource(parent, request, sourcePath, sourceText)) return false;
+
+	Build child;
+	scope(exit) free(child);
+	child.ignoreBuildRequests = true;
+	fp.dynarray.DynamicArray!(const(char)[]) defineSlices;
+	scope(exit) fp.dynarray.free(defineSlices);
+	foreach (ref def; fp.dynarray.slice(parent.definesOwned))
+		if (!fp.dynarray.pushBack(defineSlices, fp.string.slice(def))) {
+			parent.semantics.evaluation.refused = true;
+			return false;
+		}
+	const prelude = Prelude(fp.string.slice(parent.preludeDirOwned), fp.string.slice(parent.moduleCache.rootDir), fp.string.slice(parent.moduleCache.projectDir));
+	if (!open(child, prelude, fp.string.slice(sourcePath), fp.string.slice(sourceText), Role.library, fp.dynarray.slice(defineSlices), parent.activeEngine.workers)) {
+		parent.semantics.evaluation.refused = true;
+		return false;
+	}
+	child.comptime.timeout = parent.comptime.timeout;
+	child.comptime.host = parent.comptime.host;
+	immutable outcome = evaluate(child);
+	if (outcome == Outcome.refused) {
+		parent.semantics.evaluation.refused = true;
+		return false;
+	}
+	if (outcome == Outcome.failed) {
+		cast(void) copyChildDiagnostics(parent, child, request.site);
+		return false;
+	}
+	auto childEval = &child.semantics.evaluation;
+	if (!doir.core.modifiers.freeze(*childEval, child.subject)) {
+		parent.semantics.evaluation.refused = true;
+		return false;
+	}
+	doir.core.modules.WriteOptions writeOpts;
+	writeOpts.sourcePath = fp.string.slice(sourcePath);
+	writeOpts.sourceHash = doir.core.modules.hashText(fp.string.slice(sourceText));
+	writeOpts.unified = true;
+	writeOpts.targetFingerprint = child.moduleCache.targetFingerprint != 0 ? child.moduleCache.targetFingerprint : childEval.targetFingerprint;
+	const writtenOpt = doir.core.modules.writeModule(*childEval, child.subject, writeOpts);
+	if (writtenOpt.isNull) {
+		cast(void) doir.core.evaluation.report(parent.semantics.evaluation, request.site, diagnose.Kind.error, "O-Build: failed to serialize `.bin.doir` module", "check that all referenced external symbols belong to `std` or peer modules");
+		return false;
+	}
+	auto written = cast(doir.core.modules.SerializedModule) writtenOpt.get;
+	scope(exit) doir.core.modules.free(written);
+	return doir.core.emission.addRawArtifact(parent.semantics.evaluation, parent.emission, request.site, fp.string.slice(request.outputPath), fp.dynarray.slice(written.bytes));
+}
+
+private bool loadExtraPassImports(ref Build build) {
+	auto evaluation = &build.semantics.evaluation;
+	immutable subjectLevel = doir.core.evaluation.levelOf(*evaluation, build.subject);
+	if (subjectLevel == fp.pointer.notFound) return true;
+	foreach (ref extra; fp.dynarray.slice(build.extraPassImports)) {
+		const impPath = fp.string.slice(extra);
+		bool alreadyImported = false;
+		foreach (ref existing; fp.dynarray.slice(evaluation.imports))
+			if (fp.string.slice(existing.path) == impPath) { alreadyImported = true; break; }
+		if (alreadyImported) continue;
+		const importedRoot = doir.core.imports.importNormalized(*evaluation, build.subject, impPath);
+		if (importedRoot == ecrs.registry.invalidEntity) return !evaluation.refused;
+	}
+	return true;
+}
+
+private bool collectLibraryRoots(ref Build build, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) entries) {
+	auto store = build.activeEngine.store;
+	auto evaluation = &build.semantics.evaluation;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, build.subject);
+	if (block is null) return true;
+	foreach (declaration; fp.dynarray.slice(block.related)) {
+		immutable flags = doir.core.types.flagsAt(*evaluation, declaration, doir.core.positions.end);
+		immutable target = doir.core.types.through(*store, declaration);
+		if (!doir.core.evaluation.hasBody(*store, target)) continue;
+		const typeComp = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, target);
+		if (typeComp is null) continue;
+		immutable fnType = doir.core.types.demandThrough(*evaluation, typeComp.type);
+		if (doir.core.types.shapeOf(*store, fnType) != doir.core.types.Shape.function_) continue;
+		immutable fnFlags = doir.core.types.flagsAt(*evaluation, fnType, doir.core.positions.end);
+		if ((fnFlags & (doir.core.components.ast.Flags.Comptime | doir.core.components.ast.Flags.AlwaysComptime)) != 0) continue;
+		immutable isExport = (flags & doir.core.components.ast.Flags.Export) != 0;
+		immutable hasLinker = ecrs.context.hasComponent!(doir.core.components.types.LinkerMetadata)(*store, target);
+		if (!isExport && !hasLinker) continue;
+		bool seen = false;
+		foreach (existing; fp.dynarray.slice(entries))
+			if (existing == target) { seen = true; break; }
+		if (!seen && !fp.dynarray.pushBack(entries, target)) return false;
+	}
+	return true;
+}
+
+private void runLibraryEmission(ref Build build) {
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) entries;
+	scope(exit) fp.dynarray.free(entries);
+	if (!collectLibraryRoots(build, entries)) {
+		build.semantics.evaluation.refused = true;
+		return;
+	}
+	build.emit.emitProgramRoot = false;
+	build.emit.useExportEntryHook = false;
+	build.emit.exportedEntries = fp.dynarray.slice(entries);
+	scope(exit) {
+		build.emit.emitProgramRoot = true;
+		build.emit.useExportEntryHook = true;
+		build.emit.exportedEntries = null;
+	}
+	immutable targetRoot = build.tower.levels[build.tower.host].root;
+	if (doir.query.query!LowerProgram(*build.activeEngine, LowerProgram.Key([build.subject, targetRoot])) is null)
+		build.semantics.evaluation.refused = true;
 }
 
 // --- multi-target orchestration (Phase 14: T-Split, T-Live, T-Bridge, O-Bundle) ---
@@ -2299,11 +2820,16 @@ private Outcome evaluateMultiTarget(ref Build build) {
 
 	immutable lowers = evaluation.program != ecrs.registry.invalidEntity
 		&& (build.tower.bundled || build.tower.host < fp.dynarray.size(build.tower.levels));
-	if (lowers && !evaluation.refused && evaluation.pendingAt == ecrs.registry.invalidEntity && !reportedError(build)) {
-		foreach (targetIndex; emitPlan.order[0 .. emitPlan.count])
-			if (!emitOneTarget(build, targetIndex, emitPlan.hostTargetIndex, activeTarget)) break;
+	if (fp.dynarray.size(build.buildRequests) > 0) {
+		if (!evaluation.refused && evaluation.pendingAt == ecrs.registry.invalidEntity && !reportedError(build))
+			cast(void) executeBuildRequests(build);
+	} else {
+		if (lowers && !evaluation.refused && evaluation.pendingAt == ecrs.registry.invalidEntity && !reportedError(build)) {
+			foreach (targetIndex; emitPlan.order[0 .. emitPlan.count])
+				if (!emitOneTarget(build, targetIndex, emitPlan.hostTargetIndex, activeTarget)) break;
+		}
+		finalizeMultiTargetArtifacts(build, lowers, emitPlan.order[0 .. emitPlan.count]);
 	}
-	finalizeMultiTargetArtifacts(build, lowers, emitPlan.order[0 .. emitPlan.count]);
 	if (!gatherDiagnostics(build)) evaluation.refused = true;
 	cast(void) doir.core.emission.finishContributions(*evaluation, build.emission);
 	if (evaluation.refused || engine.refused) return Outcome.refused;

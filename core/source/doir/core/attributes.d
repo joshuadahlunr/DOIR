@@ -882,7 +882,7 @@ private doir.core.host.HookResult projectCoreField(ref doir.core.evaluation.Eval
 		return projectCoreAstField(evaluation, handle.entity, coreId, targetIndex, at, fieldName, outValue);
 	if (coreId <= doir.core.components.types.CoreAttributeId.comptimeValue || coreId == doir.core.components.types.CoreAttributeId.fieldLayout)
 		return projectCoreTypeField(evaluation, site, handle.entity, coreId, targetIndex, at, fieldName, outValue);
-	return projectCoreLoweringField(*evaluation.store, handle.entity, coreId, targetIndex, fieldName, outValue);
+	return projectCoreLoweringField(evaluation, handle.entity, coreId, targetIndex, fieldName, outValue);
 }
 
 private doir.core.host.HookResult projectCoreAstField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ulong coreId, uint targetIndex, doir.core.positions.Position at, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
@@ -1123,10 +1123,11 @@ private ulong comptimeKindCode(doir.core.components.semantics.ComptimeKind kind)
 	}
 }
 
-private doir.core.host.HookResult projectCoreLoweringField(ref const ecrs.context.Context store, ecrs.registry.EntityId target, ulong coreId, uint targetIndex, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+private doir.core.host.HookResult projectCoreLoweringField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ulong coreId, uint targetIndex, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+	auto store = evaluation.store;
 	alias Core = doir.core.components.types.CoreAttributeId;
 	if (coreId == Core.loweredFrom) {
-		const prov = ecrs.context.findComponent!(doir.core.components.lowering.LoweredFrom)(store, target);
+		const prov = ecrs.context.findComponent!(doir.core.components.lowering.LoweredFrom)(*store, target);
 		if (prov is null) return doir.core.host.HookResult.pending;
 		if (fieldName == "source") outValue = doir.core.components.semantics.Comptime([prov.source], 0, doir.core.components.semantics.ComptimeKind.entity);
 		else if (fieldName == "role") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) prov.role, doir.core.components.semantics.ComptimeKind.integer);
@@ -1134,7 +1135,7 @@ private doir.core.host.HookResult projectCoreLoweringField(ref const ecrs.contex
 		return doir.core.host.HookResult.done;
 	}
 	if (coreId == Core.effectEdge) {
-		const edge = ecrs.context.findComponent!(doir.core.components.lowering.EffectEdge)(store, target);
+		const edge = ecrs.context.findComponent!(doir.core.components.lowering.EffectEdge)(*store, target);
 		if (edge is null) return doir.core.host.HookResult.pending;
 		if (fieldName == "previous") outValue = doir.core.components.semantics.Comptime([edge.previous], 0, doir.core.components.semantics.ComptimeKind.entity);
 		else if (fieldName == "kind") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], effectKindCode(edge.kind), doir.core.components.semantics.ComptimeKind.integer);
@@ -1142,13 +1143,13 @@ private doir.core.host.HookResult projectCoreLoweringField(ref const ecrs.contex
 		return doir.core.host.HookResult.done;
 	}
 	if (coreId == Core.extraSuccessor && fieldName == "count") {
-		const extra = ecrs.context.findComponent!(doir.core.components.lowering.ExtraSuccessor)(store, target);
+		const extra = ecrs.context.findComponent!(doir.core.components.lowering.ExtraSuccessor)(*store, target);
 		if (extra is null) return doir.core.host.HookResult.pending;
 		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], fp.dynarray.size(extra.related), doir.core.components.semantics.ComptimeKind.integer);
 		return doir.core.host.HookResult.done;
 	}
 	if (coreId == Core.physicalRegister) {
-		const reg = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(store, target, targetIndex);
+		const reg = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, target, targetIndex);
 		if (reg is null) return doir.core.host.HookResult.pending;
 		if (fieldName == "kind") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) reg.kind, doir.core.components.semantics.ComptimeKind.integer);
 		else if (fieldName == "register_index") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], reg.kind == doir.core.components.lowering.PhysicalReg.Kind.register ? reg.value : 0UL, doir.core.components.semantics.ComptimeKind.integer);
@@ -1157,7 +1158,7 @@ private doir.core.host.HookResult projectCoreLoweringField(ref const ecrs.contex
 		return doir.core.host.HookResult.done;
 	}
 	if (coreId == Core.codeSpan) {
-		const span = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.CodeSpan)(store, target, targetIndex);
+		const span = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.CodeSpan)(*store, target, targetIndex);
 		if (span is null) return doir.core.host.HookResult.pending;
 		if (fieldName == "section") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], span.section, doir.core.components.semantics.ComptimeKind.integer);
 		else if (fieldName == "start_offset") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], span.startOffset, doir.core.components.semantics.ComptimeKind.integer);
@@ -1165,30 +1166,44 @@ private doir.core.host.HookResult projectCoreLoweringField(ref const ecrs.contex
 		else return doir.core.host.HookResult.pending;
 		return doir.core.host.HookResult.done;
 	}
-	return projectCoreMetadataField(store, target, coreId, fieldName, outValue);
+	return projectCoreMetadataField(evaluation, target, coreId, fieldName, outValue);
 }
 
-private doir.core.host.HookResult projectCoreMetadataField(ref const ecrs.context.Context store, ecrs.registry.EntityId target, ulong coreId, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+private doir.core.host.HookResult projectStringIdField(ref doir.core.evaluation.Evaluation evaluation, doir.core.strings.StringId raw, ref doir.core.components.semantics.Comptime outValue) {
+	doir.core.strings.StringId resolved = raw;
+	if (resolved == doir.core.strings.unnamed) {
+		if (evaluation.strings is null) return doir.core.host.HookResult.pending;
+		resolved = doir.core.strings.intern(*evaluation.strings, "");
+		if (resolved == doir.core.strings.refused) {
+			evaluation.refused = true;
+			return doir.core.host.HookResult.failed;
+		}
+	}
+	outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], resolved.value, doir.core.components.semantics.ComptimeKind.bytes);
+	return doir.core.host.HookResult.done;
+}
+
+private doir.core.host.HookResult projectCoreMetadataField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ulong coreId, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+	auto store = evaluation.store;
 	alias Core = doir.core.components.types.CoreAttributeId;
 	if (coreId == Core.blockPasses && fieldName == "pass_names") {
-		const passes = ecrs.context.findComponent!(doir.core.components.types.BlockPasses)(store, target);
+		const passes = ecrs.context.findComponent!(doir.core.components.types.BlockPasses)(*store, target);
 		if (passes is null) return doir.core.host.HookResult.pending;
-		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], passes.passNames.value, doir.core.components.semantics.ComptimeKind.bytes);
-		return doir.core.host.HookResult.done;
+		return projectStringIdField(evaluation, passes.passNames, outValue);
 	}
 	if (coreId == Core.linkerMetadata) {
-		const meta = ecrs.context.findComponent!(doir.core.components.types.LinkerMetadata)(store, target);
+		const meta = ecrs.context.findComponent!(doir.core.components.types.LinkerMetadata)(*store, target);
 		if (meta is null) return doir.core.host.HookResult.pending;
 		if (fieldName == "binding") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) meta.binding, doir.core.components.semantics.ComptimeKind.integer);
 		else if (fieldName == "visibility") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) meta.visibility, doir.core.components.semantics.ComptimeKind.integer);
-		else if (fieldName == "section_group") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], meta.sectionGroup.value, doir.core.components.semantics.ComptimeKind.bytes);
-		else if (fieldName == "symbol_version") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], meta.symbolVersion.value, doir.core.components.semantics.ComptimeKind.bytes);
+		else if (fieldName == "section_group") return projectStringIdField(evaluation, meta.sectionGroup, outValue);
+		else if (fieldName == "symbol_version") return projectStringIdField(evaluation, meta.symbolVersion, outValue);
 		else if (fieldName == "initialization_priority") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) cast(long) meta.initializationPriority, doir.core.components.semantics.ComptimeKind.integer);
 		else return doir.core.host.HookResult.pending;
 		return doir.core.host.HookResult.done;
 	}
 	if (coreId == Core.exceptionPersonality && fieldName == "personality_function") {
-		const personality = ecrs.context.findComponent!(doir.core.components.types.ExceptionPersonality)(store, target);
+		const personality = ecrs.context.findComponent!(doir.core.components.types.ExceptionPersonality)(*store, target);
 		if (personality is null) return doir.core.host.HookResult.pending;
 		outValue = doir.core.components.semantics.Comptime([personality.personalityFunction], 0, doir.core.components.semantics.ComptimeKind.entity);
 		return doir.core.host.HookResult.done;

@@ -1,0 +1,43 @@
+// backends: backends.linux_elf.doir
+// Multi-path `std.load_library` (`FP-Library`) startup fallback test: skips missing candidate and resolves from `libc.so.6`.
+
+missing_path : std.byte_pointer = "libdoes_not_exist_doir_test.so"
+fallback_path : std.byte_pointer = "libc.so.6"
+libc_multi : std.library = std.load_library(missing_path, fallback_path)
+
+strlen_t : type = (s: std.byte_pointer) -> std.pointer_sized
+_ : type = std.types.never_comptime(strlen_t)
+strlen_proto : strlen_t
+c_strlen : strlen_t = std.functions.load_from_library(libc_multi, strlen_proto)
+strlen_nm : std.byte_pointer = "strlen"
+_ : strlen_t = std.functions.set_symbol_name(c_strlen, strlen_nm)
+
+sample_lit : std.byte_pointer = "multipath_check"
+sample_static : std.byte_pointer = std.static.allocate_read_only(sample_lit)
+sample_rt : std.byte_pointer = std.comptime_to_runtime(sample_static)
+n : std.pointer_sized = c_strlen(sample_rt)
+
+c15 : std.pointer_sized = 15
+r15 : std.pointer_sized = std.comptime_to_runtime(c15)
+ok : std.u1 = std.integer.is_equal(n, r15)
+
+msg_lit : std.byte_pointer = "multipath ok\n"
+msg_static : std.byte_pointer = std.static.allocate_read_only(msg_lit)
+msg : std.byte_pointer = std.comptime_to_runtime(msg_static)
+len_c : std.pointer_sized = 13
+len_rt : std.pointer_sized = std.comptime_to_runtime(len_c)
+stdout : std.pointer_difference = std.os.files.standard_output()
+_ : std.pointer_difference = std.os.files.write(stdout, msg, len_rt)
+
+ok_blk : block = {
+	z : std.u8 = 0
+	rz : std.u8 = std.comptime_to_runtime(z)
+	_ : _ = std.block_result(rz)
+}
+bad_blk : block = {
+	f : std.u8 = 1
+	rf : std.u8 = std.comptime_to_runtime(f)
+	_ : _ = std.block_result(rf)
+}
+code : std.u8 = std.if(ok, ok_blk, bad_blk)
+_ : void = std.os.process.exit(code)
