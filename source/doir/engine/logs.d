@@ -13,7 +13,6 @@
 module doir.engine.logs;
 
 static import bc.spinlock;
-static import bc.spinlock.striped;
 static import doir.components.query;
 static import doir.core.logs;
 static import doir.core.positions;
@@ -74,7 +73,7 @@ package(doir) bool append(L, E)(ref doir.query.QueryEngine engine, ecrs.registry
 			return false;
 		}
 	}
-	auto lock = &bc.spinlock.striped.stripeFor(engine.entityLocks, entity);
+	auto lock = doir.query.entityLock(engine, entity);
 	bc.spinlock.lockForWriting(*lock);
 	auto log = &ecrs.context.getForWriting!L(*engine.store, entity);
 	immutable inserted = doir.core.logs.insertInOrder(engine.positions, log.entries, doir.core.logs.Entry!E([queryEntity], at, effect));
@@ -114,7 +113,7 @@ package(doir) bool fold(L, E)(ref doir.query.QueryEngine engine, ecrs.registry.E
 	if (!ecrs.context.hasComponent!L(*engine.store, entity)) return complete;
 	immutable reader = doir.query.currentQuery(engine);
 	// Other threads' queries write this log, so it is read behind `e`'s lock, which is never held across a demand.
-	auto lock = &bc.spinlock.striped.stripeFor(engine.entityLocks, entity);
+	auto lock = doir.query.entityLock(engine, entity);
 	// Snapshot visible writers before refreshing so an owner stripping its entry cannot shift and skip the next writer.
 	ecrs.registry.EntityId[8] inlineOwners;
 	size_t inlineOwnerCount = 0;

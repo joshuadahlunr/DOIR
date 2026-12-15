@@ -19,7 +19,7 @@
 		},
 		"libecrs": {
 			"repository": "git+https://github.com/doir-lang/libECRS.git",
-			"version": "2deda3938833cece514919d7218191ecfaa7dcc2"
+			"version": "2e423ee84ef681b9341f8fe4fee31dc89897f1be"
 		},
 		"bc-threads": {
 			"repository": "git+https://github.com/doir-lang/bc-threads.git",

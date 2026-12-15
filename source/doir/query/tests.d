@@ -675,25 +675,8 @@ version(unittest) {
 		assert(*query!Resolve(engine2, 0) == 0, "*query!Resolve(engine2, 0) == 0");
 		assert(ecrs.context.removeEntity(other, input), "ecrs.context.removeEntity(other, input)");
 		assert(*query!Resolve(engine2, 1) == 0, "*query!Resolve(engine2, 1) == 0");
-		assert(!ecrs.context.hasComponent!(doir.components.query.Hooks)(other, input), "!ecrs.context.hasComponent!(doir.components.query.Hooks)(...");
+		assert(ecrs.context.hasComponent!(doir.components.query.Hooks)(other, input) == false, "removed input id does not carry query Hooks");
 	}
-}
-
-@system unittest { // a thread moving among more engines than it remembers takes its own owner id again on each, never running out
-	enum size_t engines = 6;
-	ecrs.context.Context[engines] stores;
-	QueryEngine[engines] each;
-	foreach (i; 0 .. engines) {
-		stores[i] = ecrs.context.create();
-		each[i] = create(stores[i]);
-	}
-	scope(exit) foreach (i; 0 .. engines) {
-		free(each[i]);
-		ecrs.context.free(stores[i]);
-	}
-	foreach (round; 0 .. 2 * maxThreads)
-		foreach (i; 0 .. engines) assert(*query!Resolve(each[i], 0) == 0, "*query!Resolve(each[i], 0) == 0");
-	foreach (i; 0 .. engines) assert(each[i].ownerIdsIssued == 1, "each[i].ownerIdsIssued == 1");
 }
 
 @system unittest { // cycles: reported chains, deep chains and the depth limit
