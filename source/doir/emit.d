@@ -1332,7 +1332,8 @@ private doir.core.lowering.Lowered collectReachable(ref doir.query.QueryEngine e
 			if (recordStats) ++state.emittedCalls;
 			if (state.isBridgeCall !is null && state.isBridgeCall(state.bridgeContext, calleeRef.callSite, calleeRef.routine))
 				continue;
-			if (ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*evaluation.store, calleeRef.routine)) {
+			if (ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*evaluation.store, calleeRef.routine)
+				|| !doir.core.evaluation.hasBody(*evaluation.store, calleeRef.routine)) {
 				bool seenImport = false;
 				foreach (existing; fp.dynarray.slice(imports)) {
 					if (existing == calleeRef.routine) seenImport = true;
@@ -1348,7 +1349,7 @@ private doir.core.lowering.Lowered collectReachable(ref doir.query.QueryEngine e
 				if (doir.core.emit.functionKeysEqual(existing, calleeKey)) seen = true;
 			if (!seen && !fp.dynarray.pushBack(worklist, calleeKey)) return refuseEmit(evaluation);
 		}
-		if (!enqueueFunctionAddresses(evaluation, lowered.lowered.root, current.target, current.targetIndex, worklist))
+		if (!enqueueFunctionAddresses(evaluation, lowered.lowered.root, current.target, current.targetIndex, worklist, imports))
 			return refuseEmit(evaluation);
 		if (!enqueueExceptionPersonality(evaluation, current.routine, current.target, current.targetIndex, worklist, imports))
 			return refuseEmit(evaluation);
@@ -1377,7 +1378,7 @@ private bool enqueueExceptionPersonality(ref doir.core.evaluation.Evaluation eva
 	return fp.dynarray.pushBack(worklist, key);
 }
 
-private bool enqueueFunctionAddresses(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId loweredRoot, ecrs.registry.EntityId target, size_t targetIndex, ref fp.dynarray.DynamicArray!FunctionKey worklist) {
+private bool enqueueFunctionAddresses(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId loweredRoot, ecrs.registry.EntityId target, size_t targetIndex, ref fp.dynarray.DynamicArray!FunctionKey worklist, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) imports) {
 	if (loweredRoot == ecrs.registry.invalidEntity) return true;
 	auto store = evaluation.store;
 	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, loweredRoot);
@@ -1388,16 +1389,27 @@ private bool enqueueFunctionAddresses(ref doir.core.evaluation.Evaluation evalua
 		foreach (operand; fp.dynarray.slice(inputs.related)) {
 			const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, operand);
 			if (constant is null || constant.kind != doir.core.components.semantics.ComptimeKind.staticPointer) continue;
-			immutable targetFn = constant.entity;
-			if (targetFn == ecrs.registry.invalidEntity || !doir.core.evaluation.hasBody(*store, targetFn)) continue;
-			FunctionKey addrKey;
-			addrKey.routine = targetFn;
-			addrKey.target = target;
-			addrKey.targetIndex = targetIndex;
-			bool seen = false;
-			foreach (ref existing; fp.dynarray.slice(worklist))
-				if (doir.core.emit.functionKeysEqual(existing, addrKey)) { seen = true; break; }
-			if (!seen && !fp.dynarray.pushBack(worklist, addrKey)) return false;
+			immutable targetEntity = constant.entity;
+			if (targetEntity == ecrs.registry.invalidEntity) continue;
+			if (doir.core.evaluation.hasBody(*store, targetEntity)) {
+				FunctionKey addrKey;
+				addrKey.routine = targetEntity;
+				addrKey.target = target;
+				addrKey.targetIndex = targetIndex;
+				bool seen = false;
+				foreach (ref existing; fp.dynarray.slice(worklist))
+					if (doir.core.emit.functionKeysEqual(existing, addrKey)) { seen = true; break; }
+				if (!seen && !fp.dynarray.pushBack(worklist, addrKey)) return false;
+			} else if (!ecrs.context.hasComponent!(doir.core.components.types.StaticSlot)(*store, targetEntity)
+				&& !ecrs.context.hasComponent!(doir.core.components.types.SectionPointer)(*store, targetEntity)
+				&& (ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*store, targetEntity)
+					|| doir.core.types.isExternDataDeclaration(*store, targetEntity)
+					|| doir.core.types.isExternFunctionPrototype(*store, targetEntity))) {
+				bool seenImport = false;
+				foreach (existing; fp.dynarray.slice(imports))
+					if (existing == targetEntity) { seenImport = true; break; }
+				if (!seenImport && !fp.dynarray.pushBack(imports, targetEntity)) return false;
+			}
 		}
 	}
 	return true;

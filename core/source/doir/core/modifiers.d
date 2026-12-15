@@ -279,6 +279,55 @@ bool applyAlignment(ref doir.core.evaluation.Evaluation evaluation, ecrs.registr
 	return false;
 }
 
+/// Marks a valueless external global data declaration as thread-local (`Flags.ThreadLocal`, `MEM-TLS`, `I-Extern`), checking `M-Freeze`.
+///
+/// Params:
+///   evaluation = Core evaluation owning the store and positions.
+///   site = Call declaration invoking `std.static.thread_local`.
+///   target = External global data declaration entity (or alias).
+///
+/// Returns: True on success, false on diagnostic failure or allocation refusal.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable site = ecrs.context.addEntity(store);
+/// assert(!applyThreadLocal(evaluation, site, site));
+/// ---
+bool applyThreadLocal(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target) {
+	auto store = evaluation.store;
+	target = doir.core.types.demandThrough(evaluation, target);
+	if (!doir.core.types.isExternDataDeclaration(*store, target)) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-TLS: `std.static.thread_local` requires a valueless external global data declaration", "declare an external pointer such as `tls_var : u64_ptr`, or use `std.static.allocate_thread_local` for defined TLS slots");
+		return false;
+	}
+	immutable ownRoot = rootOf(*store, site), targetRoot = rootOf(*store, target);
+	immutable own = ownRoot == ecrs.registry.invalidEntity ? fp.pointer.notFound : doir.core.evaluation.levelOf(evaluation, ownRoot);
+	immutable targets = targetRoot == ecrs.registry.invalidEntity ? fp.pointer.notFound : doir.core.evaluation.levelOf(evaluation, targetRoot);
+	if (own != fp.pointer.notFound && targets != fp.pointer.notFound && targets > own) {
+		reportFrozen(evaluation, site, target, false);
+		return false;
+	}
+	if (targetRoot != ecrs.registry.invalidEntity && targetRoot != ownRoot && ecrs.context.hasComponent!(doir.core.components.effects.FrozenRoot)(*store, targetRoot)) {
+		reportFrozen(evaluation, site, target, true);
+		return false;
+	}
+	const key = ecrs.context.findComponent!(doir.core.components.source.LexicalPosition)(*store, site);
+	immutable at = key is null ? doir.core.positions.end : key.at;
+	immutable owner = evaluation.logOwner == ecrs.registry.invalidEntity ? site : evaluation.logOwner;
+	auto log = ecrs.context.ensureComponent!(doir.core.components.effects.FlagsLog)(*store, target);
+	if (log !is null && (evaluation.positions is null ? fp.dynarray.pushBack(log.entries, doir.core.logs.Entry!ulong([owner], at, doir.core.components.ast.Flags.ThreadLocal))
+		: doir.core.logs.insertInOrder(*evaluation.positions, log.entries, doir.core.logs.Entry!ulong([owner], at, doir.core.components.ast.Flags.ThreadLocal)))
+		&& doir.core.evaluation.wroteWith(evaluation, target, ecrs.registry.componentId!(doir.core.components.effects.FlagsLog)(), &doir.core.logs.removeOwnerEntries!(doir.core.components.effects.FlagsLog), &doir.core.logs.ownerHash!(doir.core.components.effects.FlagsLog)))
+		return true;
+	evaluation.refused = true;
+	return false;
+}
+
 /// Applies `std.targets.compile_for` from declaration `site` to what `subject` stands for (`T-Live`, `M-Alias`): appends `target` to `subject`'s positioned `OnLog`, checking `M-Freeze`.
 /// Rejects namespaces and declarations in frozen lower levels or imported files; returns false on error or allocation refusal.
 ///
@@ -814,4 +863,33 @@ version(unittest) {
 	const frozen = ecrs.context.findComponent!(doir.core.components.effects.FrozenAlignment)(fixture.store, firstStruct);
 	assert(frozen !is null, "FrozenAlignment component exists after freeze");
 	assert(frozen.alignmentBits == 512, "FrozenAlignment records folded alignment");
+}
+
+@system unittest { // applyThreadLocal marks extern data pointers and rejects non-externs and frozen lower levels
+	static import doir.core.components.types;
+	Fixture fixture;
+	setUp(fixture, "u32 : type = {}\np32 : type = compiler.pointer(u32)\next_tls : p32\nnot_ptr : u32\nval_decl : u32 = {}\nsite : type = {}\n", "lu : type = {}\nlp : type = compiler.pointer(lu)\nlower_ext : lp\n");
+	scope(exit) tearDown(fixture);
+	immutable p32 = entry(fixture, fixture.root, 1);
+	immutable extTls = entry(fixture, fixture.root, 2);
+	immutable notPtr = entry(fixture, fixture.root, 3);
+	immutable valDecl = entry(fixture, fixture.root, 4);
+	immutable site = entry(fixture, fixture.root, 5);
+	cast(void) ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(fixture.store, p32, doir.core.components.ast.TypeDefinition(64, 64));
+	cast(void) ecrs.context.setComponent!(doir.core.components.types.PointerInformation)(fixture.store, p32, doir.core.components.types.PointerInformation([entry(fixture, fixture.root, 0)], 0, doir.core.components.types.PointerKind.pointer));
+	cast(void) ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(fixture.store, extTls, doir.core.components.ast.TypeOf([p32]));
+	cast(void) ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(fixture.store, notPtr, doir.core.components.ast.TypeOf([entry(fixture, fixture.root, 0)]));
+	cast(void) ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(fixture.store, valDecl, doir.core.components.ast.TypeOf([entry(fixture, fixture.root, 0)]));
+
+	assert(applyThreadLocal(fixture.evaluation, site, extTls), "marks extern pointer declaration as thread-local");
+	assert((doir.core.types.flagsAt(fixture.evaluation, extTls, doir.core.positions.end) & doir.core.components.ast.Flags.ThreadLocal) != 0, "Flags.ThreadLocal is visible after applyThreadLocal");
+	assert(!applyThreadLocal(fixture.evaluation, site, notPtr), "rejects non-pointer valueless declaration");
+	assert(!applyThreadLocal(fixture.evaluation, site, valDecl), "rejects non-valueless declaration");
+
+	immutable lowerPtr = entry(fixture, fixture.evaluation.levels[1], 1);
+	immutable lowerExt = entry(fixture, fixture.evaluation.levels[1], 2);
+	cast(void) ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(fixture.store, lowerPtr, doir.core.components.ast.TypeDefinition(64, 64));
+	cast(void) ecrs.context.setComponent!(doir.core.components.types.PointerInformation)(fixture.store, lowerPtr, doir.core.components.types.PointerInformation([entry(fixture, fixture.evaluation.levels[1], 0)], 0, doir.core.components.types.PointerKind.pointer));
+	cast(void) ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(fixture.store, lowerExt, doir.core.components.ast.TypeOf([lowerPtr]));
+	assert(!applyThreadLocal(fixture.evaluation, site, lowerExt), "M-Freeze rejects modifying lower-level extern declaration");
 }

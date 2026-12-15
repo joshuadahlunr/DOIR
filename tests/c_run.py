@@ -203,6 +203,38 @@ def check_c_library_and_header(cc):
 		return []
 
 
+def check_c_extern_globals(cc):
+	"""Builds `extern_globals_lib.doir` via the C11 library backend and links it with `extern_globals_host.c`."""
+	script_text = (
+		"// backends: backends.c_lib.doir\n"
+		'lib_src : compiler.byte_pointer = "../native/extern_globals_lib.doir"\n'
+		'c_out : compiler.byte_pointer = "doir_lib.c"\n'
+		"_ : compiler.pointer_sized = compiler.build.native_library(lib_src, targets.c11, c_out)\n"
+	)
+	with tempfile.TemporaryDirectory() as directory:
+		built = build_to_c(script_text, C_DIR, "build_c_ext_globals", directory, backends_path=BACKENDS_C_LIB)
+		if built.returncode != 0:
+			return [f"c_extern_globals: build failed (exit {built.returncode}): {built.stderr.strip()}"]
+		c_path = pathlib.Path(directory) / "doir_lib.c"
+		h_path = pathlib.Path(directory) / "doir_lib.h"
+		if not c_path.exists() or not h_path.exists():
+			return ["c_extern_globals: expected both `doir_lib.c` and `doir_lib.h` artifacts"]
+		h_text = h_path.read_text(encoding="utf-8")
+		for expected in ("extern uint8_t doir_global[4];", "extern const uint8_t doir_ro[4];", "extern _Thread_local uint8_t doir_tls[4];"):
+			if expected not in h_text:
+				return [f"c_extern_globals: generated header missing `{expected}`:\n{h_text}"]
+		if cc is None:
+			return []
+		bin_path = pathlib.Path(directory) / "extern_globals_c"
+		compiled = compile_c_strict(cc, [NATIVE_DIR / "extern_globals_host.c", c_path], bin_path)
+		if compiled.returncode != 0:
+			return [f"c_extern_globals: strict C11 compile/link failed:\n{compiled.stderr.strip()}"]
+		ran = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=30)
+		if ran.stdout != "extern_globals ok\n" or ran.returncode != 0:
+			return [f"c_extern_globals: exited {ran.returncode}, stdout={ran.stdout!r}"]
+		return []
+
+
 def check_hdet_parity():
 	"""Verifies `--comptime-host=jit` and `--comptime-host=mizu` emit byte-identical C11 output (`H-Det`)."""
 	source_text = (NATIVE_DIR / "compute.doir").read_text(encoding="utf-8")
@@ -238,6 +270,8 @@ def main():
 		("atomics.doir", lambda: check_c_program(cc, "atomics.doir", "atomics ok\n", 0)),
 		("tls.doir", lambda: check_c_program(cc, "tls.doir", "tls ok\n", 0)),
 		("align.doir", lambda: check_c_program(cc, "align.doir", "align ok\n", 0)),
+		("extern_libc_stdout.doir", lambda: check_c_program(cc, "extern_libc_stdout.doir", "stdout ok\n", 0)),
+		("C11 extern globals + TLS interop", lambda: check_c_extern_globals(cc)),
 		("multipath_lib.doir", lambda: check_c_program(cc, "multipath_lib.doir", "multipath ok\n", 0, extra_link=("-ldl",))),
 		("sysv_abi.doir", lambda: check_sysv_abi_c(cc)),
 		("simd.doir", lambda: check_c_program(cc, "simd.doir", "simd ok\n", 42, extra_args=("--comptime-timeout", "60"))),

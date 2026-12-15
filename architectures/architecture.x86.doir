@@ -1475,6 +1475,64 @@ export compiler_impl : namespace = {
 		_ : compiler.pointer_sized = compiler.relocate(object.code, pos, target, compiler.relocations.thread_local_offset_32, zero)
 	}
 
+	// Loads the runtime address of an external symbol `target` through its GOT slot (`mov out, [rip + disp32]` with `R_X86_64_REX_GOTPCRELX`) (`I-Extern`).
+	load_extern_address : load_static_address_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		wide : machine.u1 = x64.is_64()
+		emit64 : block = {
+			op8b : compiler.pointer_sized = 0x8B
+			neg4 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFFC
+			_ : compiler.pointer_sized = x64.emit_rex(one, out, machine.rax)
+			_ : compiler.pointer_sized = x64.emit_byte(op8b)
+			_ : compiler.pointer_sized = x64.emit_modrm(zero, out, machine.rbp)
+			pos : compiler.pointer_sized = compiler.position(object.code)
+			_ : compiler.pointer_sized = x64.emit_u32(zero)
+			_ : compiler.pointer_sized = compiler.relocate(object.code, pos, target, compiler.relocations.got_pc_relative_32, neg4)
+		}
+		emit32 : block = {
+			_ : void = load_static_address(target, out)
+		}
+		_ : void = std.if(wide, emit64, emit32)
+	}
+
+	// Loads the calling thread's runtime address of an external TLS symbol `target` via Initial-Exec `%fs:0 + [rip + target@GOTTPOFF]` (`MEM-TLS`, `I-Extern`).
+	load_extern_thread_local_address : load_static_address_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		wide : machine.u1 = x64.is_64()
+		emit64 : block = {
+			p64 : compiler.pointer_sized = 0x64
+			op8b : compiler.pointer_sized = 0x8B
+			op03 : compiler.pointer_sized = 0x03
+			sib25 : compiler.pointer_sized = 0x25
+			neg4 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFFC
+			_ : compiler.pointer_sized = x64.emit_byte(p64)
+			_ : compiler.pointer_sized = x64.emit_rex(one, out, machine.rax)
+			_ : compiler.pointer_sized = x64.emit_byte(op8b)
+			_ : compiler.pointer_sized = x64.emit_modrm(zero, out, machine.rsp)
+			_ : compiler.pointer_sized = x64.emit_byte(sib25)
+			_ : compiler.pointer_sized = x64.emit_u32(zero)
+			_ : compiler.pointer_sized = x64.emit_rex(one, out, machine.rax)
+			_ : compiler.pointer_sized = x64.emit_byte(op03)
+			_ : compiler.pointer_sized = x64.emit_modrm(zero, out, machine.rbp)
+			pos : compiler.pointer_sized = compiler.position(object.code)
+			_ : compiler.pointer_sized = x64.emit_u32(zero)
+			_ : compiler.pointer_sized = compiler.relocate(object.code, pos, target, compiler.relocations.thread_local_indirect_offset_32, neg4)
+		}
+		emit32 : block = {
+			_ : void = load_thread_local_address(target, out)
+		}
+		_ : void = std.if(wide, emit64, emit32)
+	}
+
+	// Adds a constant byte offset to a materialized static or external pointer in `out`.
+	add_address_offset_t : type = (out: compiler.assembler.register, offset: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(add_address_offset_t)
+	add_address_offset : add_address_offset_t = {
+		_ : compiler.pointer_sized = x64.lea_mem(out, out, offset)
+	}
+
 	// Size in bytes of one x86 indirect GOT/IAT jump stub (`ff 25 <disp32/imm32>`) (`O-Format`).
 	import_stub_size : compiler.pointer_sized = 6
 

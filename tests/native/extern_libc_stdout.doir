@@ -1,0 +1,54 @@
+// backends: backends.linux_elf.doir
+// Dynamic executable importing `stdout` from `libc.so.6` via `std.static.load_from_library` (`I-Extern`, `FP-Load`).
+
+u8 : alias = std.numbers.u8
+i32 : alias = std.numbers.i32
+u64 : alias = std.numbers.u64
+void_ptr : type = std.types.pointer(u8)
+file_ptr_slot : type = std.types.pointer(void_ptr)
+
+libc_name : std.c_string = "libc.so.6"
+libc : std.library = std.load_library(libc_name)
+
+stdout : file_ptr_slot
+_ : file_ptr_slot = std.static.load_from_library(libc, stdout)
+
+fwrite_t : type = (ptr: std.byte_pointer, size: u64, count: u64, stream: void_ptr) -> u64
+_ : type = std.types.never_comptime(fwrite_t)
+fwrite : fwrite_t
+_ : fwrite_t = std.functions.load_from_library(libc, fwrite)
+
+fflush_t : type = (stream: void_ptr) -> i32
+_ : type = std.types.never_comptime(fflush_t)
+fflush : fflush_t
+_ : fflush_t = std.functions.load_from_library(libc, fflush)
+
+msg_lit : std.c_string = "stdout ok\n"
+msg_ro : std.byte_pointer = std.static.allocate_read_only(msg_lit)
+c1 : u64 = 1
+c10 : u64 = 10
+c0 : u8 = 0
+c1_err : u8 = 1
+
+slot : file_ptr_slot = std.comptime_to_runtime(stdout)
+stream : void_ptr = std.pointers.load(slot)
+msg_rt : std.byte_pointer = std.comptime_to_runtime(msg_ro)
+one : u64 = std.comptime_to_runtime(c1)
+ten : u64 = std.comptime_to_runtime(c10)
+written : u64 = fwrite(msg_rt, one, ten, stream)
+flushed : i32 = fflush(stream)
+z32_c : i32 = 0
+z32 : i32 = std.comptime_to_runtime(z32_c)
+ok_w : std.numbers.u1 = std.integer.is_equal(written, ten)
+ok_f : std.numbers.u1 = std.integer.is_equal(flushed, z32)
+ok : std.numbers.u1 = std.logical_and(ok_w, ok_f)
+ok_b : block = {
+	code : u8 = std.comptime_to_runtime(c0)
+	_ : _ = std.block_result(code)
+}
+err_b : block = {
+	code : u8 = std.comptime_to_runtime(c1_err)
+	_ : _ = std.block_result(code)
+}
+exit_code : u8 = std.if(ok, ok_b, err_b)
+_ : void = std.os.process.exit(exit_code)

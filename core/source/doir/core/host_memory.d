@@ -300,14 +300,27 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersNullHook(void* ho
 }
 
 /// Package-internal `HostServices` hook `pointersIsNullHook`.
-package(doir.core) extern(C) doir.core.host.HookResult pointersIsNullHook(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId prototype, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+package(doir.core) extern(C) doir.core.host.HookResult pointersIsNullHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId prototype, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
 	auto evaluation = &evaluationOf(host);
 	const given = argumentsOf(arguments, count);
 	if (given.length != 1) return doir.core.host.HookResult.pending;
+	if (isExternStaticPointer(*evaluation, given[0])) return reportExternComptimeAccess(*evaluation, site);
 	ubyte* address = null;
 	if (!resolveAddress(*evaluation, given[0], address)) return doir.core.host.HookResult.pending;
 	immutable retType = prototypeReturnType(*evaluation, prototype);
 	return answer(result, doir.core.components.semantics.Comptime([retType], address is null ? 1 : 0, doir.core.components.semantics.ComptimeKind.integer));
+}
+
+private bool isExternStaticPointer(ref const doir.core.evaluation.Evaluation evaluation, const doir.core.components.semantics.Comptime value) {
+	return value.kind == doir.core.components.semantics.ComptimeKind.staticPointer
+		&& value.entity != ecrs.registry.invalidEntity
+		&& !ecrs.context.hasComponent!(doir.core.components.types.StaticSlot)(*evaluation.store, value.entity)
+		&& !ecrs.context.hasComponent!(doir.core.components.types.SectionPointer)(*evaluation.store, value.entity);
+}
+
+private doir.core.host.HookResult reportExternComptimeAccess(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site) {
+	cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "I-Extern: cannot read or write external global data at comptime", "convert the external pointer with `std.comptime_to_runtime` and access it at runtime");
+	return doir.core.host.HookResult.failed;
 }
 
 /// Package-internal `HostServices` hook `pointersOffsetHook`.
@@ -315,6 +328,8 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersOffsetHook(void* 
 	auto evaluation = &evaluationOf(host);
 	const given = argumentsOf(arguments, count);
 	if (given.length != 2 || given[1].kind != doir.core.components.semantics.ComptimeKind.integer) return doir.core.host.HookResult.pending;
+	if (isExternStaticPointer(*evaluation, given[0]))
+		return answer(result, doir.core.components.semantics.Comptime([given[0].entity], given[0].bits + given[1].bits, doir.core.components.semantics.ComptimeKind.staticPointer));
 	ubyte* address = null;
 	if (!resolveAddress(*evaluation, given[0], address)) return doir.core.host.HookResult.pending;
 	immutable delta = cast(ptrdiff_t) given[1].bits;
@@ -327,6 +342,15 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersElementPointerHoo
 	auto evaluation = &evaluationOf(host);
 	const given = argumentsOf(arguments, count);
 	if (given.length != 2 || given[1].kind != doir.core.components.semantics.ComptimeKind.integer) return doir.core.host.HookResult.pending;
+	if (isExternStaticPointer(*evaluation, given[0])) {
+		immutable ptrType = destinationType(*evaluation, call);
+		const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, ptrType);
+		if (pointer is null) return doir.core.host.HookResult.pending;
+		immutable elemLayout = doir.core.types.layoutOf(*evaluation, pointer.pointee);
+		if (elemLayout.isNull) return doir.core.host.HookResult.failed;
+		immutable strideBytes = cast(ulong) (doir.core.types.stride(elemLayout.get) / 8);
+		return answer(result, doir.core.components.semantics.Comptime([given[0].entity], given[0].bits + given[1].bits * strideBytes, doir.core.components.semantics.ComptimeKind.staticPointer));
+	}
 	ubyte* address = null;
 	if (!resolveAddress(*evaluation, given[0], address)) return doir.core.host.HookResult.pending;
 	ecrs.registry.EntityId ptrType = given[0].entity;
@@ -345,6 +369,8 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersDifferenceHook(vo
 	auto evaluation = &evaluationOf(host);
 	const given = argumentsOf(arguments, count);
 	if (given.length != 2) return doir.core.host.HookResult.pending;
+	if (isExternStaticPointer(*evaluation, given[0]) || isExternStaticPointer(*evaluation, given[1]))
+		return reportExternComptimeAccess(*evaluation, site);
 	ubyte* left = null;
 	ubyte* right = null;
 	if (!resolveAddress(*evaluation, given[0], left) || !resolveAddress(*evaluation, given[1], right))
@@ -362,6 +388,7 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersLoadHook(void* ho
 	auto evaluation = &evaluationOf(host);
 	const given = argumentsOf(arguments, count);
 	if (given.length != 1) return doir.core.host.HookResult.pending;
+	if (isExternStaticPointer(*evaluation, given[0])) return reportExternComptimeAccess(*evaluation, site);
 	ubyte* address = null;
 	if (!resolveAddress(*evaluation, given[0], address)) return doir.core.host.HookResult.pending;
 	immutable destType = destinationType(*evaluation, call);
@@ -391,6 +418,7 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersStoreHook(void* h
 	auto evaluation = &evaluationOf(host);
 	const given = argumentsOf(arguments, count);
 	if (given.length != 2) return doir.core.host.HookResult.pending;
+	if (isExternStaticPointer(*evaluation, given[0])) return reportExternComptimeAccess(*evaluation, site);
 	ubyte* address = null;
 	if (!resolveAddress(*evaluation, given[0], address)) return doir.core.host.HookResult.pending;
 	auto memory = &memoryOf(*evaluation);
@@ -432,6 +460,7 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersLoadFieldHook(voi
 	auto evaluation = &evaluationOf(host);
 	const given = argumentsOf(arguments, count);
 	if (given.length != 2 || given[1].kind != doir.core.components.semantics.ComptimeKind.entity) return doir.core.host.HookResult.pending;
+	if (isExternStaticPointer(*evaluation, given[0])) return reportExternComptimeAccess(*evaluation, site);
 	ubyte* base = null;
 	if (!resolveAddress(*evaluation, given[0], base)) return doir.core.host.HookResult.pending;
 	ulong bitOffset;
@@ -459,6 +488,7 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersStoreFieldHook(vo
 	auto evaluation = &evaluationOf(host);
 	const given = argumentsOf(arguments, count);
 	if (given.length != 3 || given[1].kind != doir.core.components.semantics.ComptimeKind.entity) return doir.core.host.HookResult.pending;
+	if (isExternStaticPointer(*evaluation, given[0])) return reportExternComptimeAccess(*evaluation, site);
 	ubyte* base = null;
 	if (!resolveAddress(*evaluation, given[0], base)) return doir.core.host.HookResult.pending;
 	ulong bitOffset;

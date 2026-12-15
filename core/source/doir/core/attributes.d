@@ -592,7 +592,7 @@ private bool hasCoreAstAttribute(ref doir.core.evaluation.Evaluation evaluation,
 			|| ecrs.context.hasComponent!(doir.core.components.ast.Flags)(*store, target)
 			|| ecrs.context.hasComponent!(doir.core.components.effects.FrozenFlags)(*store, target);
 	if (coreId == Core.name) return ecrs.context.hasComponent!(doir.core.components.ast.Name)(*store, target);
-	if (coreId == Core.symbolName) return ecrs.context.hasComponent!(doir.core.components.types.SymbolName)(*store, target);
+	if (coreId == Core.symbolName) return ecrs.context.hasComponent!(doir.core.components.types.SymbolName)(*store, staticMetadataTarget(*store, target));
 	if (coreId == Core.parent) return ecrs.context.hasComponent!(doir.core.components.ast.Parent)(*store, target);
 	if (coreId == Core.block) return doir.core.evaluation.hasBody(*store, target);
 	if (coreId == Core.typeOf)
@@ -634,7 +634,7 @@ private bool hasCoreLoweringAttribute(ref const ecrs.context.Context store, ecrs
 	if (coreId == Core.codeSpan)
 		return doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.CodeSpan)(store, target, activeTarget) !is null;
 	if (coreId == Core.blockPasses) return ecrs.context.hasComponent!(doir.core.components.types.BlockPasses)(store, target);
-	if (coreId == Core.linkerMetadata) return ecrs.context.hasComponent!(doir.core.components.types.LinkerMetadata)(store, target);
+	if (coreId == Core.linkerMetadata) return ecrs.context.hasComponent!(doir.core.components.types.LinkerMetadata)(store, staticMetadataTarget(store, target));
 	if (coreId == Core.exceptionPersonality) return ecrs.context.hasComponent!(doir.core.components.types.ExceptionPersonality)(store, target);
 	return false;
 }
@@ -724,6 +724,15 @@ private const(doir.core.components.semantics.Comptime)[] aggregateFieldsOf(ref c
 	return null;
 }
 
+private ecrs.registry.EntityId staticMetadataTarget(ref const ecrs.context.Context store, ecrs.registry.EntityId target) {
+	if (const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(store, target))
+		if (folded.kind == doir.core.components.semantics.ComptimeKind.staticPointer
+			&& folded.bits == 0
+			&& ecrs.context.hasComponent!(doir.core.components.types.StaticSlot)(store, folded.entity))
+			return folded.entity;
+	return target;
+}
+
 private bool writeCoreAttribute(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target, ulong coreId, doir.core.components.semantics.Comptime value) {
 	auto store = evaluation.store;
 	alias Core = doir.core.components.types.CoreAttributeId;
@@ -733,7 +742,7 @@ private bool writeCoreAttribute(ref doir.core.evaluation.Evaluation evaluation, 
 		if (value.kind == doir.core.components.semantics.ComptimeKind.bytes) textId = doir.core.strings.StringId(cast(uint) value.bits);
 		else if (fields.length >= 1 && fields[0].kind == doir.core.components.semantics.ComptimeKind.bytes) textId = doir.core.strings.StringId(cast(uint) fields[0].bits);
 		else return reportCoreWriteError(evaluation, site, "symbol_name");
-		return writeOwnedComponent(evaluation, target, doir.core.components.types.SymbolName(textId));
+		return writeOwnedComponent(evaluation, staticMetadataTarget(*store, target), doir.core.components.types.SymbolName(textId));
 	}
 	if (coreId == Core.blockPasses) {
 		doir.core.strings.StringId textId = doir.core.strings.unnamed;
@@ -756,7 +765,7 @@ private bool writeCoreAttribute(ref doir.core.evaluation.Evaluation evaluation, 
 		metadata.sectionGroup = fields[2].kind == doir.core.components.semantics.ComptimeKind.bytes ? doir.core.strings.StringId(cast(uint) fields[2].bits) : doir.core.strings.unnamed;
 		metadata.symbolVersion = fields[3].kind == doir.core.components.semantics.ComptimeKind.bytes ? doir.core.strings.StringId(cast(uint) fields[3].bits) : doir.core.strings.unnamed;
 		metadata.initializationPriority = cast(int) fields[4].bits;
-		return writeOwnedComponent(evaluation, target, metadata);
+		return writeOwnedComponent(evaluation, staticMetadataTarget(*store, target), metadata);
 	}
 	return reportCoreWriteError(evaluation, site, "linker_metadata");
 }
@@ -913,7 +922,7 @@ private doir.core.host.HookResult projectCoreAstField(ref doir.core.evaluation.E
 		return doir.core.host.HookResult.done;
 	}
 	if (coreId == Core.symbolName && fieldName == "text") {
-		const sym = ecrs.context.findComponent!(doir.core.components.types.SymbolName)(*store, target);
+		const sym = ecrs.context.findComponent!(doir.core.components.types.SymbolName)(*store, staticMetadataTarget(*store, target));
 		if (sym is null) return doir.core.host.HookResult.pending;
 		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], sym.value.value, doir.core.components.semantics.ComptimeKind.bytes);
 		return doir.core.host.HookResult.done;
@@ -1243,7 +1252,7 @@ private doir.core.host.HookResult projectCoreMetadataField(ref doir.core.evaluat
 		return projectStringIdField(evaluation, passes.passNames, outValue);
 	}
 	if (coreId == Core.linkerMetadata) {
-		const meta = ecrs.context.findComponent!(doir.core.components.types.LinkerMetadata)(*store, target);
+		const meta = ecrs.context.findComponent!(doir.core.components.types.LinkerMetadata)(*store, staticMetadataTarget(*store, target));
 		if (meta is null) return doir.core.host.HookResult.pending;
 		if (fieldName == "binding") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) meta.binding, doir.core.components.semantics.ComptimeKind.integer);
 		else if (fieldName == "visibility") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) meta.visibility, doir.core.components.semantics.ComptimeKind.integer);

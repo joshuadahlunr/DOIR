@@ -1635,6 +1635,10 @@ private Lowered lowerTargetCall(ref State state, ecrs.registry.EntityId line, ec
 		return emitFlatPrimitive(state, line, callee, path, given);
 	if (evaluation.externalHook !is null && evaluation.externalHook(evaluation.externalContext, callee))
 		return emitFlatCall(state, line, callee, given);
+	// Valueless user function prototypes lower as direct calls to external linker symbols (`I-Extern`).
+	if (path.length == 0 && (doir.core.folding.calleeFlags(*evaluation, line) & doir.core.components.ast.Flags.AlwaysComptime) == 0
+		&& doir.core.types.isExternFunctionPrototype(*store, callee))
+		return emitDirectUserCall(state, line, callee, given, yield);
 	doir.core.evaluation.pending(*evaluation, line, path.length != 0
 		? "the host target gives this callee no body to lower it with yet"
 		: "core lowering cannot lower a call to an external prototype without a body");

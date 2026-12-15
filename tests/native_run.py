@@ -477,6 +477,79 @@ def check_builtin_registry_and_overlay():
 	return []
 
 
+def check_extern_globals():
+	"""Verifies valueless `I-Extern` globals/TLS/functions, exported statics, `.o`/`.so` mixed-C linking, and negative diagnostics."""
+	with tempfile.TemporaryDirectory() as directory:
+		out_dir = pathlib.Path(directory)
+		script = NATIVE_DIR / f".extern_build_{os.getpid()}.doir"
+		try:
+			script.write_text(
+				"// backends: backends.linux_elf.doir\n"
+				'src : compiler.byte_pointer = "extern_globals_lib.doir"\n'
+				'o_out : compiler.byte_pointer = "extern_globals_lib.o"\n'
+				'so_out : compiler.byte_pointer = "libextern_globals.so"\n'
+				"_ : compiler.pointer_sized = compiler.build.object_file(src, targets.linux, o_out)\n"
+				"_ : compiler.pointer_sized = compiler.build.native_library(src, targets.linux, so_out)\n",
+				encoding="utf-8",
+			)
+			built = build_program(script, directory)
+		finally:
+			if script.exists():
+				script.unlink()
+		if built.returncode != 0:
+			return [f"extern_globals: .o/.so build failed (exit {built.returncode}): {built.stderr.strip()}"]
+		obj_path = out_dir / "extern_globals_lib.o"
+		so_path = out_dir / "libextern_globals.so"
+		if not obj_path.exists() or not so_path.exists():
+			return ["extern_globals: missing `.o` or `.so` artifact"]
+		readelf = shutil.which("readelf")
+		if readelf is not None:
+			re_o = subprocess.run([readelf, "-s", "-r", str(obj_path)], capture_output=True, text=True, timeout=30)
+			if re_o.returncode != 0 or re_o.stderr.strip():
+				return [f"extern_globals.o: readelf failed: {re_o.stderr.strip()}"]
+			for token in ("R_X86_64_REX_GOTP", "R_X86_64_GOTTPOFF", "R_X86_64_PLT32", "doir_global", "doir_tls", "doir_weak", "c_global", "c_tls"):
+				if token not in re_o.stdout:
+					return [f"extern_globals.o: readelf missing `{token}`"]
+			re_so = subprocess.run([readelf, "-Ws", "-r", "-l", str(so_path)], capture_output=True, text=True, timeout=30)
+			if re_so.returncode != 0 or re_so.stderr.strip():
+				return [f"libextern_globals.so: readelf failed: {re_so.stderr.strip()}"]
+		cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+		if can_execute_linux_x64() and cc is not None:
+			host_c = NATIVE_DIR / "extern_globals_host.c"
+			bin_o = out_dir / "test_o"
+			comp_o = subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", str(host_c), str(obj_path), "-o", str(bin_o), "-lpthread"], capture_output=True, text=True, timeout=30)
+			if comp_o.returncode != 0:
+				return [f"extern_globals .o link failed:\n{comp_o.stderr.strip()}"]
+			run_o = subprocess.run([str(bin_o)], capture_output=True, text=True, timeout=30)
+			if run_o.returncode != 0 or run_o.stdout != "extern_globals ok\n":
+				return [f"extern_globals .o run failed (exit {run_o.returncode}): {run_o.stdout!r}"]
+			bin_so = out_dir / "test_so"
+			comp_so = subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--export-dynamic", str(host_c), str(so_path), f"-Wl,-rpath,{directory}", "-o", str(bin_so), "-lpthread"], capture_output=True, text=True, timeout=30)
+			if comp_so.returncode != 0:
+				return [f"extern_globals .so link failed:\n{comp_so.stderr.strip()}"]
+			run_so = subprocess.run([str(bin_so)], capture_output=True, text=True, timeout=30)
+			if run_so.returncode != 0 or run_so.stdout != "extern_globals ok\n":
+				return [f"extern_globals .so run failed (exit {run_so.returncode}): {run_so.stdout!r}"]
+		negatives = (
+			("valueless_non_ptr", "// backends: backends.linux_elf.doir\nbad : std.numbers.i32\n", "I-Extern:"),
+			("valueless_in_fn", "// backends: backends.linux_elf.doir\ni32_ptr : type = std.types.pointer(std.numbers.i32)\nf : () -> void = {\n\tlocal_bad : i32_ptr\n\t_ : _ = std.return(std.nothing)\n}\n_ : void = f()\n", "I-Extern:"),
+			("comptime_extern", "// backends: backends.linux_elf.doir\ni32_ptr : type = std.types.pointer(std.numbers.i32)\nc_ext : i32_ptr\nread_t : type = (p: i32_ptr) -> std.numbers.i32\n_ : type = std.types.always_comptime(read_t)\nread : read_t = {\n\tv : std.numbers.i32 = std.pointers.load(p)\n\t_ : _ = std.return(v)\n}\nval : std.numbers.i32 = read(c_ext)\n", "I-Extern:"),
+			("unbound_exec", "// backends: backends.linux_elf.doir\ni32_ptr : type = std.types.pointer(std.numbers.i32)\nc_ext : i32_ptr\np : i32_ptr = std.comptime_to_runtime(c_ext)\n_ : std.numbers.i32 = std.pointers.load(p)\n", "I-Extern:"),
+		)
+		for tag, src_text, rule in negatives:
+			neg_path = NATIVE_DIR / f".neg_{tag}_{os.getpid()}.doir"
+			try:
+				neg_path.write_text(src_text, encoding="utf-8")
+				ran = build_program(neg_path, directory)
+			finally:
+				if neg_path.exists():
+					neg_path.unlink()
+			out_text = ran.stdout + ran.stderr
+			if ran.returncode == 0 or rule not in out_text:
+				return [f"extern_globals negative `{tag}` expected `{rule}` failure, got rc={ran.returncode}:\n{out_text.strip()}"]
+	return []
+
+
 def check_debug_print():
 	"""Verifies `doir --debug-print` prints ECRS-annotated source IR and lowered flat-ANF IR without writing artifacts."""
 	with tempfile.TemporaryDirectory() as directory:
@@ -513,6 +586,8 @@ def main():
 		("atomics.doir", lambda: check_linux_elf("atomics.doir", "atomics ok\n", 0, ("write", "exit"), required_opcodes=("cmpxchg16b", "mfence"), required_cpu_flags=("cx16",))),
 		("tls.doir", lambda: check_linux_elf("tls.doir", "tls ok\n", 0, ("write", "exit", "pthread_create", "pthread_join"), expect_tls=True)),
 		("align.doir", lambda: check_linux_elf("align.doir", "align ok\n", 0, ("write", "exit"), expect_tls=True)),
+		("extern_libc_stdout.doir", lambda: check_linux_elf("extern_libc_stdout.doir", "stdout ok\n", 0, ("stdout", "fwrite", "fflush", "exit"))),
+		("extern_globals_lib.doir", check_extern_globals),
 		("fp_tail.doir", lambda: check_linux_elf("fp_tail.doir", "fp_tail ok\n", 0, ("write", "exit"))),
 		("sysv_abi.doir", check_sysv_abi),
 		("multipath_lib.doir", lambda: check_linux_elf("multipath_lib.doir", "multipath ok\n", 0, ("write", "exit", "dlopen", "dlsym"))),

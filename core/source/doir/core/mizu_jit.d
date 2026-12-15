@@ -34,6 +34,7 @@ static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
 static import fp.dynarray;
+static import fp.io.library;
 static import fp.lifecycle;
 static import fp.pointer;
 static import fp.string;
@@ -221,6 +222,7 @@ struct MizuRuntime {
 	fp.dynarray.DynamicArray!(ExternalCallSpec*) externalCalls; /// Owned heap descriptors for embedder-registered external C calls (stable addresses for `ffi_cif`).
 	fp.dynarray.DynamicArray!MemSpec memSpecs; /// Checked comptime memory descriptors referenced by `doirComptimeMem`.
 	fp.dynarray.DynamicArray!StaticBacking staticBackings; /// Runtime-mode backing buffers for `std.static` slots.
+	fp.dynarray.DynamicArray!(fp.io.library.Library*) loadedLibraries; /// Shared library handles opened for runtime `load_from_library` data imports.
 	doir.core.jit.JitHost* jitHost = null; /// Stable parent `JitHost` handle for resolving registered external functions.
 	LazyCompileCallback compileCallback = null; /// Invoked on first call to a null slot.
 	void* compileContext = null; /// Opaque pointer forwarded to `compileCallback`.
@@ -280,6 +282,9 @@ void free(ref MizuRuntime runtime) @trusted {
 	foreach (ref backing; fp.dynarray.slice(runtime.staticBackings))
 		if (backing.data !is null) doir.core.std.memory.runtimeFree(backing.data);
 	fp.dynarray.free(runtime.staticBackings);
+	foreach (handle; fp.dynarray.slice(runtime.loadedLibraries))
+		if (handle !is null) cast(void) fp.io.library.close(handle);
+	fp.dynarray.free(runtime.loadedLibraries);
 	runtime = MizuRuntime.init;
 }
 
@@ -1667,6 +1672,37 @@ private bool emitLoadVectorConst(ref Emitter emitter, mizu.opcode.Register targe
 		&& emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.insertLane, target, scratchA, scratchB));
 }
 
+private ulong resolveImportedDataAddress(ref Emitter emitter, ecrs.registry.EntityId targetEntity, ulong byteOffset) @trusted {
+	if (emitter.runtime.comptimeMode || emitter.evaluation.strings is null) return 0;
+	auto store = emitter.evaluation.store;
+	const imported = ecrs.context.findComponent!(doir.core.components.types.ImportedFrom)(*store, targetEntity);
+	if (imported is null) return 0;
+	const library = ecrs.context.findComponent!(doir.core.components.types.Library)(*store, imported.library);
+	if (library is null) return 0;
+	const(char)[] symName = null;
+	if (const renamed = ecrs.context.findComponent!(doir.core.components.types.SymbolName)(*store, targetEntity))
+		symName = doir.core.strings.text(*emitter.evaluation.strings, renamed.value);
+	else if (const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, targetEntity))
+		symName = doir.core.strings.text(*emitter.evaluation.strings, named.value);
+	if (symName.length == 0) return 0;
+	auto cSym = fp.string.clone(symName);
+	if (cSym.isNull) return 0;
+	scope(exit) fp.string.free(cSym.get);
+	if (!fp.string.append(cSym.get, '\0')) return 0;
+	foreach (pathId; fp.dynarray.slice(library.paths)) {
+		const pathText = doir.core.strings.text(*emitter.evaluation.strings, pathId);
+		auto handle = fp.io.library.loadShared(pathText);
+		if (handle is null) continue;
+		void* found = fp.io.library.lookup(fp.string.slice(cSym.get).ptr, handle);
+		if (found !is null) {
+			cast(void) fp.dynarray.pushBack(emitter.runtime.loadedLibraries, handle);
+			return cast(ulong) cast(size_t) (cast(ubyte*) found + cast(size_t) byteOffset);
+		}
+		cast(void) fp.io.library.close(handle);
+	}
+	return 0;
+}
+
 private ulong resolveStaticAddress(ref Emitter emitter, ecrs.registry.EntityId slotEntity, ulong byteOffset) @trusted {
 	const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*emitter.evaluation.store, slotEntity);
 	if (slot is null) {
@@ -1674,6 +1710,8 @@ private ulong resolveStaticAddress(ref Emitter emitter, ecrs.registry.EntityId s
 			immutable fnSlot = doir.core.jit.resolveFunctionSlot(emitter.runtime.jitHost, slotEntity);
 			if (fnSlot != fp.pointer.notFound) return cast(ulong) (fnSlot + 1);
 		}
+		if (slotEntity != ecrs.registry.invalidEntity)
+			return resolveImportedDataAddress(emitter, slotEntity, byteOffset);
 		return 0;
 	}
 	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
@@ -3250,10 +3288,14 @@ version(unittest) {
 		~ "\t\tentity_of_t : type = (T: deduced type, v: T) -> entity\n\t\t_ : type = compiler.always_comptime(entity_of_t)\n\t\tentity_of : entity_of_t\n"
 		~ "\t\tfrom_entity_t : type = (e: entity) -> _\n\t\t_ : type = compiler.always_comptime(from_entity_t)\n\t\tfrom_entity : from_entity_t\n"
 		~ "\t\ttypes : namespace = {\n\t\t\tfunction_pointer_t : type = (T: entity) -> entity\n\t\t\t_ : type = compiler.always_comptime(function_pointer_t)\n\t\t\tfunction_pointer : function_pointer_t\n"
-		~ "\t\t\tset_alignment_bits_t : type = (T: entity, bits: pointer_sized) -> entity\n\t\t\t_ : type = compiler.always_comptime(set_alignment_bits_t)\n\t\t\tset_alignment_bits : set_alignment_bits_t\n\t\t}\n\t}\n"
+		~ "\t\t\tset_alignment_bits_t : type = (T: entity, bits: pointer_sized) -> entity\n\t\t\t_ : type = compiler.always_comptime(set_alignment_bits_t)\n\t\t\tset_alignment_bits : set_alignment_bits_t\n\t\t}\n"
+		~ "\t\tfunctions : namespace = {\n\t\t\tload_from_library_t : type = (lib: entity, sym: entity) -> entity\n\t\t\t_ : type = compiler.always_comptime(load_from_library_t)\n\t\t\tload_from_library : load_from_library_t\n\t\t}\n\t}\n"
 		~ "\ttypes : namespace = {\n\t\tfunction_pointer_t : type = (T: type) -> type\n\t\t_ : type = compiler.always_comptime(function_pointer_t)\n\t\tfunction_pointer : function_pointer_t = {\n\t\t\tte : meta.entity = meta.entity_of(T)\n\t\t\te : meta.entity = meta.types.function_pointer(te)\n\t\t\tr : type = meta.from_entity(e)\n\t\t\t_ : _ = std.return(r)\n\t\t}\n"
 		~ "\t\tset_alignment_bits_t : type = (T: type, bits: pointer_sized) -> type\n\t\t_ : type = compiler.always_comptime(set_alignment_bits_t)\n\t\tset_alignment_bits : set_alignment_bits_t = {\n\t\t\tte : meta.entity = meta.entity_of(T)\n\t\t\te : meta.entity = meta.types.set_alignment_bits(te, bits)\n\t\t\tr : type = meta.from_entity(e)\n\t\t\t_ : _ = std.return(r)\n\t\t}\n\t}\n"
+		~ "\tlibrary : type = {}\n\t_ : type = compiler.always_comptime(library)\n"
+		~ "\tload_library_t : type = (paths: pack) -> library\n\t_ : type = compiler.always_comptime(load_library_t)\n\tload_library : load_library_t\n"
 		~ "\tfunctions : namespace = {\n"
+		~ "\t\tload_from_library_t : type = (T: deduced type, lib: library, sym: T) -> T\n\t\t_ : type = compiler.always_comptime(load_from_library_t)\n\t\tload_from_library : load_from_library_t = {\n\t\t\tle : meta.entity = meta.entity_of(lib)\n\t\t\tse : meta.entity = meta.entity_of(sym)\n\t\t\toe : meta.entity = meta.functions.load_from_library(le, se)\n\t\t\tr : T = meta.from_entity(oe)\n\t\t\t_ : _ = std.return(r)\n\t\t}\n"
 		~ "\t\taddress_t : type = (T: deduced type, f: T) -> _\n\t\t_ : type = compiler.always_comptime(address_t)\n\t\taddress : address_t\n"
 		~ "\t\tbind_arguments_t : type = (T: deduced type, f: T, args: pack) -> _\n\t\t_ : type = compiler.always_comptime(bind_arguments_t)\n\t\tbind_arguments : bind_arguments_t\n"
 		~ "\t}\n"
@@ -3745,4 +3787,30 @@ version(unittest) {
 	immutable ulong[1] arguments = [77];
 	assert(doir.core.jit.call(jit, "probe_align", arguments[], result), "executes probe_align on baked-in Mizu JIT");
 	assert(result == 77, "all stack (64B, 256B) and static (128B) pointers are aligned and load/store preserves 77");
+}
+
+version (linux)
+@system unittest { // Extern global data bound with load_from_library resolves from libc at runtime in baked-in Mizu JIT
+	Fixture fixture;
+	openFixture(fixture,
+		"void_ptr : type = compiler.pointer(std.u8)\n"
+		~ "file_slot : type = compiler.pointer(void_ptr)\n"
+		~ "libc_path : std.c_string = \"libc.so.6\"\n"
+		~ "libc : std.library = std.load_library(libc_path)\n"
+		~ "stdout : file_slot\n"
+		~ "_ : file_slot = std.functions.load_from_library(libc, stdout)\n"
+		~ "probe_stdout : () -> std.u64 = {\n"
+		~ "\tslot : file_slot = std.comptime_to_runtime(stdout)\n"
+		~ "\tfp_val : void_ptr = std.pointers.load(slot)\n"
+		~ "\tbits : std.u64 = std.reinterpret_bits(fp_val)\n"
+		~ "\t_ : _ = std.return(bits)\n"
+		~ "}\n");
+	scope(exit) closeFixture(fixture);
+	assert(fp.dynarray.size(fixture.evaluation.diagnostics) == 0, "probe_stdout evaluates with zero diagnostics");
+	auto jit = doir.core.jit.create(fixture.evaluation);
+	scope(exit) doir.core.jit.free(jit);
+	ulong result;
+	result = 0;
+	assert(doir.core.jit.call(jit, "probe_stdout", null, result), "executes probe_stdout on baked-in Mizu JIT");
+	assert(result != 0, "resolved libc stdout FILE* is non-null");
 }

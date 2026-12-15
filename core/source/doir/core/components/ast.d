@@ -203,6 +203,7 @@ struct Flags {
 		Pure = 1UL << 17, /// Function has no side effects.
 		Integer = 1UL << 18, /// Machine integer base type (`S-Numeric`).
 		Vector = 1UL << 19, /// Fixed-width SIMD vector type (`SIMD-Vector`).
+		ThreadLocal = 1UL << 20, /// External thread-local global symbol (`MEM-TLS`, `I-Extern`).
 	}
 
 	ulong flags = None; /// The set, one bit per flag.

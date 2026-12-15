@@ -73,6 +73,7 @@ static immutable string[] hookNames = [
 	"meta.functions.load_from_library",
 	"meta.functions.create_overload_set",
 	"meta.functions.add_overload",
+	"meta.static.thread_local",
 	"meta.targets.compile_for",
 	"meta.source_location.start_line",
 	"meta.source_location.start_column",

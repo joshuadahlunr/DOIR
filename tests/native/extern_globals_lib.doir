@@ -1,0 +1,109 @@
+// Mixed-C external globals, TLS, weak statics, and extern function address fixture (`I-Extern`, `MEM-Static`, `MEM-TLS`).
+
+i32 : alias = std.numbers.i32
+i32_ptr : type = std.types.pointer(i32)
+i32_ro_ptr : type = std.pointers.read_only(i32_ptr)
+
+seed_i32_t : type = (slot: i32_ptr, value: i32) -> i32
+_ : type = std.types.always_comptime(seed_i32_t)
+seed_i32 : seed_i32_t = {
+	out : i32 = std.pointers.store(slot, value)
+	_ : _ = std.return(out)
+}
+
+// Exported DOIR static and thread-local globals visible to C linkers.
+export doir_global : i32_ptr = std.static.allocate(i32)
+c42 : i32 = 42
+_ : i32 = seed_i32(doir_global, c42)
+
+export doir_zero : i32_ptr = std.static.allocate(i32)
+
+c77 : i32 = 77
+export doir_ro : i32_ro_ptr = std.static.allocate_read_only(c77)
+
+export doir_tls : i32_ptr = std.static.allocate_thread_local(i32)
+c11 : i32 = 11
+_ : i32 = seed_i32(doir_tls, c11)
+
+export doir_weak : i32_ptr = std.static.allocate(i32)
+c5 : i32 = 5
+_ : i32 = seed_i32(doir_weak, c5)
+_ : i32_ptr = std.functions.set_weak(doir_weak)
+
+// Valueless external C globals (`I-Extern`) and thread-local flag (`std.static.thread_local`).
+c_global : i32_ptr
+c_arr : i32_ptr
+elem_i32_t : type = (base: i32_ptr, idx: std.pointer_sized) -> i32_ptr
+_ : type = std.types.always_comptime(elem_i32_t)
+elem_i32 : elem_i32_t = {
+	out : i32_ptr = std.pointers.element_pointer(base, idx)
+	_ : _ = std.return(out)
+}
+c2 : std.pointer_sized = 2
+c_arr_2 : i32_ptr = elem_i32(c_arr, c2)
+
+c_tls : i32_ptr
+_ : i32_ptr = std.static.thread_local(c_tls)
+
+// Valueless external C function prototype (`I-Extern`).
+c_add_t : type = (a: i32, b: i32) -> i32
+_ : type = std.types.never_comptime(c_add_t)
+c_add : c_add_t
+c_add_fp : type = std.types.function_pointer(c_add_t)
+
+// Reads and updates C/DOIR globals and TLS slots, calling `c_add` both directly and indirectly.
+export doir_roundtrip_t : type = (delta: i32) -> i32
+_ : type = std.types.never_comptime(doir_roundtrip_t)
+export doir_roundtrip : doir_roundtrip_t = {
+	p_cg : i32_ptr = std.comptime_to_runtime(c_global)
+	p_ca2 : i32_ptr = std.comptime_to_runtime(c_arr_2)
+	p_ct : i32_ptr = std.comptime_to_runtime(c_tls)
+	p_dg : i32_ptr = std.comptime_to_runtime(doir_global)
+	p_dz : i32_ptr = std.comptime_to_runtime(doir_zero)
+	p_dro : i32_ro_ptr = std.comptime_to_runtime(doir_ro)
+	p_dt : i32_ptr = std.comptime_to_runtime(doir_tls)
+	p_dw : i32_ptr = std.comptime_to_runtime(doir_weak)
+
+	v_cg : i32 = std.pointers.load(p_cg)
+	v_ca2 : i32 = std.pointers.load(p_ca2)
+	v_ct : i32 = std.pointers.load(p_ct)
+	v_dg : i32 = std.pointers.load(p_dg)
+	v_dz : i32 = std.pointers.load(p_dz)
+	v_dro : i32 = std.pointers.load(p_dro)
+	v_dt : i32 = std.pointers.load(p_dt)
+	v_dw : i32 = std.pointers.load(p_dw)
+
+	n_cg : i32 = std.integer.add(v_cg, delta)
+	n_ct : i32 = std.integer.add(v_ct, delta)
+	n_dg : i32 = std.integer.add(v_dg, delta)
+	n_dz : i32 = std.integer.add(v_dz, delta)
+	n_dt : i32 = std.integer.add(v_dt, delta)
+	_ : i32 = std.pointers.store(p_cg, n_cg)
+	_ : i32 = std.pointers.store(p_ct, n_ct)
+	_ : i32 = std.pointers.store(p_dg, n_dg)
+	_ : i32 = std.pointers.store(p_dz, n_dz)
+	_ : i32 = std.pointers.store(p_dt, n_dt)
+
+	fn_ct : c_add_fp = std.functions.address(c_add)
+	fn_rt : c_add_fp = std.comptime_to_runtime(fn_ct)
+	s0 : i32 = c_add(v_cg, v_ca2)
+	s1 : i32 = fn_rt(v_ct, v_dg)
+	s2 : i32 = std.integer.add(s0, s1)
+	s3 : i32 = std.integer.add(v_dz, v_dro)
+	s4 : i32 = std.integer.add(v_dt, v_dw)
+	s5 : i32 = std.integer.add(s2, s3)
+	out : i32 = std.integer.add(s5, s4)
+	_ : _ = std.return(out)
+}
+
+// Returns `doir_tls + c_tls` for the calling thread.
+export doir_get_tls_t : type = () -> i32
+_ : type = std.types.never_comptime(doir_get_tls_t)
+export doir_get_tls : doir_get_tls_t = {
+	p_dt : i32_ptr = std.comptime_to_runtime(doir_tls)
+	p_ct : i32_ptr = std.comptime_to_runtime(c_tls)
+	v_dt : i32 = std.pointers.load(p_dt)
+	v_ct : i32 = std.pointers.load(p_ct)
+	out : i32 = std.integer.add(v_dt, v_ct)
+	_ : _ = std.return(out)
+}

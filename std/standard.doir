@@ -1093,6 +1093,17 @@ std : namespace = {
 			export add_overload : add_overload_t
 		}
 
+		// Entity-level modifiers for external static data symbols (`I-Extern`, `MEM-TLS`, `FP-Load`).
+		static : namespace = {
+			// Marks a valueless external global data declaration as thread-local (`Flags.ThreadLocal`, `MEM-TLS`, `I-Extern`).
+			thread_local_t : type = (symbol: entity) -> entity
+			_ : type = compiler.always_comptime(thread_local_t)
+			export thread_local : thread_local_t
+
+			// Binds an external static data declaration to a dynamic library (`FP-Load`, `I-Extern`).
+			export load_from_library : alias = functions.load_from_library
+		}
+
 		// Target liveness over entities (rule T-Live).
 		// `std.targets.*` wraps these.
 		targets : namespace = {
@@ -2112,6 +2123,20 @@ std : namespace = {
 
 		// Allocates per-thread storage for `T` aligned to at least `alignment_bytes` bytes (`MEM-TLS`).
 		export allocate_thread_local_aligned : allocate_aligned_t
+
+		// Marks a valueless external global data declaration as thread-local (`MEM-TLS`, `I-Extern`).
+		thread_local_t : type = (T: deduced type, symbol: T) -> T
+		_ : type = types.always_comptime(thread_local_t)
+		_ : type = functions.always_inline(thread_local_t)
+		export thread_local : thread_local_t = {
+			sym_entity : meta.entity = meta.entity_of(symbol)
+			out_entity : meta.entity = meta.static.thread_local(sym_entity)
+			out : T = meta.from_entity(out_entity)
+			_ : _ = std.return(out)
+		}
+
+		// Binds a valueless external global data declaration to a dynamic library (`FP-Load`, `I-Extern`).
+		export load_from_library : alias = functions.load_from_library
 	}
 
 	// Lock-free atomic memory operations parameterized by C11 memory orderings (`MEM-Atomic`).

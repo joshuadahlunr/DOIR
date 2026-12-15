@@ -845,36 +845,38 @@ HookResult loadFromLibrary(ref doir.core.evaluation.Evaluation evaluation, ecrs.
 		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Load: first argument is not a dynamic library", "pass a handle returned by `load_library`");
 		return HookResult.failed;
 	}
-	immutable fnEntity = doir.core.types.demandThrough(evaluation, given[1].entity);
-	if (!isFunctionDeclaration(evaluation, fnEntity)) {
-		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Load: only a function prototype can be loaded from a library", "pass a bodyless function declaration");
+	immutable targetEntity = doir.core.types.demandThrough(evaluation, given[1].entity);
+	immutable bool isFn = isFunctionDeclaration(evaluation, targetEntity);
+	immutable bool isExternData = !isFn && doir.core.types.isExternDataDeclaration(*store, targetEntity);
+	if (!isFn && !isExternData) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Load: only a function prototype or external global data declaration can be loaded from a library", "pass a bodyless function prototype or valueless external pointer declaration");
 		return HookResult.failed;
 	}
-	if (doir.core.evaluation.hasBody(*store, fnEntity)) {
-		immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([fnEntity], "this function defines a body here")];
+	if (isFn && doir.core.evaluation.hasBody(*store, targetEntity)) {
+		immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([targetEntity], "this function defines a body here")];
 		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Load: cannot bind a function that already has a body to a library", "declare a bodyless prototype before calling `load_from_library`", related[]);
 		return HookResult.failed;
 	}
-	if (isFrozenLowerLevel(evaluation, site, fnEntity)) {
-		immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([fnEntity], "declared in a lower frozen level here")];
+	if (isFrozenLowerLevel(evaluation, site, targetEntity)) {
+		immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([targetEntity], "declared in a lower frozen level here")];
 		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-Freeze: cannot bind a lower level's frozen prototype to a library", "bind prototypes in the level that declares them", related[]);
 		return HookResult.failed;
 	}
-	if (const existing = ecrs.context.findComponent!(doir.core.components.types.ImportedFrom)(*store, fnEntity)) {
+	if (const existing = ecrs.context.findComponent!(doir.core.components.types.ImportedFrom)(*store, targetEntity)) {
 		if (existing.library == libEntity) {
-			result = doir.core.components.semantics.Comptime([fnEntity], 0, doir.core.components.semantics.ComptimeKind.entity);
+			result = doir.core.components.semantics.Comptime([targetEntity], 0, doir.core.components.semantics.ComptimeKind.entity);
 			return HookResult.done;
 		}
 		immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([existing.site], "prototype was already bound to another library here")];
 		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "FP-Load: prototype is already bound to a different library", "bind each prototype to at most one dynamic library", related[]);
 		return HookResult.failed;
 	}
-	if (!ecrs.context.setComponent!(doir.core.components.types.ImportedFrom)(*store, fnEntity, doir.core.components.types.ImportedFrom([libEntity, site]))
-		|| !doir.core.evaluation.wrote!(doir.core.components.types.ImportedFrom)(evaluation, fnEntity)) {
+	if (!ecrs.context.setComponent!(doir.core.components.types.ImportedFrom)(*store, targetEntity, doir.core.components.types.ImportedFrom([libEntity, site]))
+		|| !doir.core.evaluation.wrote!(doir.core.components.types.ImportedFrom)(evaluation, targetEntity)) {
 		evaluation.refused = true;
 		return HookResult.failed;
 	}
-	result = doir.core.components.semantics.Comptime([fnEntity], 0, doir.core.components.semantics.ComptimeKind.entity);
+	result = doir.core.components.semantics.Comptime([targetEntity], 0, doir.core.components.semantics.ComptimeKind.entity);
 	return HookResult.done;
 }
 
@@ -1258,6 +1260,7 @@ private bool isFunctionDeclaration(ref doir.core.evaluation.Evaluation evaluatio
 private ecrs.registry.EntityId symbolOwnerOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target) {
 	auto store = evaluation.store;
 	if (isFunctionDeclaration(evaluation, target)) return target;
+	if (doir.core.types.isExternDataDeclaration(*store, target)) return target;
 	if (ecrs.context.hasComponent!(doir.core.components.types.StaticSlot)(*store, target)) return target;
 	if (const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, target))
 		if (folded.kind == doir.core.components.semantics.ComptimeKind.staticPointer
@@ -1408,6 +1411,17 @@ private HookResult conversion(void* host, ecrs.registry.EntityId site, ecrs.regi
 	return HookResult.done;
 }
 
+private extern(C) HookResult staticThreadLocalHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	auto evaluation = &evaluationOf(host);
+	const given = argumentsOf(arguments, count);
+	if (given.length != 1 || given[0].kind != doir.core.components.semantics.ComptimeKind.entity) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "MEM-TLS: `std.static.thread_local` expects a single external global declaration", "pass a valueless external pointer declaration");
+		return HookResult.failed;
+	}
+	if (!doir.core.modifiers.applyThreadLocal(*evaluation, site, given[0].entity)) return HookResult.failed;
+	return answer(result, doir.core.components.semantics.Comptime([doir.core.types.demandThrough(*evaluation, given[0].entity)], 0, doir.core.components.semantics.ComptimeKind.entity));
+}
+
 // wrapper: a table entry, which a host calls through a C function pointer
 private extern(C) HookResult convertHook(Conversion kind)(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
 	return conversion(host, site, call, argumentsOf(arguments, count), kind, result);
@@ -1437,6 +1451,7 @@ static immutable Entry[] entries = [
 	Entry("meta.functions.add_overload", &addOverloadHook),
 	Entry("meta.functions.load_from_library", &loadFromLibraryHook),
 	Entry("meta.functions.set_symbol_name", &setSymbolNameHook),
+	Entry("meta.static.thread_local", &staticThreadLocalHook),
 	Entry("functions.address", &functionAddressHook),
 	Entry("functions.bind_arguments", &bindArgumentsHook!(BindArgumentsMode.direct)),
 	Entry("meta.targets.compile_for", &compileForHook),
@@ -1827,4 +1842,38 @@ Hook findCompilerBuiltin(const(char)[] path) {
 	assert(output.bits == 0x1234_5678_9ABC_DEF0UL, "pointers.load reads stored bits");
 	assert(find(table, "os.heap.free", doir.core.host_names.hostRevision)(&evaluation, siteA, siteA, siteA, &ptrVal, 1, &output) == HookResult.done, "os.heap.free succeeds");
 	assert(find(table, "pointers.load", doir.core.host_names.hostRevision)(&evaluation, siteA, loadSite, siteA, &ptrVal, 1, &output) == HookResult.failed, "pointers.load catches use-after-free");
+
+	// Extern data declarations accept load_from_library, set_symbol_name, and meta.static.thread_local.
+	immutable extRoot = ecrs.context.addEntity(store);
+	cast(void) ecrs.context.setComponent!(doir.core.components.ast.Block)(store, extRoot, doir.core.components.ast.Block.init);
+	immutable ptrType = ecrs.context.addEntity(store);
+	cast(void) ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(store, ptrType, doir.core.components.ast.TypeDefinition(64, 64));
+	cast(void) ecrs.context.setComponent!(doir.core.components.types.PointerInformation)(store, ptrType, doir.core.components.types.PointerInformation([u64Type], 0, doir.core.components.types.PointerKind.pointer));
+	immutable extGlobal = ecrs.context.addEntity(store);
+	cast(void) ecrs.context.setComponent!(doir.core.components.ast.Parent)(store, extGlobal, doir.core.components.ast.Parent([extRoot]));
+	cast(void) ecrs.context.setComponent!(doir.core.components.ast.Flags)(store, extGlobal, doir.core.components.ast.Flags(doir.core.components.ast.Flags.Valueless));
+	cast(void) ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(store, extGlobal, doir.core.components.ast.TypeOf([ptrType]));
+	immutable libcPath = doir.core.strings.intern(strings, "libc.so.6");
+	immutable libEntity = ecrs.context.addEntity(store);
+	doir.core.components.types.Library libComp;
+	assert(fp.dynarray.pushBack(libComp.paths, libcPath), "adds libc path");
+	assert(ecrs.context.setComponent!(doir.core.components.types.Library)(store, libEntity, libComp), "creates library");
+	immutable doir.core.components.semantics.Comptime[2] bindGlobal = [
+		doir.core.components.semantics.Comptime([libEntity], 0, doir.core.components.semantics.ComptimeKind.entity),
+		doir.core.components.semantics.Comptime([extGlobal], 0, doir.core.components.semantics.ComptimeKind.entity),
+	];
+	assert(loadFromLibrary(evaluation, siteA, bindGlobal[], output) == HookResult.done, "load_from_library binds extern global pointer");
+	assert(ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(store, extGlobal), "ImportedFrom recorded on extern global");
+	immutable stdoutSym = doir.core.strings.intern(strings, "stdout");
+	immutable doir.core.components.semantics.Comptime[2] renameGlobal = [
+		doir.core.components.semantics.Comptime([extGlobal], 0, doir.core.components.semantics.ComptimeKind.entity),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], stdoutSym.value, doir.core.components.semantics.ComptimeKind.bytes),
+	];
+	assert(setSymbolName(evaluation, siteA, renameGlobal[], output) == HookResult.done, "set_symbol_name accepts extern global");
+	assert(ecrs.context.getComponent!(doir.core.components.types.SymbolName)(store, extGlobal).value == stdoutSym, "SymbolName stored on extern global");
+	immutable doir.core.components.semantics.Comptime[1] tlsArg = [
+		doir.core.components.semantics.Comptime([extGlobal], 0, doir.core.components.semantics.ComptimeKind.entity),
+	];
+	assert(find(table, "meta.static.thread_local", doir.core.host_names.hostRevision)(&evaluation, siteA, siteA, siteA, tlsArg.ptr, 1, &output) == HookResult.done, "meta.static.thread_local succeeds");
+	assert((doir.core.types.flagsAt(evaluation, extGlobal, doir.core.positions.end) & doir.core.components.ast.Flags.ThreadLocal) != 0, "Flags.ThreadLocal set via HostServices");
 }

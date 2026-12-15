@@ -173,6 +173,71 @@ Shape shapeOf(ref const ecrs.context.Context store, ecrs.registry.EntityId typeE
 	return Shape.base;
 }
 
+/// Reports whether `entity` is a valueless pointer-typed declaration at root or namespace scope (`I-Extern` external global data symbol).
+///
+/// Params:
+///   store = The ECRS entity store.
+///   entity = The declaration entity id.
+///
+/// Returns: True when `entity` declares an external global data pointer outside types, parameters, and executable blocks.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// assert(!isExternDataDeclaration(store, ecrs.context.addEntity(store)));
+/// ---
+bool isExternDataDeclaration(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	if (entity == ecrs.registry.invalidEntity) return false;
+	const rawFlags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(store, entity);
+	if (rawFlags is null || (rawFlags.flags & doir.core.components.ast.Flags.Valueless) == 0) return false;
+	if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(store, entity)
+		|| ecrs.context.hasComponent!(doir.core.components.ast.Call)(store, entity)
+		|| ecrs.context.hasComponent!(doir.core.components.ast.ConstantVal)(store, entity)
+		|| ecrs.context.hasComponent!(doir.core.components.ast.TypeDefinition)(store, entity)
+		|| ecrs.context.hasComponent!(doir.core.components.types.StaticSlot)(store, entity)
+		|| ecrs.context.hasComponent!(doir.core.components.types.SectionPointer)(store, entity))
+		return false;
+	if (const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(store, entity)) {
+		immutable enclosing = parent.parent;
+		immutable parentShape = shapeOf(store, enclosing);
+		if (parentShape == Shape.aggregate || parentShape == Shape.function_) return false;
+		if (ecrs.context.findComponent!(doir.core.components.ast.Parent)(store, enclosing) !is null) {
+			const parentFlags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(store, enclosing);
+			if (parentFlags is null || (parentFlags.flags & doir.core.components.ast.Flags.Namespace) == 0)
+				return false;
+		}
+	}
+	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(store, entity);
+	if (declared is null) return false;
+	immutable resolvedType = through(store, declared.type);
+	if (shapeOf(store, resolvedType) != Shape.pointer) return false;
+	const info = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(store, resolvedType);
+	return info !is null && info.kind == doir.core.components.types.PointerKind.pointer;
+}
+
+/// Reports whether `entity` is a valueless bodyless function prototype (`I-Extern`).
+///
+/// Params:
+///   store = The ECRS entity store.
+///   entity = The declaration entity id.
+///
+/// Returns: True when `entity` has a function type and no body block.
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// assert(!isExternFunctionPrototype(store, ecrs.context.addEntity(store)));
+/// ---
+bool isExternFunctionPrototype(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) {
+	if (entity == ecrs.registry.invalidEntity) return false;
+	if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(store, entity)) return false;
+	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(store, entity);
+	if (declared is null) return false;
+	return shapeOf(store, through(store, declared.type)) == Shape.function_;
+}
+
 /// The flags of `e` a read at `at` sees: those the parser wrote and every modifier applied before `at` (`M-Flag`, `C-Order`); `doir.core.positions.end` sees every one.
 /// It cannot fail.
 ///

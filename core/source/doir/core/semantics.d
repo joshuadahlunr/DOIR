@@ -28,6 +28,7 @@ static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.limits;
+static import doir.core.modifiers;
 static import doir.core.positions;
 static import doir.core.profile;
 static import doir.core.resolution;
@@ -221,6 +222,7 @@ private bool isPlainValue(ref doir.core.evaluation.Evaluation evaluation, ecrs.r
 	immutable valueType = doir.core.types.through(*store, typeComponent.type);
 	if (valueType == ecrs.registry.invalidEntity) return false;
 	if (doir.core.types.shapeOf(*store, valueType) == doir.core.types.Shape.function_) return false;
+	if (doir.core.types.isExternDataDeclaration(*store, entity)) return false;
 	if (valueType == doir.core.resolution.builtinNamed(evaluation, "type")
 		|| valueType == doir.core.resolution.builtinNamed(evaluation, "namespace")
 		|| valueType == doir.core.resolution.builtinNamed(evaluation, "alias")
@@ -544,11 +546,12 @@ private bool decidedByResolution(ref doir.core.evaluation.Evaluation evaluation,
 		if (type == doir.core.resolution.builtinNamed(evaluation, "block") || doir.core.types.shapeOf(*store, type) == doir.core.types.Shape.function_) return true;
 	}
 	if ((flags & doir.core.components.ast.Flags.Valueless) == 0) return false;
-	// A valueless declaration of a function type is a prototype (I-Extern); one in a type definition, a field; one in a function type, a parameter.
+	// Valueless declarations are extern prototypes/globals (`I-Extern`), struct fields, or function parameters.
 	auto type = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, declaration);
 	auto parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, declaration);
 	immutable enclosing = parent is null ? doir.core.types.Shape.none : doir.core.types.shapeOf(*store, parent.parent);
 	return (type !is null && doir.core.types.shapeOf(*store, type.type) == doir.core.types.Shape.function_)
+		|| doir.core.types.isExternDataDeclaration(*store, declaration)
 		|| enclosing == doir.core.types.Shape.aggregate || enclosing == doir.core.types.Shape.function_;
 }
 
@@ -688,7 +691,29 @@ private bool evaluateDeclaration(ref doir.core.evaluation.Evaluation evaluation,
 		case ValueRefStatus.failed: return false;
 		case ValueRefStatus.notReference: break;
 	}
-	if (!decidedByResolution(evaluation, declaration)) doir.core.evaluation.pending(evaluation, declaration, "the core resolves this declaration but does not yet evaluate its value");
+	const rawFlags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*evaluation.store, declaration);
+	immutable bool isValueless = rawFlags !is null && (rawFlags.flags & doir.core.components.ast.Flags.Valueless) != 0;
+	if (isValueless) {
+		if (const valuelessType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, declaration))
+			cast(void) doir.core.types.demandThrough(evaluation, valuelessType.type);
+	}
+	if (doir.core.types.isExternDataDeclaration(*evaluation.store, declaration)) {
+		immutable extPtr = doir.core.components.semantics.Comptime([declaration], 0, doir.core.components.semantics.ComptimeKind.staticPointer);
+		if (!ecrs.context.setComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, declaration, extPtr)
+			|| !doir.core.evaluation.wrote!(doir.core.components.semantics.Comptime)(evaluation, declaration)) {
+			evaluation.refused = true;
+			return false;
+		}
+		return true;
+	}
+	if (!decidedByResolution(evaluation, declaration)) {
+		if (isValueless && evaluation.program != ecrs.registry.invalidEntity
+			&& doir.core.modifiers.rootOf(*evaluation.store, declaration) == evaluation.program) {
+			cast(void) doir.core.evaluation.report(evaluation, declaration, diagnose.Kind.error, "I-Extern: valueless declaration outside a type or function signature must be a function prototype or root/namespace pointer", "give this declaration an initializer, or declare an external pointer at file or namespace scope");
+			return false;
+		}
+		doir.core.evaluation.pending(evaluation, declaration, "the core resolves this declaration but does not yet evaluate its value");
+	}
 	return true;
 }
 

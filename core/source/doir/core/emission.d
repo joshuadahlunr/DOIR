@@ -64,6 +64,7 @@ enum RelocationKind : ulong {
 	pcRelative32 = 2, /// 32-bit signed displacement from the patch site to the target plus signed addend.
 	threadLocalOffset32 = 3, /// 32-bit signed offset from the thread pointer or TLS base (`MEM-TLS`).
 	threadLocalIndirectOffset32 = 4, /// 32-bit PC-relative GOT slot for initial-exec TLS (`R_X86_64_GOTTPOFF`).
+	gotPcRelative32 = 5, /// 32-bit PC-relative GOT slot for external symbols (`R_X86_64_REX_GOTPCRELX`).
 }
 
 /// One relocation recorded against a section or contribution (`O-Reloc`).
@@ -768,6 +769,7 @@ bool placeSections(ref doir.core.evaluation.Evaluation evaluation, ref const Emi
 	context.tlsZeroSection = findObjectSection(evaluation, emission, target, "thread_local_zero");
 	context.tlsNegativeOffset = targetObjectInteger(evaluation, target, "tls_negative_offset", 1) != 0;
 	context.keepAllRelocations = emission.outputKind == OutputKind.objectFile || targetObjectInteger(evaluation, target, "relocatable", 0) != 0;
+	context.allowUnboundExternal = context.keepAllRelocations || emission.outputKind == OutputKind.sharedLibrary;
 	if (!resolveRelocations(evaluation, fp.dynarray.slice(pendingRelocs), context, output)) return abortPlacement(output);
 	output.ok = true;
 	return true;
@@ -1661,7 +1663,7 @@ private doir.core.host.HookResult relocate(ref Fold fold) {
 	immutable hasTarget = (targetArg.kind == doir.core.components.semantics.ComptimeKind.entity || targetArg.kind == doir.core.components.semantics.ComptimeKind.staticPointer) && targetArg.entity != ecrs.registry.invalidEntity;
 	if (offset.isNull || !hasTarget || kind.isNull || addend.isNull)
 		return reject(fold, "O-Reloc: `compiler.relocate` expects a section, byte offset, target entity, relocation kind, and addend", "pass a section, offset, entity handle, `compiler.relocations.*` kind, and signed addend");
-	if (kind.get > RelocationKind.threadLocalIndirectOffset32)
+	if (kind.get > RelocationKind.gotPcRelative32)
 		return reject(fold, "O-Reloc: unknown relocation kind", "use a `compiler.relocations.*` kind");
 	immutable entry = Relocation([fold.call, targetArg.entity], cast(size_t) integerAt(fold, 0).get, offset.get, cast(RelocationKind) kind.get, cast(long) addend.get);
 	auto targetList = fold.emission.activeContribution !is null ? &fold.emission.activeContribution.relocations : &fold.emission.relocations;
@@ -2115,12 +2117,44 @@ private bool placeImportedSymbols(ref doir.core.evaluation.Evaluation evaluation
 private bool recordImportedEntity(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, ref PlacedObject output) {
 	if (entity == ecrs.registry.invalidEntity || findPlacedSymbol(output, entity) !is null) return true;
 	const imported = ecrs.context.findComponent!(doir.core.components.types.ImportedFrom)(*evaluation.store, entity);
-	if (imported is null) return true;
+	if (imported is null) {
+		if (!doir.core.types.isExternDataDeclaration(*evaluation.store, entity)
+			&& !doir.core.types.isExternFunctionPrototype(*evaluation.store, entity))
+			return true;
+		return addPlacedSymbol(evaluation, output, entity, 0, 0, 0, true, null);
+	}
 	const(char)[] libPath = null;
 	const library = ecrs.context.findComponent!(doir.core.components.types.Library)(*evaluation.store, imported.library);
 	if (library !is null && fp.dynarray.size(library.paths) != 0 && evaluation.strings !is null)
 		libPath = doir.core.strings.text(*evaluation.strings, library.paths[0]);
 	return addPlacedSymbol(evaluation, output, entity, 0, 0, 0, true, libPath);
+}
+
+private ecrs.registry.EntityId findRootExportForStaticSlot(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId slotEntity) {
+	if (evaluation.program == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	auto store = evaluation.store;
+	if (!ecrs.context.hasComponent!(doir.core.components.types.StaticSlot)(*store, slotEntity))
+		return ecrs.registry.invalidEntity;
+	const rootBlock = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, evaluation.program);
+	if (rootBlock is null) return ecrs.registry.invalidEntity;
+	foreach (entry; fp.dynarray.slice(rootBlock.related)) {
+		if ((doir.core.types.flagsAt(evaluation, entry, doir.core.positions.end) & doir.core.components.ast.Flags.Export) == 0)
+			continue;
+		immutable resolved = doir.core.types.through(*store, entry);
+		if (const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, resolved)) {
+			if (folded.kind == doir.core.components.semantics.ComptimeKind.staticPointer
+				&& folded.entity == slotEntity && folded.bits == 0)
+				return entry;
+		}
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+/// Reports whether `slotEntity` is a root-exported non-hidden static slot that shared libraries must access via GOT (`O-Visibility`, ELF copy relocations).
+package(doir.core) bool isInterposableStaticSlot(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId slotEntity) {
+	if (findRootExportForStaticSlot(evaluation, slotEntity) == ecrs.registry.invalidEntity) return false;
+	const meta = ecrs.context.findComponent!(doir.core.components.types.LinkerMetadata)(*evaluation.store, slotEntity);
+	return meta is null || meta.visibility != doir.core.components.types.LinkerVisibility.hidden;
 }
 
 private bool isRootExportedSymbol(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
@@ -2136,7 +2170,7 @@ private bool isRootExportedSymbol(ref doir.core.evaluation.Evaluation evaluation
 			continue;
 		if (doir.core.types.through(*store, entry) == entity) return true;
 	}
-	return false;
+	return findRootExportForStaticSlot(evaluation, entity) != ecrs.registry.invalidEntity;
 }
 
 private bool addPlacedSymbol(ref doir.core.evaluation.Evaluation evaluation, ref PlacedObject output, ecrs.registry.EntityId entity, size_t section, ulong offset, ulong symSize, bool isImported, const(char)[] libPath, ecrs.registry.EntityId loweredRoot = ecrs.registry.invalidEntity) {
@@ -2179,6 +2213,17 @@ private const(char)[] symbolNameText(ref doir.core.evaluation.Evaluation evaluat
 		return doir.core.strings.text(*evaluation.strings, renamed.value);
 	if (const named = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, entity))
 		return doir.core.strings.text(*evaluation.strings, named.value);
+	immutable expDecl = findRootExportForStaticSlot(evaluation, entity);
+	if (expDecl != ecrs.registry.invalidEntity) {
+		if (const expRenamed = ecrs.context.findComponent!(doir.core.components.types.SymbolName)(*evaluation.store, expDecl))
+			return doir.core.strings.text(*evaluation.strings, expRenamed.value);
+		if (const expNamed = ecrs.context.findComponent!(doir.core.components.ast.Name)(*evaluation.store, expDecl))
+			return doir.core.strings.text(*evaluation.strings, expNamed.value);
+	}
+	if (const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*evaluation.store, entity)) {
+		if (const siteRenamed = ecrs.context.findComponent!(doir.core.components.types.SymbolName)(*evaluation.store, slot.site))
+			return doir.core.strings.text(*evaluation.strings, siteRenamed.value);
+	}
 	return entity == entry ? "_start" : null;
 }
 
@@ -2200,6 +2245,7 @@ private struct RelocationContext {
 	size_t tlsZeroSection = fp.pointer.notFound;
 	bool tlsNegativeOffset = true;
 	bool keepAllRelocations = false;
+	bool allowUnboundExternal = false;
 }
 
 private bool resolveRelocations(ref doir.core.evaluation.Evaluation evaluation, const(Relocation)[] pendingRelocs, ref const RelocationContext context, ref PlacedObject output) {
@@ -2213,7 +2259,13 @@ private bool resolveRelocations(ref doir.core.evaluation.Evaluation evaluation, 
 			cast(void) doir.core.evaluation.report(evaluation, reloc.site, diagnose.Kind.error, "O-Reloc: relocation targets a symbol with no placed definition or import", "relocate only against a defined function, static slot, section pointer, or imported symbol");
 			return false;
 		}
-		if (context.keepAllRelocations || targetSym.isImported || reloc.kind == RelocationKind.threadLocalIndirectOffset32) {
+		if (targetSym.isImported && fp.string.slice(targetSym.libraryPath).length == 0 && !context.allowUnboundExternal
+			&& !ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*evaluation.store, targetSym.entity)) {
+			cast(void) doir.core.evaluation.report(evaluation, reloc.site, diagnose.Kind.error, "I-Extern: unresolved external symbol has no definition or library binding", "define a body, bind it with `load_from_library`, or emit a relocatable object (`.o`) or shared library (`.so`)");
+			return false;
+		}
+		if (context.keepAllRelocations || targetSym.isImported
+			|| reloc.kind == RelocationKind.threadLocalIndirectOffset32 || reloc.kind == RelocationKind.gotPcRelative32) {
 			if (!fp.dynarray.pushBack(output.relocations, reloc)) {
 				evaluation.refused = true;
 				return false;
@@ -2297,7 +2349,7 @@ private bool patchRelocation(ref doir.core.evaluation.Evaluation evaluation, ref
 			}
 			encoded = cast(uint) cast(int) tlsDisp;
 			break;
-		case RelocationKind.threadLocalIndirectOffset32:
+		case RelocationKind.threadLocalIndirectOffset32, RelocationKind.gotPcRelative32:
 			return false;
 	}
 	immutable pos = cast(size_t) reloc.offset;
@@ -2723,4 +2775,121 @@ version(unittest) {
 	assert(contents(fixture.emission.sections[2]) == expected[], "the file holds the bytes, then the zeros");
 	static assert(ecrs.registry.hasRemapEntities!SpanEntry, "SpanEntry remaps its entity id");
 	static assert(ecrs.registry.hasRemapEntities!PlacedCallTarget, "PlacedCallTarget remaps its entity ids");
+}
+
+@system unittest { // Exported StaticSlots propagate root name/export; unbound externs fail in executables and survive in .o/.so (I-Extern)
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+	scope(exit) doir.core.evaluation.free(evaluation);
+	Emission emission;
+	scope(exit) free(emission);
+
+	immutable root = ecrs.context.addEntity(store);
+	assert(doir.core.evaluation.addLevel(evaluation, root), "adds program level");
+	evaluation.program = root;
+	immutable target = ecrs.context.addEntity(store);
+	immutable objNs = ecrs.context.addEntity(store);
+	Section textSection;
+	textSection.name = fp.string.clone(".text").get;
+	textSection.flags = SectionFlags.executable;
+	textSection.alignment = 16;
+	assert(fp.dynarray.pushBack(emission.sections, textSection), "adds text section");
+	Section dataSection;
+	dataSection.name = fp.string.clone(".data").get;
+	dataSection.flags = SectionFlags.writable;
+	dataSection.alignment = 16;
+	assert(fp.dynarray.pushBack(emission.sections, dataSection), "adds data section");
+	immutable size_t codeSec = 0;
+	immutable size_t dataSec = 1;
+	// Bind target.object.{code, data} so placeStaticSlots places StaticSlot into .data.
+	immutable objName = doir.core.strings.intern(strings, "object");
+	immutable codeFieldName = doir.core.strings.intern(strings, "code");
+	immutable dataFieldName = doir.core.strings.intern(strings, "data");
+	immutable codeDecl = ecrs.context.addEntity(store);
+	immutable dataDecl = ecrs.context.addEntity(store);
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Name)(store, objNs, doir.core.components.ast.Name(objName)), "names object");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Name)(store, codeDecl, doir.core.components.ast.Name(codeFieldName)), "names code");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Name)(store, dataDecl, doir.core.components.ast.Name(dataFieldName)), "names data");
+	assert(ecrs.context.setComponent!(doir.core.components.semantics.Comptime)(store, codeDecl, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], codeSec, doir.core.components.semantics.ComptimeKind.integer)), "binds code section");
+	assert(ecrs.context.setComponent!(doir.core.components.semantics.Comptime)(store, dataDecl, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], dataSec, doir.core.components.semantics.ComptimeKind.integer)), "binds data section");
+	doir.core.components.ast.Block objBlock;
+	assert(fp.dynarray.pushBack(objBlock.related, codeDecl), "adds code field");
+	assert(fp.dynarray.pushBack(objBlock.related, dataDecl), "adds data field");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Block)(store, objNs, objBlock), "sets object block");
+	doir.core.components.ast.Block targetBlock;
+	assert(fp.dynarray.pushBack(targetBlock.related, objNs), "adds object to target");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Block)(store, target, targetBlock), "sets target block");
+
+	// Exported root static pointer declaration + StaticSlot.
+	immutable slotEntity = ecrs.context.addEntity(store);
+	doir.core.components.types.StaticSlot slot;
+	slot.role = doir.core.components.types.StaticRole.data;
+	slot.sizeBytes = 4;
+	slot.alignBytes = 4;
+	immutable ubyte[4] payload = [42, 0, 0, 0];
+	assert(fp.dynarray.concatenate(slot.bytes, payload[]), "copies payload");
+	assert(ecrs.context.setComponent!(doir.core.components.types.StaticSlot)(store, slotEntity, slot), "creates StaticSlot");
+	immutable rootStatic = ecrs.context.addEntity(store);
+	immutable globalName = doir.core.strings.intern(strings, "doir_global");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Parent)(store, rootStatic, doir.core.components.ast.Parent([root])), "parents rootStatic");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Name)(store, rootStatic, doir.core.components.ast.Name(globalName)), "names rootStatic");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Flags)(store, rootStatic, doir.core.components.ast.Flags(doir.core.components.ast.Flags.Export)), "exports rootStatic");
+	assert(ecrs.context.setComponent!(doir.core.components.semantics.Comptime)(store, rootStatic, doir.core.components.semantics.Comptime([slotEntity], 0, doir.core.components.semantics.ComptimeKind.staticPointer)), "binds rootStatic to slot");
+	doir.core.components.ast.Block rootBlock;
+	assert(fp.dynarray.pushBack(rootBlock.related, rootStatic), "adds rootStatic to root");
+
+	// Unbound extern data declaration (no ImportedFrom).
+	immutable i32Type = ecrs.context.addEntity(store);
+	immutable ptrType = ecrs.context.addEntity(store);
+	assert(ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(store, i32Type, doir.core.components.ast.TypeDefinition(32, 32)), "defines i32");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(store, ptrType, doir.core.components.ast.TypeDefinition(64, 64)), "defines ptrType");
+	assert(ecrs.context.setComponent!(doir.core.components.types.PointerInformation)(store, ptrType, doir.core.components.types.PointerInformation([i32Type], 0, doir.core.components.types.PointerKind.pointer)), "marks ptrType");
+	immutable extGlobal = ecrs.context.addEntity(store);
+	immutable extName = doir.core.strings.intern(strings, "c_global");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Parent)(store, extGlobal, doir.core.components.ast.Parent([root])), "parents extGlobal");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Name)(store, extGlobal, doir.core.components.ast.Name(extName)), "names extGlobal");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(store, extGlobal, doir.core.components.ast.TypeOf([ptrType])), "types extGlobal");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Flags)(store, extGlobal, doir.core.components.ast.Flags(doir.core.components.ast.Flags.Valueless)), "marks extGlobal valueless");
+	assert(fp.dynarray.pushBack(rootBlock.related, extGlobal), "adds extGlobal to root");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Block)(store, root, rootBlock), "sets root block");
+
+	immutable entryFn = ecrs.context.addEntity(store);
+	Contribution entryContrib;
+	scope(exit) free(entryContrib);
+	SectionContribution codePart;
+	codePart.section = codeSec;
+	immutable ubyte[7] movGot = [0x48, 0x8B, 0x05, 0, 0, 0, 0];
+	assert(fp.dynarray.concatenate(codePart.bytes, movGot[]), "emits mov rax, [rip+disp32]");
+	assert(fp.dynarray.pushBack(entryContrib.sections, codePart), "adds code part");
+	assert(fp.dynarray.pushBack(entryContrib.relocations, Relocation([entryFn, extGlobal], codeSec, 3, RelocationKind.gotPcRelative32, -4)), "adds GOTPCREL reloc");
+	const PlacedContribution[1] items = [PlacedContribution(entryFn, &entryContrib)];
+	immutable ecrs.registry.EntityId[1] imports = [extGlobal];
+
+	// Standalone executable rejects unbound external symbol with I-Extern.
+	emission.outputKind = OutputKind.executable;
+	PlacedObject execPlaced;
+	scope(exit) free(execPlaced);
+	assert(!placeSections(evaluation, emission, target, entryFn, items[], imports[], execPlaced), "standalone executable rejects unbound extern");
+	assert(fp.dynarray.size(evaluation.diagnostics) >= 1, "diagnostic reported");
+	assert(fp.string.startsWith(fp.string.slice(evaluation.diagnostics[0].message), "I-Extern:"), "reports I-Extern");
+
+	// Relocatable object file (.o) accepts unbound extern and exports doir_global.
+	emission.outputKind = OutputKind.objectFile;
+	PlacedObject objPlaced;
+	scope(exit) free(objPlaced);
+	assert(placeSections(evaluation, emission, target, entryFn, items[], imports[], objPlaced), "objectFile placement succeeds");
+	const exportedSlot = findPlacedSymbol(objPlaced, slotEntity);
+	assert(exportedSlot !is null, "StaticSlot placed");
+	assert(exportedSlot.isExported, "root export propagates to StaticSlot");
+	assert(fp.string.slice(exportedSlot.name) == "doir_global", "root name propagates to StaticSlot");
+	const extSym = findPlacedSymbol(objPlaced, extGlobal);
+	assert(extSym !is null, "unbound extern placed");
+	assert(extSym.isImported, "unbound extern marked imported");
+	assert(fp.string.slice(extSym.name) == "c_global", "unbound extern keeps symbol name");
+	assert(fp.string.slice(extSym.libraryPath).length == 0, "unbound extern has empty libraryPath");
+	assert(fp.dynarray.size(objPlaced.relocations) == 1, "one relocation preserved");
+	assert(objPlaced.relocations[0].kind == RelocationKind.gotPcRelative32, "GOTPCREL relocation preserved");
 }

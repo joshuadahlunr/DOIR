@@ -133,6 +133,124 @@ c_writer : namespace = {
 		_ : _ = compiler.return(nothing)
 	}
 
+	// Emits an exported static or thread-local global storage definition for C11 linkage (`I-Extern`, `MEM-Static`, `MEM-TLS`).
+	emit_exported_static : (out: compiler.section, hdr_sec: compiler.section, sym: compiler.entity) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		%16 : compiler.pointer_sized = 16
+		word_ptr : type = compiler.pointer(compiler.pointer_sized)
+		sec : compiler.section = compiler.symbols.section(sym)
+		is_code : machine.u1 = compiler.handle_equal(sec, object.code)
+		emit_b : block = {
+			soff : compiler.pointer_sized = compiler.symbols.offset(sym)
+			ssz_raw : compiler.pointer_sized = compiler.symbols.size(sym)
+			has_sz : machine.u1 = std.integer.is_greater(ssz_raw, zero)
+			sz_y : block = { _ : _ = compiler.block_result(ssz_raw) ; }
+			sz_n : block = { _ : _ = compiler.block_result(one) ; }
+			ssz : compiler.pointer_sized = std.if(has_sz, sz_y, sz_n)
+			is_ro : machine.u1 = compiler.handle_equal(sec, object.read_only)
+			is_zr : machine.u1 = compiler.handle_equal(sec, object.zero)
+			is_td : machine.u1 = compiler.handle_equal(sec, object.thread_local_data)
+			is_tz : machine.u1 = compiler.handle_equal(sec, object.thread_local_zero)
+			is_tls : machine.u1 = std.logical_or(is_td, is_tz)
+			is_zero : machine.u1 = std.logical_or(is_zr, is_tz)
+			nm : compiler.byte_pointer = compiler.symbols.name(sym)
+			// Emit header declaration.
+			h_ex : compiler.byte_pointer = "extern "
+			h_tl : compiler.byte_pointer = "_Thread_local "
+			h_co : compiler.byte_pointer = "const "
+			h_u8 : compiler.byte_pointer = "uint8_t "
+			lb : compiler.byte_pointer = "["
+			rb_semi : compiler.byte_pointer = "];\n"
+			_ : compiler.byte = compiler.emit_bytes(hdr_sec, h_ex)
+			emit_htl : block = {
+				_ : compiler.byte = compiler.emit_bytes(hdr_sec, h_tl)
+				_ : _ = compiler.block_result(nothing)
+			}
+			emit_hco : block = {
+				_ : compiler.byte = compiler.emit_bytes(hdr_sec, h_co)
+				_ : _ = compiler.block_result(nothing)
+			}
+			sk : block = { _ : _ = compiler.block_result(nothing) ; }
+			_ : void = std.if(is_tls, emit_htl, sk)
+			_ : void = std.if(is_ro, emit_hco, sk)
+			_ : compiler.byte = compiler.emit_bytes(hdr_sec, h_u8)
+			_ : compiler.byte = compiler.emit_bytes(hdr_sec, nm)
+			_ : compiler.byte = compiler.emit_bytes(hdr_sec, lb)
+			_ : void = c_types.emit_u64_dec(hdr_sec, ssz)
+			_ : compiler.byte = compiler.emit_bytes(hdr_sec, rb_semi)
+
+			// Emit definition with linker attributes and alignment.
+			_ : void = emit_linker_attrs(out, sym)
+			emit_tl : block = {
+				_ : compiler.byte = compiler.emit_bytes(out, h_tl)
+				_ : _ = compiler.block_result(nothing)
+			}
+			emit_co : block = {
+				_ : compiler.byte = compiler.emit_bytes(out, h_co)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.if(is_tls, emit_tl, sk)
+			sec_al : compiler.pointer_sized = compiler.sections.content_alignment(sec)
+			gt16 : machine.u1 = std.integer.is_greater(sec_al, %16)
+			al_y : block = { _ : _ = compiler.block_result(sec_al) ; }
+			al_n : block = { _ : _ = compiler.block_result(%16) ; }
+			eff_al : compiler.pointer_sized = std.if(gt16, al_y, al_n)
+			al_p : compiler.byte_pointer = "_Alignas("
+			al_s : compiler.byte_pointer = ") "
+			_ : compiler.byte = compiler.emit_bytes(out, al_p)
+			_ : void = c_types.emit_u64_dec(out, eff_al)
+			_ : compiler.byte = compiler.emit_bytes(out, al_s)
+			_ : void = std.if(is_ro, emit_co, sk)
+			_ : compiler.byte = compiler.emit_bytes(out, h_u8)
+			_ : compiler.byte = compiler.emit_bytes(out, nm)
+			_ : compiler.byte = compiler.emit_bytes(out, lb)
+			_ : void = c_types.emit_u64_dec(out, ssz)
+			z_b : block = {
+				e0 : compiler.byte_pointer = "] = {0};\n"
+				_ : compiler.byte = compiler.emit_bytes(out, e0)
+				_ : _ = compiler.block_result(nothing)
+			}
+			init_b : block = {
+				e0 : compiler.byte_pointer = "] = {"
+				e1 : compiler.byte_pointer = "};\n"
+				cm : compiler.byte_pointer = ", "
+				_ : compiler.byte = compiler.emit_bytes(out, e0)
+				i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(i_c, zero)
+				more : block = {
+					i : compiler.pointer_sized = std.pointers.load(i_c)
+					go : machine.u1 = std.integer.is_less(i, ssz)
+					_ : _ = compiler.block_result(go)
+				}
+				step : block = {
+					i : compiler.pointer_sized = std.pointers.load(i_c)
+					gt : machine.u1 = std.integer.is_greater(i, zero)
+					sep_b : block = {
+						_ : compiler.byte = compiler.emit_bytes(out, cm)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.if(gt, sep_b, sk)
+					pos : compiler.pointer_sized = std.integer.add(soff, i)
+					b : compiler.byte = compiler.sections.byte_at(sec, pos)
+					_ : void = c_types.emit_hex_byte(out, b)
+					ni : compiler.pointer_sized = std.integer.add(i, one)
+					_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.while(more, step)
+				_ : compiler.byte = compiler.emit_bytes(out, e1)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.if(is_zero, z_b, init_b)
+			_ : _ = compiler.block_result(nothing)
+		}
+		skip_c : block = { _ : _ = compiler.block_result(nothing) ; }
+		_ : void = std.if(is_code, skip_c, emit_b)
+		_ : _ = compiler.return(nothing)
+	}
+
 	// Emits optional GCC/Clang linker attributes (`DOIR_WEAK`, visibility, `DOIR_CTOR`, `DOIR_DTOR`) for `sym`.
 	emit_linker_attrs : (out: compiler.section, sym: compiler.entity) -> void = {
 		nothing : void = void()
@@ -349,8 +467,32 @@ c_writer : namespace = {
 			_ : compiler.byte = compiler.emit_bytes(out, s_end)
 			_ : _ = compiler.block_result(nothing)
 		}
-		sk_s : block = { _ : _ = compiler.block_result(nothing) ; }
-		_ : void = std.if(has_sig, sig_b, sk_s)
+		data_imp_b : block = {
+			is_tls : machine.u1 = c_types.has_flag(sym, compiler.attributes.flag_bits.thread_local)
+			ex : compiler.byte_pointer = "extern "
+			tl : compiler.byte_pointer = "_Thread_local "
+			u8p : compiler.byte_pointer = "uint8_t doir_imp_"
+			s_asm : compiler.byte_pointer = "[] DOIR_ASM_SYM("
+			s_end : compiler.byte_pointer = ");\n"
+			_ : compiler.byte = compiler.emit_bytes(out, ex)
+			tl_y : block = {
+				_ : compiler.byte = compiler.emit_bytes(out, tl)
+				_ : _ = compiler.block_result(nothing)
+			}
+			tl_n : block = { _ : _ = compiler.block_result(nothing) ; }
+			_ : void = std.if(is_tls, tl_y, tl_n)
+			_ : compiler.byte = compiler.emit_bytes(out, u8p)
+			_ : void = c_types.emit_u64_dec(out, sym_idx)
+			_ : compiler.byte = compiler.emit_bytes(out, s_asm)
+			nm : compiler.byte_pointer = compiler.symbols.name(sym)
+			ns0 : compiler.pointer_sized = compiler.sections.size(scratch)
+			_ : compiler.byte = compiler.emit_bytes(scratch, nm)
+			ns1 : compiler.pointer_sized = compiler.sections.size(scratch)
+			_ : void = c_types.emit_c_string_range(out, scratch, ns0, ns1)
+			_ : compiler.byte = compiler.emit_bytes(out, s_end)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.if(has_sig, sig_b, data_imp_b)
 		_ : _ = compiler.return(nothing)
 	}
 
@@ -1699,8 +1841,19 @@ c_writer : namespace = {
 					_ : void = emit_function_def(bod_sec, types_sec, type_strs, type_offs, scratch, sym, k, root)
 					_ : _ = compiler.block_result(nothing)
 				}
-				sk : block = { _ : _ = compiler.block_result(nothing) ; }
-				_ : void = std.if(has_body, body_b, sk)
+				sk_stat : block = {
+					_f55_d : compiler.pointer_sized = compiler.symbols.is_exported(sym)
+					is_exp_d : machine.u1 = std.integer.is_not_equal(_f55_d, zero)
+					exp_stat_b : block = {
+						_ : compiler.pointer_sized = std.pointers.store(has_exp_c, one)
+						_ : void = emit_exported_static(stat_sec, hdr_sec, sym)
+						_ : _ = compiler.block_result(nothing)
+					}
+					sk_d : block = { _ : _ = compiler.block_result(nothing) ; }
+					_ : void = std.if(is_exp_d, exp_stat_b, sk_d)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(has_body, body_b, sk_stat)
 				_ : _ = compiler.block_result(nothing)
 			}
 			_ : void = std.if(is_imp, imp_b, def_b)

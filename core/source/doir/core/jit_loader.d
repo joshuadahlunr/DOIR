@@ -206,6 +206,7 @@ private struct ImportBinding {
 	ecrs.registry.EntityId entity = ecrs.registry.invalidEntity;
 	void* resolvedAddress = null;
 	void* stubAddress = null;
+	void* gotAddress = null;
 }
 
 private enum ubyte pageExec = 1;
@@ -297,7 +298,7 @@ private bool bindImports(ref const doir.core.emission.PlacedObject placed, ref c
 		immutable stubEntryOffset = layout.stubOffset + slotIndex * 16;
 		writeLittleEndian64(base + gotEntryOffset, cast(ulong) cast(size_t) resolved);
 		if (!emitImportStub(base + stubEntryOffset, stubEntryOffset, gotEntryOffset)) return false;
-		if (!fp.dynarray.pushBack(bindings, ImportBinding(symbol.entity, resolved, base + stubEntryOffset)))
+		if (!fp.dynarray.pushBack(bindings, ImportBinding(symbol.entity, resolved, base + stubEntryOffset, base + gotEntryOffset)))
 			return false;
 		++slotIndex;
 	}
@@ -370,7 +371,7 @@ private bool patchRelocations(ref const doir.core.emission.PlacedObject placed, 
 				if (absoluteValue < 0 || absoluteValue > uint.max) return false;
 				writeLittleEndian32(base + patchOffset, cast(uint) absoluteValue);
 				break;
-			case doir.core.emission.RelocationKind.pcRelative32:
+			case doir.core.emission.RelocationKind.pcRelative32, doir.core.emission.RelocationKind.gotPcRelative32:
 				immutable long delta = cast(long) targetAddress - cast(long) patchAddress + relocation.addend;
 				if (delta < int.min || delta > int.max) return false;
 				writeLittleEndian32(base + patchOffset, cast(uint) cast(int) delta);
@@ -385,7 +386,9 @@ private bool patchRelocations(ref const doir.core.emission.PlacedObject placed, 
 private bool resolveRelocationTarget(ref const doir.core.emission.PlacedObject placed, ref const ImageLayout layout, ref const LoadedImage image, const(ImportBinding)[] imports, ref const doir.core.emission.Relocation relocation, ref ulong targetAddress) @trusted {
 	foreach (ref item; imports) {
 		if (item.entity != relocation.target) continue;
-		const pointer = relocation.kind == doir.core.emission.RelocationKind.pcRelative32 ? item.stubAddress : item.resolvedAddress;
+		const pointer = relocation.kind == doir.core.emission.RelocationKind.gotPcRelative32
+			? item.gotAddress
+			: (relocation.kind == doir.core.emission.RelocationKind.pcRelative32 ? item.stubAddress : item.resolvedAddress);
 		targetAddress = cast(ulong) cast(size_t) pointer;
 		return true;
 	}

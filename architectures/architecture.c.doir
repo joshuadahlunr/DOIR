@@ -52,6 +52,17 @@ export compiler_impl : namespace = {
 	load_thread_local_address : load_static_address_t = {
 		_ : compiler.pointer_sized = compiler.position(object.code)
 	}
+	load_extern_address : load_static_address_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	load_extern_thread_local_address : load_static_address_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
+	add_address_offset_t : type = (out: compiler.assembler.register, offset: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(add_address_offset_t)
+	add_address_offset : add_address_offset_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
 
 	import_stub_size : compiler.pointer_sized = 0
 	import_stub_t : type = (section: compiler.section, stub_address: compiler.pointer_sized, slot_address: compiler.pointer_sized) -> compiler.pointer_sized

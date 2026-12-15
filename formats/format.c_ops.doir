@@ -425,14 +425,33 @@ c_ops : namespace = {
 						_f21 : compiler.pointer_sized = compiler.symbols.is_imported(ref_e)
 						is_imp : machine.u1 = std.integer.is_not_equal(_f21, zero)
 						imp_ref : block = {
-							p0 : compiler.byte_pointer = "(("
-							p1 : compiler.byte_pointer = ")&doir_imp_"
-							p2 : compiler.byte_pointer = ")"
-							_ : compiler.byte = compiler.emit_bytes(out, p0)
-							_ : void = c_types.emit_c_type(out, types_sec, type_strs, type_offs, scratch, val_ty, zero)
-							_ : compiler.byte = compiler.emit_bytes(out, p1)
-							_ : void = c_types.emit_u64_dec(out, sidx)
-							_ : compiler.byte = compiler.emit_bytes(out, p2)
+							has_off : machine.u1 = std.integer.is_not_equal(bits, zero)
+							off_b : block = {
+								p0 : compiler.byte_pointer = "(("
+								p1 : compiler.byte_pointer = ")((uint8_t *)&doir_imp_"
+								p2 : compiler.byte_pointer = " + "
+								p3 : compiler.byte_pointer = "))"
+								_ : compiler.byte = compiler.emit_bytes(out, p0)
+								_ : void = c_types.emit_c_type(out, types_sec, type_strs, type_offs, scratch, val_ty, zero)
+								_ : compiler.byte = compiler.emit_bytes(out, p1)
+								_ : void = c_types.emit_u64_dec(out, sidx)
+								_ : compiler.byte = compiler.emit_bytes(out, p2)
+								_ : void = c_types.emit_u64_dec(out, bits)
+								_ : compiler.byte = compiler.emit_bytes(out, p3)
+								_ : _ = compiler.block_result(nothing)
+							}
+							zoff_b : block = {
+								p0 : compiler.byte_pointer = "(("
+								p1 : compiler.byte_pointer = ")&doir_imp_"
+								p2 : compiler.byte_pointer = ")"
+								_ : compiler.byte = compiler.emit_bytes(out, p0)
+								_ : void = c_types.emit_c_type(out, types_sec, type_strs, type_offs, scratch, val_ty, zero)
+								_ : compiler.byte = compiler.emit_bytes(out, p1)
+								_ : void = c_types.emit_u64_dec(out, sidx)
+								_ : compiler.byte = compiler.emit_bytes(out, p2)
+								_ : _ = compiler.block_result(nothing)
+							}
+							_ : void = std.if(has_off, off_b, zoff_b)
 							_ : _ = compiler.block_result(nothing)
 						}
 						def_ref : block = {
@@ -450,57 +469,75 @@ c_ops : namespace = {
 								_ : _ = compiler.block_result(nothing)
 							}
 							data_b : block = {
-								soff : compiler.pointer_sized = compiler.symbols.offset(ref_e)
-								total_off : compiler.pointer_sized = std.integer.add(soff, bits)
-								is_ro : machine.u1 = compiler.handle_equal(sec, object.read_only)
-								is_rw : machine.u1 = compiler.handle_equal(sec, object.data)
-								is_zr : machine.u1 = compiler.handle_equal(sec, object.zero)
-								is_td : machine.u1 = compiler.handle_equal(sec, object.thread_local_data)
-								p0 : compiler.byte_pointer = "((void *)(&"
-								_ : compiler.byte = compiler.emit_bytes(out, p0)
-								ro_b : block = {
-									n : compiler.byte_pointer = "doir_sec_ro"
-									_ : compiler.byte = compiler.emit_bytes(out, n)
+								exp_d : compiler.pointer_sized = compiler.symbols.is_exported(ref_e)
+								is_exp_d : machine.u1 = std.integer.is_not_equal(exp_d, zero)
+								exp_ref_b : block = {
+									p0 : compiler.byte_pointer = "((void *)(&"
+									p1 : compiler.byte_pointer = "["
+									p2 : compiler.byte_pointer = "]))"
+									nm_e : compiler.byte_pointer = compiler.symbols.name(ref_e)
+									_ : compiler.byte = compiler.emit_bytes(out, p0)
+									_ : compiler.byte = compiler.emit_bytes(out, nm_e)
+									_ : compiler.byte = compiler.emit_bytes(out, p1)
+									_ : void = c_types.emit_u64_dec(out, bits)
+									_ : compiler.byte = compiler.emit_bytes(out, p2)
 									_ : _ = compiler.block_result(nothing)
 								}
-								o0 : block = {
-									rw_b : block = {
-										n : compiler.byte_pointer = "doir_sec_data"
+								sec_ref_b : block = {
+									soff : compiler.pointer_sized = compiler.symbols.offset(ref_e)
+									total_off : compiler.pointer_sized = std.integer.add(soff, bits)
+									is_ro : machine.u1 = compiler.handle_equal(sec, object.read_only)
+									is_rw : machine.u1 = compiler.handle_equal(sec, object.data)
+									is_zr : machine.u1 = compiler.handle_equal(sec, object.zero)
+									is_td : machine.u1 = compiler.handle_equal(sec, object.thread_local_data)
+									p0 : compiler.byte_pointer = "((void *)(&"
+									_ : compiler.byte = compiler.emit_bytes(out, p0)
+									ro_b : block = {
+										n : compiler.byte_pointer = "doir_sec_ro"
 										_ : compiler.byte = compiler.emit_bytes(out, n)
 										_ : _ = compiler.block_result(nothing)
 									}
-									o1 : block = {
-										zr_b : block = {
-											n : compiler.byte_pointer = "doir_sec_zero"
+									o0 : block = {
+										rw_b : block = {
+											n : compiler.byte_pointer = "doir_sec_data"
 											_ : compiler.byte = compiler.emit_bytes(out, n)
 											_ : _ = compiler.block_result(nothing)
 										}
-										o2 : block = {
-											td_b : block = {
-												n : compiler.byte_pointer = "doir_tls_data"
+										o1 : block = {
+											zr_b : block = {
+												n : compiler.byte_pointer = "doir_sec_zero"
 												_ : compiler.byte = compiler.emit_bytes(out, n)
 												_ : _ = compiler.block_result(nothing)
 											}
-											tz_b : block = {
-												n : compiler.byte_pointer = "doir_tls_zero"
-												_ : compiler.byte = compiler.emit_bytes(out, n)
+											o2 : block = {
+												td_b : block = {
+													n : compiler.byte_pointer = "doir_tls_data"
+													_ : compiler.byte = compiler.emit_bytes(out, n)
+													_ : _ = compiler.block_result(nothing)
+												}
+												tz_b : block = {
+													n : compiler.byte_pointer = "doir_tls_zero"
+													_ : compiler.byte = compiler.emit_bytes(out, n)
+													_ : _ = compiler.block_result(nothing)
+												}
+												_ : void = std.if(is_td, td_b, tz_b)
 												_ : _ = compiler.block_result(nothing)
 											}
-											_ : void = std.if(is_td, td_b, tz_b)
+											_ : void = std.if(is_zr, zr_b, o2)
 											_ : _ = compiler.block_result(nothing)
 										}
-										_ : void = std.if(is_zr, zr_b, o2)
+										_ : void = std.if(is_rw, rw_b, o1)
 										_ : _ = compiler.block_result(nothing)
 									}
-									_ : void = std.if(is_rw, rw_b, o1)
+									_ : void = std.if(is_ro, ro_b, o0)
+									p1 : compiler.byte_pointer = "["
+									p2 : compiler.byte_pointer = "]))"
+									_ : compiler.byte = compiler.emit_bytes(out, p1)
+									_ : void = c_types.emit_u64_dec(out, total_off)
+									_ : compiler.byte = compiler.emit_bytes(out, p2)
 									_ : _ = compiler.block_result(nothing)
 								}
-								_ : void = std.if(is_ro, ro_b, o0)
-								p1 : compiler.byte_pointer = "["
-								p2 : compiler.byte_pointer = "]))"
-								_ : compiler.byte = compiler.emit_bytes(out, p1)
-								_ : void = c_types.emit_u64_dec(out, total_off)
-								_ : compiler.byte = compiler.emit_bytes(out, p2)
+								_ : void = std.if(is_exp_d, exp_ref_b, sec_ref_b)
 								_ : _ = compiler.block_result(nothing)
 							}
 							_ : void = std.if(is_code, code_b, data_b)

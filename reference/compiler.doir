@@ -124,6 +124,7 @@ compiler : namespace = {
 			pure : u64 = 131072
 			integer : u64 = 262144
 			vector : u64 = 524288
+			thread_local : u64 = 1048576
 		}
 
 		// Discriminants for `core.pointer_information.kind` keeping pointers, zero-length arrays, function pointers, and SIMD vectors distinct (`AT-Core`, `B-Loop`, `SIMD-Vector`).
@@ -504,6 +505,7 @@ compiler : namespace = {
 		pc_relative_32 : pointer_sized = 2
 		thread_local_offset_32 : pointer_sized = 3
 		thread_local_indirect_offset_32 : pointer_sized = 4
+		got_pc_relative_32 : pointer_sized = 5
 		// The relocations placement left to the writer, indexed from 0: imports, and every one when the format writes a relocatable object.
 		count : sections.count_t
 		index_t : type = (i: pointer_sized) -> pointer_sized	// Comptime

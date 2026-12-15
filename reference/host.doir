@@ -83,6 +83,10 @@ host_services : namespace = {
 			add_overload : (overloads: compiler.entity, function_member: compiler.entity) -> compiler.entity
 		}
 
+		static : namespace = {
+			thread_local : (symbol: compiler.entity) -> compiler.entity
+		}
+
 		targets : namespace = {
 			compile_for : (declaration: compiler.entity, target: compiler.level) -> compiler.entity
 		}
