@@ -616,6 +616,82 @@ export extern(C) DoirEntity doir_builder_extra_successor_at(const(doir.core.capi
 	return cast(DoirEntity) doir.core.ir_builder.extraSuccessorAt(*evaluation.store, cast(ecrs.registry.EntityId) statement, index);
 }
 
+/// Returns the number of distinct live call entities referencing `target` as a callee or argument (`IR-Build`).
+///
+/// Params:
+///   context = Active DOIR context.
+///   target = Target entity handle.
+///
+/// Returns: Number of distinct call users of `target`, or `0` on invalid handle.
+///
+/// Examples:
+/// ---
+/// assert(doir_builder_use_count(null, invalidEntityHandle) == 0);
+/// ---
+export extern(C) size_t doir_builder_use_count(doir.core.capi.DoirContext* context, DoirEntity target) @trusted {
+	auto evaluation = evaluationOf(context);
+	if (evaluation is null) return 0;
+	return doir.core.ir_builder.useCount(*evaluation, cast(ecrs.registry.EntityId) target);
+}
+
+/// Returns the `index`-th distinct live call entity referencing `target`, or `invalidEntityHandle` if out of range (`IR-Build`).
+///
+/// Params:
+///   context = Active DOIR context.
+///   target = Target entity handle.
+///   index = Zero-based user index.
+///
+/// Returns: User call entity handle, or `invalidEntityHandle`.
+///
+/// Examples:
+/// ---
+/// assert(doir_builder_use_at(null, invalidEntityHandle, 0) == invalidEntityHandle);
+/// ---
+export extern(C) DoirEntity doir_builder_use_at(doir.core.capi.DoirContext* context, DoirEntity target, size_t index) @trusted {
+	auto evaluation = evaluationOf(context);
+	if (evaluation is null) return invalidEntityHandle;
+	return cast(DoirEntity) doir.core.ir_builder.useAt(*evaluation, cast(ecrs.registry.EntityId) target, index);
+}
+
+/// Reports a Level-0 compiler diagnostic (`0=info`, `1=warning`, `2=error`) annotated on `target` (`DG-Report`, `S-Error`).
+///
+/// Params:
+///   context = Active DOIR context.
+///   severity = Severity code (`0=info`, `1=warning`, `2=error`).
+///   message = NUL-terminated diagnostic headline.
+///   help = Optional NUL-terminated hint text (may be null).
+///   target = Annotated entity handle.
+///
+/// Returns: Annotated entity handle, or `invalidEntityHandle` on invalid context.
+///
+/// Examples:
+/// ---
+/// assert(doir_builder_report_diagnostic(null, 2, "err", null, invalidEntityHandle) == invalidEntityHandle);
+/// ---
+export extern(C) DoirEntity doir_builder_report_diagnostic(doir.core.capi.DoirContext* context, ubyte severity, const(char)* message, const(char)* help, DoirEntity target) @trusted {
+	auto evaluation = evaluationOf(context);
+	if (evaluation is null) return invalidEntityHandle;
+	return cast(DoirEntity) doir.core.ir_builder.reportDiagnostic(*evaluation, cast(ecrs.registry.EntityId) target, severity, optionalSlice(message), optionalSlice(help), cast(ecrs.registry.EntityId) target);
+}
+
+/// Runs unified structural `IR-Invariants` verification over `scope_entity` (or all levels when `invalidEntityHandle`) (`IR-Invariants`, `T-Legal`).
+///
+/// Params:
+///   context = Active DOIR context.
+///   scope_entity = Root block or declaration handle, or `invalidEntityHandle`.
+///
+/// Returns: True when every checked invariant holds, false otherwise.
+///
+/// Examples:
+/// ---
+/// assert(!doir_builder_verify(null, invalidEntityHandle));
+/// ---
+export extern(C) bool doir_builder_verify(doir.core.capi.DoirContext* context, DoirEntity scope_entity) @trusted {
+	auto evaluation = evaluationOf(context);
+	if (evaluation is null) return false;
+	return doir.core.ir_builder.verifyIr(*evaluation, cast(ecrs.registry.EntityId) scope_entity, cast(ecrs.registry.EntityId) scope_entity);
+}
+
 
 // --- helpers -----------------------------------------------------------------
 

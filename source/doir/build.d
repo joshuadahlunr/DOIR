@@ -43,6 +43,7 @@ static import doir.core.profile;
 static import doir.core.regalloc;
 static import doir.core.strings;
 static import doir.core.types;
+static import doir.core.verify;
 static import doir.emit;
 static import doir.module_cache;
 static import doir.multitarget;
@@ -229,7 +230,9 @@ bool open(ref Build build, const Prelude prelude, const(char)[] path, const(char
 	build.owned = true;
 	build.activeEngine = &build.engine;
 	build.activeStrings = &build.strings;
-	return setupBuild(build, prelude, path, text, ecrs.registry.invalidEntity, role, defines, false);
+	immutable opened = setupBuild(build, prelude, path, text, ecrs.registry.invalidEntity, role, defines, false);
+	debug build.semantics.evaluation.verifyPasses = true;
+	return opened;
 }
 
 /// Attaches `build` onto an existing `engine` and `strings` whose store already holds `subjectFile` committed through `doir.source`, committing the remaining build files into that same store without re-parsing `subjectFile` (`roadmap.md` Phase 7b).
@@ -517,6 +520,11 @@ Outcome evaluate(ref Build build) {
 		else if (doir.query.query!LowerProgram(*engine, LowerProgram.Key([build.subject, build.tower.levels[build.tower.host].root])) is null)
 			evaluation.refused = true;
 	}
+	if (evaluation.poisoned) {
+		evaluation.pendingAt = ecrs.registry.invalidEntity;
+		if (!evaluation.refused && !reportedError(build))
+			cast(void) doir.core.evaluation.report(*evaluation, build.subject, diagnose.Kind.error, "S-Error: cannot lower or build code containing poisoned `compiler.error_type` bindings", "resolve the earlier syntax or semantic error before generating code");
+	}
 	if (!gatherDiagnostics(build)) evaluation.refused = true;
 	cast(void) doir.core.emission.finishContributions(*evaluation, build.emission); // what it finds is reported
 	if (evaluation.refused || engine.refused) return Outcome.refused;
@@ -597,6 +605,11 @@ Outcome evaluateForJit(ref Build build) {
 				}
 			}
 		}
+	}
+	if (evaluation.poisoned) {
+		evaluation.pendingAt = ecrs.registry.invalidEntity;
+		if (!evaluation.refused && !reportedError(build))
+			cast(void) doir.core.evaluation.report(*evaluation, build.subject, diagnose.Kind.error, "S-Error: cannot lower or build code containing poisoned `compiler.error_type` bindings", "resolve the earlier syntax or semantic error before generating code");
 	}
 	if (!gatherDiagnostics(build)) evaluation.refused = true;
 	if (evaluation.refused || engine.refused) return Outcome.refused;
@@ -1994,8 +2007,50 @@ private doir.core.lowering.Lowered runDescentPipeline(ref Build build, ref doir.
 		immutable outcome = doir.passes.runSchedule(build.passes, context, schedule, changed);
 		if (outcome == doir.passes.PassOutcome.pending) return doir.core.lowering.Lowered.pending;
 		if (outcome == doir.passes.PassOutcome.failed) return doir.core.lowering.Lowered.failed;
+		if (evaluation.verifyPasses && !verifyDescentEdge(*evaluation, context))
+			return doir.core.lowering.Lowered.failed;
 	}
 	return doir.core.lowering.Lowered.done;
+}
+
+private struct EdgeRetiredState {
+	const(ecrs.context.Context)* store = null;
+	ecrs.registry.EntityId target = ecrs.registry.invalidEntity;
+}
+
+private bool isEdgeEntityRetired(const(void)* rawContext, ecrs.registry.EntityId entity) @trusted {
+	const state = cast(const(EdgeRetiredState)*) rawContext;
+	if (state is null || state.store is null || state.target == ecrs.registry.invalidEntity) return false;
+	const lowered = ecrs.context.findComponent!(doir.components.lowering.Lowered)(*state.store, entity);
+	if (lowered is null) return false;
+	foreach (ref item; fp.dynarray.slice(lowered.entries))
+		if (item.effect.related[0] == state.target) return true;
+	return false;
+}
+
+private bool verifyDescentEdge(ref doir.core.evaluation.Evaluation evaluation, ref const doir.passes.PassContext context) @trusted {
+	const retired = EdgeRetiredState(evaluation.store, context.target);
+	doir.core.verify.VerifyOptions opts;
+	opts.site = context.edgeSite;
+	opts.passName = "L-Lower";
+	opts.targetIndex = cast(uint) context.targetIndex;
+	if (context.target != ecrs.registry.invalidEntity) {
+		opts.isRetired = &isEdgeEntityRetired;
+		opts.retiredContext = &retired;
+	}
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) roots;
+	scope(exit) fp.dynarray.free(roots);
+	if (!fp.dynarray.pushBack(roots, context.activeRoot)) {
+		evaluation.refused = true;
+		return false;
+	}
+	foreach (loweredRoot; context.loweredRoots) {
+		if (!fp.dynarray.pushBack(roots, loweredRoot)) {
+			evaluation.refused = true;
+			return false;
+		}
+	}
+	return doir.core.verify.verifyScopes(evaluation, fp.dynarray.slice(roots), opts);
 }
 
 // Retires every declaration in the program, through its blocks and bodies, for `target` (L-Erase); false on refusal.
@@ -3289,6 +3344,11 @@ private Outcome evaluateMultiTarget(ref Build build) {
 				if (!emitOneTarget(build, targetIndex, emitPlan.hostTargetIndex, activeTarget)) break;
 		}
 		finalizeMultiTargetArtifacts(build, lowers, emitPlan.order[0 .. emitPlan.count]);
+	}
+	if (evaluation.poisoned) {
+		evaluation.pendingAt = ecrs.registry.invalidEntity;
+		if (!evaluation.refused && !reportedError(build))
+			cast(void) doir.core.evaluation.report(*evaluation, build.subject, diagnose.Kind.error, "S-Error: cannot lower or build code containing poisoned `compiler.error_type` bindings", "resolve the earlier syntax or semantic error before generating code");
 	}
 	if (!gatherDiagnostics(build)) evaluation.refused = true;
 	cast(void) doir.core.emission.finishContributions(*evaluation, build.emission);
@@ -5364,7 +5424,7 @@ version(unittest) private bool hasDiagnostic(ref const Build build, const(char)[
 				effKeepEntity = stmt;
 		}
 		assert(effKeepEntity != ecrs.registry.invalidEntity, "located eff_keep statement before evaluation");
-		assert(ecrs.context.setComponent!(doir.core.components.lowering.EffectEdge)(*store, effKeepEntity, doir.core.components.lowering.EffectEdge([effKeepEntity], doir.core.components.lowering.EffectKind.memoryWrite)), "stamps EffectEdge on eff_keep");
+		assert(ecrs.context.setComponent!(doir.core.components.lowering.EffectEdge)(*store, effKeepEntity, doir.core.components.lowering.EffectEdge([ecrs.registry.invalidEntity], doir.core.components.lowering.EffectKind.memoryWrite)), "stamps EffectEdge on eff_keep");
 		assert(evaluate(optBuild) == Outcome.built, "OPT-Block program builds cleanly");
 		const probeBlock = ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, probeFn);
 		immutable hotBlk = probeBlock.related[0];

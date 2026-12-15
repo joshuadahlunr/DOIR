@@ -1,5 +1,5 @@
-/// Level-0 direct ECRS attribute gateway, pinned core component projection (`AT-Core`, IDs `1..21`), and zero-allocation flat-slice store queries (`AT-Query`, `AT-Id`, `AT-Set`, `MEM-Escape`, `L-Mono`).
-/// For pinned core IDs `1..21`, `getAttribute` returns a zero-allocation POD virtual handle (`ComptimeKind.coreAttribute`) whose fields project directly from `libECRS`; user-defined struct attributes (`id >= 64`) store a `ComptimeAggregate` so `entity`-typed fields remap under `E-Remap` without entering comptime memory.
+/// Level-0 direct ECRS attribute gateway, pinned core component projection (`AT-Core`, IDs `1..35`), and zero-allocation flat-slice store queries (`AT-Query`, `AT-Id`, `AT-Set`, `MEM-Escape`, `L-Mono`).
+/// For pinned core IDs `1..35`, `getAttribute` returns a zero-allocation POD virtual handle (`ComptimeKind.coreAttribute`) whose fields project directly from `libECRS`; user-defined struct attributes (`id >= 64`) store a `ComptimeAggregate` so `entity`-typed fields remap under `E-Remap` without entering comptime memory.
 ///
 /// Examples:
 /// ---
@@ -49,7 +49,7 @@ version(unittest) static import fp.testing;
 struct CoreHandle {
 	ecrs.registry.EntityId target = ecrs.registry.invalidEntity; /// Entity whose core component is being viewed.
 	uint targetIndex = 0; /// Zero-based target index for target-keyed core components (`T-Split`).
-	ubyte coreId = 0; /// Pinned core attribute id in `1..21`.
+	ubyte coreId = 0; /// Pinned core attribute id in `1..35`.
 }
 
 
@@ -95,22 +95,23 @@ CoreHandle unpackCoreHandle(ulong packed) {
 	return CoreHandle(cast(ecrs.registry.EntityId) (packed & 0xFFFF_FFFFUL), cast(uint) ((packed >> 40) & 0xFF_FFFFUL), cast(ubyte) ((packed >> 32) & 0xFFUL));
 }
 
-/// Reports whether `attributeId` is one of the 21 pinned Level-0 core component IDs (`AT-Core`).
+/// Reports whether `attributeId` is one of the 35 pinned Level-0 core component IDs (`AT-Core`).
 ///
 /// Params:
 ///   attributeId = Positive attribute id.
 ///
-/// Returns: True when `1 <= attributeId <= 21`.
+/// Returns: True when `1 <= attributeId <= 35`.
 ///
 /// Examples:
 /// ---
 /// assert(isCoreAttributeId(1));
-/// assert(isCoreAttributeId(21));
+/// assert(isCoreAttributeId(35));
 /// assert(!isCoreAttributeId(0));
+/// assert(!isCoreAttributeId(36));
 /// assert(!isCoreAttributeId(64));
 /// ---
 bool isCoreAttributeId(ulong attributeId) {
-	return attributeId >= doir.core.components.types.CoreAttributeId.location && attributeId <= doir.core.components.types.CoreAttributeId.fieldLayout;
+	return attributeId >= doir.core.components.types.CoreAttributeId.location && attributeId <= doir.core.components.types.CoreAttributeId.unwindLsda;
 }
 
 
@@ -434,6 +435,12 @@ package(doir.core) extern(C) doir.core.host.HookResult compilerAttributesMarkHoo
 	immutable target = doir.core.types.demandThrough(*evaluation, arguments[0].entity);
 	immutable attrId = arguments[1].bits;
 	if (!checkWritable(*evaluation, site, target, attrId, true)) return doir.core.host.HookResult.failed;
+	if (attrId == doir.core.components.types.CoreAttributeId.noAlias) {
+		if (!writeOwnedComponent(*evaluation, target, doir.core.components.types.NoAlias([ecrs.registry.invalidEntity])))
+			return doir.core.host.HookResult.failed;
+		*result = doir.core.components.semantics.Comptime([target], 0, doir.core.components.semantics.ComptimeKind.entity);
+		return doir.core.host.HookResult.done;
+	}
 	immutable attrType = findTypeForAttributeId(*evaluation, attrId);
 	if (attrType == ecrs.registry.invalidEntity) {
 		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "AT-Set: unknown attribute id passed to `compiler.attributes.mark`", "obtain an attribute id via `compiler.attributes.id_of_type`");
@@ -637,6 +644,29 @@ private bool hasCoreLoweringAttribute(ref const ecrs.context.Context store, ecrs
 	if (coreId == Core.blockPasses) return ecrs.context.hasComponent!(doir.core.components.types.BlockPasses)(store, target);
 	if (coreId == Core.linkerMetadata) return ecrs.context.hasComponent!(doir.core.components.types.LinkerMetadata)(store, staticMetadataTarget(store, target));
 	if (coreId == Core.exceptionPersonality) return ecrs.context.hasComponent!(doir.core.components.types.ExceptionPersonality)(store, target);
+	return hasCoreExtendedAttribute(store, target, coreId, activeTarget);
+}
+
+private bool hasCoreExtendedAttribute(ref const ecrs.context.Context store, ecrs.registry.EntityId target, ulong coreId, uint activeTarget) {
+	alias Core = doir.core.components.types.CoreAttributeId;
+	if (coreId == Core.frameLayout)
+		return doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.FrameLayout)(store, target, activeTarget) !is null;
+	if (coreId == Core.stackOffset)
+		return doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.StackOffset)(store, target, activeTarget) !is null;
+	if (coreId == Core.syntaxNode) return ecrs.context.hasComponent!(doir.core.components.types.SyntaxNode)(store, target);
+	if (coreId == Core.syntaxChildren) return ecrs.context.hasComponent!(doir.core.components.types.SyntaxChildren)(store, target);
+	if (coreId == Core.syntaxParent) return ecrs.context.hasComponent!(doir.core.components.types.SyntaxParent)(store, target);
+	if (coreId == Core.syntaxTokens) return ecrs.context.hasComponent!(doir.core.components.types.SyntaxTokens)(store, target);
+	if (coreId == Core.syntaxDiagnostic) return ecrs.context.hasComponent!(doir.core.components.types.SyntaxDiagnostic)(store, target);
+	if (coreId == Core.aliasScope) return ecrs.context.hasComponent!(doir.core.components.types.AliasScope)(store, target);
+	if (coreId == Core.noAlias) return ecrs.context.hasComponent!(doir.core.components.types.NoAlias)(store, target);
+	if (coreId == Core.tbaaType) return ecrs.context.hasComponent!(doir.core.components.types.TbaaType)(store, target);
+	if (coreId == Core.pointerProvenance) return ecrs.context.hasComponent!(doir.core.components.types.PointerProvenance)(store, target);
+	if (coreId == Core.gcRoot) return ecrs.context.hasComponent!(doir.core.components.types.GcRoot)(store, target);
+	if (coreId == Core.gcSafepoint)
+		return doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.GcSafepoint)(store, target, activeTarget) !is null;
+	if (coreId == Core.unwindLsda)
+		return doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.UnwindLsda)(store, target, activeTarget) !is null;
 	return false;
 }
 
@@ -691,7 +721,22 @@ private bool checkWritable(ref doir.core.evaluation.Evaluation evaluation, ecrs.
 	}
 	if (!isCoreAttributeId(attrId)) return true;
 	alias Core = doir.core.components.types.CoreAttributeId;
-	immutable writable = !isMark && (attrId == Core.symbolName || attrId == Core.blockPasses || attrId == Core.linkerMetadata || attrId == Core.exceptionPersonality);
+	if (isMark) {
+		if (attrId == Core.noAlias) return true;
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-Freeze: this pinned core attribute is read-only", "use `compiler.builder` or `compiler.attributes.set` instead of `compiler.attributes.mark`");
+		return false;
+	}
+	immutable writable = attrId == Core.symbolName
+		|| attrId == Core.physicalRegister
+		|| attrId == Core.blockPasses
+		|| attrId == Core.linkerMetadata
+		|| attrId == Core.exceptionPersonality
+		|| attrId == Core.frameLayout
+		|| attrId == Core.stackOffset
+		|| attrId == Core.syntaxNode
+		|| attrId == Core.syntaxParent
+		|| attrId == Core.syntaxDiagnostic
+		|| (attrId >= Core.aliasScope && attrId <= Core.unwindLsda);
 	if (writable) return true;
 	cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "M-Freeze: this pinned core attribute is read-only", "use `compiler.builder` or language modifiers instead of `compiler.attributes.set`");
 	return false;
@@ -768,7 +813,117 @@ private bool writeCoreAttribute(ref doir.core.evaluation.Evaluation evaluation, 
 		metadata.initializationPriority = cast(int) fields[4].bits;
 		return writeOwnedComponent(evaluation, staticMetadataTarget(*store, target), metadata);
 	}
+	if (coreId == Core.physicalRegister || coreId == Core.frameLayout || coreId == Core.stackOffset)
+		return writeRegallocCoreAttribute(evaluation, site, target, coreId, value, fields);
+	if (coreId >= Core.syntaxNode && coreId <= Core.syntaxDiagnostic)
+		return writeSyntaxCoreAttribute(evaluation, site, target, coreId, value, fields);
+	if (coreId >= Core.aliasScope && coreId <= Core.unwindLsda)
+		return writeSemanticCoreAttribute(evaluation, site, target, coreId, value, fields);
 	return reportCoreWriteError(evaluation, site, "linker_metadata");
+}
+
+private bool writePerTargetOwned(C)(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, C component) {
+	if (!doir.core.components.lowering.setPerTarget!C(*evaluation.store, target, evaluation.activeTarget, component)) {
+		evaluation.refused = true;
+		return false;
+	}
+	if (evaluation.activeTarget == 0 && !doir.core.evaluation.wrote!C(evaluation, target)) {
+		evaluation.refused = true;
+		return false;
+	}
+	++evaluation.storeMutations;
+	return true;
+}
+
+private bool writeRegallocCoreAttribute(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target, ulong coreId, doir.core.components.semantics.Comptime value, const(doir.core.components.semantics.Comptime)[] fields) {
+	alias Core = doir.core.components.types.CoreAttributeId;
+	if (coreId == Core.physicalRegister && fields.length >= 3) {
+		immutable kind = fields[0].bits != 0 ? doir.core.components.lowering.PhysicalReg.Kind.spill : doir.core.components.lowering.PhysicalReg.Kind.register;
+		immutable slot = kind == doir.core.components.lowering.PhysicalReg.Kind.spill ? cast(uint) cast(int) fields[2].bits : cast(uint) fields[1].bits;
+		return writePerTargetOwned(evaluation, target, doir.core.components.lowering.PhysicalReg(slot, kind));
+	}
+	if (coreId == Core.frameLayout && fields.length >= 4) {
+		doir.core.components.lowering.FrameLayout layout;
+		layout.frameSize = fields[0].bits;
+		layout.frameAlignment = fields[1].bits != 0 ? fields[1].bits : 16;
+		layout.calleeSavedMask = fields[3].bits;
+		uint written = 0;
+		foreach (uint reg; 0 .. 64) {
+			if ((layout.calleeSavedMask & (1UL << reg)) == 0) continue;
+			if (written < doir.core.components.lowering.maxCalleeSavedRegisters) layout.calleeSaved[written++] = reg;
+		}
+		layout.calleeSavedCount = fields[2].bits != 0 ? cast(uint) fields[2].bits : written;
+		return writePerTargetOwned(evaluation, target, layout);
+	}
+	if (coreId == Core.stackOffset) {
+		long offset = 0;
+		if (fields.length >= 1) offset = cast(long) fields[0].bits;
+		else if (value.kind == doir.core.components.semantics.ComptimeKind.integer) offset = cast(long) value.bits;
+		else return reportCoreWriteError(evaluation, site, "stack_offset");
+		return writePerTargetOwned(evaluation, target, doir.core.components.lowering.StackOffset(offset));
+	}
+	return reportCoreWriteError(evaluation, site, "frame_layout");
+}
+
+private bool writeSyntaxCoreAttribute(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target, ulong coreId, doir.core.components.semantics.Comptime value, const(doir.core.components.semantics.Comptime)[] fields) {
+	alias Core = doir.core.components.types.CoreAttributeId;
+	if (coreId == Core.syntaxNode && fields.length >= 8) {
+		doir.core.components.types.SyntaxNode node;
+		node.startByte = cast(size_t) fields[0].bits;
+		node.byteLength = cast(uint) fields[1].bits;
+		node.firstToken = cast(uint) fields[2].bits;
+		node.tokenCount = cast(uint) fields[3].bits;
+		node.ruleId = cast(uint) fields[4].bits;
+		node.tokenKind = cast(ushort) fields[5].bits;
+		node.kind = cast(doir.core.components.types.SyntaxNodeKind) fields[6].bits;
+		node.flags = cast(ubyte) fields[7].bits;
+		return writeOwnedComponent(evaluation, target, node);
+	}
+	if (coreId == Core.syntaxParent) {
+		ecrs.registry.EntityId parentEntity = ecrs.registry.invalidEntity;
+		if (fields.length >= 1 && fields[0].kind == doir.core.components.semantics.ComptimeKind.entity) parentEntity = fields[0].entity;
+		else if (value.kind == doir.core.components.semantics.ComptimeKind.entity) parentEntity = value.entity;
+		else return reportCoreWriteError(evaluation, site, "syntax_parent");
+		return writeOwnedComponent(evaluation, target, doir.core.components.types.SyntaxParent([parentEntity]));
+	}
+	if (coreId == Core.syntaxDiagnostic && fields.length >= 8) {
+		doir.core.components.types.SyntaxDiagnostic diagnostic;
+		diagnostic.startByte = cast(size_t) fields[0].bits;
+		diagnostic.endByte = cast(size_t) fields[1].bits;
+		diagnostic.code = fields[2].kind == doir.core.components.semantics.ComptimeKind.bytes ? doir.core.strings.StringId(cast(uint) fields[2].bits) : doir.core.strings.unnamed;
+		diagnostic.message = fields[3].kind == doir.core.components.semantics.ComptimeKind.bytes ? doir.core.strings.StringId(cast(uint) fields[3].bits) : doir.core.strings.unnamed;
+		diagnostic.expected = fields[4].kind == doir.core.components.semantics.ComptimeKind.bytes ? doir.core.strings.StringId(cast(uint) fields[4].bits) : doir.core.strings.unnamed;
+		diagnostic.failureLabel = cast(uint) fields[5].bits;
+		diagnostic.severity = cast(ubyte) fields[6].bits;
+		diagnostic.targetNode = fields[7].kind == doir.core.components.semantics.ComptimeKind.entity ? fields[7].entity : ecrs.registry.invalidEntity;
+		return writeOwnedComponent(evaluation, target, diagnostic);
+	}
+	return reportCoreWriteError(evaluation, site, "syntax_node");
+}
+
+private bool writeSemanticCoreAttribute(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId target, ulong coreId, doir.core.components.semantics.Comptime value, const(doir.core.components.semantics.Comptime)[] fields) {
+	alias Core = doir.core.components.types.CoreAttributeId;
+	if (coreId == Core.aliasScope && fields.length >= 2)
+		return writeOwnedComponent(evaluation, target, doir.core.components.types.AliasScope([fields[0].entity], fields[1].bits));
+	if (coreId == Core.noAlias) {
+		ecrs.registry.EntityId scopeEntity = ecrs.registry.invalidEntity;
+		if (fields.length >= 1 && fields[0].kind == doir.core.components.semantics.ComptimeKind.entity) scopeEntity = fields[0].entity;
+		else if (value.kind == doir.core.components.semantics.ComptimeKind.entity) scopeEntity = value.entity;
+		return writeOwnedComponent(evaluation, target, doir.core.components.types.NoAlias([scopeEntity]));
+	}
+	if (coreId == Core.tbaaType && fields.length >= 4) {
+		immutable tag = fields[1].kind == doir.core.components.semantics.ComptimeKind.bytes ? doir.core.strings.StringId(cast(uint) fields[1].bits) : doir.core.strings.unnamed;
+		return writeOwnedComponent(evaluation, target, doir.core.components.types.TbaaType([fields[0].entity], tag, fields[2].bits, cast(ubyte) fields[3].bits));
+	}
+	if (coreId == Core.pointerProvenance && fields.length >= 2)
+		return writeOwnedComponent(evaluation, target, doir.core.components.types.PointerProvenance([fields[0].entity], cast(doir.core.components.types.PointerProvenanceKind) fields[1].bits));
+	if (coreId == Core.gcRoot && fields.length >= 2)
+		return writeOwnedComponent(evaluation, target, doir.core.components.types.GcRoot([fields[0].entity], cast(doir.core.components.types.GcRootKind) fields[1].bits));
+	if (coreId == Core.gcSafepoint && fields.length >= 3)
+		return writePerTargetOwned(evaluation, target, doir.core.components.lowering.GcSafepoint([fields[0].entity], fields[1].bits, fields[2].bits));
+	if (coreId == Core.unwindLsda && fields.length >= 4)
+		return writePerTargetOwned(evaluation, target, doir.core.components.lowering.UnwindLsda([fields[0].entity, fields[1].entity], fields[2].bits, cast(ubyte) fields[3].bits));
+	return reportCoreWriteError(evaluation, site, "semantic_attribute");
 }
 
 private bool writeOwnedComponent(C)(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, C component) {
@@ -858,6 +1013,25 @@ private size_t storageComponentIdForCore(ulong coreId, uint activeTarget) {
 	if (coreId == Core.linkerMetadata) return ecrs.registry.componentId!(doir.core.components.types.LinkerMetadata)();
 	if (coreId == Core.exceptionPersonality) return ecrs.registry.componentId!(doir.core.components.types.ExceptionPersonality)();
 	if (coreId == Core.fieldLayout) return doir.core.components.lowering.perTargetComponent!(doir.core.components.types.FieldLayout)(activeTarget);
+	return storageComponentIdForExtendedCore(coreId, activeTarget);
+}
+
+private size_t storageComponentIdForExtendedCore(ulong coreId, uint activeTarget) {
+	alias Core = doir.core.components.types.CoreAttributeId;
+	if (coreId == Core.frameLayout) return doir.core.components.lowering.perTargetComponent!(doir.core.components.lowering.FrameLayout)(activeTarget);
+	if (coreId == Core.stackOffset) return doir.core.components.lowering.perTargetComponent!(doir.core.components.lowering.StackOffset)(activeTarget);
+	if (coreId == Core.syntaxNode) return ecrs.registry.componentId!(doir.core.components.types.SyntaxNode)();
+	if (coreId == Core.syntaxChildren) return ecrs.registry.componentId!(doir.core.components.types.SyntaxChildren)();
+	if (coreId == Core.syntaxParent) return ecrs.registry.componentId!(doir.core.components.types.SyntaxParent)();
+	if (coreId == Core.syntaxTokens) return ecrs.registry.componentId!(doir.core.components.types.SyntaxTokens)();
+	if (coreId == Core.syntaxDiagnostic) return ecrs.registry.componentId!(doir.core.components.types.SyntaxDiagnostic)();
+	if (coreId == Core.aliasScope) return ecrs.registry.componentId!(doir.core.components.types.AliasScope)();
+	if (coreId == Core.noAlias) return ecrs.registry.componentId!(doir.core.components.types.NoAlias)();
+	if (coreId == Core.tbaaType) return ecrs.registry.componentId!(doir.core.components.types.TbaaType)();
+	if (coreId == Core.pointerProvenance) return ecrs.registry.componentId!(doir.core.components.types.PointerProvenance)();
+	if (coreId == Core.gcRoot) return ecrs.registry.componentId!(doir.core.components.types.GcRoot)();
+	if (coreId == Core.gcSafepoint) return doir.core.components.lowering.perTargetComponent!(doir.core.components.lowering.GcSafepoint)(activeTarget);
+	if (coreId == Core.unwindLsda) return doir.core.components.lowering.perTargetComponent!(doir.core.components.lowering.UnwindLsda)(activeTarget);
 	return fp.pointer.notFound;
 }
 
@@ -1254,7 +1428,155 @@ private doir.core.host.HookResult projectCoreLoweringField(ref doir.core.evaluat
 		else return doir.core.host.HookResult.pending;
 		return doir.core.host.HookResult.done;
 	}
+	if (coreId == Core.frameLayout || coreId == Core.stackOffset)
+		return projectRegallocCoreField(*store, target, coreId, targetIndex, fieldName, outValue);
+	if (coreId >= Core.syntaxNode && coreId <= Core.syntaxDiagnostic)
+		return projectSyntaxCoreField(evaluation, target, coreId, fieldName, outValue);
+	if (coreId >= Core.aliasScope && coreId <= Core.unwindLsda)
+		return projectSemanticCoreField(evaluation, target, coreId, targetIndex, fieldName, outValue);
 	return projectCoreMetadataField(evaluation, target, coreId, fieldName, outValue);
+}
+
+private doir.core.host.HookResult projectRegallocCoreField(ref const ecrs.context.Context store, ecrs.registry.EntityId target, ulong coreId, uint targetIndex, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+	alias Core = doir.core.components.types.CoreAttributeId;
+	if (coreId == Core.frameLayout) {
+		const layout = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.FrameLayout)(store, target, targetIndex);
+		if (layout is null) return doir.core.host.HookResult.pending;
+		if (fieldName == "frame_size") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], layout.frameSize, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "frame_alignment") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], layout.frameAlignment, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "callee_saved_count") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], layout.calleeSavedCount, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "callee_saved_mask") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], layout.calleeSavedMask, doir.core.components.semantics.ComptimeKind.integer);
+		else return doir.core.host.HookResult.pending;
+		return doir.core.host.HookResult.done;
+	}
+	const stack = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.StackOffset)(store, target, targetIndex);
+	if (stack is null || fieldName != "offset") return doir.core.host.HookResult.pending;
+	outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) stack.offset, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
+}
+
+private doir.core.host.HookResult projectSyntaxCoreField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ulong coreId, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+	auto store = evaluation.store;
+	alias Core = doir.core.components.types.CoreAttributeId;
+	if (coreId == Core.syntaxNode) {
+		const node = ecrs.context.findComponent!(doir.core.components.types.SyntaxNode)(*store, target);
+		if (node is null) return doir.core.host.HookResult.pending;
+		if (fieldName == "start_byte") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], node.startByte, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "byte_length") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], node.byteLength, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "first_token") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], node.firstToken, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "token_count") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], node.tokenCount, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "rule_id") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], node.ruleId, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "token_kind") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], node.tokenKind, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "kind") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) node.kind, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "flags") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], node.flags, doir.core.components.semantics.ComptimeKind.integer);
+		else return doir.core.host.HookResult.pending;
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.syntaxChildren && fieldName == "count") {
+		const children = ecrs.context.findComponent!(doir.core.components.types.SyntaxChildren)(*store, target);
+		if (children is null) return doir.core.host.HookResult.pending;
+		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], fp.dynarray.size(children.related), doir.core.components.semantics.ComptimeKind.integer);
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.syntaxParent && fieldName == "parent") {
+		const parent = ecrs.context.findComponent!(doir.core.components.types.SyntaxParent)(*store, target);
+		if (parent is null) return doir.core.host.HookResult.pending;
+		outValue = doir.core.components.semantics.Comptime([parent.parent], 0, doir.core.components.semantics.ComptimeKind.entity);
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.syntaxTokens && fieldName == "count") {
+		const tokens = ecrs.context.findComponent!(doir.core.components.types.SyntaxTokens)(*store, target);
+		if (tokens is null) return doir.core.host.HookResult.pending;
+		outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], fp.dynarray.size(tokens.tokens), doir.core.components.semantics.ComptimeKind.integer);
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.syntaxDiagnostic) return projectSyntaxDiagnosticField(evaluation, target, fieldName, outValue);
+	return doir.core.host.HookResult.pending;
+}
+
+private doir.core.host.HookResult projectSyntaxDiagnosticField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+	const diagnostic = ecrs.context.findComponent!(doir.core.components.types.SyntaxDiagnostic)(*evaluation.store, target);
+	if (diagnostic is null) return doir.core.host.HookResult.pending;
+	if (fieldName == "start_byte") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], diagnostic.startByte, doir.core.components.semantics.ComptimeKind.integer);
+	else if (fieldName == "end_byte") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], diagnostic.endByte, doir.core.components.semantics.ComptimeKind.integer);
+	else if (fieldName == "code") return projectStringIdField(evaluation, diagnostic.code, outValue);
+	else if (fieldName == "message") return projectStringIdField(evaluation, diagnostic.message, outValue);
+	else if (fieldName == "expected") return projectStringIdField(evaluation, diagnostic.expected, outValue);
+	else if (fieldName == "failure_label") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], diagnostic.failureLabel, doir.core.components.semantics.ComptimeKind.integer);
+	else if (fieldName == "severity") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], diagnostic.severity, doir.core.components.semantics.ComptimeKind.integer);
+	else if (fieldName == "target_node") outValue = doir.core.components.semantics.Comptime([diagnostic.targetNode], 0, doir.core.components.semantics.ComptimeKind.entity);
+	else return doir.core.host.HookResult.pending;
+	return doir.core.host.HookResult.done;
+}
+
+private doir.core.host.HookResult projectSemanticCoreField(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ulong coreId, uint targetIndex, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+	auto store = evaluation.store;
+	alias Core = doir.core.components.types.CoreAttributeId;
+	if (coreId == Core.aliasScope) {
+		const item = ecrs.context.findComponent!(doir.core.components.types.AliasScope)(*store, target);
+		if (item is null) return doir.core.host.HookResult.pending;
+		if (fieldName == "domain") outValue = doir.core.components.semantics.Comptime([item.domain], 0, doir.core.components.semantics.ComptimeKind.entity);
+		else if (fieldName == "scope_id") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], item.scopeId, doir.core.components.semantics.ComptimeKind.integer);
+		else return doir.core.host.HookResult.pending;
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.noAlias && fieldName == "scope_entity") {
+		const item = ecrs.context.findComponent!(doir.core.components.types.NoAlias)(*store, target);
+		if (item is null) return doir.core.host.HookResult.pending;
+		outValue = doir.core.components.semantics.Comptime([item.scopeEntity], 0, doir.core.components.semantics.ComptimeKind.entity);
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.tbaaType) {
+		const item = ecrs.context.findComponent!(doir.core.components.types.TbaaType)(*store, target);
+		if (item is null) return doir.core.host.HookResult.pending;
+		if (fieldName == "parent_type") outValue = doir.core.components.semantics.Comptime([item.parentType], 0, doir.core.components.semantics.ComptimeKind.entity);
+		else if (fieldName == "tag") return projectStringIdField(evaluation, item.tag, outValue);
+		else if (fieldName == "offset_bytes") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], item.offsetBytes, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "is_const") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], item.isConst, doir.core.components.semantics.ComptimeKind.integer);
+		else return doir.core.host.HookResult.pending;
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.pointerProvenance) {
+		const item = ecrs.context.findComponent!(doir.core.components.types.PointerProvenance)(*store, target);
+		if (item is null) return doir.core.host.HookResult.pending;
+		if (fieldName == "origin") outValue = doir.core.components.semantics.Comptime([item.origin], 0, doir.core.components.semantics.ComptimeKind.entity);
+		else if (fieldName == "kind") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) item.kind, doir.core.components.semantics.ComptimeKind.integer);
+		else return doir.core.host.HookResult.pending;
+		return doir.core.host.HookResult.done;
+	}
+	return projectRuntimeCoreField(*store, target, coreId, targetIndex, fieldName, outValue);
+}
+
+private doir.core.host.HookResult projectRuntimeCoreField(ref const ecrs.context.Context store, ecrs.registry.EntityId target, ulong coreId, uint targetIndex, const(char)[] fieldName, ref doir.core.components.semantics.Comptime outValue) {
+	alias Core = doir.core.components.types.CoreAttributeId;
+	if (coreId == Core.gcRoot) {
+		const item = ecrs.context.findComponent!(doir.core.components.types.GcRoot)(store, target);
+		if (item is null) return doir.core.host.HookResult.pending;
+		if (fieldName == "metadata") outValue = doir.core.components.semantics.Comptime([item.metadata], 0, doir.core.components.semantics.ComptimeKind.entity);
+		else if (fieldName == "kind") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) item.kind, doir.core.components.semantics.ComptimeKind.integer);
+		else return doir.core.host.HookResult.pending;
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.gcSafepoint) {
+		const item = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.GcSafepoint)(store, target, targetIndex);
+		if (item is null) return doir.core.host.HookResult.pending;
+		if (fieldName == "statepoint") outValue = doir.core.components.semantics.Comptime([item.statepoint], 0, doir.core.components.semantics.ComptimeKind.entity);
+		else if (fieldName == "safepoint_id") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], item.safepointId, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "code_offset") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], item.codeOffset, doir.core.components.semantics.ComptimeKind.integer);
+		else return doir.core.host.HookResult.pending;
+		return doir.core.host.HookResult.done;
+	}
+	if (coreId == Core.unwindLsda) {
+		const item = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.UnwindLsda)(store, target, targetIndex);
+		if (item is null) return doir.core.host.HookResult.pending;
+		if (fieldName == "landing_pad") outValue = doir.core.components.semantics.Comptime([item.landingPad], 0, doir.core.components.semantics.ComptimeKind.entity);
+		else if (fieldName == "action_type") outValue = doir.core.components.semantics.Comptime([item.actionType], 0, doir.core.components.semantics.ComptimeKind.entity);
+		else if (fieldName == "type_index") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], item.typeIndex, doir.core.components.semantics.ComptimeKind.integer);
+		else if (fieldName == "is_cleanup") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], item.isCleanup, doir.core.components.semantics.ComptimeKind.integer);
+		else return doir.core.host.HookResult.pending;
+		return doir.core.host.HookResult.done;
+	}
+	return doir.core.host.HookResult.pending;
 }
 
 private doir.core.host.HookResult projectStringIdField(ref doir.core.evaluation.Evaluation evaluation, doir.core.strings.StringId raw, ref doir.core.components.semantics.Comptime outValue) {
@@ -1387,4 +1709,58 @@ private doir.core.host.HookResult projectAggregateEntityField(ref doir.core.eval
 	assert(compilerAttributesGetHook(&evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, regArgs.ptr, 2, &regHandle) == doir.core.host.HookResult.done, "gets target 1 physical register handle");
 	assert(projectField(evaluation, ecrs.registry.invalidEntity, regHandle, frameOffsetField, projected) == doir.core.host.HookResult.done, "projects target 1 spill offset");
 	assert(projected.bits == 16, "target 1 spill offset is 16");
+}
+
+@system unittest { // Level-0 schemas 22..35 support mark, set, has, get, query, and field projection across targets (AT-Core)
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+	scope(exit) doir.core.evaluation.free(evaluation);
+
+	immutable fnEntity = ecrs.context.addEntity(store);
+	immutable nodeEntity = ecrs.context.addEntity(store);
+	immutable ptrEntity = ecrs.context.addEntity(store);
+	immutable domainEntity = ecrs.context.addEntity(store);
+	immutable padEntity = ecrs.context.addEntity(store);
+
+	// Target-keyed FrameLayout (22), StackOffset (23), GcSafepoint (34), UnwindLsda (35).
+	assert(doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.FrameLayout)(store, fnEntity, 0, doir.core.components.lowering.FrameLayout(48, 16, 0x18, 2)), "sets frame layout");
+	assert(doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.StackOffset)(store, ptrEntity, 0, doir.core.components.lowering.StackOffset(-16)), "sets stack offset");
+	assert(doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.GcSafepoint)(store, fnEntity, 0, doir.core.components.lowering.GcSafepoint([ptrEntity], 9, 32)), "sets safepoint");
+	assert(doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.UnwindLsda)(store, fnEntity, 0, doir.core.components.lowering.UnwindLsda([padEntity, domainEntity], 3, 1)), "sets unwind LSDA");
+	*ecrs.context.addComponent!(doir.core.components.types.SyntaxNode)(store, nodeEntity) = doir.core.components.types.SyntaxNode(10, 4, 2, 1, 7, 5, doir.core.components.types.SyntaxNodeKind.token, 1);
+	*ecrs.context.addComponent!(doir.core.components.types.AliasScope)(store, ptrEntity) = doir.core.components.types.AliasScope([domainEntity], 42);
+	*ecrs.context.addComponent!(doir.core.components.types.TbaaType)(store, ptrEntity) = doir.core.components.types.TbaaType([domainEntity], doir.core.strings.intern(strings, "int"), 8, 1);
+
+	// Mark NoAlias (30) via compiler.attributes.mark hook.
+	immutable doir.core.components.semantics.Comptime[2] markArgs = [
+		doir.core.components.semantics.Comptime([ptrEntity], 0, doir.core.components.semantics.ComptimeKind.entity),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], doir.core.components.types.CoreAttributeId.noAlias, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	doir.core.components.semantics.Comptime markOut;
+	assert(compilerAttributesMarkHook(&evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, markArgs.ptr, 2, &markOut) == doir.core.host.HookResult.done, "marks NoAlias");
+	assert(hasCoreAttribute(evaluation, ptrEntity, doir.core.components.types.CoreAttributeId.noAlias, doir.core.positions.end), "NoAlias is present after mark");
+	assert(hasCoreAttribute(evaluation, fnEntity, doir.core.components.types.CoreAttributeId.frameLayout, doir.core.positions.end), "FrameLayout is present on target 0");
+	assert(queryCount(evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, doir.core.components.types.CoreAttributeId.syntaxNode) == 1, "queries SyntaxNode");
+	assert(queryAt(evaluation, ecrs.registry.invalidEntity, ecrs.registry.invalidEntity, doir.core.components.types.CoreAttributeId.aliasScope, 0) == ptrEntity, "queries AliasScope");
+
+	immutable frameSizeField = ecrs.context.addEntity(store);
+	immutable startByteField = ecrs.context.addEntity(store);
+	immutable landingPadField = ecrs.context.addEntity(store);
+	ecrs.context.addComponent!(doir.core.components.ast.Name)(store, frameSizeField).value = doir.core.strings.intern(strings, "frame_size");
+	ecrs.context.addComponent!(doir.core.components.ast.Name)(store, startByteField).value = doir.core.strings.intern(strings, "start_byte");
+	ecrs.context.addComponent!(doir.core.components.ast.Name)(store, landingPadField).value = doir.core.strings.intern(strings, "landing_pad");
+
+	doir.core.components.semantics.Comptime projected;
+	immutable frameHandle = doir.core.components.semantics.Comptime([fnEntity], doir.core.components.types.CoreAttributeId.frameLayout, doir.core.components.semantics.ComptimeKind.coreAttribute);
+	assert(projectField(evaluation, ecrs.registry.invalidEntity, frameHandle, frameSizeField, projected) == doir.core.host.HookResult.done, "projects frame_size");
+	assert(projected.bits == 48, "frame_size matches 48");
+	immutable syntaxHandle = doir.core.components.semantics.Comptime([nodeEntity], doir.core.components.types.CoreAttributeId.syntaxNode, doir.core.components.semantics.ComptimeKind.coreAttribute);
+	assert(projectField(evaluation, ecrs.registry.invalidEntity, syntaxHandle, startByteField, projected) == doir.core.host.HookResult.done, "projects syntax start_byte");
+	assert(projected.bits == 10, "syntax start_byte matches 10");
+	immutable lsdaHandle = doir.core.components.semantics.Comptime([fnEntity], doir.core.components.types.CoreAttributeId.unwindLsda, doir.core.components.semantics.ComptimeKind.coreAttribute);
+	assert(projectField(evaluation, ecrs.registry.invalidEntity, lsdaHandle, landingPadField, projected) == doir.core.host.HookResult.done, "projects unwind landing_pad");
+	assert(projected.entity == padEntity, "unwind landing_pad matches padEntity");
 }

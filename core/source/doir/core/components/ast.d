@@ -65,7 +65,8 @@ enum ReservedUnique : size_t {
 	functionPointer = 7, /// Every `std.types.function_pointer` (`FP-Type`).
 	bfloat = 8, /// Every `compiler.bfloat_base_type` (`S-Numeric`, `N-Float`).
 	extendedFloat = 9, /// Every `compiler.extended_float_base_type` (`S-Numeric`, `N-Float`, `T-Optional`).
-	firstFresh = 10, /// The first discriminator a fresh type may take.
+	error = 10, /// `compiler.error_type`, the poison error sentinel (`S-Error`).
+	firstFresh = 11, /// The first discriminator a fresh type may take.
 }
 
 /// Makes this entity another name for a binding (`A-Res`).

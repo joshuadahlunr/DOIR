@@ -217,6 +217,8 @@ Lowered lowerFunction(ref doir.core.evaluation.Evaluation evaluation, ecrs.regis
 
 	if (evaluation.demand.createEntity is null) free(*evaluation.store, lowered);
 	else freeArrays(lowered);
+	if (evaluation.poisoned)
+		return failLowering(evaluation, routine, "S-Error: cannot lower code containing poisoned `compiler.error_type` bindings", "fix the earlier syntax or type error before generating code");
 	auto store = evaluation.store;
 	if (!doir.core.evaluation.read(evaluation, reads, routine)) return Lowered.failed;
 	doir.core.types.demand(evaluation, routine);
@@ -290,6 +292,8 @@ Lowered lowerProgram(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 
 	if (evaluation.demand.createEntity is null) free(*evaluation.store, lowered);
 	else freeArrays(lowered);
+	if (evaluation.poisoned)
+		return failLowering(evaluation, program, "S-Error: cannot lower code containing poisoned `compiler.error_type` bindings", "fix the earlier syntax or type error before generating code");
 	auto store = evaluation.store;
 	if (!doir.core.evaluation.read(evaluation, reads, program)) return Lowered.failed;
 	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*store, program))
@@ -597,6 +601,7 @@ private struct StandardHandles {
 	ecrs.registry.EntityId u32Type = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId f64Type = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId entityType = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId labelType = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId voidType = ecrs.registry.invalidEntity;
 }
 
@@ -770,6 +775,9 @@ private StandardHandles collectHandles(ref doir.core.evaluation.Evaluation evalu
 	handles.entityType = findStd(evaluation, "meta", "entity");
 	if (handles.entityType == ecrs.registry.invalidEntity)
 		handles.entityType = findCompiler(evaluation, "entity");
+	handles.labelType = findCompiler(evaluation, "label");
+	if (handles.labelType == ecrs.registry.invalidEntity)
+		handles.labelType = handles.entityType;
 	handles.voidType = doir.core.resolution.builtinNamed(evaluation, "void");
 	return handles;
 }
@@ -897,7 +905,7 @@ private ecrs.registry.EntityId createPendingLabel(ref State state, ecrs.registry
 	if (state.handles.placeLabel == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
 	immutable label = createDetached(state, source, role);
 	if (label == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
-	return populateCall(state, label, state.handles.placeLabel, state.handles.entityType, null) ? label : ecrs.registry.invalidEntity;
+	return populateCall(state, label, state.handles.placeLabel, state.handles.labelType, null) ? label : ecrs.registry.invalidEntity;
 }
 
 
@@ -1092,7 +1100,7 @@ private bool precreateLabels(ref State state, ecrs.registry.EntityId blockEntity
 		if (doir.core.folding.stdPath(*state.evaluation, doir.core.types.through(*store, call.callee), buffer) != "place_label") continue;
 		immutable label = createPendingLabel(state, entry, doir.core.components.lowering.RegionRole.statement);
 		if (label == ecrs.registry.invalidEntity) return false;
-		if (!pushBinding(state, Binding(entry, label, state.handles.entityType, doir.core.components.semantics.Comptime([label], 0, doir.core.components.semantics.ComptimeKind.entity), BindingKind.label)))
+		if (!pushBinding(state, Binding(entry, label, state.handles.labelType, doir.core.components.semantics.Comptime([label], 0, doir.core.components.semantics.ComptimeKind.entity), BindingKind.label)))
 			return false;
 	}
 	return true;
@@ -1199,7 +1207,8 @@ private Lowered lowerLine(ref State state, ecrs.registry.EntityId line, size_t d
 	const given = fp.dynarray.slice(givenBuf);
 	if (isIndirect)
 		return emitIndirectCall(state, line, indirectTarget, given, yield);
-	if (hasRuntime && doir.core.types.shapeOf(*store, callee) == doir.core.types.Shape.aggregate)
+	if (hasRuntime && doir.core.types.shapeOf(*store, callee) == doir.core.types.Shape.aggregate
+		&& !(state.mode == LowerMode.comptime && isCoreAttributeStruct(*store, callee)))
 		return lowerAggregateConstruct(state, line, callee, given);
 	return dispatchLoweredCall(state, line, callee, path, builtinName, given, hasRuntime, depth, mode, yield);
 }
@@ -2352,6 +2361,12 @@ private Lowered emitIndirectCall(ref State state, ecrs.registry.EntityId line, r
 		return lowerTerminator(state, line, true, returned[], yield);
 	}
 	return lowerTerminator(state, line, true, null, yield);
+}
+
+private bool isCoreAttributeStruct(ref const ecrs.context.Context store, ecrs.registry.EntityId typeEntity) {
+	const attrId = ecrs.context.findComponent!(doir.core.components.types.AttributeId)(store, typeEntity);
+	return attrId !is null && attrId.value >= doir.core.components.types.CoreAttributeId.location
+		&& attrId.value <= doir.core.components.types.CoreAttributeId.unwindLsda;
 }
 
 private Lowered lowerAggregateConstruct(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId aggType, const(Binding)[] given) {

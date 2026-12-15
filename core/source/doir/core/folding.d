@@ -403,7 +403,7 @@ private Folding foldCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 				return Folding.failed;
 			}
 		}
-	immutable outcome = dispatch(evaluation, site, declaration, callee, fp.dynarray.slice(values), fp.dynarray.slice(sources), depth, result);
+	immutable outcome = dispatch(evaluation, site, declaration, callee, fp.dynarray.slice(values), fp.dynarray.slice(sources), depth, false, result);
 	if (outcome == Folding.folded && fp.string.startsWith(stdName, "os."))
 		doir.core.evaluation.recordTargetSensitivity(evaluation, doir.core.evaluation.TargetSensitivity.osNamespace, site);
 	return outcome;
@@ -469,7 +469,7 @@ private Folding foldInlineBootstrap(ref doir.core.evaluation.Evaluation evaluati
 
 // Runs the call `declaration` holds of `callee` on `values`: a host hook, a builtin, or an inlined body.
 // bounded: `IL-Chain`, the depth `inline` asserts
-private Folding dispatch(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId declaration, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)[] values, const(ecrs.registry.EntityId)[] sources, size_t depth, ref doir.core.components.semantics.Comptime result) {
+private Folding dispatch(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId declaration, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)[] values, const(ecrs.registry.EntityId)[] sources, size_t depth, bool freshHolder, ref doir.core.components.semantics.Comptime result) {
 	if (++evaluation.steps > doir.core.limits.maxSteps) {
 		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "IL-Steps: this comptime evaluation runs more calls than IL-Steps allows", stepsHint); // a refusal sets `refused`
 		return Folding.failed;
@@ -486,7 +486,7 @@ private Folding dispatch(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 		return Folding.folded;
 	}
 	if (doir.core.types.shapeOf(*evaluation.store, callee) == doir.core.types.Shape.aggregate) {
-		return foldAggregateConstructor(evaluation, site, declaration, callee, values, depth, result);
+		return foldAggregateConstructor(evaluation, site, declaration, callee, values, depth, freshHolder, result);
 	}
 	immutable lookup = hookOf(evaluation, callee);
 	if (lookup.hook !is null) return fromHookResult(lookup.hook(&evaluation, site, declaration, callee, values.ptr, values.length, &result));
@@ -527,7 +527,7 @@ private Folding foldBoundQuery(ref doir.core.evaluation.Evaluation evaluation, e
 }
 
 // Folds a comptime aggregate constructor, recording field values in `ComptimeAggregate` for `compiler.field_of` and `compiler.attributes.set` (`TF-Construct`, `AT-Core`).
-private Folding foldAggregateConstructor(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId declaration, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)[] values, size_t depth, ref doir.core.components.semantics.Comptime result) {
+private Folding foldAggregateConstructor(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId declaration, ecrs.registry.EntityId callee, const(doir.core.components.semantics.Comptime)[] values, size_t depth, bool freshHolder, ref doir.core.components.semantics.Comptime result) {
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
 	scope(exit) fp.dynarray.free(fields);
 	if (!doir.core.types.fieldsOf(evaluation, callee, fields)) return Folding.failed;
@@ -536,7 +536,7 @@ private Folding foldAggregateConstructor(ref doir.core.evaluation.Evaluation eva
 	if (values.length != expected) return Folding.pending;
 	auto store = evaluation.store;
 	ecrs.registry.EntityId holder = declaration;
-	if (depth > 0) {
+	if (freshHolder || depth > 0) {
 		holder = doir.core.evaluation.createEntity(evaluation, site);
 		if (holder == ecrs.registry.invalidEntity
 			|| !ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, holder, doir.core.components.ast.TypeOf([callee]))
@@ -980,7 +980,7 @@ Folding foldCallWith(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 	if (evaluation.strings is null) return Folding.pending;
 	immutable priorSteps = evaluation.steps;
 	scope(exit) if (priorSteps == 0) evaluation.steps = 0;
-	immutable folded = dispatch(evaluation, site, declaration, through(*evaluation.store, call.callee), values, null, 0, result);
+	immutable folded = dispatch(evaluation, site, declaration, through(*evaluation.store, call.callee), values, null, 0, true, result);
 	if (folded == Folding.folded) typeByDestination(evaluation, declaration, result);
 	return folded;
 }

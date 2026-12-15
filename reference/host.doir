@@ -54,6 +54,10 @@ host_services : namespace = {
 		set_source_location : (target: compiler.entity, file: compiler.byte_pointer, byte_start: compiler.pointer_sized, byte_end: compiler.pointer_sized) -> compiler.entity
 		add_extra_successor : (statement: compiler.entity, target_label: compiler.label) -> compiler.entity
 		extra_successor_at : (statement: compiler.entity, index: compiler.pointer_sized) -> compiler.label
+		use_count : (target: compiler.entity) -> compiler.pointer_sized
+		use_at : (target: compiler.entity, index: compiler.pointer_sized) -> compiler.entity
+		report_diagnostic : (severity: compiler.byte, message: compiler.byte_pointer, help: compiler.byte_pointer, target: compiler.entity) -> compiler.entity
+		verify : (scope: compiler.entity) -> compiler.bit
 	}
 
 	// Irreducible entity handle conversions, memoized type formers, overloads, target liveness, and source-line decoding (`RF-Entity`, `M-Ctor`, `SIMD-Vector`, `TF-Overload`).

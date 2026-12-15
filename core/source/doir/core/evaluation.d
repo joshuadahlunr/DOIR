@@ -256,6 +256,27 @@ struct NamedAttributeId {
 	ulong id; /// Assigned unique positive attribute id.
 }
 
+/// One distinct call user of a target binding and how many operand slots (callee plus arguments) reference it (`IR-Build`).
+struct UseEntry {
+	ecrs.registry.EntityId user = ecrs.registry.invalidEntity; /// Call entity using the target binding.
+	uint count = 0; /// Multiplicity of operand references from `user`.
+}
+
+/// Per-entity list of distinct call users (`IR-Build`).
+struct UseList {
+	fp.dynarray.DynamicArray!UseEntry items; /// Owned list of distinct call users.
+}
+
+/// Lazy-built incremental value def-use index synchronized against `libECRS` component generations (`IR-Build`).
+struct UseIndex {
+	fp.dynarray.DynamicArray!UseList lists; /// Per-entity use lists indexed by `EntityId`.
+	size_t syncedCallGen = 0; /// Last `Call` component generation reflected in `lists`.
+	size_t syncedInputsGen = 0; /// Last `FunctionInputs` component generation reflected in `lists`.
+	size_t syncedParentGen = 0; /// Last `Parent` component generation reflected in `lists`.
+	size_t syncedEntityCount = 0; /// Last live entity count reflected in `lists`.
+	bool valid = false; /// True while `lists` matches the active store state.
+}
+
 /// The evaluation of a store's declarations.
 /// `strings` names declarations in messages, and `positions` orders a cycle's report from its lexically first member; either may be null, which describes entities by id and orders them by id.
 struct Evaluation {
@@ -319,7 +340,10 @@ struct Evaluation {
 	void* externalContext = null; /// Borrowed context passed to `externalHook`, or null.
 	bool checkTerminators = false; /// When true, executable blocks must end with a `Flags.Terminator` or `Flags.Tail` call (`WF-Term`).
 	bool requireEntryTerminator = false; /// When true alongside `checkTerminators`, `program`'s root block must also end with a terminator (`L-Entry`).
+	bool poisoned = false; /// Set whenever any binding carries `compiler.error_type`, refusing final codegen (`S-Error`).
+	bool verifyPasses = false; /// When true (`--verify-passes`), structural `IR-Invariants` and `T-Legal` checks run after passes.
 	uint nameIndexEpoch = 0; /// Monotonic epoch bumped whenever `std.import`, `paste`, or `ir_builder` invalidates a block's `NameIndex` mid-revision.
+	UseIndex useIndex; /// Lazy-built incremental value def-use index (`IR-Build`); owned.
 }
 
 /// Reads `path` through `evaluation.readFileHook` when installed, falling back to `evaluation.readFile`.
@@ -375,6 +399,10 @@ void free(ref Evaluation evaluation) {
 	fp.dynarray.free(evaluation.diagnostics);
 	fp.dynarray.free(evaluation.namedAttributeIds);
 	fp.dynarray.free(evaluation.inlinedCalls);
+	foreach (ref list; fp.dynarray.slice(evaluation.useIndex.lists))
+		fp.dynarray.free(list.items);
+	fp.dynarray.free(evaluation.useIndex.lists);
+	evaluation.useIndex = UseIndex.init;
 	doir.core.std.memory.free(evaluation.comptimeMemory);
 }
 

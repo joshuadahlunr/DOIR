@@ -589,6 +589,26 @@ DOIR_API doir_entity_t doir_builder_extra_successor_at(
 	doir_entity_t statement,
 	size_t index
 );
+DOIR_API size_t doir_builder_use_count(
+	doir_context_t* ctx,
+	doir_entity_t target
+);
+DOIR_API doir_entity_t doir_builder_use_at(
+	doir_context_t* ctx,
+	doir_entity_t target,
+	size_t index
+);
+DOIR_API doir_entity_t doir_builder_report_diagnostic(
+	doir_context_t* ctx,
+	uint8_t severity,
+	const char* message,
+	const char* help,
+	doir_entity_t target
+);
+DOIR_API bool doir_builder_verify(
+	doir_context_t* ctx,
+	doir_entity_t scope_entity
+);
 
 #ifdef __cplusplus
 }

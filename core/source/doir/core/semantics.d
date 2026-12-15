@@ -491,10 +491,12 @@ bool checkBlockTermination(ref doir.core.evaluation.Evaluation evaluation, ecrs.
 	}
 	immutable lastStatement = entries[$ - 1];
 	if (isTerminatorStatement(evaluation, lastStatement, log)) return valid && !evaluation.refused;
-	// Avoid cascading WF-Term when the last statement already failed to resolve its callee.
+	// Avoid cascading WF-Term when the last statement already failed resolution or is a poisoned error placeholder.
 	if (ecrs.context.hasComponent!(doir.core.components.ast.LookupCall)(*store, lastStatement)
 		&& !ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, lastStatement))
 		return valid && !evaluation.refused;
+	if (const lastType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, lastStatement))
+		if (doir.core.types.isErrorType(*store, lastType.type)) return valid && !evaluation.refused;
 	immutable subject = isProgramRoot ? lastStatement : block;
 	const message = isProgramRoot
 		? "WF-Term: the program's last statement does not say where control goes next (L-Entry)"
@@ -694,8 +696,13 @@ private bool evaluateDeclaration(ref doir.core.evaluation.Evaluation evaluation,
 	const rawFlags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*evaluation.store, declaration);
 	immutable bool isValueless = rawFlags !is null && (rawFlags.flags & doir.core.components.ast.Flags.Valueless) != 0;
 	if (isValueless) {
-		if (const valuelessType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, declaration))
-			cast(void) doir.core.types.demandThrough(evaluation, valuelessType.type);
+		if (const valuelessType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, declaration)) {
+			immutable resolvedType = doir.core.types.demandThrough(evaluation, valuelessType.type);
+			if (doir.core.types.isErrorType(*evaluation.store, resolvedType)) {
+				evaluation.poisoned = true;
+				return true;
+			}
+		}
 	}
 	if (doir.core.types.isExternDataDeclaration(*evaluation.store, declaration)) {
 		immutable extPtr = doir.core.components.semantics.Comptime([declaration], 0, doir.core.components.semantics.ComptimeKind.staticPointer);
@@ -748,10 +755,26 @@ bool evaluate(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Enti
 		case doir.core.evaluation.Begun.started: break;
 	}
 	immutable answered = doir.core.evaluation.read(evaluation, log, declaration) && evaluateDeclaration(evaluation, declaration, log);
+	if (!answered && !evaluation.refused)
+		poisonFailedDeclaration(evaluation, declaration);
 	doir.core.evaluation.end(evaluation, declaration, doir.core.evaluation.Question.value, answered ? doir.core.evaluation.Answer.answered : doir.core.evaluation.Answer.failed);
 	// A type's layout is asked once it is answered, so one containing itself is a Q-Cycle of layouts, not of values (S-Field).
 	if (answered && doir.core.types.shapeOf(*evaluation.store, declaration) == doir.core.types.Shape.aggregate) return !doir.core.types.layoutOf(evaluation, declaration).isNull;
 	return answered;
+}
+
+private void poisonFailedDeclaration(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration) {
+	auto store = evaluation.store;
+	if (ecrs.context.hasComponent!(doir.core.components.ast.TypeOf)(*store, declaration)) return;
+	immutable levelCount = fp.dynarray.size(evaluation.levels);
+	if (levelCount == 0) return;
+	if (doir.core.modifiers.rootOf(*store, declaration) == evaluation.levels[levelCount - 1]) return;
+	immutable errorType = doir.core.types.errorTypeOf(evaluation);
+	if (errorType == ecrs.registry.invalidEntity || errorType == declaration) return;
+	if (ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, declaration, doir.core.components.ast.TypeOf([errorType]))
+		&& doir.core.evaluation.wroteWhen!(doir.core.components.ast.TypeOf, doir.core.components.ast.LookupTypeOf)(evaluation, declaration)) {
+		evaluation.poisoned = true;
+	}
 }
 
 @system unittest {
@@ -893,4 +916,41 @@ bool evaluate(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Enti
 	assert(runCase("ns : namespace = {\n\ty : u64 = v\n}\nv : u64 = 5\n", "WF-Order:"), "value read in namespace before outer binding fails WF-Order");
 	assert(runCase("c : u64 = 1\nblk : block = {\n\ty : u64 = compiler.copy(u64, late)\n\t_ : _ = compiler.block_result(compiler.nothing)\n}\n_ : void = compiler.if(c, blk, blk)\nlate : u64 = 5\n", "WF-Order:"), "spliced block reading value bound after splice fails WF-Order");
 	assert(runCase("c : u64 = 1\nblk : block = {\n\ty : u64 = compiler.copy(u64, mid)\n\t_ : _ = compiler.block_result(compiler.nothing)\n}\nmid : u64 = 5\n_ : void = compiler.if(c, blk, blk)\n", null), "spliced block reading value bound before splice succeeds");
+}
+
+@system unittest { // compiler.error_type absorbs cascading type errors while marking evaluation.poisoned (S-Error)
+	static import doir.core.parse;
+	enum builtinWithError = "type : type = {}\nblock : type = {}\nvoid : type = {}\ndeduced_type : type = {}\nnamespace : type = {}\n_ : type = {}\n"
+		~ "u64 : type\n"
+		~ "compiler : namespace = {\n"
+		~ "\terror_type : type = {}\n"
+		~ "}\n";
+	enum brokenProgram = "add : (a: u64, b: u64) -> u64\n"
+		~ "broken : compiler.error_type\n"
+		~ "one : u64 = 1\n"
+		~ "sum : u64 = add(broken, one)\n"
+		~ "inferred : _ = add(broken, one)\n";
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	doir.core.positions.Positions positions;
+	scope(exit) doir.core.positions.free(positions);
+	immutable root = doir.core.parse.parse(store, strings, positions, brokenProgram).get.root;
+	immutable builtin = doir.core.parse.parse(store, strings, positions, builtinWithError).get.root;
+	immutable u64Entity = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, builtin).related[6];
+	*ecrs.context.addComponent!(doir.core.components.ast.TypeDefinition)(store, u64Entity) = doir.core.components.ast.TypeDefinition(64, 64);
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
+	scope(exit) doir.core.evaluation.free(evaluation);
+	evaluation.program = root;
+	assert(doir.core.evaluation.addLevel(evaluation, root), "adds program level");
+	assert(doir.core.evaluation.addLevel(evaluation, builtin), "adds builtin level");
+	assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => evaluate(state, declaration, null))(evaluation, builtin), "evaluates builtin");
+	assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => evaluate(state, declaration, null))(evaluation, root), "evaluates program with poisoned placeholder");
+	assert(evaluation.poisoned, "poisoned flag set by compiler.error_type");
+	assert(fp.dynarray.size(evaluation.diagnostics) == 0, "error_type absorbs cascading S-Struct/I-Extern diagnostics");
+	immutable inferredEntity = ecrs.context.getComponent!(doir.core.components.ast.Block)(store, root).related[4];
+	const inferredType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(store, inferredEntity);
+	assert(inferredType !is null, "downstream call resolves TypeOf");
+	assert(doir.core.types.through(store, inferredType.type) == u64Entity, "downstream call still infers return type u64");
 }

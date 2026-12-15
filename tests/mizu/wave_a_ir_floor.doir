@@ -1,0 +1,141 @@
+// End-to-end test for Phase 15.6 Wave A Level-0 IR floor APIs:
+// incremental O(1) def-use index (`use_count`/`use_at`/`replace_uses`),
+// canonical ECRS schemas (`AT-Core` IDs 22..35), `report_diagnostic`, and `verify`.
+// expect: u64 = 160,
+
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
+
+wave_a_pass_t : type = (blk: compiler.entity) -> void
+_ : type = std.types.always_comptime(wave_a_pass_t)
+wave_a_pass : wave_a_pass_t = {
+	err_msg : std.c_string = "Wave A assertion failed"
+	ok_before : compiler.bit = compiler.builder.verify(blk)
+	_ : void = std.diagnostics.assert(ok_before, err_msg)
+
+	// Statements in `hot_blk`:
+	// 0: c10 = 10, 1: c40 = 40, 2: r10 = comptime_to_runtime(c10), 3: r40 = comptime_to_runtime(c40),
+	// 4: s1 = add(r10, r10), 5: s2 = add(s1, r10), 6: block_result(s2)
+	i0 : compiler.pointer_sized = 0
+	i1 : compiler.pointer_sized = 1
+	i2 : compiler.pointer_sized = 2
+	i3 : compiler.pointer_sized = 3
+	i4 : compiler.pointer_sized = 4
+	i5 : compiler.pointer_sized = 5
+	r10 : compiler.entity = compiler.builder.statement_at(blk, i2)
+	r40 : compiler.entity = compiler.builder.statement_at(blk, i3)
+	s1 : compiler.entity = compiler.builder.statement_at(blk, i4)
+	s2 : compiler.entity = compiler.builder.statement_at(blk, i5)
+
+	// Incremental def-use index: r10 has 2 distinct use sites (s1 uses it twice, s2 once).
+	u_before : compiler.pointer_sized = compiler.builder.use_count(r10)
+	is_two : std.u1 = std.integer.is_equal(u_before, i2)
+	_ : void = std.diagnostics.assert(is_two, err_msg)
+	user0 : compiler.entity = compiler.builder.use_at(r10, i0)
+	user1 : compiler.entity = compiler.builder.use_at(r10, i1)
+	matches_user0 : std.u1 = compiler.handle_equal(user0, s1)
+	matches_user1 : std.u1 = compiler.handle_equal(user1, s2)
+	_ : void = std.diagnostics.assert(matches_user0, err_msg)
+	_ : void = std.diagnostics.assert(matches_user1, err_msg)
+
+	// O(uses) replace_uses updates def-use index immediately and changes runtime result from 30 -> 120.
+	replaced : compiler.pointer_sized = compiler.builder.replace_uses(r10, r40)
+	is_three : std.u1 = std.integer.is_equal(replaced, i3)
+	_ : void = std.diagnostics.assert(is_three, err_msg)
+	u_after_old : compiler.pointer_sized = compiler.builder.use_count(r10)
+	u_after_new : compiler.pointer_sized = compiler.builder.use_count(r40)
+	old_zero : std.u1 = std.integer.is_equal(u_after_old, i0)
+	new_two : std.u1 = std.integer.is_equal(u_after_new, i2)
+	_ : void = std.diagnostics.assert(old_zero, err_msg)
+	_ : void = std.diagnostics.assert(new_two, err_msg)
+
+	// Canonical Level-0 ECRS schemas (AT-Core IDs 22..35) round-trip from pure DOIR.
+	fsz : compiler.pointer_sized = 48
+	falign : compiler.pointer_sized = 16
+	ccnt : compiler.pointer_sized = 2
+	cmask : compiler.u64 = 5
+	fl_val : compiler.attributes.core.frame_layout = compiler.attributes.core.frame_layout(fsz, falign, ccnt, cmask)
+	_ : compiler.attributes.core.frame_layout = compiler.attributes.set(blk, compiler.attributes.core.id_frame_layout, fl_val)
+	has_fl : std.u1 = compiler.attributes.has(blk, compiler.attributes.core.id_frame_layout)
+	_ : void = std.diagnostics.assert(has_fl, err_msg)
+	fl_got : compiler.attributes.core.frame_layout = compiler.attributes.get(blk, compiler.attributes.core.id_frame_layout)
+	fl_sz_f : compiler.entity = compiler.entity_of(compiler.attributes.core.frame_layout.frame_size)
+	fl_sz : compiler.pointer_sized = compiler.field_of(fl_got, fl_sz_f)
+	fl_ok : std.u1 = std.integer.is_equal(fl_sz, fsz)
+	_ : void = std.diagnostics.assert(fl_ok, err_msg)
+
+	off_val : compiler.i64 = -16
+	so_val : compiler.attributes.core.stack_offset = compiler.attributes.core.stack_offset(off_val)
+	_ : compiler.attributes.core.stack_offset = compiler.attributes.set(r40, compiler.attributes.core.id_stack_offset, so_val)
+	so_got : compiler.attributes.core.stack_offset = compiler.attributes.get(r40, compiler.attributes.core.id_stack_offset)
+	so_f : compiler.entity = compiler.entity_of(compiler.attributes.core.stack_offset.offset)
+	so_out : compiler.i64 = compiler.field_of(so_got, so_f)
+	so_ok : std.u1 = std.integer.is_equal(so_out, off_val)
+	_ : void = std.diagnostics.assert(so_ok, err_msg)
+
+	// AliasScope (29), NoAlias mark (30), TbaaType (31), PointerProvenance (32), GcRoot (33), GcSafepoint (34), UnwindLsda (35).
+	sid : compiler.u64 = 7
+	as_val : compiler.attributes.core.alias_scope = compiler.attributes.core.alias_scope(blk, sid)
+	_ : compiler.attributes.core.alias_scope = compiler.attributes.set(s1, compiler.attributes.core.id_alias_scope, as_val)
+	_ : compiler.entity = compiler.attributes.mark(s1, compiler.attributes.core.id_noalias)
+	has_na : std.u1 = compiler.attributes.has(s1, compiler.attributes.core.id_noalias)
+	_ : void = std.diagnostics.assert(has_na, err_msg)
+
+	tbaa_tag : compiler.byte_pointer = "u64"
+	z_off : compiler.pointer_sized = 0
+	const_flag : compiler.byte = 1
+	tb_val : compiler.attributes.core.tbaa_type = compiler.attributes.core.tbaa_type(blk, tbaa_tag, z_off, const_flag)
+	_ : compiler.attributes.core.tbaa_type = compiler.attributes.set(s1, compiler.attributes.core.id_tbaa_type, tb_val)
+	has_tb : std.u1 = compiler.attributes.has(s1, compiler.attributes.core.id_tbaa_type)
+	_ : void = std.diagnostics.assert(has_tb, err_msg)
+
+	prov_val : compiler.attributes.core.pointer_provenance = compiler.attributes.core.pointer_provenance(r40, compiler.attributes.pointer_provenance_kind.stack)
+	_ : compiler.attributes.core.pointer_provenance = compiler.attributes.set(s1, compiler.attributes.core.id_pointer_provenance, prov_val)
+	gc_val : compiler.attributes.core.gc_root = compiler.attributes.core.gc_root(blk, compiler.attributes.gc_root_kind.exact_pointer)
+	_ : compiler.attributes.core.gc_root = compiler.attributes.set(s1, compiler.attributes.core.id_gc_root, gc_val)
+	sp_id : compiler.u64 = 11
+	sp_off : compiler.pointer_sized = 64
+	sp_val : compiler.attributes.core.gc_safepoint = compiler.attributes.core.gc_safepoint(s1, sp_id, sp_off)
+	_ : compiler.attributes.core.gc_safepoint = compiler.attributes.set(s2, compiler.attributes.core.id_gc_safepoint, sp_val)
+	lsda_ti : compiler.u64 = 3
+	lsda_cl : compiler.byte = 1
+	lsda_val : compiler.attributes.core.unwind_lsda = compiler.attributes.core.unwind_lsda(blk, r40, lsda_ti, lsda_cl)
+	_ : compiler.attributes.core.unwind_lsda = compiler.attributes.set(s2, compiler.attributes.core.id_unwind_lsda, lsda_val)
+	has_lsda : std.u1 = compiler.attributes.has(s2, compiler.attributes.core.id_unwind_lsda)
+	_ : void = std.diagnostics.assert(has_lsda, err_msg)
+
+	// Level-0 diagnostic reporting (info is non-fatal).
+	note_msg : compiler.byte_pointer = "wave_a_pass verified def-use index and schemas 22..35"
+	note_help : compiler.byte_pointer = "informational Wave A smoke note"
+	_ : compiler.entity = compiler.builder.report_diagnostic(compiler.attributes.diagnostic_severity.info, note_msg, note_help, blk)
+
+	ok_after : compiler.bit = compiler.builder.verify(blk)
+	_ : void = std.diagnostics.assert(ok_after, err_msg)
+	_ : _ = std.return(std.nothing)
+}
+
+pass_name : compiler.byte_pointer = "wave_a_pass"
+_ : wave_a_pass_t = compiler.levels.bind_pass(wave_a_pass, pass_name)
+
+compute : (extra: std.numbers.u64) -> std.numbers.u64 = {
+	hot_blk : block = {
+		c10 : std.numbers.u64 = 10
+		c40 : std.numbers.u64 = 40
+		r10 : std.numbers.u64 = std.comptime_to_runtime(c10)
+		r40 : std.numbers.u64 = std.comptime_to_runtime(c40)
+		s1 : std.numbers.u64 = std.integer.add(r10, r10)
+		s2 : std.numbers.u64 = std.integer.add(s1, r10)
+		_ : _ = std.block_result(s2)
+	}
+	blk_e : compiler.entity = compiler.entity_of(hot_blk)
+	sched : compiler.attributes.core.block_passes = compiler.attributes.core.block_passes(pass_name)
+	_ : compiler.attributes.core.block_passes = compiler.attributes.set(blk_e, compiler.attributes.core.id_block_passes, sched)
+	base : std.numbers.u64 = std.run_block(hot_blk)
+	total : std.numbers.u64 = std.integer.add(base, extra)
+	_ : _ = std.return(total)
+}
+
+c40_in : std.numbers.u64 = 40
+r40_in : std.numbers.u64 = std.comptime_to_runtime(c40_in)
+out : std.numbers.u64 = compute(r40_in)
+_ : _ = mizu.debug_print(out)
+_ : _ = std.halt()

@@ -5,14 +5,15 @@ Phased construction plan for two libraries.
 It is what a program links to get DOIR scripting.
 **DOIR** (this directory) is the full compiler built on it: queries, incremental edits, the language server, the tower of levels, backends written in DOIR, several targets per build, and output to files (`P-Full`).
 Phases 1–3 built DOIR's front end.
-The core's phases (4, 5, 8, 10, 11, 13 and 18) are interleaved with DOIR's (6, 7, 9, 11, 12 and 14–20), each placed where the first phase that needs it can use it: Phase 5's semantics come before DOIR's emission and comptime (Phases 6 and 7), and the native backend, native `std`, the module system, user-defined passes, and embedding (Phases 8, 10, 11, 12 and 13) wait until Phase 7 has made the host ABI callable, which the graphics backend (Phase 16) and its chapter wait on.
+The core's phases (4, 5, 8, 10, 11, 13 and 18) are interleaved with DOIR's (6, 7, 9, 11, 12 and 14–20), each placed where the first phase that needs it can use it: Phase 5's semantics come before DOIR's emission and comptime (Phases 6 and 7), and the native backend, native `std`, the module system, user-defined passes, and embedding (Phases 8, 10, 11, 12 and 13) wait until Phase 7 has made the host ABI callable, which the graphics backend (Phase 17) and its chapter wait on.
 
 Architectural reference: [rust-lang/rust](https://github.com/rust-lang/rust) (`compiler/`; see `rustc-architecture.md`).  
 Data-structure reference: Dahl & Harris, *An Argument for the Practicality of Entity Component Systems as the Primary Data Structure for an Interpreter or Compiler*, Onward!
 '25 ([doi:10.1145/3759429.3762622](https://doi.org/10.1145/3759429.3762622)).  
 Editor reference: [dotnet/roslyn](https://github.com/dotnet/roslyn) (IDE semantic model and the green/red reuse idea only; DOIR parses into the entity store, not a separate syntax tree).  
 Legacy behavior reference: [doir-lang/DOIR/tree/D](https://github.com/doir-lang/DOIR/tree/D).  
-Companion minimal-core blueprint: [`docs/minimal-core-spec.md`](docs/minimal-core-spec.md) (concrete pinned-ID ECRS component table `1..21`, Level-0 `compiler.attributes` + `compiler.builder`, `[STD-Machine]` infinite-register Mizu + GPU mapping, 50-op Mizu SIMD / 28-op `std.vector`, `Q-Library`, and pure-DOIR library proofs).  
+Companion minimal-core blueprint: [`docs/minimal-core-spec.md`](docs/minimal-core-spec.md) (concrete pinned-ID ECRS component table `1..35`, Level-0 `compiler.attributes` + `compiler.builder`, `[STD-Machine]` infinite-register Mizu + GPU mapping, 50-op Mizu SIMD / 28-op `std.vector`, `Q-Library`, and pure-DOIR library proofs).  
+Parser & CST library (`P-Full`): `libparse` (committed PEG + Pratt VM, ECRS-backed lossless Green/Red CST, early recovery, example-based `bad -> good` quick-fixes, and transport-free editor queries powering `I-Language` frontends and `doir lsp`, while `DOIRcore` / `P-Core` stays free of `libparse`).  
 `rustc-architecture.md`, `roslyn-architecture.md` and `ir-design.md` are references, not mandates: a phase that cites one adopts only the part it names, and where one disagrees with this roadmap or `doir.spec.md`, the roadmap and spec win.
 
 ---
@@ -55,8 +56,8 @@ Companion minimal-core blueprint: [`docs/minimal-core-spec.md`](docs/minimal-cor
 ```
  DOIR (full profile, P-Full)
  ┌──────────────────────────────────────────────────────────────────────────┐
- │  [ Source Files ] ─► [ Rope, Per-Block Reparse, Reparse Match ] ─► [ LSP ] │
- │                                   │  ChangedAt, E-Remap                    │
+ │  [ Source Files ] ─► [ Rope, Reparse Match / libparse CST ] ─► [ LSP ]   │
+ │                                   │  ChangedAt, E-Remap, I-Language        │
  │                                   ▼                                        │
  │                 [ Query Engine: memos, Reads, cutoff, workers ]            │
  │                                   │                                        │
@@ -383,7 +384,7 @@ Companion minimal-core blueprint: [`docs/minimal-core-spec.md`](docs/minimal-cor
     From here a build has several files (the Mizu port, `standard.doir`, the program), and `bin/doir` commits each as `sequential(committing, checking)`.
     Skimming reads only a file's text, so the commit splits into a skim of every file at once, `ecrs.schedules.parallel` over the files, then each file's matching and store writes in turn; the writes stay serial because a commit changes the store's structure outside the engine's exclusive section.
   - The `L-Erase` read barrier as a dependency-graph check (`rustc-architecture.md` D6): a query below level n for target τ that records a read of an entity whose `Lowered` relation holds τ is reported as a compiler bug.
-    Phase 17 extends it to the full `T-Legal` verifier.
+    Phase 16 extends it to the full `T-Legal` verifier.
   - The comptime-aware LSP features Phase 3 deferred: hover with deduced types, and references and rename over the `std.meta` entity queries.
     Hover at a position reads the comptime state at that position (`L-Freeze`).
 - **Where it stands (2026-12-10):** 7a, the tower, done; 7b, the incremental bridge, done (freezing each level inside `doir.build` waits for Phase 9's query-owned emission); 7c, the Mizu backend, rebuilt rather than ported, done to the extent below; 7d, Mizu as the comptime host, done (including `HostServices` hook callbacks via `doir.comptime_hooks`, with a time limit in place of a step count); 7e, the comptime-aware LSP, done within one document over the server's shared incremental store.
@@ -636,10 +637,47 @@ Companion minimal-core blueprint: [`docs/minimal-core-spec.md`](docs/minimal-cor
   - Implement Level-1 `formats/format.elf_dwarf.doir` emitting `.eh_frame` + DWARF v4 over `compiler.attributes` (`Location`, `CodeSpan_τ`, `PhysicalRegister_τ`, `TypeDefinition`, `FieldLayout_τ`, `ExceptionPersonality`).
   - Retire the orphan `minimal-core` branch once all Wave 4 verification gates pass.
 - **Verification:** `llvm-dwarfdump --verify` (0 errors), scripted `gdb -batch` locals/backtraces, mixed-C `.o`/`.a`/`.so` linking with `cc -Wl,--gc-sections`, `std_run.py` atomics/volatile/TLS/defer tests, `core/tests/jit_budget.py`, and full `tools/test_all.py --wasi`.
+- **Status (Complete):** Waves 1–4 are complete and passing the full-stack verification gate (`tools/test_all.py --wasi`, `jit_budget.py`, 50-seed `doir-simulate`, `hdet_diff`, `native_run`, `mizu_run`, `std_run`).
+  Follow-on work immediately after Wave 4 also shipped the 4-layer portable ISO C11 backend (`architectures/architecture.c.doir`, `abis/abi.c.doir`, `os/os.c.doir`, `formats/format.c.doir`, verified via `tests/c_run.py`), the simplified operator-free `doir_plus.peg` + `tools/doirp.py`, CLI consolidation (`--humanize`, `--debug-print`, `compiler.build.module` `strict_portable`/`bundle_deps`), the editable `builtin.doir` default environment (`targets.x86_linux` default host, `targets.mizu`, `targets.c11`, optional user overlay, and lazy pre-paste pruning of inactive targets), and full **C-frontend readiness (Gaps 1–5, all strictly optional for backends under `T-Optional`/`O-Format`)**:
+  - **Gap 4 (Explicit Over-Alignment):** `std.types.set_alignment_bits`, `std.stack.allocate_aligned`, `std.static.allocate_aligned`, `std.static.allocate_thread_local_aligned`, `compiler.assembler.frame_alignment`, `compiler.sections.content_alignment`, and optional `prologue_aligned` / aligned frame hooks on Linux x86-64 ELF, Mizu, and ISO C11.
+  - **Gap 2 (Valueless `I-Extern` Globals, TLS Flag & Exported Statics):** valueless root/namespace pointer declarations as external global data prototypes, `std.static.thread_local` (`Flags.ThreadLocal`), `std.static.load_from_library`, `export`ed static data/TLS symbols (`O-Visibility`), and optional `load_extern_address` / `load_extern_thread_local_address` (`GOT`/`GOTTPOFF`/`LE`).
+  - **Gap 1 (Static Data Relocations, `freeze_read_only` & Aggregate `allocate_read_only`):** comptime static/global/function pointer & interior-offset relocations in static storage (ELF `R_X86_64_64`/`R_X86_64_RELATIVE`, Mizu static reloc table, C11 initializers), `std.static.freeze_read_only` + optional `object.read_only_relocated` (`.data.rel.ro` + `PT_GNU_RELRO`), and aggregate `std.static.allocate_read_only`.
+  - **Gap 3 (Runtime C-ABI Variadics):** optional `std.functions.runtime_variadic` (`Flags.RuntimeVariadic`), `std.variadic.{available, list, start, arg, copy, end}`, unlimited and indirect variadic calls across Linux x86-64 SysV, Mizu, and ISO C11.
+  - **Gap 5 (Optional `u128`/`i128`, `f80` x87 `long double` & `std.types.complex`):** Level-0 `compiler.extended_float_base_type`, optional `std.numbers.{u128, i128, f80, is_extended_float}`, `std.types.{complex, is_complex}`, deterministic software 128-bit/80-bit comptime & Mizu JIT (`doir.core.wide_numbers`, `H-Det`), optional x86-64 wide backend (`architectures/architecture.x86.64.wide.doir` in `abis/abi.x86_64.sysv.doir`, SysV `X87`/`COMPLEX_X87` `st(0)`/`st(1)` ABI), and ISO C11 `doir_u128`/`doir_i128`/`long double`/`_Complex`.
 
-### Phase 16: Graphics Target Backend (Chapter 6)
+### Phase 15.6: Middleware Floor Enablers, `libparse` Frontend/LSP Integration, and Pure-DOIR Middle-End
+- **Goal:** Materialize the five remaining core-binary floor enablers, canonical Level-0 ECRS schemas (`22..35`), `libparse`-backed `I-Language` + LSP syntax delegation, and focused pure-DOIR middleware libraries (`frontends/doirp.doir`, `std/analysis.doir`, `std/aegraph.doir`) so every frontend, optimizer, allocator, and target ISA composes purely through ECRS before locking down Phase 16's complete executable conformance oracle.
+- **Wave A — Core IR Floor (`doir.core`):**
+  - **Canonical Level-0 ECRS Schemas (`AT-Core`, IDs `22..35`, `36..63` reserved):** Pin `FrameLayout` (22) and `StackOffset` (23) for pluggable regalloc; `SyntaxNode` (24), `SyntaxChildren` (25), `SyntaxParent` (26), `SyntaxTokens` (27), and `SyntaxDiagnostic` (28) aligned 1-to-1 with `libparse`'s `parse.cst`; and shared optimizer/runtime schemas `AliasScope` (29), `NoAlias` (30), `TbaaType` (31), `PointerProvenance` (32), `GcRoot` (33), `GcSafepoint` (34), and `UnwindLsda` (35) in `reference/compiler.doir` (zero `std` dependency, readable by Level-1 formats and `std`-free towers).
+  - **Poison `Error` Type & Level-0 Diagnostics (`S-Error`, `DG-Report`):** Expose builtin `compiler.error_type` and `compiler.builder.report_diagnostic`; both `doir.core` (on resolution/type/call failures) and `I-Language` frontends (on CST recovery `error`/`missing` nodes) poison broken bindings so downstream statements continue checking for LSP without cascading diagnostics while always refusing final codegen.
+  - **Incremental O(1) Def-Use Index (`IR-Build`):** Add an incremental value def-use index in `compiler.builder` covering call arguments and callees (`use_count`, `use_at`, and O(uses) `replace_uses`, eliminating the linear `FunctionInputs` store scan in `ir_builder.d`), keeping hash tables and union-find in pure DOIR running on the comptime JIT (with configurable comptime step/memory ceilings if heavy passes need headroom).
+  - **Unified Structural & Legality Verifier (`IR-Invariants`, `T-Legal`):** Add `doir.core.verify` checking `WF-Par`, SSA def-before-use, typed calls, valid label targets, acyclic `EffectEdge`s, post-regalloc `PhysicalRegister`/`FrameLayout` completeness, zero dangling entities, and `T-Legal` read-barriers — opt-in via `--verify-passes` in release builds, always-on in debug and conformance test builds, and directly callable via `compiler.builder.verify`.
+- **Wave B — Pluggable Backend Seams (`doir.core` + `doir`):**
+  - **ECRS-Backed Pluggable Register Allocation (`REG-Phys`, `L-Bind`):** Read `compiler.assembler.{register_for, frame_size, frame_alignment, callee_saved_count, callee_saved_at, stack_offset}` purely from Level-0 ECRS (`PhysicalRegister` 16, `FrameLayout` 22, `StackOffset` 23) and unlock `assign_registers` from `providedNames` so any target's `machine.schedule` can replace the built-in linear-scan allocator with a custom `bind_pass` (e.g., graph coloring or GC stack-map tracking).
+  - **Extensible Target-Defined Relocations (`O-Fixup`, `T-Sig`):** Keep relocation kinds `0..5` as portable defaults (`6..63` reserved) and allow arbitrary target-defined kinds `>= 64` in `compiler.relocate`, invoking an architecture's optional `compiler_impl.apply_relocation(section, offset, kind, target_addr, place_addr, addend) -> resolved: bit` hook during `place_sections` and `jit_load_memory` (leaving unresolved `0` relocations in `compiler.relocations.*` for the format writer).
+- **Wave C — `I-Language`, `libparse` Integration, and LSP Delegation (`doir` `P-Full` + `frontends/doirp.doir`):**
+  - **Link `libparse` into Full `DOIR` (`P-Full` only, keeping `DOIRcore` / `P-Core` tiny):** Materialize `libparse` Green/Red CSTs and diagnostics directly into DOIR's `ecrs.context.Context` under pinned IDs `24..28`.
+  - **Unified Frontend Registration & Dispatch (`I-Language`):** Support both embedded `language "name" { ... }` blocks and whole-file extension dispatch (`compiler.levels.bind_frontend_extension("ext", "name")` registered in `builtin.doir` or project build scripts) across three modes: **(1)** declarative `compiler.levels.bind_peg_frontend(name, peg_source, lower_fn)` powered by `libparse`'s committed PEG (`^` cuts, `~label(...)` recovery) + Pratt VM, **(2)** raw-byte `compiler.levels.bind_frontend(fn, name)`, and **(3)** native host C-API frontend hooks (`libdoir`).
+  - **Split `doir lsp` Syntax vs. Semantics:** Delegate syntax-side editor queries for plugged frontends (incremental subtree reparsing, example-based `bad -> good` diagnostics & quick-fixes, semantic tokens, folding, selection ranges, syntax symbols) to `libparse`'s transport-free query layer over ECRS CSTs, while `doir lsp` serves semantic features (comptime hover, deduced types, go-to-def, type-def, references, rename, signature help, completions) generically through `AT-Source` + `S-Error` (plus an optional per-frontend format hook).
+  - **Native `DOIR+` Frontend (`frontends/doirp.doir`):** Port `doir_plus.peg` into a native pure-DOIR `bind_peg_frontend` lowerer registered in `builtin.doir` for `language "doirp" { ... }` and `.doirp` files (mapping `error`/`missing` CST nodes to `compiler.error_type`), alongside a small C-API embedder frontend test.
+- **Wave D — Pure-DOIR Middle-End (`std/analysis.doir` + `std/aegraph.doir`):**
+  - **`std/analysis.doir`:** Memoized `bind_query` (`Q-Library`) CFG, dominators, liveness, and alias queries reading canonical `AliasScope`/`NoAlias`/`TbaaType` attributes (`AT-Core`).
+  - **`std/aegraph.doir`:** Focused Cranelift-style acyclic e-graph optimization pass written in pure DOIR over pure SSA expressions inside blocks (preserving CFG + `EffectEdge` skeletons, algebraic/strength-reduction rewrites + cost-based extraction) over `compiler.builder`'s O(1) def-use index.
+- **Verification:** Focused smoke tests per wave (native `DOIR+` `.doirp` + `language "doirp"` + `doir lsp` recovery, C-API frontend hook, `std/analysis.doir` + `std/aegraph.doir` under `--verify-passes`, and existing full-stack gates); exhaustive rule-tag conformance proving and differential verification remain in Phase 16.
+
+### Phase 16: Verifier and Conformance Corpus (Chapter 4)
+- **Goal:** Make level legality a checkable property and every rule tag testable, building this prototype up into a complete executable conformance oracle for a much simpler rewrite.
+- **Deliverables:**
+  - Full legality verification after each lowering for each target (`T-Legal`), building on Phase 15.6's unified `doir.core.verify` (`IR-Invariants` + Phase 7's read barrier): every entity read below the level just lowered for target τ satisfies that level's signature for τ, and nothing whose `Lowered` relation holds τ is still read.
+  - A conformance corpus keyed by rule tag, with at least one file each tag alone decides (spec Part II — including the Phase 15.5 and 15.6 tags `STD-Machine`, `SIMD-Vector`, `SIMD-Legalize`, `AT-Query`, `AT-Core` `1..35`, `IR-Build`, `IR-Invariants`, `IR-Determinism`, `IR-Clone`, `Q-Library`, `OPT-Block`, `CFG-Edge`, `MEM-Volatile`, `MEM-Atomic`, `MEM-TLS`, `O-Build`, `O-Visibility`, `O-Linker`, `S-Error`, pluggable `REG-Phys`, extensible `O-Fixup` `>= 64`, and `libparse`-backed `I-Language`), and both an accepted and a rejected file for every tag a program can violate, run against the parser, semantic checks, and full-profile builds.
+    It starts as `tests/conformance`, run by `tests/conformance.py`.
+  - Differential testing against `tests/doir_check.py` over that corpus, giving a future simpler rewrite a single executable reference oracle covering every rule tag.
+- **Verification:** Every tag in Part II has a corpus entry naming it, and every tag a program can violate has both an accepted and a rejected one.
+  A lowering that leaves an entity readable below its level is caught by the verifier rather than by a crash in emission.
+
+### Phase 17: Graphics Target Backend (Chapter 6)
 - **Goal:** Prove that a target is ordinary library code and that the same source runs on two targets, validating `[STD-Machine]`'s GPU subset mapping (SPIR-V / Vulkan / WebGPU WGSL).
-  Chapter 6 is due before Chapter 4, so this phase starts as soon as Phase 7 makes the host ABI callable, and runs in parallel with Phase 15/15.5.
+  Placed after Phase 16's verifier and conformance corpus so the prototype is locked down as a complete conformance oracle first.
 - **Deliverables:**
   - A backend for the graphics API written against `HostServices` (`H-Hook`, `H-Services`), with its own register classes, made a target and lowered onto `builtin` by its own descent passes (`L-Lower`):
     - Maps SSA scalars, `f16`/`bf16`/`f32`/`f64`, native `vec2`/`vec3`/`vec4` (`SIMD-Vector`), FMA, atomics, and structured `std.if`/`std.while`/`std.for` onto structured GPU IR merge headers before CFG flattening (`STD-Machine`).
@@ -652,30 +690,20 @@ Companion minimal-core blueprint: [`docs/minimal-core-spec.md`](docs/minimal-cor
   - Whether structured GPU control flow (`std.if`/`std.while`/`std.for`) lowers directly from high-level block IR before CFG flattening or reconstructs merge blocks from CFG dominance metadata.
   - How GPU storage/uniform/workgroup pointer address spaces interact with `std.pointers.{load, store}` (`MEM-Access`) and `T-Bridge` host-buffer marshaling.
 - **Verification:** The same source compiled in two single-target builds, one per target, gives identical answers for every comptime query that reads no machine signature, and answers that read one differ only as the two signatures do (`H-Target`).
-  Once Phase 14 exists the same check runs in one build over both (`T-Split`).
+  Once Phase 14 exists the same check runs in one build over both (`T-Split`), and Phase 16's `T-Legal` verifier checks its lowering.
   `H-Det` is a claim about comptime hosts, not targets, and needs a second host to test (Deferred).
   The backend's pass count and lines of code are recorded, because they are the numbers Chapter 4 cites.
-
-### Phase 17: Verifier and Conformance Corpus (Chapter 4)
-- **Goal:** Make level legality a checkable property and every rule tag testable.
-- **Deliverables:**
-  - A legality verifier after each lowering for each target (`T-Legal`), extending Phase 7's read barrier: every entity read below the level just lowered for target τ satisfies that level's signature for τ, and nothing whose `Lowered` relation holds τ is still read.
-  - A conformance corpus keyed by rule tag, with at least one file each tag alone decides (spec Part II — including the Phase 15.5 tags `STD-Machine`, `SIMD-Vector`, `SIMD-Legalize`, `AT-Query`, `AT-Core`, `IR-Build`, `IR-Invariants`, `IR-Determinism`, `IR-Clone`, `Q-Library`, `OPT-Block`, `CFG-Edge`, `MEM-Volatile`, `MEM-Atomic`, `MEM-TLS`, `O-Build`, `O-Visibility`, `O-Linker`, and `I-Language`), and both an accepted and a rejected file for every tag a program can violate, run against the parser and the semantic checks.
-    It starts as `tests/conformance`, run by `tests/conformance.py`.
-  - Differential testing against `tests/doir_check.py` over that corpus.
-- **Verification:** Every tag in Part II has a corpus entry naming it, and every tag a program can violate has both an accepted and a rejected one.
-  A lowering that leaves an entity readable below its level is caught by the verifier rather than by a crash in emission.
 
 ### Phase 18: Additional Backends (ARM64, WebAssembly, and C)
 - **Goal:** Extend both `DOIRcore` and the full `DOIR` compiler beyond x86-64 and Mizu to ARM64, WebAssembly, and portable C output so Chapter 4's measurements cover all target architectures and formats.
 - **Deliverables:**
   - **ARM64 JIT & Native Backend:**
     - Apple Silicon macOS `MAP_JIT` and `pthread_jit_write_protect_np` W^X executable memory support in `libfp`.
-    - DOIR-source `architectures/architecture.arm64.doir` (including NEON lowering of `std.vector.*` and `f16`/`bf16`), `abis/abi.arm64.aapcs64.doir`, `os/os.macos.doir`, `formats/format.macho.doir`, and `formats/format.universal.doir` producing macOS universal `x86_64` + `arm64` Mach-O bundles over Phase 14's `O-Bundle`, plus plugin-free ARM64 native JIT through `format.jit.doir` + `os.comptime.doir`.
+    - DOIR-source `architectures/architecture.arm64.doir` (using Phase 15.6's target-defined `>= 64` relocations + `compiler_impl.apply_relocation`, plus NEON lowering of `std.vector.*` and `f16`/`bf16`), `abis/abi.arm64.aapcs64.doir`, `os/os.macos.doir`, `formats/format.macho.doir`, and `formats/format.universal.doir` producing macOS universal `x86_64` + `arm64` Mach-O bundles over Phase 14's `O-Bundle`, plus plugin-free ARM64 native JIT through `format.jit.doir` + `os.comptime.doir`.
   - **WebAssembly Backend:**
     - DOIR-source `architectures/architecture.wasm.doir` (with Wasm SIMD128 lowering for `std.vector.*`) and `formats/format.wasm.doir` lowering DOIR programs (including `std.os` over WASI) to standalone `.wasm` modules.
-  - **Portable C Backend:**
-    - DOIR-source `architectures/architecture.c.doir` and `formats/format.c.doir` lowering DOIR programs to portable C99 source compilable with `cc`, `clang`, or `gcc`.
+  - **Portable C Backend (Complete in Phase 15.5+):**
+    - Already implemented as the 4-layer ISO C11 backend (`architectures/architecture.c.doir`, `abis/abi.c.doir`, `os/os.c.doir`, `formats/format.c.doir`, wired into `builtin.doir` as `targets.c11` and verified via `tests/c_run.py`); Phase 18 extends its cross-platform measurement and conformance coverage alongside ARM64 and WebAssembly.
 - **Verification:** `doir-core`'s C sample host builds and executes natively on Linux, macOS, and Windows ARM64 with results matching `bin/doir`; the universal Mach-O bundle is accepted by `lipo -info` as `x86_64 arm64` and `lipo -thin` returns each slice byte for byte equal to its thin build; the WebAssembly backend runs the test suite on Node/wasmtime and the C backend compiles cleanly with `cc`/`clang` and matches x86-64 and Mizu outputs.
 
 ### Phase 19: Measurement (Chapter 4)
@@ -696,14 +724,12 @@ Companion minimal-core blueprint: [`docs/minimal-core-spec.md`](docs/minimal-cor
 ### Phase 20: Heterogeneous Teaching Language and the Classroom Study (Chapter 7)
 - **Goal:** A ChocoPy-level front end over DOIR in which a function can be marked a kernel, plus the instruments for the Spring 2028 class.
 - **Deliverables:**
-  - A ChocoPy-level front end written as a standalone translator that emits DOIR source (or registers via `compiler.levels.bind_frontend` once `I-Language` + `compiler.builder` land from Phase 15.5b), which the build imports like any other file.
-  - Kernel marking lowered to Phase 16's graphics target level — SPIR-V or slang — using Phase 12's `L-Bind` checks/passes and Phase 14's target sets and bridges.
+  - A ChocoPy-level front end built directly on Phase 15.6's `libparse` + `compiler.levels.bind_peg_frontend` + `compiler.builder` (`I-Language`, `S-Error`), giving students resilient syntax recovery and LSP support out of the box.
+  - Kernel marking lowered to Phase 17's graphics target level — SPIR-V or slang — using Phase 12's `L-Bind` checks/passes and Phase 14's target sets and bridges.
   - The timed backend task (one compiler lowering to two targets in a single build, with a call across them), its rubric, and the matching task in an established infrastructure to serve as the control.
   - A replacement for the byte-emission layer Chapter 5 identified as the principal usability risk: a typed rule DSL for instruction selection in the manner of ISLE, so emitting bytes is not the part students have to learn.
   - Machine-checked verification of the DSL's rules in the manner of Crocus and Alive2, limited to the rule sets small enough to state as SMT obligations.
     It waits for the DSL because hand-written emission code in a machine level is not in a form SMT obligations can be stated over.
-- **Open Implementation Questions:**
-  - Whether `language "name" { ... }` (`I-Language`, `compiler.levels.bind_frontend`) lands as a JIT-compiled DOIR parser library emitting through `compiler.builder` before Spring 2028 or remains a standalone DOIR-source translator for the first classroom study.
 - **Verification:** H1 — novices complete the backend task in DOIR in less time and with fewer errors than in the control.
   The instruments are in place before the class starts; the study is the chapter's results section.
 
@@ -712,7 +738,7 @@ Companion minimal-core blueprint: [`docs/minimal-core-spec.md`](docs/minimal-cor
 Claims with no phase behind them (Principle 9).
 Each stays out of the chapters until a phase produces its evidence.
 
-- The aegraph mid-end, SSA-based register allocation and Datalog analyses (`ir-design.md` §5, row 6).
+- Full equality saturation / ISLE-style instruction selection (beyond Phase 15.6's focused acyclic `std/aegraph.doir`), SSA-based register allocation libraries over Phase 15.6's pluggable `REG-Phys` seam, and Datalog analyses (`ir-design.md` §5, row 6).
 - RVSDG block parameters and results, and OSSA ownership (`ir-design.md` §2, §4.1), until they are written into Part II; Phase 9's pinning workarounds stay until then.
-- Foreign-language frontends behind `language "name" { ... }` (`I-Language`, `compiler.levels.bind_frontend`) if deferred past Phase 20; until then a `language` block is an error (Phase 2).
+- Automated structural IR delta-reduction (`doir-reduce`) beyond lightweight pass-debugging flags.
 - Per (entity, component type) dependencies (Phase 1), until profiling asks for them.

@@ -13,6 +13,7 @@
 module doir.passes;
 
 static import diagnose;
+static import doir.components.lowering;
 static import doir.comptime;
 static import doir.core.components.ast;
 static import doir.core.components.semantics;
@@ -28,6 +29,7 @@ static import doir.core.profile;
 static import doir.core.resolution;
 static import doir.core.strings;
 static import doir.core.types;
+static import doir.core.verify;
 static import doir.query;
 static import doir.tower;
 static import ecrs.context;
@@ -991,7 +993,37 @@ private PassOutcome runBoundPassEntity(ref PassContext context, ref const PassEn
 	if (outcome == doir.core.host.HookResult.pending) return PassOutcome.pending;
 	if (evaluation.storeMutations > beforeMutations || (result.kind == doir.core.components.semantics.ComptimeKind.integer && result.bits != 0))
 		changed = true;
+	if (evaluation.verifyPasses && evaluation.storeMutations > beforeMutations && !verifyAfterPass(context, fp.string.slice(entry.name), entity))
+		return PassOutcome.failed;
 	return PassOutcome.done;
+}
+
+private struct RetiredQueryState {
+	const(ecrs.context.Context)* store = null;
+	ecrs.registry.EntityId target = ecrs.registry.invalidEntity;
+}
+
+private bool isRetiredForTarget(const(void)* rawContext, ecrs.registry.EntityId entity) @trusted {
+	const state = cast(const(RetiredQueryState)*) rawContext;
+	if (state is null || state.store is null || state.target == ecrs.registry.invalidEntity) return false;
+	const lowered = ecrs.context.findComponent!(doir.components.lowering.Lowered)(*state.store, entity);
+	if (lowered is null) return false;
+	foreach (ref item; fp.dynarray.slice(lowered.entries))
+		if (item.effect.related[0] == state.target) return true;
+	return false;
+}
+
+private bool verifyAfterPass(ref PassContext context, const(char)[] passName, ecrs.registry.EntityId scopeEntity) @trusted {
+	const retired = RetiredQueryState(context.evaluation.store, context.target);
+	doir.core.verify.VerifyOptions opts;
+	opts.site = context.edgeSite;
+	opts.passName = passName;
+	opts.targetIndex = cast(uint) context.targetIndex;
+	if (context.target != ecrs.registry.invalidEntity) {
+		opts.isRetired = &isRetiredForTarget;
+		opts.retiredContext = &retired;
+	}
+	return doir.core.verify.verifyScope(*context.evaluation, scopeEntity, opts);
 }
 
 

@@ -595,8 +595,9 @@ bool isAggregateValueType(ref doir.core.evaluation.Evaluation evaluation, ecrs.r
 	if (resolved == ecrs.registry.invalidEntity) return false;
 	const attrId = ecrs.context.findComponent!(doir.core.components.types.AttributeId)(*evaluation.store, resolved);
 	if (attrId !is null && attrId.value >= doir.core.components.types.CoreAttributeId.location
-		&& attrId.value <= doir.core.components.types.CoreAttributeId.fieldLayout)
+		&& attrId.value <= doir.core.components.types.CoreAttributeId.unwindLsda)
 		return false;
+	if (doir.core.types.isErrorType(*evaluation.store, resolved)) return false;
 	if (resolved == doir.core.resolution.builtinNamed(evaluation, "void")
 		|| resolved == doir.core.resolution.builtinNamed(evaluation, "type")
 		|| resolved == doir.core.resolution.builtinNamed(evaluation, "block")

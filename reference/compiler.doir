@@ -50,6 +50,9 @@ compiler : namespace = {
 	pointer_sized : type = base_type(%64, %64)
 	byte_pointer : type = pointer(byte)
 
+	// Poison error sentinel type (`S-Error`): silently unifies with any expected type to stop cascading diagnostics while always refusing final codegen.
+	error_type : type = {}
+
 	// Always-comptime core handles shared across Level 0, Level 1, and `std` (`L-Mono`, `E-Remap`, `MEM-Escape`).
 	// `std.meta.entity` aliases `entity`; it is here because `compiler_impl` needs it (L-Mono).
 	entity : type = comptime_base_type(%64, %64)
@@ -189,7 +192,49 @@ compiler : namespace = {
 			protected : byte = 2
 		}
 
-		// Reserved pinned-ID core ECRS component schemas (`AT-Core`, IDs 1..21; IDs 22..63 reserved; user attributes start at 64).
+		// CST node categories for `core.syntax_node.kind`, mirrored 1-to-1 with `libparse` (`AT-Core` ID 24).
+		syntax_node_kind : namespace = {
+			rule : byte = 0
+			token : byte = 1
+			trivia : byte = 2
+			error : byte = 3
+			missing : byte = 4
+		}
+
+		// CST node flag bits for `core.syntax_node.flags`, mirrored 1-to-1 with `libparse` (`AT-Core` ID 24).
+		syntax_node_flag : namespace = {
+			none : byte = 0
+			has_error : byte = 1
+			has_trivia : byte = 2
+			delimited : byte = 4
+			recovered : byte = 8
+		}
+
+		// Severity codes for `core.syntax_diagnostic.severity` and `compiler.builder.report_diagnostic` (`DG-Report`, `AT-Core` ID 28).
+		diagnostic_severity : namespace = {
+			info : byte = 0
+			warning : byte = 1
+			error : byte = 2
+		}
+
+		// Pointer provenance origin categories for `core.pointer_provenance.kind` (`AT-Core` ID 32).
+		pointer_provenance_kind : namespace = {
+			unknown : byte = 0
+			stack : byte = 1
+			static_storage : byte = 2
+			heap : byte = 3
+			parameter : byte = 4
+			derived : byte = 5
+		}
+
+		// GC root classifications for `core.gc_root.kind` (`AT-Core` ID 33).
+		gc_root_kind : namespace = {
+			exact_pointer : byte = 0
+			interior_pointer : byte = 1
+			derived_pointer : byte = 2
+		}
+
+		// Reserved pinned-ID core ECRS component schemas (`AT-Core`, IDs 1..35; IDs 36..63 reserved; user attributes start at 64).
 		// Defined at Level 0 so Level-1 formats (`format.elf_dwarf.doir`), backends, `std`, and user libraries all share one schema (`L-Mono`).
 		core : namespace = {
 			id_location : pointer_sized = 1
@@ -213,6 +258,20 @@ compiler : namespace = {
 			id_linker_metadata : pointer_sized = 19
 			id_exception_personality : pointer_sized = 20
 			id_field_layout : pointer_sized = 21
+			id_frame_layout : pointer_sized = 22
+			id_stack_offset : pointer_sized = 23
+			id_syntax_node : pointer_sized = 24
+			id_syntax_children : pointer_sized = 25
+			id_syntax_parent : pointer_sized = 26
+			id_syntax_tokens : pointer_sized = 27
+			id_syntax_diagnostic : pointer_sized = 28
+			id_alias_scope : pointer_sized = 29
+			id_noalias : pointer_sized = 30
+			id_tbaa_type : pointer_sized = 31
+			id_pointer_provenance : pointer_sized = 32
+			id_gc_root : pointer_sized = 33
+			id_gc_safepoint : pointer_sized = 34
+			id_unwind_lsda : pointer_sized = 35
 
 			location : type = {
 				file : byte_pointer
@@ -365,6 +424,132 @@ compiler : namespace = {
 			}
 			field_layout_entity : entity = entity_of(field_layout)
 			_ : entity = set_attribute_id(field_layout_entity, id_field_layout)
+
+			// Target-keyed per-function frame size, alignment, and callee-saved register metadata (`REG-Phys`, `AT-Core` ID 22).
+			frame_layout : type = {
+				frame_size : pointer_sized
+				frame_alignment : pointer_sized
+				callee_saved_count : pointer_sized
+				callee_saved_mask : u64
+			}
+			frame_layout_entity : entity = entity_of(frame_layout)
+			_ : entity = set_attribute_id(frame_layout_entity, id_frame_layout)
+
+			// Target-keyed signed byte offset from frame base for a stack allocation (`REG-Phys`, `AT-Core` ID 23).
+			stack_offset : type = {
+				offset : i64
+			}
+			stack_offset_entity : entity = entity_of(stack_offset)
+			_ : entity = set_attribute_id(stack_offset_entity, id_stack_offset)
+
+			// Lossless CST node mirrored 1-to-1 with `libparse` (`I-Language`, `AT-Core` ID 24).
+			syntax_node : type = {
+				start_byte : pointer_sized
+				byte_length : u32
+				first_token : u32
+				token_count : u32
+				rule_id : u32
+				token_kind : u16
+				kind : byte
+				flags : byte
+			}
+			syntax_node_entity : entity = entity_of(syntax_node)
+			_ : entity = set_attribute_id(syntax_node_entity, id_syntax_node)
+
+			// Ordered CST children relation count (`I-Language`, `AT-Core` ID 25).
+			syntax_children : type = {
+				count : pointer_sized
+			}
+			syntax_children_entity : entity = entity_of(syntax_children)
+			_ : entity = set_attribute_id(syntax_children_entity, id_syntax_children)
+
+			// Enclosing CST parent link (`I-Language`, `AT-Core` ID 26).
+			syntax_parent : type = {
+				parent : entity
+			}
+			syntax_parent_entity : entity = entity_of(syntax_parent)
+			_ : entity = set_attribute_id(syntax_parent_entity, id_syntax_parent)
+
+			// Document-level compact leaf token stream count (`I-Language`, `AT-Core` ID 27).
+			syntax_tokens : type = {
+				count : pointer_sized
+			}
+			syntax_tokens_entity : entity = entity_of(syntax_tokens)
+			_ : entity = set_attribute_id(syntax_tokens_entity, id_syntax_tokens)
+
+			// Syntax diagnostic attached to a CST node (`I-Language`, `AT-Core` ID 28).
+			syntax_diagnostic : type = {
+				start_byte : pointer_sized
+				end_byte : pointer_sized
+				code : byte_pointer
+				message : byte_pointer
+				expected : byte_pointer
+				failure_label : u32
+				severity : byte
+				target_node : entity
+			}
+			syntax_diagnostic_entity : entity = entity_of(syntax_diagnostic)
+			_ : entity = set_attribute_id(syntax_diagnostic_entity, id_syntax_diagnostic)
+
+			// Alias analysis scope and domain (`AT-Core` ID 29).
+			alias_scope : type = {
+				domain : entity
+				scope_id : u64
+			}
+			alias_scope_entity : entity = entity_of(alias_scope)
+			_ : entity = set_attribute_id(alias_scope_entity, id_alias_scope)
+
+			// Non-aliasing pointer or scope annotation (`AT-Core` ID 30; supports `attributes.mark`).
+			noalias : type = {
+				scope_entity : entity
+			}
+			noalias_entity : entity = entity_of(noalias)
+			_ : entity = set_attribute_id(noalias_entity, id_noalias)
+
+			// Type-based alias analysis hierarchy node (`AT-Core` ID 31).
+			tbaa_type : type = {
+				parent_type : entity
+				tag : byte_pointer
+				offset_bytes : pointer_sized
+				is_const : byte
+			}
+			tbaa_type_entity : entity = entity_of(tbaa_type)
+			_ : entity = set_attribute_id(tbaa_type_entity, id_tbaa_type)
+
+			// Pointer allocation origin provenance (`AT-Core` ID 32).
+			pointer_provenance : type = {
+				origin : entity
+				kind : byte
+			}
+			pointer_provenance_entity : entity = entity_of(pointer_provenance)
+			_ : entity = set_attribute_id(pointer_provenance_entity, id_pointer_provenance)
+
+			// Garbage-collected root binding classification (`AT-Core` ID 33).
+			gc_root : type = {
+				metadata : entity
+				kind : byte
+			}
+			gc_root_entity : entity = entity_of(gc_root)
+			_ : entity = set_attribute_id(gc_root_entity, id_gc_root)
+
+			// Target-keyed GC safepoint metadata (`AT-Core` ID 34).
+			gc_safepoint : type = {
+				statepoint : entity
+				safepoint_id : u64
+				code_offset : pointer_sized
+			}
+			gc_safepoint_entity : entity = entity_of(gc_safepoint)
+			_ : entity = set_attribute_id(gc_safepoint_entity, id_gc_safepoint)
+
+			// Target-keyed exception landing pad and LSDA action metadata (`AT-Core` ID 35).
+			unwind_lsda : type = {
+				landing_pad : entity
+				action_type : entity
+				type_index : u64
+				is_cleanup : byte
+			}
+			unwind_lsda_entity : entity = entity_of(unwind_lsda)
+			_ : entity = set_attribute_id(unwind_lsda_entity, id_unwind_lsda)
 		}
 	}
 
@@ -419,6 +604,16 @@ compiler : namespace = {
 		add_extra_successor : add_extra_successor_t
 		extra_successor_at_t : type = (statement: entity, index: pointer_sized) -> entity	// Comptime
 		extra_successor_at : extra_successor_at_t
+		// O(1) incremental value def-use queries covering call arguments and callees (`IR-Build`).
+		use_count_t : type = (target: entity) -> pointer_sized	// Comptime
+		use_count : use_count_t
+		use_at : indexed_t
+		// Level-0 diagnostic reporting usable by `I-Language` frontends and `std`-free passes (`DG-Report`, `S-Error`).
+		report_diagnostic_t : type = (severity: byte, message: byte_pointer, help: byte_pointer, target: entity) -> entity	// Comptime
+		report_diagnostic : report_diagnostic_t
+		// Structural `IR-Invariants` and `T-Legal` verifier callable directly from passes or frontends.
+		verify_t : type = (scope: entity) -> bit	// Comptime
+		verify : verify_t
 	}
 
 	// Call introspection primitives for compiler_impl hooks (L-Mono, T-Bridge).

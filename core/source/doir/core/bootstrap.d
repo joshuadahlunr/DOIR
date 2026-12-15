@@ -264,10 +264,20 @@ bool reserveBuiltinType(ref doir.core.evaluation.Evaluation evaluation, ecrs.reg
 	auto name = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, declaration);
 	const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, declaration);
 	const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*store, declaration);
-	if (name is null || parent is null || definition is null || levels.length == 0 || parent.parent != levels[$ - 1] || evaluation.strings is null) return true;
+	if (name is null || parent is null || definition is null || levels.length == 0 || evaluation.strings is null) return true;
+	const spelled = doir.core.strings.text(*evaluation.strings, name.value);
+	if (parent.parent != levels[$ - 1]) {
+		const nsName = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, parent.parent);
+		const nsParent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, parent.parent);
+		if (nsName !is null && nsParent !is null && nsParent.parent == levels[$ - 1]
+			&& doir.core.strings.text(*evaluation.strings, nsName.value) == "compiler"
+			&& spelled == "error_type") {
+			ecrs.context.getForWriting!(doir.core.components.ast.TypeDefinition)(*store, declaration).unique = doir.core.components.ast.ReservedUnique.error;
+		}
+		return true;
+	}
 	static immutable string[4] names = ["type", "deduced_type", "block", "pack"];
 	static immutable doir.core.components.ast.ReservedUnique[4] uniques = [doir.core.components.ast.ReservedUnique.type, doir.core.components.ast.ReservedUnique.deducedType, doir.core.components.ast.ReservedUnique.block, doir.core.components.ast.ReservedUnique.pack];
-	const spelled = doir.core.strings.text(*evaluation.strings, name.value);
 	foreach (i, candidate; names)
 		if (spelled == candidate) {
 			ecrs.context.getForWriting!(doir.core.components.ast.TypeDefinition)(*store, declaration).unique = uniques[i];

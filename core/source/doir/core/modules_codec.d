@@ -810,6 +810,16 @@ package(doir.core) void registerModuleComponents() {
 	cast(void) ecrs.registry.componentId!(doir.core.components.types.BlockPasses)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.types.LinkerMetadata)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.types.ExceptionPersonality)();
+	cast(void) ecrs.registry.componentId!(doir.core.components.types.SyntaxNode)();
+	cast(void) ecrs.registry.componentId!(doir.core.components.types.SyntaxChildren)();
+	cast(void) ecrs.registry.componentId!(doir.core.components.types.SyntaxParent)();
+	cast(void) ecrs.registry.componentId!(doir.core.components.types.SyntaxTokens)();
+	cast(void) ecrs.registry.componentId!(doir.core.components.types.SyntaxDiagnostic)();
+	cast(void) ecrs.registry.componentId!(doir.core.components.types.AliasScope)();
+	cast(void) ecrs.registry.componentId!(doir.core.components.types.NoAlias)();
+	cast(void) ecrs.registry.componentId!(doir.core.components.types.TbaaType)();
+	cast(void) ecrs.registry.componentId!(doir.core.components.types.PointerProvenance)();
+	cast(void) ecrs.registry.componentId!(doir.core.components.types.GcRoot)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.lowering.ExtraSuccessor)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.effects.FrozenFlags)();
 	cast(void) ecrs.registry.componentId!(doir.core.components.effects.FrozenAlignment)();
@@ -945,6 +955,21 @@ private bool copyCoreMetadataComponents(ref const ecrs.context.Context source, r
 		if (!ecrs.context.setComponent!(doir.core.components.effects.FrozenFlags)(*destination, stagedEntity, *frozen)) return false;
 	if (const frozenAlign = ecrs.context.findComponent!(doir.core.components.effects.FrozenAlignment)(source, hostEntity))
 		if (!ecrs.context.setComponent!(doir.core.components.effects.FrozenAlignment)(*destination, stagedEntity, *frozenAlign)) return false;
+	return copyExtendedMetadataComponents(source, map, tables, hostEntity, stagedEntity);
+}
+
+private bool copyExtendedMetadataComponents(ref const ecrs.context.Context source, ref StagingMap map, ref LocalTables tables, ecrs.registry.EntityId hostEntity, ecrs.registry.EntityId stagedEntity) {
+	auto destination = map.staging;
+	if (const aliasScope = ecrs.context.findComponent!(doir.core.components.types.AliasScope)(source, hostEntity))
+		if (!ecrs.context.setComponent!(doir.core.components.types.AliasScope)(*destination, stagedEntity, doir.core.components.types.AliasScope([stageEntity(map, aliasScope.domain)], aliasScope.scopeId))) return false;
+	if (const noAlias = ecrs.context.findComponent!(doir.core.components.types.NoAlias)(source, hostEntity))
+		if (!ecrs.context.setComponent!(doir.core.components.types.NoAlias)(*destination, stagedEntity, doir.core.components.types.NoAlias([stageEntity(map, noAlias.scopeEntity)]))) return false;
+	if (const tbaa = ecrs.context.findComponent!(doir.core.components.types.TbaaType)(source, hostEntity))
+		if (!ecrs.context.setComponent!(doir.core.components.types.TbaaType)(*destination, stagedEntity, doir.core.components.types.TbaaType([stageEntity(map, tbaa.parentType)], mapString(tables, tbaa.tag), tbaa.offsetBytes, tbaa.isConst))) return false;
+	if (const prov = ecrs.context.findComponent!(doir.core.components.types.PointerProvenance)(source, hostEntity))
+		if (!ecrs.context.setComponent!(doir.core.components.types.PointerProvenance)(*destination, stagedEntity, doir.core.components.types.PointerProvenance([stageEntity(map, prov.origin)], prov.kind))) return false;
+	if (const gcRoot = ecrs.context.findComponent!(doir.core.components.types.GcRoot)(source, hostEntity))
+		if (!ecrs.context.setComponent!(doir.core.components.types.GcRoot)(*destination, stagedEntity, doir.core.components.types.GcRoot([stageEntity(map, gcRoot.metadata)], gcRoot.kind))) return false;
 	return true;
 }
 
@@ -1134,6 +1159,13 @@ private void remapEntityStringsAndPositions(ref ecrs.context.Context store, ecrs
 	if (auto linker = ecrs.context.findForWriting!(doir.core.components.types.LinkerMetadata)(store, entity)) {
 		linker.sectionGroup = lookupString(stringMap, linker.sectionGroup);
 		linker.symbolVersion = lookupString(stringMap, linker.symbolVersion);
+	}
+	if (auto tbaa = ecrs.context.findForWriting!(doir.core.components.types.TbaaType)(store, entity))
+		tbaa.tag = lookupString(stringMap, tbaa.tag);
+	if (auto diagnostic = ecrs.context.findForWriting!(doir.core.components.types.SyntaxDiagnostic)(store, entity)) {
+		diagnostic.code = lookupString(stringMap, diagnostic.code);
+		diagnostic.message = lookupString(stringMap, diagnostic.message);
+		diagnostic.expected = lookupString(stringMap, diagnostic.expected);
 	}
 	if (auto comptime = ecrs.context.findForWriting!(doir.core.components.semantics.Comptime)(store, entity))
 		if (doir.core.components.semantics.isInternedBytesKind(comptime.kind))

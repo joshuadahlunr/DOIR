@@ -1909,6 +1909,10 @@ static immutable Entry[] compilerEntries = [
 	Entry("builder.set_source_location", &doir.core.ir_builder.builderSetSourceLocationHook),
 	Entry("builder.add_extra_successor", &doir.core.ir_builder.builderAddExtraSuccessorHook),
 	Entry("builder.extra_successor_at", &doir.core.ir_builder.builderExtraSuccessorAtHook),
+	Entry("builder.use_count", &doir.core.ir_builder.builderUseCountHook),
+	Entry("builder.use_at", &doir.core.ir_builder.builderUseAtHook),
+	Entry("builder.report_diagnostic", &doir.core.ir_builder.builderReportDiagnosticHook),
+	Entry("builder.verify", &doir.core.ir_builder.builderVerifyHook),
 ];
 
 /// Looks up a Level-0 core compiler builtin hook by its path below `compiler` (such as `"attributes.get"` or `"builder.create_call"`), or returns null if `path` is not a core Level-0 hook.

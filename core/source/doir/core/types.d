@@ -29,6 +29,7 @@ static import doir.core.evaluation;
 static import doir.core.limits;
 static import doir.core.logs;
 static import doir.core.positions;
+static import doir.core.resolution;
 static import doir.core.semantics;
 static import ecrs.context;
 static import ecrs.registry;
@@ -789,6 +790,10 @@ private bool compare(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 	firstType = through(*store, firstType);
 	secondType = through(*store, secondType);
 	if (firstType == secondType) return true;
+	if (isErrorType(*store, firstType) || isErrorType(*store, secondType)) {
+		evaluation.poisoned = true;
+		return true;
+	}
 	foreach (pair; fp.dynarray.slice(assumed))
 		if ((pair.firstType == firstType && pair.secondType == secondType) || (pair.firstType == secondType && pair.secondType == firstType)) return true;
 	immutable shape = shapeOf(*store, firstType);
@@ -854,6 +859,55 @@ bool equivalent(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.En
 	fp.dynarray.DynamicArray!Assumed assumed;
 	scope(exit) fp.dynarray.free(assumed);
 	return compare(evaluation, firstType, secondType, assumed);
+}
+
+/// Reports whether `typeEntity` (following aliases) is the Level-0 poison sentinel `compiler.error_type` (`S-Error`).
+///
+/// Params:
+///   store = Entity store.
+///   typeEntity = Type entity id to test.
+///
+/// Returns: True when `typeEntity` resolves to `compiler.error_type`.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.ast;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// immutable errType = ecrs.context.addEntity(store);
+/// *ecrs.context.addComponent!(doir.core.components.ast.TypeDefinition)(store, errType) = doir.core.components.ast.TypeDefinition(0, 0, doir.core.components.ast.ReservedUnique.error);
+/// assert(isErrorType(store, errType));
+/// ---
+bool isErrorType(ref const ecrs.context.Context store, ecrs.registry.EntityId typeEntity) {
+	if (typeEntity == ecrs.registry.invalidEntity) return false;
+	const def = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(store, through(store, typeEntity));
+	return def !is null && def.unique == doir.core.components.ast.ReservedUnique.error;
+}
+
+/// Resolves and demands the builtin Level-0 poison type `compiler.error_type`, or `invalidEntity` if the builtin block omits it (`S-Error`).
+///
+/// Params:
+///   evaluation = Active evaluation.
+///
+/// Returns: Entity id of `compiler.error_type`, or `invalidEntity`.
+///
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(errorTypeOf(evaluation) == ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId errorTypeOf(ref doir.core.evaluation.Evaluation evaluation) {
+	immutable found = doir.core.resolution.compilerNamed(evaluation, "error_type");
+	if (found != ecrs.registry.invalidEntity && !isErrorType(*evaluation.store, found))
+		demand(evaluation, found);
+	return found;
 }
 
 

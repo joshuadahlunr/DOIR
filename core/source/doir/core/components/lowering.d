@@ -49,6 +49,37 @@ struct CodeSpan {
 	ulong endOffset = 0; /// Exclusive end byte offset within the section.
 }
 
+/// Maximum number of callee-saved hardware registers tracked per function in `FrameLayout` (`REG-Phys`).
+enum size_t maxCalleeSavedRegisters = 32;
+
+/// Per-function frame size, alignment, and callee-saved registers for one target (`REG-Phys`, `AT-Core` ID 22, target-keyed).
+struct FrameLayout {
+	ulong frameSize = 0; /// Total stack frame size in bytes (excluding return address).
+	ulong frameAlignment = 16; /// Required stack frame alignment in bytes (power of two).
+	ulong calleeSavedMask = 0; /// Bitmask of callee-saved general registers `0..63` saved by the prologue.
+	uint calleeSavedCount = 0; /// Number of ordered callee-saved register ids recorded in `calleeSaved`.
+	uint[maxCalleeSavedRegisters] calleeSaved = 0; /// Ordered callee-saved register ids saved by the prologue.
+}
+
+/// Per-allocation signed byte offset from the function frame base for `std.stack.allocate` (`REG-Phys`, `AT-Core` ID 23, target-keyed).
+struct StackOffset {
+	long offset = 0; /// Signed byte offset from the frame base (`rbp` / `sp`).
+}
+
+/// Target-keyed GC safepoint statepoint metadata (`AT-Core` ID 34, `E-Remap`).
+struct GcSafepoint {
+	mixin ecrs.relation.Relates!"statepoint";
+	ulong safepointId = 0; /// Unique safepoint identifier within the function or module.
+	ulong codeOffset = 0; /// Emitted byte offset of the safepoint return address inside its function.
+}
+
+/// Target-keyed exception landing pad and action metadata for LSDA emission (`AT-Core` ID 35, `E-Remap`).
+struct UnwindLsda {
+	mixin ecrs.relation.Relates!("landingPad", "actionType");
+	ulong typeIndex = 0; /// Positive catch-type filter index, or `0` for cleanup-only landing pads.
+	ubyte isCleanup = 0; /// Non-zero when the landing pad runs cleanup actions on unwind.
+}
+
 /// Out-of-band CFG successor labels attached to a statement or call (`CFG-Edge`, `AT-Core` ID 15, `E-Remap`).
 struct ExtraSuccessor {
 	mixin ecrs.relation.Relates;
@@ -56,6 +87,7 @@ struct ExtraSuccessor {
 
 /// Whether `C` is one of the target-keyed core ECRS components (`T-Split`).
 enum bool isPerTarget(C) = is(C == VirtualReg) || is(C == PhysicalReg) || is(C == CodeSpan)
+	|| is(C == FrameLayout) || is(C == StackOffset) || is(C == GcSafepoint) || is(C == UnwindLsda)
 	|| is(C == doir.core.components.ast.Alias) || is(C == doir.core.components.ast.TypeOf)
 	|| is(C == doir.core.components.semantics.Comptime) || is(C == doir.core.components.types.FieldLayout);
 
@@ -248,6 +280,12 @@ void removePerTarget(C)(ref ecrs.context.Context store, ecrs.registry.EntityId e
 	assert(findPerTarget!VirtualReg(store, entity, 0).id == 4, "reads target 0 virtual reg");
 	assert(findPerTarget!VirtualReg(store, entity, 1).id == 9, "reads target 1 virtual reg");
 	assert(setPerTarget!VirtualReg(store, entity, 0, VirtualReg(12)), "overwrites target 0 virtual reg");
+	static assert(ecrs.registry.hasRemapEntities!GcSafepoint, "GcSafepoint must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!UnwindLsda, "UnwindLsda must have remapEntities");
+	assert(setPerTarget!FrameLayout(store, entity, 1, FrameLayout(64, 16, 0x3, 2)), "sets target 1 frame layout");
+	assert(findPerTarget!FrameLayout(store, entity, 1).frameSize == 64, "reads target 1 frame size");
+	assert(setPerTarget!StackOffset(store, entity, 1, StackOffset(-24)), "sets target 1 stack offset");
+	assert(findPerTarget!StackOffset(store, entity, 1).offset == -24, "reads target 1 stack offset");
 	assert(findPerTarget!VirtualReg(store, entity, 0).id == 12, "updated target 0 virtual reg");
 	removePerTarget!VirtualReg(store, entity, 0);
 	assert(findPerTarget!VirtualReg(store, entity, 0) is null, "removed target 0 virtual reg");

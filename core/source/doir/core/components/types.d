@@ -45,7 +45,7 @@ struct PointerInformation {
 	PointerKind kind = PointerKind.pointer; /// Container or indirection kind.
 }
 
-/// Reserved positive attribute IDs pinned for Level-0 core ECRS components (`AT-Core`, `AT-Id`, IDs 1..21; IDs 22..63 reserved).
+/// Reserved positive attribute IDs pinned for Level-0 core ECRS components (`AT-Core`, `AT-Id`, IDs 1..35; IDs 36..63 reserved).
 enum CoreAttributeId : ulong {
 	location = 1, /// Source span (`Location` / `std.meta.source_location.location`).
 	flags = 2, /// 64-bit declaration/type flag mask (`Flags` / `FrozenFlags`).
@@ -68,6 +68,20 @@ enum CoreAttributeId : ulong {
 	linkerMetadata = 19, /// Symbol linkage, visibility, COMDAT group, version, and init priority (`LinkerMetadata`).
 	exceptionPersonality = 20, /// Unwind CIE personality function (`ExceptionPersonality`).
 	fieldLayout = 21, /// Target-keyed aggregate field bit offset (`FieldLayout_τ`, `S-Field`).
+	frameLayout = 22, /// Target-keyed per-function frame size, alignment, and callee-saved registers (`FrameLayout_τ`, `REG-Phys`).
+	stackOffset = 23, /// Target-keyed per-allocation signed frame offset (`StackOffset_τ`, `REG-Phys`).
+	syntaxNode = 24, /// Lossless CST node aligned with `libparse` (`SyntaxNode`, `I-Language`).
+	syntaxChildren = 25, /// Ordered child CST node entities (`SyntaxChildren`, `I-Language`).
+	syntaxParent = 26, /// Enclosing parent CST node entity (`SyntaxParent`, `I-Language`).
+	syntaxTokens = 27, /// Document-level flat token and trivia stream (`SyntaxTokens`, `I-Language`).
+	syntaxDiagnostic = 28, /// Syntax diagnostic attached to a CST node (`SyntaxDiagnostic`, `I-Language`).
+	aliasScope = 29, /// Alias analysis scope and domain handle (`AliasScope`, `AT-Core`).
+	noAlias = 30, /// Non-aliasing pointer or scope marker (`NoAlias`, `AT-Core`).
+	tbaaType = 31, /// Type-based alias analysis node (`TbaaType`, `AT-Core`).
+	pointerProvenance = 32, /// Pointer allocation origin provenance (`PointerProvenance`, `AT-Core`).
+	gcRoot = 33, /// Garbage-collected root binding classification (`GcRoot`, `AT-Core`).
+	gcSafepoint = 34, /// Target-keyed GC safepoint statepoint metadata (`GcSafepoint_τ`, `AT-Core`).
+	unwindLsda = 35, /// Target-keyed exception landing pad and action metadata (`UnwindLsda_τ`, `AT-Core`).
 }
 
 /// First auto-allocated attribute ID for user-defined attributes (`AT-Id`, `AT-Core`; IDs 1..63 are reserved).
@@ -352,7 +366,7 @@ struct SectionPointer {
 
 /// Pinned or auto-assigned unique attribute identifier attached to a type entity (`AT-Id`, `AT-Core`, `compiler.attributes.set_attribute_id`).
 struct AttributeId {
-	ulong value = 0; /// Positive unique attribute id (`1..21` are pinned core IDs, `22..63` reserved, `64+` user attributes).
+	ulong value = 0; /// Positive unique attribute id (`1..35` are pinned core IDs, `36..63` reserved, `64+` user attributes).
 }
 
 /// Aggregate field bit offset stamped during `S-Field` layout (`AT-Core` ID 21, target-keyed).
@@ -466,6 +480,189 @@ struct SourceLocationValue {
 	size_t endColumn = 0; /// 1-based end column.
 }
 
+
+// --- CST and shared middleware schemas (AT-Core IDs 24..33) ------------------
+
+/// CST node category aligned 1-to-1 with `libparse`'s `parse.cst.NodeKind` (`AT-Core` ID 24).
+enum SyntaxNodeKind : ubyte {
+	rule = 0, /// Non-terminal syntax rule node.
+	token = 1, /// Lexical leaf token node.
+	trivia = 2, /// Whitespace or comment leaf preserved verbatim.
+	error = 3, /// Unexpected source bytes wrapped during error recovery.
+	missing = 4, /// Zero-width synthetic node marking an omitted expected token.
+}
+
+/// CST node payload mirrored 1-to-1 with `libparse`'s `parse.cst.SyntaxNode` (`AT-Core` ID 24, `I-Language`).
+struct SyntaxNode {
+	size_t startByte = 0; /// Absolute UTF-8 start byte offset (`endByte = startByte + byteLength`).
+	uint byteLength = 0; /// Exact UTF-8 byte width covered by this subtree.
+	uint firstToken = 0; /// First index in the document root's `SyntaxTokens` covered by this subtree.
+	uint tokenCount = 0; /// Number of contiguous token entries covered by this subtree.
+	uint ruleId = uint.max; /// Grammar rule id, or `uint.max` when unnamed.
+	ushort tokenKind = ushort.max; /// Explicit leaf token kind, or `ushort.max`.
+	SyntaxNodeKind kind = SyntaxNodeKind.rule; /// Node category.
+	ubyte flags = 0; /// Bitmask of `libparse` `NodeFlag` bits (`1=hasError, 2=hasTrivia, 4=delimited, 8=recovered`).
+}
+
+/// Ordered child CST node entities of an internal CST node (`AT-Core` ID 25, `E-Remap`).
+struct SyntaxChildren {
+	mixin ecrs.relation.Relates;
+}
+
+/// Enclosing parent CST node entity of a non-root CST node (`AT-Core` ID 26, `E-Remap`).
+struct SyntaxParent {
+	mixin ecrs.relation.Relates!"parent";
+}
+
+/// One 16-byte leaf token, trivia, error, or missing record matching `libparse`'s `TokenEntry` (`AT-Core` ID 27).
+struct SyntaxTokenEntry {
+	uint startByte = 0; /// Absolute UTF-8 start byte offset.
+	uint byteLength = 0; /// Exact UTF-8 byte width of this leaf.
+	uint ruleId = uint.max; /// Producing rule id, or `uint.max`.
+	ushort tokenKind = ushort.max; /// Explicit leaf token kind, or `ushort.max`.
+	SyntaxNodeKind kind = SyntaxNodeKind.token; /// Leaf category.
+	ubyte flags = 0; /// `NodeFlag` bitmask.
+}
+
+/// Contiguous leaf-token and trivia stream stored on a document root entity (`AT-Core` ID 27, `I-Language`).
+struct SyntaxTokens {
+	fp.dynarray.DynamicArray!SyntaxTokenEntry tokens; /// Ordered token entries covering the document; owned.
+
+	/// Releases owned `tokens` when the component is removed or the store is freed.
+	///
+	/// Examples:
+	/// ---
+	/// SyntaxTokens stream;
+	/// stream.finalize();
+	/// assert(stream.tokens.isNull);
+	/// ---
+	void finalize() @nogc nothrow {
+		fp.dynarray.free(tokens);
+	}
+
+	/// Encodes `self` into `out_` for `ecrs.serialization`.
+	///
+	/// Params:
+	///   self = Token stream component to encode.
+	///   out_ = Output byte buffer.
+	///
+	/// Returns: True on success, or false on allocation refusal.
+	///
+	/// Examples:
+	/// ---
+	/// static import fp.dynarray;
+	/// SyntaxTokens stream, decoded;
+	/// scope(exit) stream.finalize();
+	/// scope(exit) decoded.finalize();
+	/// assert(fp.dynarray.pushBack(stream.tokens, SyntaxTokenEntry(0, 3, 1, 2, SyntaxNodeKind.token, 0)));
+	/// fp.dynarray.DynamicArray!ubyte bytes;
+	/// scope(exit) fp.dynarray.free(bytes);
+	/// assert(SyntaxTokens.serialize(stream, bytes));
+	/// const(ubyte)[] raw = fp.dynarray.slice(bytes);
+	/// assert(SyntaxTokens.deserialize(decoded, raw));
+	/// assert(raw.length == 0);
+	/// assert(fp.dynarray.size(decoded.tokens) == 1);
+	/// ---
+	static bool serialize(const ref SyntaxTokens self, ref fp.dynarray.DynamicArray!ubyte out_) @trusted @nogc nothrow {
+		auto items = fp.dynarray.slice(self.tokens);
+		immutable ulong count = items.length;
+		if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) &count)[0 .. count.sizeof])) return false;
+		if (count == 0) return true;
+		return fp.dynarray.concatenate(out_, (cast(const(ubyte)*) items.ptr)[0 .. cast(size_t) count * SyntaxTokenEntry.sizeof]);
+	}
+
+	/// Decodes `self` from `data`, advancing `data` past the consumed bytes.
+	///
+	/// Params:
+	///   self = Empty token stream component to populate.
+	///   data = Input byte slice advanced past the decoded bytes.
+	///
+	/// Returns: True on success, or false if `data` is malformed or allocation fails.
+	///
+	/// Examples:
+	/// ---
+	/// SyntaxTokens decoded;
+	/// static immutable ubyte[2] truncated = [1, 0];
+	/// const(ubyte)[] data = truncated[];
+	/// assert(!SyntaxTokens.deserialize(decoded, data));
+	/// assert(decoded.tokens.isNull);
+	/// ---
+	static bool deserialize(ref SyntaxTokens self, ref const(ubyte)[] data) @trusted @nogc nothrow {
+		ulong count;
+		if (data.length < count.sizeof) return false;
+		fp.lifecycle.copy((cast(ubyte*) &count)[0 .. count.sizeof], data[0 .. count.sizeof]);
+		auto rest = data[count.sizeof .. $];
+		if (count > rest.length / SyntaxTokenEntry.sizeof) return false;
+		immutable bytes = cast(size_t) count * SyntaxTokenEntry.sizeof;
+		if (count > 0) {
+			if (fp.dynarray.growToSize(self.tokens, cast(size_t) count) is null) return false;
+			fp.lifecycle.copy((cast(ubyte*) self.tokens.ptr)[0 .. bytes], rest[0 .. bytes]);
+		}
+		data = rest[bytes .. $];
+		return true;
+	}
+}
+
+/// Syntax diagnostic payload mirrored from `libparse` (`AT-Core` ID 28, `I-Language`, `E-Remap`).
+struct SyntaxDiagnostic {
+	mixin ecrs.relation.Relates!"targetNode";
+	size_t startByte = 0; /// Inclusive primary byte offset.
+	size_t endByte = 0; /// Exclusive primary byte offset.
+	doir.core.strings.StringId code = doir.core.strings.unnamed; /// Short diagnostic code.
+	doir.core.strings.StringId message = doir.core.strings.unnamed; /// Human-readable diagnostic headline.
+	doir.core.strings.StringId expected = doir.core.strings.unnamed; /// Expected token or rule description.
+	uint failureLabel = uint.max; /// Labeled failure id, or `uint.max`.
+	ubyte severity = 2; /// Severity (`0=info, 1=warning, 2=error`).
+}
+
+/// Alias analysis scope metadata attached to a memory access or pointer (`AT-Core` ID 29, `E-Remap`).
+struct AliasScope {
+	mixin ecrs.relation.Relates!"domain";
+	ulong scopeId = 0; /// Scope identifier within `domain`.
+}
+
+/// Non-aliasing annotation attached to a pointer binding or memory access (`AT-Core` ID 30, `E-Remap`).
+struct NoAlias {
+	mixin ecrs.relation.Relates!"scopeEntity";
+}
+
+/// Type-based alias analysis hierarchy node attached to a type or memory access (`AT-Core` ID 31, `E-Remap`).
+struct TbaaType {
+	mixin ecrs.relation.Relates!"parentType";
+	doir.core.strings.StringId tag = doir.core.strings.unnamed; /// Interned TBAA type descriptor name.
+	ulong offsetBytes = 0; /// Byte offset inside `parentType` for struct-path TBAA.
+	ubyte isConst = 0; /// Non-zero when the access targets immutable storage.
+}
+
+/// Pointer allocation origin classification for `PointerProvenance` (`AT-Core` ID 32).
+enum PointerProvenanceKind : ubyte {
+	unknown = 0, /// Unclassified or externally supplied pointer provenance.
+	stack = 1, /// Derived from a stack frame allocation (`std.stack.allocate`).
+	static_ = 2, /// Derived from static or global storage (`MEM-Static`).
+	heap = 3, /// Derived from dynamic heap allocation (`MEM-Heap`).
+	parameter = 4, /// Derived from a function parameter pointer.
+	derived = 5, /// Derived via pointer arithmetic or field projection from `origin`.
+}
+
+/// Pointer provenance metadata attached to a pointer binding (`AT-Core` ID 32, `E-Remap`).
+struct PointerProvenance {
+	mixin ecrs.relation.Relates!"origin";
+	PointerProvenanceKind kind = PointerProvenanceKind.unknown; /// Allocation origin category.
+}
+
+/// Garbage-collected root classification for `GcRoot` (`AT-Core` ID 33).
+enum GcRootKind : ubyte {
+	exactPointer = 0, /// Base pointer to a GC-managed object header.
+	interiorPointer = 1, /// Pointer into the interior of a GC-managed object.
+	derivedPointer = 2, /// Derived pointer whose base is carried by `metadata`.
+}
+
+/// Garbage-collected root annotation attached to a local, parameter, or stack slot (`AT-Core` ID 33, `E-Remap`).
+struct GcRoot {
+	mixin ecrs.relation.Relates!"metadata";
+	GcRootKind kind = GcRootKind.exactPointer; /// GC root classification.
+}
+
 @system unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
 	static assert(ecrs.registry.hasRemapEntities!PointerInformation, "PointerInformation must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!Library, "Library must have remapEntities");
@@ -476,8 +673,17 @@ struct SourceLocationValue {
 	static assert(ecrs.registry.hasRemapEntities!ExceptionPersonality, "ExceptionPersonality must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!BoundSpecializationEntry, "BoundSpecializationEntry must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!BoundSpecializations, "BoundSpecializations must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!SyntaxChildren, "SyntaxChildren must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!SyntaxParent, "SyntaxParent must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!SyntaxDiagnostic, "SyntaxDiagnostic must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!AliasScope, "AliasScope must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!NoAlias, "NoAlias must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!TbaaType, "TbaaType must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!PointerProvenance, "PointerProvenance must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!GcRoot, "GcRoot must have remapEntities");
 	static assert(ecrs.registry.hasSerialize!Library, "Library must have serialize hooks");
 	static assert(ecrs.registry.hasSerialize!StaticSlot, "StaticSlot must have serialize hooks");
+	static assert(ecrs.registry.hasSerialize!SyntaxTokens, "SyntaxTokens must have serialize hooks");
 }
 
 version(unittest) static import doir.core.testing;

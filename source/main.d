@@ -140,6 +140,7 @@ private bool checkBuild(ref doir.query.QueryEngine engine, ref doir.core.strings
 		return false;
 	}
 	build.comptime.host = comptimeHost;
+	build.semantics.evaluation.verifyPasses = true;
 	build.semantics.evaluation.requireEntryTerminator = role == doir.build.Role.program;
 	final switch (doir.build.evaluate(build)) {
 		case doir.build.Outcome.built: return !fp.io.print(path, ": ok\n").isNull;
@@ -234,6 +235,7 @@ private struct Inputs {
 	const(char)[] moduleRoot = null;
 	double comptimeTimeout = 0;
 	doir.comptime.ComptimeHost comptimeHost = doir.comptime.ComptimeHost.auto_;
+	bool verifyPasses = false;
 }
 
 // Reads arguments from `first` on into `inputs`, with `-D`, `--module-root`, `--comptime-timeout`, and `--comptime-host`.
@@ -282,6 +284,10 @@ private bool readInputs(ref Inputs inputs, int argc, char** argv, int first) {
 			}
 			cast(void) fp.io.print(fp.io.Console.error, "doir: --comptime-timeout needs a number of seconds above zero, as in --comptime-timeout 2.5\n"); // failing either way
 			return false;
+		}
+		if (argument == "--verify-passes") {
+			inputs.verifyPasses = true;
+			continue;
 		}
 		if (!fp.string.startsWith(argument, "-D")) {
 			cast(void) fp.io.print(fp.io.Console.error, "doir: `", argument, "` is not an option; configure the build in its DOIR source, or give a declaration with -D\"name : type = value\"\n"); // failing either way
@@ -340,6 +346,7 @@ private int buildSingle(ref doir.query.QueryEngine engine, ref doir.core.strings
 	if (!doir.build.openCommitted(build, engine, strings, prelude, file, doir.build.Role.program, fp.dynarray.slice(inputs.defines))) return outOfMemory();
 	build.comptime.timeout = inputs.comptimeTimeout;
 	build.comptime.host = inputs.comptimeHost;
+	if (inputs.verifyPasses) build.semantics.evaluation.verifyPasses = true;
 	immutable outcome = doir.build.evaluate(build);
 	if (outcome == doir.build.Outcome.refused || !doir.build.report(build, manager)) return outOfMemory();
 	if (outcome == doir.build.Outcome.built) reportTargetStats(build);
@@ -361,6 +368,7 @@ private int buildAll(size_t at, bool built, doir.build.Build*[] builds, const(ch
 		if (!doir.build.open(build, prelude, fp.string.slice(paths[at]), fp.string.slice(texts[at]), doir.build.Role.program, fp.dynarray.slice(inputs.defines), workers)) return outOfMemory();
 		build.comptime.timeout = inputs.comptimeTimeout;
 		build.comptime.host = inputs.comptimeHost;
+		if (inputs.verifyPasses) build.semantics.evaluation.verifyPasses = true;
 		immutable outcome = doir.build.evaluate(build);
 		if (outcome == doir.build.Outcome.refused || !doir.build.report(build, manager)) return outOfMemory();
 		if (outcome == doir.build.Outcome.built) reportTargetStats(build);
@@ -550,6 +558,7 @@ private bool debugPrintOneFile(const(char)* path, ref const Inputs inputs, doir.
 	build.ignoreBuildRequests = true;
 	build.comptime.timeout = inputs.comptimeTimeout;
 	build.comptime.host = inputs.comptimeHost;
+	if (inputs.verifyPasses) build.semantics.evaluation.verifyPasses = true;
 	immutable outcome = doir.build.evaluate(build);
 	if (outcome == doir.build.Outcome.refused) {
 		cast(void) outOfMemory();
@@ -623,6 +632,7 @@ private int runTargetCommand(int argc, char** argv, doir.build.Prelude prelude) 
 		return outOfMemory();
 	build.comptime.timeout = inputs.comptimeTimeout;
 	build.comptime.host = inputs.comptimeHost;
+	if (inputs.verifyPasses) build.semantics.evaluation.verifyPasses = true;
 	immutable outcome = doir.build.evaluate(build);
 	if (outcome == doir.build.Outcome.refused || !doir.build.report(build, manager)) return outOfMemory();
 	if (printAll(manager) != 0 || outcome != doir.build.Outcome.built) return 1;

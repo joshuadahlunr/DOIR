@@ -150,6 +150,10 @@ Typed typeLiteral(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.
 	}
 	immutable type = typeOf(evaluation, declaration);
 	if (type == ecrs.registry.invalidEntity) return Typed.pending;
+	if (doir.core.types.isErrorType(*store, type)) {
+		evaluation.poisoned = true;
+		return Typed.typed;
+	}
 	if (generic(evaluation, type)) return Typed.perSpecialization;
 	// The layout first: reading it evaluates the type, folding a base type, before its shape is read.
 	auto layout = doir.core.types.layoutOf(evaluation, type);
@@ -289,6 +293,14 @@ private Typed bindArguments(ref doir.core.evaluation.Evaluation evaluation, ecrs
 		if (argument == parameter) continue;
 		// A value typed by a parameter of the enclosing function is typed per specialization (C-Specialize).
 		if (actual == ecrs.registry.invalidEntity) return Typed.pending;
+		if (doir.core.types.isErrorType(*store, actual)) {
+			evaluation.poisoned = true;
+			if (substitute(evaluation, parameters, bindings, written.type) == ecrs.registry.invalidEntity) {
+				foreach (queryEntity; parameters)
+					if (queryEntity == written.type) cast(void) bind(bindings, queryEntity, actual);
+			}
+			continue;
+		}
 		if (generic(evaluation, actual)) return Typed.perSpecialization;
 		immutable expected = substitute(evaluation, parameters, bindings, written.type);
 		if (expected == ecrs.registry.invalidEntity) {
@@ -613,6 +625,10 @@ private Typed typeExternalVariadicCall(ref doir.core.evaluation.Evaluation evalu
 	foreach (argument; passed[fixedCount .. $]) {
 		immutable actual = typeOf(evaluation, argument);
 		if (actual == ecrs.registry.invalidEntity) return Typed.pending;
+		if (doir.core.types.isErrorType(*store, actual)) {
+			evaluation.poisoned = true;
+			continue;
+		}
 		if (generic(evaluation, actual)) return Typed.perSpecialization;
 		immutable alwaysCt = (doir.core.types.flagsAt(evaluation, actual, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0;
 		if (actual == typeBuiltin || actual == deducedBuiltin || actual == blockBuiltin || actual == nsBuiltin || actual == packBuiltin || actual == voidBuiltin
@@ -934,9 +950,13 @@ Typed typeCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Ent
 		}
 		callee = picked.chosen;
 	}
+	if (doir.core.types.isErrorType(*store, callee))
+		return poisonCallResult(evaluation, declaration, callee);
 	if (doir.core.types.shapeOf(*store, callee) == doir.core.types.Shape.aggregate) return typeConstruction(evaluation, declaration, callee);
 	immutable functionType = typeOf(evaluation, callee);
 	if (functionType == ecrs.registry.invalidEntity) return Typed.pending;
+	if (doir.core.types.isErrorType(*store, functionType))
+		return poisonCallResult(evaluation, declaration, functionType);
 	// A function type shared by name is resolved when it is evaluated, its parameters and return type with it.
 	doir.core.types.demand(evaluation, functionType);
 	immutable calleeShape = doir.core.types.shapeOf(*store, functionType);
@@ -950,6 +970,20 @@ Typed typeCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.Ent
 	}
 	if (calleeShape != doir.core.types.Shape.function_) return Typed.pending;
 	return typeFunctionCall(evaluation, declaration, callee, functionType);
+}
+
+private Typed poisonCallResult(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId errorType) {
+	evaluation.poisoned = true;
+	auto store = evaluation.store;
+	const written = ecrs.context.findComponent!(doir.core.components.ast.LookupTypeOf)(*store, call);
+	if (written !is null && evaluation.strings !is null && doir.core.strings.text(*evaluation.strings, written.name) == "_") {
+		if (!ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(*store, call, doir.core.components.ast.TypeOf([errorType]))
+			|| !doir.core.evaluation.wroteWhen!(doir.core.components.ast.TypeOf, doir.core.components.ast.LookupTypeOf)(evaluation, call)) {
+			evaluation.refused = true;
+			return Typed.failed;
+		}
+	}
+	return Typed.typed;
 }
 
 

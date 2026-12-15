@@ -41,6 +41,7 @@ static import doir.core.positions;
 static import doir.core.resolution;
 static import doir.core.strings;
 static import doir.core.types;
+static import doir.core.verify;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.storage;
@@ -547,6 +548,10 @@ ecrs.registry.EntityId createCall(ref doir.core.evaluation.Evaluation evaluation
 	if ((insertBefore != ecrs.registry.invalidEntity && ecrs.context.hasComponent!(doir.core.components.semantics.Runtime)(*evaluation.store, insertBefore))
 		|| (evaluation.program != ecrs.registry.invalidEntity && block == evaluation.program))
 		if (!setOwned(evaluation, entity, doir.core.components.semantics.Runtime.init)) return ecrs.registry.invalidEntity;
+	if (evaluation.useIndex.valid) {
+		addUseEdge(evaluation, callee, entity);
+		syncUseIndexGenerations(evaluation);
+	}
 	return entity;
 }
 
@@ -585,6 +590,10 @@ ecrs.registry.EntityId appendArgument(ref doir.core.evaluation.Evaluation evalua
 		return ecrs.registry.invalidEntity;
 	}
 	++evaluation.storeMutations;
+	if (evaluation.useIndex.valid && ecrs.context.hasComponent!(doir.core.components.ast.Call)(*evaluation.store, call)) {
+		addUseEdge(evaluation, argument, call);
+		syncUseIndexGenerations(evaluation);
+	}
 	return call;
 }
 
@@ -739,9 +748,16 @@ ecrs.registry.EntityId cloneBlock(ref doir.core.evaluation.Evaluation evaluation
 /// ---
 ecrs.registry.EntityId replaceCallee(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId newCallee) {
 	if (!checkMutationAllowed(evaluation, site, call)) return ecrs.registry.invalidEntity;
-	if (!ecrs.context.hasComponent!(doir.core.components.ast.Call)(*evaluation.store, call)) return ecrs.registry.invalidEntity;
+	const existing = ecrs.context.findComponent!(doir.core.components.ast.Call)(*evaluation.store, call);
+	if (existing is null) return ecrs.registry.invalidEntity;
+	immutable oldCallee = existing.callee;
 	if (!setOwned(evaluation, call, doir.core.components.ast.Call([newCallee]))) return ecrs.registry.invalidEntity;
 	++evaluation.storeMutations;
+	if (evaluation.useIndex.valid && oldCallee != newCallee) {
+		removeUseEdge(evaluation, oldCallee, call);
+		addUseEdge(evaluation, newCallee, call);
+		syncUseIndexGenerations(evaluation);
+	}
 	return call;
 }
 
@@ -777,12 +793,18 @@ ecrs.registry.EntityId replaceArgument(ref doir.core.evaluation.Evaluation evalu
 	if (!checkMutationAllowed(evaluation, site, call)) return ecrs.registry.invalidEntity;
 	auto inputs = ecrs.context.findForWriting!(doir.core.components.ast.FunctionInputs)(*evaluation.store, call);
 	if (inputs is null || index >= fp.dynarray.size(inputs.related)) return ecrs.registry.invalidEntity;
+	immutable oldArgument = inputs.related[index];
 	inputs.related[index] = newArgument;
 	if (!doir.core.evaluation.wrote!(doir.core.components.ast.FunctionInputs)(evaluation, call)) {
 		evaluation.refused = true;
 		return ecrs.registry.invalidEntity;
 	}
 	++evaluation.storeMutations;
+	if (evaluation.useIndex.valid && oldArgument != newArgument && ecrs.context.hasComponent!(doir.core.components.ast.Call)(*evaluation.store, call)) {
+		removeUseEdge(evaluation, oldArgument, call);
+		addUseEdge(evaluation, newArgument, call);
+		syncUseIndexGenerations(evaluation);
+	}
 	return call;
 }
 
@@ -818,30 +840,31 @@ ecrs.registry.EntityId replaceArgument(ref doir.core.evaluation.Evaluation evalu
 size_t replaceUses(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId oldEntity, ecrs.registry.EntityId newEntity) {
 	if (!checkMutationAllowed(evaluation, site, oldEntity)) return fp.pointer.notFound;
 	if (oldEntity == newEntity) return 0;
-	auto store = evaluation.store;
-	immutable root = doir.core.modifiers.rootOf(*store, oldEntity);
-	size_t replaced = 0;
-	immutable inputsId = ecrs.registry.componentId!(doir.core.components.ast.FunctionInputs)();
-	if (auto storage = inputsId == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, inputsId)) {
-		foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
-			if (owner == ecrs.registry.invalidEntity || !ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, owner)) continue;
-			if (root != ecrs.registry.invalidEntity && doir.core.modifiers.rootOf(*store, owner) != root) continue;
-			auto inputs = ecrs.context.findForWriting!(doir.core.components.ast.FunctionInputs)(*store, owner);
-			bool touched = false;
-			foreach (ref argument; fp.dynarray.slice(inputs.related)) {
-				if (argument == oldEntity) {
-					argument = newEntity;
-					++replaced;
-					touched = true;
-				}
-			}
-			if (touched && !doir.core.evaluation.wrote!(doir.core.components.ast.FunctionInputs)(evaluation, owner)) {
-				evaluation.refused = true;
-				return fp.pointer.notFound;
-			}
+	if (!ensureUseIndex(evaluation)) return fp.pointer.notFound;
+	immutable targetIdx = cast(size_t) oldEntity;
+	if (targetIdx >= fp.dynarray.size(evaluation.useIndex.lists)) return 0;
+	const entries = fp.dynarray.slice(evaluation.useIndex.lists[targetIdx].items);
+	if (entries.length == 0) return 0;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) users;
+	scope(exit) fp.dynarray.free(users);
+	foreach (entry; entries) {
+		if (!fp.dynarray.pushBack(users, entry.user)) {
+			evaluation.refused = true;
+			return fp.pointer.notFound;
 		}
 	}
-	if (replaced > 0) ++evaluation.storeMutations;
+	immutable root = doir.core.modifiers.rootOf(*evaluation.store, oldEntity);
+	size_t replaced = 0;
+	foreach (owner; fp.dynarray.slice(users)) {
+		if (root != ecrs.registry.invalidEntity && doir.core.modifiers.rootOf(*evaluation.store, owner) != root) continue;
+		immutable delta = rewriteCallUses(evaluation, owner, oldEntity, newEntity);
+		if (delta == fp.pointer.notFound) return fp.pointer.notFound;
+		replaced += delta;
+	}
+	if (replaced > 0) {
+		++evaluation.storeMutations;
+		syncUseIndexGenerations(evaluation);
+	}
 	return replaced;
 }
 
@@ -916,9 +939,16 @@ bool moveStatement(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry
 bool removeStatement(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId block, ecrs.registry.EntityId statement) {
 	if (!checkMutationAllowed(evaluation, site, block)) return false;
 	if (!detachFromBlock(evaluation, block, statement)) return false;
+	if (evaluation.useIndex.valid) {
+		if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, statement))
+			evaluation.useIndex.valid = false;
+		else
+			detachCallFromUseIndex(evaluation, statement);
+	}
 	if (ecrs.context.hasComponent!(doir.core.components.ast.Parent)(*evaluation.store, statement))
 		cast(void) ecrs.context.removeComponent!(doir.core.components.ast.Parent)(*evaluation.store, statement);
 	++evaluation.storeMutations;
+	if (evaluation.useIndex.valid) syncUseIndexGenerations(evaluation);
 	return true;
 }
 
@@ -1068,6 +1098,132 @@ ecrs.registry.EntityId extraSuccessorAt(ref const ecrs.context.Context store, ec
 	const extra = ecrs.context.findComponent!(doir.core.components.lowering.ExtraSuccessor)(store, statement);
 	if (extra is null || index >= fp.dynarray.size(extra.related)) return ecrs.registry.invalidEntity;
 	return extra.related[index];
+}
+
+/// Returns the number of distinct live call entities referencing `target` as a callee or argument, backed by the lazy incremental def-use index (`IR-Build`).
+///
+/// Params:
+///   evaluation = Active evaluation owning the store and incremental def-use index.
+///   target = Binding or function entity id to query.
+///
+/// Returns: Number of distinct call users of `target` (or `0` when unused or refused).
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// immutable ty = ecrs.context.addEntity(store), fn = ecrs.context.addEntity(store), val = createIntegerConstant(evaluation, root, root, ecrs.registry.invalidEntity, ty, 3);
+/// immutable call = createCall(evaluation, root, root, ecrs.registry.invalidEntity, ty, fn);
+/// assert(appendArgument(evaluation, root, call, val) == call);
+/// assert(useCount(evaluation, val) == 1);
+/// assert(useCount(evaluation, fn) == 1);
+/// ---
+size_t useCount(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target) {
+	if (target == ecrs.registry.invalidEntity || !ensureUseIndex(evaluation)) return 0;
+	immutable slotIndex = cast(size_t) target;
+	if (slotIndex >= fp.dynarray.size(evaluation.useIndex.lists)) return 0;
+	return fp.dynarray.size(evaluation.useIndex.lists[slotIndex].items);
+}
+
+/// Returns the `index`-th distinct live call entity referencing `target` as a callee or argument, or `invalidEntity` if out of range (`IR-Build`).
+///
+/// Params:
+///   evaluation = Active evaluation owning the store and incremental def-use index.
+///   target = Binding or function entity id to query.
+///   index = Zero-based user index.
+///
+/// Returns: User call entity id, or `invalidEntity`.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// immutable ty = ecrs.context.addEntity(store), fn = ecrs.context.addEntity(store), val = createIntegerConstant(evaluation, root, root, ecrs.registry.invalidEntity, ty, 7);
+/// immutable call = createCall(evaluation, root, root, ecrs.registry.invalidEntity, ty, fn);
+/// assert(appendArgument(evaluation, root, call, val) == call);
+/// assert(useAt(evaluation, val, 0) == call);
+/// assert(useAt(evaluation, val, 1) == ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId useAt(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, size_t index) {
+	if (target == ecrs.registry.invalidEntity || !ensureUseIndex(evaluation)) return ecrs.registry.invalidEntity;
+	immutable slotIndex = cast(size_t) target;
+	if (slotIndex >= fp.dynarray.size(evaluation.useIndex.lists)) return ecrs.registry.invalidEntity;
+	const items = fp.dynarray.slice(evaluation.useIndex.lists[slotIndex].items);
+	return index < items.length ? items[index].user : ecrs.registry.invalidEntity;
+}
+
+/// Reports a Level-0 compiler diagnostic (`0=info`, `1=warning`, `2=error`) annotated on `target` (or `site`), usable by `I-Language` frontends and `std`-free passes (`DG-Report`, `S-Error`).
+///
+/// Params:
+///   evaluation = Active evaluation receiving the diagnostic.
+///   site = Fallback call site entity when `target` is `invalidEntity`.
+///   severity = Severity code (`0=info`, `1=warning`, `2=error`).
+///   message = Diagnostic headline text.
+///   help = Optional help hint text (may be empty).
+///   target = Annotated target entity id.
+///
+/// Returns: Annotated entity id (`target` if valid, else `site`).
+///
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import fp.dynarray;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable node = ecrs.context.addEntity(store);
+/// assert(reportDiagnostic(evaluation, node, 2, "syntax error", "insert `}`", node) == node);
+/// assert(fp.dynarray.size(evaluation.diagnostics) == 1);
+/// ---
+ecrs.registry.EntityId reportDiagnostic(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ubyte severity, const(char)[] message, const(char)[] help, ecrs.registry.EntityId target) {
+	immutable annotated = target != ecrs.registry.invalidEntity ? target : site;
+	immutable kind = severity == 0 ? diagnose.Kind.info : (severity == 1 ? diagnose.Kind.warning : diagnose.Kind.error);
+	cast(void) doir.core.evaluation.report(evaluation, annotated, kind, message, help);
+	return annotated;
+}
+
+/// Runs unified structural `IR-Invariants` verification over `scopeEntity` (or all levels when `invalidEntity`) (`IR-Invariants`, `T-Legal`).
+///
+/// Params:
+///   evaluation = Active evaluation holding the store and diagnostics.
+///   site = Call site reported if `scopeEntity` is dead.
+///   scopeEntity = Root block or declaration entity to verify, or `invalidEntity`.
+///
+/// Returns: True if every invariant holds, false otherwise (with diagnostics recorded).
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// immutable root = doir.core.builders.createRoot(store).block;
+/// assert(verifyIr(evaluation, root, root));
+/// ---
+bool verifyIr(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId scopeEntity) {
+	doir.core.verify.VerifyOptions opts;
+	opts.site = site;
+	opts.targetIndex = evaluation.activeTarget;
+	return doir.core.verify.verifyScope(evaluation, scopeEntity, opts);
 }
 
 
@@ -1307,6 +1463,51 @@ package(doir.core) extern(C) doir.core.host.HookResult builderAddExtraSuccessorH
 /// Package-internal Level-0 `compiler.builder.extra_successor_at` hook.
 package(doir.core) extern(C) doir.core.host.HookResult builderExtraSuccessorAtHook(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
 	return indexedHook!extraSuccessorAt(host, arguments, count, result);
+}
+
+/// Package-internal Level-0 `compiler.builder.use_count` hook (`IR-Build`).
+package(doir.core) extern(C) doir.core.host.HookResult builderUseCountHook(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 1 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	immutable uses = useCount(*evaluation, args[0].entity);
+	if (evaluation.refused) return doir.core.host.HookResult.failed;
+	*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], uses, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal Level-0 `compiler.builder.use_at` hook (`IR-Build`).
+package(doir.core) extern(C) doir.core.host.HookResult builderUseAtHook(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 2 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity || args[1].kind != doir.core.components.semantics.ComptimeKind.integer)
+		return doir.core.host.HookResult.pending;
+	immutable user = useAt(*evaluation, args[0].entity, cast(size_t) args[1].bits);
+	if (evaluation.refused) return doir.core.host.HookResult.failed;
+	*result = doir.core.components.semantics.Comptime([user], 0, doir.core.components.semantics.ComptimeKind.entity);
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal Level-0 `compiler.builder.report_diagnostic` hook (`DG-Report`, `S-Error`).
+package(doir.core) extern(C) doir.core.host.HookResult builderReportDiagnosticHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 4 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.integer
+		|| args[3].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	immutable reported = reportDiagnostic(*evaluation, site, cast(ubyte) args[0].bits, bytesOf(*evaluation, args[1]), bytesOf(*evaluation, args[2]), args[3].entity);
+	if (evaluation.refused) return doir.core.host.HookResult.failed;
+	*result = doir.core.components.semantics.Comptime([reported], 0, doir.core.components.semantics.ComptimeKind.entity);
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal Level-0 `compiler.builder.verify` hook (`IR-Invariants`, `T-Legal`).
+package(doir.core) extern(C) doir.core.host.HookResult builderVerifyHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 1 || args is null || args[0].kind != doir.core.components.semantics.ComptimeKind.entity)
+		return doir.core.host.HookResult.pending;
+	immutable ok = verifyIr(*evaluation, site, args[0].entity);
+	if (evaluation.refused) return doir.core.host.HookResult.failed;
+	*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], ok ? 1UL : 0UL, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
 }
 
 
@@ -1677,6 +1878,150 @@ private bool copyClonedExtraComponents(ref doir.core.evaluation.Evaluation evalu
 	return true;
 }
 
+private void syncUseIndexGenerations(ref doir.core.evaluation.Evaluation evaluation) {
+	auto store = evaluation.store;
+	immutable callId = ecrs.registry.componentId!(doir.core.components.ast.Call)();
+	immutable inputsId = ecrs.registry.componentId!(doir.core.components.ast.FunctionInputs)();
+	immutable parentId = ecrs.registry.componentId!(doir.core.components.ast.Parent)();
+	evaluation.useIndex.syncedCallGen = callId == fp.pointer.notFound ? 0 : ecrs.context.generation(*store, callId);
+	evaluation.useIndex.syncedInputsGen = inputsId == fp.pointer.notFound ? 0 : ecrs.context.generation(*store, inputsId);
+	evaluation.useIndex.syncedParentGen = parentId == fp.pointer.notFound ? 0 : ecrs.context.generation(*store, parentId);
+	evaluation.useIndex.syncedEntityCount = ecrs.context.entityCount(*store);
+}
+
+private bool isUseIndexCurrent(ref const doir.core.evaluation.Evaluation evaluation) {
+	if (!evaluation.useIndex.valid) return false;
+	auto store = evaluation.store;
+	immutable callId = ecrs.registry.componentId!(doir.core.components.ast.Call)();
+	immutable inputsId = ecrs.registry.componentId!(doir.core.components.ast.FunctionInputs)();
+	immutable parentId = ecrs.registry.componentId!(doir.core.components.ast.Parent)();
+	immutable callGen = callId == fp.pointer.notFound ? 0 : ecrs.context.generation(*store, callId);
+	immutable inputsGen = inputsId == fp.pointer.notFound ? 0 : ecrs.context.generation(*store, inputsId);
+	immutable parentGen = parentId == fp.pointer.notFound ? 0 : ecrs.context.generation(*store, parentId);
+	return evaluation.useIndex.syncedCallGen == callGen
+		&& evaluation.useIndex.syncedInputsGen == inputsGen
+		&& evaluation.useIndex.syncedParentGen == parentGen
+		&& evaluation.useIndex.syncedEntityCount == ecrs.context.entityCount(*store);
+}
+
+private bool ensureUseListCapacity(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target) {
+	immutable needed = cast(size_t) target + 1;
+	immutable current = fp.dynarray.size(evaluation.useIndex.lists);
+	if (needed <= current) return true;
+	if (fp.dynarray.growToSize(evaluation.useIndex.lists, needed) is null) {
+		evaluation.refused = true;
+		return false;
+	}
+	foreach (i; current .. needed)
+		evaluation.useIndex.lists[i] = doir.core.evaluation.UseList.init;
+	return true;
+}
+
+private void addUseEdge(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ecrs.registry.EntityId user) {
+	if (target == ecrs.registry.invalidEntity || user == ecrs.registry.invalidEntity) return;
+	if (!ensureUseListCapacity(evaluation, target)) {
+		evaluation.useIndex.valid = false;
+		return;
+	}
+	auto list = &evaluation.useIndex.lists[cast(size_t) target];
+	foreach (ref entry; fp.dynarray.slice(list.items)) {
+		if (entry.user == user) {
+			++entry.count;
+			return;
+		}
+	}
+	if (!fp.dynarray.pushBack(list.items, doir.core.evaluation.UseEntry(user, 1))) {
+		evaluation.refused = true;
+		evaluation.useIndex.valid = false;
+	}
+}
+
+private void removeUseEdge(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, ecrs.registry.EntityId user) {
+	if (target == ecrs.registry.invalidEntity || user == ecrs.registry.invalidEntity) return;
+	immutable slotIndex = cast(size_t) target;
+	if (slotIndex >= fp.dynarray.size(evaluation.useIndex.lists)) return;
+	auto list = &evaluation.useIndex.lists[slotIndex];
+	auto items = fp.dynarray.slice(list.items);
+	foreach (i, ref entry; items) {
+		if (entry.user != user) continue;
+		if (entry.count > 1) {
+			--entry.count;
+			return;
+		}
+		if (i + 1 < items.length) list.items[i] = items[$ - 1];
+		fp.dynarray.removeLast(list.items);
+		return;
+	}
+}
+
+private void detachCallFromUseIndex(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement) {
+	auto store = evaluation.store;
+	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, statement);
+	if (call is null) return;
+	removeUseEdge(evaluation, call.callee, statement);
+	if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement))
+		foreach (argument; fp.dynarray.slice(inputs.related))
+			removeUseEdge(evaluation, argument, statement);
+}
+
+private bool ensureUseIndex(ref doir.core.evaluation.Evaluation evaluation) {
+	if (isUseIndexCurrent(evaluation)) return true;
+	auto store = evaluation.store;
+	foreach (ref list; fp.dynarray.slice(evaluation.useIndex.lists))
+		fp.dynarray.clear(list.items);
+	evaluation.useIndex.valid = true;
+	immutable callId = ecrs.registry.componentId!(doir.core.components.ast.Call)();
+	if (auto storage = callId == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, callId)) {
+		foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
+			if (owner == ecrs.registry.invalidEntity || !ecrs.context.hasComponent!(doir.core.components.ast.Parent)(*store, owner)) continue;
+			const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, owner);
+			if (call !is null) addUseEdge(evaluation, call.callee, owner);
+			if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, owner))
+				foreach (argument; fp.dynarray.slice(inputs.related))
+					addUseEdge(evaluation, argument, owner);
+			if (evaluation.refused) {
+				evaluation.useIndex.valid = false;
+				return false;
+			}
+		}
+	}
+	syncUseIndexGenerations(evaluation);
+	return evaluation.useIndex.valid;
+}
+
+private size_t rewriteCallUses(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId owner, ecrs.registry.EntityId oldEntity, ecrs.registry.EntityId newEntity) {
+	auto store = evaluation.store;
+	size_t replaced = 0;
+	if (auto call = ecrs.context.findForWriting!(doir.core.components.ast.Call)(*store, owner)) {
+		if (call.callee == oldEntity) {
+			call.callee = newEntity;
+			if (!doir.core.evaluation.wrote!(doir.core.components.ast.Call)(evaluation, owner)) {
+				evaluation.refused = true;
+				return fp.pointer.notFound;
+			}
+			removeUseEdge(evaluation, oldEntity, owner);
+			addUseEdge(evaluation, newEntity, owner);
+			++replaced;
+		}
+	}
+	if (auto inputs = ecrs.context.findForWriting!(doir.core.components.ast.FunctionInputs)(*store, owner)) {
+		bool touched = false;
+		foreach (ref argument; fp.dynarray.slice(inputs.related)) {
+			if (argument != oldEntity) continue;
+			argument = newEntity;
+			removeUseEdge(evaluation, oldEntity, owner);
+			addUseEdge(evaluation, newEntity, owner);
+			++replaced;
+			touched = true;
+		}
+		if (touched && !doir.core.evaluation.wrote!(doir.core.components.ast.FunctionInputs)(evaluation, owner)) {
+			evaluation.refused = true;
+			return fp.pointer.notFound;
+		}
+	}
+	return replaced;
+}
+
 
 // --- tests -------------------------------------------------------------------
 
@@ -1723,4 +2068,50 @@ private bool copyClonedExtraComponents(ref doir.core.evaluation.Evaluation evalu
 	evaluation.readOnlyIr = true;
 	assert(createBlock(evaluation, root, root, ecrs.registry.invalidEntity, "bad") == ecrs.registry.invalidEntity, "readOnlyIr refuses builder mutation");
 	assert(fp.dynarray.size(evaluation.diagnostics) > 0, "readOnlyIr records M-Freeze diagnostic");
+}
+
+@system unittest { // incremental def-use index tracks duplicate operands, callee/arg rewrites, statement removal, reportDiagnostic, and verifyIr (IR-Build, IR-Invariants)
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	auto evaluation = doir.core.evaluation.Evaluation(&store);
+	scope(exit) doir.core.evaluation.free(evaluation);
+
+	immutable root = doir.core.builders.createRoot(store).block;
+	immutable u64Type = ecrs.context.addEntity(store);
+	immutable fnA = ecrs.context.addEntity(store);
+	immutable fnB = ecrs.context.addEntity(store);
+	immutable firstValue = createIntegerConstant(evaluation, root, root, ecrs.registry.invalidEntity, u64Type, 1);
+	immutable secondValue = createIntegerConstant(evaluation, root, root, ecrs.registry.invalidEntity, u64Type, 2);
+	immutable c1 = createCall(evaluation, root, root, ecrs.registry.invalidEntity, u64Type, fnA);
+	assert(appendArgument(evaluation, root, c1, firstValue) == c1, "appends first value");
+	assert(appendArgument(evaluation, root, c1, firstValue) == c1, "appends duplicate value");
+	assert(useCount(evaluation, firstValue) == 1, "deduplicates call using firstValue twice");
+	assert(useAt(evaluation, firstValue, 0) == c1, "useAt returns c1");
+	assert(useCount(evaluation, fnA) == 1, "tracks callee uses");
+
+	// Replacing one of two duplicate arguments keeps c1 in firstValue's use list and adds it to secondValue's.
+	assert(replaceArgument(evaluation, root, c1, 0, secondValue) == c1, "replaces arg 0 with secondValue");
+	assert(useCount(evaluation, firstValue) == 1, "firstValue still used by arg 1");
+	assert(useCount(evaluation, secondValue) == 1, "secondValue now used by arg 0");
+
+	// Replacing the second occurrence removes c1 from firstValue's use list.
+	assert(replaceArgument(evaluation, root, c1, 1, secondValue) == c1, "replaces arg 1 with secondValue");
+	assert(useCount(evaluation, firstValue) == 0, "firstValue has zero uses left");
+	assert(useCount(evaluation, secondValue) == 1, "secondValue still lists c1 once");
+
+	// replaceUses rewrites callees as well as arguments in O(uses).
+	assert(replaceUses(evaluation, root, secondValue, firstValue) == 2, "rewrites both arg occurrences to firstValue");
+	assert(useCount(evaluation, secondValue) == 0, "secondValue cleared after replaceUses");
+	assert(useCount(evaluation, firstValue) == 1, "firstValue regains c1");
+	assert(replaceCallee(evaluation, root, c1, fnB) == c1, "replaces callee incrementally");
+	assert(useCount(evaluation, fnA) == 0, "old callee use count cleared");
+	assert(useCount(evaluation, fnB) == 1, "new callee use count updated");
+	assert(verifyIr(evaluation, root, root), "well-formed builder block verifies");
+
+	// Removing the call detaches all of its uses.
+	assert(removeStatement(evaluation, root, root, c1), "removes c1");
+	assert(useCount(evaluation, firstValue) == 0, "removed call detaches arg uses");
+	assert(useCount(evaluation, fnB) == 0, "removed call detaches callee uses");
+	assert(reportDiagnostic(evaluation, root, 1, "warning text", "hint text", firstValue) == firstValue, "reports Level-0 diagnostic");
+	assert(fp.dynarray.size(evaluation.diagnostics) == 1, "diagnostic recorded");
 }

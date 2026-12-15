@@ -772,7 +772,7 @@ private bool isCoreAttributeStructType(ref doir.core.evaluation.Evaluation evalu
 	if (type == ecrs.registry.invalidEntity) return false;
 	const attrId = ecrs.context.findComponent!(doir.core.components.types.AttributeId)(*evaluation.store, type);
 	return attrId !is null && attrId.value >= doir.core.components.types.CoreAttributeId.location
-		&& attrId.value <= doir.core.components.types.CoreAttributeId.fieldLayout;
+		&& attrId.value <= doir.core.components.types.CoreAttributeId.unwindLsda;
 }
 
 private bool isEntityType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type) {
