@@ -536,7 +536,7 @@ private bool resolveComptimeArgBits(ref doir.core.evaluation.Evaluation evaluati
 			ulong fnHandle;
 			fnHandle = 0;
 			if (!resolveComptimeFnHandle(memory, activeJit, reloc.target, fnHandle)) return false;
-			immutable entry = doir.core.std.memory.ComptimeRelocation(reloc.offset, reloc.target, reloc.addend, reloc.widthBytes);
+			immutable entry = doir.core.std.memory.ComptimeRelocation(cast(size_t) reloc.offset, reloc.target, reloc.addend, cast(size_t) reloc.widthBytes);
 			cast(void) doir.core.std.memory.seedStaticRelocation(memory, value.entity, entry, fnHandle);
 		}
 		bits = cast(ulong) cast(size_t) (base + cast(ptrdiff_t) value.bits);

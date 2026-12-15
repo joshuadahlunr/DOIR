@@ -1916,7 +1916,7 @@ private ulong resolveComptimeStaticSlot(ref Emitter emitter, ecrs.registry.Entit
 		immutable isFn = reloc.target != ecrs.registry.invalidEntity && doir.core.evaluation.hasBody(*emitter.evaluation.store, reloc.target);
 		if (alreadyRegistered && !isFn) continue;
 		immutable targetBase = resolveStaticAddress(emitter, reloc.target, 0, depth + 1);
-		immutable entry = doir.core.std.memory.ComptimeRelocation(reloc.offset, reloc.target, reloc.addend, reloc.widthBytes);
+		immutable entry = doir.core.std.memory.ComptimeRelocation(cast(size_t) reloc.offset, reloc.target, reloc.addend, cast(size_t) reloc.widthBytes);
 		cast(void) doir.core.std.memory.seedStaticRelocation(*mem, slotEntity, entry, targetBase);
 	}
 	return cast(ulong) cast(size_t) (base + cast(ptrdiff_t) byteOffset);

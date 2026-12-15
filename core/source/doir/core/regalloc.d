@@ -1585,7 +1585,7 @@ private void advanceSysVAggregateCounters(ref const SysVAggregatePlan plan, ref 
 		}
 	}
 	immutable slotAlign = plan.alignBytes > 8 ? plan.alignBytes : 8;
-	overflowBytes = fp.algorithms.alignUp(overflowBytes, slotAlign) + fp.algorithms.alignUp(plan.byteSize, 8);
+	overflowBytes = cast(size_t) (fp.algorithms.alignUp(overflowBytes, slotAlign) + fp.algorithms.alignUp(plan.byteSize, 8));
 }
 
 private bool discoverValues(ref Allocator state) {
@@ -1629,7 +1629,7 @@ private bool discoverValues(ref Allocator state) {
 		} else if (regClass == RegisterClass.floating || regClass == RegisterClass.vector) {
 			const regs = argBankForClass(*state.profile, regClass);
 			if (floatArg < regs.length) hint = regs[floatArg];
-			else if (sysv64) overflowBytes = regClass == RegisterClass.vector ? fp.algorithms.alignUp(overflowBytes, 16) + 16 : overflowBytes + 8;
+			else if (sysv64) overflowBytes = cast(size_t) (regClass == RegisterClass.vector ? fp.algorithms.alignUp(overflowBytes, 16) + 16 : overflowBytes + 8);
 			++floatArg;
 		} else {
 			if (genArg < state.profile.generalArgRegs.length) hint = state.profile.generalArgRegs[genArg];

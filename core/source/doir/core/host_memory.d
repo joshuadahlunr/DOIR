@@ -105,7 +105,7 @@ package(doir.core) bool materializeStaticSlot(ref doir.core.evaluation.Evaluatio
 		ulong targetBase;
 		targetBase = 0;
 		if (!resolveStaticTargetBase(evaluation, memory, reloc.target, targetBase, depth + 1)) return false;
-		immutable entry = doir.core.std.memory.ComptimeRelocation(reloc.offset, reloc.target, reloc.addend, reloc.widthBytes);
+		immutable entry = doir.core.std.memory.ComptimeRelocation(cast(size_t) reloc.offset, reloc.target, reloc.addend, cast(size_t) reloc.widthBytes);
 		if (!doir.core.std.memory.seedStaticRelocation(memory, slotEntity, entry, targetBase)) return false;
 	}
 	return true;

@@ -997,7 +997,7 @@ private doir.core.lowering.Lowered emitIncomingParameters(ref ActiveFunction act
 		argReg = 0;
 		if (!nextArgumentReg(active.profile, regClass, counters, argReg)) {
 			if (regClass == doir.core.regalloc.RegisterClass.vector && active.profile.vectorArgRegs.length != 0)
-				stackArgIndex = fp.algorithms.alignUp(stackArgIndex, 2);
+				stackArgIndex = cast(size_t) fp.algorithms.alignUp(stackArgIndex, 2);
 			if (phys !is null && stackParamCount < stackParams.length)
 				stackParams[stackParamCount++] = StackParam(type, *phys, stackArgIndex, regClass);
 			stackArgIndex += (regClass == doir.core.regalloc.RegisterClass.vector && active.profile.vectorArgRegs.length != 0) ? 2 : 1;
@@ -1743,7 +1743,7 @@ private doir.core.lowering.Lowered placeIncomingSysVAggregate(ref ActiveFunction
 		&& counters.floatIndex + needXmm <= active.profile.floatArgRegs.length;
 	if (!fitsRegs) {
 		immutable slotAlignWords = plan.alignBytes > 8 ? cast(size_t) (plan.alignBytes / 8) : 1;
-		stackArgIndex = fp.algorithms.alignUp(stackArgIndex, slotAlignWords);
+		stackArgIndex = cast(size_t) fp.algorithms.alignUp(stackArgIndex, slotAlignWords);
 		if (phys !is null && stackAggCount < stackAggs.length)
 			stackAggs[stackAggCount++] = StackAggParam(phys.value, stackArgIndex, plan.byteSize);
 		stackArgIndex += cast(size_t) (fp.algorithms.alignUp(plan.byteSize, 8) / 8);
@@ -1905,7 +1905,7 @@ private bool appendSysVStackItem(ref doir.core.evaluation.Evaluation evaluation,
 		evaluation.refused = true;
 		return false;
 	}
-	plan.totalStackSlots = (alignedBytes + itemBytes) / 8;
+	plan.totalStackSlots = cast(size_t) ((alignedBytes + itemBytes) / 8);
 	return true;
 }
 

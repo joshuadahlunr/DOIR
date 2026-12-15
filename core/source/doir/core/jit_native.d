@@ -1600,7 +1600,7 @@ private bool resolveNativeComptimeStaticSlot(NativeJitRuntime* runtime, ref doir
 		ulong targetBase;
 		targetBase = 0;
 		if (!resolveNativeStaticTarget(runtime, evaluation, reloc.target, 0, targetBase, depth + 1)) return false;
-		immutable entry = doir.core.std.memory.ComptimeRelocation(reloc.offset, reloc.target, reloc.addend, reloc.widthBytes);
+		immutable entry = doir.core.std.memory.ComptimeRelocation(cast(size_t) reloc.offset, reloc.target, reloc.addend, cast(size_t) reloc.widthBytes);
 		if (!doir.core.std.memory.seedStaticRelocation(*mem, targetEntity, entry, targetBase)) return false;
 	}
 	address = cast(ulong) cast(size_t) (base + cast(ptrdiff_t) byteOffset);
