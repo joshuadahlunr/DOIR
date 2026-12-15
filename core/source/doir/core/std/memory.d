@@ -14,6 +14,7 @@
 /// ---
 module doir.core.std.memory;
 
+static import doir.core.components.semantics;
 static import doir.core.limits;
 static import ecrs.registry;
 static import fp.dynarray;
@@ -34,7 +35,38 @@ enum RegionKind : ubyte {
 	stack, /// Allocation from `std.stack.allocate` or `std.stack.push` (`MEM-Stack`).
 	staticWritable, /// Zero-initialized writable static storage (`MEM-Static`).
 	staticReadOnly, /// Initialized read-only static storage (`MEM-Static`).
+	staticThreadLocal, /// Per-thread writable static storage (`MEM-TLS`).
 	stringLiteral, /// Read-only string literal bytes (`MEM-String`).
+	symbolicTarget, /// Non-dereferenceable address window for a function or external symbol (`I-Extern`, `FP-Address`).
+}
+
+/// Storage locality of a static or external target (`MEM-Static`, `MEM-TLS`).
+enum StaticLocality : ubyte {
+	global, /// Process-wide static or external symbol.
+	threadLocal, /// Per-thread symbol whose address cannot be stored into static storage (`MEM-TLS`).
+}
+
+/// Classification returned by `resolvePointerTarget` when inspecting a stored pointer address.
+enum PointerTargetKind : ubyte {
+	unknown, /// Not a tracked comptime region address (e.g. null or plain integer).
+	escaping, /// Points into comptime stack, heap, or unallocated string literal (`MEM-Escape`).
+	threadLocal, /// Points into thread-local storage (`MEM-TLS`).
+	relocatable, /// Points to a non-TLS `StaticSlot`, function, or external symbol (`MEM-Static`, `O-Reloc`).
+}
+
+/// Decoded provenance of a pointer value tracked by `ComptimeMemory`.
+struct ResolvedPointerTarget {
+	PointerTargetKind kind = PointerTargetKind.unknown; /// Target classification.
+	ecrs.registry.EntityId target = ecrs.registry.invalidEntity; /// Referenced `StaticSlot`, function, or extern symbol entity.
+	long addend = 0; /// Signed byte offset relative to `target`.
+}
+
+/// One pointer relocation recorded inside a `ComptimeMemory` region (`MEM-Static`, `O-Reloc`).
+struct ComptimeRelocation {
+	size_t offset = 0; /// Byte offset inside the owning region.
+	ecrs.registry.EntityId target = ecrs.registry.invalidEntity; /// Target `StaticSlot`, function, or extern entity.
+	long addend = 0; /// Signed byte offset from `target`.
+	size_t widthBytes = 8; /// Relocation slot width in bytes (`4` or `8`).
 }
 
 /// Access mode for static storage registration and range checks.
@@ -56,18 +88,24 @@ enum MemoryFault : ubyte {
 	invalidAlignment, /// Alignment was zero or not a power of two (`MEM-Heap`).
 	stackUnderflow, /// `stackPop` exceeded the live bytes pushed in the current frame (`MEM-Stack`).
 	unmatchedPointerDifference, /// `pointers.difference` received pointers to different allocations (`MEM-Access`).
+	escapingPointer, /// Attempted to store a comptime stack, heap, or string-literal pointer into static storage (`MEM-Escape`).
+	tlsStaticPointer, /// Attempted to store a thread-local address into static storage (`MEM-TLS`).
+	externComptimeAccess, /// Attempted to dereference an external symbol or function address at comptime (`I-Extern`).
 }
 
 /// One allocation or registered byte range tracked by `ComptimeMemory`.
 struct Region {
-	ubyte* base = null; /// Base address in host memory.
+	ubyte* base = null; /// Base address in host memory (or symbolic window start).
 	size_t size = 0; /// Logical size in bytes (may be 0 for zero-sized allocations).
 	size_t alignment = 1; /// Alignment in bytes.
 	ulong frameDepth = 0; /// Owning comptime call frame for `RegionKind.stack`.
-	ecrs.registry.EntityId staticEntity = ecrs.registry.invalidEntity; /// Associated `StaticSlot` entity for static regions.
+	ecrs.registry.EntityId staticEntity = ecrs.registry.invalidEntity; /// Associated `StaticSlot`, function, or extern entity.
 	RegionKind kind = RegionKind.heap; /// Allocation category.
 	bool live = false; /// False after free or stack-frame exit.
 	bool owned = false; /// True if `ComptimeMemory` frees `base` via `runtimeFree`.
+	StaticLocality locality = StaticLocality.global; /// Whether this region is thread-local.
+	size_t anchorAddress = 0; /// Zero-offset anchor address for `RegionKind.symbolicTarget`.
+	fp.dynarray.DynamicArray!ComptimeRelocation relocations; /// Pointer relocations stored in this region; owned.
 }
 
 /// One dynamic stack allocation entry inside a comptime call frame.
@@ -84,6 +122,7 @@ struct ComptimeMemory {
 	ulong liveBytes = 0; /// Total currently live comptime heap + stack bytes.
 	ulong memoryLimit = doir.core.limits.maxComptimeMemory; /// `IL-Memory` cap (default 64 MiB).
 	ulong currentFrame = 0; /// Active comptime frame nesting depth.
+	size_t nextSymbolicSlot = 0; /// Next monotonic symbolic sentinel window index.
 	MemoryFault lastFault = MemoryFault.none; /// Most recent fault code.
 	string faultDetail = null; /// Human-readable diagnostic detail for `lastFault`.
 }
@@ -185,6 +224,7 @@ void runtimeFree(ubyte* pointer) @trusted {
 /// ---
 void free(ref ComptimeMemory memory) @trusted {
 	foreach (ref region; fp.dynarray.slice(memory.regions)) {
+		fp.dynarray.free(region.relocations);
 		if (region.owned && region.base !is null) {
 			runtimeFree(region.base);
 			region.base = null;
@@ -475,7 +515,16 @@ ubyte* heapReallocate(ref ComptimeMemory memory, ubyte* pointer, size_t newSize,
 	immutable preserved = oldSize < newSize ? oldSize : newSize;
 	if (preserved > 0) fp.lifecycle.copy(fresh[0 .. preserved], pointer[0 .. preserved]);
 	Region replacement = Region(fresh, newSize, alignment, 0, ecrs.registry.invalidEntity, RegionKind.heap, true, true);
+	foreach (ref reloc; fp.dynarray.slice(memory.regions[existingIndex].relocations)) {
+		if (reloc.offset + reloc.widthBytes <= preserved && !fp.dynarray.pushBack(replacement.relocations, reloc)) {
+			fp.dynarray.free(replacement.relocations);
+			runtimeFree(fresh);
+			recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused comptime relocation record");
+			return null;
+		}
+	}
 	if (!fp.dynarray.pushBack(memory.regions, replacement)) {
+		fp.dynarray.free(replacement.relocations);
 		runtimeFree(fresh);
 		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused comptime region record");
 		return null;
@@ -521,6 +570,7 @@ bool heapFree(ref ComptimeMemory memory, ubyte* pointer) @trusted {
 ///   byteCount = Total slot size in bytes.
 ///   alignment = Power-of-two byte alignment.
 ///   access = `AccessMode.readOnly` or `AccessMode.readWrite`.
+///   locality = Whether this static slot is global or thread-local.
 ///
 /// Returns: Pointer to the static buffer in comptime memory, or null on allocation refusal.
 ///
@@ -534,10 +584,11 @@ bool heapFree(ref ComptimeMemory memory, ubyte* pointer) @trusted {
 /// assert(first !is null);
 /// assert(first is second);
 /// ---
-ubyte* registerStatic(ref ComptimeMemory memory, ecrs.registry.EntityId slotEntity, const(ubyte)[] initialBytes, size_t byteCount, size_t alignment, AccessMode access) @trusted {
+ubyte* registerStatic(ref ComptimeMemory memory, ecrs.registry.EntityId slotEntity, const(ubyte)[] initialBytes, size_t byteCount, size_t alignment, AccessMode access, StaticLocality locality = StaticLocality.global) @trusted {
 	if (slotEntity != ecrs.registry.invalidEntity) {
 		foreach (ref region; fp.dynarray.slice(memory.regions))
-			if (region.live && region.staticEntity == slotEntity) return region.base;
+			if (region.live && region.staticEntity == slotEntity && region.kind != RegionKind.symbolicTarget)
+				return region.base;
 	}
 	immutable effectiveAlign = isValidAlignment(alignment) ? alignment : 1;
 	immutable effectiveSize = byteCount == 0 ? 1 : byteCount;
@@ -548,14 +599,267 @@ ubyte* registerStatic(ref ComptimeMemory memory, ecrs.registry.EntityId slotEnti
 	}
 	immutable copyBytes = initialBytes.length < effectiveSize ? initialBytes.length : effectiveSize;
 	if (copyBytes > 0) fp.lifecycle.copy(storage[0 .. copyBytes], initialBytes[0 .. copyBytes]);
-	immutable kind = access == AccessMode.readOnly ? RegionKind.staticReadOnly : RegionKind.staticWritable;
-	Region region = Region(storage, effectiveSize, effectiveAlign, 0, slotEntity, kind, true, true);
+	immutable kind = locality == StaticLocality.threadLocal ? RegionKind.staticThreadLocal
+		: (access == AccessMode.readOnly ? RegionKind.staticReadOnly : RegionKind.staticWritable);
+	Region region = Region(storage, effectiveSize, effectiveAlign, 0, slotEntity, kind, true, true, locality);
 	if (!fp.dynarray.pushBack(memory.regions, region)) {
 		runtimeFree(storage);
 		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused static region record");
 		return null;
 	}
 	return storage;
+}
+
+/// Seals a registered mutable static region read-only so later comptime writes fault `writeToReadOnly` (`MEM-Static`, `MEM-Access`).
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   slotEntity = Entity id of the `StaticSlot` to freeze.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ubyte* slot = registerStatic(memory, 7, null, 4, 4, AccessMode.readWrite);
+/// assert(checkedStoreScalar(memory, slot, 4, 10));
+/// freezeStatic(memory, 7);
+/// assert(!checkedStoreScalar(memory, slot, 4, 20));
+/// assert(memory.lastFault == MemoryFault.writeToReadOnly);
+/// ---
+void freezeStatic(ref ComptimeMemory memory, ecrs.registry.EntityId slotEntity) {
+	if (slotEntity == ecrs.registry.invalidEntity) return;
+	foreach (ref region; fp.dynarray.slice(memory.regions)) {
+		if (region.live && region.staticEntity == slotEntity && region.kind == RegionKind.staticWritable)
+			region.kind = RegionKind.staticReadOnly;
+	}
+}
+
+/// Seeds or updates a pre-existing relocation on a registered static region and patches its live comptime bytes (`MEM-Static`, `O-Reloc`).
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   slotEntity = Entity id of the registered `StaticSlot`.
+///   reloc = Relocation metadata within `slotEntity`.
+///   liveTargetBase = Live host or symbolic base address of `reloc.target` before `reloc.addend`.
+///
+/// Returns: True on success, false if `slotEntity` is unregistered, out of bounds, or allocation fails.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ubyte* target = registerStatic(memory, 1, null, 8, 8, AccessMode.readOnly);
+/// ubyte* holder = registerStatic(memory, 2, null, 8, 8, AccessMode.readOnly);
+/// assert(seedStaticRelocation(memory, 2, ComptimeRelocation(0, 1, 0, 8), cast(ulong) cast(size_t) target));
+/// assert(findStaticRelocations(memory, 2).length == 1);
+/// ---
+bool seedStaticRelocation(ref ComptimeMemory memory, ecrs.registry.EntityId slotEntity, ComptimeRelocation reloc, ulong liveTargetBase) @trusted {
+	if (slotEntity == ecrs.registry.invalidEntity || (reloc.widthBytes != 4 && reloc.widthBytes != 8)) return false;
+	foreach (ref region; fp.dynarray.slice(memory.regions)) {
+		if (!region.live || region.staticEntity != slotEntity || region.kind == RegionKind.symbolicTarget || region.base is null) continue;
+		if (reloc.offset > region.size || region.size - reloc.offset < reloc.widthBytes) return false;
+		immutable patched = cast(ulong) (cast(long) liveTargetBase + reloc.addend);
+		foreach (i; 0 .. cast(size_t) reloc.widthBytes)
+			region.base[cast(size_t) reloc.offset + i] = cast(ubyte) ((patched >> (i * 8)) & 0xFF);
+		foreach (ref existing; fp.dynarray.slice(region.relocations)) {
+			if (existing.offset == reloc.offset) {
+				existing = reloc;
+				return true;
+			}
+		}
+		if (!fp.dynarray.pushBack(region.relocations, reloc)) {
+			recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused static relocation record");
+			return false;
+		}
+		return true;
+	}
+	return false;
+}
+
+/// Reserves a deterministic non-dereferenceable symbolic address window for an external symbol or function entity (`I-Extern`, `FP-Address`).
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   targetEntity = External global or function entity id.
+///   locality = Whether the external symbol is thread-local.
+///
+/// Returns: Non-null anchor address for `targetEntity`, or `0` on allocation refusal.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// immutable anchor = registerSymbolicTarget(memory, 42);
+/// assert(anchor != 0);
+/// assert(registerSymbolicTarget(memory, 42) == anchor);
+/// const resolved = resolvePointerTarget(memory, anchor + 8);
+/// assert(resolved.kind == PointerTargetKind.relocatable);
+/// assert(resolved.target == 42);
+/// assert(resolved.addend == 8);
+/// ---
+ulong registerSymbolicTarget(ref ComptimeMemory memory, ecrs.registry.EntityId targetEntity, StaticLocality locality = StaticLocality.global) @trusted {
+	if (targetEntity == ecrs.registry.invalidEntity) return 0;
+	foreach (ref region; fp.dynarray.slice(memory.regions)) {
+		if (region.live && region.kind == RegionKind.symbolicTarget && region.staticEntity == targetEntity && region.size > 1)
+			return region.anchorAddress;
+	}
+	static if (size_t.sizeof == 8) {
+		enum size_t baseTag = 0x0000_4000_0000_0000UL;
+		enum size_t windowStride = 0x0000_0001_0000_0000UL;
+	} else {
+		enum size_t baseTag = 0xC000_0000U;
+		enum size_t windowStride = 0x0001_0000U;
+	}
+	immutable slotIdx = memory.nextSymbolicSlot;
+	immutable size_t windowStart = baseTag + (slotIdx + 1) * windowStride;
+	immutable size_t anchor = windowStart + (windowStride / 2);
+	Region region = Region(cast(ubyte*) windowStart, windowStride, 1, 0, targetEntity, RegionKind.symbolicTarget, true, false, locality, anchor);
+	if (!fp.dynarray.pushBack(memory.regions, region)) {
+		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused symbolic target record");
+		return 0;
+	}
+	memory.nextSymbolicSlot = slotIdx + 1;
+	return anchor;
+}
+
+/// Associates a JIT-callable function stub or slot address with `fnEntity` so storing it into static storage records a relocation (`FP-Address`, `O-Reloc`).
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   fnEntity = Function declaration entity id.
+///   runtimeAddress = Non-zero JIT address or tagged handle representing `fnEntity`.
+///
+/// Returns: True on success, false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// assert(registerFunctionAddress(memory, 9, 0x5000_0000_0001UL));
+/// const resolved = resolvePointerTarget(memory, 0x5000_0000_0001UL);
+/// assert(resolved.kind == PointerTargetKind.relocatable);
+/// assert(resolved.target == 9);
+/// assert(resolved.addend == 0);
+/// ---
+bool registerFunctionAddress(ref ComptimeMemory memory, ecrs.registry.EntityId fnEntity, ulong runtimeAddress) @trusted {
+	if (fnEntity == ecrs.registry.invalidEntity || runtimeAddress == 0) return false;
+	immutable targetAddress = cast(size_t) runtimeAddress;
+	foreach (ref region; fp.dynarray.slice(memory.regions)) {
+		if (region.live && region.kind == RegionKind.symbolicTarget && region.staticEntity == fnEntity && region.anchorAddress == targetAddress)
+			return true;
+	}
+	Region region = Region(cast(ubyte*) targetAddress, 1, 1, 0, fnEntity, RegionKind.symbolicTarget, true, false, StaticLocality.global, targetAddress);
+	if (!fp.dynarray.pushBack(memory.regions, region)) {
+		recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused function address record");
+		return false;
+	}
+	return true;
+}
+
+/// Returns the recorded pointer relocations for `slotEntity` in `memory`, or empty slice if none (`MEM-Static`, `O-Reloc`).
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   slotEntity = Entity id of the `StaticSlot`.
+///
+/// Returns: Recorded relocations inside `slotEntity`.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// assert(findStaticRelocations(memory, 5).length == 0);
+/// ---
+const(ComptimeRelocation)[] findStaticRelocations(ref const ComptimeMemory memory, ecrs.registry.EntityId slotEntity) @trusted {
+	if (slotEntity == ecrs.registry.invalidEntity) return null;
+	foreach (ref region; fp.dynarray.slice(memory.regions))
+		if (region.live && region.staticEntity == slotEntity && region.kind != RegionKind.symbolicTarget)
+			return fp.dynarray.slice(region.relocations);
+	return null;
+}
+
+/// Looks up an exact relocation recorded at `pointer` with width `widthBytes` (`MEM-Static`).
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   pointer = Pointer into a tracked region.
+///   widthBytes = Expected relocation width in bytes (`4` or `8`).
+///   found = Receives the matching relocation when found.
+///
+/// Returns: True if an exact relocation exists at `pointer`, false otherwise.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// ComptimeRelocation found;
+/// assert(!findRelocationAt(memory, null, 8, found));
+/// ---
+bool findRelocationAt(ref const ComptimeMemory memory, const(ubyte)* pointer, size_t widthBytes, ref ComptimeRelocation found) @trusted {
+	if (pointer is null) return false;
+	immutable address = cast(size_t) pointer;
+	foreach (ref region; fp.dynarray.slice(memory.regions)) {
+		if (!region.live || region.kind == RegionKind.symbolicTarget) continue;
+		immutable base = cast(size_t) region.base;
+		if (address < base || address >= base + region.size) continue;
+		immutable off = address - base;
+		foreach (ref reloc; fp.dynarray.slice(region.relocations)) {
+			if (reloc.offset == off && reloc.widthBytes == widthBytes) {
+				found = reloc;
+				return true;
+			}
+		}
+		return false;
+	}
+	return false;
+}
+
+/// Classifies a pointer bit pattern `address` against all tracked regions in `memory` (`MEM-Escape`, `MEM-TLS`, `O-Reloc`).
+///
+/// Params:
+///   memory = Comptime memory tracker.
+///   address = Candidate pointer integer value.
+///
+/// Returns: `ResolvedPointerTarget` naming the target entity and addend when `address` matches a region.
+///
+/// Examples:
+/// ---
+/// ComptimeMemory memory;
+/// scope(exit) free(memory);
+/// assert(resolvePointerTarget(memory, 0).kind == PointerTargetKind.unknown);
+/// ---
+ResolvedPointerTarget resolvePointerTarget(ref const ComptimeMemory memory, ulong address) @trusted {
+	if (address == 0) return ResolvedPointerTarget.init;
+	if ((address & doir.core.components.semantics.comptimeBytesMask) == doir.core.components.semantics.comptimeBytesTag)
+		return ResolvedPointerTarget(PointerTargetKind.escaping, ecrs.registry.invalidEntity, 0);
+	immutable pointerValue = cast(size_t) address;
+	foreach_reverse (ref region; fp.dynarray.slice(memory.regions)) {
+		if (region.kind == RegionKind.symbolicTarget) {
+			if (!region.live) continue;
+			immutable start = cast(size_t) region.base;
+			if (region.size == 1) {
+				if (pointerValue == region.anchorAddress) {
+					immutable kind = region.locality == StaticLocality.threadLocal ? PointerTargetKind.threadLocal : PointerTargetKind.relocatable;
+					return ResolvedPointerTarget(kind, region.staticEntity, 0);
+				}
+				continue;
+			}
+			if (pointerValue >= start && pointerValue < start + region.size) {
+				immutable kind = region.locality == StaticLocality.threadLocal ? PointerTargetKind.threadLocal : PointerTargetKind.relocatable;
+				return ResolvedPointerTarget(kind, region.staticEntity, cast(long) pointerValue - cast(long) region.anchorAddress);
+			}
+			continue;
+		}
+		immutable base = cast(size_t) region.base;
+		immutable span = region.size == 0 ? 1 : region.size;
+		if (pointerValue < base || pointerValue > base + span) continue;
+		if (region.kind == RegionKind.heap || region.kind == RegionKind.stack || region.kind == RegionKind.stringLiteral)
+			return ResolvedPointerTarget(PointerTargetKind.escaping, ecrs.registry.invalidEntity, 0);
+		if (region.kind == RegionKind.staticThreadLocal)
+			return ResolvedPointerTarget(PointerTargetKind.threadLocal, region.staticEntity, cast(long) (pointerValue - base));
+		return ResolvedPointerTarget(PointerTargetKind.relocatable, region.staticEntity, cast(long) (pointerValue - base));
+	}
+	return ResolvedPointerTarget.init;
 }
 
 /// Returns the live comptime byte slice for `slotEntity` if it was materialized in `memory`, or `null` if untouched at comptime (`MEM-Static`, `MEM-TLS`).
@@ -581,7 +885,7 @@ ubyte* registerStatic(ref ComptimeMemory memory, ecrs.registry.EntityId slotEnti
 const(ubyte)[] findStaticBytes(ref const ComptimeMemory memory, ecrs.registry.EntityId slotEntity) @trusted {
 	if (slotEntity == ecrs.registry.invalidEntity) return null;
 	foreach (ref region; fp.dynarray.slice(memory.regions))
-		if (region.live && region.staticEntity == slotEntity && region.base !is null)
+		if (region.live && region.staticEntity == slotEntity && region.kind != RegionKind.symbolicTarget && region.base !is null)
 			return region.base[0 .. region.size];
 	return null;
 }
@@ -674,7 +978,10 @@ bool checkedLoad(ref ComptimeMemory memory, const(ubyte)* pointer, ubyte* destin
 bool checkedStore(ref ComptimeMemory memory, ubyte* pointer, const(ubyte)* source, size_t byteCount) @trusted {
 	if (byteCount == 0) return true;
 	if (source is null) return false;
-	if (!validateRange(memory, pointer, byteCount, AccessMode.readWrite)) return false;
+	size_t destRegionIndex = fp.pointer.notFound;
+	if (!validateRangeWithRegion(memory, pointer, byteCount, AccessMode.readWrite, destRegionIndex)) return false;
+	immutable destOff = cast(size_t) pointer - cast(size_t) memory.regions[destRegionIndex].base;
+	if (!transferBlockRelocations(memory, destRegionIndex, destOff, source, byteCount)) return false;
 	fp.lifecycle.copy(pointer[0 .. byteCount], source[0 .. byteCount]);
 	return true;
 }
@@ -730,10 +1037,15 @@ bool checkedLoadScalar(ref ComptimeMemory memory, const(ubyte)* pointer, size_t 
 /// ---
 bool checkedStoreScalar(ref ComptimeMemory memory, ubyte* pointer, size_t byteCount, ulong bits) @trusted {
 	if (byteCount == 0 || byteCount > 8) return false;
+	size_t destRegionIndex = fp.pointer.notFound;
+	if (!validateRangeWithRegion(memory, pointer, byteCount, AccessMode.readWrite, destRegionIndex)) return false;
+	immutable destOff = cast(size_t) pointer - cast(size_t) memory.regions[destRegionIndex].base;
+	if (!trackScalarRelocation(memory, destRegionIndex, destOff, byteCount, bits)) return false;
 	ubyte[8] raw;
 	foreach (i; 0 .. byteCount)
 		raw[i] = cast(ubyte) ((bits >> (i * 8)) & 0xFF);
-	return checkedStore(memory, pointer, raw.ptr, byteCount);
+	fp.lifecycle.copy(pointer[0 .. byteCount], raw[0 .. byteCount]);
+	return true;
 }
 
 /// Computes `left - right` in bytes, verifying both pointers address the same live region (including one-past-the-end, `MEM-Access`).
@@ -1091,6 +1403,7 @@ private void retireStackEntry(ref ComptimeMemory memory, StackEntry entry) @trus
 	auto region = &memory.regions[entry.regionIndex];
 	if (!region.live) return;
 	region.live = false;
+	fp.dynarray.free(region.relocations);
 	if (memory.liveBytes >= region.size) memory.liveBytes -= region.size;
 	if (region.owned && region.base !is null) {
 		runtimeFree(region.base);
@@ -1101,6 +1414,7 @@ private void retireStackEntry(ref ComptimeMemory memory, StackEntry entry) @trus
 private void retireHeapRegion(ref ComptimeMemory memory, size_t regionIndex) @trusted {
 	auto region = &memory.regions[regionIndex];
 	region.live = false;
+	fp.dynarray.free(region.relocations);
 	if (memory.liveBytes >= region.size) memory.liveBytes -= region.size;
 	if (region.owned && region.base !is null) {
 		runtimeFree(region.base);
@@ -1124,7 +1438,124 @@ private size_t findHeapBase(ref ComptimeMemory memory, const(ubyte)* pointer) @t
 	return fp.pointer.notFound;
 }
 
+private bool isStaticDestination(RegionKind kind) {
+	return kind == RegionKind.staticWritable || kind == RegionKind.staticThreadLocal;
+}
+
+private void eraseOverlappingRelocations(ref Region region, size_t start, size_t byteCount) {
+	immutable end = start + byteCount;
+	size_t writeIdx = 0;
+	auto items = fp.dynarray.slice(region.relocations);
+	foreach (i; 0 .. items.length) {
+		immutable rStart = items[i].offset;
+		immutable rEnd = rStart + items[i].widthBytes;
+		if (rEnd > start && rStart < end) continue;
+		if (writeIdx != i) items[writeIdx] = items[i];
+		++writeIdx;
+	}
+	if (writeIdx < items.length)
+		cast(void) fp.dynarray.removeLast(region.relocations, items.length - writeIdx);
+}
+
+private bool trackScalarRelocation(ref ComptimeMemory memory, size_t destRegionIndex, size_t destOff, size_t byteCount, ulong bits) {
+	auto targetRegion = &memory.regions[destRegionIndex];
+	immutable destStatic = isStaticDestination(targetRegion.kind);
+	if ((byteCount == size_t.sizeof || byteCount == 8 || byteCount == 4) && bits != 0) {
+		immutable resolved = resolvePointerTarget(memory, bits);
+		if (resolved.kind == PointerTargetKind.escaping) {
+			if (destStatic) {
+				recordFault(memory, MemoryFault.escapingPointer, "MEM-Escape: cannot store a comptime stack, heap, or unallocated string pointer into static storage");
+				return false;
+			}
+		} else if (resolved.kind == PointerTargetKind.threadLocal) {
+			if (destStatic) {
+				recordFault(memory, MemoryFault.tlsStaticPointer, "MEM-TLS: cannot store a thread-local address into static storage");
+				return false;
+			}
+		} else if (resolved.kind == PointerTargetKind.relocatable) {
+			eraseOverlappingRelocations(*targetRegion, destOff, byteCount);
+			if (!fp.dynarray.pushBack(targetRegion.relocations, ComptimeRelocation(destOff, resolved.target, resolved.addend, byteCount))) {
+				recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused static relocation record");
+				return false;
+			}
+			return true;
+		}
+	}
+	eraseOverlappingRelocations(*targetRegion, destOff, byteCount);
+	return true;
+}
+
+private bool transferBlockRelocations(ref ComptimeMemory memory, size_t destRegionIndex, size_t destOff, const(ubyte)* source, size_t byteCount) @trusted {
+	immutable destStatic = isStaticDestination(memory.regions[destRegionIndex].kind);
+	size_t srcRegionIndex = fp.pointer.notFound;
+	immutable srcAddr = cast(size_t) source;
+	foreach (i, ref region; fp.dynarray.slice(memory.regions)) {
+		if (!region.live || region.kind == RegionKind.symbolicTarget) continue;
+		immutable base = cast(size_t) region.base;
+		if (srcAddr >= base && srcAddr + byteCount <= base + region.size) {
+			srcRegionIndex = i;
+			break;
+		}
+	}
+	fp.dynarray.DynamicArray!ComptimeRelocation pending;
+	scope(exit) fp.dynarray.free(pending);
+	if (srcRegionIndex != fp.pointer.notFound) {
+		immutable srcOff = srcAddr - cast(size_t) memory.regions[srcRegionIndex].base;
+		foreach (ref reloc; fp.dynarray.slice(memory.regions[srcRegionIndex].relocations)) {
+			if (reloc.offset < srcOff || reloc.offset + reloc.widthBytes > srcOff + byteCount) continue;
+			if (!fp.dynarray.pushBack(pending, ComptimeRelocation(destOff + (reloc.offset - srcOff), reloc.target, reloc.addend, reloc.widthBytes))) {
+				recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused static relocation copy");
+				return false;
+			}
+		}
+	}
+	if (destStatic && byteCount >= size_t.sizeof) {
+		for (size_t off = 0; off + size_t.sizeof <= byteCount; off += size_t.sizeof) {
+			bool covered = false;
+			foreach (ref reloc; fp.dynarray.slice(pending))
+				if (reloc.offset == destOff + off) {
+					covered = true;
+					break;
+				}
+			if (covered) continue;
+			ulong word = 0;
+			foreach (byteIndex; 0 .. size_t.sizeof) word |= cast(ulong) source[off + byteIndex] << (byteIndex * 8);
+			if (word == 0) continue;
+			immutable resolved = resolvePointerTarget(memory, word);
+			if (resolved.kind == PointerTargetKind.escaping) {
+				recordFault(memory, MemoryFault.escapingPointer, "MEM-Escape: cannot store a comptime stack, heap, or unallocated string pointer into static storage");
+				return false;
+			}
+			if (resolved.kind == PointerTargetKind.threadLocal) {
+				recordFault(memory, MemoryFault.tlsStaticPointer, "MEM-TLS: cannot store a thread-local address into static storage");
+				return false;
+			}
+			if (resolved.kind == PointerTargetKind.relocatable) {
+				if (!fp.dynarray.pushBack(pending, ComptimeRelocation(destOff + off, resolved.target, resolved.addend, size_t.sizeof))) {
+					recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused static relocation record");
+					return false;
+				}
+			}
+		}
+	}
+	auto targetRegion = &memory.regions[destRegionIndex];
+	eraseOverlappingRelocations(*targetRegion, destOff, byteCount);
+	foreach (ref reloc; fp.dynarray.slice(pending)) {
+		if (!fp.dynarray.pushBack(targetRegion.relocations, reloc)) {
+			recordFault(memory, MemoryFault.outOfMemory, "IL-Memory: host allocator refused static relocation append");
+			return false;
+		}
+	}
+	return true;
+}
+
 private bool validateRange(ref ComptimeMemory memory, const(ubyte)* pointer, size_t byteCount, AccessMode access) @trusted {
+	size_t ignored = fp.pointer.notFound;
+	return validateRangeWithRegion(memory, pointer, byteCount, access, ignored);
+}
+
+private bool validateRangeWithRegion(ref ComptimeMemory memory, const(ubyte)* pointer, size_t byteCount, AccessMode access, ref size_t matchedRegion) @trusted {
+	matchedRegion = fp.pointer.notFound;
 	if (pointer is null) {
 		recordFault(memory, MemoryFault.nullDereference, "MEM-Access: null pointer dereference");
 		return false;
@@ -1135,14 +1566,23 @@ private bool validateRange(ref ComptimeMemory memory, const(ubyte)* pointer, siz
 		return false;
 	}
 	immutable end = address + byteCount;
-	foreach (ref region; fp.dynarray.slice(memory.regions)) {
+	foreach (i, ref region; fp.dynarray.slice(memory.regions)) {
 		if (!region.live) continue;
 		immutable base = cast(size_t) region.base;
+		if (region.kind == RegionKind.symbolicTarget) {
+			immutable symEnd = region.size == 1 ? region.anchorAddress + 1 : base + region.size;
+			if (address >= base && address < symEnd) {
+				recordFault(memory, MemoryFault.externComptimeAccess, "I-Extern: cannot read or write external global or function address at comptime");
+				return false;
+			}
+			continue;
+		}
 		if (address >= base && end <= base + region.size) {
 			if (access == AccessMode.readWrite && (region.kind == RegionKind.staticReadOnly || region.kind == RegionKind.stringLiteral)) {
 				recordFault(memory, MemoryFault.writeToReadOnly, region.kind == RegionKind.stringLiteral ? "MEM-String: cannot write through a string literal pointer" : "MEM-Access: cannot write through a read-only static pointer");
 				return false;
 			}
+			matchedRegion = i;
 			return true;
 		}
 	}
@@ -1249,4 +1689,66 @@ private bool validateRange(ref ComptimeMemory memory, const(ubyte)* pointer, siz
 	assert(heapFree(memory, second), "freeing second allocation succeeds");
 	assert(memory.liveBytes == 0, "all live comptime bytes returned to zero");
 	assert(validateInvariants(memory), "final memory invariants hold");
+}
+
+@system unittest {
+	// Static relocation tracking, invalidation, escape/TLS rejection, freezeStatic, and heapReallocate preservation.
+	ComptimeMemory memory;
+	scope(exit) free(memory);
+
+	ubyte* slotA = registerStatic(memory, 10, null, 24, 8, AccessMode.readWrite, StaticLocality.global);
+	ubyte* slotB = registerStatic(memory, 20, null, 16, 8, AccessMode.readWrite, StaticLocality.global);
+	ubyte* tlsSlot = registerStatic(memory, 30, null, 8, 8, AccessMode.readWrite, StaticLocality.threadLocal);
+	assert(slotA !is null, "registers global slotA");
+	assert(slotB !is null, "registers global slotB");
+	assert(tlsSlot !is null, "registers TLS slot");
+
+	immutable symAnchor = registerSymbolicTarget(memory, 40, StaticLocality.global);
+	assert(symAnchor != 0, "registers symbolic extern target");
+	assert(registerFunctionAddress(memory, 50, 0x5000_0000_0001UL), "registers function handle");
+
+	immutable ptrWidth = size_t.sizeof;
+	assert(checkedStoreScalar(memory, slotA, ptrWidth, cast(ulong) cast(size_t) (slotB + 4)), "stores interior static ptr");
+	assert(checkedStoreScalar(memory, slotA + ptrWidth, ptrWidth, symAnchor + 8), "stores extern+addend ptr");
+	assert(checkedStoreScalar(memory, slotA + ptrWidth * 2, ptrWidth, 0x5000_0000_0001UL), "stores function ptr");
+	const relocs = findStaticRelocations(memory, 10);
+	assert(relocs.length == 3, "records all three relocations on slotA");
+	assert(relocs[0].target == 20, "first reloc targets slotB");
+	assert(relocs[0].addend == 4, "first reloc keeps +4 addend");
+	assert(relocs[1].target == 40, "second reloc targets extern entity");
+	assert(relocs[1].addend == 8, "second reloc keeps +8 addend");
+	assert(relocs[2].target == 50, "third reloc targets function entity");
+
+	// Overwriting part of a relocated span with a non-pointer invalidates that relocation.
+	assert(checkedStoreScalar(memory, slotA + 1, 1, 0x42), "byte overwrite succeeds");
+	assert(findStaticRelocations(memory, 10).length == 2, "overlapping byte write invalidates slot 0 reloc");
+
+	// Escaping stack/heap pointers and TLS pointers into global static slots are rejected.
+	enterFrame(memory);
+	ubyte* stackPtr = stackAllocate(memory, 8, 8);
+	assert(!checkedStoreScalar(memory, slotB, ptrWidth, cast(ulong) cast(size_t) stackPtr), "rejects stack ptr in static");
+	assert(memory.lastFault == MemoryFault.escapingPointer, "records escapingPointer for stack");
+	exitFrame(memory);
+	resetFault(memory);
+	assert(!checkedStoreScalar(memory, slotB, ptrWidth, cast(ulong) cast(size_t) tlsSlot), "rejects TLS ptr in global static");
+	assert(memory.lastFault == MemoryFault.tlsStaticPointer, "records tlsStaticPointer");
+
+	// Freezing a static slot rejects subsequent writes.
+	freezeStatic(memory, 10);
+	resetFault(memory);
+	assert(!checkedStoreScalar(memory, slotA, 1, 0), "frozen static rejects write");
+	assert(memory.lastFault == MemoryFault.writeToReadOnly, "frozen write records writeToReadOnly");
+
+	// Heap blocks preserve tracked relocations across heapReallocate and transfer them via checkedStore.
+	resetFault(memory);
+	ubyte* heapBuf = heapAllocate(memory, 16, 8);
+	assert(checkedStoreScalar(memory, heapBuf, ptrWidth, cast(ulong) cast(size_t) slotB), "stores static ptr in heap");
+	ubyte* grown = heapReallocate(memory, heapBuf, 32, 8);
+	assert(grown !is null, "heapReallocate grows buffer");
+	ComptimeRelocation found;
+	assert(findRelocationAt(memory, grown, ptrWidth, found), "relocation survives heapReallocate");
+	assert(found.target == 20, "preserved relocation still targets slotB");
+	assert(checkedStore(memory, slotB, grown, ptrWidth), "checkedStore transfers relocation into slotB");
+	assert(findStaticRelocations(memory, 20).length == 1, "slotB received transferred relocation");
+	assert(heapFree(memory, grown), "frees grown heap buffer");
 }

@@ -30,6 +30,7 @@ static import doir.core.modifiers;
 static import doir.core.positions;
 static import doir.core.primitives;
 static import doir.core.resolution;
+static import doir.core.std.memory;
 static import doir.core.std.vector;
 static import doir.core.strings;
 static import doir.core.types;
@@ -1088,16 +1089,116 @@ private HookResult allocateTypedStaticSlot(ref doir.core.evaluation.Evaluation e
 		return HookResult.done;
 	}
 	fp.dynarray.DynamicArray!ubyte emptyBytes;
-	return createStaticSlot(evaluation, site, call, typeEntity, role, effectiveSize, effectiveAlign, emptyBytes, result);
+	fp.dynarray.DynamicArray!(doir.core.components.types.StaticRelocation) emptyRelocs;
+	return createStaticSlot(evaluation, site, call, typeEntity, role, effectiveSize, effectiveAlign, emptyBytes, emptyRelocs, result);
 }
 
-/// Allocates an initialized read-only static storage slot for a comptime scalar or string literal (`MEM-Static`, `MEM-String`).
+private HookResult fillReadOnlyPayload(
+	ref doir.core.evaluation.Evaluation evaluation,
+	ecrs.registry.EntityId site,
+	const doir.core.components.semantics.Comptime value,
+	ref ecrs.registry.EntityId typeEntity,
+	ref ulong sizeBytes,
+	ref ulong alignBytes,
+	ref fp.dynarray.DynamicArray!ubyte payload,
+	ref fp.dynarray.DynamicArray!(doir.core.components.types.StaticRelocation) relocs,
+) {
+	alias Kind = doir.core.components.semantics.ComptimeKind;
+	if (value.kind == Kind.bytes) {
+		if (evaluation.strings is null) return HookResult.pending;
+		const text = doir.core.strings.text(*evaluation.strings, doir.core.strings.StringId(cast(uint) value.bits));
+		sizeBytes = text.length + 1;
+		alignBytes = 1;
+		if (!fp.dynarray.resize(payload, cast(size_t) sizeBytes)) { evaluation.refused = true; return HookResult.failed; }
+		foreach (i, character; text) payload[i] = cast(ubyte) character;
+		payload[text.length] = 0;
+		return HookResult.done;
+	}
+	if (value.kind == Kind.integer || value.kind == Kind.float_) {
+		typeEntity = value.entity;
+		if (typeEntity != ecrs.registry.invalidEntity) {
+			immutable layout = doir.core.types.layoutOf(evaluation, typeEntity);
+			if (layout.isNull) return HookResult.failed;
+			immutable rawSize = doir.core.types.storage(layout.get) / 8;
+			immutable rawAlign = doir.core.types.storedAlignment(layout.get) / 8;
+			sizeBytes = rawSize == 0 ? 1UL : rawSize;
+			alignBytes = rawAlign == 0 ? 1UL : rawAlign;
+		} else {
+			sizeBytes = 8;
+			alignBytes = 8;
+		}
+		if (!fp.dynarray.resize(payload, cast(size_t) sizeBytes)) { evaluation.refused = true; return HookResult.failed; }
+		foreach (i; 0 .. cast(size_t) sizeBytes)
+			payload[i] = i < 8 ? cast(ubyte) ((value.bits >> (i * 8)) & 0xFF) : 0;
+		return HookResult.done;
+	}
+	if (value.kind == Kind.vector) {
+		doir.core.std.vector.VectorDescriptor vecDesc;
+		if (!doir.core.std.vector.describeVector(evaluation, value.entity, vecDesc)) return HookResult.failed;
+		typeEntity = vecDesc.vectorType;
+		immutable layout = doir.core.types.layoutOf(evaluation, typeEntity);
+		if (layout.isNull) return HookResult.failed;
+		sizeBytes = vecDesc.totalBytes;
+		immutable rawAlign = doir.core.types.storedAlignment(layout.get) / 8;
+		alignBytes = rawAlign == 0 ? 1UL : rawAlign;
+		if (!fp.dynarray.resize(payload, cast(size_t) sizeBytes)) { evaluation.refused = true; return HookResult.failed; }
+		if (!doir.core.std.vector.readVectorBytes(evaluation, value, fp.dynarray.slice(payload))) return HookResult.failed;
+		return HookResult.done;
+	}
+	return fillReadOnlyCompositeOrPointer(evaluation, site, value, typeEntity, sizeBytes, alignBytes, payload, relocs);
+}
+
+private HookResult fillReadOnlyCompositeOrPointer(
+	ref doir.core.evaluation.Evaluation evaluation,
+	ecrs.registry.EntityId site,
+	const doir.core.components.semantics.Comptime value,
+	ref ecrs.registry.EntityId typeEntity,
+	ref ulong sizeBytes,
+	ref ulong alignBytes,
+	ref fp.dynarray.DynamicArray!ubyte payload,
+	ref fp.dynarray.DynamicArray!(doir.core.components.types.StaticRelocation) relocs,
+) {
+	alias Kind = doir.core.components.semantics.ComptimeKind;
+	if (value.kind == Kind.staticPointer || value.kind == Kind.pointer) {
+		immutable ptrBits = evaluation.targetPointerBits != 0 ? evaluation.targetPointerBits : size_t.sizeof * 8;
+		sizeBytes = ptrBits / 8;
+		alignBytes = sizeBytes;
+		if (value.kind == Kind.pointer) typeEntity = value.entity;
+		if (!fp.dynarray.resize(payload, cast(size_t) sizeBytes)) { evaluation.refused = true; return HookResult.failed; }
+		foreach (ref byteVal; fp.dynarray.slice(payload)) byteVal = 0;
+		return doir.core.host_memory.serializeRelocatablePointer(evaluation, site, value, 0, sizeBytes, relocs) ? HookResult.done : HookResult.failed;
+	}
+	if (value.kind == Kind.entity && value.entity != ecrs.registry.invalidEntity
+		&& ecrs.context.hasComponent!(doir.core.components.semantics.ComptimeAggregate)(*evaluation.store, value.entity)) {
+		const typeComp = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, value.entity);
+		if (typeComp is null) return HookResult.failed;
+		typeEntity = doir.core.types.demandThrough(evaluation, typeComp.type);
+		if ((doir.core.types.flagsAt(evaluation, typeEntity, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0) {
+			cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-Escape: an always-comptime type cannot live in static storage", "allocate a runtime value type in static storage instead");
+			return HookResult.failed;
+		}
+		immutable layout = doir.core.types.layoutOf(evaluation, typeEntity);
+		if (layout.isNull) return HookResult.failed;
+		immutable rawSize = doir.core.types.storage(layout.get) / 8;
+		immutable rawAlign = doir.core.types.storedAlignment(layout.get) / 8;
+		sizeBytes = rawSize == 0 ? 1UL : rawSize;
+		alignBytes = rawAlign == 0 ? 1UL : rawAlign;
+		if (!fp.dynarray.resize(payload, cast(size_t) sizeBytes)) { evaluation.refused = true; return HookResult.failed; }
+		foreach (ref byteVal; fp.dynarray.slice(payload)) byteVal = 0;
+		return doir.core.host_memory.serializeComptimeAggregateInto(evaluation, site, value.entity, typeEntity, 0, fp.dynarray.slice(payload), relocs)
+			? HookResult.done : HookResult.failed;
+	}
+	cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-Escape: this value cannot be stored in read-only static storage", "pass a comptime scalar, vector, string literal, aggregate, or static/function pointer");
+	return HookResult.failed;
+}
+
+/// Allocates an initialized read-only static storage slot for a comptime scalar, vector, string, pointer, or aggregate (`MEM-Static`, `MEM-String`, `O-Reloc`).
 ///
 /// Params:
 ///   evaluation = Core evaluation owning the store and string table.
 ///   site = Enclosing evaluation site.
 ///   call = Call entity owning the static slot.
-///   given = `[value]` comptime scalar or byte-string argument.
+///   given = `[value]` comptime value to store.
 ///   result = Receives `ComptimeKind.staticPointer` targeting the `StaticSlot` entity.
 ///
 /// Returns: `HookResult.done` on success, `HookResult.failed` on non-storable value or refusal.
@@ -1123,52 +1224,125 @@ private HookResult allocateTypedStaticSlot(ref doir.core.evaluation.Evaluation e
 HookResult staticAllocateReadOnly(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] given, ref doir.core.components.semantics.Comptime result) {
 	if (given.length != 1) return HookResult.pending;
 	fp.dynarray.DynamicArray!ubyte payload;
+	fp.dynarray.DynamicArray!(doir.core.components.types.StaticRelocation) relocs;
 	bool ownsPayload = true;
-	scope(exit) if (ownsPayload) fp.dynarray.free(payload);
+	scope(exit) if (ownsPayload) { fp.dynarray.free(payload); fp.dynarray.free(relocs); }
 	ecrs.registry.EntityId typeEntity = ecrs.registry.invalidEntity;
-	ulong sizeBytes = 1, alignBytes = 1;
-	if (given[0].kind == doir.core.components.semantics.ComptimeKind.bytes) {
-		if (evaluation.strings is null) return HookResult.pending;
-		const text = doir.core.strings.text(*evaluation.strings, doir.core.strings.StringId(cast(uint) given[0].bits));
-		sizeBytes = text.length + 1;
-		alignBytes = 1;
-		if (!fp.dynarray.resize(payload, cast(size_t) sizeBytes)) {
-			evaluation.refused = true;
-			return HookResult.failed;
-		}
-		foreach (i, character; text) payload[i] = cast(ubyte) character;
-		payload[text.length] = 0;
-	} else if (given[0].kind == doir.core.components.semantics.ComptimeKind.integer || given[0].kind == doir.core.components.semantics.ComptimeKind.float_) {
-		typeEntity = given[0].entity;
-		if (typeEntity != ecrs.registry.invalidEntity) {
-			immutable layout = doir.core.types.layoutOf(evaluation, typeEntity);
-			if (layout.isNull) return HookResult.failed;
-			immutable rawSize = doir.core.types.storage(layout.get) / 8;
-			immutable rawAlign = doir.core.types.storedAlignment(layout.get) / 8;
-			sizeBytes = rawSize == 0 ? 1UL : rawSize;
-			alignBytes = rawAlign == 0 ? 1UL : rawAlign;
-		} else {
-			sizeBytes = 8;
-			alignBytes = 8;
-		}
-		if (!fp.dynarray.resize(payload, cast(size_t) sizeBytes)) {
-			evaluation.refused = true;
-			return HookResult.failed;
-		}
-		foreach (i; 0 .. cast(size_t) sizeBytes)
-			payload[i] = i < 8 ? cast(ubyte) ((given[0].bits >> (i * 8)) & 0xFF) : 0;
-	} else {
-		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-Escape: this value cannot be stored in read-only static storage", "pass a comptime integer, float, or string literal to `std.static.allocate_read_only`");
-		return HookResult.failed;
-	}
-	immutable existing = findReadOnlyStaticSlot(*evaluation.store, call, fp.dynarray.slice(payload));
+	ulong sizeBytes;
+	ulong alignBytes;
+	sizeBytes = 1;
+	alignBytes = 1;
+	immutable filled = fillReadOnlyPayload(evaluation, site, given[0], typeEntity, sizeBytes, alignBytes, payload, relocs);
+	if (filled != HookResult.done) return filled;
+	immutable existing = findReadOnlyStaticSlot(*evaluation.store, call, alignBytes, fp.dynarray.slice(payload), fp.dynarray.slice(relocs));
 	if (existing != ecrs.registry.invalidEntity) {
 		result = doir.core.components.semantics.Comptime([existing], 0, doir.core.components.semantics.ComptimeKind.staticPointer);
 		return HookResult.done;
 	}
-	immutable status = createStaticSlot(evaluation, site, call, typeEntity, doir.core.components.types.StaticRole.readOnly, sizeBytes, alignBytes, payload, result);
+	immutable status = createStaticSlot(evaluation, site, call, typeEntity, doir.core.components.types.StaticRole.readOnly, sizeBytes, alignBytes, payload, relocs, result);
 	if (status == HookResult.done) ownsPayload = false;
 	return status;
+}
+
+private bool syncFrozenStaticBytes(ref doir.core.evaluation.Evaluation evaluation, ref doir.core.std.memory.ComptimeMemory memory, ecrs.registry.EntityId slotEntity, doir.core.components.types.StaticSlot* slot) {
+	const liveBytes = doir.core.std.memory.findStaticBytes(memory, slotEntity);
+	if (liveBytes.length == 0) return true;
+	const liveRelocs = doir.core.std.memory.findStaticRelocations(memory, slotEntity);
+	immutable targetSize = slot.sizeBytes == 0 ? 1 : cast(size_t) slot.sizeBytes;
+	fp.dynarray.clear(slot.bytes);
+	if (!fp.dynarray.resize(slot.bytes, targetSize)) { evaluation.refused = true; return false; }
+	foreach (ref byteVal; fp.dynarray.slice(slot.bytes)) byteVal = 0;
+	immutable copyLen = liveBytes.length < targetSize ? liveBytes.length : targetSize;
+	foreach (i; 0 .. copyLen) slot.bytes[i] = liveBytes[i];
+	fp.dynarray.clear(slot.relocations);
+	foreach (ref reloc; liveRelocs) {
+		if (!fp.dynarray.pushBack(slot.relocations, doir.core.components.types.StaticRelocation([reloc.target], reloc.offset, reloc.addend, reloc.widthBytes))) {
+			evaluation.refused = true;
+			return false;
+		}
+		// Zero relocated spans in persisted slot bytes so host ASLR pointers never leak (`H-Det`).
+		immutable start = cast(size_t) reloc.offset;
+		immutable end = start + cast(size_t) reloc.widthBytes;
+		if (end <= targetSize) {
+			foreach (i; start .. end) slot.bytes[i] = 0;
+		}
+	}
+	return true;
+}
+
+/// Seals a mutable comptime-initialized `StaticSlot` read-only so it emits into `read_only` or `read_only_relocated` (`MEM-Static`, `MEM-Access`).
+///
+/// Params:
+///   evaluation = Core evaluation owning the store and comptime memory.
+///   site = Enclosing evaluation site.
+///   given = `[slot]` static pointer at offset 0.
+///   result = Receives `ComptimeKind.staticPointer` targeting the same `StaticSlot`.
+///
+/// Returns: `HookResult.done` on success, `HookResult.failed` on invalid/TLS/extern pointer or refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.components.semantics;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// doir.core.components.semantics.Comptime output;
+/// assert(staticFreezeReadOnly(evaluation, ecrs.context.addEntity(store), null, output) == HookResult.failed);
+/// ---
+HookResult staticFreezeReadOnly(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(doir.core.components.semantics.Comptime)[] given, ref doir.core.components.semantics.Comptime result) {
+	if (given.length != 1) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-Static: `std.static.freeze_read_only` expects one static slot pointer", "pass the pointer returned by `std.static.allocate`");
+		return HookResult.failed;
+	}
+	auto memory = evaluation.activeComptimeMemory !is null ? evaluation.activeComptimeMemory : &evaluation.comptimeMemory;
+	ecrs.registry.EntityId slotEntity = ecrs.registry.invalidEntity;
+	long byteOffset = 0;
+	if (given[0].kind == doir.core.components.semantics.ComptimeKind.staticPointer) {
+		slotEntity = given[0].entity;
+		byteOffset = cast(long) given[0].bits;
+	} else if (given[0].kind == doir.core.components.semantics.ComptimeKind.pointer) {
+		immutable resolved = doir.core.std.memory.resolvePointerTarget(*memory, given[0].bits);
+		if (resolved.kind == doir.core.std.memory.PointerTargetKind.threadLocal) {
+			cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-TLS: cannot freeze a thread-local static slot as read-only", "use `std.static.allocate` for data that will be frozen read-only");
+			return HookResult.failed;
+		}
+		if (resolved.kind != doir.core.std.memory.PointerTargetKind.relocatable) {
+			cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-Static: `std.static.freeze_read_only` expects a static storage pointer", "pass the pointer returned by `std.static.allocate`");
+			return HookResult.failed;
+		}
+		slotEntity = resolved.target;
+		byteOffset = resolved.addend;
+	} else {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-Static: `std.static.freeze_read_only` expects a static storage pointer", "pass the pointer returned by `std.static.allocate`");
+		return HookResult.failed;
+	}
+	if (byteOffset != 0) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-Static: `std.static.freeze_read_only` requires the base pointer of a static slot", "pass the slot base pointer rather than an interior pointer");
+		return HookResult.failed;
+	}
+	auto slot = ecrs.context.findForWriting!(doir.core.components.types.StaticSlot)(*evaluation.store, slotEntity);
+	if (slot is null) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "I-Extern: cannot freeze an external declaration or function as read-only static data", "pass a locally allocated static slot from `std.static.allocate`");
+		return HookResult.failed;
+	}
+	if (slot.role == doir.core.components.types.StaticRole.threadLocal) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-TLS: cannot freeze a thread-local static slot as read-only", "use `std.static.allocate` for data that will be frozen read-only");
+		return HookResult.failed;
+	}
+	if (!syncFrozenStaticBytes(evaluation, *memory, slotEntity, slot)) return HookResult.failed;
+	slot.role = doir.core.components.types.StaticRole.readOnly;
+	if (!doir.core.evaluation.wrote!(doir.core.components.types.StaticSlot)(evaluation, slotEntity)) {
+		evaluation.refused = true;
+		return HookResult.failed;
+	}
+	doir.core.std.memory.freezeStatic(*memory, slotEntity);
+	if (memory !is &evaluation.comptimeMemory)
+		doir.core.std.memory.freezeStatic(evaluation.comptimeMemory, slotEntity);
+	result = doir.core.components.semantics.Comptime([slotEntity], 0, doir.core.components.semantics.ComptimeKind.staticPointer);
+	return HookResult.done;
 }
 
 private HookResult createStaticSlot(
@@ -1180,12 +1354,13 @@ private HookResult createStaticSlot(
 	ulong sizeBytes,
 	ulong alignBytes,
 	ref fp.dynarray.DynamicArray!ubyte payload,
+	ref fp.dynarray.DynamicArray!(doir.core.components.types.StaticRelocation) relocs,
 	ref doir.core.components.semantics.Comptime result,
 ) {
 	auto store = evaluation.store;
 	immutable slotEntity = doir.core.evaluation.createEntity(evaluation, site);
 	immutable made = slotEntity != ecrs.registry.invalidEntity
-		&& ecrs.context.setComponent!(doir.core.components.types.StaticSlot)(*store, slotEntity, doir.core.components.types.StaticSlot([typeEntity, call], role, sizeBytes, alignBytes, payload))
+		&& ecrs.context.setComponent!(doir.core.components.types.StaticSlot)(*store, slotEntity, doir.core.components.types.StaticSlot([typeEntity, call], role, sizeBytes, alignBytes, payload, relocs))
 		&& ecrs.context.setComponent!(doir.core.components.semantics.MadeFor)(*store, slotEntity, doir.core.components.semantics.MadeFor([site]))
 		&& doir.core.evaluation.wrote!(doir.core.components.types.StaticSlot)(evaluation, slotEntity)
 		&& doir.core.evaluation.wrote!(doir.core.components.semantics.MadeFor)(evaluation, slotEntity);
@@ -1229,16 +1404,24 @@ private ecrs.registry.EntityId findStaticSlotByRole(ref const ecrs.context.Conte
 	return ecrs.registry.invalidEntity;
 }
 
-private ecrs.registry.EntityId findReadOnlyStaticSlot(ref const ecrs.context.Context store, ecrs.registry.EntityId call, const(ubyte)[] payload) {
+private bool staticRelocsEqual(const(doir.core.components.types.StaticRelocation)[] left, const(doir.core.components.types.StaticRelocation)[] right) {
+	if (left.length != right.length) return false;
+	foreach (i, ref item; left)
+		if (item.target != right[i].target || item.offset != right[i].offset || item.addend != right[i].addend || item.widthBytes != right[i].widthBytes)
+			return false;
+	return true;
+}
+
+private ecrs.registry.EntityId findReadOnlyStaticSlot(ref const ecrs.context.Context store, ecrs.registry.EntityId call, ulong alignBytes, const(ubyte)[] payload, const(doir.core.components.types.StaticRelocation)[] relocs) {
 	immutable compId = ecrs.registry.componentId!(doir.core.components.types.StaticSlot)();
 	auto storage = compId == fp.pointer.notFound ? null : ecrs.context.getStorage(store, compId);
 	if (storage is null) return ecrs.registry.invalidEntity;
 	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
 		if (owner == ecrs.registry.invalidEntity) continue;
 		const slot = ecrs.context.getComponent!(doir.core.components.types.StaticSlot)(store, owner);
-		if (slot.role != doir.core.components.types.StaticRole.readOnly || slot.site != call) continue;
+		if (slot.role != doir.core.components.types.StaticRole.readOnly || slot.site != call || slot.alignBytes != alignBytes) continue;
 		const existing = fp.dynarray.slice(slot.bytes);
-		if (existing.length != payload.length) continue;
+		if (existing.length != payload.length || !staticRelocsEqual(fp.dynarray.slice(slot.relocations), relocs)) continue;
 		bool matches = true;
 		foreach (i; 0 .. payload.length)
 			if (existing[i] != payload[i]) {
@@ -1308,6 +1491,11 @@ private extern(C) HookResult staticAllocateAlignedHook(void* host, ecrs.registry
 // wrapper: C-ABI table entry for `static.allocate_read_only`
 private extern(C) HookResult staticAllocateReadOnlyHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
 	return staticAllocateReadOnly(evaluationOf(host), site, call, argumentsOf(arguments, count), *result);
+}
+
+// wrapper: C-ABI table entry for `static.freeze_read_only`
+private extern(C) HookResult staticFreezeReadOnlyHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
+	return staticFreezeReadOnly(evaluationOf(host), site, argumentsOf(arguments, count), *result);
 }
 
 // wrapper: C-ABI table entry for `static.allocate_thread_local`
@@ -1482,6 +1670,7 @@ static immutable Entry[] entries = [
 	Entry("static.allocate", &staticAllocateHook),
 	Entry("static.allocate_aligned", &staticAllocateAlignedHook),
 	Entry("static.allocate_read_only", &staticAllocateReadOnlyHook),
+	Entry("static.freeze_read_only", &staticFreezeReadOnlyHook),
 	Entry("static.allocate_thread_local", &staticAllocateThreadLocalHook),
 	Entry("static.allocate_thread_local_aligned", &staticAllocateThreadLocalAlignedHook),
 	Entry("stack.load", &doir.core.host_memory.stackLoadHook),
@@ -1876,4 +2065,61 @@ Hook findCompilerBuiltin(const(char)[] path) {
 	];
 	assert(find(table, "meta.static.thread_local", doir.core.host_names.hostRevision)(&evaluation, siteA, siteA, siteA, tlsArg.ptr, 1, &output) == HookResult.done, "meta.static.thread_local succeeds");
 	assert((doir.core.types.flagsAt(evaluation, extGlobal, doir.core.positions.end) & doir.core.components.ast.Flags.ThreadLocal) != 0, "Flags.ThreadLocal set via HostServices");
+}
+
+@system unittest { // staticAllocateReadOnly aggregates + dedup by relocations and staticFreezeReadOnly (`MEM-Static`, `H-Det`)
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	doir.core.positions.Positions positions;
+	scope(exit) doir.core.positions.free(positions);
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
+	scope(exit) doir.core.evaluation.free(evaluation);
+	evaluation.targetPointerBits = 64;
+
+	immutable site = ecrs.context.addEntity(store);
+	immutable u64Type = ecrs.context.addEntity(store);
+	cast(void) ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(store, u64Type, doir.core.components.ast.TypeDefinition(64, 64));
+	immutable ptrType = ecrs.context.addEntity(store);
+	cast(void) ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(store, ptrType, doir.core.components.ast.TypeDefinition(64, 64));
+	cast(void) ecrs.context.setComponent!(doir.core.components.types.PointerInformation)(store, ptrType, doir.core.components.types.PointerInformation([u64Type], 0, doir.core.components.types.PointerKind.pointer));
+
+	// Allocate two distinct target slots and freeze a mutable pointer slot targeting slotA.
+	doir.core.components.semantics.Comptime slotA, slotB, holder, frozen;
+	immutable doir.core.components.semantics.Comptime[1] u64Arg = [doir.core.components.semantics.Comptime([u64Type], 0, doir.core.components.semantics.ComptimeKind.entity)];
+	immutable doir.core.components.semantics.Comptime[1] ptrArg = [doir.core.components.semantics.Comptime([ptrType], 0, doir.core.components.semantics.ComptimeKind.entity)];
+	assert(staticAllocate(evaluation, site, ecrs.context.addEntity(store), u64Arg[], slotA) == HookResult.done, "allocates slotA");
+	assert(staticAllocate(evaluation, site, ecrs.context.addEntity(store), u64Arg[], slotB) == HookResult.done, "allocates slotB");
+	assert(staticAllocate(evaluation, site, ecrs.context.addEntity(store), ptrArg[], holder) == HookResult.done, "allocates holder");
+
+	doir.core.components.semantics.Comptime ignored;
+	immutable doir.core.components.semantics.Comptime[2] storeArgs = [holder, slotA];
+	assert(find(table, "pointers.store", doir.core.host_names.hostRevision)(&evaluation, site, site, site, storeArgs.ptr, 2, &ignored) == HookResult.done, "stores slotA into holder");
+	immutable doir.core.components.semantics.Comptime[1] freezeArgs = [holder];
+	assert(staticFreezeReadOnly(evaluation, site, freezeArgs[], frozen) == HookResult.done, "freezes holder read-only");
+	const frozenSlot = ecrs.context.getComponent!(doir.core.components.types.StaticSlot)(store, holder.entity);
+	assert(frozenSlot.role == doir.core.components.types.StaticRole.readOnly, "frozen slot switches to readOnly");
+	assert(fp.dynarray.size(frozenSlot.relocations) == 1, "frozen slot captures relocation");
+	assert(frozenSlot.relocations[0].target == slotA.entity, "frozen relocation targets slotA");
+	foreach (byteVal; fp.dynarray.slice(frozenSlot.bytes))
+		assert(byteVal == 0, "relocated span is zeroed for H-Det");
+	assert(find(table, "pointers.store", doir.core.host_names.hostRevision)(&evaluation, site, site, site, storeArgs.ptr, 2, &ignored) == HookResult.failed, "write after freeze fails");
+
+	// Read-only pointer slots at the same call site deduplicate only when relocations also match.
+	doir.core.components.semantics.Comptime roA, roA2, roB;
+	immutable doir.core.components.semantics.Comptime[1] refA = [slotA];
+	immutable doir.core.components.semantics.Comptime[1] refB = [slotB];
+	immutable roCall = ecrs.context.addEntity(store);
+	assert(staticAllocateReadOnly(evaluation, site, roCall, refA[], roA) == HookResult.done, "allocates roA");
+	assert(staticAllocateReadOnly(evaluation, site, roCall, refA[], roA2) == HookResult.done, "dedups roA2");
+	assert(staticAllocateReadOnly(evaluation, site, roCall, refB[], roB) == HookResult.done, "allocates roB");
+	assert(roA.entity == roA2.entity, "identical relocatable pointer slots deduplicate");
+	assert(roA.entity != roB.entity, "distinct relocation targets do not deduplicate");
+
+	// Freezing a TLS slot fails with MEM-TLS.
+	doir.core.components.semantics.Comptime tlsSlot;
+	assert(staticAllocateThreadLocal(evaluation, site, ecrs.context.addEntity(store), u64Arg[], tlsSlot) == HookResult.done, "allocates TLS slot");
+	immutable doir.core.components.semantics.Comptime[1] freezeTls = [tlsSlot];
+	assert(staticFreezeReadOnly(evaluation, site, freezeTls[], frozen) == HookResult.failed, "freezing TLS slot fails");
 }

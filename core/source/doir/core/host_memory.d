@@ -8,6 +8,7 @@ static import doir.core.components.source;
 static import doir.core.components.types;
 static import doir.core.evaluation;
 static import doir.core.host;
+static import doir.core.limits;
 static import doir.core.positions;
 static import doir.core.std.memory;
 static import doir.core.std.vector;
@@ -69,6 +70,80 @@ private doir.core.host.HookResult reportMemoryFault(ref doir.core.evaluation.Eva
 	return doir.core.host.HookResult.failed;
 }
 
+private size_t pointerByteWidth(ref const doir.core.evaluation.Evaluation evaluation) {
+	immutable bits = evaluation.targetPointerBits != 0 ? evaluation.targetPointerBits : size_t.sizeof * 8;
+	return cast(size_t) (bits / 8);
+}
+
+/// Reports whether `entity` refers to thread-local static or external storage (`MEM-TLS`).
+package(doir.core) bool isThreadLocalEntity(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
+	if (entity == ecrs.registry.invalidEntity) return false;
+	if (const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*evaluation.store, entity))
+		return slot.role == doir.core.components.types.StaticRole.threadLocal;
+	return (doir.core.types.flagsAt(evaluation, entity, doir.core.positions.end) & doir.core.components.ast.Flags.ThreadLocal) != 0;
+}
+
+// bounded: `doir.core.limits.maxNesting`, checked at entry
+/// Registers `slotEntity` in `memory` with its locality and seeds any pre-existing `StaticRelocation`s (`MEM-Static`, `O-Reloc`).
+package(doir.core) bool materializeStaticSlot(ref doir.core.evaluation.Evaluation evaluation, ref doir.core.std.memory.ComptimeMemory memory, ecrs.registry.EntityId slotEntity, ref ubyte* base, size_t depth = 0) @trusted {
+	if (depth >= doir.core.limits.maxNesting || slotEntity == ecrs.registry.invalidEntity) return false;
+	const existing = doir.core.std.memory.findStaticBytes(memory, slotEntity);
+	if (existing.length != 0) {
+		base = cast(ubyte*) existing.ptr;
+		return true;
+	}
+	const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*evaluation.store, slotEntity);
+	if (slot is null) return false;
+	immutable access = slot.role == doir.core.components.types.StaticRole.readOnly
+		? doir.core.std.memory.AccessMode.readOnly : doir.core.std.memory.AccessMode.readWrite;
+	immutable locality = slot.role == doir.core.components.types.StaticRole.threadLocal
+		? doir.core.std.memory.StaticLocality.threadLocal : doir.core.std.memory.StaticLocality.global;
+	base = doir.core.std.memory.registerStatic(memory, slotEntity, fp.dynarray.slice(slot.bytes), cast(size_t) slot.sizeBytes, cast(size_t) slot.alignBytes, access, locality);
+	if (base is null) return false;
+	foreach (ref reloc; fp.dynarray.slice(slot.relocations)) {
+		ulong targetBase;
+		targetBase = 0;
+		if (!resolveStaticTargetBase(evaluation, memory, reloc.target, targetBase, depth + 1)) return false;
+		immutable entry = doir.core.std.memory.ComptimeRelocation(reloc.offset, reloc.target, reloc.addend, reloc.widthBytes);
+		if (!doir.core.std.memory.seedStaticRelocation(memory, slotEntity, entry, targetBase)) return false;
+	}
+	return true;
+}
+
+private bool resolveStaticTargetBase(ref doir.core.evaluation.Evaluation evaluation, ref doir.core.std.memory.ComptimeMemory memory, ecrs.registry.EntityId target, ref ulong targetBase, size_t depth) @trusted {
+	if (target == ecrs.registry.invalidEntity) return false;
+	if (ecrs.context.hasComponent!(doir.core.components.types.StaticSlot)(*evaluation.store, target)) {
+		ubyte* subBase = null;
+		if (!materializeStaticSlot(evaluation, memory, target, subBase, depth)) return false;
+		targetBase = cast(ulong) cast(size_t) subBase;
+		return true;
+	}
+	immutable locality = isThreadLocalEntity(evaluation, target)
+		? doir.core.std.memory.StaticLocality.threadLocal : doir.core.std.memory.StaticLocality.global;
+	targetBase = doir.core.std.memory.registerSymbolicTarget(memory, target, locality);
+	return targetBase != 0;
+}
+
+/// Resolves a storable scalar or pointer `Comptime` value to its comptime register bits (`MEM-Static`, `MEM-Escape`).
+package(doir.core) bool resolveStorableBits(ref doir.core.evaluation.Evaluation evaluation, ref doir.core.std.memory.ComptimeMemory memory, const doir.core.components.semantics.Comptime value, ref ulong bits) @trusted {
+	if (value.kind == doir.core.components.semantics.ComptimeKind.staticPointer) {
+		ulong targetBase;
+		targetBase = 0;
+		if (!resolveStaticTargetBase(evaluation, memory, value.entity, targetBase, 0)) return false;
+		bits = cast(ulong) (cast(long) targetBase + cast(long) value.bits);
+		return true;
+	}
+	if (value.kind == doir.core.components.semantics.ComptimeKind.bytes && evaluation.strings !is null) {
+		const text = doir.core.strings.text(*evaluation.strings, doir.core.strings.StringId(cast(uint) value.bits));
+		const strPtr = doir.core.std.memory.registerString(memory, text);
+		if (strPtr is null) return false;
+		bits = cast(ulong) cast(size_t) strPtr;
+		return true;
+	}
+	bits = value.bits;
+	return true;
+}
+
 // Materializes a `Comptime` pointer, `staticPointer`, or `bytes` literal into a live host address inside `ComptimeMemory`.
 private bool resolveAddress(ref doir.core.evaluation.Evaluation evaluation, const doir.core.components.semantics.Comptime value, ref ubyte* address) @trusted {
 	auto memory = &memoryOf(evaluation);
@@ -77,12 +152,9 @@ private bool resolveAddress(ref doir.core.evaluation.Evaluation evaluation, cons
 		return true;
 	}
 	if (value.kind == doir.core.components.semantics.ComptimeKind.staticPointer) {
-		const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*evaluation.store, value.entity);
-		if (slot is null) return false;
-		immutable access = slot.role == doir.core.components.types.StaticRole.readOnly ? doir.core.std.memory.AccessMode.readOnly : doir.core.std.memory.AccessMode.readWrite;
-		ubyte* base = doir.core.std.memory.registerStatic(*memory, value.entity, fp.dynarray.slice(slot.bytes), cast(size_t) slot.sizeBytes, cast(size_t) slot.alignBytes, access);
-		if (base is null) return false;
-		address = base + cast(size_t) value.bits;
+		ubyte* base = null;
+		if (!materializeStaticSlot(evaluation, *memory, value.entity, base)) return false;
+		address = base + cast(ptrdiff_t) value.bits;
 		return true;
 	}
 	if (value.kind == doir.core.components.semantics.ComptimeKind.bytes && evaluation.strings !is null) {
@@ -281,10 +353,15 @@ package(doir.core) extern(C) doir.core.host.HookResult stackStoreHook(void* host
 		if (!doir.core.std.memory.checkedStore(*memory, target, raw.ptr, byteLength)) return reportMemoryFault(*evaluation, site);
 		return answer(result, given[0]);
 	}
-	immutable bytes = scalarByteWidth(*evaluation, given[0].entity);
+	immutable isPtrOrBytes = given[0].kind == doir.core.components.semantics.ComptimeKind.staticPointer
+		|| given[0].kind == doir.core.components.semantics.ComptimeKind.bytes;
+	immutable bytes = isPtrOrBytes ? pointerByteWidth(*evaluation) : scalarByteWidth(*evaluation, given[0].entity);
 	if (bytes == 0) return doir.core.host.HookResult.pending;
+	ulong storeBits;
+	storeBits = 0;
+	if (!resolveStorableBits(*evaluation, *memory, given[0], storeBits)) return doir.core.host.HookResult.pending;
 	doir.core.std.memory.resetFault(*memory);
-	if (!doir.core.std.memory.checkedStoreScalar(*memory, target, bytes, given[0].bits)) return reportMemoryFault(*evaluation, site);
+	if (!doir.core.std.memory.checkedStoreScalar(*memory, target, bytes, storeBits)) return reportMemoryFault(*evaluation, site);
 	return answer(result, given[0]);
 }
 
@@ -328,7 +405,7 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersOffsetHook(void* 
 	auto evaluation = &evaluationOf(host);
 	const given = argumentsOf(arguments, count);
 	if (given.length != 2 || given[1].kind != doir.core.components.semantics.ComptimeKind.integer) return doir.core.host.HookResult.pending;
-	if (isExternStaticPointer(*evaluation, given[0]))
+	if (given[0].kind == doir.core.components.semantics.ComptimeKind.staticPointer)
 		return answer(result, doir.core.components.semantics.Comptime([given[0].entity], given[0].bits + given[1].bits, doir.core.components.semantics.ComptimeKind.staticPointer));
 	ubyte* address = null;
 	if (!resolveAddress(*evaluation, given[0], address)) return doir.core.host.HookResult.pending;
@@ -337,16 +414,30 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersOffsetHook(void* 
 	return answer(result, doir.core.components.semantics.Comptime([given[0].entity], cast(ulong) cast(size_t) moved, doir.core.components.semantics.ComptimeKind.pointer));
 }
 
+private ecrs.registry.EntityId elementPointeeOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, const doir.core.components.semantics.Comptime baseArg) {
+	immutable destType = destinationType(evaluation, call);
+	if (const destPtr = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, destType))
+		return destPtr.pointee;
+	if (baseArg.kind == doir.core.components.semantics.ComptimeKind.staticPointer) {
+		if (const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*evaluation.store, baseArg.entity)) {
+			immutable slotType = doir.core.types.demandThrough(evaluation, slot.type);
+			if (const arrayInfo = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, slotType))
+				return arrayInfo.pointee;
+			return slotType;
+		}
+	}
+	return ecrs.registry.invalidEntity;
+}
+
 /// Package-internal `HostServices` hook `pointersElementPointerHook`.
 package(doir.core) extern(C) doir.core.host.HookResult pointersElementPointerHook(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
 	auto evaluation = &evaluationOf(host);
 	const given = argumentsOf(arguments, count);
 	if (given.length != 2 || given[1].kind != doir.core.components.semantics.ComptimeKind.integer) return doir.core.host.HookResult.pending;
-	if (isExternStaticPointer(*evaluation, given[0])) {
-		immutable ptrType = destinationType(*evaluation, call);
-		const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, ptrType);
-		if (pointer is null) return doir.core.host.HookResult.pending;
-		immutable elemLayout = doir.core.types.layoutOf(*evaluation, pointer.pointee);
+	if (given[0].kind == doir.core.components.semantics.ComptimeKind.staticPointer) {
+		immutable pointee = elementPointeeOf(*evaluation, call, given[0]);
+		if (pointee == ecrs.registry.invalidEntity) return doir.core.host.HookResult.pending;
+		immutable elemLayout = doir.core.types.layoutOf(*evaluation, pointee);
 		if (elemLayout.isNull) return doir.core.host.HookResult.failed;
 		immutable strideBytes = cast(ulong) (doir.core.types.stride(elemLayout.get) / 8);
 		return answer(result, doir.core.components.semantics.Comptime([given[0].entity], given[0].bits + given[1].bits * strideBytes, doir.core.components.semantics.ComptimeKind.staticPointer));
@@ -410,7 +501,186 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersLoadHook(void* ho
 	loaded = 0;
 	doir.core.std.memory.resetFault(*memory);
 	if (!doir.core.std.memory.checkedLoadScalar(*memory, address, bytes, loaded)) return reportMemoryFault(*evaluation, site);
-	return answer(result, doir.core.components.semantics.Comptime([destType], loaded, scalarKindOf(*evaluation, destType)));
+	immutable loadedKind = scalarKindOf(*evaluation, destType);
+	if (loadedKind == doir.core.components.semantics.ComptimeKind.pointer) {
+		doir.core.std.memory.ComptimeRelocation foundReloc;
+		if (doir.core.std.memory.findRelocationAt(*memory, address, bytes, foundReloc))
+			return answer(result, doir.core.components.semantics.Comptime([foundReloc.target], cast(ulong) foundReloc.addend, doir.core.components.semantics.ComptimeKind.staticPointer));
+	}
+	return answer(result, doir.core.components.semantics.Comptime([destType], loaded, loadedKind));
+}
+
+private void writeBitsLittleEndian(ubyte[] payload, ulong bitOffset, ulong bitWidth, ulong bits) {
+	foreach (bit; 0 .. bitWidth) {
+		immutable pos = bitOffset + bit;
+		immutable byteIdx = cast(size_t) (pos / 8);
+		if (byteIdx >= payload.length) break;
+		immutable shift = cast(ubyte) (pos % 8);
+		if (((bits >> bit) & 1UL) != 0) payload[byteIdx] |= cast(ubyte) (1U << shift);
+		else payload[byteIdx] &= cast(ubyte) ~(1U << shift);
+	}
+}
+
+/// Validates and appends a `StaticRelocation` for a comptime pointer or `staticPointer` value (`MEM-Static`, `MEM-Escape`, `MEM-TLS`).
+package(doir.core) bool serializeRelocatablePointer(
+	ref doir.core.evaluation.Evaluation evaluation,
+	ecrs.registry.EntityId site,
+	const doir.core.components.semantics.Comptime value,
+	ulong byteOffset,
+	ulong ptrBytes,
+	ref fp.dynarray.DynamicArray!(doir.core.components.types.StaticRelocation) relocs,
+) {
+	if (value.kind == doir.core.components.semantics.ComptimeKind.staticPointer) {
+		if (isThreadLocalEntity(evaluation, value.entity)) {
+			cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-TLS: cannot store a thread-local address in static storage", "thread-local addresses vary per thread and must be loaded at runtime");
+			return false;
+		}
+		if (!fp.dynarray.pushBack(relocs, doir.core.components.types.StaticRelocation([value.entity], byteOffset, cast(long) value.bits, ptrBytes))) {
+			evaluation.refused = true;
+			return false;
+		}
+		return true;
+	}
+	if (value.bits == 0) return true;
+	const memory = &memoryOf(evaluation);
+	immutable resolved = doir.core.std.memory.resolvePointerTarget(*memory, value.bits);
+	if (resolved.kind == doir.core.std.memory.PointerTargetKind.threadLocal) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-TLS: cannot store a thread-local address in static storage", "thread-local addresses vary per thread and must be loaded at runtime");
+		return false;
+	}
+	if (resolved.kind != doir.core.std.memory.PointerTargetKind.relocatable || resolved.target == ecrs.registry.invalidEntity) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-Escape: cannot store a stack, heap, or unallocated string pointer in static storage", "allocate persistent data with `std.static.allocate` or `std.static.allocate_read_only`");
+		return false;
+	}
+	if (!fp.dynarray.pushBack(relocs, doir.core.components.types.StaticRelocation([resolved.target], byteOffset, resolved.addend, ptrBytes))) {
+		evaluation.refused = true;
+		return false;
+	}
+	return true;
+}
+
+private bool serializeFieldValue(
+	ref doir.core.evaluation.Evaluation evaluation,
+	ecrs.registry.EntityId site,
+	const doir.core.components.semantics.Comptime fieldValue,
+	ecrs.registry.EntityId fieldType,
+	ulong bitOffset,
+	ulong bitWidth,
+	ubyte[] payload,
+	ref fp.dynarray.DynamicArray!(doir.core.components.types.StaticRelocation) relocs,
+	size_t depth,
+) {
+	alias Kind = doir.core.components.semantics.ComptimeKind;
+	if (fieldValue.kind == Kind.integer || fieldValue.kind == Kind.float_) {
+		writeBitsLittleEndian(payload, bitOffset, bitWidth, fieldValue.bits);
+		return true;
+	}
+	if (fieldValue.kind == Kind.vector) {
+		doir.core.std.vector.VectorDescriptor vecDesc;
+		if (bitOffset % 8 != 0 || !doir.core.std.vector.describeVector(evaluation, fieldValue.entity, vecDesc)) return false;
+		immutable byteOff = cast(size_t) (bitOffset / 8);
+		immutable byteLen = cast(size_t) vecDesc.totalBytes;
+		if (byteOff > payload.length || payload.length - byteOff < byteLen) return false;
+		return doir.core.std.vector.readVectorBytes(evaluation, fieldValue, payload[byteOff .. byteOff + byteLen]);
+	}
+	if (fieldValue.kind == Kind.staticPointer || fieldValue.kind == Kind.pointer) {
+		immutable ptrBytes = bitWidth / 8;
+		if (bitOffset % 8 != 0 || (ptrBytes != 4 && ptrBytes != 8)) {
+			cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-Static: relocatable pointer fields must be byte-aligned", "align pointer fields to a byte boundary in static aggregates");
+			return false;
+		}
+		return serializeRelocatablePointer(evaluation, site, fieldValue, bitOffset / 8, ptrBytes, relocs);
+	}
+	if (fieldValue.kind == Kind.bytes) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-String: raw string literal inside static aggregate has no static address", "allocate the string with `std.static.allocate_read_only(...)` first");
+		return false;
+	}
+	if (fieldValue.kind == Kind.entity && fieldValue.entity != ecrs.registry.invalidEntity
+		&& ecrs.context.hasComponent!(doir.core.components.semantics.ComptimeAggregate)(*evaluation.store, fieldValue.entity))
+		return serializeComptimeAggregateInto(evaluation, site, fieldValue.entity, fieldType, bitOffset, payload, relocs, depth + 1);
+	cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "MEM-Escape: this aggregate field value cannot be stored in static storage", "store only scalars, vectors, nested aggregates, or static/function pointers");
+	return false;
+}
+
+// bounded: `doir.core.limits.maxNesting`, checked at entry
+/// Serializes a `ComptimeAggregate` entity into `payload` and `relocs` at `baseBitOffset` (`MEM-Static`, `O-Reloc`).
+package(doir.core) bool serializeComptimeAggregateInto(
+	ref doir.core.evaluation.Evaluation evaluation,
+	ecrs.registry.EntityId site,
+	ecrs.registry.EntityId aggEntity,
+	ecrs.registry.EntityId aggType,
+	ulong baseBitOffset,
+	ubyte[] payload,
+	ref fp.dynarray.DynamicArray!(doir.core.components.types.StaticRelocation) relocs,
+	size_t depth = 0,
+) {
+	if (depth >= doir.core.limits.maxNesting) return false;
+	const agg = ecrs.context.findComponent!(doir.core.components.semantics.ComptimeAggregate)(*evaluation.store, aggEntity);
+	if (agg is null) return false;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
+	scope(exit) fp.dynarray.free(fields);
+	if (!doir.core.types.fieldsOf(evaluation, aggType, fields)) return false;
+	const fieldSlice = fp.dynarray.slice(fields);
+	const items = fp.dynarray.slice(agg.items);
+	if (items.length > fieldSlice.length) return false;
+	fp.dynarray.DynamicArray!ulong offsets;
+	scope(exit) fp.dynarray.free(offsets);
+	if (fieldSlice.length != 0 && !fp.dynarray.resize(offsets, fieldSlice.length)) {
+		evaluation.refused = true;
+		return false;
+	}
+	if (fieldSlice.length != 0 && !doir.core.types.offsetsOf(evaluation, aggType, fp.dynarray.slice(offsets))) return false;
+	foreach (i, item; items) {
+		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, fieldSlice[i]);
+		if (declared is null) return false;
+		immutable fType = doir.core.types.demandThrough(evaluation, declared.type);
+		immutable fLayout = doir.core.types.layoutOf(evaluation, fType);
+		if (fLayout.isNull) return false;
+		if (!serializeFieldValue(evaluation, site, item, fType, baseBitOffset + offsets[i], fLayout.get.size, payload, relocs, depth))
+			return false;
+	}
+	return true;
+}
+
+private doir.core.host.HookResult storeComptimeAggregate(
+	ref doir.core.evaluation.Evaluation evaluation,
+	ecrs.registry.EntityId site,
+	ubyte* address,
+	ecrs.registry.EntityId aggEntity,
+	const doir.core.components.semantics.Comptime value,
+	doir.core.components.semantics.Comptime* result,
+) @trusted {
+	const typeComp = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, aggEntity);
+	if (typeComp is null) return doir.core.host.HookResult.pending;
+	immutable aggType = doir.core.types.demandThrough(evaluation, typeComp.type);
+	immutable layout = doir.core.types.layoutOf(evaluation, aggType);
+	if (layout.isNull) return doir.core.host.HookResult.failed;
+	immutable byteLen = cast(size_t) (doir.core.types.storage(layout.get) / 8);
+	fp.dynarray.DynamicArray!ubyte payload;
+	scope(exit) fp.dynarray.free(payload);
+	fp.dynarray.DynamicArray!(doir.core.components.types.StaticRelocation) relocs;
+	scope(exit) fp.dynarray.free(relocs);
+	if (byteLen != 0 && !fp.dynarray.resize(payload, byteLen)) {
+		evaluation.refused = true;
+		return doir.core.host.HookResult.failed;
+	}
+	foreach (ref byteVal; fp.dynarray.slice(payload)) byteVal = 0;
+	if (!serializeComptimeAggregateInto(evaluation, site, aggEntity, aggType, 0, fp.dynarray.slice(payload), relocs))
+		return doir.core.host.HookResult.failed;
+	auto memory = &memoryOf(evaluation);
+	doir.core.std.memory.resetFault(*memory);
+	if (byteLen != 0 && !doir.core.std.memory.checkedStore(*memory, address, payload.ptr, byteLen))
+		return reportMemoryFault(evaluation, site);
+	foreach (ref reloc; fp.dynarray.slice(relocs)) {
+		ulong targetBase;
+		targetBase = 0;
+		if (!resolveStaticTargetBase(evaluation, *memory, reloc.target, targetBase, 0))
+			return doir.core.host.HookResult.failed;
+		immutable patched = cast(ulong) (cast(long) targetBase + reloc.addend);
+		if (!doir.core.std.memory.checkedStoreScalar(*memory, address + cast(size_t) reloc.offset, cast(size_t) reloc.widthBytes, patched))
+			return reportMemoryFault(evaluation, site);
+	}
+	return answer(result, value);
 }
 
 /// Package-internal `HostServices` hook `pointersStoreHook`.
@@ -432,17 +702,46 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersStoreHook(void* h
 		if (!doir.core.std.memory.checkedStore(*memory, address, raw.ptr, byteLength)) return reportMemoryFault(*evaluation, site);
 		return answer(result, given[1]);
 	}
-	immutable bytes = scalarByteWidth(*evaluation, given[1].entity);
+	if (given[1].kind == doir.core.components.semantics.ComptimeKind.entity && given[1].entity != ecrs.registry.invalidEntity
+		&& ecrs.context.hasComponent!(doir.core.components.semantics.ComptimeAggregate)(*evaluation.store, given[1].entity))
+		return storeComptimeAggregate(*evaluation, site, address, given[1].entity, given[1], result);
+	immutable isPtrOrBytes = given[1].kind == doir.core.components.semantics.ComptimeKind.staticPointer
+		|| given[1].kind == doir.core.components.semantics.ComptimeKind.bytes;
+	immutable bytes = isPtrOrBytes ? pointerByteWidth(*evaluation) : scalarByteWidth(*evaluation, given[1].entity);
 	if (bytes == 0) return doir.core.host.HookResult.pending;
+	ulong storeBits;
+	storeBits = 0;
+	if (!resolveStorableBits(*evaluation, *memory, given[1], storeBits)) return doir.core.host.HookResult.pending;
 	doir.core.std.memory.resetFault(*memory);
-	if (!doir.core.std.memory.checkedStoreScalar(*memory, address, bytes, given[1].bits)) return reportMemoryFault(*evaluation, site);
+	if (!doir.core.std.memory.checkedStoreScalar(*memory, address, bytes, storeBits)) return reportMemoryFault(*evaluation, site);
 	return answer(result, given[1]);
 }
 
+private ecrs.registry.EntityId aggregateOfObjectArg(ref doir.core.evaluation.Evaluation evaluation, const doir.core.components.semantics.Comptime objectArg, ecrs.registry.EntityId fieldEntity) {
+	if (const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, objectArg.entity)) {
+		immutable pointee = doir.core.types.demandThrough(evaluation, pointer.pointee);
+		if (doir.core.types.shapeOf(*evaluation.store, pointee) == doir.core.types.Shape.aggregate) return pointee;
+	}
+	if (objectArg.kind == doir.core.components.semantics.ComptimeKind.staticPointer) {
+		if (const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*evaluation.store, objectArg.entity)) {
+			immutable slotType = doir.core.types.demandThrough(evaluation, slot.type);
+			if (doir.core.types.shapeOf(*evaluation.store, slotType) == doir.core.types.Shape.aggregate) return slotType;
+			if (const arrayInfo = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, slotType)) {
+				immutable elementType = doir.core.types.demandThrough(evaluation, arrayInfo.pointee);
+				if (doir.core.types.shapeOf(*evaluation.store, elementType) == doir.core.types.Shape.aggregate) return elementType;
+			}
+		}
+	}
+	if (const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*evaluation.store, fieldEntity)) {
+		immutable owner = doir.core.types.demandThrough(evaluation, parent.parent);
+		if (doir.core.types.shapeOf(*evaluation.store, owner) == doir.core.types.Shape.aggregate) return owner;
+	}
+	return ecrs.registry.invalidEntity;
+}
+
 private bool fieldBitLayout(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const doir.core.components.semantics.Comptime objectArg, ecrs.registry.EntityId fieldEntity, ref ulong bitOffset, ref ulong bitWidth, ref ecrs.registry.EntityId fieldType) {
-	const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, objectArg.entity);
-	if (pointer is null) return false;
-	immutable aggregate = doir.core.types.demandThrough(evaluation, pointer.pointee);
+	immutable aggregate = aggregateOfObjectArg(evaluation, objectArg, fieldEntity);
+	if (aggregate == ecrs.registry.invalidEntity) return false;
 	immutable offset = doir.core.types.fieldOffsetOf(evaluation, aggregate, fieldEntity, positionOf(evaluation, site));
 	if (offset.isNull) return false;
 	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, fieldEntity);
@@ -464,8 +763,8 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersLoadFieldHook(voi
 	ubyte* base = null;
 	if (!resolveAddress(*evaluation, given[0], base)) return doir.core.host.HookResult.pending;
 	ulong bitOffset;
-	bitOffset = 0;
 	ulong bitWidth;
+	bitOffset = 0;
 	bitWidth = 0;
 	ecrs.registry.EntityId fieldType = ecrs.registry.invalidEntity;
 	if (!fieldBitLayout(*evaluation, site, given[0], given[1].entity, bitOffset, bitWidth, fieldType)) return doir.core.host.HookResult.pending;
@@ -478,9 +777,15 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersLoadFieldHook(voi
 	raw = 0;
 	doir.core.std.memory.resetFault(*memory);
 	if (!doir.core.std.memory.checkedLoadScalar(*memory, base + byteStart, spanBytes, raw)) return reportMemoryFault(*evaluation, site);
+	immutable loadedKind = scalarKindOf(*evaluation, fieldType);
+	if (bitShift == 0 && bitWidth % 8 == 0 && loadedKind == doir.core.components.semantics.ComptimeKind.pointer) {
+		doir.core.std.memory.ComptimeRelocation foundReloc;
+		if (doir.core.std.memory.findRelocationAt(*memory, base + byteStart, spanBytes, foundReloc))
+			return answer(result, doir.core.components.semantics.Comptime([foundReloc.target], cast(ulong) foundReloc.addend, doir.core.components.semantics.ComptimeKind.staticPointer));
+	}
 	immutable mask = bitWidth == 64 ? ulong.max : (1UL << bitWidth) - 1;
 	immutable extracted = (raw >> bitShift) & mask;
-	return answer(result, doir.core.components.semantics.Comptime([fieldType], extracted, scalarKindOf(*evaluation, fieldType)));
+	return answer(result, doir.core.components.semantics.Comptime([fieldType], extracted, loadedKind));
 }
 
 /// Package-internal `HostServices` hook `pointersStoreFieldHook`.
@@ -492,8 +797,8 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersStoreFieldHook(vo
 	ubyte* base = null;
 	if (!resolveAddress(*evaluation, given[0], base)) return doir.core.host.HookResult.pending;
 	ulong bitOffset;
-	bitOffset = 0;
 	ulong bitWidth;
+	bitOffset = 0;
 	bitWidth = 0;
 	ecrs.registry.EntityId fieldType = ecrs.registry.invalidEntity;
 	if (!fieldBitLayout(*evaluation, site, given[0], given[1].entity, bitOffset, bitWidth, fieldType)) return doir.core.host.HookResult.pending;
@@ -502,14 +807,16 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersStoreFieldHook(vo
 	immutable spanBytes = cast(size_t) ((bitShift + bitWidth + 7) / 8);
 	if (spanBytes == 0 || spanBytes > 8) return doir.core.host.HookResult.pending;
 	auto memory = &memoryOf(*evaluation);
-	ulong current;
-	current = 0;
+	ulong storeBits;
+	storeBits = 0;
+	if (!resolveStorableBits(*evaluation, *memory, given[2], storeBits)) return doir.core.host.HookResult.pending;
+	ulong current = 0;
 	doir.core.std.memory.resetFault(*memory);
 	if (bitShift != 0 || bitWidth % 8 != 0) {
 		if (!doir.core.std.memory.checkedLoadScalar(*memory, base + byteStart, spanBytes, current)) return reportMemoryFault(*evaluation, site);
 	}
 	immutable mask = bitWidth == 64 ? ulong.max : (1UL << bitWidth) - 1;
-	immutable updated = (current & ~(mask << bitShift)) | ((given[2].bits & mask) << bitShift);
+	immutable updated = (current & ~(mask << bitShift)) | ((storeBits & mask) << bitShift);
 	if (!doir.core.std.memory.checkedStoreScalar(*memory, base + byteStart, spanBytes, updated)) return reportMemoryFault(*evaluation, site);
 	return answer(result, given[2]);
 }

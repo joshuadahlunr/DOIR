@@ -12,6 +12,7 @@ export object : namespace = {
 	ro_flags : compiler.pointer_sized = 0
 	ro_alignment : compiler.pointer_sized = 16
 	read_only : compiler.section = compiler.sections.make(ro_name, ro_flags, ro_alignment)
+	read_only_relocated : alias = read_only
 
 	data_name : compiler.byte_pointer = ".data"
 	data_flags : compiler.pointer_sized = 2
@@ -45,12 +46,552 @@ _ : compiler.pointer_sized = compiler.paste_file(c_ops_path)
 
 // Core C11 module, function, and statement emitter.
 c_writer : namespace = {
-	// Emits a static byte array backed by placed section `sec` into `out` with its required `_Alignas(...)`.
-	emit_static_section : (out: compiler.section, sec: compiler.section, decl_head: compiler.byte_pointer, elem_type: compiler.byte_pointer, arr_name: compiler.byte_pointer, is_zero: machine.u1) -> void = {
+	// Emits `text` into `out` when `cond` is non-zero.
+	emit_bytes_if : (out: compiler.section, cond: machine.u1, text: compiler.byte_pointer) -> void = {
+		nothing : void = void()
+		y_b : block = {
+			_ : compiler.byte = compiler.emit_bytes(out, text)
+			_ : _ = compiler.block_result(nothing)
+		}
+		n_b : block = { _ : _ = compiler.block_result(nothing) ; }
+		_ : void = std.if(cond, y_b, n_b)
+		_ : _ = compiler.return(nothing)
+	}
+
+	// Emits `t_text` into `out` when `cond` is non-zero, otherwise `f_text`.
+	emit_bytes_either : (out: compiler.section, cond: machine.u1, t_text: compiler.byte_pointer, f_text: compiler.byte_pointer) -> void = {
+		nothing : void = void()
+		y_b : block = {
+			_ : compiler.byte = compiler.emit_bytes(out, t_text)
+			_ : _ = compiler.block_result(nothing)
+		}
+		n_b : block = {
+			_ : compiler.byte = compiler.emit_bytes(out, f_text)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.if(cond, y_b, n_b)
+		_ : _ = compiler.return(nothing)
+	}
+
+	// Returns `1` if relocation target `rtgt` names a function (imported or defined in `object.code`), `0` for data.
+	reloc_target_is_fn : (rtgt: compiler.entity) -> machine.u1 = {
+		zero : compiler.pointer_sized = 0
+		imp_w : compiler.pointer_sized = compiler.symbols.is_imported(rtgt)
+		is_imp : machine.u1 = std.integer.is_not_equal(imp_w, zero)
+		imp_b : block = {
+			ty : compiler.entity = c_types.get_type_of(rtgt)
+			has_sig : machine.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_function_signature)
+			_ : _ = compiler.block_result(has_sig)
+		}
+		def_b : block = {
+			tsec : compiler.section = compiler.symbols.section(rtgt)
+			in_code : machine.u1 = compiler.handle_equal(tsec, object.code)
+			_ : _ = compiler.block_result(in_code)
+		}
+		out : machine.u1 = std.if(is_imp, imp_b, def_b)
+		_ : _ = compiler.return(out)
+	}
+
+	// Returns `1` if relocation `ri` is a pointer-width static data relocation in `sec` inside `[base_off, end_off)` at offset `>= min_off`.
+	reloc_in_range : (ri: compiler.pointer_sized, sec: compiler.section, base_off: compiler.pointer_sized, end_off: compiler.pointer_sized, min_off: compiler.pointer_sized, want_aligned: machine.u1) -> machine.u1 = {
+		zero : compiler.pointer_sized = 0
+		four : compiler.pointer_sized = 4
+		eight : compiler.pointer_sized = 8
+		f_u1 : machine.u1 = 0
+		rsec : compiler.section = compiler.relocations.section(ri)
+		same_sec : machine.u1 = compiler.handle_equal(rsec, sec)
+		chk_b : block = {
+			rkind : compiler.pointer_sized = compiler.relocations.kind(ri)
+			is_a64 : machine.u1 = std.integer.is_equal(rkind, compiler.relocations.absolute_64)
+			is_a32 : machine.u1 = std.integer.is_equal(rkind, compiler.relocations.absolute_32)
+			is_abs : machine.u1 = std.logical_or(is_a64, is_a32)
+			abs_b : block = {
+				w : compiler.pointer_sized = c_types.pick_word(is_a32, four, eight)
+				roff : compiler.pointer_sized = compiler.relocations.offset(ri)
+				ge_min : machine.u1 = std.integer.is_greater_equal(roff, min_off)
+				rend : compiler.pointer_sized = std.integer.add(roff, w)
+				le_end : machine.u1 = std.integer.is_less_equal(rend, end_off)
+				in_rng : machine.u1 = std.logical_and(ge_min, le_end)
+				loc : compiler.pointer_sized = std.integer.subtract(roff, base_off)
+				rem : compiler.pointer_sized = std.integer.remainder(loc, w)
+				is_al : machine.u1 = std.integer.is_equal(rem, zero)
+				not_al : machine.u1 = std.logical_not(is_al)
+				al_y : block = { _ : _ = compiler.block_result(is_al) ; }
+				al_n : block = { _ : _ = compiler.block_result(not_al) ; }
+				want_ok : machine.u1 = std.if(want_aligned, al_y, al_n)
+				ok : machine.u1 = std.logical_and(in_rng, want_ok)
+				_ : _ = compiler.block_result(ok)
+			}
+			no_b : block = { _ : _ = compiler.block_result(f_u1) ; }
+			res : machine.u1 = std.if(is_abs, abs_b, no_b)
+			_ : _ = compiler.block_result(res)
+		}
+		no_sec : block = { _ : _ = compiler.block_result(f_u1) ; }
+		out : machine.u1 = std.if(same_sec, chk_b, no_sec)
+		_ : _ = compiler.return(out)
+	}
+
+	// Finds the index of the lowest-offset aligned static relocation in `sec` within `[min_off, end_off)` relative to `base_off`, or `rel_cnt` if none.
+	find_next_aligned_reloc : (sec: compiler.section, base_off: compiler.pointer_sized, end_off: compiler.pointer_sized, min_off: compiler.pointer_sized) -> compiler.pointer_sized = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		u1_t : machine.u1 = 1
+		word_ptr : type = compiler.pointer(compiler.pointer_sized)
+		rel_cnt : compiler.pointer_sized = compiler.relocations.count()
+		best_i : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		best_o : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(best_i, rel_cnt)
+		_ : compiler.pointer_sized = std.pointers.store(best_o, end_off)
+		_ : compiler.pointer_sized = std.pointers.store(i_c, zero)
+		more : block = {
+			i : compiler.pointer_sized = std.pointers.load(i_c)
+			go : machine.u1 = std.integer.is_less(i, rel_cnt)
+			_ : _ = compiler.block_result(go)
+		}
+		step : block = {
+			i : compiler.pointer_sized = std.pointers.load(i_c)
+			hit : machine.u1 = reloc_in_range(i, sec, base_off, end_off, min_off, u1_t)
+			hit_b : block = {
+				roff : compiler.pointer_sized = compiler.relocations.offset(i)
+				cur_i : compiler.pointer_sized = std.pointers.load(best_i)
+				cur_o : compiler.pointer_sized = std.pointers.load(best_o)
+				no_best : machine.u1 = std.integer.is_equal(cur_i, rel_cnt)
+				lt_best : machine.u1 = std.integer.is_less(roff, cur_o)
+				take : machine.u1 = std.logical_or(no_best, lt_best)
+				tk_b : block = {
+					_ : compiler.pointer_sized = std.pointers.store(best_i, i)
+					_ : compiler.pointer_sized = std.pointers.store(best_o, roff)
+					_ : _ = compiler.block_result(nothing)
+				}
+				sk : block = { _ : _ = compiler.block_result(nothing) ; }
+				_ : void = std.if(take, tk_b, sk)
+				_ : _ = compiler.block_result(nothing)
+			}
+			sk_h : block = { _ : _ = compiler.block_result(nothing) ; }
+			_ : void = std.if(hit, hit_b, sk_h)
+			ni : compiler.pointer_sized = std.integer.add(i, one)
+			_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.while(more, step)
+		ans : compiler.pointer_sized = std.pointers.load(best_i)
+		_ : _ = compiler.return(ans)
+	}
+
+	// Reports whether `sec` has any unaligned pointer relocations inside `[base_off, end_off)`.
+	has_unaligned_relocs : (sec: compiler.section, base_off: compiler.pointer_sized, end_off: compiler.pointer_sized) -> machine.u1 = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		u0 : machine.u1 = 0
+		word_ptr : type = compiler.pointer(compiler.pointer_sized)
+		rel_cnt : compiler.pointer_sized = compiler.relocations.count()
+		found_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(found_c, zero)
+		_ : compiler.pointer_sized = std.pointers.store(i_c, zero)
+		more : block = {
+			i : compiler.pointer_sized = std.pointers.load(i_c)
+			f : compiler.pointer_sized = std.pointers.load(found_c)
+			lt : machine.u1 = std.integer.is_less(i, rel_cnt)
+			nf : machine.u1 = std.integer.is_equal(f, zero)
+			go : machine.u1 = std.logical_and(lt, nf)
+			_ : _ = compiler.block_result(go)
+		}
+		step : block = {
+			i : compiler.pointer_sized = std.pointers.load(i_c)
+			hit : machine.u1 = reloc_in_range(i, sec, base_off, end_off, base_off, u0)
+			nv : compiler.pointer_sized = c_types.pick_word(hit, one, zero)
+			_ : compiler.pointer_sized = std.pointers.store(found_c, nv)
+			ni : compiler.pointer_sized = std.integer.add(i, one)
+			_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.while(more, step)
+		fv : compiler.pointer_sized = std.pointers.load(found_c)
+		ans : machine.u1 = std.integer.is_not_equal(fv, zero)
+		_ : _ = compiler.return(ans)
+	}
+
+	// Emits a signed `+ N` or `- N` C integer offset suffix for two's-complement addend `radd`.
+	emit_signed_offset : (out: compiler.section, radd: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		sign_bit : compiler.pointer_sized = 9223372036854775808
+		nz : machine.u1 = std.integer.is_not_equal(radd, zero)
+		nz_b : block = {
+			neg_bits : compiler.pointer_sized = std.bitwise_and(radd, sign_bit)
+			is_neg : machine.u1 = std.integer.is_not_equal(neg_bits, zero)
+			neg_b : block = {
+				s_m : compiler.byte_pointer = " - "
+				mag : compiler.pointer_sized = std.integer.subtract(zero, radd)
+				_ : compiler.byte = compiler.emit_bytes(out, s_m)
+				_ : void = c_types.emit_u64_dec(out, mag)
+				_ : _ = compiler.block_result(nothing)
+			}
+			pos_b : block = {
+				s_p : compiler.byte_pointer = " + "
+				_ : compiler.byte = compiler.emit_bytes(out, s_p)
+				_ : void = c_types.emit_u64_dec(out, radd)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.if(is_neg, neg_b, pos_b)
+			_ : _ = compiler.block_result(nothing)
+		}
+		sk : block = { _ : _ = compiler.block_result(nothing) ; }
+		_ : void = std.if(nz, nz_b, sk)
+		_ : _ = compiler.return(nothing)
+	}
+
+	// Emits the ISO C11 address constant expression for static relocation `ri` (`O-Reloc`).
+	emit_c_reloc_expr : (out: compiler.section, scratch: compiler.section, ri: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		rtgt : compiler.entity = compiler.relocations.target(ri)
+		radd : compiler.pointer_sized = compiler.relocations.addend(ri)
+		sidx : compiler.pointer_sized = c_ops.find_symbol_index(rtgt)
+		imp_w : compiler.pointer_sized = compiler.symbols.is_imported(rtgt)
+		is_imp : machine.u1 = std.integer.is_not_equal(imp_w, zero)
+		imp_b : block = {
+			is_fn : machine.u1 = reloc_target_is_fn(rtgt)
+			fn_b : block = {
+				p0 : compiler.byte_pointer = "(void (*)(void))&doir_imp_"
+				_ : compiler.byte = compiler.emit_bytes(out, p0)
+				_ : void = c_types.emit_u64_dec(out, sidx)
+				_ : _ = compiler.block_result(nothing)
+			}
+			dat_b : block = {
+				p0 : compiler.byte_pointer = "(const void *)((const uint8_t *)&doir_imp_"
+				p1 : compiler.byte_pointer = ")"
+				_ : compiler.byte = compiler.emit_bytes(out, p0)
+				_ : void = c_types.emit_u64_dec(out, sidx)
+				_ : void = emit_signed_offset(out, radd)
+				_ : compiler.byte = compiler.emit_bytes(out, p1)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.if(is_fn, fn_b, dat_b)
+			_ : _ = compiler.block_result(nothing)
+		}
+		def_b : block = {
+			tsec : compiler.section = compiler.symbols.section(rtgt)
+			is_code : machine.u1 = compiler.handle_equal(tsec, object.code)
+			code_b : block = {
+				p0 : compiler.byte_pointer = "(void (*)(void))&"
+				_ : compiler.byte = compiler.emit_bytes(out, p0)
+				_ : void = c_ops.emit_fn_c_name(out, rtgt, sidx, scratch)
+				_ : _ = compiler.block_result(nothing)
+			}
+			data_b : block = {
+				exp_w : compiler.pointer_sized = compiler.symbols.is_exported(rtgt)
+				is_exp : machine.u1 = std.integer.is_not_equal(exp_w, zero)
+				exp_b : block = {
+					nm : compiler.byte_pointer = compiler.symbols.name(rtgt)
+					p0 : compiler.byte_pointer = "(const void *)((const uint8_t *)&"
+					p1 : compiler.byte_pointer = ")"
+					_ : compiler.byte = compiler.emit_bytes(out, p0)
+					_ : compiler.byte = compiler.emit_bytes(out, nm)
+					_ : void = emit_signed_offset(out, radd)
+					_ : compiler.byte = compiler.emit_bytes(out, p1)
+					_ : _ = compiler.block_result(nothing)
+				}
+				int_b : block = {
+					toff : compiler.pointer_sized = compiler.symbols.offset(rtgt)
+					total : compiler.pointer_sized = std.integer.add(toff, radd)
+					is_ro : machine.u1 = compiler.handle_equal(tsec, object.read_only)
+					is_rw : machine.u1 = compiler.handle_equal(tsec, object.data)
+					is_zr : machine.u1 = compiler.handle_equal(tsec, object.zero)
+					is_td : machine.u1 = compiler.handle_equal(tsec, object.thread_local_data)
+					p0 : compiler.byte_pointer = "(const void *)("
+					p1 : compiler.byte_pointer = " + "
+					p2 : compiler.byte_pointer = ")"
+					_ : compiler.byte = compiler.emit_bytes(out, p0)
+					b_ro : block = { s : compiler.byte_pointer = "doir_sec_ro" ; _ : compiler.byte = compiler.emit_bytes(out, s) ; _ : _ = compiler.block_result(nothing) ; }
+					b_rw : block = { s : compiler.byte_pointer = "doir_sec_data" ; _ : compiler.byte = compiler.emit_bytes(out, s) ; _ : _ = compiler.block_result(nothing) ; }
+					b_zr : block = { s : compiler.byte_pointer = "doir_sec_zero" ; _ : compiler.byte = compiler.emit_bytes(out, s) ; _ : _ = compiler.block_result(nothing) ; }
+					b_td : block = { s : compiler.byte_pointer = "doir_tls_data" ; _ : compiler.byte = compiler.emit_bytes(out, s) ; _ : _ = compiler.block_result(nothing) ; }
+					b_tz : block = { s : compiler.byte_pointer = "doir_tls_zero" ; _ : compiler.byte = compiler.emit_bytes(out, s) ; _ : _ = compiler.block_result(nothing) ; }
+					b_tls : block = { _ : void = std.if(is_td, b_td, b_tz) ; _ : _ = compiler.block_result(nothing) ; }
+					b_z_or_t : block = { _ : void = std.if(is_zr, b_zr, b_tls) ; _ : _ = compiler.block_result(nothing) ; }
+					b_not_ro : block = { _ : void = std.if(is_rw, b_rw, b_z_or_t) ; _ : _ = compiler.block_result(nothing) ; }
+					_ : void = std.if(is_ro, b_ro, b_not_ro)
+					_ : compiler.byte = compiler.emit_bytes(out, p1)
+					_ : void = c_types.emit_u64_dec(out, total)
+					_ : compiler.byte = compiler.emit_bytes(out, p2)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(is_exp, exp_b, int_b)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.if(is_code, code_b, data_b)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.if(is_imp, imp_b, def_b)
+		_ : _ = compiler.return(nothing)
+	}
+
+	// Emits a comma-separated byte-array initializer `{ 0x.., ... }` for bytes `[start, end)` of `sec`.
+	emit_byte_slice_init : (out: compiler.section, sec: compiler.section, start: compiler.pointer_sized, end: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		one : compiler.pointer_sized = 1
+		word_ptr : type = compiler.pointer(compiler.pointer_sized)
+		lb : compiler.byte_pointer = "{ "
+		cm : compiler.byte_pointer = ", "
+		rb : compiler.byte_pointer = " }"
+		_ : compiler.byte = compiler.emit_bytes(out, lb)
+		i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(i_c, start)
+		more : block = {
+			i : compiler.pointer_sized = std.pointers.load(i_c)
+			go : machine.u1 = std.integer.is_less(i, end)
+			_ : _ = compiler.block_result(go)
+		}
+		step : block = {
+			i : compiler.pointer_sized = std.pointers.load(i_c)
+			gt : machine.u1 = std.integer.is_greater(i, start)
+			sep : block = { _ : compiler.byte = compiler.emit_bytes(out, cm) ; _ : _ = compiler.block_result(nothing) ; }
+			sk : block = { _ : _ = compiler.block_result(nothing) ; }
+			_ : void = std.if(gt, sep, sk)
+			b : compiler.byte = compiler.sections.byte_at(sec, i)
+			_ : void = c_types.emit_hex_byte(out, b)
+			ni : compiler.pointer_sized = std.integer.add(i, one)
+			_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.while(more, step)
+		_ : compiler.byte = compiler.emit_bytes(out, rb)
+		_ : _ = compiler.return(nothing)
+	}
+
+	// Emits a `typedef struct <tag> { ... } <tag>;` into `fwd` and its `{ ... }` initializer body into `out` for relocated bytes `[base_off, base_off + sz)` of `sec`.
+	emit_reloc_struct_type_and_init : (fwd: compiler.section, out: compiler.section, scratch: compiler.section, sec: compiler.section, base_off: compiler.pointer_sized, sz: compiler.pointer_sized, tag_name: compiler.byte_pointer, emit_typedef_only: machine.u1) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		four : compiler.pointer_sized = 4
+		eight : compiler.pointer_sized = 8
+		word_ptr : type = compiler.pointer(compiler.pointer_sized)
+		rel_cnt : compiler.pointer_sized = compiler.relocations.count()
+		end_off : compiler.pointer_sized = std.integer.add(base_off, sz)
+
+		// Pass 1: emit typedef into `fwd` when requested.
+		td_b : block = {
+			h0 : compiler.byte_pointer = "typedef struct "
+			h1 : compiler.byte_pointer = " {\n"
+			_ : compiler.byte = compiler.emit_bytes(fwd, h0)
+			_ : compiler.byte = compiler.emit_bytes(fwd, tag_name)
+			_ : compiler.byte = compiler.emit_bytes(fwd, h1)
+			cur_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			fld_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(cur_c, base_off)
+			_ : compiler.pointer_sized = std.pointers.store(fld_c, zero)
+			more : block = {
+				c : compiler.pointer_sized = std.pointers.load(cur_c)
+				go : machine.u1 = std.integer.is_less(c, end_off)
+				_ : _ = compiler.block_result(go)
+			}
+			step : block = {
+				c : compiler.pointer_sized = std.pointers.load(cur_c)
+				ri : compiler.pointer_sized = find_next_aligned_reloc(sec, base_off, end_off, c)
+				has_r : machine.u1 = std.integer.is_less(ri, rel_cnt)
+				r_b : block = {
+					roff : compiler.pointer_sized = compiler.relocations.offset(ri)
+					rkind : compiler.pointer_sized = compiler.relocations.kind(ri)
+					is_a32 : machine.u1 = std.integer.is_equal(rkind, compiler.relocations.absolute_32)
+					w : compiler.pointer_sized = c_types.pick_word(is_a32, four, eight)
+					gap : compiler.pointer_sized = std.integer.subtract(roff, c)
+					has_gap : machine.u1 = std.integer.is_greater(gap, zero)
+					gap_b : block = {
+						fk : compiler.pointer_sized = std.pointers.load(fld_c)
+						p0 : compiler.byte_pointer = "\tuint8_t b_"
+						p1 : compiler.byte_pointer = "["
+						p2 : compiler.byte_pointer = "];\n"
+						_ : compiler.byte = compiler.emit_bytes(fwd, p0)
+						_ : void = c_types.emit_u64_dec(fwd, fk)
+						_ : compiler.byte = compiler.emit_bytes(fwd, p1)
+						_ : void = c_types.emit_u64_dec(fwd, gap)
+						_ : compiler.byte = compiler.emit_bytes(fwd, p2)
+						nf : compiler.pointer_sized = std.integer.add(fk, one)
+						_ : compiler.pointer_sized = std.pointers.store(fld_c, nf)
+						_ : _ = compiler.block_result(nothing)
+					}
+					sk : block = { _ : _ = compiler.block_result(nothing) ; }
+					_ : void = std.if(has_gap, gap_b, sk)
+					fk2 : compiler.pointer_sized = std.pointers.load(fld_c)
+					rtgt : compiler.entity = compiler.relocations.target(ri)
+					is_fn : machine.u1 = reloc_target_is_fn(rtgt)
+					fn_f : block = {
+						p0 : compiler.byte_pointer = "\tvoid (*r_"
+						p1 : compiler.byte_pointer = ")(void);\n"
+						_ : compiler.byte = compiler.emit_bytes(fwd, p0)
+						_ : void = c_types.emit_u64_dec(fwd, fk2)
+						_ : compiler.byte = compiler.emit_bytes(fwd, p1)
+						_ : _ = compiler.block_result(nothing)
+					}
+					dat_f : block = {
+						p0 : compiler.byte_pointer = "\tconst void *r_"
+						p1 : compiler.byte_pointer = ";\n"
+						_ : compiler.byte = compiler.emit_bytes(fwd, p0)
+						_ : void = c_types.emit_u64_dec(fwd, fk2)
+						_ : compiler.byte = compiler.emit_bytes(fwd, p1)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.if(is_fn, fn_f, dat_f)
+					nf2 : compiler.pointer_sized = std.integer.add(fk2, one)
+					_ : compiler.pointer_sized = std.pointers.store(fld_c, nf2)
+					nc : compiler.pointer_sized = std.integer.add(roff, w)
+					_ : compiler.pointer_sized = std.pointers.store(cur_c, nc)
+					_ : _ = compiler.block_result(nothing)
+				}
+				tail_b : block = {
+					rem : compiler.pointer_sized = std.integer.subtract(end_off, c)
+					fk : compiler.pointer_sized = std.pointers.load(fld_c)
+					p0 : compiler.byte_pointer = "\tuint8_t b_"
+					p1 : compiler.byte_pointer = "["
+					p2 : compiler.byte_pointer = "];\n"
+					_ : compiler.byte = compiler.emit_bytes(fwd, p0)
+					_ : void = c_types.emit_u64_dec(fwd, fk)
+					_ : compiler.byte = compiler.emit_bytes(fwd, p1)
+					_ : void = c_types.emit_u64_dec(fwd, rem)
+					_ : compiler.byte = compiler.emit_bytes(fwd, p2)
+					_ : compiler.pointer_sized = std.pointers.store(cur_c, end_off)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(has_r, r_b, tail_b)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.while(more, step)
+			e0 : compiler.byte_pointer = "} "
+			e1 : compiler.byte_pointer = ";\n"
+			_ : compiler.byte = compiler.emit_bytes(fwd, e0)
+			_ : compiler.byte = compiler.emit_bytes(fwd, tag_name)
+			_ : compiler.byte = compiler.emit_bytes(fwd, e1)
+			_ : _ = compiler.block_result(nothing)
+		}
+
+		// Pass 2: emit `{ field_init, ... }` into `out`.
+		init_b : block = {
+			lb : compiler.byte_pointer = "{\n\t"
+			sep_s : compiler.byte_pointer = ",\n\t"
+			rb : compiler.byte_pointer = "\n}"
+			_ : compiler.byte = compiler.emit_bytes(out, lb)
+			cur_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			cnt_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(cur_c, base_off)
+			_ : compiler.pointer_sized = std.pointers.store(cnt_c, zero)
+			more : block = {
+				c : compiler.pointer_sized = std.pointers.load(cur_c)
+				go : machine.u1 = std.integer.is_less(c, end_off)
+				_ : _ = compiler.block_result(go)
+			}
+			step : block = {
+				c : compiler.pointer_sized = std.pointers.load(cur_c)
+				ri : compiler.pointer_sized = find_next_aligned_reloc(sec, base_off, end_off, c)
+				has_r : machine.u1 = std.integer.is_less(ri, rel_cnt)
+				sk : block = { _ : _ = compiler.block_result(nothing) ; }
+				r_b : block = {
+					roff : compiler.pointer_sized = compiler.relocations.offset(ri)
+					rkind : compiler.pointer_sized = compiler.relocations.kind(ri)
+					is_a32 : machine.u1 = std.integer.is_equal(rkind, compiler.relocations.absolute_32)
+					w : compiler.pointer_sized = c_types.pick_word(is_a32, four, eight)
+					gap : compiler.pointer_sized = std.integer.subtract(roff, c)
+					has_gap : machine.u1 = std.integer.is_greater(gap, zero)
+					gap_b : block = {
+						em : compiler.pointer_sized = std.pointers.load(cnt_c)
+						gt : machine.u1 = std.integer.is_greater(em, zero)
+						_ : void = emit_bytes_if(out, gt, sep_s)
+						_ : void = emit_byte_slice_init(out, sec, c, roff)
+						nem : compiler.pointer_sized = std.integer.add(em, one)
+						_ : compiler.pointer_sized = std.pointers.store(cnt_c, nem)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.if(has_gap, gap_b, sk)
+					em2 : compiler.pointer_sized = std.pointers.load(cnt_c)
+					gt2 : machine.u1 = std.integer.is_greater(em2, zero)
+					_ : void = emit_bytes_if(out, gt2, sep_s)
+					_ : void = emit_c_reloc_expr(out, scratch, ri)
+					nem2 : compiler.pointer_sized = std.integer.add(em2, one)
+					_ : compiler.pointer_sized = std.pointers.store(cnt_c, nem2)
+					nc : compiler.pointer_sized = std.integer.add(roff, w)
+					_ : compiler.pointer_sized = std.pointers.store(cur_c, nc)
+					_ : _ = compiler.block_result(nothing)
+				}
+				tail_b : block = {
+					em : compiler.pointer_sized = std.pointers.load(cnt_c)
+					gt : machine.u1 = std.integer.is_greater(em, zero)
+					_ : void = emit_bytes_if(out, gt, sep_s)
+					_ : void = emit_byte_slice_init(out, sec, c, end_off)
+					_ : compiler.pointer_sized = std.pointers.store(cur_c, end_off)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(has_r, r_b, tail_b)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.while(more, step)
+			_ : compiler.byte = compiler.emit_bytes(out, rb)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.if(emit_typedef_only, td_b, init_b)
+		_ : _ = compiler.return(nothing)
+	}
+
+	// Emits `memcpy` statements into `ctor_body` for any unaligned packed pointer relocations in `sec` inside `[base_off, base_off + sz)`.
+	emit_unaligned_reloc_stmts : (ctor_body: compiler.section, scratch: compiler.section, sec: compiler.section, base_off: compiler.pointer_sized, sz: compiler.pointer_sized, dst_expr: compiler.byte_pointer) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		u0 : machine.u1 = 0
+		word_ptr : type = compiler.pointer(compiler.pointer_sized)
+		rel_cnt : compiler.pointer_sized = compiler.relocations.count()
+		end_off : compiler.pointer_sized = std.integer.add(base_off, sz)
+		i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(i_c, zero)
+		more : block = {
+			i : compiler.pointer_sized = std.pointers.load(i_c)
+			go : machine.u1 = std.integer.is_less(i, rel_cnt)
+			_ : _ = compiler.block_result(go)
+		}
+		step : block = {
+			i : compiler.pointer_sized = std.pointers.load(i_c)
+			hit : machine.u1 = reloc_in_range(i, sec, base_off, end_off, base_off, u0)
+			hit_b : block = {
+				roff : compiler.pointer_sized = compiler.relocations.offset(i)
+				loc : compiler.pointer_sized = std.integer.subtract(roff, base_off)
+				rtgt : compiler.entity = compiler.relocations.target(i)
+				is_fn : machine.u1 = reloc_target_is_fn(rtgt)
+				fn_s : block = { s : compiler.byte_pointer = "\t{ void (*_rp)(void) = " ; _ : compiler.byte = compiler.emit_bytes(ctor_body, s) ; _ : _ = compiler.block_result(nothing) ; }
+				dat_s : block = { s : compiler.byte_pointer = "\t{ const void *_rp = " ; _ : compiler.byte = compiler.emit_bytes(ctor_body, s) ; _ : _ = compiler.block_result(nothing) ; }
+				_ : void = std.if(is_fn, fn_s, dat_s)
+				_ : void = emit_c_reloc_expr(ctor_body, scratch, i)
+				m0 : compiler.byte_pointer = "; memcpy((uint8_t *)("
+				m1 : compiler.byte_pointer = ") + "
+				m2 : compiler.byte_pointer = ", &_rp, sizeof(_rp)); }\n"
+				_ : compiler.byte = compiler.emit_bytes(ctor_body, m0)
+				_ : compiler.byte = compiler.emit_bytes(ctor_body, dst_expr)
+				_ : compiler.byte = compiler.emit_bytes(ctor_body, m1)
+				_ : void = c_types.emit_u64_dec(ctor_body, loc)
+				_ : compiler.byte = compiler.emit_bytes(ctor_body, m2)
+				_ : _ = compiler.block_result(nothing)
+			}
+			sk : block = { _ : _ = compiler.block_result(nothing) ; }
+			_ : void = std.if(hit, hit_b, sk)
+			ni : compiler.pointer_sized = std.integer.add(i, one)
+			_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.while(more, step)
+		_ : _ = compiler.return(nothing)
+	}
+
+	// Emits a static byte array or relocated struct backed by placed section `sec` into `fwd` and `out` with its required `_Alignas(...)`.
+	emit_static_section : (fwd: compiler.section, out: compiler.section, ctor_body: compiler.section, scratch: compiler.section, sec: compiler.section, decl_head: compiler.byte_pointer, elem_type: compiler.byte_pointer, arr_name: compiler.byte_pointer, tag_name: compiler.byte_pointer, struct_name: compiler.byte_pointer, is_zero: machine.u1, is_const_sec: machine.u1) -> void = {
 		nothing : void = void()
 		zero : compiler.pointer_sized = 0
 		one : compiler.pointer_sized = 1
 		%16 : compiler.pointer_sized = 16
+		u0 : machine.u1 = 0
+		u1_t : machine.u1 = 1
 		word_ptr : type = compiler.pointer(compiler.pointer_sized)
 		sz : compiler.pointer_sized = compiler.sections.size(sec)
 		has_bytes : machine.u1 = std.integer.is_greater(sz, zero)
@@ -58,65 +599,126 @@ c_writer : namespace = {
 			raw_al : compiler.pointer_sized = compiler.sections.content_alignment(sec)
 			gt16 : machine.u1 = std.integer.is_greater(raw_al, %16)
 			sec_al : compiler.pointer_sized = c_types.pick_word(gt16, raw_al, %16)
+			rel_cnt : compiler.pointer_sized = compiler.relocations.count()
+			first_r : compiler.pointer_sized = find_next_aligned_reloc(sec, zero, sz, zero)
+			has_aligned_r : machine.u1 = std.integer.is_less(first_r, rel_cnt)
+			has_unaligned_r : machine.u1 = has_unaligned_relocs(sec, zero, sz)
+			not_unaligned : machine.u1 = std.logical_not(has_unaligned_r)
+			eff_const : machine.u1 = std.logical_and(is_const_sec, not_unaligned)
 			al0 : compiler.byte_pointer = "_Alignas("
 			al1 : compiler.byte_pointer = ") "
-			_ : compiler.byte = compiler.emit_bytes(out, decl_head)
-			_ : compiler.byte = compiler.emit_bytes(out, al0)
-			_ : void = c_types.emit_u64_dec(out, sec_al)
-			_ : compiler.byte = compiler.emit_bytes(out, al1)
-			_ : compiler.byte = compiler.emit_bytes(out, elem_type)
-			_ : compiler.byte = compiler.emit_bytes(out, arr_name)
-			lb : compiler.byte_pointer = "["
-			_ : compiler.byte = compiler.emit_bytes(out, lb)
-			_ : void = c_types.emit_u64_dec(out, sz)
-			z_b : block = {
-				e : compiler.byte_pointer = "];\n"
-				_ : compiler.byte = compiler.emit_bytes(out, e)
+			c_kw : compiler.byte_pointer = "const "
+			sp : compiler.byte_pointer = " "
+			semi : compiler.byte_pointer = ";\n"
+			eq : compiler.byte_pointer = " = "
+			sk : block = { _ : _ = compiler.block_result(nothing) ; }
+			reloc_struct_b : block = {
+				// Emit struct typedef + tentative forward decl + `#define arr_name` in `fwd`, definition in `out`.
+				_ : void = emit_reloc_struct_type_and_init(fwd, out, scratch, sec, zero, sz, tag_name, u1_t)
+				_ : compiler.byte = compiler.emit_bytes(fwd, decl_head)
+				_ : compiler.byte = compiler.emit_bytes(fwd, al0)
+				_ : void = c_types.emit_u64_dec(fwd, sec_al)
+				_ : compiler.byte = compiler.emit_bytes(fwd, al1)
+				_ : void = emit_bytes_if(fwd, eff_const, c_kw)
+				_ : compiler.byte = compiler.emit_bytes(fwd, tag_name)
+				_ : compiler.byte = compiler.emit_bytes(fwd, sp)
+				_ : compiler.byte = compiler.emit_bytes(fwd, struct_name)
+				_ : compiler.byte = compiler.emit_bytes(fwd, semi)
+				d0 : compiler.byte_pointer = "#define "
+				d1_c : compiler.byte_pointer = " ((const uint8_t *)&"
+				d1_w : compiler.byte_pointer = " ((uint8_t *)&"
+				d2 : compiler.byte_pointer = ")\n"
+				_ : compiler.byte = compiler.emit_bytes(fwd, d0)
+				_ : compiler.byte = compiler.emit_bytes(fwd, arr_name)
+				_ : void = emit_bytes_either(fwd, eff_const, d1_c, d1_w)
+				_ : compiler.byte = compiler.emit_bytes(fwd, struct_name)
+				_ : compiler.byte = compiler.emit_bytes(fwd, d2)
+
+				_ : compiler.byte = compiler.emit_bytes(out, decl_head)
+				_ : compiler.byte = compiler.emit_bytes(out, al0)
+				_ : void = c_types.emit_u64_dec(out, sec_al)
+				_ : compiler.byte = compiler.emit_bytes(out, al1)
+				_ : void = emit_bytes_if(out, eff_const, c_kw)
+				_ : compiler.byte = compiler.emit_bytes(out, tag_name)
+				_ : compiler.byte = compiler.emit_bytes(out, sp)
+				_ : compiler.byte = compiler.emit_bytes(out, struct_name)
+				_ : compiler.byte = compiler.emit_bytes(out, eq)
+				_ : void = emit_reloc_struct_type_and_init(fwd, out, scratch, sec, zero, sz, tag_name, u0)
+				_ : compiler.byte = compiler.emit_bytes(out, semi)
 				_ : _ = compiler.block_result(nothing)
 			}
-			init_b : block = {
-				e0 : compiler.byte_pointer = "] = {\n\t"
-				cm : compiler.byte_pointer = ", "
-				nl : compiler.byte_pointer = ",\n\t"
-				e1 : compiler.byte_pointer = "\n};\n"
-				_ : compiler.byte = compiler.emit_bytes(out, e0)
-				i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
-				_ : compiler.pointer_sized = std.pointers.store(i_c, zero)
-				more : block = {
-					i : compiler.pointer_sized = std.pointers.load(i_c)
-					go : machine.u1 = std.integer.is_less(i, sz)
-					_ : _ = compiler.block_result(go)
-				}
-				step : block = {
-					i : compiler.pointer_sized = std.pointers.load(i_c)
-					gt : machine.u1 = std.integer.is_greater(i, zero)
-					sep_b : block = {
-						rem : compiler.pointer_sized = std.integer.remainder(i, %16)
-						is_nl : machine.u1 = std.integer.is_equal(rem, zero)
-						bn : block = {
-							_ : compiler.byte = compiler.emit_bytes(out, nl)
-							_ : _ = compiler.block_result(nothing)
-						}
-						bc : block = {
-							_ : compiler.byte = compiler.emit_bytes(out, cm)
-							_ : _ = compiler.block_result(nothing)
-						}
-						_ : void = std.if(is_nl, bn, bc)
-						_ : _ = compiler.block_result(nothing)
-					}
-					sk : block = { _ : _ = compiler.block_result(nothing) ; }
-					_ : void = std.if(gt, sep_b, sk)
-					b : compiler.byte = compiler.sections.byte_at(sec, i)
-					_ : void = c_types.emit_hex_byte(out, b)
-					_f1 : compiler.pointer_sized = std.integer.add(i, one)
-					_ : compiler.pointer_sized = std.pointers.store(i_c, _f1)
+			plain_arr_b : block = {
+				// Emit tentative forward decl in `fwd` so relocated initializers can reference this section.
+				lb : compiler.byte_pointer = "["
+				rb_s : compiler.byte_pointer = "];\n"
+				u8_t : compiler.byte_pointer = "uint8_t "
+				_ : compiler.byte = compiler.emit_bytes(fwd, decl_head)
+				_ : compiler.byte = compiler.emit_bytes(fwd, al0)
+				_ : void = c_types.emit_u64_dec(fwd, sec_al)
+				_ : compiler.byte = compiler.emit_bytes(fwd, al1)
+				_ : void = emit_bytes_either(fwd, eff_const, elem_type, u8_t)
+				_ : compiler.byte = compiler.emit_bytes(fwd, arr_name)
+				_ : compiler.byte = compiler.emit_bytes(fwd, lb)
+				_ : void = c_types.emit_u64_dec(fwd, sz)
+				_ : compiler.byte = compiler.emit_bytes(fwd, rb_s)
+
+				_ : compiler.byte = compiler.emit_bytes(out, decl_head)
+				_ : compiler.byte = compiler.emit_bytes(out, al0)
+				_ : void = c_types.emit_u64_dec(out, sec_al)
+				_ : compiler.byte = compiler.emit_bytes(out, al1)
+				_ : void = emit_bytes_either(out, eff_const, elem_type, u8_t)
+				_ : compiler.byte = compiler.emit_bytes(out, arr_name)
+				_ : compiler.byte = compiler.emit_bytes(out, lb)
+				_ : void = c_types.emit_u64_dec(out, sz)
+				z_b : block = {
+					e : compiler.byte_pointer = "];\n"
+					_ : compiler.byte = compiler.emit_bytes(out, e)
 					_ : _ = compiler.block_result(nothing)
 				}
-				_ : void = std.while(more, step)
-				_ : compiler.byte = compiler.emit_bytes(out, e1)
+				init_b : block = {
+					e0 : compiler.byte_pointer = "] = {\n\t"
+					cm : compiler.byte_pointer = ", "
+					nl : compiler.byte_pointer = ",\n\t"
+					e1 : compiler.byte_pointer = "\n};\n"
+					_ : compiler.byte = compiler.emit_bytes(out, e0)
+					i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+					_ : compiler.pointer_sized = std.pointers.store(i_c, zero)
+					more : block = {
+						i : compiler.pointer_sized = std.pointers.load(i_c)
+						go : machine.u1 = std.integer.is_less(i, sz)
+						_ : _ = compiler.block_result(go)
+					}
+					step : block = {
+						i : compiler.pointer_sized = std.pointers.load(i_c)
+						gt : machine.u1 = std.integer.is_greater(i, zero)
+						sep_b : block = {
+							rem : compiler.pointer_sized = std.integer.remainder(i, %16)
+							is_nl : machine.u1 = std.integer.is_equal(rem, zero)
+							bn : block = { _ : compiler.byte = compiler.emit_bytes(out, nl) ; _ : _ = compiler.block_result(nothing) ; }
+							bc : block = { _ : compiler.byte = compiler.emit_bytes(out, cm) ; _ : _ = compiler.block_result(nothing) ; }
+							_ : void = std.if(is_nl, bn, bc)
+							_ : _ = compiler.block_result(nothing)
+						}
+						_ : void = std.if(gt, sep_b, sk)
+						b : compiler.byte = compiler.sections.byte_at(sec, i)
+						_ : void = c_types.emit_hex_byte(out, b)
+						_f1 : compiler.pointer_sized = std.integer.add(i, one)
+						_ : compiler.pointer_sized = std.pointers.store(i_c, _f1)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.while(more, step)
+					_ : compiler.byte = compiler.emit_bytes(out, e1)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(is_zero, z_b, init_b)
 				_ : _ = compiler.block_result(nothing)
 			}
-			_ : void = std.if(is_zero, z_b, init_b)
+			_ : void = std.if(has_aligned_r, reloc_struct_b, plain_arr_b)
+			un_b : block = {
+				_ : void = emit_unaligned_reloc_stmts(ctor_body, scratch, sec, zero, sz, arr_name)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.if(has_unaligned_r, un_b, sk)
 			_ : _ = compiler.block_result(nothing)
 		}
 		skip_b : block = {
@@ -133,12 +735,14 @@ c_writer : namespace = {
 		_ : _ = compiler.return(nothing)
 	}
 
-	// Emits an exported static or thread-local global storage definition for C11 linkage (`I-Extern`, `MEM-Static`, `MEM-TLS`).
-	emit_exported_static : (out: compiler.section, hdr_sec: compiler.section, sym: compiler.entity) -> void = {
+	// Emits an exported static or thread-local global storage definition for C11 linkage (`I-Extern`, `MEM-Static`, `MEM-TLS`, `O-Reloc`).
+	emit_exported_static : (fwd: compiler.section, out: compiler.section, ctor_body: compiler.section, hdr_sec: compiler.section, scratch: compiler.section, sym: compiler.entity, sym_idx: compiler.pointer_sized) -> void = {
 		nothing : void = void()
 		zero : compiler.pointer_sized = 0
 		one : compiler.pointer_sized = 1
 		%16 : compiler.pointer_sized = 16
+		u0 : machine.u1 = 0
+		u1_t : machine.u1 = 1
 		word_ptr : type = compiler.pointer(compiler.pointer_sized)
 		sec : compiler.section = compiler.symbols.section(sym)
 		is_code : machine.u1 = compiler.handle_equal(sec, object.code)
@@ -149,6 +753,7 @@ c_writer : namespace = {
 			sz_y : block = { _ : _ = compiler.block_result(ssz_raw) ; }
 			sz_n : block = { _ : _ = compiler.block_result(one) ; }
 			ssz : compiler.pointer_sized = std.if(has_sz, sz_y, sz_n)
+			end_off : compiler.pointer_sized = std.integer.add(soff, ssz)
 			is_ro : machine.u1 = compiler.handle_equal(sec, object.read_only)
 			is_zr : machine.u1 = compiler.handle_equal(sec, object.zero)
 			is_td : machine.u1 = compiler.handle_equal(sec, object.thread_local_data)
@@ -156,6 +761,13 @@ c_writer : namespace = {
 			is_tls : machine.u1 = std.logical_or(is_td, is_tz)
 			is_zero : machine.u1 = std.logical_or(is_zr, is_tz)
 			nm : compiler.byte_pointer = compiler.symbols.name(sym)
+			rel_cnt : compiler.pointer_sized = compiler.relocations.count()
+			first_r : compiler.pointer_sized = find_next_aligned_reloc(sec, soff, end_off, soff)
+			has_aligned_r : machine.u1 = std.integer.is_less(first_r, rel_cnt)
+			has_unaligned_r : machine.u1 = has_unaligned_relocs(sec, soff, end_off)
+			not_unaligned : machine.u1 = std.logical_not(has_unaligned_r)
+			eff_ro : machine.u1 = std.logical_and(is_ro, not_unaligned)
+
 			// Emit header declaration.
 			h_ex : compiler.byte_pointer = "extern "
 			h_tl : compiler.byte_pointer = "_Thread_local "
@@ -163,91 +775,275 @@ c_writer : namespace = {
 			h_u8 : compiler.byte_pointer = "uint8_t "
 			lb : compiler.byte_pointer = "["
 			rb_semi : compiler.byte_pointer = "];\n"
-			_ : compiler.byte = compiler.emit_bytes(hdr_sec, h_ex)
-			emit_htl : block = {
-				_ : compiler.byte = compiler.emit_bytes(hdr_sec, h_tl)
-				_ : _ = compiler.block_result(nothing)
-			}
-			emit_hco : block = {
-				_ : compiler.byte = compiler.emit_bytes(hdr_sec, h_co)
-				_ : _ = compiler.block_result(nothing)
-			}
 			sk : block = { _ : _ = compiler.block_result(nothing) ; }
-			_ : void = std.if(is_tls, emit_htl, sk)
-			_ : void = std.if(is_ro, emit_hco, sk)
+			_ : compiler.byte = compiler.emit_bytes(hdr_sec, h_ex)
+			_ : void = emit_bytes_if(hdr_sec, is_tls, h_tl)
+			_ : void = emit_bytes_if(hdr_sec, eff_ro, h_co)
 			_ : compiler.byte = compiler.emit_bytes(hdr_sec, h_u8)
 			_ : compiler.byte = compiler.emit_bytes(hdr_sec, nm)
 			_ : compiler.byte = compiler.emit_bytes(hdr_sec, lb)
 			_ : void = c_types.emit_u64_dec(hdr_sec, ssz)
 			_ : compiler.byte = compiler.emit_bytes(hdr_sec, rb_semi)
 
-			// Emit definition with linker attributes and alignment.
-			_ : void = emit_linker_attrs(out, sym)
-			emit_tl : block = {
-				_ : compiler.byte = compiler.emit_bytes(out, h_tl)
-				_ : _ = compiler.block_result(nothing)
-			}
-			emit_co : block = {
-				_ : compiler.byte = compiler.emit_bytes(out, h_co)
-				_ : _ = compiler.block_result(nothing)
-			}
-			_ : void = std.if(is_tls, emit_tl, sk)
 			sec_al : compiler.pointer_sized = compiler.sections.content_alignment(sec)
 			gt16 : machine.u1 = std.integer.is_greater(sec_al, %16)
-			al_y : block = { _ : _ = compiler.block_result(sec_al) ; }
-			al_n : block = { _ : _ = compiler.block_result(%16) ; }
-			eff_al : compiler.pointer_sized = std.if(gt16, al_y, al_n)
+			eff_al : compiler.pointer_sized = c_types.pick_word(gt16, sec_al, %16)
 			al_p : compiler.byte_pointer = "_Alignas("
 			al_s : compiler.byte_pointer = ") "
-			_ : compiler.byte = compiler.emit_bytes(out, al_p)
-			_ : void = c_types.emit_u64_dec(out, eff_al)
-			_ : compiler.byte = compiler.emit_bytes(out, al_s)
-			_ : void = std.if(is_ro, emit_co, sk)
-			_ : compiler.byte = compiler.emit_bytes(out, h_u8)
-			_ : compiler.byte = compiler.emit_bytes(out, nm)
-			_ : compiler.byte = compiler.emit_bytes(out, lb)
-			_ : void = c_types.emit_u64_dec(out, ssz)
-			z_b : block = {
-				e0 : compiler.byte_pointer = "] = {0};\n"
-				_ : compiler.byte = compiler.emit_bytes(out, e0)
+			sp : compiler.byte_pointer = " "
+			semi : compiler.byte_pointer = ";\n"
+			eq : compiler.byte_pointer = " = "
+
+			exp_reloc_b : block = {
+				t_pfx : compiler.byte_pointer = "doir_exp_"
+				t_sfx : compiler.byte_pointer = "_t"
+				h0 : compiler.byte_pointer = "typedef struct doir_exp_"
+				h1 : compiler.byte_pointer = "_t {\n"
+				_ : compiler.byte = compiler.emit_bytes(fwd, h0)
+				_ : void = c_types.emit_u64_dec(fwd, sym_idx)
+				_ : compiler.byte = compiler.emit_bytes(fwd, h1)
+				_ : void = emit_exp_reloc_fields_and_init(fwd, out, scratch, sec, soff, ssz, sym_idx, u1_t)
+				e0 : compiler.byte_pointer = "} doir_exp_"
+				e1 : compiler.byte_pointer = "_t;\n"
+				_ : compiler.byte = compiler.emit_bytes(fwd, e0)
+				_ : void = c_types.emit_u64_dec(fwd, sym_idx)
+				_ : compiler.byte = compiler.emit_bytes(fwd, e1)
+				_ : void = emit_linker_attrs(fwd, sym)
+				_ : compiler.byte = compiler.emit_bytes(fwd, h_ex)
+				_ : void = emit_bytes_if(fwd, is_tls, h_tl)
+				_ : void = emit_bytes_if(fwd, eff_ro, h_co)
+				_ : compiler.byte = compiler.emit_bytes(fwd, t_pfx)
+				_ : void = c_types.emit_u64_dec(fwd, sym_idx)
+				_ : compiler.byte = compiler.emit_bytes(fwd, t_sfx)
+				_ : compiler.byte = compiler.emit_bytes(fwd, sp)
+				_ : compiler.byte = compiler.emit_bytes(fwd, nm)
+				_ : compiler.byte = compiler.emit_bytes(fwd, semi)
+
+				// Emit actual definition in `out`.
+				_ : void = emit_linker_attrs(out, sym)
+				_ : void = emit_bytes_if(out, is_tls, h_tl)
+				_ : compiler.byte = compiler.emit_bytes(out, al_p)
+				_ : void = c_types.emit_u64_dec(out, eff_al)
+				_ : compiler.byte = compiler.emit_bytes(out, al_s)
+				_ : void = emit_bytes_if(out, eff_ro, h_co)
+				_ : compiler.byte = compiler.emit_bytes(out, t_pfx)
+				_ : void = c_types.emit_u64_dec(out, sym_idx)
+				_ : compiler.byte = compiler.emit_bytes(out, t_sfx)
+				_ : compiler.byte = compiler.emit_bytes(out, sp)
+				_ : compiler.byte = compiler.emit_bytes(out, nm)
+				_ : compiler.byte = compiler.emit_bytes(out, eq)
+				_ : void = emit_exp_reloc_fields_and_init(fwd, out, scratch, sec, soff, ssz, sym_idx, u0)
+				_ : compiler.byte = compiler.emit_bytes(out, semi)
 				_ : _ = compiler.block_result(nothing)
 			}
-			init_b : block = {
-				e0 : compiler.byte_pointer = "] = {"
-				e1 : compiler.byte_pointer = "};\n"
-				cm : compiler.byte_pointer = ", "
-				_ : compiler.byte = compiler.emit_bytes(out, e0)
+			exp_plain_b : block = {
+				// Emit `extern` forward decl in `fwd`.
+				_ : void = emit_linker_attrs(fwd, sym)
+				_ : compiler.byte = compiler.emit_bytes(fwd, h_ex)
+				_ : void = emit_bytes_if(fwd, is_tls, h_tl)
+				_ : void = emit_bytes_if(fwd, eff_ro, h_co)
+				_ : compiler.byte = compiler.emit_bytes(fwd, h_u8)
+				_ : compiler.byte = compiler.emit_bytes(fwd, nm)
+				_ : compiler.byte = compiler.emit_bytes(fwd, lb)
+				_ : void = c_types.emit_u64_dec(fwd, ssz)
+				_ : compiler.byte = compiler.emit_bytes(fwd, rb_semi)
+
+				// Emit definition with linker attributes and alignment.
+				_ : void = emit_linker_attrs(out, sym)
+				_ : void = emit_bytes_if(out, is_tls, h_tl)
+				_ : compiler.byte = compiler.emit_bytes(out, al_p)
+				_ : void = c_types.emit_u64_dec(out, eff_al)
+				_ : compiler.byte = compiler.emit_bytes(out, al_s)
+				_ : void = emit_bytes_if(out, eff_ro, h_co)
+				_ : compiler.byte = compiler.emit_bytes(out, h_u8)
+				_ : compiler.byte = compiler.emit_bytes(out, nm)
+				_ : compiler.byte = compiler.emit_bytes(out, lb)
+				_ : void = c_types.emit_u64_dec(out, ssz)
+				z_b : block = {
+					e0 : compiler.byte_pointer = "] = {0};\n"
+					_ : compiler.byte = compiler.emit_bytes(out, e0)
+					_ : _ = compiler.block_result(nothing)
+				}
+				init_b : block = {
+					e0 : compiler.byte_pointer = "] = {"
+					e1 : compiler.byte_pointer = "};\n"
+					cm : compiler.byte_pointer = ", "
+					_ : compiler.byte = compiler.emit_bytes(out, e0)
+					i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+					_ : compiler.pointer_sized = std.pointers.store(i_c, zero)
+					more : block = {
+						i : compiler.pointer_sized = std.pointers.load(i_c)
+						go : machine.u1 = std.integer.is_less(i, ssz)
+						_ : _ = compiler.block_result(go)
+					}
+					step : block = {
+						i : compiler.pointer_sized = std.pointers.load(i_c)
+						gt : machine.u1 = std.integer.is_greater(i, zero)
+						sep_b : block = { _ : compiler.byte = compiler.emit_bytes(out, cm) ; _ : _ = compiler.block_result(nothing) ; }
+						_ : void = std.if(gt, sep_b, sk)
+						pos : compiler.pointer_sized = std.integer.add(soff, i)
+						b : compiler.byte = compiler.sections.byte_at(sec, pos)
+						_ : void = c_types.emit_hex_byte(out, b)
+						ni : compiler.pointer_sized = std.integer.add(i, one)
+						_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.while(more, step)
+					_ : compiler.byte = compiler.emit_bytes(out, e1)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(is_zero, z_b, init_b)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.if(has_aligned_r, exp_reloc_b, exp_plain_b)
+			// Emit `memcpy` statements for any unaligned relocations in this exported static using `&<nm>`.
+			emit_exp_un : block = {
+				// Emit `emit_unaligned_reloc_stmts` directly referencing `&nm`.
 				i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
 				_ : compiler.pointer_sized = std.pointers.store(i_c, zero)
 				more : block = {
 					i : compiler.pointer_sized = std.pointers.load(i_c)
-					go : machine.u1 = std.integer.is_less(i, ssz)
+					go : machine.u1 = std.integer.is_less(i, rel_cnt)
 					_ : _ = compiler.block_result(go)
 				}
 				step : block = {
 					i : compiler.pointer_sized = std.pointers.load(i_c)
-					gt : machine.u1 = std.integer.is_greater(i, zero)
-					sep_b : block = {
-						_ : compiler.byte = compiler.emit_bytes(out, cm)
+					hit : machine.u1 = reloc_in_range(i, sec, soff, end_off, soff, u0)
+					hit_b : block = {
+						roff : compiler.pointer_sized = compiler.relocations.offset(i)
+						loc : compiler.pointer_sized = std.integer.subtract(roff, soff)
+						rtgt : compiler.entity = compiler.relocations.target(i)
+						is_fn : machine.u1 = reloc_target_is_fn(rtgt)
+						fn_s : block = { s : compiler.byte_pointer = "\t{ void (*_rp)(void) = " ; _ : compiler.byte = compiler.emit_bytes(ctor_body, s) ; _ : _ = compiler.block_result(nothing) ; }
+						dat_s : block = { s : compiler.byte_pointer = "\t{ const void *_rp = " ; _ : compiler.byte = compiler.emit_bytes(ctor_body, s) ; _ : _ = compiler.block_result(nothing) ; }
+						_ : void = std.if(is_fn, fn_s, dat_s)
+						_ : void = emit_c_reloc_expr(ctor_body, scratch, i)
+						m0 : compiler.byte_pointer = "; memcpy((uint8_t *)(&"
+						m1 : compiler.byte_pointer = ") + "
+						m2 : compiler.byte_pointer = ", &_rp, sizeof(_rp)); }\n"
+						_ : compiler.byte = compiler.emit_bytes(ctor_body, m0)
+						_ : compiler.byte = compiler.emit_bytes(ctor_body, nm)
+						_ : compiler.byte = compiler.emit_bytes(ctor_body, m1)
+						_ : void = c_types.emit_u64_dec(ctor_body, loc)
+						_ : compiler.byte = compiler.emit_bytes(ctor_body, m2)
 						_ : _ = compiler.block_result(nothing)
 					}
-					_ : void = std.if(gt, sep_b, sk)
-					pos : compiler.pointer_sized = std.integer.add(soff, i)
-					b : compiler.byte = compiler.sections.byte_at(sec, pos)
-					_ : void = c_types.emit_hex_byte(out, b)
+					_ : void = std.if(hit, hit_b, sk)
 					ni : compiler.pointer_sized = std.integer.add(i, one)
 					_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
 					_ : _ = compiler.block_result(nothing)
 				}
 				_ : void = std.while(more, step)
-				_ : compiler.byte = compiler.emit_bytes(out, e1)
 				_ : _ = compiler.block_result(nothing)
 			}
-			_ : void = std.if(is_zero, z_b, init_b)
+			_ : void = std.if(has_unaligned_r, emit_exp_un, sk)
 			_ : _ = compiler.block_result(nothing)
 		}
 		skip_c : block = { _ : _ = compiler.block_result(nothing) ; }
 		_ : void = std.if(is_code, skip_c, emit_b)
+		_ : _ = compiler.return(nothing)
+	}
+
+	// Emits only the struct field declarations (into `fwd`) or initializer `{ ... }` (into `out`) for an exported relocated static.
+	emit_exp_reloc_fields_and_init : (fwd: compiler.section, out: compiler.section, scratch: compiler.section, sec: compiler.section, base_off: compiler.pointer_sized, sz: compiler.pointer_sized, sym_idx: compiler.pointer_sized, fields_only: machine.u1) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		four : compiler.pointer_sized = 4
+		eight : compiler.pointer_sized = 8
+		word_ptr : type = compiler.pointer(compiler.pointer_sized)
+		rel_cnt : compiler.pointer_sized = compiler.relocations.count()
+		end_off : compiler.pointer_sized = std.integer.add(base_off, sz)
+		sk : block = { _ : _ = compiler.block_result(nothing) ; }
+		fld_b : block = {
+			cur_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			fld_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(cur_c, base_off)
+			_ : compiler.pointer_sized = std.pointers.store(fld_c, zero)
+			more : block = {
+				c : compiler.pointer_sized = std.pointers.load(cur_c)
+				go : machine.u1 = std.integer.is_less(c, end_off)
+				_ : _ = compiler.block_result(go)
+			}
+			step : block = {
+				c : compiler.pointer_sized = std.pointers.load(cur_c)
+				ri : compiler.pointer_sized = find_next_aligned_reloc(sec, base_off, end_off, c)
+				has_r : machine.u1 = std.integer.is_less(ri, rel_cnt)
+				r_b : block = {
+					roff : compiler.pointer_sized = compiler.relocations.offset(ri)
+					rkind : compiler.pointer_sized = compiler.relocations.kind(ri)
+					is_a32 : machine.u1 = std.integer.is_equal(rkind, compiler.relocations.absolute_32)
+					w : compiler.pointer_sized = c_types.pick_word(is_a32, four, eight)
+					gap : compiler.pointer_sized = std.integer.subtract(roff, c)
+					has_gap : machine.u1 = std.integer.is_greater(gap, zero)
+					gap_b : block = {
+						fk : compiler.pointer_sized = std.pointers.load(fld_c)
+						p0 : compiler.byte_pointer = "\tuint8_t b_"
+						p1 : compiler.byte_pointer = "["
+						p2 : compiler.byte_pointer = "];\n"
+						_ : compiler.byte = compiler.emit_bytes(fwd, p0)
+						_ : void = c_types.emit_u64_dec(fwd, fk)
+						_ : compiler.byte = compiler.emit_bytes(fwd, p1)
+						_ : void = c_types.emit_u64_dec(fwd, gap)
+						_ : compiler.byte = compiler.emit_bytes(fwd, p2)
+						nf : compiler.pointer_sized = std.integer.add(fk, one)
+						_ : compiler.pointer_sized = std.pointers.store(fld_c, nf)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.if(has_gap, gap_b, sk)
+					fk2 : compiler.pointer_sized = std.pointers.load(fld_c)
+					rtgt : compiler.entity = compiler.relocations.target(ri)
+					is_fn : machine.u1 = reloc_target_is_fn(rtgt)
+					fn_f : block = {
+						p0 : compiler.byte_pointer = "\tvoid (*r_"
+						p1 : compiler.byte_pointer = ")(void);\n"
+						_ : compiler.byte = compiler.emit_bytes(fwd, p0)
+						_ : void = c_types.emit_u64_dec(fwd, fk2)
+						_ : compiler.byte = compiler.emit_bytes(fwd, p1)
+						_ : _ = compiler.block_result(nothing)
+					}
+					dat_f : block = {
+						p0 : compiler.byte_pointer = "\tconst void *r_"
+						p1 : compiler.byte_pointer = ";\n"
+						_ : compiler.byte = compiler.emit_bytes(fwd, p0)
+						_ : void = c_types.emit_u64_dec(fwd, fk2)
+						_ : compiler.byte = compiler.emit_bytes(fwd, p1)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.if(is_fn, fn_f, dat_f)
+					nf2 : compiler.pointer_sized = std.integer.add(fk2, one)
+					_ : compiler.pointer_sized = std.pointers.store(fld_c, nf2)
+					nc : compiler.pointer_sized = std.integer.add(roff, w)
+					_ : compiler.pointer_sized = std.pointers.store(cur_c, nc)
+					_ : _ = compiler.block_result(nothing)
+				}
+				tail_b : block = {
+					rem : compiler.pointer_sized = std.integer.subtract(end_off, c)
+					fk : compiler.pointer_sized = std.pointers.load(fld_c)
+					p0 : compiler.byte_pointer = "\tuint8_t b_"
+					p1 : compiler.byte_pointer = "["
+					p2 : compiler.byte_pointer = "];\n"
+					_ : compiler.byte = compiler.emit_bytes(fwd, p0)
+					_ : void = c_types.emit_u64_dec(fwd, fk)
+					_ : compiler.byte = compiler.emit_bytes(fwd, p1)
+					_ : void = c_types.emit_u64_dec(fwd, rem)
+					_ : compiler.byte = compiler.emit_bytes(fwd, p2)
+					_ : compiler.pointer_sized = std.pointers.store(cur_c, end_off)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(has_r, r_b, tail_b)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.while(more, step)
+			_ : _ = compiler.block_result(nothing)
+		}
+		init_b : block = {
+			u0 : machine.u1 = 0
+			dummy : compiler.byte_pointer = ""
+			_ : void = emit_reloc_struct_type_and_init(fwd, out, scratch, sec, base_off, sz, dummy, u0)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.if(fields_only, fld_b, init_b)
 		_ : _ = compiler.return(nothing)
 	}
 
@@ -1748,6 +2544,8 @@ c_writer : namespace = {
 		n_tstr : compiler.byte_pointer = "c_tstr"
 		n_toff : compiler.byte_pointer = "c_toff"
 		n_sta : compiler.byte_pointer = "c_sta"
+		n_sfwd : compiler.byte_pointer = "c_sfwd"
+		n_ctor : compiler.byte_pointer = "c_ctor"
 		n_imp : compiler.byte_pointer = "c_imp"
 		n_pro : compiler.byte_pointer = "c_pro"
 		n_bod : compiler.byte_pointer = "c_bod"
@@ -1762,6 +2560,8 @@ c_writer : namespace = {
 		type_strs : compiler.section = compiler.sections.make(n_tstr, zero, one)
 		type_offs : compiler.section = compiler.sections.make(n_toff, zero, one)
 		stat_sec : compiler.section = compiler.sections.make(n_sta, zero, one)
+		stat_fwd_sec : compiler.section = compiler.sections.make(n_sfwd, zero, one)
+		ctor_body_sec : compiler.section = compiler.sections.make(n_ctor, zero, one)
 		imp_sec : compiler.section = compiler.sections.make(n_imp, zero, one)
 		pro_sec : compiler.section = compiler.sections.make(n_pro, zero, one)
 		bod_sec : compiler.section = compiler.sections.make(n_bod, zero, one)
@@ -1774,7 +2574,7 @@ c_writer : namespace = {
 		_ : void = c_runtime.emit_preamble(pre_sec)
 		_ : void = c_runtime.emit_runtime_impl(run_sec)
 
-		// 2. Emit static and thread-local storage arrays.
+		// 2. Emit static and thread-local storage arrays or relocated structs.
 		u0 : machine.u1 = 0
 		u1_t : machine.u1 = 1
 		h_st : compiler.byte_pointer = "static DOIR_UNUSED "
@@ -1786,11 +2586,21 @@ c_writer : namespace = {
 		n_zr : compiler.byte_pointer = "doir_sec_zero"
 		n_td : compiler.byte_pointer = "doir_tls_data"
 		n_tz : compiler.byte_pointer = "doir_tls_zero"
-		_ : void = emit_static_section(stat_sec, object.read_only, h_st, t_ro, n_ro, u0)
-		_ : void = emit_static_section(stat_sec, object.data, h_st, t_rw, n_rw, u0)
-		_ : void = emit_static_section(stat_sec, object.zero, h_st, t_rw, n_zr, u1_t)
-		_ : void = emit_static_section(stat_sec, object.thread_local_data, h_tl, t_rw, n_td, u0)
-		_ : void = emit_static_section(stat_sec, object.thread_local_zero, h_tl, t_rw, n_tz, u1_t)
+		tg_ro : compiler.byte_pointer = "doir_sec_ro_t"
+		tg_rw : compiler.byte_pointer = "doir_sec_data_t"
+		tg_zr : compiler.byte_pointer = "doir_sec_zero_t"
+		tg_td : compiler.byte_pointer = "doir_tls_data_t"
+		tg_tz : compiler.byte_pointer = "doir_tls_zero_t"
+		st_ro : compiler.byte_pointer = "doir_sec_ro_s"
+		st_rw : compiler.byte_pointer = "doir_sec_data_s"
+		st_zr : compiler.byte_pointer = "doir_sec_zero_s"
+		st_td : compiler.byte_pointer = "doir_tls_data_s"
+		st_tz : compiler.byte_pointer = "doir_tls_zero_s"
+		_ : void = emit_static_section(stat_fwd_sec, stat_sec, ctor_body_sec, scratch, object.read_only, h_st, t_ro, n_ro, tg_ro, st_ro, u0, u1_t)
+		_ : void = emit_static_section(stat_fwd_sec, stat_sec, ctor_body_sec, scratch, object.data, h_st, t_rw, n_rw, tg_rw, st_rw, u0, u0)
+		_ : void = emit_static_section(stat_fwd_sec, stat_sec, ctor_body_sec, scratch, object.zero, h_st, t_rw, n_zr, tg_zr, st_zr, u1_t, u0)
+		_ : void = emit_static_section(stat_fwd_sec, stat_sec, ctor_body_sec, scratch, object.thread_local_data, h_tl, t_rw, n_td, tg_td, st_td, u0, u0)
+		_ : void = emit_static_section(stat_fwd_sec, stat_sec, ctor_body_sec, scratch, object.thread_local_zero, h_tl, t_rw, n_tz, tg_tz, st_tz, u1_t, u0)
 
 		// 3. Emit imports, forward prototypes, and function definitions.
 		sym_cnt : compiler.pointer_sized = compiler.symbols.count()
@@ -1846,7 +2656,7 @@ c_writer : namespace = {
 					is_exp_d : machine.u1 = std.integer.is_not_equal(_f55_d, zero)
 					exp_stat_b : block = {
 						_ : compiler.pointer_sized = std.pointers.store(has_exp_c, one)
-						_ : void = emit_exported_static(stat_sec, hdr_sec, sym)
+						_ : void = emit_exported_static(stat_fwd_sec, stat_sec, ctor_body_sec, hdr_sec, scratch, sym, k)
 						_ : _ = compiler.block_result(nothing)
 					}
 					sk_d : block = { _ : _ = compiler.block_result(nothing) ; }
@@ -1903,17 +2713,30 @@ c_writer : namespace = {
 		sk_e : block = { _ : _ = compiler.block_result(nothing) ; }
 		_ : void = std.if(is_exec, exec_b, sk_e)
 
-		// 5. Assemble final `.c` artifact in section order so all typedefs precede statics, imports, and bodies.
+		// 5. Assemble final `.c` artifact: typedefs, imports, prototypes, static forward decls, static initializers, optional unaligned-reloc ctor, and bodies.
 		nl : compiler.byte_pointer = "\n"
 		_ : compiler.section = compiler.sections.copy(out_sec, pre_sec)
 		_ : compiler.section = compiler.sections.copy(out_sec, types_sec)
-		_ : compiler.byte = compiler.emit_bytes(out_sec, nl)
-		_ : compiler.section = compiler.sections.copy(out_sec, stat_sec)
 		_ : compiler.byte = compiler.emit_bytes(out_sec, nl)
 		_ : compiler.section = compiler.sections.copy(out_sec, imp_sec)
 		_ : compiler.byte = compiler.emit_bytes(out_sec, nl)
 		_ : compiler.section = compiler.sections.copy(out_sec, pro_sec)
 		_ : compiler.byte = compiler.emit_bytes(out_sec, nl)
+		_ : compiler.section = compiler.sections.copy(out_sec, stat_fwd_sec)
+		_ : compiler.byte = compiler.emit_bytes(out_sec, nl)
+		_ : compiler.section = compiler.sections.copy(out_sec, stat_sec)
+		_ : compiler.byte = compiler.emit_bytes(out_sec, nl)
+		ctor_sz : compiler.pointer_sized = compiler.sections.size(ctor_body_sec)
+		has_ctor_rel : machine.u1 = std.integer.is_greater(ctor_sz, zero)
+		emit_ctor_rel : block = {
+			c0 : compiler.byte_pointer = "static DOIR_CTOR void doir_init_unaligned_relocs(void) {\n"
+			c1 : compiler.byte_pointer = "}\n\n"
+			_ : compiler.byte = compiler.emit_bytes(out_sec, c0)
+			_ : compiler.section = compiler.sections.copy(out_sec, ctor_body_sec)
+			_ : compiler.byte = compiler.emit_bytes(out_sec, c1)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.if(has_ctor_rel, emit_ctor_rel, sk_e)
 		_ : compiler.section = compiler.sections.copy(out_sec, bod_sec)
 		_ : compiler.section = compiler.sections.copy(out_sec, run_sec)
 		_ : compiler.section = compiler.sections.copy(out_sec, main_sec)

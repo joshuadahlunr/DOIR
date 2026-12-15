@@ -729,8 +729,11 @@ private bool enqueueTier1References(ref WriterState state, ecrs.registry.EntityI
 		if (!enqueueTier1(state, personality.personalityFunction)) return false;
 	if (const imp = ecrs.context.findComponent!(doir.core.components.types.ImportedFrom)(*store, entity))
 		if (!enqueueTier1(state, imp.library)) return false;
-	if (const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*store, entity))
+	if (const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*store, entity)) {
 		if (!enqueueTier1(state, slot.type)) return false;
+		foreach (ref reloc; fp.dynarray.slice(slot.relocations))
+			if (!enqueueTier1(state, reloc.target)) return false;
+	}
 	return enqueueTier1SemanticReferences(state, entity);
 }
 

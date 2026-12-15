@@ -20,9 +20,11 @@ static import doir.core.emit;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
+static import doir.core.host_memory;
 static import doir.core.host_names;
 static import doir.core.jit;
 static import doir.core.jit_loader;
+static import doir.core.limits;
 static import doir.core.lowering;
 static import doir.core.modules;
 static import doir.core.parse;
@@ -1555,6 +1557,101 @@ private ulong registerNativeOsCall(void* rawRuntime, ecrs.registry.EntityId stat
 	return index;
 }
 
+// bounded: `doir.core.limits.maxNesting`, checked at entry
+private bool resolveNativeStaticTarget(NativeJitRuntime* runtime, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId targetEntity, ulong byteOffset, ref ulong address, size_t depth = 0) @trusted {
+	if (depth >= doir.core.limits.maxNesting || targetEntity == ecrs.registry.invalidEntity) return false;
+	const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*evaluation.store, targetEntity);
+	if (slot is null) {
+		if (doir.core.evaluation.hasBody(*evaluation.store, targetEntity)) {
+			immutable fnSlot = doir.core.jit.resolveFunctionSlot(runtime.host, targetEntity);
+			if (fnSlot == fp.pointer.notFound || fnSlot >= maxNativeSlots) return false;
+			address = cast(ulong) cast(size_t) slotStubAddress(runtime.slab, fnSlot);
+			if (runtime.comptime.comptimeMemory !is null)
+				cast(void) doir.core.std.memory.registerFunctionAddress(*runtime.comptime.comptimeMemory, targetEntity, address);
+			return true;
+		}
+		if (runtime.comptime.comptimeMemory !is null) {
+			immutable locality = doir.core.host_memory.isThreadLocalEntity(evaluation, targetEntity)
+				? doir.core.std.memory.StaticLocality.threadLocal : doir.core.std.memory.StaticLocality.global;
+			immutable anchor = doir.core.std.memory.registerSymbolicTarget(*runtime.comptime.comptimeMemory, targetEntity, locality);
+			if (anchor == 0) return false;
+			address = cast(ulong) (cast(long) anchor + cast(long) byteOffset);
+			return true;
+		}
+		return false;
+	}
+	if (runtime.comptime.comptimeMemory !is null)
+		return resolveNativeComptimeStaticSlot(runtime, evaluation, targetEntity, slot, byteOffset, address, depth);
+	return resolveNativeRuntimeStaticSlot(runtime, evaluation, targetEntity, slot, byteOffset, address, depth);
+}
+
+private bool resolveNativeComptimeStaticSlot(NativeJitRuntime* runtime, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId targetEntity, const(doir.core.components.types.StaticSlot)* slot, ulong byteOffset, ref ulong address, size_t depth) @trusted {
+	auto mem = runtime.comptime.comptimeMemory;
+	immutable alreadyRegistered = doir.core.std.memory.findStaticBytes(*mem, targetEntity).length != 0;
+	immutable access = slot.role == doir.core.components.types.StaticRole.readOnly
+		? doir.core.std.memory.AccessMode.readOnly : doir.core.std.memory.AccessMode.readWrite;
+	immutable locality = slot.role == doir.core.components.types.StaticRole.threadLocal
+		? doir.core.std.memory.StaticLocality.threadLocal : doir.core.std.memory.StaticLocality.global;
+	ubyte* base = doir.core.std.memory.registerStatic(*mem, targetEntity, fp.dynarray.slice(slot.bytes), cast(size_t) slot.sizeBytes, cast(size_t) slot.alignBytes, access, locality);
+	if (base is null) return false;
+	foreach (ref reloc; fp.dynarray.slice(slot.relocations)) {
+		immutable isFn = reloc.target != ecrs.registry.invalidEntity && doir.core.evaluation.hasBody(*evaluation.store, reloc.target);
+		if (alreadyRegistered && !isFn) continue;
+		ulong targetBase;
+		targetBase = 0;
+		if (!resolveNativeStaticTarget(runtime, evaluation, reloc.target, 0, targetBase, depth + 1)) return false;
+		immutable entry = doir.core.std.memory.ComptimeRelocation(reloc.offset, reloc.target, reloc.addend, reloc.widthBytes);
+		if (!doir.core.std.memory.seedStaticRelocation(*mem, targetEntity, entry, targetBase)) return false;
+	}
+	address = cast(ulong) cast(size_t) (base + cast(ptrdiff_t) byteOffset);
+	return true;
+}
+
+private bool patchNativeRuntimeReloc(NativeJitRuntime* runtime, ref doir.core.evaluation.Evaluation evaluation, ubyte* backing, size_t allocBytes, ulong offset, ecrs.registry.EntityId target, long addend, ulong widthBytes, size_t depth) @trusted {
+	if (offset > allocBytes || allocBytes - offset < widthBytes) return true;
+	ulong targetBase;
+	targetBase = 0;
+	if (!resolveNativeStaticTarget(runtime, evaluation, target, 0, targetBase, depth + 1)) return false;
+	immutable patched = cast(ulong) (cast(long) targetBase + addend);
+	foreach (i; 0 .. cast(size_t) widthBytes)
+		backing[cast(size_t) offset + i] = cast(ubyte) ((patched >> (i * 8)) & 0xFF);
+	return true;
+}
+
+private bool resolveNativeRuntimeStaticSlot(NativeJitRuntime* runtime, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId targetEntity, const(doir.core.components.types.StaticSlot)* slot, ulong byteOffset, ref ulong address, size_t depth) @trusted {
+	foreach (ref existing; fp.dynarray.slice(runtime.staticBackings))
+		if (existing.entity == targetEntity && existing.data !is null) {
+			address = cast(ulong) cast(size_t) (existing.data + cast(ptrdiff_t) byteOffset);
+			return true;
+		}
+	immutable allocBytes = slot.sizeBytes == 0 ? 1 : cast(size_t) slot.sizeBytes;
+	immutable allocAlign = slot.alignBytes == 0 ? 1 : cast(size_t) slot.alignBytes;
+	auto backing = doir.core.std.memory.runtimeAllocate(allocBytes, allocAlign);
+	if (backing is null) return false;
+	foreach (i; 0 .. allocBytes) backing[i] = 0;
+	const comptimeBytes = slot.role != doir.core.components.types.StaticRole.readOnly
+		? doir.core.std.memory.findStaticBytes(evaluation.comptimeMemory, targetEntity) : null;
+	const slotBytes = fp.dynarray.slice(slot.bytes);
+	const initBytes = slotBytes.length != 0 ? slotBytes : comptimeBytes;
+	immutable copyLen = initBytes.length < allocBytes ? initBytes.length : allocBytes;
+	foreach (i; 0 .. copyLen) backing[i] = initBytes[i];
+	if (!fp.dynarray.pushBack(runtime.staticBackings, NativeStaticBacking(targetEntity, backing, allocBytes))) {
+		doir.core.std.memory.runtimeFree(backing);
+		return false;
+	}
+	if (slot.role != doir.core.components.types.StaticRole.readOnly && comptimeBytes.length != 0) {
+		foreach (ref reloc; doir.core.std.memory.findStaticRelocations(evaluation.comptimeMemory, targetEntity))
+			if (!patchNativeRuntimeReloc(runtime, evaluation, backing, allocBytes, reloc.offset, reloc.target, reloc.addend, reloc.widthBytes, depth))
+				return false;
+	} else {
+		foreach (ref reloc; fp.dynarray.slice(slot.relocations))
+			if (!patchNativeRuntimeReloc(runtime, evaluation, backing, allocBytes, reloc.offset, reloc.target, reloc.addend, reloc.widthBytes, depth))
+				return false;
+	}
+	address = cast(ulong) cast(size_t) (backing + cast(ptrdiff_t) byteOffset);
+	return true;
+}
+
 private bool registerNativeComptimeConstant(void* rawRuntime, ref const doir.core.components.semantics.Comptime constant, ref doir.core.evaluation.Evaluation evaluation, ref ulong address) @trusted {
 	auto runtime = cast(NativeJitRuntime*) rawRuntime;
 	if (runtime is null) return false;
@@ -1577,41 +1674,7 @@ private bool registerNativeComptimeConstant(void* rawRuntime, ref const doir.cor
 		return true;
 	}
 	if (constant.kind != doir.core.components.semantics.ComptimeKind.staticPointer) return false;
-	const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*evaluation.store, constant.entity);
-	if (slot is null) {
-		if (constant.entity == ecrs.registry.invalidEntity || !doir.core.evaluation.hasBody(*evaluation.store, constant.entity))
-			return false;
-		immutable fnSlot = doir.core.jit.resolveFunctionSlot(runtime.host, constant.entity);
-		if (fnSlot == fp.pointer.notFound || fnSlot >= maxNativeSlots) return false;
-		address = cast(ulong) cast(size_t) slotStubAddress(runtime.slab, fnSlot);
-		return true;
-	}
-	if (runtime.comptime.comptimeMemory !is null) {
-		immutable access = slot.role == doir.core.components.types.StaticRole.readOnly ? doir.core.std.memory.AccessMode.readOnly : doir.core.std.memory.AccessMode.readWrite;
-		ubyte* base = doir.core.std.memory.registerStatic(*runtime.comptime.comptimeMemory, constant.entity, fp.dynarray.slice(slot.bytes), cast(size_t) slot.sizeBytes, cast(size_t) slot.alignBytes, access);
-		if (base is null) return false;
-		address = cast(ulong) cast(size_t) (base + cast(size_t) constant.bits);
-		return true;
-	}
-	foreach (ref existing; fp.dynarray.slice(runtime.staticBackings))
-		if (existing.entity == constant.entity && existing.data !is null) {
-			address = cast(ulong) cast(size_t) (existing.data + cast(size_t) constant.bits);
-			return true;
-		}
-	immutable allocBytes = slot.sizeBytes == 0 ? 1 : cast(size_t) slot.sizeBytes;
-	immutable allocAlign = slot.alignBytes == 0 ? 1 : cast(size_t) slot.alignBytes;
-	auto backing = doir.core.std.memory.runtimeAllocate(allocBytes, allocAlign);
-	if (backing is null) return false;
-	foreach (i; 0 .. allocBytes) backing[i] = 0;
-	const initBytes = fp.dynarray.slice(slot.bytes);
-	immutable copyLen = initBytes.length < allocBytes ? initBytes.length : allocBytes;
-	foreach (i; 0 .. copyLen) backing[i] = initBytes[i];
-	if (!fp.dynarray.pushBack(runtime.staticBackings, NativeStaticBacking(constant.entity, backing, allocBytes))) {
-		doir.core.std.memory.runtimeFree(backing);
-		return false;
-	}
-	address = cast(ulong) cast(size_t) (backing + cast(size_t) constant.bits);
-	return true;
+	return resolveNativeStaticTarget(runtime, evaluation, constant.entity, constant.bits, address);
 }
 
 private void* resolveNativeImageSymbol(void* rawRuntime, const(char)[] libraryPath, const(char)[] symbolName) @trusted {
@@ -1677,6 +1740,7 @@ private bool seedRuntimeEmission(ref NativeJitRuntime runtime, ref doir.core.eva
 		runtime.emission.sections[indices[k]].alignment = 4096;
 	}
 	runtime.emission.bitOrder = doir.core.emission.BitOrder.leastSignificantFirst;
+	runtime.emission.staticPlacement = doir.core.emission.StaticPlacement.omit;
 	runtime.emissionSeeded = true;
 	return true;
 }

@@ -78,8 +78,11 @@ enum ComptimeKind : ubyte {
 	coreAttribute, /// Zero-allocation virtual handle for a pinned Level-0 core attribute (`AT-Core`, IDs 1..21), `entity` = target, `bits` = `id | (targetIndex << 32)`.
 }
 
-/// High-bit tag carried on 64-bit comptime VM/JIT registers holding `ComptimeKind.bytes` string ids so `StringId(0)` never collides with a null pointer (`0`).
-enum ulong comptimeBytesTag = 0x8000_0000_0000_0000UL;
+/// High-32-bit tag carried on 64-bit comptime VM/JIT registers holding `ComptimeKind.bytes` string ids so `StringId(0)` never collides with null, `i64.min`, or `-0.0`.
+enum ulong comptimeBytesTag = 0x8000_D012_0000_0000UL;
+
+/// Mask matching the high 32-bit `comptimeBytesTag` prefix.
+enum ulong comptimeBytesMask = 0xFFFF_FFFF_0000_0000UL;
 
 /// A comptime value: what a folded declaration is (`C-Call`), and what a host hook takes and gives (`H-Services`).
 /// An entity crosses as the binding it names, never as an id in memory (`MEM-Escape`).

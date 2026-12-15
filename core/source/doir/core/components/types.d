@@ -170,15 +170,45 @@ enum StaticRole : ubyte {
 	threadLocal, /// Per-thread writable storage (`object.thread_local_data` / `object.thread_local_zero`, `MEM-TLS`).
 }
 
+/// One pointer or symbol relocation stored inside a `StaticSlot`'s initial data (`MEM-Static`, `O-Reloc`).
+struct StaticRelocation {
+	mixin ecrs.relation.Relates!"target";
+	ulong offset = 0; /// Byte offset inside the owning `StaticSlot` payload.
+	long addend = 0; /// Signed byte offset added to `target`'s runtime address.
+	ulong widthBytes = 8; /// Relocation field width in bytes (`4` or `8`).
+}
+
 /// Static storage allocated by `std.static.allocate`, `allocate_read_only`, or `allocate_thread_local` (`MEM-Static`, `MEM-String`, `MEM-TLS`).
 struct StaticSlot {
-	mixin ecrs.relation.Relates!("type", "site");
+	mixin ecrs.relation.Relates!("type", "site") SlotRel;
 	StaticRole role = StaticRole.zero; /// Which object section holds this slot.
 	ulong sizeBytes = 0; /// Storage size in bytes (at least 1).
 	ulong alignBytes = 1; /// Required alignment in bytes (power of two).
 	fp.dynarray.DynamicArray!ubyte bytes; /// Initial byte payload for `data` or `readOnly` slots; owned.
+	fp.dynarray.DynamicArray!StaticRelocation relocations; /// Pointer relocations stored in this slot; owned.
 
-	/// Releases `bytes` when the component is removed or the store is freed.
+	/// Rewrites `type`, `site`, and every relocation target after store compaction (`E-Remap`).
+	///
+	/// Params:
+	///   self = Static slot to remap in place.
+	///   remap = Entity remapping table.
+	///
+	/// Examples:
+	/// ---
+	/// static import ecrs.registry;
+	/// StaticSlot slot;
+	/// slot.type = 1;
+	/// immutable ecrs.registry.EntityId[2] remap = [0, 3];
+	/// StaticSlot.remapEntities(slot, remap[]);
+	/// assert(slot.type == 3);
+	/// ---
+	static void remapEntities(ref StaticSlot self, const(ecrs.registry.EntityId)[] remap) @nogc nothrow {
+		SlotRel.remapEntities(self, remap);
+		foreach (ref reloc; fp.dynarray.slice(self.relocations))
+			StaticRelocation.remapEntities(reloc, remap);
+	}
+
+	/// Releases `bytes` and `relocations` when the component is removed or the store is freed.
 	///
 	/// Examples:
 	/// ---
@@ -188,9 +218,10 @@ struct StaticSlot {
 	/// ---
 	void finalize() @nogc nothrow {
 		fp.dynarray.free(bytes);
+		fp.dynarray.free(relocations);
 	}
 
-	/// Encodes `self` (`type`, `site`, metadata, and initial `bytes`) into `out_` for `ecrs.serialization`.
+	/// Encodes `self` (`type`, `site`, metadata, initial `bytes`, and `relocations`) into `out_` for `ecrs.serialization`.
 	///
 	/// Params:
 	///   self = Static slot component to encode.
@@ -206,6 +237,7 @@ struct StaticSlot {
 	/// scope(exit) decoded.finalize();
 	/// assert(fp.dynarray.pushBack(slot.bytes, cast(ubyte) 0xAB));
 	/// assert(fp.dynarray.pushBack(slot.bytes, cast(ubyte) 0xCD));
+	/// assert(fp.dynarray.pushBack(slot.relocations, StaticRelocation([9], 0, 4, 8)));
 	/// fp.dynarray.DynamicArray!ubyte encoded;
 	/// scope(exit) fp.dynarray.free(encoded);
 	/// assert(StaticSlot.serialize(slot, encoded));
@@ -215,16 +247,29 @@ struct StaticSlot {
 	/// assert(decoded.type == 2);
 	/// assert(decoded.site == 3);
 	/// assert(decoded.bytes[1] == 0xCD);
+	/// assert(fp.dynarray.size(decoded.relocations) == 1);
+	/// assert(decoded.relocations[0].target == 9);
+	/// assert(decoded.relocations[0].addend == 4);
 	/// ---
 	static bool serialize(const ref StaticSlot self, ref fp.dynarray.DynamicArray!ubyte out_) @trusted @nogc nothrow {
 		auto payload = fp.dynarray.slice(self.bytes);
+		auto relocs = fp.dynarray.slice(self.relocations);
 		immutable ulong count = payload.length;
+		immutable ulong relocCount = relocs.length;
 		if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) self.related.ptr)[0 .. self.related.sizeof])) return false;
 		if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) &self.role)[0 .. self.role.sizeof])) return false;
 		if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) &self.sizeBytes)[0 .. self.sizeBytes.sizeof])) return false;
 		if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) &self.alignBytes)[0 .. self.alignBytes.sizeof])) return false;
 		if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) &count)[0 .. count.sizeof])) return false;
-		return count == 0 || fp.dynarray.concatenate(out_, payload);
+		if (count != 0 && !fp.dynarray.concatenate(out_, payload)) return false;
+		if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) &relocCount)[0 .. relocCount.sizeof])) return false;
+		foreach (ref reloc; relocs) {
+			if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) reloc.related.ptr)[0 .. reloc.related.sizeof])) return false;
+			if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) &reloc.offset)[0 .. reloc.offset.sizeof])) return false;
+			if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) &reloc.addend)[0 .. reloc.addend.sizeof])) return false;
+			if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) &reloc.widthBytes)[0 .. reloc.widthBytes.sizeof])) return false;
+		}
+		return true;
 	}
 
 	/// Decodes `self` from `data`, advancing `data` past the consumed bytes.
@@ -262,8 +307,38 @@ struct StaticSlot {
 		if (count > 0) {
 			if (fp.dynarray.growToSize(self.bytes, cast(size_t) count) is null) return false;
 			fp.lifecycle.copy(self.bytes.ptr[0 .. cast(size_t) count], rest[0 .. cast(size_t) count]);
+			rest = rest[cast(size_t) count .. $];
 		}
-		data = rest[cast(size_t) count .. $];
+		if (rest.length < ulong.sizeof) {
+			self.finalize();
+			return false;
+		}
+		ulong relocCount;
+		fp.lifecycle.copy((cast(ubyte*) &relocCount)[0 .. relocCount.sizeof], rest[0 .. relocCount.sizeof]);
+		rest = rest[relocCount.sizeof .. $];
+		enum relocBytes = StaticRelocation.related.sizeof + ulong.sizeof + long.sizeof + ulong.sizeof;
+		if (relocCount > rest.length / relocBytes) {
+			self.finalize();
+			return false;
+		}
+		if (relocCount > 0) {
+			if (fp.dynarray.growToSize(self.relocations, cast(size_t) relocCount) is null) {
+				self.finalize();
+				return false;
+			}
+			foreach (i; 0 .. cast(size_t) relocCount) {
+				auto item = &self.relocations[i];
+				fp.lifecycle.copy((cast(ubyte*) item.related.ptr)[0 .. item.related.sizeof], rest[0 .. item.related.sizeof]);
+				rest = rest[item.related.sizeof .. $];
+				fp.lifecycle.copy((cast(ubyte*) &item.offset)[0 .. item.offset.sizeof], rest[0 .. item.offset.sizeof]);
+				rest = rest[item.offset.sizeof .. $];
+				fp.lifecycle.copy((cast(ubyte*) &item.addend)[0 .. item.addend.sizeof], rest[0 .. item.addend.sizeof]);
+				rest = rest[item.addend.sizeof .. $];
+				fp.lifecycle.copy((cast(ubyte*) &item.widthBytes)[0 .. item.widthBytes.sizeof], rest[0 .. item.widthBytes.sizeof]);
+				rest = rest[item.widthBytes.sizeof .. $];
+			}
+		}
+		data = rest;
 		return true;
 	}
 }
@@ -395,6 +470,7 @@ struct SourceLocationValue {
 	static assert(ecrs.registry.hasRemapEntities!PointerInformation, "PointerInformation must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!Library, "Library must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!ImportedFrom, "ImportedFrom must have remapEntities");
+	static assert(ecrs.registry.hasRemapEntities!StaticRelocation, "StaticRelocation must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!StaticSlot, "StaticSlot must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!SectionPointer, "SectionPointer must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!ExceptionPersonality, "ExceptionPersonality must have remapEntities");

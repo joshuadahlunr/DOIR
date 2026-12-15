@@ -1,0 +1,189 @@
+// Standalone Mizu test for static data relocations, self-referential structs, vtables, interior pointers, `allocate_read_only` aggregates, and `freeze_read_only` (`MEM-Static`, `O-Reloc`).
+// expect: u64 = 1118,
+
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
+
+u8 : alias = std.numbers.u8
+u64 : alias = std.numbers.u64
+ptr_sz : alias = std.pointer_sized
+u64_ptr : type = std.types.pointer(u64)
+u64_ptr_ptr : type = std.types.pointer(u64_ptr)
+byte_ptr : alias = std.byte_pointer
+byte_ptr_ptr : type = std.types.pointer(byte_ptr)
+len3 : ptr_sz = 3
+len4 : ptr_sz = 4
+byte_ptr_arr3 : type = std.types.array(byte_ptr, len3)
+byte_ptr_arr3_ptr : type = std.types.pointer(byte_ptr_arr3)
+u64_arr4 : type = std.types.array(u64, len4)
+u64_arr4_ptr : type = std.types.pointer(u64_arr4)
+
+bin_t : type = (a: u64, b: u64) -> u64
+_ : type = std.types.never_comptime(bin_t)
+bin_fp : type = std.types.function_pointer(bin_t)
+
+vt_add : bin_t = {
+	out : u64 = std.integer.add(a, b)
+	_ : _ = std.return(out)
+}
+
+vt_mul : bin_t = {
+	out : u64 = std.integer.multiply(a, b)
+	_ : _ = std.return(out)
+}
+
+Ops : type = {
+	add_fn : bin_fp
+	mul_fn : bin_fp
+}
+Ops_ptr : type = std.types.pointer(Ops)
+f_ops_add : std.meta.entity = std.meta.entity_of(Ops.add_fn)
+f_ops_mul : std.meta.entity = std.meta.entity_of(Ops.mul_fn)
+
+Node : type = {
+	next : byte_ptr
+	tag : u64
+}
+Node_ptr : type = std.types.pointer(Node)
+f_node_next : std.meta.entity = std.meta.entity_of(Node.next)
+f_node_tag : std.meta.entity = std.meta.entity_of(Node.tag)
+
+Entry : type = {
+	label : byte_ptr
+	op : bin_fp
+	weight : u64
+}
+Entry_ptr : type = std.types.pointer(Entry)
+f_entry_label : std.meta.entity = std.meta.entity_of(Entry.label)
+f_entry_op : std.meta.entity = std.meta.entity_of(Entry.op)
+f_entry_weight : std.meta.entity = std.meta.entity_of(Entry.weight)
+
+s_alpha_lit : std.c_string = "alpha"
+s_beta_lit : std.c_string = "beta"
+s_gamma_lit : std.c_string = "gamma"
+s_alpha : byte_ptr = std.static.allocate_read_only(s_alpha_lit)
+s_beta : byte_ptr = std.static.allocate_read_only(s_beta_lit)
+s_gamma : byte_ptr = std.static.allocate_read_only(s_gamma_lit)
+
+str_table : byte_ptr_arr3_ptr = std.static.allocate(byte_ptr_arr3)
+init_str_table_t : type = (tbl: byte_ptr_arr3_ptr, a: byte_ptr, b: byte_ptr, c: byte_ptr) -> u64
+_ : type = std.types.always_comptime(init_str_table_t)
+init_str_table : init_str_table_t = {
+	base : byte_ptr_ptr = std.reinterpret_bits(tbl)
+	c1 : ptr_sz = 1
+	c2 : ptr_sz = 2
+	p1 : byte_ptr_ptr = std.pointers.element_pointer(base, c1)
+	p2 : byte_ptr_ptr = std.pointers.element_pointer(base, c2)
+	_ : byte_ptr = std.pointers.store(base, a)
+	_ : byte_ptr = std.pointers.store(p1, b)
+	_ : byte_ptr = std.pointers.store(p2, c)
+	ok : u64 = 1
+	_ : _ = std.return(ok)
+}
+_ : u64 = init_str_table(str_table, s_alpha, s_beta, s_gamma)
+
+self_node : Node_ptr = std.static.allocate(Node)
+init_node_t : type = (node: Node_ptr, tag_v: u64) -> u64
+_ : type = std.types.always_comptime(init_node_t)
+init_node : init_node_t = {
+	self_raw : byte_ptr = std.reinterpret_bits(node)
+	_ : byte_ptr = std.pointers.store_field(node, f_node_next, self_raw)
+	_ : u64 = std.pointers.store_field(node, f_node_tag, tag_v)
+	ok : u64 = 1
+	_ : _ = std.return(ok)
+}
+c19 : u64 = 19
+_ : u64 = init_node(self_node, c19)
+
+ops_mut : Ops_ptr = std.static.allocate(Ops)
+init_and_freeze_ops_t : type = (slot: Ops_ptr, f_add: bin_fp, f_mul: bin_fp) -> Ops_ptr
+_ : type = std.types.always_comptime(init_and_freeze_ops_t)
+init_and_freeze_ops : init_and_freeze_ops_t = {
+	_ : bin_fp = std.pointers.store_field(slot, f_ops_add, f_add)
+	_ : bin_fp = std.pointers.store_field(slot, f_ops_mul, f_mul)
+	frozen : Ops_ptr = std.static.freeze_read_only(slot)
+	_ : _ = std.return(frozen)
+}
+fp_add : bin_fp = std.functions.address(vt_add)
+fp_mul : bin_fp = std.functions.address(vt_mul)
+ops_ro : Ops_ptr = init_and_freeze_ops(ops_mut, fp_add, fp_mul)
+
+nums_arr : u64_arr4_ptr = std.static.allocate(u64_arr4)
+interior_slot : u64_ptr_ptr = std.static.allocate(u64_ptr)
+init_interior_t : type = (arr: u64_arr4_ptr, holder: u64_ptr_ptr) -> u64
+_ : type = std.types.always_comptime(init_interior_t)
+init_interior : init_interior_t = {
+	base : u64_ptr = std.reinterpret_bits(arr)
+	c3 : ptr_sz = 3
+	v44 : u64 = 44
+	p3 : u64_ptr = std.pointers.element_pointer(base, c3)
+	_ : u64 = std.pointers.store(p3, v44)
+	_ : u64_ptr = std.pointers.store(holder, p3)
+	ok : u64 = 1
+	_ : _ = std.return(ok)
+}
+_ : u64 = init_interior(nums_arr, interior_slot)
+
+c7 : u64 = 7
+entry_val : Entry = Entry(s_gamma, fp_mul, c7)
+entry_ro : Entry_ptr = std.static.allocate_read_only(entry_val)
+
+tbl_rt : byte_ptr_arr3_ptr = std.comptime_to_runtime(str_table)
+tbl_base : byte_ptr_ptr = std.reinterpret_bits(tbl_rt)
+idx1_c : ptr_sz = 1
+idx2_c : ptr_sz = 2
+idx1 : ptr_sz = std.comptime_to_runtime(idx1_c)
+idx2 : ptr_sz = std.comptime_to_runtime(idx2_c)
+p_s0 : byte_ptr = std.pointers.load(tbl_base)
+p_s1_slot : byte_ptr_ptr = std.pointers.element_pointer(tbl_base, idx1)
+p_s2_slot : byte_ptr_ptr = std.pointers.element_pointer(tbl_base, idx2)
+p_s1 : byte_ptr = std.pointers.load(p_s1_slot)
+p_s2 : byte_ptr = std.pointers.load(p_s2_slot)
+ch0 : u8 = std.pointers.load(p_s0)
+ch1 : u8 = std.pointers.load(p_s1)
+ch2 : u8 = std.pointers.load(p_s2)
+w0 : u64 = std.numbers.widen(ch0)
+w1 : u64 = std.numbers.widen(ch1)
+w2 : u64 = std.numbers.widen(ch2)
+ch_sum0 : u64 = std.integer.add(w0, w1)
+ch_sum : u64 = std.integer.add(ch_sum0, w2)
+
+node_rt : Node_ptr = std.comptime_to_runtime(self_node)
+hop1_raw : byte_ptr = std.pointers.load_field(node_rt, f_node_next)
+hop1 : Node_ptr = std.reinterpret_bits(hop1_raw)
+hop2_raw : byte_ptr = std.pointers.load_field(hop1, f_node_next)
+hop2 : Node_ptr = std.reinterpret_bits(hop2_raw)
+node_tag : u64 = std.pointers.load_field(hop2, f_node_tag)
+
+ops_rt : Ops_ptr = std.comptime_to_runtime(ops_ro)
+fn_a : bin_fp = std.pointers.load_field(ops_rt, f_ops_add)
+fn_m : bin_fp = std.pointers.load_field(ops_rt, f_ops_mul)
+c10_v : u64 = 10
+c5_v : u64 = 5
+c3_v : u64 = 3
+c7_v : u64 = 7
+r10 : u64 = std.comptime_to_runtime(c10_v)
+r5 : u64 = std.comptime_to_runtime(c5_v)
+r3 : u64 = std.comptime_to_runtime(c3_v)
+r7 : u64 = std.comptime_to_runtime(c7_v)
+v_add : u64 = fn_a(r10, r5)
+v_mul : u64 = fn_m(r3, r7)
+
+int_holder_rt : u64_ptr_ptr = std.comptime_to_runtime(interior_slot)
+int_ptr_rt : u64_ptr = std.pointers.load(int_holder_rt)
+v_int : u64 = std.pointers.load(int_ptr_rt)
+
+ent_rt : Entry_ptr = std.comptime_to_runtime(entry_ro)
+ent_lbl : byte_ptr = std.pointers.load_field(ent_rt, f_entry_label)
+ent_op : bin_fp = std.pointers.load_field(ent_rt, f_entry_op)
+ent_w : u64 = std.pointers.load_field(ent_rt, f_entry_weight)
+ent_ch : u8 = std.pointers.load(ent_lbl)
+ent_ch64 : u64 = std.numbers.widen(ent_ch)
+ent_res : u64 = ent_op(ent_w, ent_ch64)
+
+t0 : u64 = std.integer.add(ch_sum, node_tag)
+t1 : u64 = std.integer.add(v_add, v_mul)
+t2 : u64 = std.integer.add(v_int, ent_res)
+t3 : u64 = std.integer.add(t0, t1)
+total : u64 = std.integer.add(t3, t2)
+_ : void = mizu.debug_print(total)
+_ : void = std.halt()

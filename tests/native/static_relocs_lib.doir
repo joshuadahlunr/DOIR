@@ -1,0 +1,145 @@
+// Mixed-C static data relocations fixture (`.o`, `.so` with `PT_GNU_RELRO` + `.rela.dyn`, and ISO C11).
+
+i32 : alias = std.numbers.i32
+u8 : alias = std.numbers.u8
+ptr_sz : alias = std.pointer_sized
+i32_ptr : type = std.types.pointer(i32)
+i32_ptr_ptr : type = std.types.pointer(i32_ptr)
+byte_ptr : alias = std.byte_pointer
+
+// External C array symbol referenced at non-zero offset (`&c_host_arr[2]`) in static storage.
+c_host_arr : i32_ptr
+elem_i32_t : type = (base: i32_ptr, idx: ptr_sz) -> i32_ptr
+_ : type = std.types.always_comptime(elem_i32_t)
+elem_i32 : elem_i32_t = {
+	out : i32_ptr = std.pointers.element_pointer(base, idx)
+	_ : _ = std.return(out)
+}
+c1_sz : ptr_sz = 1
+c2_sz : ptr_sz = 2
+c_arr_1 : i32_ptr = elem_i32(c_host_arr, c1_sz)
+c_arr_2 : i32_ptr = elem_i32(c_host_arr, c2_sz)
+
+// Vtable functions referenced only from exported static structs (worklist reachability test).
+bin_t : type = (a: i32, b: i32) -> i32
+_ : type = std.types.never_comptime(bin_t)
+bin_fp : type = std.types.function_pointer(bin_t)
+
+vt_add : bin_t = {
+	out : i32 = std.integer.add(a, b)
+	_ : _ = std.return(out)
+}
+
+vt_sub : bin_t = {
+	out : i32 = std.integer.subtract(a, b)
+	_ : _ = std.return(out)
+}
+
+Ops : type = {
+	add_fn : bin_fp
+	sub_fn : bin_fp
+}
+Ops_ptr : type = std.types.pointer(Ops)
+f_ops_add : std.meta.entity = std.meta.entity_of(Ops.add_fn)
+f_ops_sub : std.meta.entity = std.meta.entity_of(Ops.sub_fn)
+
+Node : type = {
+	next : byte_ptr
+	val : i32
+}
+Node_ptr : type = std.types.pointer(Node)
+f_node_next : std.meta.entity = std.meta.entity_of(Node.next)
+f_node_val : std.meta.entity = std.meta.entity_of(Node.val)
+
+Desc : type = {
+	name : byte_ptr
+	op : bin_fp
+	ext_elem : i32_ptr
+	tag : i32
+}
+Desc_ptr : type = std.types.pointer(Desc)
+f_desc_name : std.meta.entity = std.meta.entity_of(Desc.name)
+f_desc_ext_elem : std.meta.entity = std.meta.entity_of(Desc.ext_elem)
+f_desc_tag : std.meta.entity = std.meta.entity_of(Desc.tag)
+
+// 1. Exported `freeze_read_only` vtable (`.data.rel.ro` + `PT_GNU_RELRO` in `.so`).
+ops_slot : Ops_ptr = std.static.allocate(Ops)
+init_ops_t : type = (slot: Ops_ptr, fa: bin_fp, fs: bin_fp) -> Ops_ptr
+_ : type = std.types.always_comptime(init_ops_t)
+init_ops : init_ops_t = {
+	_ : bin_fp = std.pointers.store_field(slot, f_ops_add, fa)
+	_ : bin_fp = std.pointers.store_field(slot, f_ops_sub, fs)
+	ro : Ops_ptr = std.static.freeze_read_only(slot)
+	_ : _ = std.return(ro)
+}
+fp_add : bin_fp = std.functions.address(vt_add)
+fp_sub : bin_fp = std.functions.address(vt_sub)
+export doir_ops : Ops_ptr = init_ops(ops_slot, fp_add, fp_sub)
+
+// 2. Exported self-referential mutable static node.
+export doir_node : Node_ptr = std.static.allocate(Node)
+init_node_t : type = (node: Node_ptr, v: i32) -> i32
+_ : type = std.types.always_comptime(init_node_t)
+init_node : init_node_t = {
+	raw : byte_ptr = std.reinterpret_bits(node)
+	_ : byte_ptr = std.pointers.store_field(node, f_node_next, raw)
+	_ : i32 = std.pointers.store_field(node, f_node_val, v)
+	ok : i32 = 1
+	_ : _ = std.return(ok)
+}
+c99 : i32 = 99
+_ : i32 = init_node(doir_node, c99)
+
+// 3. Exported static slot storing `&c_host_arr[2]` (`R_X86_64_64` with non-zero addend).
+export doir_ext_ref : i32_ptr_ptr = std.static.allocate(i32_ptr)
+seed_ptr_t : type = (slot: i32_ptr_ptr, target: i32_ptr) -> i32
+_ : type = std.types.always_comptime(seed_ptr_t)
+seed_ptr : seed_ptr_t = {
+	_ : i32_ptr = std.pointers.store(slot, target)
+	ok : i32 = 1
+	_ : _ = std.return(ok)
+}
+_ : i32 = seed_ptr(doir_ext_ref, c_arr_2)
+
+// 4. Exported `allocate_read_only` descriptor aggregate with string, function, and extern+addend relocations.
+desc_lit : std.c_string = "doir-reloc"
+desc_str : byte_ptr = std.static.allocate_read_only(desc_lit)
+c55 : i32 = 55
+desc_val : Desc = Desc(desc_str, fp_sub, c_arr_1, c55)
+export doir_desc : Desc_ptr = std.static.allocate_read_only(desc_val)
+
+doir_check_relocs_t : type = (x: i32, y: i32) -> i32
+_ : type = std.types.never_comptime(doir_check_relocs_t)
+// Reads through all exported relocated structures from DOIR code.
+export doir_check_relocs : doir_check_relocs_t = {
+	ops_rt : Ops_ptr = std.comptime_to_runtime(doir_ops)
+	fa : bin_fp = std.pointers.load_field(ops_rt, f_ops_add)
+	fs : bin_fp = std.pointers.load_field(ops_rt, f_ops_sub)
+	r_add : i32 = fa(x, y)
+	r_sub : i32 = fs(x, y)
+
+	node_rt : Node_ptr = std.comptime_to_runtime(doir_node)
+	next_raw : byte_ptr = std.pointers.load_field(node_rt, f_node_next)
+	next_n : Node_ptr = std.reinterpret_bits(next_raw)
+	n_val : i32 = std.pointers.load_field(next_n, f_node_val)
+
+	ext_slot : i32_ptr_ptr = std.comptime_to_runtime(doir_ext_ref)
+	ext_p : i32_ptr = std.pointers.load(ext_slot)
+	ext_v : i32 = std.pointers.load(ext_p)
+
+	desc_rt : Desc_ptr = std.comptime_to_runtime(doir_desc)
+	d_name : byte_ptr = std.pointers.load_field(desc_rt, f_desc_name)
+	d_ch : u8 = std.pointers.load(d_name)
+	d_ch32 : i32 = std.numbers.widen(d_ch)
+	d_elem_p : i32_ptr = std.pointers.load_field(desc_rt, f_desc_ext_elem)
+	d_elem_v : i32 = std.pointers.load(d_elem_p)
+	d_tag : i32 = std.pointers.load_field(desc_rt, f_desc_tag)
+
+	s0 : i32 = std.integer.add(r_add, r_sub)
+	s1 : i32 = std.integer.add(n_val, ext_v)
+	s2 : i32 = std.integer.add(d_ch32, d_elem_v)
+	s3 : i32 = std.integer.add(s0, s1)
+	s4 : i32 = std.integer.add(s2, d_tag)
+	out : i32 = std.integer.add(s3, s4)
+	_ : _ = std.return(out)
+}

@@ -106,6 +106,7 @@ static immutable string[] hookNames = [
 	"static.allocate",
 	"static.allocate_aligned",
 	"static.allocate_read_only",
+	"static.freeze_read_only",
 	"static.allocate_thread_local",
 	"static.allocate_thread_local_aligned",
 	"stack.load",

@@ -969,6 +969,10 @@ private bool copyTypeAndEffectComponents(ref const ecrs.context.Context source, 
 		outSlot.alignBytes = slot.alignBytes;
 		const payload = fp.dynarray.slice(slot.bytes);
 		if (payload.length > 0 && !fp.dynarray.concatenate(outSlot.bytes, payload)) return false;
+		foreach (ref reloc; fp.dynarray.slice(slot.relocations)) {
+			if (!fp.dynarray.pushBack(outSlot.relocations, doir.core.components.types.StaticRelocation([stageEntity(map, reloc.target)], reloc.offset, reloc.addend, reloc.widthBytes)))
+				return false;
+		}
 	}
 	if (const attrId = ecrs.context.findComponent!(doir.core.components.types.AttributeId)(source, hostEntity))
 		if (!ecrs.context.setComponent!(doir.core.components.types.AttributeId)(*destination, stagedEntity, *attrId)) return false;

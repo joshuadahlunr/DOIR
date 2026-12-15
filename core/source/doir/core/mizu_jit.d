@@ -18,8 +18,10 @@ static import doir.core.components.types;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
+static import doir.core.host_memory;
 static import doir.core.host_names;
 static import doir.core.jit;
+static import doir.core.limits;
 static import doir.core.lowering;
 static import doir.core.primitives;
 static import doir.core.profile;
@@ -538,6 +540,14 @@ extern(C) void* doirTailCall(mizu.opcode.Opcode* programCounter, ulong* register
 	mixin(mizu.opcode.nextOrTrap);
 }
 
+/// High-bit tag on Mizu comptime function handles so they never collide with small integers (`FP-Address`, `O-Reloc`).
+package(doir.core) enum ulong mizuComptimeFnTag = size_t.sizeof == 8 ? 0x0000_5000_0000_0000UL : 0xD000_0000UL;
+private enum ulong mizuComptimeFnMask = size_t.sizeof == 8 ? 0xFFFF_FFFF_0000_0000UL : 0xF000_0000UL;
+
+private ulong stripMizuFnHandle(ulong rawHandle) {
+	return (rawHandle & mizuComptimeFnMask) == mizuComptimeFnTag ? (rawHandle & ~mizuComptimeFnMask) : rawHandle;
+}
+
 /// Calls the function slot encoded (`slot + 1`) in register `a`, trapping on null (`FP-Call`).
 ///
 /// Params:
@@ -554,7 +564,7 @@ extern(C) void* doirTailCall(mizu.opcode.Opcode* programCounter, ulong* register
 /// ---
 extern(C) void* doirIndirectCallReg(mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment, ubyte* stackPointer) @trusted {
 	auto runtime = cast(MizuRuntime*) cast(size_t) registers[runtimeReg];
-	immutable rawHandle = registers[programCounter.a];
+	immutable rawHandle = stripMizuFnHandle(registers[programCounter.a]);
 	bool trapped = false;
 	if (rawHandle == 0 || rawHandle - 1 > uint.max) {
 		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, "null function pointer call");
@@ -586,7 +596,7 @@ extern(C) void* doirIndirectCallReg(mizu.opcode.Opcode* programCounter, ulong* r
 /// ---
 extern(C) void* doirTailCallReg(mizu.opcode.Opcode* programCounter, ulong* registers, mizu.opcode.RegistersAndStack* environment, ubyte* stackPointer) @trusted {
 	auto runtime = cast(MizuRuntime*) cast(size_t) registers[runtimeReg];
-	immutable rawHandle = registers[programCounter.a];
+	immutable rawHandle = stripMizuFnHandle(registers[programCounter.a]);
 	bool trapped = false;
 	if (rawHandle == 0 || rawHandle - 1 > uint.max) {
 		mizu.opcode.recordTrap(environment, programCounter, mizu.opcode.TrapCode.invalidHandle, "null function pointer call");
@@ -1703,38 +1713,87 @@ private ulong resolveImportedDataAddress(ref Emitter emitter, ecrs.registry.Enti
 	return 0;
 }
 
-private ulong resolveStaticAddress(ref Emitter emitter, ecrs.registry.EntityId slotEntity, ulong byteOffset) @trusted {
+// bounded: `doir.core.limits.maxNesting`, checked at entry
+private ulong resolveStaticAddress(ref Emitter emitter, ecrs.registry.EntityId slotEntity, ulong byteOffset, size_t depth = 0) @trusted {
+	if (depth >= doir.core.limits.maxNesting || slotEntity == ecrs.registry.invalidEntity) return 0;
 	const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*emitter.evaluation.store, slotEntity);
 	if (slot is null) {
-		if (emitter.runtime.jitHost !is null && slotEntity != ecrs.registry.invalidEntity && doir.core.evaluation.hasBody(*emitter.evaluation.store, slotEntity)) {
+		if (emitter.runtime.jitHost !is null && doir.core.evaluation.hasBody(*emitter.evaluation.store, slotEntity)) {
 			immutable fnSlot = doir.core.jit.resolveFunctionSlot(emitter.runtime.jitHost, slotEntity);
-			if (fnSlot != fp.pointer.notFound) return cast(ulong) (fnSlot + 1);
+			if (fnSlot == fp.pointer.notFound) return 0;
+			if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
+				immutable tagged = mizuComptimeFnTag | cast(ulong) (fnSlot + 1);
+				cast(void) doir.core.std.memory.registerFunctionAddress(*emitter.runtime.comptimeMemory, slotEntity, tagged);
+				return tagged;
+			}
+			return cast(ulong) (fnSlot + 1);
 		}
-		if (slotEntity != ecrs.registry.invalidEntity)
-			return resolveImportedDataAddress(emitter, slotEntity, byteOffset);
-		return 0;
+		if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
+			immutable locality = doir.core.host_memory.isThreadLocalEntity(*emitter.evaluation, slotEntity)
+				? doir.core.std.memory.StaticLocality.threadLocal : doir.core.std.memory.StaticLocality.global;
+			immutable anchor = doir.core.std.memory.registerSymbolicTarget(*emitter.runtime.comptimeMemory, slotEntity, locality);
+			return anchor == 0 ? 0 : cast(ulong) (cast(long) anchor + cast(long) byteOffset);
+		}
+		return resolveImportedDataAddress(emitter, slotEntity, byteOffset);
 	}
-	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
-		immutable access = slot.role == doir.core.components.types.StaticRole.readOnly
-			? doir.core.std.memory.AccessMode.readOnly : doir.core.std.memory.AccessMode.readWrite;
-		ubyte* base = doir.core.std.memory.registerStatic(*emitter.runtime.comptimeMemory, slotEntity, fp.dynarray.slice(slot.bytes), cast(size_t) slot.sizeBytes, cast(size_t) slot.alignBytes, access);
-		return base is null ? 0 : cast(ulong) cast(size_t) (base + cast(size_t) byteOffset);
+	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null)
+		return resolveComptimeStaticSlot(emitter, slotEntity, slot, byteOffset, depth);
+	return resolveRuntimeStaticSlot(emitter, slotEntity, slot, byteOffset, depth);
+}
+
+private ulong resolveComptimeStaticSlot(ref Emitter emitter, ecrs.registry.EntityId slotEntity, const(doir.core.components.types.StaticSlot)* slot, ulong byteOffset, size_t depth) @trusted {
+	auto mem = emitter.runtime.comptimeMemory;
+	immutable alreadyRegistered = doir.core.std.memory.findStaticBytes(*mem, slotEntity).length != 0;
+	immutable access = slot.role == doir.core.components.types.StaticRole.readOnly
+		? doir.core.std.memory.AccessMode.readOnly : doir.core.std.memory.AccessMode.readWrite;
+	immutable locality = slot.role == doir.core.components.types.StaticRole.threadLocal
+		? doir.core.std.memory.StaticLocality.threadLocal : doir.core.std.memory.StaticLocality.global;
+	ubyte* base = doir.core.std.memory.registerStatic(*mem, slotEntity, fp.dynarray.slice(slot.bytes), cast(size_t) slot.sizeBytes, cast(size_t) slot.alignBytes, access, locality);
+	if (base is null) return 0;
+	foreach (ref reloc; fp.dynarray.slice(slot.relocations)) {
+		immutable isFn = reloc.target != ecrs.registry.invalidEntity && doir.core.evaluation.hasBody(*emitter.evaluation.store, reloc.target);
+		if (alreadyRegistered && !isFn) continue;
+		immutable targetBase = resolveStaticAddress(emitter, reloc.target, 0, depth + 1);
+		immutable entry = doir.core.std.memory.ComptimeRelocation(reloc.offset, reloc.target, reloc.addend, reloc.widthBytes);
+		cast(void) doir.core.std.memory.seedStaticRelocation(*mem, slotEntity, entry, targetBase);
 	}
+	return cast(ulong) cast(size_t) (base + cast(ptrdiff_t) byteOffset);
+}
+
+private void patchMizuRuntimeReloc(ref Emitter emitter, ubyte* storage, size_t sizeBytes, ulong offset, ecrs.registry.EntityId target, long addend, ulong widthBytes, size_t depth) @trusted {
+	if (offset > sizeBytes || sizeBytes - offset < widthBytes) return;
+	immutable targetBase = resolveStaticAddress(emitter, target, 0, depth + 1);
+	immutable patched = cast(ulong) (cast(long) targetBase + addend);
+	foreach (i; 0 .. cast(size_t) widthBytes)
+		storage[cast(size_t) offset + i] = cast(ubyte) ((patched >> (i * 8)) & 0xFF);
+}
+
+private ulong resolveRuntimeStaticSlot(ref Emitter emitter, ecrs.registry.EntityId slotEntity, const(doir.core.components.types.StaticSlot)* slot, ulong byteOffset, size_t depth) @trusted {
 	foreach (ref existing; fp.dynarray.slice(emitter.runtime.staticBackings))
 		if (existing.entity == slotEntity)
-			return cast(ulong) cast(size_t) (existing.data + cast(size_t) byteOffset);
+			return cast(ulong) cast(size_t) (existing.data + cast(ptrdiff_t) byteOffset);
 	immutable sizeBytes = slot.sizeBytes == 0 ? 1 : cast(size_t) slot.sizeBytes;
 	immutable alignBytes = slot.alignBytes == 0 ? 1 : cast(size_t) slot.alignBytes;
 	ubyte* storage = doir.core.std.memory.runtimeAllocate(sizeBytes, alignBytes);
 	if (storage is null) return 0;
-	const initial = fp.dynarray.slice(slot.bytes);
+	const comptimeBytes = slot.role != doir.core.components.types.StaticRole.readOnly
+		? doir.core.std.memory.findStaticBytes(emitter.evaluation.comptimeMemory, slotEntity) : null;
+	const slotBytes = fp.dynarray.slice(slot.bytes);
+	const initial = slotBytes.length != 0 ? slotBytes : comptimeBytes;
 	immutable copyBytes = initial.length < sizeBytes ? initial.length : sizeBytes;
 	if (copyBytes > 0) fp.lifecycle.copy(storage[0 .. copyBytes], initial[0 .. copyBytes]);
 	if (!fp.dynarray.pushBack(emitter.runtime.staticBackings, StaticBacking(slotEntity, storage, sizeBytes))) {
 		doir.core.std.memory.runtimeFree(storage);
 		return 0;
 	}
-	return cast(ulong) cast(size_t) (storage + cast(size_t) byteOffset);
+	if (slot.role != doir.core.components.types.StaticRole.readOnly && comptimeBytes.length != 0) {
+		foreach (ref reloc; doir.core.std.memory.findStaticRelocations(emitter.evaluation.comptimeMemory, slotEntity))
+			patchMizuRuntimeReloc(emitter, storage, sizeBytes, reloc.offset, reloc.target, reloc.addend, reloc.widthBytes, depth);
+	} else {
+		foreach (ref reloc; fp.dynarray.slice(slot.relocations))
+			patchMizuRuntimeReloc(emitter, storage, sizeBytes, reloc.offset, reloc.target, reloc.addend, reloc.widthBytes, depth);
+	}
+	return cast(ulong) cast(size_t) (storage + cast(ptrdiff_t) byteOffset);
 }
 
 private ulong comptimeBitsOf(ref Emitter emitter, ref const doir.core.components.semantics.Comptime constant) {
@@ -3311,7 +3370,7 @@ version(unittest) {
 		~ "\t\tis_equal : (T: deduced type, a: T, b: T) -> u1\n\t\tis_less : (T: deduced type, a: T, b: T) -> u1\n\t\tis_less_equal : (T: deduced type, a: T, b: T) -> u1\n"
 		~ "\t}\n"
 		~ "\tfloat : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t}\n"
-		~ "\tstatic : namespace = {\n\t\tallocate_aligned_t : type = (T: type, a: pointer_sized) -> _\n\t\t_ : type = compiler.always_comptime(allocate_aligned_t)\n\t\tallocate_aligned : allocate_aligned_t\n\t}\n"
+		~ "\tstatic : namespace = {\n\t\tallocate_t : type = (T: type) -> _\n\t\t_ : type = compiler.always_comptime(allocate_t)\n\t\tallocate : allocate_t\n\t\tallocate_aligned_t : type = (T: type, a: pointer_sized) -> _\n\t\t_ : type = compiler.always_comptime(allocate_aligned_t)\n\t\tallocate_aligned : allocate_aligned_t\n\t\tfreeze_read_only_t : type = (T: deduced type, slot: T) -> T\n\t\t_ : type = compiler.always_comptime(freeze_read_only_t)\n\t\tfreeze_read_only : freeze_read_only_t\n\t}\n"
 		~ "\tstack : namespace = {\n\t\tallocate : (T: type) -> _\n\t\tallocate_aligned : (T: type, a: pointer_sized) -> _\n\t}\n"
 		~ "\tpointers : namespace = {\n"
 		~ "\t\tload : (T: deduced type, p: T) -> _\n\t\tstore : (T: deduced type, Tv: deduced type, p: T, v: Tv) -> Tv\n"
@@ -3813,4 +3872,59 @@ version (linux)
 	result = 0;
 	assert(doir.core.jit.call(jit, "probe_stdout", null, result), "executes probe_stdout on baked-in Mizu JIT");
 	assert(result != 0, "resolved libc stdout FILE* is non-null");
+}
+
+@system unittest { // Baked-in Mizu JIT resolves frozen vtable function pointers and self-referential static pointers (`MEM-Static`, `O-Reloc`)
+	Fixture fixture;
+	openFixture(fixture,
+		"bin_t : type = (a: std.u64, b: std.u64) -> std.u64\n"
+		~ "bin_fp : type = std.types.function_pointer(bin_t)\n"
+		~ "bin_fp_ptr : type = compiler.pointer(bin_fp)\n"
+		~ "vt_add : bin_t = {\n"
+		~ "\tsum : std.u64 = std.integer.add(a, b)\n"
+		~ "\t_ : _ = std.return(sum)\n"
+		~ "}\n"
+		~ "vt_slot : bin_fp_ptr = std.static.allocate(bin_fp)\n"
+		~ "fp_add : bin_fp = std.functions.address(vt_add)\n"
+		~ "init_vt_t : type = (slot: bin_fp_ptr, fn_p: bin_fp) -> bin_fp_ptr\n"
+		~ "_ : type = compiler.always_comptime(init_vt_t)\n"
+		~ "init_vt : init_vt_t = {\n"
+		~ "\t_ : bin_fp = std.pointers.store(slot, fn_p)\n"
+		~ "\tfrozen : bin_fp_ptr = std.static.freeze_read_only(slot)\n"
+		~ "\t_ : _ = std.return(frozen)\n"
+		~ "}\n"
+		~ "vt_ro : bin_fp_ptr = init_vt(vt_slot, fp_add)\n"
+		~ "u64_ptr : type = compiler.pointer(std.u64)\n"
+		~ "u64_ptr_ptr : type = compiler.pointer(u64_ptr)\n"
+		~ "self_slot : u64_ptr_ptr = std.static.allocate(u64_ptr)\n"
+		~ "init_self_t : type = (s: u64_ptr_ptr) -> std.u64\n"
+		~ "_ : type = compiler.always_comptime(init_self_t)\n"
+		~ "init_self : init_self_t = {\n"
+		~ "\traw : u64_ptr = std.reinterpret_bits(s)\n"
+		~ "\t_ : u64_ptr = std.pointers.store(s, raw)\n"
+		~ "\tok : std.u64 = 1\n"
+		~ "\t_ : _ = std.return(ok)\n"
+		~ "}\n"
+		~ "_ : std.u64 = init_self(self_slot)\n"
+		~ "probe_relocs : (x: std.u64, y: std.u64) -> std.u64 = {\n"
+		~ "\tvt_rt : bin_fp_ptr = std.comptime_to_runtime(vt_ro)\n"
+		~ "\tf : bin_fp = std.pointers.load(vt_rt)\n"
+		~ "\tsum : std.u64 = f(x, y)\n"
+		~ "\ts_rt : u64_ptr_ptr = std.comptime_to_runtime(self_slot)\n"
+		~ "\tp_loaded : u64_ptr = std.pointers.load(s_rt)\n"
+		~ "\ta0 : std.u64 = std.reinterpret_bits(s_rt)\n"
+		~ "\ta1 : std.u64 = std.reinterpret_bits(p_loaded)\n"
+		~ "\tdiff : std.u64 = std.integer.subtract(a0, a1)\n"
+		~ "\tout : std.u64 = std.integer.add(sum, diff)\n"
+		~ "\t_ : _ = std.return(out)\n"
+		~ "}\n");
+	scope(exit) closeFixture(fixture);
+	assert(fp.dynarray.size(fixture.evaluation.diagnostics) == 0, "probe_relocs evaluates cleanly");
+	auto jit = doir.core.jit.create(fixture.evaluation);
+	scope(exit) doir.core.jit.free(jit);
+	ulong result;
+	result = 0;
+	immutable ulong[2] arguments = [17, 25];
+	assert(doir.core.jit.call(jit, "probe_relocs", arguments[], result), "executes probe_relocs on Mizu JIT");
+	assert(result == 42, "invokes frozen vtable fn pointer and resolves self-referential static pointer");
 }

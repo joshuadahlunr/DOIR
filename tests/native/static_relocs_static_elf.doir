@@ -1,0 +1,59 @@
+// backends: backends.freestanding_elf.doir
+// Static non-PIE x86-64 `ET_EXEC` (zero dynamic imports) testing statically patched data relocations (`O-Reloc`, `MEM-Static`).
+
+u8 : alias = std.numbers.u8
+i32 : alias = std.numbers.i32
+u64 : alias = std.numbers.u64
+byte_ptr : alias = std.byte_pointer
+
+bin_t : type = (a: i32, b: i32) -> i32
+_ : type = std.types.never_comptime(bin_t)
+bin_fp : type = std.types.function_pointer(bin_t)
+
+vt_add : bin_t = {
+	out : i32 = std.integer.add(a, b)
+	_ : _ = std.return(out)
+}
+
+Node : type = {
+	next : byte_ptr
+	label : byte_ptr
+	op : bin_fp
+	val : i32
+}
+Node_ptr : type = std.types.pointer(Node)
+f_node_next : std.meta.entity = std.meta.entity_of(Node.next)
+f_node_label : std.meta.entity = std.meta.entity_of(Node.label)
+f_node_op : std.meta.entity = std.meta.entity_of(Node.op)
+f_node_val : std.meta.entity = std.meta.entity_of(Node.val)
+
+tag_lit : std.c_string = "Z"
+tag_ro : byte_ptr = std.static.allocate_read_only(tag_lit)
+fp_add : bin_fp = std.functions.address(vt_add)
+
+node_mut : Node_ptr = std.static.allocate(Node)
+build_node_t : type = (slot: Node_ptr, lbl: byte_ptr, fn_p: bin_fp, v: i32) -> Node_ptr
+_ : type = std.types.always_comptime(build_node_t)
+build_node : build_node_t = {
+	raw : byte_ptr = std.reinterpret_bits(slot)
+	_ : byte_ptr = std.pointers.store_field(slot, f_node_next, raw)
+	_ : byte_ptr = std.pointers.store_field(slot, f_node_label, lbl)
+	_ : bin_fp = std.pointers.store_field(slot, f_node_op, fn_p)
+	_ : i32 = std.pointers.store_field(slot, f_node_val, v)
+	frozen : Node_ptr = std.static.freeze_read_only(slot)
+	_ : _ = std.return(frozen)
+}
+c12 : i32 = 12
+node_ro : Node_ptr = build_node(node_mut, tag_ro, fp_add, c12)
+
+n_rt : Node_ptr = std.comptime_to_runtime(node_ro)
+hop_raw : byte_ptr = std.pointers.load_field(n_rt, f_node_next)
+hop : Node_ptr = std.reinterpret_bits(hop_raw)
+lbl_rt : byte_ptr = std.pointers.load_field(hop, f_node_label)
+op_rt : bin_fp = std.pointers.load_field(hop, f_node_op)
+val_rt : i32 = std.pointers.load_field(hop, f_node_val)
+ch_rt : u8 = std.pointers.load(lbl_rt)
+ch32 : i32 = std.numbers.widen(ch_rt)
+// 'Z' (90) + 12 = 102
+sum : i32 = op_rt(ch32, val_rt)
+_ : _ = std.return(sum)

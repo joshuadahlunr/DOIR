@@ -371,6 +371,12 @@ struct ThinArtifact {
 	size_t slice = 0; /// Zero-based index of the target slice in `compiler.levels.bundle`.
 }
 
+/// Whether `placeSections` places all `StaticSlot`s from the store or omits them for single-function standalone JIT images.
+enum StaticPlacement : ubyte {
+	include, /// Place every `StaticSlot` from `evaluation.store` (full object emission).
+	omit, /// Skip `StaticSlot` placement (single-function in-process JIT images).
+}
+
 /// What a build's comptime has emitted: its sections, relocations, the files it asked for, thin slice artifacts, and the bit order it declared.
 struct Emission {
 	mixin ecrs.relation.Relates!"bitOrderSite";
@@ -382,6 +388,7 @@ struct Emission {
 	const(PlacedObject)* placed = null; /// Active placed object while `compiler_impl.write_object` runs, or null before placement.
 	fp.string.String outputPathOverride; /// Output path set by `compiler.build.*`, or empty for the format's default; owned.
 	OutputKind outputKind = OutputKind.executable; /// Requested output artifact kind (`O-Build`).
+	StaticPlacement staticPlacement = StaticPlacement.include; /// Whether `placeSections` includes store `StaticSlot`s.
 	BitOrder bitOrder; /// The order declared at `bitOrderSite`, or `undeclared`.
 }
 
@@ -756,7 +763,7 @@ bool placeSections(ref doir.core.evaluation.Evaluation evaluation, ref const Emi
 	if (!seedPlacedSections(evaluation, emission, output, pendingRelocs)) return abortPlacement(output);
 	if (!placeSectionPointers(evaluation, output)) return abortPlacement(output);
 	if (!placeContributions(evaluation, emission, target, contributions, output, pendingRelocs)) return abortPlacement(output);
-	if (!placeStaticSlots(evaluation, emission, target, output)) return abortPlacement(output);
+	if (emission.staticPlacement == StaticPlacement.include && !placeStaticSlots(evaluation, emission, target, output, pendingRelocs)) return abortPlacement(output);
 	if (!placeImportedSymbols(evaluation, importedCallees, fp.dynarray.slice(pendingRelocs), output)) return abortPlacement(output);
 	if (callTargets.length != 0 && !fp.dynarray.concatenate(output.callTargets, callTargets)) {
 		evaluation.refused = true;
@@ -765,10 +772,15 @@ bool placeSections(ref doir.core.evaluation.Evaluation evaluation, ref const Emi
 	assignSectionAddresses(emission, output);
 	RelocationContext context;
 	context.bigEndian = targetByteOrder(evaluation, target) != 0;
+	context.codeSection = findObjectSection(evaluation, emission, target, "code");
 	context.tlsDataSection = findObjectSection(evaluation, emission, target, "thread_local_data");
 	context.tlsZeroSection = findObjectSection(evaluation, emission, target, "thread_local_zero");
 	context.tlsNegativeOffset = targetObjectInteger(evaluation, target, "tls_negative_offset", 1) != 0;
 	context.keepAllRelocations = emission.outputKind == OutputKind.objectFile || targetObjectInteger(evaluation, target, "relocatable", 0) != 0;
+	context.keepDataAbsRelocations = emission.outputKind == OutputKind.pieExecutable
+		|| emission.outputKind == OutputKind.sharedLibrary
+		|| targetObjectInteger(evaluation, target, "dynamic_imports", 0) != 0
+		|| targetObjectInteger(evaluation, target, "keep_data_relocations", 0) != 0;
 	context.allowUnboundExternal = context.keepAllRelocations || emission.outputKind == OutputKind.sharedLibrary;
 	if (!resolveRelocations(evaluation, fp.dynarray.slice(pendingRelocs), context, output)) return abortPlacement(output);
 	output.ok = true;
@@ -1964,41 +1976,88 @@ private bool hasNonZeroByte(const(ubyte)[] bytes) {
 	return false;
 }
 
-private bool placeStaticSlots(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ecrs.registry.EntityId target, ref PlacedObject output) {
+private size_t chooseStaticSlotSection(doir.core.components.types.StaticRole role, bool initialized, bool hasRelocs, bool isDynamicTarget, size_t roSec, size_t roRelocSec, size_t dataSec, size_t zeroSec, size_t tlsDataSec, size_t tlsZeroSec) {
+	final switch (role) {
+		case doir.core.components.types.StaticRole.readOnly:
+			if (!hasRelocs) return roSec;
+			if (roRelocSec != fp.pointer.notFound) return roRelocSec;
+			if (isDynamicTarget && dataSec != fp.pointer.notFound) return dataSec;
+			return roSec;
+		case doir.core.components.types.StaticRole.data:
+			return dataSec;
+		case doir.core.components.types.StaticRole.zero:
+			return (initialized && dataSec != fp.pointer.notFound) ? dataSec : zeroSec;
+		case doir.core.components.types.StaticRole.threadLocal:
+			if (initialized && tlsDataSec != fp.pointer.notFound) return tlsDataSec;
+			return tlsZeroSec != fp.pointer.notFound ? tlsZeroSec : tlsDataSec;
+	}
+}
+
+private bool emitStaticSlotRelocations(
+	ref doir.core.evaluation.Evaluation evaluation,
+	ref PlacedSection placedSec,
+	size_t secIdx,
+	ulong slotOffset,
+	ecrs.registry.EntityId site,
+	const(doir.core.components.types.StaticRelocation)[] slotRelocs,
+	const(doir.core.std.memory.ComptimeRelocation)[] ctRelocs,
+	bool useComptimeRelocs,
+	ref fp.dynarray.DynamicArray!Relocation pendingRelocs,
+) {
+	auto secBytes = (placedSec.flags & SectionFlags.zeroFilled) != 0 ? null : fp.dynarray.slice(placedSec.bytes);
+	if (useComptimeRelocs) {
+		foreach (ref reloc; ctRelocs) {
+			immutable kind = reloc.widthBytes == 4 ? RelocationKind.absolute32 : RelocationKind.absolute64;
+			immutable absOff = slotOffset + reloc.offset;
+			if (secBytes.length != 0 && absOff + reloc.widthBytes <= secBytes.length)
+				secBytes[cast(size_t) absOff .. cast(size_t) (absOff + reloc.widthBytes)] = 0;
+			if (!fp.dynarray.pushBack(pendingRelocs, Relocation([site, reloc.target], secIdx, absOff, kind, reloc.addend))) {
+				evaluation.refused = true;
+				return false;
+			}
+		}
+		return true;
+	}
+	foreach (ref reloc; slotRelocs) {
+		immutable kind = reloc.widthBytes == 4 ? RelocationKind.absolute32 : RelocationKind.absolute64;
+		immutable absOff = slotOffset + reloc.offset;
+		if (secBytes.length != 0 && absOff + reloc.widthBytes <= secBytes.length)
+			secBytes[cast(size_t) absOff .. cast(size_t) (absOff + reloc.widthBytes)] = 0;
+		if (!fp.dynarray.pushBack(pendingRelocs, Relocation([site, reloc.target], secIdx, absOff, kind, reloc.addend))) {
+			evaluation.refused = true;
+			return false;
+		}
+	}
+	return true;
+}
+
+private bool placeStaticSlots(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ecrs.registry.EntityId target, ref PlacedObject output, ref fp.dynarray.DynamicArray!Relocation pendingRelocs) {
 	auto store = evaluation.store;
 	immutable compId = ecrs.registry.componentId!(doir.core.components.types.StaticSlot)();
 	auto storage = compId == fp.pointer.notFound ? null : ecrs.context.getStorage(cast(const) *store, compId);
 	if (storage is null || fp.dynarray.size(output.sections) == 0) return true;
 	immutable roSec = findObjectSection(evaluation, emission, target, "read_only");
+	immutable roRelocSec = findObjectSection(evaluation, emission, target, "read_only_relocated");
 	immutable dataSec = findObjectSection(evaluation, emission, target, "data");
 	immutable zeroSec = findObjectSection(evaluation, emission, target, "zero");
 	immutable tlsDataSec = findObjectSection(evaluation, emission, target, "thread_local_data");
 	immutable tlsZeroSec = findObjectSection(evaluation, emission, target, "thread_local_zero");
+	immutable isDynamicTarget = emission.outputKind == OutputKind.pieExecutable
+		|| emission.outputKind == OutputKind.sharedLibrary
+		|| targetObjectInteger(evaluation, target, "dynamic_imports", 0) != 0;
 	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
 		if (owner == ecrs.registry.invalidEntity) continue;
 		const slot = ecrs.context.getComponent!(doir.core.components.types.StaticSlot)(*store, owner);
 		const(ubyte)[] comptimeBytes = null;
-		if (slot.role == doir.core.components.types.StaticRole.zero || slot.role == doir.core.components.types.StaticRole.threadLocal)
+		const(doir.core.std.memory.ComptimeRelocation)[] ctRelocs = null;
+		if (slot.role != doir.core.components.types.StaticRole.readOnly) {
 			comptimeBytes = doir.core.std.memory.findStaticBytes(evaluation.comptimeMemory, owner);
-		immutable bool initialized = fp.dynarray.size(slot.bytes) != 0 || hasNonZeroByte(comptimeBytes);
-		size_t secIdx = fp.pointer.notFound;
-		final switch (slot.role) {
-			case doir.core.components.types.StaticRole.readOnly:
-				secIdx = roSec;
-				break;
-			case doir.core.components.types.StaticRole.data:
-				secIdx = dataSec;
-				break;
-			case doir.core.components.types.StaticRole.zero:
-				if (initialized && dataSec != fp.pointer.notFound) secIdx = dataSec;
-				else secIdx = zeroSec;
-				break;
-			case doir.core.components.types.StaticRole.threadLocal:
-				if (initialized && tlsDataSec != fp.pointer.notFound) secIdx = tlsDataSec;
-				else if (tlsZeroSec != fp.pointer.notFound) secIdx = tlsZeroSec;
-				else secIdx = tlsDataSec;
-				break;
+			ctRelocs = doir.core.std.memory.findStaticRelocations(evaluation.comptimeMemory, owner);
 		}
+		immutable useComptime = slot.role != doir.core.components.types.StaticRole.readOnly && comptimeBytes.length != 0;
+		immutable hasRelocs = useComptime ? (ctRelocs.length != 0) : (fp.dynarray.size(slot.relocations) != 0);
+		immutable initialized = fp.dynarray.size(slot.bytes) != 0 || hasNonZeroByte(comptimeBytes) || hasRelocs;
+		immutable secIdx = chooseStaticSlotSection(slot.role, initialized, hasRelocs, isDynamicTarget, roSec, roRelocSec, dataSec, zeroSec, tlsDataSec, tlsZeroSec);
 		if (secIdx == fp.pointer.notFound || secIdx >= fp.dynarray.size(output.sections)) continue;
 		auto placedSec = &output.sections[secIdx];
 		immutable alignVal = slot.alignBytes == 0 ? 1 : slot.alignBytes;
@@ -2013,6 +2072,8 @@ private bool placeStaticSlots(ref doir.core.evaluation.Evaluation evaluation, re
 			evaluation.refused = true;
 			return false;
 		}
+		if (hasRelocs && !emitStaticSlotRelocations(evaluation, *placedSec, secIdx, offset, slot.site, fp.dynarray.slice(slot.relocations), ctRelocs, useComptime, pendingRelocs))
+			return false;
 		immutable slotSize = slot.sizeBytes == 0 ? 1 : slot.sizeBytes;
 		if (!addPlacedSymbol(evaluation, output, owner, secIdx, offset, slotSize, false, null)) return false;
 	}
@@ -2241,10 +2302,12 @@ private void assignSectionAddresses(ref const Emission emission, ref PlacedObjec
 
 private struct RelocationContext {
 	bool bigEndian = false;
+	size_t codeSection = fp.pointer.notFound;
 	size_t tlsDataSection = fp.pointer.notFound;
 	size_t tlsZeroSection = fp.pointer.notFound;
 	bool tlsNegativeOffset = true;
 	bool keepAllRelocations = false;
+	bool keepDataAbsRelocations = false;
 	bool allowUnboundExternal = false;
 }
 
@@ -2264,7 +2327,10 @@ private bool resolveRelocations(ref doir.core.evaluation.Evaluation evaluation, 
 			cast(void) doir.core.evaluation.report(evaluation, reloc.site, diagnose.Kind.error, "I-Extern: unresolved external symbol has no definition or library binding", "define a body, bind it with `load_from_library`, or emit a relocatable object (`.o`) or shared library (`.so`)");
 			return false;
 		}
-		if (context.keepAllRelocations || targetSym.isImported
+		immutable keepDataReloc = context.keepDataAbsRelocations
+			&& reloc.section != context.codeSection
+			&& (reloc.kind == RelocationKind.absolute64 || reloc.kind == RelocationKind.absolute32);
+		if (context.keepAllRelocations || targetSym.isImported || keepDataReloc
 			|| reloc.kind == RelocationKind.threadLocalIndirectOffset32 || reloc.kind == RelocationKind.gotPcRelative32) {
 			if (!fp.dynarray.pushBack(output.relocations, reloc)) {
 				evaluation.refused = true;
@@ -2892,4 +2958,86 @@ version(unittest) {
 	assert(fp.string.slice(extSym.libraryPath).length == 0, "unbound extern has empty libraryPath");
 	assert(fp.dynarray.size(objPlaced.relocations) == 1, "one relocation preserved");
 	assert(objPlaced.relocations[0].kind == RelocationKind.gotPcRelative32, "GOTPCREL relocation preserved");
+}
+
+@system unittest { // placeStaticSlots routes readOnly+relocs to optional read_only_relocated or dynamic/static fallbacks and zeroes spans for H-Det
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+	scope(exit) doir.core.evaluation.free(evaluation);
+
+	Emission emission;
+	scope(exit) free(emission);
+	static size_t appendSection(ref Emission targetEmission, string sectionName, uint sectionFlags) {
+		Section sec;
+		sec.name = fp.string.clone(sectionName).get;
+		sec.flags = sectionFlags;
+		sec.alignment = 16;
+		assert(fp.dynarray.pushBack(targetEmission.sections, sec), "adds test section");
+		return fp.dynarray.size(targetEmission.sections) - 1;
+	}
+	immutable codeSec = appendSection(emission, ".text", SectionFlags.executable);
+	immutable roSec = appendSection(emission, ".rodata", 0);
+	immutable relroSec = appendSection(emission, ".data.rel.ro", SectionFlags.writable);
+	immutable dataSec = appendSection(emission, ".data", SectionFlags.writable);
+
+	static void addSecField(ref ecrs.context.Context context, ref doir.core.strings.Strings textPool, ref doir.core.components.ast.Block blk, string fieldName, size_t index) {
+		immutable ent = ecrs.context.addEntity(context);
+		cast(void) ecrs.context.setComponent!(doir.core.components.ast.Name)(context, ent, doir.core.components.ast.Name(doir.core.strings.intern(textPool, fieldName)));
+		cast(void) ecrs.context.setComponent!(doir.core.components.semantics.Comptime)(context, ent, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], index, doir.core.components.semantics.ComptimeKind.integer));
+		cast(void) fp.dynarray.pushBack(blk.related, ent);
+	}
+	static ecrs.registry.EntityId buildTarget(ref ecrs.context.Context context, ref doir.core.strings.Strings textPool, size_t codeIndex, size_t roIndex, size_t dataIndex, size_t relroIndex) {
+		immutable targetEntity = ecrs.context.addEntity(context);
+		immutable objectNs = ecrs.context.addEntity(context);
+		doir.core.components.ast.Block targetBlock, objectBlock;
+		assert(fp.dynarray.pushBack(targetBlock.related, objectNs), "adds object");
+		assert(ecrs.context.setComponent!(doir.core.components.ast.Name)(context, objectNs, doir.core.components.ast.Name(doir.core.strings.intern(textPool, "object"))), "names object");
+		addSecField(context, textPool, objectBlock, "code", codeIndex);
+		addSecField(context, textPool, objectBlock, "read_only", roIndex);
+		addSecField(context, textPool, objectBlock, "data", dataIndex);
+		if (relroIndex != fp.pointer.notFound) addSecField(context, textPool, objectBlock, "read_only_relocated", relroIndex);
+		assert(ecrs.context.setComponent!(doir.core.components.ast.Block)(context, objectNs, objectBlock), "sets object block");
+		assert(ecrs.context.setComponent!(doir.core.components.ast.Block)(context, targetEntity, targetBlock), "sets target block");
+		return targetEntity;
+	}
+	immutable targetWithRelro = buildTarget(store, strings, codeSec, roSec, dataSec, relroSec);
+	immutable targetNoRelro = buildTarget(store, strings, codeSec, roSec, dataSec, fp.pointer.notFound);
+
+	immutable targetData = ecrs.context.addEntity(store);
+	immutable roRelocSlot = ecrs.context.addEntity(store);
+	doir.core.components.types.StaticSlot tSlot = doir.core.components.types.StaticSlot([ecrs.registry.invalidEntity, targetData], doir.core.components.types.StaticRole.readOnly, 8, 8);
+	immutable ubyte[8] tBytes = [1, 2, 3, 4, 5, 6, 7, 8];
+	assert(fp.dynarray.concatenate(tSlot.bytes, tBytes[]), "fills targetData");
+	assert(ecrs.context.setComponent!(doir.core.components.types.StaticSlot)(store, targetData, tSlot), "sets targetData");
+	doir.core.components.types.StaticSlot rSlot = doir.core.components.types.StaticSlot([ecrs.registry.invalidEntity, roRelocSlot], doir.core.components.types.StaticRole.readOnly, 8, 8);
+	immutable ubyte[8] dirtyBytes = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11, 0x22];
+	assert(fp.dynarray.concatenate(rSlot.bytes, dirtyBytes[]), "fills dirty bytes");
+	assert(fp.dynarray.pushBack(rSlot.relocations, doir.core.components.types.StaticRelocation([targetData], 0, 4, 8)), "adds reloc");
+	assert(ecrs.context.setComponent!(doir.core.components.types.StaticSlot)(store, roRelocSlot, rSlot), "sets roRelocSlot");
+
+	emission.outputKind = OutputKind.pieExecutable;
+	PlacedObject piePlaced;
+	scope(exit) free(piePlaced);
+	assert(placeSections(evaluation, emission, targetWithRelro, ecrs.registry.invalidEntity, null, null, piePlaced), "PIE places cleanly");
+	const symPie = findPlacedSymbol(piePlaced, roRelocSlot);
+	assert(symPie !is null, "finds roRelocSlot in PIE");
+	assert(symPie.section == relroSec, "routes to read_only_relocated when declared");
+	assert(fp.dynarray.size(piePlaced.relocations) == 1, "retains data relocation in PIE");
+	foreach (byteVal; fp.dynarray.slice(piePlaced.sections[relroSec].bytes))
+		assert(byteVal == 0, "PIE zeroes relocated bytes for H-Det");
+
+	PlacedObject fallbackPie;
+	scope(exit) free(fallbackPie);
+	assert(placeSections(evaluation, emission, targetNoRelro, ecrs.registry.invalidEntity, null, null, fallbackPie), "fallback PIE places cleanly");
+	assert(findPlacedSymbol(fallbackPie, roRelocSlot).section == dataSec, "dynamic fallback routes to data section");
+
+	emission.outputKind = OutputKind.executable;
+	PlacedObject staticPlaced;
+	scope(exit) free(staticPlaced);
+	assert(placeSections(evaluation, emission, targetNoRelro, ecrs.registry.invalidEntity, null, null, staticPlaced), "static exec places cleanly");
+	assert(findPlacedSymbol(staticPlaced, roRelocSlot).section == roSec, "static fallback routes to read_only section");
+	assert(fp.dynarray.size(staticPlaced.relocations) == 0, "static exec resolves data relocation in place");
 }

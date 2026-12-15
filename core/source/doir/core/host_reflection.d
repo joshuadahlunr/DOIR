@@ -264,6 +264,27 @@ package(doir.core) extern(C) doir.core.host.HookResult wouldOverflowTruncateHook
 	return answer(result, doir.core.components.semantics.Comptime([retType], computed.bits, doir.core.components.semantics.ComptimeKind.integer));
 }
 
+private doir.core.host.HookResult reinterpretSymbolicPointer(
+	ref doir.core.evaluation.Evaluation evaluation,
+	ecrs.registry.EntityId site,
+	const doir.core.components.semantics.Comptime input,
+	ecrs.registry.EntityId toType,
+	doir.core.components.semantics.Comptime* result,
+) {
+	immutable toLayout = doir.core.types.layoutOf(evaluation, toType);
+	if (toLayout.isNull) return doir.core.host.HookResult.failed;
+	immutable ulong ptrBits = evaluation.targetPointerBits != 0 ? evaluation.targetPointerBits : size_t.sizeof * 8;
+	if (ptrBits != toLayout.get.size) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "N-Convert: `reinterpret_bits` requires source and destination types of equal bit size", "convert between types of identical size, or use `widen`, `truncate`, or `float_convert`");
+		return doir.core.host.HookResult.failed;
+	}
+	immutable shape = doir.core.types.shapeOf(*evaluation.store, toType);
+	const toPtr = shape == doir.core.types.Shape.pointer ? ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, toType) : null;
+	if (shape != doir.core.types.Shape.pointer || (toPtr !is null && toPtr.kind == doir.core.components.types.PointerKind.vector))
+		return doir.core.host.HookResult.pending;
+	return answer(result, input);
+}
+
 /// Package-internal `HostServices` hook `reinterpretBitsHook`.
 package(doir.core) extern(C) doir.core.host.HookResult reinterpretBitsHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) {
 	auto evaluation = &evaluationOf(host);
@@ -273,6 +294,9 @@ package(doir.core) extern(C) doir.core.host.HookResult reinterpretBitsHook(void*
 	if (destTypeComp is null) return doir.core.host.HookResult.pending;
 	ecrs.registry.EntityId toType = doir.core.types.demandThrough(*evaluation, destTypeComp.type);
 	if (evaluation.typeHook !is null) toType = evaluation.typeHook(evaluation.typeContext, toType);
+	if (given[0].kind == doir.core.components.semantics.ComptimeKind.staticPointer
+		|| given[0].kind == doir.core.components.semantics.ComptimeKind.bytes)
+		return reinterpretSymbolicPointer(*evaluation, site, given[0], toType, result);
 	if (given[0].entity == ecrs.registry.invalidEntity) return doir.core.host.HookResult.pending;
 	immutable fromLayout = doir.core.types.layoutOf(*evaluation, given[0].entity);
 	immutable toLayout = doir.core.types.layoutOf(*evaluation, toType);
@@ -301,7 +325,7 @@ package(doir.core) extern(C) doir.core.host.HookResult reinterpretBitsHook(void*
 	if (shape == doir.core.types.Shape.base && (flags & doir.core.components.ast.Flags.Float) != 0)
 		kind = doir.core.components.semantics.ComptimeKind.float_;
 	else if (shape == doir.core.types.Shape.pointer && !toIsVector)
-		kind = given[0].kind == doir.core.components.semantics.ComptimeKind.staticPointer ? doir.core.components.semantics.ComptimeKind.staticPointer : doir.core.components.semantics.ComptimeKind.pointer;
+		kind = doir.core.components.semantics.ComptimeKind.pointer;
 	if (given[0].kind == doir.core.components.semantics.ComptimeKind.vector) {
 		immutable size_t byteWidth = cast(size_t) ((toLayout.get.size + 7) / 8);
 		if (byteWidth > 8) return doir.core.host.HookResult.pending;

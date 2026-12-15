@@ -2113,10 +2113,15 @@ std : namespace = {
 		_ : type = types.always_comptime(allocate_aligned_t)
 		export allocate_aligned : allocate_aligned_t
 
-		// Allocates read-only static storage in `object.read_only` (`MEM-Static`, `MEM-String`): for a comptime value of type `T`, returns `pointer(T)`; for a comptime string literal (`c_string`), copies its UTF-8 bytes and zero terminator and returns a static `c_string`.
+		// Allocates read-only static storage in `object.read_only` (or `object.read_only_relocated` when relocated) (`MEM-Static`, `MEM-String`).
 		allocate_read_only_t : type = (T: deduced type, value: T) -> _
 		_ : type = types.always_comptime(allocate_read_only_t)
 		export allocate_read_only : allocate_read_only_t
+
+		// Seals a mutable static storage slot read-only after comptime initialization (`MEM-Static`, `MEM-Access`).
+		freeze_read_only_t : type = (Tptr: deduced type, slot: Tptr) -> Tptr
+		_ : type = types.always_comptime(freeze_read_only_t)
+		export freeze_read_only : freeze_read_only_t
 
 		// Allocates per-thread storage in `object.thread_local_data` / `object.thread_local_zero` (`MEM-TLS`); each OS or Mizu thread receives an independent copy of `T`.
 		export allocate_thread_local : allocate_t

@@ -38,6 +38,134 @@ export object : namespace = {
 
 	tls_negative_offset : compiler.pointer_sized = 0
 	dynamic_imports : compiler.pointer_sized = 0
+	keep_data_relocations : compiler.pointer_sized = 1
+}
+
+mizu_reloc : namespace = {
+	// Emits one 16-byte register-form Mizu opcode into `sec`.
+	emit_op : (sec: compiler.section, id: compiler.pointer_sized, out: compiler.assembler.register, a: compiler.assembler.register, b: compiler.assembler.register) -> void = {
+		nothing : void = void()
+		%64 : compiler.pointer_sized = 64
+		%16 : compiler.pointer_sized = 16
+		%0 : compiler.pointer_sized = 0
+		_ : compiler.pointer_sized = compiler.emit_bits(sec, id, %64)
+		_ : compiler.pointer_sized = compiler.emit_bits(sec, out, %16)
+		_ : compiler.pointer_sized = compiler.emit_bits(sec, a, %16)
+		_ : compiler.pointer_sized = compiler.emit_bits(sec, b, %16)
+		_ : compiler.pointer_sized = compiler.emit_bits(sec, %0, %16)
+		_ : _ = std.return(nothing)
+	}
+
+	// Emits one 16-byte immediate-form Mizu opcode into `sec`.
+	emit_imm : (sec: compiler.section, id: compiler.pointer_sized, out: compiler.assembler.register, imm: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		%64 : compiler.pointer_sized = 64
+		%32 : compiler.pointer_sized = 32
+		%16 : compiler.pointer_sized = 16
+		%0 : compiler.pointer_sized = 0
+		_ : compiler.pointer_sized = compiler.emit_bits(sec, id, %64)
+		_ : compiler.pointer_sized = compiler.emit_bits(sec, out, %16)
+		_ : compiler.pointer_sized = compiler.emit_bits(sec, imm, %32)
+		_ : compiler.pointer_sized = compiler.emit_bits(sec, %0, %16)
+		_ : _ = std.return(nothing)
+	}
+
+	// Reads the 32-bit Mizu function entry label number from the leading `label` opcode at `off` in `object.code`.
+	read_entry_label : (off: compiler.pointer_sized) -> compiler.pointer_sized = {
+		%8 : compiler.pointer_sized = 8
+		%10 : compiler.pointer_sized = 10
+		%11 : compiler.pointer_sized = 11
+		%12 : compiler.pointer_sized = 12
+		%13 : compiler.pointer_sized = 13
+		%16 : compiler.pointer_sized = 16
+		%24 : compiler.pointer_sized = 24
+		p0 : compiler.pointer_sized = std.integer.add(off, %10)
+		p1 : compiler.pointer_sized = std.integer.add(off, %11)
+		p2 : compiler.pointer_sized = std.integer.add(off, %12)
+		p3 : compiler.pointer_sized = std.integer.add(off, %13)
+		b0 : compiler.byte = compiler.sections.byte_at(object.code, p0)
+		b1 : compiler.byte = compiler.sections.byte_at(object.code, p1)
+		b2 : compiler.byte = compiler.sections.byte_at(object.code, p2)
+		b3 : compiler.byte = compiler.sections.byte_at(object.code, p3)
+		w0 : compiler.pointer_sized = std.numbers.widen(b0)
+		w1 : compiler.pointer_sized = std.numbers.widen(b1)
+		w2 : compiler.pointer_sized = std.numbers.widen(b2)
+		w3 : compiler.pointer_sized = std.numbers.widen(b3)
+		s1 : compiler.pointer_sized = std.shift_left(w1, %8)
+		s2 : compiler.pointer_sized = std.shift_left(w2, %16)
+		s3 : compiler.pointer_sized = std.shift_left(w3, %24)
+		a01 : compiler.pointer_sized = std.bitwise_or(w0, s1)
+		a23 : compiler.pointer_sized = std.bitwise_or(s2, s3)
+		lbl : compiler.pointer_sized = std.bitwise_or(a01, a23)
+		_ : _ = std.return(lbl)
+	}
+
+	// Emits startup Mizu opcodes into `file` patching every relocated pointer slot in `static_data` or `thread_local_data` (`O-Reloc`).
+	emit_static_patcher : (file: compiler.section) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		word_ptr : type = compiler.pointer(compiler.pointer_sized)
+		rel_cnt : compiler.pointer_sized = compiler.relocations.count()
+		ri_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(ri_c, zero)
+		more : block = {
+			ri : compiler.pointer_sized = std.pointers.load(ri_c)
+			go : machine.u1 = std.integer.is_less(ri, rel_cnt)
+			_ : _ = std.block_result(go)
+		}
+		step : block = {
+			ri : compiler.pointer_sized = std.pointers.load(ri_c)
+			rsec : compiler.section = compiler.relocations.section(ri)
+			is_stat : machine.u1 = std.integer.is_equal(rsec, object.static_data)
+			is_tls : machine.u1 = std.integer.is_equal(rsec, object.thread_local_data)
+			is_data : machine.u1 = std.logical_or(is_stat, is_tls)
+			patch_b : block = {
+				roff : compiler.pointer_sized = compiler.relocations.offset(ri)
+				rtgt : compiler.entity = compiler.relocations.target(ri)
+				radd : compiler.pointer_sized = compiler.relocations.addend(ri)
+				rkind : compiler.pointer_sized = compiler.relocations.kind(ri)
+				is_32 : machine.u1 = std.integer.is_equal(rkind, compiler.relocations.absolute_32)
+				// Compute destination address in `t15`.
+				tls_op_b : block = { _ : _ = std.block_result(instructions.core.load_tls_base) ; }
+				stat_op_b : block = { _ : _ = std.block_result(instructions.core.load_static_base) ; }
+				base_op : compiler.pointer_sized = std.if(is_tls, tls_op_b, stat_op_b)
+				_ : void = emit_op(file, base_op, machine.t15, machine.x0, machine.x0)
+				_ : void = emit_imm(file, instructions.core.load_immediate, machine.t16, roff)
+				_ : void = emit_op(file, instructions.core.add, machine.t15, machine.t15, machine.t16)
+				// Compute target address in `t16` (function entry label or static symbol offset).
+				tsec : compiler.section = compiler.symbols.section(rtgt)
+				toff : compiler.pointer_sized = compiler.symbols.offset(rtgt)
+				is_code : machine.u1 = std.integer.is_equal(tsec, object.code)
+				fn_b : block = {
+					lbl : compiler.pointer_sized = read_entry_label(toff)
+					_ : void = emit_imm(file, instructions.core.find_label, machine.t16, lbl)
+					_ : _ = std.block_result(nothing)
+				}
+				dat_b : block = {
+					total_off : compiler.pointer_sized = std.integer.add(toff, radd)
+					_ : void = emit_op(file, instructions.core.load_static_base, machine.t16, machine.x0, machine.x0)
+					_ : void = emit_imm(file, instructions.core.load_immediate, machine.t14, total_off)
+					_ : void = emit_op(file, instructions.core.add, machine.t16, machine.t16, machine.t14)
+					_ : _ = std.block_result(nothing)
+				}
+				_ : void = std.if(is_code, fn_b, dat_b)
+				// Store relocated pointer into `[t15]`.
+				st32_b : block = { _ : _ = std.block_result(instructions.unsafe.pointer_store_u32) ; }
+				st64_b : block = { _ : _ = std.block_result(instructions.unsafe.pointer_store_u64) ; }
+				st_op : compiler.pointer_sized = std.if(is_32, st32_b, st64_b)
+				_ : void = emit_op(file, st_op, machine.x0, machine.t16, machine.t15)
+				_ : _ = std.block_result(nothing)
+			}
+			skip_b : block = { _ : _ = std.block_result(nothing) ; }
+			_ : void = std.if(is_data, patch_b, skip_b)
+			nri : compiler.pointer_sized = std.integer.add(ri, one)
+			_ : compiler.pointer_sized = std.pointers.store(ri_c, nri)
+			_ : _ = std.block_result(nothing)
+		}
+		_ : void = std.while(more, step)
+		_ : _ = std.return(nothing)
+	}
 }
 
 export compiler_impl : namespace = {
@@ -98,6 +226,9 @@ export compiler_impl : namespace = {
 		_ : compiler.byte = compiler.emit_bytes(file, magic)
 		_ : compiler.pointer_sized = compiler.emit_bits(file, format_version, %16)
 		_ : compiler.pointer_sized = compiler.emit_bits(file, header_flags, %16)
+		emit_patch : block = { _ : void = mizu_reloc.emit_static_patcher(file) ; }
+		skip_patch : block = {}
+		_ : void = std.if(has_segments, emit_patch, skip_patch)
 		_ : compiler.section = compiler.sections.copy(file, object.code)
 		_ : compiler.pointer_sized = compiler.emit_bits(file, %0, %64)
 		_ : compiler.pointer_sized = compiler.emit_bits(file, %0, %64)

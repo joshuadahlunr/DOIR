@@ -22,8 +22,10 @@ static import doir.core.diagnostics;
 static import doir.core.evaluation;
 static import doir.core.folding;
 static import doir.core.host;
+static import doir.core.host_memory;
 static import doir.core.jit;
 static import doir.core.lowering;
+static import doir.core.mizu_jit;
 static import doir.core.positions;
 static import doir.core.profile;
 static import doir.core.regalloc;
@@ -250,6 +252,7 @@ private struct ReturnKind {
 private struct CallArguments {
 	doir.core.lowering.KeyEntry[maxComptimeSpecKeys] specKeys;
 	size_t specCount = 0;
+	doir.core.components.semantics.Comptime[doir.core.lowering.maxArguments] runtimeValues;
 	ulong[doir.core.lowering.maxArguments] runtimeArgs;
 	doir.core.regalloc.RegisterClass[doir.core.lowering.maxArguments] argClasses;
 	size_t runtimeArgCount = 0;
@@ -258,6 +261,7 @@ private struct CallArguments {
 private struct HookSession {
 	doir.core.evaluation.Evaluation* evaluation = null;
 	doir.core.std.memory.ComptimeMemory* memory = null;
+	doir.core.jit.Jit* activeJit = null;
 	ecrs.registry.EntityId rootCall = ecrs.registry.invalidEntity;
 	bool hookFailed = false;
 	bool hookPending = false;
@@ -327,7 +331,7 @@ private doir.core.host.HookResult executeInJit(
 	doir.core.std.os.OsTable* activeOsTable;
 	activeOsTable = runner.osTableOverride !is null ? runner.osTableOverride : &defaultOsTable;
 
-	auto session = HookSession(&evaluation, activeMemory, call, false, false);
+	auto session = HookSession(&evaluation, activeMemory, null, call, false, false);
 	immutable seconds = runner.timeout > 0 ? runner.timeout : guessTimeout(runner.programBytes);
 	immutable deadlineNs = bc.thread.monotonicNanoseconds() + cast(ulong) (seconds * 1e9);
 
@@ -345,6 +349,7 @@ private doir.core.host.HookResult executeInJit(
 		activeJit = &localJit;
 	}
 	scope(exit) if (ownLocalJit) doir.core.jit.free(localJit);
+	session.activeJit = activeJit;
 
 	doir.core.jit.JitComptimeConfig config;
 	config.comptimeMode = true;
@@ -355,6 +360,13 @@ private doir.core.host.HookResult executeInJit(
 	config.statementContext = &session;
 	doir.core.jit.setComptimeConfig(*activeJit, config);
 
+	ulong[doir.core.lowering.maxArguments] resolvedArgs;
+	foreach (i; 0 .. split.runtimeArgCount) {
+		if (!resolveComptimeArgBits(evaluation, *activeMemory, activeJit, split.runtimeValues[i], resolvedArgs[i]))
+			return policy == FailurePolicy.reportErrors ? doir.core.host.HookResult.failed
+				: pending(evaluation, call, "the comptime host could not materialize a static pointer argument");
+	}
+
 	immutable reported = fp.dynarray.size(evaluation.diagnostics);
 	ulong rawResult;
 	rawResult = 0;
@@ -363,7 +375,7 @@ private doir.core.host.HookResult executeInJit(
 		*activeJit,
 		routine,
 		split.specKeys[0 .. split.specCount],
-		split.runtimeArgs[0 .. split.runtimeArgCount],
+		resolvedArgs[0 .. split.runtimeArgCount],
 		split.argClasses[0 .. split.runtimeArgCount],
 		returnKind.regClass,
 		rawResult,
@@ -468,9 +480,12 @@ private extern(C) bool dispatchStatementHook(
 	final switch (doir.core.folding.foldCallWith(*evaluation, realSite, callTarget, arguments[0 .. argCount], folded)) {
 		case doir.core.folding.Folding.folded:
 			if (folded.kind == doir.core.components.semantics.ComptimeKind.staticPointer) {
-				*isPending = true;
-				session.hookPending = true;
-				return false;
+				if (session.memory is null || !resolveComptimeArgBits(*evaluation, *session.memory, session.activeJit, folded, *resultBits)) {
+					*isPending = true;
+					session.hookPending = true;
+					return false;
+				}
+				return true;
 			}
 			*resultBits = encodeComptimeRegisterBits(folded);
 			return true;
@@ -482,6 +497,59 @@ private extern(C) bool dispatchStatementHook(
 			session.hookFailed = true;
 			return false;
 	}
+}
+
+private bool resolveComptimeFnHandle(ref doir.core.std.memory.ComptimeMemory memory, doir.core.jit.Jit* activeJit, ecrs.registry.EntityId fnEntity, ref ulong handle) @trusted {
+	if (activeJit !is null && activeJit.hostBox !is null) {
+		immutable fnSlot = doir.core.jit.resolveFunctionSlot(activeJit.hostBox, fnEntity);
+		if (fnSlot != fp.pointer.notFound) {
+			if (activeJit.activeEngine !is null && activeJit.activeEngine.addressOfSlot !is null && activeJit.runtime !is null) {
+				if (auto nativeAddr = activeJit.activeEngine.addressOfSlot(activeJit.runtime, fnSlot)) {
+					handle = cast(ulong) cast(size_t) nativeAddr;
+					cast(void) doir.core.std.memory.registerFunctionAddress(memory, fnEntity, handle);
+					return true;
+				}
+			}
+			handle = doir.core.mizu_jit.mizuComptimeFnTag | cast(ulong) (fnSlot + 1);
+			cast(void) doir.core.std.memory.registerFunctionAddress(memory, fnEntity, handle);
+			return true;
+		}
+	}
+	handle = doir.core.std.memory.registerSymbolicTarget(memory, fnEntity);
+	return handle != 0;
+}
+
+private bool resolveComptimeArgBits(ref doir.core.evaluation.Evaluation evaluation, ref doir.core.std.memory.ComptimeMemory memory, doir.core.jit.Jit* activeJit, ref const doir.core.components.semantics.Comptime value, ref ulong bits) @trusted {
+	if (value.kind != doir.core.components.semantics.ComptimeKind.staticPointer) {
+		bits = encodeComptimeRegisterBits(value);
+		return true;
+	}
+	if (value.entity == ecrs.registry.invalidEntity) {
+		bits = value.bits;
+		return true;
+	}
+	if (const slot = ecrs.context.findComponent!(doir.core.components.types.StaticSlot)(*evaluation.store, value.entity)) {
+		ubyte* base = null;
+		if (!doir.core.host_memory.materializeStaticSlot(evaluation, memory, value.entity, base)) return false;
+		foreach (ref reloc; fp.dynarray.slice(slot.relocations)) {
+			if (reloc.target == ecrs.registry.invalidEntity || !doir.core.evaluation.hasBody(*evaluation.store, reloc.target)) continue;
+			ulong fnHandle;
+			fnHandle = 0;
+			if (!resolveComptimeFnHandle(memory, activeJit, reloc.target, fnHandle)) return false;
+			immutable entry = doir.core.std.memory.ComptimeRelocation(reloc.offset, reloc.target, reloc.addend, reloc.widthBytes);
+			cast(void) doir.core.std.memory.seedStaticRelocation(memory, value.entity, entry, fnHandle);
+		}
+		bits = cast(ulong) cast(size_t) (base + cast(ptrdiff_t) value.bits);
+		return true;
+	}
+	if (doir.core.evaluation.hasBody(*evaluation.store, value.entity))
+		return resolveComptimeFnHandle(memory, activeJit, value.entity, bits);
+	immutable locality = doir.core.host_memory.isThreadLocalEntity(evaluation, value.entity)
+		? doir.core.std.memory.StaticLocality.threadLocal : doir.core.std.memory.StaticLocality.global;
+	immutable anchor = doir.core.std.memory.registerSymbolicTarget(memory, value.entity, locality);
+	if (anchor == 0) return false;
+	bits = cast(ulong) (cast(long) anchor + cast(long) value.bits);
+	return true;
 }
 
 private ulong encodeComptimeRegisterBits(ref const doir.core.components.semantics.Comptime value) {
@@ -511,7 +579,7 @@ private doir.core.components.semantics.Comptime reconstructOperand(
 	if (isEntityType(evaluation, type))
 		return doir.core.components.semantics.Comptime([cast(ecrs.registry.EntityId) bits], 0, doir.core.components.semantics.ComptimeKind.entity);
 	if (doir.core.types.shapeOf(*store, type) == doir.core.types.Shape.pointer) {
-		if ((bits & doir.core.components.semantics.comptimeBytesTag) != 0 && isBytePointerType(evaluation, type))
+		if ((bits & doir.core.components.semantics.comptimeBytesMask) == doir.core.components.semantics.comptimeBytesTag && isBytePointerType(evaluation, type))
 			return doir.core.components.semantics.Comptime([type], bits & 0xFFFF_FFFFUL, doir.core.components.semantics.ComptimeKind.bytes);
 		if (bits == 0 || (memory !is null && doir.core.std.memory.ownsAddress(*memory, cast(const(ubyte)*) cast(size_t) bits)))
 			return doir.core.components.semantics.Comptime([type], bits, doir.core.components.semantics.ComptimeKind.pointer);
@@ -563,6 +631,7 @@ private bool splitCallArguments(
 			if (output.runtimeArgCount >= output.runtimeArgs.length) return false;
 			immutable argType = valueTypeOf(evaluation, boundValue, paramType);
 			output.argClasses[output.runtimeArgCount] = doir.core.regalloc.registerClassOf(evaluation, argType);
+			output.runtimeValues[output.runtimeArgCount] = boundValue;
 			output.runtimeArgs[output.runtimeArgCount++] = encodeComptimeRegisterBits(boundValue);
 		}
 	}
@@ -659,9 +728,18 @@ private doir.core.host.HookResult writeReturnValue(
 				result = doir.core.components.semantics.Comptime([cast(ecrs.registry.EntityId) rawResult], 0, doir.core.components.semantics.ComptimeKind.entity);
 			return doir.core.host.HookResult.done;
 		case ReturnCategory.pointer:
-			if ((rawResult & doir.core.components.semantics.comptimeBytesTag) != 0 && isBytePointerType(evaluation, returnKind.type)) {
+			if ((rawResult & doir.core.components.semantics.comptimeBytesMask) == doir.core.components.semantics.comptimeBytesTag && isBytePointerType(evaluation, returnKind.type)) {
 				result = doir.core.components.semantics.Comptime([returnKind.type], rawResult & 0xFFFF_FFFFUL, doir.core.components.semantics.ComptimeKind.bytes);
 				return doir.core.host.HookResult.done;
+			}
+			if (rawResult != 0 && memory !is null) {
+				immutable resolved = doir.core.std.memory.resolvePointerTarget(*memory, rawResult);
+				if ((resolved.kind == doir.core.std.memory.PointerTargetKind.relocatable
+					|| resolved.kind == doir.core.std.memory.PointerTargetKind.threadLocal)
+					&& resolved.target != ecrs.registry.invalidEntity) {
+					result = doir.core.components.semantics.Comptime([resolved.target], cast(ulong) resolved.addend, doir.core.components.semantics.ComptimeKind.staticPointer);
+					return doir.core.host.HookResult.done;
+				}
 			}
 			immutable owned = rawResult != 0 && memory !is null && doir.core.std.memory.ownsAddress(*memory, cast(const(ubyte)*) cast(size_t) rawResult);
 			immutable ptrKind = (!owned && rawResult != 0 && isBytePointerType(evaluation, returnKind.type))

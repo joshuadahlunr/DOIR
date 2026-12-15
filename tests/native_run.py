@@ -550,6 +550,138 @@ def check_extern_globals():
 	return []
 
 
+def check_static_relocs_pie_and_static():
+	"""Verifies PIE static relocations (`GNU_RELRO`, `.data.rel.ro`, `H-Det`) and static non-PIE `ET_EXEC` patched data relocations."""
+	readelf = shutil.which("readelf")
+	with tempfile.TemporaryDirectory() as directory:
+		jit_dir = pathlib.Path(directory) / "jit"
+		mizu_dir = pathlib.Path(directory) / "mizu"
+		static_dir = pathlib.Path(directory) / "static"
+		jit_dir.mkdir()
+		mizu_dir.mkdir()
+		static_dir.mkdir()
+		pie_src = NATIVE_DIR / "static_relocs.doir"
+		built_jit = build_program(pie_src, jit_dir)
+		if built_jit.returncode != 0:
+			return [f"static_relocs PIE (jit): build failed (exit {built_jit.returncode}): {built_jit.stderr.strip()}"]
+		built_mizu = subprocess.run([str(DOIR), "--comptime-host=mizu", str(pie_src)], cwd=mizu_dir, capture_output=True, text=True, timeout=120)
+		if built_mizu.returncode != 0:
+			return [f"static_relocs PIE (mizu): build failed (exit {built_mizu.returncode}): {built_mizu.stderr.strip()}"]
+		pie_jit = jit_dir / "program"
+		pie_mizu = mizu_dir / "program"
+		if not pie_jit.exists() or not pie_mizu.exists():
+			return ["static_relocs PIE: missing `program` artifact"]
+		if pie_jit.read_bytes() != pie_mizu.read_bytes():
+			return ["static_relocs PIE: `H-Det` mismatch between `--comptime-host=jit` and `--comptime-host=mizu`"]
+		problems = check_readelf(pie_jit, expect_dynamic=True, required_symbols=("stdout", "fflush", "exit"))
+		if problems:
+			return problems
+		if readelf is not None:
+			re_pie = subprocess.run([readelf, "-lW", "-rW", str(pie_jit)], capture_output=True, text=True, timeout=30)
+			for token in ("GNU_RELRO", ".data.rel.ro", "R_X86_64_RELATIVE", "R_X86_64_64"):
+				if token not in re_pie.stdout:
+					return [f"static_relocs PIE: readelf missing `{token}`"]
+		if can_execute_linux_x64():
+			os.chmod(pie_jit, 0o755)
+			ran = subprocess.run([str(pie_jit)], capture_output=True, text=True, timeout=30)
+			if ran.returncode != 0:
+				return [f"static_relocs PIE: exited {ran.returncode}, expected 0"]
+		static_src = NATIVE_DIR / "static_relocs_static_elf.doir"
+		built_static = build_program(static_src, static_dir)
+		if built_static.returncode != 0:
+			return [f"static_relocs_static_elf: build failed (exit {built_static.returncode}): {built_static.stderr.strip()}"]
+		static_bin = static_dir / "program.elf"
+		if not static_bin.exists():
+			return ["static_relocs_static_elf: missing `program.elf` artifact"]
+		problems = check_readelf(static_bin, expect_dynamic=False)
+		if problems:
+			return problems
+		if readelf is not None:
+			re_st = subprocess.run([readelf, "-hW", "-SW", "-x", ".data.rel.ro", str(static_bin)], capture_output=True, text=True, timeout=30)
+			for token in ("EXEC (Executable file)", ".data.rel.ro", "00205000", "00105000"):
+				if token not in re_st.stdout:
+					return [f"static_relocs_static_elf: readelf missing `{token}`:\n{re_st.stdout}"]
+	return []
+
+
+def check_static_relocs_lib_and_negatives():
+	"""Verifies mixed-C `.o`/`.so` static data relocations and negative `MEM-Escape`, `MEM-TLS`, and frozen `MEM-Access` diagnostics."""
+	with tempfile.TemporaryDirectory() as directory:
+		out_dir = pathlib.Path(directory)
+		script = NATIVE_DIR / f".static_relocs_build_{os.getpid()}.doir"
+		try:
+			script.write_text(
+				"// backends: backends.linux_elf.doir\n"
+				'src : compiler.byte_pointer = "static_relocs_lib.doir"\n'
+				'o_out : compiler.byte_pointer = "static_relocs_lib.o"\n'
+				'so_out : compiler.byte_pointer = "libstatic_relocs.so"\n'
+				"_ : compiler.pointer_sized = compiler.build.object_file(src, targets.linux, o_out)\n"
+				"_ : compiler.pointer_sized = compiler.build.native_library(src, targets.linux, so_out)\n",
+				encoding="utf-8",
+			)
+			built = build_program(script, directory)
+		finally:
+			if script.exists():
+				script.unlink()
+		if built.returncode != 0:
+			return [f"static_relocs_lib: .o/.so build failed (exit {built.returncode}): {built.stderr.strip()}"]
+		obj_path = out_dir / "static_relocs_lib.o"
+		so_path = out_dir / "libstatic_relocs.so"
+		if not obj_path.exists() or not so_path.exists():
+			return ["static_relocs_lib: missing `.o` or `.so` artifact"]
+		readelf = shutil.which("readelf")
+		if readelf is not None:
+			re_o = subprocess.run([readelf, "-sW", "-rW", str(obj_path)], capture_output=True, text=True, timeout=30)
+			if re_o.returncode != 0 or re_o.stderr.strip():
+				return [f"static_relocs_lib.o: readelf failed: {re_o.stderr.strip()}"]
+			for token in (".rela.data.rel.ro", ".rela.data", "R_X86_64_64", "doir_ops", "doir_node", "doir_ext_ref", "doir_desc", "c_host_arr"):
+				if token not in re_o.stdout:
+					return [f"static_relocs_lib.o: readelf missing `{token}`"]
+			re_so = subprocess.run([readelf, "-lW", "-rW", str(so_path)], capture_output=True, text=True, timeout=30)
+			if re_so.returncode != 0 or re_so.stderr.strip():
+				return [f"libstatic_relocs.so: readelf failed: {re_so.stderr.strip()}"]
+			for token in ("GNU_RELRO", ".data.rel.ro", "R_X86_64_RELATIVE", "R_X86_64_64"):
+				if token not in re_so.stdout:
+					return [f"libstatic_relocs.so: readelf missing `{token}`"]
+		cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+		if can_execute_linux_x64() and cc is not None:
+			host_c = NATIVE_DIR / "static_relocs_host.c"
+			bin_o = out_dir / "relocs_o"
+			comp_o = subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", str(host_c), str(obj_path), "-o", str(bin_o)], capture_output=True, text=True, timeout=30)
+			if comp_o.returncode != 0:
+				return [f"static_relocs .o link failed:\n{comp_o.stderr.strip()}"]
+			run_o = subprocess.run([str(bin_o)], capture_output=True, text=True, timeout=30)
+			if run_o.returncode != 0:
+				return [f"static_relocs .o run failed (exit {run_o.returncode}): {run_o.stderr.strip()}"]
+			bin_so = out_dir / "relocs_so"
+			comp_so = subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--export-dynamic", str(host_c), str(so_path), f"-Wl,-rpath,{directory}", "-o", str(bin_so)], capture_output=True, text=True, timeout=30)
+			if comp_so.returncode != 0:
+				return [f"static_relocs .so link failed:\n{comp_so.stderr.strip()}"]
+			run_so = subprocess.run([str(bin_so)], capture_output=True, text=True, timeout=30)
+			if run_so.returncode != 0:
+				return [f"static_relocs .so run failed (exit {run_so.returncode}): {run_so.stderr.strip()}"]
+		negatives = (
+			("escape_stack", "// backends: backends.linux_elf.doir\ni32_ptr : type = std.types.pointer(std.numbers.i32)\ni32_ptr_ptr : type = std.types.pointer(i32_ptr)\nslot : i32_ptr_ptr = std.static.allocate(i32_ptr)\ninit_t : type = (s: i32_ptr_ptr) -> std.numbers.i32\n_ : type = std.types.always_comptime(init_t)\ninit : init_t = {\n\tlocal : i32_ptr = std.stack.allocate(std.numbers.i32)\n\t_ : i32_ptr = std.pointers.store(s, local)\n\tok : std.numbers.i32 = 1\n\t_ : _ = std.return(ok)\n}\n_ : std.numbers.i32 = init(slot)\n", "MEM-Escape:"),
+			("escape_heap", "// backends: backends.linux_elf.doir\nbyte_ptr_ptr : type = std.types.pointer(std.byte_pointer)\nslot : byte_ptr_ptr = std.static.allocate(std.byte_pointer)\ninit_t : type = (s: byte_ptr_ptr) -> std.numbers.i32\n_ : type = std.types.always_comptime(init_t)\ninit : init_t = {\n\tsz : std.pointer_sized = 16\n\tal : std.pointer_sized = 8\n\thp : std.byte_pointer = std.os.heap.allocate(sz, al)\n\t_ : std.byte_pointer = std.pointers.store(s, hp)\n\tok : std.numbers.i32 = 1\n\t_ : _ = std.return(ok)\n}\n_ : std.numbers.i32 = init(slot)\n", "MEM-Escape:"),
+			("escape_raw_str", "// backends: backends.linux_elf.doir\nbyte_ptr_ptr : type = std.types.pointer(std.byte_pointer)\nslot : byte_ptr_ptr = std.static.allocate(std.byte_pointer)\nraw : std.c_string = \"ephemeral\"\ninit_t : type = (s: byte_ptr_ptr, p: std.byte_pointer) -> std.numbers.i32\n_ : type = std.types.always_comptime(init_t)\ninit : init_t = {\n\t_ : std.byte_pointer = std.pointers.store(s, p)\n\tok : std.numbers.i32 = 1\n\t_ : _ = std.return(ok)\n}\n_ : std.numbers.i32 = init(slot, raw)\n", "MEM-Escape:"),
+			("tls_in_static", "// backends: backends.linux_elf.doir\ni32_ptr : type = std.types.pointer(std.numbers.i32)\ni32_ptr_ptr : type = std.types.pointer(i32_ptr)\nslot : i32_ptr_ptr = std.static.allocate(i32_ptr)\ntls_v : i32_ptr = std.static.allocate_thread_local(std.numbers.i32)\ninit_t : type = (s: i32_ptr_ptr, t: i32_ptr) -> std.numbers.i32\n_ : type = std.types.always_comptime(init_t)\ninit : init_t = {\n\t_ : i32_ptr = std.pointers.store(s, t)\n\tok : std.numbers.i32 = 1\n\t_ : _ = std.return(ok)\n}\n_ : std.numbers.i32 = init(slot, tls_v)\n", "MEM-TLS:"),
+			("write_frozen", "// backends: backends.linux_elf.doir\ni32_ptr : type = std.types.pointer(std.numbers.i32)\nslot : i32_ptr = std.static.allocate(std.numbers.i32)\ninit_t : type = (s: i32_ptr) -> std.numbers.i32\n_ : type = std.types.always_comptime(init_t)\ninit : init_t = {\n\tfr : i32_ptr = std.static.freeze_read_only(s)\n\tv : std.numbers.i32 = 9\n\t_ : std.numbers.i32 = std.pointers.store(fr, v)\n\tok : std.numbers.i32 = 1\n\t_ : _ = std.return(ok)\n}\n_ : std.numbers.i32 = init(slot)\n", "MEM-Access:"),
+			("freeze_tls", "// backends: backends.linux_elf.doir\ni32_ptr : type = std.types.pointer(std.numbers.i32)\ntls_v : i32_ptr = std.static.allocate_thread_local(std.numbers.i32)\n_ : i32_ptr = std.static.freeze_read_only(tls_v)\n", "MEM-TLS:"),
+		)
+		for tag, src_text, rule in negatives:
+			neg_path = NATIVE_DIR / f".neg_reloc_{tag}_{os.getpid()}.doir"
+			try:
+				neg_path.write_text(src_text, encoding="utf-8")
+				ran = build_program(neg_path, directory)
+			finally:
+				if neg_path.exists():
+					neg_path.unlink()
+			out_text = ran.stdout + ran.stderr
+			if ran.returncode == 0 or rule not in out_text:
+				return [f"static_relocs negative `{tag}` expected `{rule}` failure, got rc={ran.returncode}:\n{out_text.strip()}"]
+	return []
+
+
 def check_debug_print():
 	"""Verifies `doir --debug-print` prints ECRS-annotated source IR and lowered flat-ANF IR without writing artifacts."""
 	with tempfile.TemporaryDirectory() as directory:
@@ -588,6 +720,8 @@ def main():
 		("align.doir", lambda: check_linux_elf("align.doir", "align ok\n", 0, ("write", "exit"), expect_tls=True)),
 		("extern_libc_stdout.doir", lambda: check_linux_elf("extern_libc_stdout.doir", "stdout ok\n", 0, ("stdout", "fwrite", "fflush", "exit"))),
 		("extern_globals_lib.doir", check_extern_globals),
+		("static_relocs PIE/static", check_static_relocs_pie_and_static),
+		("static_relocs .o/.so/negatives", check_static_relocs_lib_and_negatives),
 		("fp_tail.doir", lambda: check_linux_elf("fp_tail.doir", "fp_tail ok\n", 0, ("write", "exit"))),
 		("sysv_abi.doir", check_sysv_abi),
 		("multipath_lib.doir", lambda: check_linux_elf("multipath_lib.doir", "multipath ok\n", 0, ("write", "exit", "dlopen", "dlsym"))),

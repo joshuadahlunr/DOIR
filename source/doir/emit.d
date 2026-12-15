@@ -31,6 +31,7 @@ static import doir.core.positions;
 static import doir.core.profile;
 static import doir.core.regalloc;
 static import doir.core.resolution;
+static import doir.core.std.memory;
 static import doir.core.strings;
 static import doir.core.types;
 static import doir.passes;
@@ -1308,10 +1309,44 @@ private bool seedWorklist(ref const EmitState state, ref const doir.core.evaluat
 	return true;
 }
 
+private bool enqueueRelocationTarget(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId targetEntity, FunctionKey rootKey, ref fp.dynarray.DynamicArray!FunctionKey worklist, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) imports) {
+	if (targetEntity == ecrs.registry.invalidEntity) return true;
+	auto store = evaluation.store;
+	if (doir.core.evaluation.hasBody(*store, targetEntity))
+		return enqueueRoutineKey(targetEntity, rootKey, worklist);
+	if (ecrs.context.hasComponent!(doir.core.components.types.StaticSlot)(*store, targetEntity)
+		|| ecrs.context.hasComponent!(doir.core.components.types.SectionPointer)(*store, targetEntity))
+		return true;
+	if (ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*store, targetEntity)
+		|| doir.core.types.isExternDataDeclaration(*store, targetEntity)
+		|| doir.core.types.isExternFunctionPrototype(*store, targetEntity)) {
+		foreach (existing; fp.dynarray.slice(imports))
+			if (existing == targetEntity) return true;
+		return fp.dynarray.pushBack(imports, targetEntity);
+	}
+	return true;
+}
+
+private bool seedStaticRelocationTargets(ref doir.core.evaluation.Evaluation evaluation, FunctionKey rootKey, ref fp.dynarray.DynamicArray!FunctionKey worklist, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) imports) {
+	immutable compId = ecrs.registry.componentId!(doir.core.components.types.StaticSlot)();
+	auto storage = compId == fp.pointer.notFound ? null : ecrs.context.getStorage(*evaluation.store, compId);
+	if (storage is null) return true;
+	foreach (owner; ecrs.storage.slotOwnersOf(*storage)) {
+		if (owner == ecrs.registry.invalidEntity) continue;
+		const slot = ecrs.context.getComponent!(doir.core.components.types.StaticSlot)(*evaluation.store, owner);
+		foreach (ref reloc; fp.dynarray.slice(slot.relocations))
+			if (!enqueueRelocationTarget(evaluation, reloc.target, rootKey, worklist, imports)) return false;
+		foreach (ref reloc; doir.core.std.memory.findStaticRelocations(evaluation.comptimeMemory, owner))
+			if (!enqueueRelocationTarget(evaluation, reloc.target, rootKey, worklist, imports)) return false;
+	}
+	return true;
+}
+
 private doir.core.lowering.Lowered collectReachable(ref doir.query.QueryEngine engine, ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, FunctionKey rootKey, ref fp.dynarray.DynamicArray!FunctionKey worklist, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) imports, bool recordStats) {
 	if (!seedWorklist(state, evaluation, rootKey, worklist)) return refuseEmit(evaluation);
+	if (!seedStaticRelocationTargets(evaluation, rootKey, worklist, imports)) return refuseEmit(evaluation);
 	if (!state.emitProgramRoot) {
-		if (recordStats) state.runtimeLines = state.exportedEntries.length;
+		if (recordStats) state.runtimeLines = fp.dynarray.size(worklist);
 		if (fp.dynarray.size(worklist) == 0) return doir.core.lowering.Lowered.done;
 	}
 	for (size_t index = 0; index < fp.dynarray.size(worklist); ++index) {

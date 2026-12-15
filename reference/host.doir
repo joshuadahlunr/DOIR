@@ -150,6 +150,7 @@ host_services : namespace = {
 		allocate : (T: compiler.entity) -> std.byte_pointer
 		allocate_aligned : (T: compiler.entity, alignment_bytes: std.pointer_sized) -> std.byte_pointer
 		allocate_read_only : (T: compiler.entity, value: compiler.entity) -> std.byte_pointer
+		freeze_read_only : (Tptr: compiler.entity, slot: std.byte_pointer) -> std.byte_pointer
 		allocate_thread_local : (T: compiler.entity) -> std.byte_pointer
 		allocate_thread_local_aligned : (T: compiler.entity, alignment_bytes: std.pointer_sized) -> std.byte_pointer
 	}
