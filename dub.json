@@ -111,6 +111,19 @@
 			"targetName": "gen-mizu"
 		},
 		{
+			"name": "library",
+			"targetType": "sourceLibrary",
+			"sourcePaths": [
+				"source"
+			],
+			"excludedSourceFiles": [
+				"source/main.d"
+			],
+			"importPaths": [
+				"source"
+			]
+		},
+		{
 			"name": "capi-static",
 			"targetType": "staticLibrary",
 			"sourcePaths": [
