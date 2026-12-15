@@ -238,6 +238,106 @@ bool isExternFunctionPrototype(ref const ecrs.context.Context store, ecrs.regist
 	return shapeOf(store, through(store, declared.type)) == Shape.function_;
 }
 
+/// Reports whether `functionType` is a function type whose final parameter has type `pack` (`F-Pack`).
+///
+/// Params:
+///   evaluation = Core evaluation holding the entity store.
+///   functionType = Candidate function type entity id.
+///
+/// Returns: True when `functionType` ends with a `pack` parameter.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(!hasTrailingPack(evaluation, ecrs.context.addEntity(store)));
+/// ---
+bool hasTrailingPack(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId functionType) {
+	auto store = evaluation.store;
+	immutable resolved = demandThrough(evaluation, functionType);
+	if (shapeOf(*store, resolved) != Shape.function_) return false;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, resolved);
+	if (inputs is null || fp.dynarray.size(inputs.related) == 0) return false;
+	immutable lastParam = inputs.related[fp.dynarray.size(inputs.related) - 1];
+	demand(evaluation, lastParam);
+	const written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, lastParam);
+	if (written is null) return false;
+	immutable paramType = demandThrough(evaluation, written.type);
+	const def = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*store, paramType);
+	return def !is null && def.unique == doir.core.components.ast.ReservedUnique.pack;
+}
+
+/// Reports whether `functionType` is marked `Flags.RuntimeVariadic` and ends with a `pack` parameter (`F-Pack`).
+///
+/// Params:
+///   evaluation = Core evaluation holding the entity store.
+///   functionType = Candidate function type entity id.
+///
+/// Returns: True when `functionType` is a runtime C-ABI variadic function type.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(!isRuntimeVariadicFunctionType(evaluation, ecrs.context.addEntity(store)));
+/// ---
+bool isRuntimeVariadicFunctionType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId functionType) {
+	immutable resolved = demandThrough(evaluation, functionType);
+	if ((flagsAt(evaluation, resolved, doir.core.positions.end) & doir.core.components.ast.Flags.RuntimeVariadic) == 0)
+		return false;
+	return hasTrailingPack(evaluation, resolved);
+}
+
+/// Counts runtime fixed parameters preceding the trailing `pack` on a variadic function type (`F-Pack`).
+///
+/// Params:
+///   evaluation = Core evaluation holding the entity store.
+///   functionType = Variadic function type entity id.
+///
+/// Returns: Number of non-comptime, non-deduced fixed parameters before the final `pack`.
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(runtimeVariadicFixedCount(evaluation, ecrs.context.addEntity(store)) == 0);
+/// ---
+size_t runtimeVariadicFixedCount(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId functionType) {
+	auto store = evaluation.store;
+	immutable resolved = demandThrough(evaluation, functionType);
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, resolved);
+	if (inputs is null || fp.dynarray.size(inputs.related) == 0) return 0;
+	const parameters = fp.dynarray.slice(inputs.related);
+	immutable count = parameters.length;
+	immutable limit = hasTrailingPack(evaluation, resolved) ? count - 1 : count;
+	size_t fixedCount = 0;
+	foreach (parameter; parameters[0 .. limit]) {
+		demand(evaluation, parameter);
+		const written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
+		if (written is null) continue;
+		immutable paramType = demandThrough(evaluation, written.type);
+		const def = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*store, paramType);
+		if (def !is null && (def.unique == doir.core.components.ast.ReservedUnique.deducedType
+			|| def.unique == doir.core.components.ast.ReservedUnique.type
+			|| def.unique == doir.core.components.ast.ReservedUnique.block
+			|| def.unique == doir.core.components.ast.ReservedUnique.pack))
+			continue;
+		if ((flagsAt(evaluation, paramType, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0)
+			continue;
+		++fixedCount;
+	}
+	return fixedCount;
+}
+
 /// The flags of `e` a read at `at` sees: those the parser wrote and every modifier applied before `at` (`M-Flag`, `C-Order`); `doir.core.positions.end` sees every one.
 /// It cannot fail.
 ///
@@ -720,6 +820,9 @@ private bool compare(ref doir.core.evaluation.Evaluation evaluation, ecrs.regist
 			}
 			return fieldsOf(evaluation, firstType, fieldEntity) && fieldsOf(evaluation, secondType, formerEntity) && sameTypes(evaluation, fp.dynarray.slice(fieldEntity), fp.dynarray.slice(formerEntity), assumed);
 		case Shape.function_:
+			immutable firstVariadic = (flagsAt(evaluation, firstType, doir.core.positions.end) & doir.core.components.ast.Flags.RuntimeVariadic) != 0;
+			immutable secondVariadic = (flagsAt(evaluation, secondType, doir.core.positions.end) & doir.core.components.ast.Flags.RuntimeVariadic) != 0;
+			if (firstVariadic != secondVariadic) return false;
 			return sameFunctionInputs(evaluation, fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(*store, firstType).related), fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.FunctionInputs)(*store, secondType).related), assumed)
 				&& sameReturns(evaluation, firstType, secondType, assumed);
 	}

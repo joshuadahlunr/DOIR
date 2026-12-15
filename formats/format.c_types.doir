@@ -778,6 +778,14 @@ c_types : namespace = {
 				_ : _ = compiler.block_result(nothing)
 			}
 			work_b : block = {
+				va_e : compiler.entity = compiler.entity_of(machine.va_list)
+				is_va : machine.u1 = compiler.handle_equal(ty, va_e)
+				va_b : block = {
+					s : compiler.byte_pointer = "va_list"
+					_ : compiler.byte = compiler.emit_bytes(out, s)
+					_ : _ = compiler.block_result(nothing)
+				}
+				nva_b : block = {
 				nd : compiler.pointer_sized = std.integer.add(depth, one)
 				pk : compiler.pointer_sized = get_ptr_kind(ty)
 				is_ptr : machine.u1 = std.integer.is_equal(pk, zero)
@@ -1173,6 +1181,9 @@ c_types : namespace = {
 					_ : _ = compiler.block_result(nothing)
 				}
 				_ : void = std.if(is_ptr, ptr_b, not_ptr_b)
+				_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(is_va, va_b, nva_b)
 				_ : _ = compiler.block_result(nothing)
 			}
 			_ : void = std.if(too_deep, deep_b, work_b)

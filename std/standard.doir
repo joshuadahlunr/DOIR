@@ -947,6 +947,12 @@ std : namespace = {
 				_ : _ = std.return(result)
 			}
 
+			// Marks a trailing-`pack` function type as runtime C-ABI variadic (`F-Pack`).
+			export runtime_variadic : modifier_t = {
+				result : entity = compiler.builder.apply_flag(target, flag_bits.runtime_variadic)
+				_ : _ = std.return(result)
+			}
+
 			// Reads existing `linker_metadata` on `target` or returns defaults (`O-Visibility`, `O-Linker`).
 			read_linker_metadata_t : type = (target: entity) -> core.linker_metadata
 			_ : type = compiler.always_comptime(read_linker_metadata_t)
@@ -1451,6 +1457,14 @@ std : namespace = {
 		export mark_terminator : types.modifier_t = {
 			entity : meta.entity = meta.entity_of(in)
 			out_entity : meta.entity = meta.functions.mark_terminator(entity)
+			out : type = meta.from_entity(out_entity)
+			_ : _ = std.return(out)
+		}
+
+		// Marks a trailing-`pack` function type as runtime C-ABI variadic (`F-Pack`).
+		export runtime_variadic : types.modifier_t = {
+			entity : meta.entity = meta.entity_of(in)
+			out_entity : meta.entity = meta.functions.runtime_variadic(entity)
 			out : type = meta.from_entity(out_entity)
 			_ : _ = std.return(out)
 		}
@@ -2181,6 +2195,36 @@ std : namespace = {
 		export fetch_and : fetch_op_t
 		export fetch_or : fetch_op_t
 		export fetch_xor : fetch_op_t
+	}
+
+	// Runtime variadic argument traversal (`va_list`) for `std.functions.runtime_variadic` functions (`F-Pack`, `T-Optional`).
+	variadic : namespace = {
+		// Opaque target-defined `va_list` storage type, optional per backend (`T-Optional`, `F-Pack`).
+		export list : alias = machine.va_list
+
+		// Reports whether the active target backend defines `machine.va_list` (`T-Optional`, `F-Pack`).
+		available_t : type = () -> u1
+		_ : type = types.always_comptime(available_t)
+		export available : available_t
+
+		start_t : type = (Tptr: deduced type, ap: Tptr) -> void
+		arg_t : type = (Tptr: deduced type, ap: Tptr, T: type) -> T
+		copy_t : type = (Tdst: deduced type, Tsrc: deduced type, destination: Tdst, source: Tsrc) -> void
+		end_t : type = (Tptr: deduced type, ap: Tptr) -> void
+
+		_ : type = types.never_comptime(start_t)
+		_ : type = types.never_comptime(arg_t)
+		_ : type = types.never_comptime(copy_t)
+		_ : type = types.never_comptime(end_t)
+
+		// Initializes `va_list` storage pointed to by `ap` inside a `std.functions.runtime_variadic` function (`F-Pack`).
+		export start : start_t
+		// Reads and advances the next variadic argument of type `T` from the `va_list` pointed to by `ap` (`F-Pack`).
+		export arg : arg_t
+		// Duplicates the active `va_list` state from `source` into `destination` (`F-Pack`).
+		export copy : copy_t
+		// Releases any target resources held by the `va_list` pointed to by `ap` (`F-Pack`).
+		export end : end_t
 	}
 
 	jump_relative_t : type = (instructions_to_jump: pointer_sized) -> byte_pointer

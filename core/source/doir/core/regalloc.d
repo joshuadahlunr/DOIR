@@ -176,7 +176,14 @@ struct AllocationResult {
 	uint stackFrameBytes = 0; /// Total aligned local frame bytes (spills plus `std.stack.allocate` slots).
 	uint stackFrameAlignment = 8; /// Maximum byte alignment required by any local spill, aggregate, or stack slot.
 	uint sretSlotOffset = uint.max; /// Frame byte offset storing the incoming hidden `sret` pointer (`uint.max` when unused).
+	uint vaRegSaveOffset = uint.max; /// Frame byte offset of the variadic register/state save area (`uint.max` when unused).
+	uint vaInitGpOffset = 0; /// Initial System V AMD64 `va_list.gp_offset` (`0..48`).
+	uint vaInitFpOffset = 48; /// Initial System V AMD64 `va_list.fp_offset` (`48..176`).
+	uint vaInitOverflowBytes = 0; /// Byte offset past `[rbp + 16]` where variadic stack arguments begin.
+	uint vaCallBufOffset = uint.max; /// Frame byte offset staging Mizu variadic call arguments (`uint.max` when unused).
+	uint vaCallBufBytes = 0; /// Maximum byte size needed for staged Mizu variadic call arguments.
 	bool hasSret = false; /// True when the function returns a System V `MEMORY`-class aggregate through hidden `rdi`.
+	bool hasVaRegSave = false; /// True when the function reserves a variadic save area (`Flags.RuntimeVariadic`).
 	bool usedProvenanceRoles = false; /// True when `LoweredFrom.role` loop metadata was available.
 
 	/// Remaps every entity id held inside `stackAllocations` and `assignments` (`E-Remap`).
@@ -1034,6 +1041,78 @@ bool allocate(ref doir.core.evaluation.Evaluation evaluation, ref const doir.cor
 	return true;
 }
 
+/// Variadic call metadata resolved from a lowered call statement (`F-Pack`).
+struct VariadicCallInfo {
+	bool isVariadic = false; /// True when the call targets a `Flags.RuntimeVariadic` function or function pointer.
+	size_t fixedCount = 0; /// Number of fixed runtime arguments preceding the variadic tail.
+}
+
+/// Resolves whether lowered call `statement` targets a `Flags.RuntimeVariadic` callee and how many fixed arguments precede its variadic tail (`F-Pack`).
+///
+/// Params:
+///   evaluation = Core evaluation holding the store.
+///   lowered = Enclosing lowered function.
+///   statement = Lowered call statement entity.
+///
+/// Returns: Populated `VariadicCallInfo`.
+///
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import doir.core.lowering;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// doir.core.lowering.LoweredFunction lowered;
+/// assert(!variadicCallInfoOf(evaluation, lowered, ecrs.context.addEntity(store)).isVariadic);
+/// ---
+VariadicCallInfo variadicCallInfoOf(ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.lowering.LoweredFunction lowered, ecrs.registry.EntityId statement) {
+	auto store = evaluation.store;
+	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, statement);
+	if (call is null) return VariadicCallInfo.init;
+	immutable callee = doir.core.types.through(*store, call.callee);
+	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, callee);
+	if (declared is null) return VariadicCallInfo.init;
+	ecrs.registry.EntityId functionType = doir.core.types.demandThrough(evaluation, declared.type);
+	if (doir.core.lowering.isIndirectCall(lowered, statement)) {
+		const pointer = ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*store, functionType);
+		if (pointer is null || pointer.kind != doir.core.components.types.PointerKind.functionPointer)
+			return VariadicCallInfo.init;
+		functionType = doir.core.types.demandThrough(evaluation, pointer.pointee);
+	}
+	if (!doir.core.types.isRuntimeVariadicFunctionType(evaluation, functionType))
+		return VariadicCallInfo.init;
+	return VariadicCallInfo(true, doir.core.types.runtimeVariadicFixedCount(evaluation, functionType));
+}
+
+/// Computes the byte stride of one variadic argument of `type` in Mizu's contiguous variadic argument buffer (`F-Pack`).
+///
+/// Params:
+///   evaluation = Core evaluation holding type layouts.
+///   type = Argument type entity.
+///
+/// Returns: Slot stride in bytes (8 for scalars, 16 for vectors, `alignUp(size, 8)` for aggregates).
+///
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(mizuVariadicArgBytes(evaluation, ecrs.context.addEntity(store)) == 8);
+/// ---
+uint mizuVariadicArgBytes(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type) {
+	if (isAggregateValueType(evaluation, type)) {
+		immutable plan = classifySysV(evaluation, type);
+		return plan.byteSize == 0 ? 8 : cast(uint) fp.algorithms.alignUp(plan.byteSize, 8);
+	}
+	return registerClassOf(evaluation, type) == RegisterClass.vector ? 16 : 8;
+}
+
 /// Finds the frame byte offset assigned to `std.stack.allocate` statement `statement`, or `uint.max` if absent.
 ///
 /// Params:
@@ -1351,23 +1430,28 @@ private bool isCallClobberingStatement(ref const Allocator state, ecrs.registry.
 	return path.length != 0 && doir.core.host.find(doir.core.host.table, path, doir.core.host_names.hostRevision) !is null;
 }
 
-private void advanceSysVAggregateCounters(ref const SysVAggregatePlan plan, ref size_t genArg, ref size_t floatArg) {
-	if (plan.isMemory || plan.eightbyteCount == 0) return;
+private void advanceSysVAggregateCounters(ref const SysVAggregatePlan plan, ref size_t genArg, ref size_t floatArg, ref size_t overflowBytes) {
+	if (plan.byteSize == 0) return;
 	size_t needGpr = 0, needXmm = 0;
-	foreach (i; 0 .. plan.eightbyteCount) {
-		if (plan.eightbytes[i] == SysVClass.sse) ++needXmm;
-		else if (plan.eightbytes[i] == SysVClass.integer) ++needGpr;
+	if (!plan.isMemory && plan.eightbyteCount > 0) {
+		foreach (i; 0 .. plan.eightbyteCount) {
+			if (plan.eightbytes[i] == SysVClass.sse) ++needXmm;
+			else if (plan.eightbytes[i] == SysVClass.integer) ++needGpr;
+		}
+		if (genArg + needGpr <= 6 && floatArg + needXmm <= 8) {
+			genArg += needGpr;
+			floatArg += needXmm;
+			return;
+		}
 	}
-	if (genArg + needGpr <= 6 && floatArg + needXmm <= 8) {
-		genArg += needGpr;
-		floatArg += needXmm;
-	}
+	immutable slotAlign = plan.alignBytes > 8 ? plan.alignBytes : 8;
+	overflowBytes = fp.algorithms.alignUp(overflowBytes, slotAlign) + fp.algorithms.alignUp(plan.byteSize, 8);
 }
 
 private bool discoverValues(ref Allocator state) {
 	auto evaluation = state.evaluation;
 	auto store = evaluation.store;
-	size_t genArg = 0, floatArg = 0, vectorArg = 0, unifiedArg = 0;
+	size_t genArg = 0, floatArg = 0, vectorArg = 0, unifiedArg = 0, overflowBytes = 0;
 	immutable sysv64 = isSysV64Profile(*state.profile);
 	if (sysv64 && state.lowered.source != evaluation.program) {
 		immutable retPlan = classifySysV(*evaluation, functionReturnTypeOf(*evaluation, state.lowered.source));
@@ -1383,7 +1467,7 @@ private bool discoverValues(ref Allocator state) {
 		immutable aggPlan = classifySysV(*evaluation, declared.type);
 		if (aggPlan.isAggregate) {
 			if (aggPlan.byteSize == 0) continue;
-			if (sysv64) advanceSysVAggregateCounters(aggPlan, genArg, floatArg);
+			if (sysv64) advanceSysVAggregateCounters(aggPlan, genArg, floatArg, overflowBytes);
 			immutable aggIdx = cast(uint) fp.dynarray.size(state.values);
 			if (!fp.dynarray.pushBack(state.values, ValueEntry(parameter, ecrs.registry.invalidEntity, 0, aggIdx, noRegisterHint, noRegisterHint, aggPlan.byteSize, aggPlan.alignBytes, RegisterClass.general)))
 				return refuse(state);
@@ -1402,15 +1486,43 @@ private bool discoverValues(ref Allocator state) {
 		} else if (regClass == RegisterClass.floating || regClass == RegisterClass.vector) {
 			const regs = argBankForClass(*state.profile, regClass);
 			if (floatArg < regs.length) hint = regs[floatArg];
+			else if (sysv64) overflowBytes = regClass == RegisterClass.vector ? fp.algorithms.alignUp(overflowBytes, 16) + 16 : overflowBytes + 8;
 			++floatArg;
 		} else {
 			if (genArg < state.profile.generalArgRegs.length) hint = state.profile.generalArgRegs[genArg];
+			else if (sysv64) overflowBytes += 8;
 			++genArg;
 		}
 		immutable index = cast(uint) fp.dynarray.size(state.values);
 		if (!fp.dynarray.pushBack(state.values, ValueEntry(parameter, ecrs.registry.invalidEntity, 0, index, hint, noRegisterHint, 0, 1, regClass))) return refuse(state);
 	}
+	if (state.lowered.isRuntimeVariadic) {
+		state.result.hasVaRegSave = true;
+		if (sysv64) {
+			state.result.vaRegSaveOffset = allocateAggregateSlot(state, 176, 16);
+			state.result.vaInitGpOffset = cast(uint) ((genArg < 6 ? genArg : 6) * 8);
+			state.result.vaInitFpOffset = cast(uint) (48 + (floatArg < 8 ? floatArg : 8) * 16);
+			state.result.vaInitOverflowBytes = cast(uint) overflowBytes;
+		} else {
+			state.result.vaRegSaveOffset = allocateAggregateSlot(state, 16, 8);
+		}
+	}
 	return discoverStatements(state);
+}
+
+private void accountMizuVariadicCall(ref Allocator state, ecrs.registry.EntityId statement) {
+	if (isSysV64Profile(*state.profile)) return;
+	immutable info = variadicCallInfoOf(*state.evaluation, *state.lowered, statement);
+	if (!info.isVariadic) return;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*state.evaluation.store, statement);
+	if (inputs is null || fp.dynarray.size(inputs.related) <= info.fixedCount) return;
+	uint totalBytes = 0;
+	foreach (operand; fp.dynarray.slice(inputs.related)[info.fixedCount .. $]) {
+		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*state.evaluation.store, operand);
+		immutable opType = declared is null ? ecrs.registry.invalidEntity : declared.type;
+		totalBytes += mizuVariadicArgBytes(*state.evaluation, opType);
+	}
+	if (totalBytes > state.result.vaCallBufBytes) state.result.vaCallBufBytes = totalBytes;
 }
 
 private bool discoverStatements(ref Allocator state) {
@@ -1428,6 +1540,7 @@ private bool discoverStatements(ref Allocator state) {
 			if (!fp.dynarray.pushBack(state.labels, LabelPos(statement, pos))) return refuse(state);
 			continue;
 		}
+		accountMizuVariadicCall(state, statement);
 		if (isCallClobberingStatement(state, statement, callee, path, builtin))
 			if (!fp.dynarray.pushBack(state.callPositions, pos)) return refuse(state);
 		if (path == "stack.allocate" || path == "stack.allocate_aligned")
@@ -1440,6 +1553,8 @@ private bool discoverStatements(ref Allocator state) {
 		immutable index = cast(uint) fp.dynarray.size(state.values);
 		if (!fp.dynarray.pushBack(state.values, ValueEntry(statement, ecrs.registry.invalidEntity, pos, index, noRegisterHint, noRegisterHint, aggPlan.isAggregate ? aggPlan.byteSize : 0, aggPlan.isAggregate ? aggPlan.alignBytes : 1, regClass))) return refuse(state);
 	}
+	if (state.result.vaCallBufBytes > 0)
+		state.result.vaCallBufOffset = allocateAggregateSlot(state, state.result.vaCallBufBytes, 8);
 	return true;
 }
 

@@ -1,0 +1,392 @@
+// backends: backends.linux_elf.doir
+// Linux x86-64 ELF PIE & ISO C11 executable testing `std.functions.runtime_variadic`, `std.variadic.*`, libc `vsnprintf` interop, >6 GPR, >8 XMM, >16 variadic args, mixed/memory structs, `va_copy`, indirect calls, and tail calls (`F-Pack`, `T-Optional`).
+
+u1 : alias = std.numbers.u1
+u8 : alias = std.numbers.u8
+i8 : alias = std.numbers.i8
+u16 : alias = std.numbers.u16
+i32 : alias = std.numbers.i32
+u64 : alias = std.numbers.u64
+i64 : alias = std.numbers.i64
+f32 : alias = std.numbers.f32
+f64 : alias = std.numbers.f64
+ptr_sz : alias = std.pointer_sized
+byte_ptr : alias = std.byte_pointer
+i64_ptr : type = std.types.pointer(i64)
+f64_ptr : type = std.types.pointer(f64)
+va_ptr : type = std.types.pointer(std.variadic.list)
+
+avail : u1 = std.variadic.available()
+avail_msg : std.c_string = "target must provide std.variadic"
+_ : void = std.diagnostics.assert(avail, avail_msg)
+
+libc_name : std.c_string = "libc.so.6"
+libc : std.library = std.load_library(libc_name)
+
+vsnprintf_t : type = (buf: byte_ptr, cap: ptr_sz, fmt: byte_ptr, ap: va_ptr) -> i32
+_ : type = std.types.never_comptime(vsnprintf_t)
+vsnprintf : vsnprintf_t
+_ : vsnprintf_t = std.functions.load_from_library(libc, vsnprintf)
+
+strcmp_t : type = (a: byte_ptr, b: byte_ptr) -> i32
+_ : type = std.types.never_comptime(strcmp_t)
+strcmp : strcmp_t
+_ : strcmp_t = std.functions.load_from_library(libc, strcmp)
+
+// <=16B mixed INTEGER + SSE aggregate.
+MixPair : type = {
+	tag : i64
+	weight : f64
+}
+MixPair_ptr : type = std.types.pointer(MixPair)
+f_mp_tag : std.meta.entity = std.meta.entity_of(MixPair.tag)
+f_mp_weight : std.meta.entity = std.meta.entity_of(MixPair.weight)
+
+// >16B (24B) MEMORY-class aggregate.
+BigTriple : type = {
+	a : i64
+	b : i64
+	c : i64
+}
+BigTriple_ptr : type = std.types.pointer(BigTriple)
+f_bt_a : std.meta.entity = std.meta.entity_of(BigTriple.a)
+f_bt_b : std.meta.entity = std.meta.entity_of(BigTriple.b)
+f_bt_c : std.meta.entity = std.meta.entity_of(BigTriple.c)
+
+// 1. DOIR runtime_variadic forwarding `va_list` directly to libc `vsnprintf`.
+fmt_wrap_t : type = (buf: byte_ptr, cap: ptr_sz, fmt: byte_ptr, rest: pack) -> i32
+_ : type = std.functions.runtime_variadic(fmt_wrap_t)
+fmt_wrap : fmt_wrap_t = {
+	ap : va_ptr = std.stack.allocate(std.variadic.list)
+	_ : void = std.variadic.start(ap)
+	n : i32 = vsnprintf(buf, cap, fmt, ap)
+	_ : void = std.variadic.end(ap)
+	_ : _ = std.return(n)
+}
+
+// 2. Sums `count` i64 variadic args twice via `va_copy` (tests >6 GPR and >16 args).
+sum_i64_t : type = (count: i64, rest: pack) -> i64
+_ : type = std.functions.runtime_variadic(sum_i64_t)
+sum_i64_fp : type = std.types.function_pointer(sum_i64_t)
+sum_i64 : sum_i64_t = {
+	ap : va_ptr = std.stack.allocate(std.variadic.list)
+	ap2 : va_ptr = std.stack.allocate(std.variadic.list)
+	_ : void = std.variadic.start(ap)
+	_ : void = std.variadic.copy(ap2, ap)
+	c0 : i64 = 0
+	c1 : i64 = 1
+	z : i64 = std.comptime_to_runtime(c0)
+	o : i64 = std.comptime_to_runtime(c1)
+	i_c : i64_ptr = std.stack.allocate(i64)
+	acc_c : i64_ptr = std.stack.allocate(i64)
+	_ : i64 = std.pointers.store(i_c, z)
+	_ : i64 = std.pointers.store(acc_c, z)
+	cond : block = {
+		i : i64 = std.pointers.load(i_c)
+		go : u1 = std.integer.is_less(i, count)
+		_ : _ = std.block_result(go)
+	}
+	body : block = {
+		v1 : i64 = std.variadic.arg(ap, i64)
+		v2 : i64 = std.variadic.arg(ap2, i64)
+		acc : i64 = std.pointers.load(acc_c)
+		a1 : i64 = std.integer.add(acc, v1)
+		a2 : i64 = std.integer.add(a1, v2)
+		_ : i64 = std.pointers.store(acc_c, a2)
+		i : i64 = std.pointers.load(i_c)
+		ni : i64 = std.integer.add(i, o)
+		_ : i64 = std.pointers.store(i_c, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(cond, body)
+	_ : void = std.variadic.end(ap2)
+	_ : void = std.variadic.end(ap)
+	out : i64 = std.pointers.load(acc_c)
+	_ : _ = std.return(out)
+}
+
+// 3. Sums `count` f64 variadic args (tests >8 XMM regs + overflow stack).
+sum_f64_t : type = (count: i64, rest: pack) -> f64
+_ : type = std.functions.runtime_variadic(sum_f64_t)
+sum_f64 : sum_f64_t = {
+	ap : va_ptr = std.stack.allocate(std.variadic.list)
+	_ : void = std.variadic.start(ap)
+	c0 : i64 = 0
+	c1 : i64 = 1
+	fz_c : f64 = 0.0
+	z : i64 = std.comptime_to_runtime(c0)
+	o : i64 = std.comptime_to_runtime(c1)
+	fz : f64 = std.comptime_to_runtime(fz_c)
+	i_c : i64_ptr = std.stack.allocate(i64)
+	acc_c : f64_ptr = std.stack.allocate(f64)
+	_ : i64 = std.pointers.store(i_c, z)
+	_ : f64 = std.pointers.store(acc_c, fz)
+	cond : block = {
+		i : i64 = std.pointers.load(i_c)
+		go : u1 = std.integer.is_less(i, count)
+		_ : _ = std.block_result(go)
+	}
+	body : block = {
+		v : f64 = std.variadic.arg(ap, f64)
+		acc : f64 = std.pointers.load(acc_c)
+		na : f64 = std.float.add(acc, v)
+		_ : f64 = std.pointers.store(acc_c, na)
+		i : i64 = std.pointers.load(i_c)
+		ni : i64 = std.integer.add(i, o)
+		_ : i64 = std.pointers.store(i_c, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(cond, body)
+	_ : void = std.variadic.end(ap)
+	out : f64 = std.pointers.load(acc_c)
+	_ : _ = std.return(out)
+}
+
+// 4. Reads mixed promoted scalars + <=16B mixed struct + 24B MEMORY struct.
+mix_all_t : type = (seed: i64, rest: pack) -> i64
+_ : type = std.functions.runtime_variadic(mix_all_t)
+mix_all : mix_all_t = {
+	ap : va_ptr = std.stack.allocate(std.variadic.list)
+	_ : void = std.variadic.start(ap)
+	b_v : u1 = std.variadic.arg(ap, u1)
+	s8_v : i8 = std.variadic.arg(ap, i8)
+	u16_v : u16 = std.variadic.arg(ap, u16)
+	f32_v : f32 = std.variadic.arg(ap, f32)
+	mp : MixPair = std.variadic.arg(ap, MixPair)
+	bt : BigTriple = std.variadic.arg(ap, BigTriple)
+	_ : void = std.variadic.end(ap)
+
+	mp_s : MixPair_ptr = std.stack.allocate(MixPair)
+	_ : MixPair = std.pointers.store(mp_s, mp)
+	mp_t : i64 = std.pointers.load_field(mp_s, f_mp_tag)
+	mp_w : f64 = std.pointers.load_field(mp_s, f_mp_weight)
+	mp_wi : i64 = std.numbers.float_convert(mp_w)
+
+	bt_s : BigTriple_ptr = std.stack.allocate(BigTriple)
+	_ : BigTriple = std.pointers.store(bt_s, bt)
+	bt_a : i64 = std.pointers.load_field(bt_s, f_bt_a)
+	bt_b : i64 = std.pointers.load_field(bt_s, f_bt_b)
+	bt_c : i64 = std.pointers.load_field(bt_s, f_bt_c)
+
+	b_64 : u64 = std.numbers.widen(b_v)
+	b_i : i64 = std.reinterpret_bits(b_64)
+	s8_i : i64 = std.numbers.widen(s8_v)
+	u16_64 : u64 = std.numbers.widen(u16_v)
+	u16_i : i64 = std.reinterpret_bits(u16_64)
+	f32_64 : f64 = std.numbers.float_convert(f32_v)
+	f32_i : i64 = std.numbers.float_convert(f32_64)
+
+	r0 : i64 = std.integer.add(seed, b_i)
+	r1 : i64 = std.integer.add(r0, s8_i)
+	r2 : i64 = std.integer.add(r1, u16_i)
+	r3 : i64 = std.integer.add(r2, f32_i)
+	r4 : i64 = std.integer.add(r3, mp_t)
+	r5 : i64 = std.integer.add(r4, mp_wi)
+	r6 : i64 = std.integer.add(r5, bt_a)
+	r7 : i64 = std.integer.add(r6, bt_b)
+	r8 : i64 = std.integer.add(r7, bt_c)
+	_ : _ = std.return(r8)
+}
+
+// 5. Tail-call wrapper into a runtime_variadic callee (must fall back safely).
+tail_wrap_t : type = (a: i64, b: i64) -> i64
+_ : type = std.types.never_comptime(tail_wrap_t)
+tail_wrap : tail_wrap_t = {
+	c2 : i64 = 2
+	n2 : i64 = std.comptime_to_runtime(c2)
+	_ : i64 = tail sum_i64(n2, a, b)
+}
+
+// Run test 1: libc `vsnprintf` through DOIR `va_list`.
+buf_len : ptr_sz = 64
+buf_arr_t : type = std.types.array(u8, buf_len)
+buf_arr_ptr : type = std.types.pointer(buf_arr_t)
+buf_slot : buf_arr_ptr = std.stack.allocate(buf_arr_t)
+buf_p : byte_ptr = std.reinterpret_bits(buf_slot)
+fmt_lit : std.c_string = "n=%d f=%.2f s=%s"
+fmt_ro : byte_ptr = std.static.allocate_read_only(fmt_lit)
+hi_lit : std.c_string = "hi"
+hi_ro : byte_ptr = std.static.allocate_read_only(hi_lit)
+exp_lit : std.c_string = "n=42 f=3.50 s=hi"
+exp_ro : byte_ptr = std.static.allocate_read_only(exp_lit)
+fmt_rt : byte_ptr = std.comptime_to_runtime(fmt_ro)
+hi_rt : byte_ptr = std.comptime_to_runtime(hi_ro)
+exp_rt : byte_ptr = std.comptime_to_runtime(exp_ro)
+cap_rt : ptr_sz = std.comptime_to_runtime(buf_len)
+c42_32 : i32 = 42
+r42_32 : i32 = std.comptime_to_runtime(c42_32)
+c35_f32 : f32 = 3.5
+r35_f32 : f32 = std.comptime_to_runtime(c35_f32)
+fmt_n : i32 = fmt_wrap(buf_p, cap_rt, fmt_rt, r42_32, r35_f32, hi_rt)
+cmp_res : i32 = strcmp(buf_p, exp_rt)
+c16_32 : i32 = 16
+r16_32 : i32 = std.comptime_to_runtime(c16_32)
+z32_c : i32 = 0
+z32 : i32 = std.comptime_to_runtime(z32_c)
+ok_fmt0 : u1 = std.integer.is_equal(fmt_n, r16_32)
+ok_fmt1 : u1 = std.integer.is_equal(cmp_res, z32)
+ok_fmt : u1 = std.logical_and(ok_fmt0, ok_fmt1)
+
+// Run test 2: 20 variadic i64 args (>6 GPR, >16 total) + va_copy => 2 * 210 = 420.
+c20 : i64 = 20
+n20 : i64 = std.comptime_to_runtime(c20)
+k1 : i64 = 1
+k2 : i64 = 2
+k3 : i64 = 3
+k4 : i64 = 4
+k5 : i64 = 5
+k6 : i64 = 6
+k7 : i64 = 7
+k8 : i64 = 8
+k9 : i64 = 9
+k10 : i64 = 10
+k11 : i64 = 11
+k12 : i64 = 12
+k13 : i64 = 13
+k14 : i64 = 14
+k15 : i64 = 15
+k16 : i64 = 16
+k17 : i64 = 17
+k18 : i64 = 18
+k19 : i64 = 19
+k20 : i64 = 20
+rk1 : i64 = std.comptime_to_runtime(k1)
+rk2 : i64 = std.comptime_to_runtime(k2)
+rk3 : i64 = std.comptime_to_runtime(k3)
+rk4 : i64 = std.comptime_to_runtime(k4)
+rk5 : i64 = std.comptime_to_runtime(k5)
+rk6 : i64 = std.comptime_to_runtime(k6)
+rk7 : i64 = std.comptime_to_runtime(k7)
+rk8 : i64 = std.comptime_to_runtime(k8)
+rk9 : i64 = std.comptime_to_runtime(k9)
+rk10 : i64 = std.comptime_to_runtime(k10)
+rk11 : i64 = std.comptime_to_runtime(k11)
+rk12 : i64 = std.comptime_to_runtime(k12)
+rk13 : i64 = std.comptime_to_runtime(k13)
+rk14 : i64 = std.comptime_to_runtime(k14)
+rk15 : i64 = std.comptime_to_runtime(k15)
+rk16 : i64 = std.comptime_to_runtime(k16)
+rk17 : i64 = std.comptime_to_runtime(k17)
+rk18 : i64 = std.comptime_to_runtime(k18)
+rk19 : i64 = std.comptime_to_runtime(k19)
+rk20 : i64 = std.comptime_to_runtime(k20)
+s20 : i64 = sum_i64(n20, rk1, rk2, rk3, rk4, rk5, rk6, rk7, rk8, rk9, rk10, rk11, rk12, rk13, rk14, rk15, rk16, rk17, rk18, rk19, rk20)
+exp420_c : i64 = 420
+exp420 : i64 = std.comptime_to_runtime(exp420_c)
+ok_s20 : u1 = std.integer.is_equal(s20, exp420)
+
+// Run test 3: 10 variadic f64 args (>8 XMM) => 1+2+..+10 = 55.0.
+c10 : i64 = 10
+n10 : i64 = std.comptime_to_runtime(c10)
+d1 : f64 = 1.0
+d2 : f64 = 2.0
+d3 : f64 = 3.0
+d4 : f64 = 4.0
+d5 : f64 = 5.0
+d6 : f64 = 6.0
+d7 : f64 = 7.0
+d8 : f64 = 8.0
+d9 : f64 = 9.0
+d10 : f64 = 10.0
+rd1 : f64 = std.comptime_to_runtime(d1)
+rd2 : f64 = std.comptime_to_runtime(d2)
+rd3 : f64 = std.comptime_to_runtime(d3)
+rd4 : f64 = std.comptime_to_runtime(d4)
+rd5 : f64 = std.comptime_to_runtime(d5)
+rd6 : f64 = std.comptime_to_runtime(d6)
+rd7 : f64 = std.comptime_to_runtime(d7)
+rd8 : f64 = std.comptime_to_runtime(d8)
+rd9 : f64 = std.comptime_to_runtime(d9)
+rd10 : f64 = std.comptime_to_runtime(d10)
+f10 : f64 = sum_f64(n10, rd1, rd2, rd3, rd4, rd5, rd6, rd7, rd8, rd9, rd10)
+f10_i : i64 = std.numbers.float_convert(f10)
+exp55_c : i64 = 55
+exp55 : i64 = std.comptime_to_runtime(exp55_c)
+ok_f10 : u1 = std.integer.is_equal(f10_i, exp55)
+
+// Run test 4: mixed promotions + <=16B mixed struct + 24B MEMORY struct.
+mp_in : MixPair_ptr = std.stack.allocate(MixPair)
+c100 : i64 = 100
+r100 : i64 = std.comptime_to_runtime(c100)
+c9_f : f64 = 9.0
+r9_f : f64 = std.comptime_to_runtime(c9_f)
+_ : i64 = std.pointers.store_field(mp_in, f_mp_tag, r100)
+_ : f64 = std.pointers.store_field(mp_in, f_mp_weight, r9_f)
+mp_val : MixPair = std.pointers.load(mp_in)
+
+bt_in : BigTriple_ptr = std.stack.allocate(BigTriple)
+c11 : i64 = 11
+c22 : i64 = 22
+c33 : i64 = 33
+r11 : i64 = std.comptime_to_runtime(c11)
+r22 : i64 = std.comptime_to_runtime(c22)
+r33 : i64 = std.comptime_to_runtime(c33)
+_ : i64 = std.pointers.store_field(bt_in, f_bt_a, r11)
+_ : i64 = std.pointers.store_field(bt_in, f_bt_b, r22)
+_ : i64 = std.pointers.store_field(bt_in, f_bt_c, r33)
+bt_val : BigTriple = std.pointers.load(bt_in)
+
+c1_u1 : u1 = 1
+r1_u1 : u1 = std.comptime_to_runtime(c1_u1)
+cn7_i8 : i8 = -7
+rn7_i8 : i8 = std.comptime_to_runtime(cn7_i8)
+c500_u16 : u16 = 500
+r500_u16 : u16 = std.comptime_to_runtime(c500_u16)
+c4_f32 : f32 = 4.0
+r4_f32 : f32 = std.comptime_to_runtime(c4_f32)
+c10_64 : i64 = 10
+r10_64 : i64 = std.comptime_to_runtime(c10_64)
+// 10 + 1 + (-7) + 500 + 4 + 100 + 9 + 11 + 22 + 33 = 683.
+m_res : i64 = mix_all(r10_64, r1_u1, rn7_i8, r500_u16, r4_f32, mp_val, bt_val)
+exp683_c : i64 = 683
+exp683 : i64 = std.comptime_to_runtime(exp683_c)
+ok_mix : u1 = std.integer.is_equal(m_res, exp683)
+
+// Run test 5: indirect call via function_pointer + tail call fallback.
+fp_ct : sum_i64_fp = std.functions.address(sum_i64)
+fp_rt : sum_i64_fp = std.comptime_to_runtime(fp_ct)
+c3 : i64 = 3
+n3 : i64 = std.comptime_to_runtime(c3)
+ind_res : i64 = fp_rt(n3, rk5, rk10, rk20)
+exp70_c : i64 = 70
+exp70 : i64 = std.comptime_to_runtime(exp70_c)
+ok_ind : u1 = std.integer.is_equal(ind_res, exp70)
+
+tail_res : i64 = tail_wrap(r11, r22)
+exp66_c : i64 = 66
+exp66 : i64 = std.comptime_to_runtime(exp66_c)
+ok_tail : u1 = std.integer.is_equal(tail_res, exp66)
+
+a0 : u1 = std.logical_and(ok_fmt, ok_s20)
+a1 : u1 = std.logical_and(ok_f10, ok_mix)
+a2 : u1 = std.logical_and(ok_ind, ok_tail)
+a3 : u1 = std.logical_and(a0, a1)
+ok_all : u1 = std.logical_and(a3, a2)
+
+ok_msg_lit : std.c_string = "variadic ok\n"
+ok_msg_ro : byte_ptr = std.static.allocate_read_only(ok_msg_lit)
+err_msg_lit : std.c_string = "variadic fail\n"
+err_msg_ro : byte_ptr = std.static.allocate_read_only(err_msg_lit)
+ok_len_c : u64 = 12
+err_len_c : u64 = 14
+c0_u8 : u8 = 0
+c1_u8 : u8 = 1
+
+b_ok : block = {
+	out_fd : i64 = std.os.files.standard_output()
+	msg : byte_ptr = std.comptime_to_runtime(ok_msg_ro)
+	len : u64 = std.comptime_to_runtime(ok_len_c)
+	_ : i64 = std.os.files.write(out_fd, msg, len)
+	code : u8 = std.comptime_to_runtime(c0_u8)
+	_ : _ = std.block_result(code)
+}
+b_err : block = {
+	out_fd : i64 = std.os.files.standard_output()
+	msg : byte_ptr = std.comptime_to_runtime(err_msg_ro)
+	len : u64 = std.comptime_to_runtime(err_len_c)
+	_ : i64 = std.os.files.write(out_fd, msg, len)
+	code : u8 = std.comptime_to_runtime(c1_u8)
+	_ : _ = std.block_result(code)
+}
+exit_code : u8 = std.if(ok_all, b_ok, b_err)
+_ : void = std.os.process.exit(exit_code)

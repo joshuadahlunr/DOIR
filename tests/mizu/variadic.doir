@@ -1,0 +1,158 @@
+// Standalone Mizu test for `std.functions.runtime_variadic`, `std.variadic.{available, list, start, arg, copy, end}`, >16 arguments, `f32` promotion, and indirect variadic calls (`F-Pack`, `T-Optional`).
+// expect: u64 = 652,
+
+_ : compiler.level = compiler.levels.set_host(targets.mizu)
+
+u1 : alias = std.numbers.u1
+u8 : alias = std.numbers.u8
+i8 : alias = std.numbers.i8
+u64 : alias = std.numbers.u64
+i64 : alias = std.numbers.i64
+f32 : alias = std.numbers.f32
+f64 : alias = std.numbers.f64
+u64_ptr : type = std.types.pointer(u64)
+va_ptr : type = std.types.pointer(std.variadic.list)
+
+avail : u1 = std.variadic.available()
+avail_msg : std.c_string = "Mizu must provide std.variadic"
+_ : void = std.diagnostics.assert(avail, avail_msg)
+
+sum_t : type = (count: u64, rest: pack) -> u64
+_ : type = std.functions.runtime_variadic(sum_t)
+sum_fp : type = std.types.function_pointer(sum_t)
+
+sum_var : sum_t = {
+	ap : va_ptr = std.stack.allocate(std.variadic.list)
+	ap2 : va_ptr = std.stack.allocate(std.variadic.list)
+	_ : void = std.variadic.start(ap)
+	_ : void = std.variadic.copy(ap2, ap)
+	c0 : u64 = 0
+	c1 : u64 = 1
+	z : u64 = std.comptime_to_runtime(c0)
+	o : u64 = std.comptime_to_runtime(c1)
+	i_c : u64_ptr = std.stack.allocate(u64)
+	acc_c : u64_ptr = std.stack.allocate(u64)
+	_ : u64 = std.pointers.store(i_c, z)
+	_ : u64 = std.pointers.store(acc_c, z)
+	cond : block = {
+		i : u64 = std.pointers.load(i_c)
+		go : u1 = std.integer.is_less(i, count)
+		_ : _ = std.block_result(go)
+	}
+	body : block = {
+		v1 : u64 = std.variadic.arg(ap, u64)
+		v2 : u64 = std.variadic.arg(ap2, u64)
+		acc : u64 = std.pointers.load(acc_c)
+		a1 : u64 = std.integer.add(acc, v1)
+		a2 : u64 = std.integer.add(a1, v2)
+		_ : u64 = std.pointers.store(acc_c, a2)
+		i : u64 = std.pointers.load(i_c)
+		ni : u64 = std.integer.add(i, o)
+		_ : u64 = std.pointers.store(i_c, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(cond, body)
+	_ : void = std.variadic.end(ap2)
+	_ : void = std.variadic.end(ap)
+	out : u64 = std.pointers.load(acc_c)
+	_ : _ = std.return(out)
+}
+
+mix_t : type = (tag: u64, rest: pack) -> u64
+_ : type = std.functions.runtime_variadic(mix_t)
+
+mix_var : mix_t = {
+	ap : va_ptr = std.stack.allocate(std.variadic.list)
+	_ : void = std.variadic.start(ap)
+	u8_v : u8 = std.variadic.arg(ap, u8)
+	u8_w : u64 = std.numbers.widen(u8_v)
+	i8_v : i8 = std.variadic.arg(ap, i8)
+	i8_64 : i64 = std.numbers.widen(i8_v)
+	i8_u : u64 = std.reinterpret_bits(i8_64)
+	f32_v : f32 = std.variadic.arg(ap, f32)
+	f32_64 : f64 = std.numbers.float_convert(f32_v)
+	f32_u : u64 = std.numbers.float_convert(f32_64)
+	f64_v : f64 = std.variadic.arg(ap, f64)
+	f64_u : u64 = std.numbers.float_convert(f64_v)
+	_ : void = std.variadic.end(ap)
+	s0 : u64 = std.integer.add(tag, u8_w)
+	s1 : u64 = std.integer.add(s0, i8_u)
+	s2 : u64 = std.integer.add(s1, f32_u)
+	s3 : u64 = std.integer.add(s2, f64_u)
+	_ : _ = std.return(s3)
+}
+
+c20 : u64 = 20
+n20 : u64 = std.comptime_to_runtime(c20)
+v1 : u64 = 1
+v2 : u64 = 2
+v3 : u64 = 3
+v4 : u64 = 4
+v5 : u64 = 5
+v6 : u64 = 6
+v7 : u64 = 7
+v8 : u64 = 8
+v9 : u64 = 9
+v10 : u64 = 10
+v11 : u64 = 11
+v12 : u64 = 12
+v13 : u64 = 13
+v14 : u64 = 14
+v15 : u64 = 15
+v16 : u64 = 16
+v17 : u64 = 17
+v18 : u64 = 18
+v19 : u64 = 19
+v20 : u64 = 20
+r1 : u64 = std.comptime_to_runtime(v1)
+r2 : u64 = std.comptime_to_runtime(v2)
+r3 : u64 = std.comptime_to_runtime(v3)
+r4 : u64 = std.comptime_to_runtime(v4)
+r5 : u64 = std.comptime_to_runtime(v5)
+r6 : u64 = std.comptime_to_runtime(v6)
+r7 : u64 = std.comptime_to_runtime(v7)
+r8 : u64 = std.comptime_to_runtime(v8)
+r9 : u64 = std.comptime_to_runtime(v9)
+r10 : u64 = std.comptime_to_runtime(v10)
+r11 : u64 = std.comptime_to_runtime(v11)
+r12 : u64 = std.comptime_to_runtime(v12)
+r13 : u64 = std.comptime_to_runtime(v13)
+r14 : u64 = std.comptime_to_runtime(v14)
+r15 : u64 = std.comptime_to_runtime(v15)
+r16 : u64 = std.comptime_to_runtime(v16)
+r17 : u64 = std.comptime_to_runtime(v17)
+r18 : u64 = std.comptime_to_runtime(v18)
+r19 : u64 = std.comptime_to_runtime(v19)
+r20 : u64 = std.comptime_to_runtime(v20)
+
+// 20 variadic args summed twice via va_copy = 2 * 210 = 420.
+d_sum : u64 = sum_var(n20, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, r16, r17, r18, r19, r20)
+
+// Indirect call through runtime_variadic function pointer: 2 * (10+20+30+40) = 200.
+fp_ct : sum_fp = std.functions.address(sum_var)
+fp_rt : sum_fp = std.comptime_to_runtime(fp_ct)
+c4 : u64 = 4
+n4 : u64 = std.comptime_to_runtime(c4)
+v30 : u64 = 30
+v40 : u64 = 40
+r30 : u64 = std.comptime_to_runtime(v30)
+r40 : u64 = std.comptime_to_runtime(v40)
+i_sum : u64 = fp_rt(n4, r10, r20, r30, r40)
+
+// Mixed promoted args: 5 + 13 + (-4) + 7 + 11 = 32.
+c5 : u64 = 5
+tag5 : u64 = std.comptime_to_runtime(c5)
+c13_u8 : u8 = 13
+r13_u8 : u8 = std.comptime_to_runtime(c13_u8)
+cn4_i8 : i8 = -4
+rn4_i8 : i8 = std.comptime_to_runtime(cn4_i8)
+c7_f32 : f32 = 7.0
+r7_f32 : f32 = std.comptime_to_runtime(c7_f32)
+c11_f64 : f64 = 11.0
+r11_f64 : f64 = std.comptime_to_runtime(c11_f64)
+m_sum : u64 = mix_var(tag5, r13_u8, rn4_i8, r7_f32, r11_f64)
+
+t0 : u64 = std.integer.add(d_sum, i_sum)
+total : u64 = std.integer.add(t0, m_sum)
+_ : u64 = mizu.debug_print(total)
+_ : void = std.halt()

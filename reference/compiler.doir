@@ -125,6 +125,7 @@ compiler : namespace = {
 			integer : u64 = 262144
 			vector : u64 = 524288
 			thread_local : u64 = 1048576
+			runtime_variadic : u64 = 2097152
 		}
 
 		// Discriminants for `core.pointer_information.kind` keeping pointers, zero-length arrays, function pointers, and SIMD vectors distinct (`AT-Core`, `B-Loop`, `SIMD-Vector`).
@@ -646,6 +647,8 @@ compiler : namespace = {
 	never_comptime : modifier_t
 	// Marks a function type as a block terminator (`WF-Term`, `B-Defer`).
 	mark_terminator : modifier_t
+	// Marks a trailing-`pack` function type as runtime C-ABI variadic (`F-Pack`).
+	runtime_variadic : modifier_t
 
 	// Disables recording `LoweredFrom` provenance links and releases detached lowered IR blocks after codegen, trading correspondence and provenance-guided optimizations for smaller store and output sizes.
 	disable_lowering_provenance_t : type = () -> void	// Comptime

@@ -87,6 +87,7 @@ static immutable string[] hookNames = [
 	"numbers.widen",
 	"numbers.truncate",
 	"numbers.float_convert",
+	"variadic.available",
 	"would_overflow.add",
 	"would_overflow.subtract",
 	"would_overflow.multiply",

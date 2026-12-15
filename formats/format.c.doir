@@ -1124,10 +1124,20 @@ c_writer : namespace = {
 		_ : compiler.byte = compiler.emit_bytes(out, sp)
 		_ : void = c_ops.emit_fn_c_name(out, sym, sym_idx, scratch)
 		_ : compiler.byte = compiler.emit_bytes(out, lp)
+		is_rv : machine.u1 = c_types.has_flag(root, compiler.attributes.flag_bits.runtime_variadic)
 		is_z : machine.u1 = std.integer.is_equal(pc, zero)
 		z_b : block = {
-			sv : compiler.byte_pointer = "void"
-			_ : compiler.byte = compiler.emit_bytes(out, sv)
+			rv_z : block = {
+				dots : compiler.byte_pointer = "..."
+				_ : compiler.byte = compiler.emit_bytes(out, dots)
+				_ : _ = compiler.block_result(nothing)
+			}
+			no_rv_z : block = {
+				sv : compiler.byte_pointer = "void"
+				_ : compiler.byte = compiler.emit_bytes(out, sv)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.if(is_rv, rv_z, no_rv_z)
 			_ : _ = compiler.block_result(nothing)
 		}
 		nz_b : block = {
@@ -1162,6 +1172,13 @@ c_writer : namespace = {
 				_ : _ = compiler.block_result(nothing)
 			}
 			_ : void = std.while(more, step)
+			rv_nz : block = {
+				cm_dots : compiler.byte_pointer = ", ..."
+				_ : compiler.byte = compiler.emit_bytes(out, cm_dots)
+				_ : _ = compiler.block_result(nothing)
+			}
+			sk_rv : block = { _ : _ = compiler.block_result(nothing) ; }
+			_ : void = std.if(is_rv, rv_nz, sk_rv)
 			_ : _ = compiler.block_result(nothing)
 		}
 		_ : void = std.if(is_z, z_b, nz_b)
@@ -1334,6 +1351,7 @@ c_writer : namespace = {
 		four : compiler.pointer_sized = 4
 		five : compiler.pointer_sized = 5
 		six : compiler.pointer_sized = 6
+		eight : compiler.pointer_sized = 8
 		%16 : compiler.pointer_sized = 16
 		mask16 : compiler.pointer_sized = 65535
 
@@ -1481,6 +1499,7 @@ c_writer : namespace = {
 				is_ptr : machine.u1 = std.integer.is_equal(op_group, four)
 				is_atm : machine.u1 = std.integer.is_equal(op_group, five)
 				is_os : machine.u1 = std.integer.is_equal(op_group, six)
+				is_var : machine.u1 = std.integer.is_equal(op_group, eight)
 
 				b_int : block = {
 					_ : void = c_ops.emit_integer_op(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, stmt_idx, stmt, res_ty, op_code)
@@ -1531,11 +1550,19 @@ c_writer : namespace = {
 									_ : compiler.byte = compiler.emit_bytes(out, end_s)
 									_ : _ = compiler.block_result(nothing)
 								}
-								b_misc : block = {
-									_ : void = emit_misc_primitive(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, fn_ret_ty, stmt_idx, stmt, res_ty, res_void, argc, op_code)
+								d4 : block = {
+									b_var : block = {
+										_ : void = c_ops.emit_variadic_op(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, stmt_idx, stmt, res_ty, op_code)
+										_ : _ = compiler.block_result(nothing)
+									}
+									b_misc : block = {
+										_ : void = emit_misc_primitive(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, fn_ret_ty, stmt_idx, stmt, res_ty, res_void, argc, op_code)
+										_ : _ = compiler.block_result(nothing)
+									}
+									_ : void = std.if(is_var, b_var, b_misc)
 									_ : _ = compiler.block_result(nothing)
 								}
-								_ : void = std.if(is_os, b_os, b_misc)
+								_ : void = std.if(is_os, b_os, d4)
 								_ : _ = compiler.block_result(nothing)
 							}
 							_ : void = std.if(is_atm, b_atm, d3)
@@ -2441,7 +2468,12 @@ c_writer : namespace = {
 				s0 : compiler.byte_pointer = " stk_"
 				se : compiler.byte_pointer = ";\n"
 				_ : compiler.byte = compiler.emit_bytes(out, t0)
-				need_al : machine.u1 = std.integer.is_greater(eff_al, one)
+				va_e : compiler.entity = compiler.entity_of(machine.va_list)
+				is_va : machine.u1 = compiler.handle_equal(slot_ty, va_e)
+				not_va : machine.u1 = std.logical_not(is_va)
+				allow_al : machine.u1 = std.logical_or(not_va, has_req)
+				_need_al0 : machine.u1 = std.integer.is_greater(eff_al, one)
+				need_al : machine.u1 = std.logical_and(_need_al0, allow_al)
 				al_b : block = {
 					a0 : compiler.byte_pointer = "_Alignas("
 					a1 : compiler.byte_pointer = ") "
@@ -2768,7 +2800,7 @@ c_writer : namespace = {
 		emit_h : block = {
 			n_hf : compiler.byte_pointer = "c_hdr_full"
 			hf_sec : compiler.section = compiler.sections.make(n_hf, zero, one)
-			h0 : compiler.byte_pointer = "#ifndef DOIR_GENERATED_H\n#define DOIR_GENERATED_H\n#include <stdint.h>\n#include <stddef.h>\n#include <stdalign.h>\ntypedef struct { uint16_t bits; } doir_f16;\ntypedef struct { uint16_t bits; } doir_bf16;\n"
+			h0 : compiler.byte_pointer = "#ifndef DOIR_GENERATED_H\n#define DOIR_GENERATED_H\n#include <stdint.h>\n#include <stddef.h>\n#include <stdalign.h>\n#include <stdarg.h>\ntypedef struct { uint16_t bits; } doir_f16;\ntypedef struct { uint16_t bits; } doir_bf16;\n"
 			h1 : compiler.byte_pointer = "#endif\n"
 			_ : compiler.byte = compiler.emit_bytes(hf_sec, h0)
 			_ : compiler.section = compiler.sections.copy(hf_sec, types_sec)

@@ -763,6 +763,7 @@ c_ops : namespace = {
 		g5 : compiler.pointer_sized = 327680
 		g6 : compiler.pointer_sized = 393216
 		g7 : compiler.pointer_sized = 458752
+		g8 : compiler.pointer_sized = 524288
 		%0 : compiler.pointer_sized = 0
 		%1 : compiler.pointer_sized = 1
 		%2 : compiler.pointer_sized = 2
@@ -811,6 +812,7 @@ c_ops : namespace = {
 		ch_r : compiler.pointer_sized = 114
 		ch_s : compiler.pointer_sized = 115
 		ch_t : compiler.pointer_sized = 116
+		ch_v : compiler.pointer_sized = 118
 		ch_x : compiler.pointer_sized = 120
 
 		too_short : machine.u1 = std.integer.is_less(ln, %8)
@@ -1076,8 +1078,25 @@ c_ops : namespace = {
 																rbl : compiler.pointer_sized = std.if(is_b, bb, bl)
 																_ : _ = compiler.block_result(rbl)
 															}
+															bv : block = {
+																p13 : compiler.pointer_sized = std.integer.add(ps, %13)
+																c13 : compiler.pointer_sized = byte_w(sec, p13)
+																is_vs : machine.u1 = std.integer.is_equal(c13, ch_s)
+																is_va : machine.u1 = std.integer.is_equal(c13, ch_a)
+																is_vc : machine.u1 = std.integer.is_equal(c13, ch_c)
+																vc_c : compiler.pointer_sized = c_types.pick_word(is_vc, %2, %3)
+																vc_a : compiler.pointer_sized = c_types.pick_word(is_va, %1, vc_c)
+																cd : compiler.pointer_sized = c_types.pick_word(is_vs, %0, vc_a)
+																res : compiler.pointer_sized = std.bitwise_or(g8, cd)
+																_ : _ = compiler.block_result(res)
+															}
+															nv : block = {
+																is_v : machine.u1 = std.integer.is_equal(b4, ch_v)
+																rv : compiler.pointer_sized = std.if(is_v, bv, nt)
+																_ : _ = compiler.block_result(rv)
+															}
 															is_t : machine.u1 = std.integer.is_equal(b4, ch_t)
-															rt : compiler.pointer_sized = std.if(is_t, bt, nt)
+															rt : compiler.pointer_sized = std.if(is_t, bt, nv)
 															_ : _ = compiler.block_result(rt)
 														}
 														is_s : machine.u1 = std.integer.is_equal(b4, ch_s)
@@ -2550,6 +2569,144 @@ c_ops : namespace = {
 			_ : _ = compiler.block_result(nothing)
 		}
 		_ : void = std.if(is_fence, b_fence, o0)
+		_ : _ = compiler.return(nothing)
+	}
+
+	// Emits a `std.variadic.*` primitive statement using ISO C11 `<stdarg.h>` (`op_code`: `0=start`, `1=arg`, `2=copy`, `3=end`).
+	emit_variadic_op : (out: compiler.section, types_sec: compiler.section, type_strs: compiler.section, type_offs: compiler.section, scratch: compiler.section, root: compiler.entity, param_count: compiler.pointer_sized, stmt_count: compiler.pointer_sized, stmt_idx: compiler.pointer_sized, stmt: compiler.entity, res_ty: compiler.entity, op_code: compiler.pointer_sized) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		%32 : compiler.pointer_sized = 32
+		is_start : machine.u1 = std.integer.is_equal(op_code, zero)
+		is_arg : machine.u1 = std.integer.is_equal(op_code, one)
+		is_copy : machine.u1 = std.integer.is_equal(op_code, two)
+
+		b_start : block = {
+			arg0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
+			has_p : machine.u1 = std.integer.is_greater(param_count, zero)
+			yes_p : block = {
+				last_p : compiler.pointer_sized = std.integer.subtract(param_count, one)
+				p0 : compiler.byte_pointer = "\tva_start(*(va_list *)("
+				p1 : compiler.byte_pointer = "), p_"
+				p2 : compiler.byte_pointer = ");\n"
+				_ : compiler.byte = compiler.emit_bytes(out, p0)
+				_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg0)
+				_ : compiler.byte = compiler.emit_bytes(out, p1)
+				_ : void = c_types.emit_u64_dec(out, last_p)
+				_ : compiler.byte = compiler.emit_bytes(out, p2)
+				_ : _ = compiler.block_result(nothing)
+			}
+			no_p : block = { _ : _ = compiler.block_result(nothing) ; }
+			_ : void = std.if(has_p, yes_p, no_p)
+			_ : _ = compiler.block_result(nothing)
+		}
+		v0 : block = {
+			b_arg : block = {
+				arg0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
+				p0 : compiler.byte_pointer = "\tv_"
+				p1 : compiler.byte_pointer = " = "
+				_ : compiler.byte = compiler.emit_bytes(out, p0)
+				_ : void = c_types.emit_u64_dec(out, stmt_idx)
+				_ : compiler.byte = compiler.emit_bytes(out, p1)
+				is_flt : machine.u1 = c_types.is_float_type(res_ty)
+				sbits : compiler.pointer_sized = c_types.get_size_bits(res_ty)
+				is32 : machine.u1 = std.integer.is_equal(sbits, %32)
+				is_f32 : machine.u1 = std.logical_and(is_flt, is32)
+				bf32 : block = {
+					q0 : compiler.byte_pointer = "(float)va_arg(*(va_list *)("
+					q1 : compiler.byte_pointer = "), double);\n"
+					_ : compiler.byte = compiler.emit_bytes(out, q0)
+					_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg0)
+					_ : compiler.byte = compiler.emit_bytes(out, q1)
+					_ : _ = compiler.block_result(nothing)
+				}
+				nf32 : block = {
+					is_int : machine.u1 = c_types.is_integer_type(res_ty)
+					lt32 : machine.u1 = std.integer.is_less(sbits, %32)
+					is_narrow_int : machine.u1 = std.logical_and(is_int, lt32)
+					bnar : block = {
+						is_u1 : machine.u1 = c_types.is_u1_type(res_ty)
+						bu1 : block = {
+							q0 : compiler.byte_pointer = "(uint8_t)(va_arg(*(va_list *)("
+							q1 : compiler.byte_pointer = "), unsigned int) & 1u);\n"
+							_ : compiler.byte = compiler.emit_bytes(out, q0)
+							_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg0)
+							_ : compiler.byte = compiler.emit_bytes(out, q1)
+							_ : _ = compiler.block_result(nothing)
+						}
+						nu1 : block = {
+							is_s : machine.u1 = c_types.is_signed_type(res_ty)
+							lp : compiler.byte_pointer = "("
+							mid : compiler.byte_pointer = ")va_arg(*(va_list *)("
+							es : compiler.byte_pointer = "), int);\n"
+							eu : compiler.byte_pointer = "), unsigned int);\n"
+							_ : compiler.byte = compiler.emit_bytes(out, lp)
+							_ : void = c_types.emit_c_type(out, types_sec, type_strs, type_offs, scratch, res_ty, zero)
+							_ : compiler.byte = compiler.emit_bytes(out, mid)
+							_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg0)
+							bs : block = {
+								_ : compiler.byte = compiler.emit_bytes(out, es)
+								_ : _ = compiler.block_result(nothing)
+							}
+							bu : block = {
+								_ : compiler.byte = compiler.emit_bytes(out, eu)
+								_ : _ = compiler.block_result(nothing)
+							}
+							_ : void = std.if(is_s, bs, bu)
+							_ : _ = compiler.block_result(nothing)
+						}
+						_ : void = std.if(is_u1, bu1, nu1)
+						_ : _ = compiler.block_result(nothing)
+					}
+					bdir : block = {
+						q0 : compiler.byte_pointer = "va_arg(*(va_list *)("
+						q1 : compiler.byte_pointer = "), "
+						q2 : compiler.byte_pointer = ");\n"
+						_ : compiler.byte = compiler.emit_bytes(out, q0)
+						_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg0)
+						_ : compiler.byte = compiler.emit_bytes(out, q1)
+						_ : void = c_types.emit_c_type(out, types_sec, type_strs, type_offs, scratch, res_ty, zero)
+						_ : compiler.byte = compiler.emit_bytes(out, q2)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.if(is_narrow_int, bnar, bdir)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(is_f32, bf32, nf32)
+				_ : _ = compiler.block_result(nothing)
+			}
+			v1 : block = {
+				b_copy : block = {
+					arg0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
+					arg1 : compiler.entity = compiler.builder.argument_at(stmt, one)
+					p0 : compiler.byte_pointer = "\tva_copy(*(va_list *)("
+					p1 : compiler.byte_pointer = "), *(va_list *)("
+					p2 : compiler.byte_pointer = "));\n"
+					_ : compiler.byte = compiler.emit_bytes(out, p0)
+					_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg0)
+					_ : compiler.byte = compiler.emit_bytes(out, p1)
+					_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg1)
+					_ : compiler.byte = compiler.emit_bytes(out, p2)
+					_ : _ = compiler.block_result(nothing)
+				}
+				b_end : block = {
+					arg0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
+					p0 : compiler.byte_pointer = "\tva_end(*(va_list *)("
+					p1 : compiler.byte_pointer = "));\n"
+					_ : compiler.byte = compiler.emit_bytes(out, p0)
+					_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg0)
+					_ : compiler.byte = compiler.emit_bytes(out, p1)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(is_copy, b_copy, b_end)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.if(is_arg, b_arg, v1)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.if(is_start, b_start, v0)
 		_ : _ = compiler.return(nothing)
 	}
 }

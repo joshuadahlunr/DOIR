@@ -1921,6 +1921,11 @@ private bool emitPrologue(ref Emitter emitter) {
 		if (!emitSpillStore(emitter, reg, cursor)) return false;
 		cursor += isVectorReg(reg) ? 16 : 8;
 	}
+	if (emitter.allocation.hasVaRegSave) {
+		if (!emitSpillStore(emitter, mizu.opcode.Registers.t(13), emitter.allocation.vaRegSaveOffset)
+			|| !emitSpillStore(emitter, mizu.opcode.Registers.t(14), emitter.allocation.vaRegSaveOffset + 8))
+			return false;
+	}
 	if (emitter.runtime.comptimeMode && emitter.runtime.comptimeMemory !is null) {
 		if (!emitComptimeMemCall(emitter, MemSpec(0, 0, MemOpKind.enterFrame), Destination.init)) return false;
 	}
@@ -2022,6 +2027,7 @@ private bool emitStatement(ref Emitter emitter, ecrs.registry.EntityId statement
 		return emitFloatQueryOp(emitter, statement, path);
 	if (fp.string.startsWith(path, "would_overflow.")) return emitOverflowOp(emitter, statement, path);
 	if (fp.string.startsWith(path, "vector.")) return emitVectorOp(emitter, statement, path["vector.".length .. $]);
+	if (fp.string.startsWith(path, "variadic.")) return emitVariadicOp(emitter, statement, path["variadic.".length .. $]);
 	if (!doir.core.regalloc.operationOf(path).isNull) return emitNumericOp(emitter, statement, path);
 	return emitCallOrHook(emitter, statement, callee, path);
 }
@@ -2106,6 +2112,14 @@ private bool emitCopyOrReinterpret(ref Emitter emitter, ecrs.registry.EntityId s
 	immutable valueIndex = isCopy ? 1 : 0;
 	if (inputs is null || fp.dynarray.size(inputs.related) <= valueIndex) return false;
 	immutable source = inputs.related[valueIndex];
+	const dstType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*emitter.evaluation.store, statement);
+	if (isCopy && dstType !is null && doir.core.regalloc.isAggregateValueType(*emitter.evaluation, dstType.type)) {
+		immutable plan = doir.core.regalloc.classifySysV(*emitter.evaluation, dstType.type);
+		const srcPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*emitter.evaluation.store, source, emitter.profile.targetIndex);
+		const dstPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*emitter.evaluation.store, statement, emitter.profile.targetIndex);
+		if (plan.byteSize == 0 || srcPhys is null || dstPhys is null) return true;
+		return emitCopyStackToStack(emitter, dstPhys.value, srcPhys.value, plan.byteSize);
+	}
 	immutable srcVec = isVectorEntity(emitter, source);
 	immutable dstVec = isVectorReg(target.register);
 	if (srcVec == dstVec)
@@ -2268,6 +2282,35 @@ private bool emitStackOp(ref Emitter emitter, ecrs.registry.EntityId statement, 
 	return failCompile(emitter, statement, "Mizu: unsupported stack operation", "use stack.allocate, top, load, store, push, or pop");
 }
 
+private VectorMemoryDispatch tryEmitAggregatePointerOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path, const(ecrs.registry.EntityId)[] operands) {
+	auto store = emitter.evaluation.store;
+	if ((path == "pointers.load" || path == "pointers.load_volatile") && operands.length >= 1) {
+		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
+		if (declared is null || !doir.core.regalloc.isAggregateValueType(*emitter.evaluation, declared.type))
+			return VectorMemoryDispatch.notVector;
+		if (!loadOperand(emitter, operands[0], scratchA)) return VectorMemoryDispatch.failed;
+		immutable plan = doir.core.regalloc.classifySysV(*emitter.evaluation, declared.type);
+		const dstPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, statement, emitter.profile.targetIndex);
+		if (plan.byteSize == 0 || dstPhys is null) return VectorMemoryDispatch.done;
+		return emitCopyPtrToStack(emitter, dstPhys.value, plan.byteSize) ? VectorMemoryDispatch.done : VectorMemoryDispatch.failed;
+	}
+	if ((path == "pointers.store" || path == "pointers.store_volatile") && operands.length >= 2) {
+		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, operands[1]);
+		if (declared is null || !doir.core.regalloc.isAggregateValueType(*emitter.evaluation, declared.type))
+			return VectorMemoryDispatch.notVector;
+		if (!loadOperand(emitter, operands[0], scratchA)) return VectorMemoryDispatch.failed;
+		immutable plan = doir.core.regalloc.classifySysV(*emitter.evaluation, declared.type);
+		const srcPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, operands[1], emitter.profile.targetIndex);
+		if (plan.byteSize == 0 || srcPhys is null) return VectorMemoryDispatch.done;
+		if (!emitCopyStackToPtr(emitter, srcPhys.value, plan.byteSize)) return VectorMemoryDispatch.failed;
+		const dstPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, statement, emitter.profile.targetIndex);
+		if (dstPhys !is null && dstPhys.value != srcPhys.value && !emitCopyStackToStack(emitter, dstPhys.value, srcPhys.value, plan.byteSize))
+			return VectorMemoryDispatch.failed;
+		return VectorMemoryDispatch.done;
+	}
+	return VectorMemoryDispatch.notVector;
+}
+
 private bool emitPointerOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path) {
 	immutable target = destinationOf(emitter, statement);
 	auto store = emitter.evaluation.store;
@@ -2287,6 +2330,8 @@ private bool emitPointerOp(ref Emitter emitter, ecrs.registry.EntityId statement
 	}
 	immutable vecDispatched = tryEmitVectorPointerOp(emitter, statement, path, operands, target);
 	if (vecDispatched != VectorMemoryDispatch.notVector) return vecDispatched == VectorMemoryDispatch.done;
+	immutable aggDispatched = tryEmitAggregatePointerOp(emitter, statement, path, operands);
+	if (aggDispatched != VectorMemoryDispatch.notVector) return aggDispatched == VectorMemoryDispatch.done;
 	if ((path == "pointers.load" || path == "pointers.load_volatile") && operands.length >= 1) {
 		if (!loadOperand(emitter, operands[0], scratchA)) return false;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
@@ -2896,11 +2941,210 @@ private bool isMizuTailStatement(ref const ecrs.context.Context store, ecrs.regi
 	return flags !is null && (flags.flags & doir.core.components.ast.Flags.Tail) != 0;
 }
 
-private bool emitMarshalCallArgs(ref Emitter emitter, ecrs.registry.EntityId statement) {
+private bool emitCopyPtrToStack(ref Emitter emitter, uint dstOffset, uint byteSize) {
+	uint remaining = byteSize;
+	uint cursor = dstOffset;
+	while (remaining >= 8) {
+		if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerLoadU64, scratchB, scratchA))
+			|| !emitLoadConst(emitter, scratchC, cursor)
+			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackStoreU64, mizu.opcode.Registers.zero, scratchB, scratchC))
+			|| !emitLoadConst(emitter, scratchC, 8)
+			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchA, scratchA, scratchC)))
+			return false;
+		cursor += 8;
+		remaining -= 8;
+	}
+	while (remaining > 0) {
+		if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerLoadU8, scratchB, scratchA))
+			|| !emitLoadConst(emitter, scratchC, cursor)
+			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackStoreU8, mizu.opcode.Registers.zero, scratchB, scratchC))
+			|| !emitLoadConst(emitter, scratchC, 1)
+			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchA, scratchA, scratchC)))
+			return false;
+		++cursor;
+		--remaining;
+	}
+	return true;
+}
+
+private bool emitCopyStackToPtr(ref Emitter emitter, uint srcOffset, uint byteSize) {
+	uint remaining = byteSize;
+	uint cursor = srcOffset;
+	while (remaining >= 8) {
+		if (!emitLoadConst(emitter, scratchC, cursor)
+			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackLoadU64, scratchB, scratchC))
+			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerStoreU64, mizu.opcode.Registers.zero, scratchB, scratchA))
+			|| !emitLoadConst(emitter, scratchC, 8)
+			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchA, scratchA, scratchC)))
+			return false;
+		cursor += 8;
+		remaining -= 8;
+	}
+	while (remaining > 0) {
+		if (!emitLoadConst(emitter, scratchC, cursor)
+			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackLoadU8, scratchB, scratchC))
+			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerStoreU8, mizu.opcode.Registers.zero, scratchB, scratchA))
+			|| !emitLoadConst(emitter, scratchC, 1)
+			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchA, scratchA, scratchC)))
+			return false;
+		++cursor;
+		--remaining;
+	}
+	return true;
+}
+
+private bool emitCopyStackToStack(ref Emitter emitter, uint dstOffset, uint srcOffset, uint byteSize) {
+	uint remaining = byteSize;
+	uint dstCursor = dstOffset;
+	uint srcCursor = srcOffset;
+	while (remaining >= 8) {
+		if (!emitLoadConst(emitter, scratchC, srcCursor)
+			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackLoadU64, scratchB, scratchC))
+			|| !emitLoadConst(emitter, scratchC, dstCursor)
+			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackStoreU64, mizu.opcode.Registers.zero, scratchB, scratchC)))
+			return false;
+		dstCursor += 8;
+		srcCursor += 8;
+		remaining -= 8;
+	}
+	while (remaining > 0) {
+		if (!emitLoadConst(emitter, scratchC, srcCursor)
+			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackLoadU8, scratchB, scratchC))
+			|| !emitLoadConst(emitter, scratchC, dstCursor)
+			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.stackStoreU8, mizu.opcode.Registers.zero, scratchB, scratchC)))
+			return false;
+		++dstCursor;
+		++srcCursor;
+		--remaining;
+	}
+	return true;
+}
+
+private bool emitVariadicStart(ref Emitter emitter, ecrs.registry.EntityId apOperand) {
+	if (!loadOperand(emitter, apOperand, scratchA)) return false;
+	if (!emitSpillLoad(emitter, scratchB, emitter.allocation.vaRegSaveOffset)
+		|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerStoreU64, mizu.opcode.Registers.zero, scratchB, scratchA)))
+		return false;
+	if (!emitLoadConst(emitter, scratchC, 8)
+		|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchB, scratchA, scratchC))
+		|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerStoreU64, mizu.opcode.Registers.zero, mizu.opcode.Registers.zero, scratchB)))
+		return false;
+	if (!emitSpillLoad(emitter, scratchB, emitter.allocation.vaRegSaveOffset + 8)
+		|| !emitLoadConst(emitter, scratchC, 16)
+		|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchC, scratchA, scratchC)))
+		return false;
+	return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerStoreU64, mizu.opcode.Registers.zero, scratchB, scratchC));
+}
+
+private bool emitVariadicCopy(ref Emitter emitter, ecrs.registry.EntityId dstOperand, ecrs.registry.EntityId srcOperand) {
+	if (!loadOperand(emitter, dstOperand, scratchA) || !loadOperand(emitter, srcOperand, scratchB)) return false;
+	foreach (word; 0 .. 3) {
+		if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerLoadU64, scratchC, scratchB))
+			|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerStoreU64, mizu.opcode.Registers.zero, scratchC, scratchA)))
+			return false;
+		if (word < 2) {
+			if (!emitLoadConst(emitter, scratchC, 8)
+				|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchA, scratchA, scratchC))
+				|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchB, scratchB, scratchC)))
+				return false;
+		}
+	}
+	return true;
+}
+
+private bool emitVariadicArg(ref Emitter emitter, ecrs.registry.EntityId statement, ecrs.registry.EntityId apOperand) {
 	auto store = emitter.evaluation.store;
-	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
-	if (inputs is null) return true;
-	const arguments = fp.dynarray.slice(inputs.related);
+	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
+	immutable valType = declared is null ? ecrs.registry.invalidEntity : declared.type;
+	immutable stepBytes = doir.core.regalloc.mizuVariadicArgBytes(*emitter.evaluation, valType);
+	if (!loadOperand(emitter, apOperand, scratchA)
+		|| !emitLoadConst(emitter, scratchC, 8)
+		|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchB, scratchA, scratchC))
+		|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerLoadU64, scratchA, scratchB))
+		|| !emitLoadConst(emitter, scratchC, stepBytes)
+		|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchC, scratchA, scratchC))
+		|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerStoreU64, mizu.opcode.Registers.zero, scratchC, scratchB))
+		|| !emitLoadConst(emitter, scratchC, 8)
+		|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.subtract, scratchB, scratchB, scratchC))
+		|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerLoadU64, scratchB, scratchB))
+		|| !emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchA, scratchB, scratchA)))
+		return false;
+	if (doir.core.regalloc.isAggregateValueType(*emitter.evaluation, valType)) {
+		immutable plan = doir.core.regalloc.classifySysV(*emitter.evaluation, valType);
+		const dstPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, statement, emitter.profile.targetIndex);
+		if (plan.byteSize == 0 || dstPhys is null) return true;
+		return emitCopyPtrToStack(emitter, dstPhys.value, plan.byteSize);
+	}
+	immutable target = destinationOf(emitter, statement);
+	if (isVectorReg(target.register)) {
+		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.vector.integer.pointerLoad, target.register, scratchA))
+			&& commitDestination(emitter, target);
+	}
+	immutable number = valType == ecrs.registry.invalidEntity
+		? doir.core.primitives.Number(64, false, false) : doir.core.regalloc.numberOf(*emitter.evaluation, valType);
+	if (number.float_ && !number.bfloat && number.width == 32) {
+		if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.unsafe.pointerLoadU64, scratchA, scratchA))) return false;
+		PrimitiveSpec spec;
+		spec.kind = PrimitiveKind.convert;
+		spec.leftNumber = doir.core.primitives.Number(64, false, true);
+		spec.rightNumber = number;
+		return emitPrimitiveCall(emitter, spec, target);
+	}
+	if (!emit(emitter, mizu.opcode.Opcode(pointerLoadInstruction(number.width), target.register, scratchA))) return false;
+	return emitNormalizeNumber(emitter, target.register, number) && commitDestination(emitter, target);
+}
+
+private bool emitVariadicOp(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] leaf) {
+	if (leaf == "end") return true;
+	if (emitter.runtime.comptimeMode)
+		return failCompile(emitter, statement, "F-Pack: `std.variadic` cannot run during comptime evaluation", "call variadic functions at runtime");
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*emitter.evaluation.store, statement);
+	const operands = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	if (leaf == "copy") {
+		if (operands.length < 2) return failCompile(emitter, statement, "F-Pack: `std.variadic.copy` requires two `va_list` pointers", "pass destination and source `va_list` pointers");
+		return emitVariadicCopy(emitter, operands[0], operands[1]);
+	}
+	if (operands.length < 1) return failCompile(emitter, statement, "F-Pack: `std.variadic` requires a `va_list` pointer", "pass a pointer to `std.variadic.list`");
+	if (leaf == "start") return emitVariadicStart(emitter, operands[0]);
+	return emitVariadicArg(emitter, statement, operands[0]);
+}
+
+private bool emitStageMizuVariadicArgs(ref Emitter emitter, const(ecrs.registry.EntityId)[] extraOperands, ref uint totalBytes) {
+	totalBytes = 0;
+	if (extraOperands.length == 0) return true;
+	auto store = emitter.evaluation.store;
+	uint cursor = emitter.allocation.vaCallBufOffset;
+	foreach (operand; extraOperands) {
+		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, operand);
+		immutable opType = declared is null ? ecrs.registry.invalidEntity : declared.type;
+		immutable strideBytes = doir.core.regalloc.mizuVariadicArgBytes(*emitter.evaluation, opType);
+		if (doir.core.regalloc.isAggregateValueType(*emitter.evaluation, opType)) {
+			immutable plan = doir.core.regalloc.classifySysV(*emitter.evaluation, opType);
+			const opPhys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, operand, emitter.profile.targetIndex);
+			if (opPhys is null) return failCompile(emitter, operand, "Mizu: aggregate variadic argument has no frame slot", "ensure aggregate arguments live in frame slots");
+			if (!emitCopyStackToStack(emitter, cursor, opPhys.value, plan.byteSize)) return false;
+		} else if (isVectorEntity(emitter, operand)) {
+			if (!loadOperand(emitter, operand, vScratchA) || !emitSpillStore(emitter, vScratchA, cursor)) return false;
+		} else {
+			if (!loadOperand(emitter, operand, scratchA) || !emitSpillStore(emitter, scratchA, cursor)) return false;
+		}
+		cursor += strideBytes;
+		totalBytes += strideBytes;
+	}
+	return true;
+}
+
+private bool emitSetMizuVariadicRegs(ref Emitter emitter, uint totalBytes) {
+	if (totalBytes > 0) {
+		return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirStackAddress, mizu.opcode.Registers.t(13)), emitter.allocation.vaCallBufOffset))
+			&& emitLoadConst(emitter, mizu.opcode.Registers.t(14), totalBytes);
+	}
+	return emitLoadConst(emitter, mizu.opcode.Registers.t(13), 0)
+		&& emitLoadConst(emitter, mizu.opcode.Registers.t(14), 0);
+}
+
+private bool emitMarshalCallArgsLimit(ref Emitter emitter, const(ecrs.registry.EntityId)[] arguments) {
+	auto store = emitter.evaluation.store;
 	mizu.opcode.Register[16] scalarSources, scalarDests, vectorSources, vectorDests;
 	size_t scalarMoveCount = 0, vectorMoveCount = 0, scalarSlot = 0, vectorSlot = 0;
 	foreach (argument; arguments) {
@@ -2932,36 +3176,64 @@ private bool emitMarshalCallArgs(ref Emitter emitter, ecrs.registry.EntityId sta
 	return true;
 }
 
-private bool emitDirectCall(ref Emitter emitter, ecrs.registry.EntityId statement) {
-	if (emitter.resolveSlot is null)
-		return failCompile(emitter, statement, "Mizu: direct call has no slot resolver", "provide a SlotResolver when compiling functions with callees");
-	immutable slot = emitter.resolveSlot(emitter.slotContext, statement);
-	if (slot == fp.pointer.notFound)
-		return failCompile(emitter, statement, "Mizu: direct callee slot could not be resolved", "register every direct callee in the JIT slot table");
-	if (!emitMarshalCallArgs(emitter, statement)) return false;
-	if (isMizuTailStatement(*emitter.evaluation.store, statement)) {
-		if (!emitFrameRestore(emitter)) return false;
-		return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirTailCall), cast(uint) slot));
+private bool emitMarshalCallArgs(ref Emitter emitter, ecrs.registry.EntityId statement, ref bool isVariadic) {
+	isVariadic = false;
+	auto store = emitter.evaluation.store;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
+	const arguments = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	immutable vaInfo = doir.core.regalloc.variadicCallInfoOf(*emitter.evaluation, *emitter.lowered, statement);
+	if (!vaInfo.isVariadic) return emitMarshalCallArgsLimit(emitter, arguments);
+	isVariadic = true;
+	immutable fixedCount = vaInfo.fixedCount <= arguments.length ? vaInfo.fixedCount : arguments.length;
+	uint totalBytes;
+	totalBytes = 0;
+	if (!emitStageMizuVariadicArgs(emitter, arguments[fixedCount .. $], totalBytes)) return false;
+	if (!emitMarshalCallArgsLimit(emitter, arguments[0 .. fixedCount])) return false;
+	return emitSetMizuVariadicRegs(emitter, totalBytes);
+}
+
+private bool emitCallResultOrTailReturn(ref Emitter emitter, ecrs.registry.EntityId statement, bool isTail) {
+	if (isTail) {
+		immutable patchIndex = fp.dynarray.size(emitter.output.code);
+		if (!fp.dynarray.pushBack(emitter.patches, BranchPatch(ecrs.registry.invalidEntity, patchIndex, false, true))) return refuse(emitter);
+		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.jumpRelativeImmediate, mizu.opcode.Registers.zero));
 	}
-	if (!emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirIndirectCall), cast(uint) slot))) return false;
 	immutable target = destinationOf(emitter, statement);
 	if (target.register == mizu.opcode.Registers.zero) return true;
 	immutable retSource = isVectorReg(target.register) ? mizu.opcode.Registers.v(0) : mizu.opcode.Registers.a(0);
 	return emitMove(emitter, target.register, retSource) && commitDestination(emitter, target);
 }
 
+private bool emitDirectCall(ref Emitter emitter, ecrs.registry.EntityId statement) {
+	if (emitter.resolveSlot is null)
+		return failCompile(emitter, statement, "Mizu: direct call has no slot resolver", "provide a SlotResolver when compiling functions with callees");
+	immutable slot = emitter.resolveSlot(emitter.slotContext, statement);
+	if (slot == fp.pointer.notFound)
+		return failCompile(emitter, statement, "Mizu: direct callee slot could not be resolved", "register every direct callee in the JIT slot table");
+	bool isVariadic;
+	isVariadic = false;
+	if (!emitMarshalCallArgs(emitter, statement, isVariadic)) return false;
+	immutable isTail = isMizuTailStatement(*emitter.evaluation.store, statement);
+	if (isTail && !isVariadic) {
+		if (!emitFrameRestore(emitter)) return false;
+		return emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirTailCall), cast(uint) slot));
+	}
+	if (!emit(emitter, mizu.opcode.setImmediate(mizu.opcode.Opcode(&doirIndirectCall), cast(uint) slot))) return false;
+	return emitCallResultOrTailReturn(emitter, statement, isTail);
+}
+
 private bool emitIndirectCall(ref Emitter emitter, ecrs.registry.EntityId statement, ecrs.registry.EntityId targetEntity) {
 	if (!loadOperand(emitter, targetEntity, indirectTargetReg)) return false;
-	if (!emitMarshalCallArgs(emitter, statement)) return false;
-	if (isMizuTailStatement(*emitter.evaluation.store, statement)) {
+	bool isVariadic;
+	isVariadic = false;
+	if (!emitMarshalCallArgs(emitter, statement, isVariadic)) return false;
+	immutable isTail = isMizuTailStatement(*emitter.evaluation.store, statement);
+	if (isTail && !isVariadic) {
 		if (!emitFrameRestore(emitter)) return false;
 		return emit(emitter, mizu.opcode.Opcode(&doirTailCallReg, mizu.opcode.Registers.zero, indirectTargetReg));
 	}
 	if (!emit(emitter, mizu.opcode.Opcode(&doirIndirectCallReg, mizu.opcode.Registers.zero, indirectTargetReg))) return false;
-	immutable target = destinationOf(emitter, statement);
-	if (target.register == mizu.opcode.Registers.zero) return true;
-	immutable retSource = isVectorReg(target.register) ? mizu.opcode.Registers.v(0) : mizu.opcode.Registers.a(0);
-	return emitMove(emitter, target.register, retSource) && commitDestination(emitter, target);
+	return emitCallResultOrTailReturn(emitter, statement, isTail);
 }
 
 
@@ -3335,11 +3607,11 @@ version(unittest) {
 		~ "\tentity : type = comptime_base_type(%64, %64)\n"
 		~ "\tatomic_ordering : type = comptime_base_type(%8, %8)\n"
 		~ "\tatomic_orderings : namespace = {\n\t\trelaxed : atomic_ordering = 0\n\t\tacquire : atomic_ordering = 1\n\t\trelease : atomic_ordering = 2\n\t\tacquire_release : atomic_ordering = 3\n\t\tsequentially_consistent : atomic_ordering = 4\n\t}\n"
-		~ "\tpointer : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n\talways_comptime : (T: type) -> type\n"
+		~ "\tpointer : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n\talways_comptime : (T: type) -> type\n\truntime_variadic : (T: type) -> type\n"
 		~ "\tassembler : namespace = {\n\t\tshare_register : (T: deduced type, a: T, b: T) -> T\n\t}\n}\n";
 
 	private enum testStd = "std : namespace = {\n"
-		~ "\tu1 : alias = machine.u1\n\tu8 : alias = machine.u8\n\tu32 : alias = machine.u32\n\tu64 : alias = machine.u64\n\ti64 : alias = machine.i64\n\tf64 : alias = machine.f64\n"
+		~ "\tu1 : alias = machine.u1\n\tu8 : alias = machine.u8\n\tu32 : alias = machine.u32\n\tu64 : alias = machine.u64\n\ti8 : alias = machine.i8\n\ti32 : alias = machine.i32\n\ti64 : alias = machine.i64\n\tf32 : alias = machine.f32\n\tf64 : alias = machine.f64\n"
 		~ "\tpointer_sized : alias = machine.pointer_sized\n\tc_string : type = compiler.pointer(u8)\n"
 		~ "\tnothing : void = void()\n"
 		~ "\tmeta : namespace = {\n"
@@ -3402,6 +3674,15 @@ version(unittest) {
 		~ "\t\t\tallocate : (size: pointer_sized, alignment: pointer_sized) -> c_string\n"
 		~ "\t\t\tfree : (p: c_string) -> void\n"
 		~ "\t\t}\n"
+		~ "\t}\n"
+		~ "\tnumbers : namespace = {\n\t\twiden : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout\n\t\tfloat_convert : (Tout: deduced type, Tin: deduced type, v: Tin) -> Tout\n\t}\n"
+		~ "\tvariadic : namespace = {\n"
+		~ "\t\tlist : alias = machine.va_list\n"
+		~ "\t\tavailable_t : type = () -> u1\n\t\t_ : type = compiler.always_comptime(available_t)\n\t\tavailable : available_t\n"
+		~ "\t\tstart_t : type = (Tptr: deduced type, ap: Tptr) -> void\n\t\t_ : type = compiler.never_comptime(start_t)\n\t\tstart : start_t\n"
+		~ "\t\targ_t : type = (Tptr: deduced type, ap: Tptr, T: type) -> T\n\t\t_ : type = compiler.never_comptime(arg_t)\n\t\targ : arg_t\n"
+		~ "\t\tcopy_t : type = (Tdst: deduced type, Tsrc: deduced type, dst: Tdst, src: Tsrc) -> void\n\t\t_ : type = compiler.never_comptime(copy_t)\n\t\tcopy : copy_t\n"
+		~ "\t\tend_t : type = (Tptr: deduced type, ap: Tptr) -> void\n\t\t_ : type = compiler.never_comptime(end_t)\n\t\tend : end_t\n"
 		~ "\t}\n"
 		~ "\tdiagnostics : namespace = {\n\t\tassert : (c: u1, msg: c_string) -> void\n\t}\n}\n";
 
@@ -3927,4 +4208,98 @@ version (linux)
 	immutable ulong[2] arguments = [17, 25];
 	assert(doir.core.jit.call(jit, "probe_relocs", arguments[], result), "executes probe_relocs on Mizu JIT");
 	assert(result == 42, "invokes frozen vtable fn pointer and resolves self-referential static pointer");
+}
+
+@system unittest { // Baked-in Mizu JIT executes runtime_variadic with >16 args, f32 promotion, va_copy, aggregate arg, and indirect variadic call (`F-Pack`)
+	Fixture fixture;
+	openFixture(fixture,
+		"va_ptr : type = compiler.pointer(std.variadic.list)\n"
+		~ "u64_ptr : type = compiler.pointer(std.u64)\n"
+		~ "Pair : type = {\n\ta : std.u64\n\tb : std.u64\n}\n"
+		~ "Pair_ptr : type = compiler.pointer(Pair)\n"
+		~ "f_pair_a : std.meta.entity = std.meta.entity_of(Pair.a)\n"
+		~ "f_pair_b : std.meta.entity = std.meta.entity_of(Pair.b)\n"
+		~ "avail : std.u1 = std.variadic.available()\n"
+		~ "sum_t : type = (count: std.u64, rest: pack) -> std.u64\n"
+		~ "_ : type = compiler.runtime_variadic(sum_t)\n"
+		~ "sum_fp : type = std.types.function_pointer(sum_t)\n"
+		~ "sum_var : sum_t = {\n"
+		~ "\tap : va_ptr = std.stack.allocate(std.variadic.list)\n"
+		~ "\tap2 : va_ptr = std.stack.allocate(std.variadic.list)\n"
+		~ "\t_ : void = std.variadic.start(ap)\n"
+		~ "\t_ : void = std.variadic.copy(ap2, ap)\n"
+		~ "\tc0 : std.u64 = 0\n\tc1 : std.u64 = 1\n"
+		~ "\tz : std.u64 = std.comptime_to_runtime(c0)\n\to : std.u64 = std.comptime_to_runtime(c1)\n"
+		~ "\ti_c : u64_ptr = std.stack.allocate(std.u64)\n\tacc_c : u64_ptr = std.stack.allocate(std.u64)\n"
+		~ "\t_ : std.u64 = std.pointers.store(i_c, z)\n\t_ : std.u64 = std.pointers.store(acc_c, z)\n"
+		~ "\tcond : block = {\n\t\ti : std.u64 = std.pointers.load(i_c)\n\t\tgo : std.u1 = std.integer.is_less(i, count)\n\t\t_ : _ = std.block_result(go)\n\t}\n"
+		~ "\tbody : block = {\n"
+		~ "\t\tv1 : std.u64 = std.variadic.arg(ap, std.u64)\n\t\tv2 : std.u64 = std.variadic.arg(ap2, std.u64)\n"
+		~ "\t\tacc : std.u64 = std.pointers.load(acc_c)\n\t\ta1 : std.u64 = std.integer.add(acc, v1)\n\t\ta2 : std.u64 = std.integer.add(a1, v2)\n"
+		~ "\t\t_ : std.u64 = std.pointers.store(acc_c, a2)\n"
+		~ "\t\ti : std.u64 = std.pointers.load(i_c)\n\t\tni : std.u64 = std.integer.add(i, o)\n\t\t_ : std.u64 = std.pointers.store(i_c, ni)\n"
+		~ "\t\t_ : _ = std.block_result(std.nothing)\n"
+		~ "\t}\n"
+		~ "\t_ : void = std.while(cond, body)\n"
+		~ "\t_ : void = std.variadic.end(ap2)\n\t_ : void = std.variadic.end(ap)\n"
+		~ "\tout : std.u64 = std.pointers.load(acc_c)\n\t_ : _ = std.return(out)\n}\n"
+		~ "mix_t : type = (tag: std.u64, rest: pack) -> std.u64\n"
+		~ "_ : type = compiler.runtime_variadic(mix_t)\n"
+		~ "mix_var : mix_t = {\n"
+		~ "\tap : va_ptr = std.stack.allocate(std.variadic.list)\n"
+		~ "\t_ : void = std.variadic.start(ap)\n"
+		~ "\tfv : std.f32 = std.variadic.arg(ap, std.f32)\n"
+		~ "\tfv64 : std.f64 = std.numbers.float_convert(fv)\n"
+		~ "\tf_int : std.u64 = std.numbers.float_convert(fv64)\n"
+		~ "\tbv : std.i8 = std.variadic.arg(ap, std.i8)\n"
+		~ "\tb64 : std.i64 = std.numbers.widen(bv)\n"
+		~ "\tbu : std.u64 = std.reinterpret_bits(b64)\n"
+		~ "\tpv : Pair = std.variadic.arg(ap, Pair)\n"
+		~ "\tps : Pair_ptr = std.stack.allocate(Pair)\n"
+		~ "\t_ : Pair = std.pointers.store(ps, pv)\n"
+		~ "\tps_raw : u64_ptr = std.reinterpret_bits(ps)\n"
+		~ "\tpa : std.u64 = std.pointers.load(ps_raw)\n"
+		~ "\t_ : void = std.variadic.end(ap)\n"
+		~ "\ts0 : std.u64 = std.integer.add(tag, f_int)\n"
+		~ "\ts1 : std.u64 = std.integer.add(s0, bu)\n"
+		~ "\ts2 : std.u64 = std.integer.add(s1, pa)\n"
+		~ "\t_ : _ = std.return(s2)\n}\n"
+		~ "probe_variadic : () -> std.u64 = {\n"
+		~ "\tc20 : std.u64 = 20\n\tn : std.u64 = std.comptime_to_runtime(c20)\n"
+		~ "\tv1 : std.u64 = 1\n\tv2 : std.u64 = 2\n\tv3 : std.u64 = 3\n\tv4 : std.u64 = 4\n\tv5 : std.u64 = 5\n"
+		~ "\tv6 : std.u64 = 6\n\tv7 : std.u64 = 7\n\tv8 : std.u64 = 8\n\tv9 : std.u64 = 9\n\tv10 : std.u64 = 10\n"
+		~ "\tv11 : std.u64 = 11\n\tv12 : std.u64 = 12\n\tv13 : std.u64 = 13\n\tv14 : std.u64 = 14\n\tv15 : std.u64 = 15\n"
+		~ "\tv16 : std.u64 = 16\n\tv17 : std.u64 = 17\n\tv18 : std.u64 = 18\n\tv19 : std.u64 = 19\n\tv20 : std.u64 = 20\n"
+		~ "\tr1 : std.u64 = std.comptime_to_runtime(v1)\n\tr2 : std.u64 = std.comptime_to_runtime(v2)\n\tr3 : std.u64 = std.comptime_to_runtime(v3)\n\tr4 : std.u64 = std.comptime_to_runtime(v4)\n\tr5 : std.u64 = std.comptime_to_runtime(v5)\n"
+		~ "\tr6 : std.u64 = std.comptime_to_runtime(v6)\n\tr7 : std.u64 = std.comptime_to_runtime(v7)\n\tr8 : std.u64 = std.comptime_to_runtime(v8)\n\tr9 : std.u64 = std.comptime_to_runtime(v9)\n\tr10 : std.u64 = std.comptime_to_runtime(v10)\n"
+		~ "\tr11 : std.u64 = std.comptime_to_runtime(v11)\n\tr12 : std.u64 = std.comptime_to_runtime(v12)\n\tr13 : std.u64 = std.comptime_to_runtime(v13)\n\tr14 : std.u64 = std.comptime_to_runtime(v14)\n\tr15 : std.u64 = std.comptime_to_runtime(v15)\n"
+		~ "\tr16 : std.u64 = std.comptime_to_runtime(v16)\n\tr17 : std.u64 = std.comptime_to_runtime(v17)\n\tr18 : std.u64 = std.comptime_to_runtime(v18)\n\tr19 : std.u64 = std.comptime_to_runtime(v19)\n\tr20 : std.u64 = std.comptime_to_runtime(v20)\n"
+		~ "\td_sum : std.u64 = sum_var(n, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, r16, r17, r18, r19, r20)\n"
+		~ "\tfp_ct : sum_fp = std.functions.address(sum_var)\n\tfp_rt : sum_fp = std.comptime_to_runtime(fp_ct)\n"
+		~ "\tc3 : std.u64 = 3\n\tn3 : std.u64 = std.comptime_to_runtime(c3)\n"
+		~ "\ti_sum : std.u64 = fp_rt(n3, r10, r20, r5)\n"
+		~ "\tf3 : std.f32 = 7.0\n\trf : std.f32 = std.comptime_to_runtime(f3)\n"
+		~ "\tb5 : std.i8 = 5\n\trb : std.i8 = std.comptime_to_runtime(b5)\n"
+		~ "\tp_slot : Pair_ptr = std.stack.allocate(Pair)\n"
+		~ "\tp_raw : u64_ptr = std.reinterpret_bits(p_slot)\n"
+		~ "\tc100 : std.u64 = 100\n\tr100 : std.u64 = std.comptime_to_runtime(c100)\n"
+		~ "\t_ : std.u64 = std.pointers.store(p_raw, r100)\n"
+		~ "\tp_val : Pair = std.pointers.load(p_slot)\n"
+		~ "\tm_sum : std.u64 = mix_var(n3, rf, rb, p_val)\n"
+		~ "\tt0 : std.u64 = std.integer.add(d_sum, i_sum)\n"
+		~ "\tt1 : std.u64 = std.integer.add(t0, m_sum)\n"
+		~ "\t_ : _ = std.return(t1)\n}\n");
+	scope(exit) closeFixture(fixture);
+	assert(fp.dynarray.size(fixture.evaluation.diagnostics) == 0, "probe_variadic evaluates cleanly");
+	immutable availEntity = ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program).related[6];
+	const availConst = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(fixture.store, availEntity);
+	assert(availConst !is null, "std.variadic.available() folds at comptime");
+	assert(availConst.bits == 1, "std.variadic.available() returns 1 on Mizu core machine");
+	auto jit = doir.core.jit.create(fixture.evaluation);
+	scope(exit) doir.core.jit.free(jit);
+	ulong result;
+	result = 0;
+	assert(doir.core.jit.call(jit, "probe_variadic", null, result), "executes probe_variadic on baked-in Mizu JIT");
+	// Expected total: 420 + 70 + 115 == 605.
+	assert(result == 605, "20-arg variadic + va_copy + indirect call + f32 promotion + aggregate arg equals 605");
 }

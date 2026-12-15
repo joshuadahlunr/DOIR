@@ -116,6 +116,11 @@ host_services : namespace = {
 		float_convert : (Tout: compiler.entity, Tin: compiler.entity, v: compiler.byte_pointer, result: compiler.byte_pointer)
 	}
 
+	// Optional runtime variadic capability query (`T-Optional`, `F-Pack`).
+	variadic : namespace = {
+		available : () -> std.u1
+	}
+
 	// Comptime overflow predicates (`N-Overflow`).
 	would_overflow : namespace = {
 		add : (T: compiler.entity, a: compiler.byte_pointer, b: compiler.byte_pointer) -> std.u1

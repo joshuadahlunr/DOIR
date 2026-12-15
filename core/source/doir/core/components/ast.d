@@ -204,6 +204,7 @@ struct Flags {
 		Integer = 1UL << 18, /// Machine integer base type (`S-Numeric`).
 		Vector = 1UL << 19, /// Fixed-width SIMD vector type (`SIMD-Vector`).
 		ThreadLocal = 1UL << 20, /// External thread-local global symbol (`MEM-TLS`, `I-Extern`).
+		RuntimeVariadic = 1UL << 21, /// Runtime C-ABI variadic function type whose final parameter is `pack` (`F-Pack`).
 	}
 
 	ulong flags = None; /// The set, one bit per flag.

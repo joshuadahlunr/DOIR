@@ -26,6 +26,14 @@ export machine : namespace = {
 	_ : compiler.assembler.register = compiler.assembler.vector_caller_saved_registers(xmm0, xmm11)
 	_ : compiler.assembler.register = compiler.assembler.vector_scratch_registers(xmm12, xmm14)
 
+	// System V AMD64 `struct __va_list_tag` (`gp_offset`, `fp_offset`, `overflow_arg_area`, `reg_save_area`, 24 bytes, align 8, `F-Pack`, `T-Optional`).
+	va_list : type = {
+		gp_offset : u32
+		fp_offset : u32
+		overflow_arg_area : compiler.byte_pointer
+		reg_save_area : compiler.byte_pointer
+	}
+
 	// Closes the register classes (`REG-Phys`).
 	_ : compiler.assembler.register = compiler.assembler.begin_register_allocation()
 }
@@ -1071,15 +1079,23 @@ export compiler_impl : namespace = {
 	_ : type = compiler.never_comptime(push_eb_t)
 	sysv_push_frame_eightbyte : push_eb_t = {
 		zero : compiler.pointer_sized = 0
+		four : compiler.pointer_sized = 4
 		sixteen : compiler.pointer_sized = 16
+		pf2 : compiler.pointer_sized = 0xF2
+		pf3 : compiler.pointer_sized = 0xF3
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		slot_off : compiler.pointer_sized = std.integer.add(frame_offset, chunk_offset)
+		_ : void = lea_frame_slot(machine.r10, dummy, slot_off)
 		sse_flag : machine.u1 = std.integer.is_not_equal(is_sse, zero)
 		sse_blk : block = {
-			_ : void = load_frame_eightbyte(machine.xmm14, frame_offset, chunk_offset, chunk_bytes)
+			small4 : machine.u1 = std.integer.is_less_equal(chunk_bytes, four)
+			pref : compiler.pointer_sized = x64.pick(small4, pf3, pf2)
+			_ : compiler.pointer_sized = x64.load_sse_mem(pref, machine.xmm14, machine.r10, zero)
 			_ : compiler.pointer_sized = x64.sub_rsp(sixteen)
 			_ : compiler.pointer_sized = x64.store_xmm128(machine.rsp, zero, machine.xmm14)
 		}
 		gpr_blk : block = {
-			_ : void = load_frame_eightbyte(machine.r10, frame_offset, chunk_offset, chunk_bytes)
+			_ : compiler.pointer_sized = x64.load64(machine.r10, machine.r10, zero)
 			_ : compiler.pointer_sized = x64.push_r(machine.r10)
 		}
 		_ : void = std.if(sse_flag, sse_blk, gpr_blk)
@@ -1112,6 +1128,376 @@ export compiler_impl : namespace = {
 		_ : compiler.pointer_sized = x64.emit_byte(rex_b)
 		_ : compiler.pointer_sized = x64.emit_byte(op_ff)
 		_ : compiler.pointer_sized = x64.emit_byte(mod_call)
+	}
+
+	// Patches a 32-bit little-endian relative jump displacement at `disp_pos` to target the current `object.code` offset.
+	patch_rel32_t : type = (disp_pos: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(patch_rel32_t)
+	patch_rel32 : patch_rel32_t = {
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		three : compiler.pointer_sized = 3
+		four : compiler.pointer_sized = 4
+		%8 : compiler.pointer_sized = 8
+		%16 : compiler.pointer_sized = 16
+		%24 : compiler.pointer_sized = 24
+		here : compiler.pointer_sized = compiler.position(object.code)
+		next : compiler.pointer_sized = std.integer.add(disp_pos, four)
+		diff : compiler.pointer_sized = std.integer.subtract(here, next)
+		b0 : compiler.byte = compiler.truncate_to_byte(diff)
+		s1 : compiler.pointer_sized = compiler.shift_right(diff, %8)
+		b1 : compiler.byte = compiler.truncate_to_byte(s1)
+		s2 : compiler.pointer_sized = compiler.shift_right(diff, %16)
+		b2 : compiler.byte = compiler.truncate_to_byte(s2)
+		s3 : compiler.pointer_sized = compiler.shift_right(diff, %24)
+		b3 : compiler.byte = compiler.truncate_to_byte(s3)
+		p1 : compiler.pointer_sized = std.integer.add(disp_pos, one)
+		p2 : compiler.pointer_sized = std.integer.add(disp_pos, two)
+		p3 : compiler.pointer_sized = std.integer.add(disp_pos, three)
+		_ : compiler.byte = compiler.patch(object.code, disp_pos, b0)
+		_ : compiler.byte = compiler.patch(object.code, p1, b1)
+		_ : compiler.byte = compiler.patch(object.code, p2, b2)
+		_ : compiler.byte = compiler.patch(object.code, p3, b3)
+	}
+
+	// Emits a `jcc rel32` (`0F cc_op disp32`) and returns the `disp32` patch offset.
+	emit_jcc32_t : type = (cc_op: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(emit_jcc32_t)
+	emit_jcc32 : emit_jcc32_t = {
+		zero : compiler.pointer_sized = 0
+		op_0f : compiler.pointer_sized = 0x0F
+		_ : compiler.pointer_sized = x64.emit_byte(op_0f)
+		_ : compiler.pointer_sized = x64.emit_byte(cc_op)
+		pos : compiler.pointer_sized = compiler.position(object.code)
+		_ : compiler.pointer_sized = x64.emit_u32(zero)
+		_ : _ = std.return(pos)
+	}
+
+	// Emits an unconditional `jmp rel32` (`E9 disp32`) and returns the `disp32` patch offset.
+	emit_jmp32_t : type = () -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(emit_jmp32_t)
+	emit_jmp32 : emit_jmp32_t = {
+		zero : compiler.pointer_sized = 0
+		op_e9 : compiler.pointer_sized = 0xE9
+		_ : compiler.pointer_sized = x64.emit_byte(op_e9)
+		pos : compiler.pointer_sized = compiler.position(object.code)
+		_ : compiler.pointer_sized = x64.emit_u32(zero)
+		_ : _ = std.return(pos)
+	}
+
+	// Saves incoming System V AMD64 argument registers (`rdi..r9`, plus `xmm0..xmm7` when `al != 0`) into the 176-byte variadic register save area (`F-Pack`).
+	sysv_save_va_regs : rsp_imm_t = {
+		%0 : compiler.pointer_sized = 0
+		%8 : compiler.pointer_sized = 8
+		%16 : compiler.pointer_sized = 16
+		%24 : compiler.pointer_sized = 24
+		%32 : compiler.pointer_sized = 32
+		%40 : compiler.pointer_sized = 40
+		%48 : compiler.pointer_sized = 48
+		%64 : compiler.pointer_sized = 64
+		%80 : compiler.pointer_sized = 80
+		%96 : compiler.pointer_sized = 96
+		%112 : compiler.pointer_sized = 112
+		%128 : compiler.pointer_sized = 128
+		%144 : compiler.pointer_sized = 144
+		%160 : compiler.pointer_sized = 160
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		_ : void = lea_frame_slot(machine.r10, dummy, amount)
+		_ : compiler.pointer_sized = x64.store64(machine.r10, %0, machine.rdi)
+		_ : compiler.pointer_sized = x64.store64(machine.r10, %8, machine.rsi)
+		_ : compiler.pointer_sized = x64.store64(machine.r10, %16, machine.rdx)
+		_ : compiler.pointer_sized = x64.store64(machine.r10, %24, machine.rcx)
+		_ : compiler.pointer_sized = x64.store64(machine.r10, %32, machine.r8)
+		_ : compiler.pointer_sized = x64.store64(machine.r10, %40, machine.r9)
+		// Skip XMM register saves when `al == 0` (`test al, al; je skip_xmm`).
+		op_84 : compiler.pointer_sized = 0x84
+		mod_c0 : compiler.pointer_sized = 0xC0
+		cc_je : compiler.pointer_sized = 0x84
+		_ : compiler.pointer_sized = x64.emit_byte(op_84)
+		_ : compiler.pointer_sized = x64.emit_byte(mod_c0)
+		skip_pos : compiler.pointer_sized = emit_jcc32(cc_je)
+		_ : compiler.pointer_sized = x64.store_xmm128(machine.r10, %48, machine.xmm0)
+		_ : compiler.pointer_sized = x64.store_xmm128(machine.r10, %64, machine.xmm1)
+		_ : compiler.pointer_sized = x64.store_xmm128(machine.r10, %80, machine.xmm2)
+		_ : compiler.pointer_sized = x64.store_xmm128(machine.r10, %96, machine.xmm3)
+		_ : compiler.pointer_sized = x64.store_xmm128(machine.r10, %112, machine.xmm4)
+		_ : compiler.pointer_sized = x64.store_xmm128(machine.r10, %128, machine.xmm5)
+		_ : compiler.pointer_sized = x64.store_xmm128(machine.r10, %144, machine.xmm6)
+		_ : compiler.pointer_sized = x64.store_xmm128(machine.r10, %160, machine.xmm7)
+		_ : void = patch_rel32(skip_pos)
+	}
+
+	// Initializes a System V AMD64 `va_list` structure pointed to by `ap_reg` (`std.variadic.start`, `F-Pack`).
+	va_start_t : type = (ap_reg: compiler.assembler.register, gp_init: compiler.pointer_sized, fp_init: compiler.pointer_sized, overflow_bytes: compiler.pointer_sized, va_save_offset: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(va_start_t)
+	sysv_va_start : va_start_t = {
+		%0 : compiler.pointer_sized = 0
+		%4 : compiler.pointer_sized = 4
+		%8 : compiler.pointer_sized = 8
+		%16 : compiler.pointer_sized = 16
+		%32 : compiler.pointer_sized = 32
+		u0 : machine.u1 = 0
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		_ : compiler.pointer_sized = x64.mov_rr(machine.r11, ap_reg)
+		_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, gp_init)
+		_ : compiler.pointer_sized = x64.store_typed(machine.r11, %0, machine.rax, %32, u0)
+		_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, fp_init)
+		_ : compiler.pointer_sized = x64.store_typed(machine.r11, %4, machine.rax, %32, u0)
+		ovf_disp : compiler.pointer_sized = std.integer.add(%16, overflow_bytes)
+		_ : compiler.pointer_sized = x64.lea_mem(machine.r10, machine.rbp, ovf_disp)
+		_ : compiler.pointer_sized = x64.store64(machine.r11, %8, machine.r10)
+		_ : void = lea_frame_slot(machine.r10, dummy, va_save_offset)
+		_ : compiler.pointer_sized = x64.store64(machine.r11, %16, machine.r10)
+	}
+
+	// Copies a 24-byte System V AMD64 `va_list` from `src_reg` into `dst_reg` using only `rax` (`std.variadic.copy`, `F-Pack`).
+	va_copy_t : type = (dst_reg: compiler.assembler.register, src_reg: compiler.assembler.register)
+	_ : type = compiler.never_comptime(va_copy_t)
+	sysv_va_copy : va_copy_t = {
+		%0 : compiler.pointer_sized = 0
+		%8 : compiler.pointer_sized = 8
+		%16 : compiler.pointer_sized = 16
+		_ : compiler.pointer_sized = x64.load64(machine.rax, src_reg, %0)
+		_ : compiler.pointer_sized = x64.store64(dst_reg, %0, machine.rax)
+		_ : compiler.pointer_sized = x64.load64(machine.rax, src_reg, %8)
+		_ : compiler.pointer_sized = x64.store64(dst_reg, %8, machine.rax)
+		_ : compiler.pointer_sized = x64.load64(machine.rax, src_reg, %16)
+		_ : compiler.pointer_sized = x64.store64(dst_reg, %16, machine.rax)
+	}
+
+	// Aligns `r10` up to `align_bytes` (when `> 8`) using `rax` as temporary.
+	align_r10_t : type = (align_bytes: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(align_r10_t)
+	align_r10 : align_r10_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		eight : compiler.pointer_sized = 8
+		op_and : compiler.pointer_sized = 0x23
+		need : machine.u1 = std.integer.is_greater(align_bytes, eight)
+		do_al : block = {
+			bias : compiler.pointer_sized = std.integer.subtract(align_bytes, one)
+			mask : compiler.pointer_sized = std.integer.subtract(zero, align_bytes)
+			_ : compiler.pointer_sized = x64.lea_mem(machine.r10, machine.r10, bias)
+			_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, mask)
+			_ : compiler.pointer_sized = x64.binop_gpr(op_and, machine.r10, machine.r10, machine.rax)
+		}
+		no_al : block = {}
+		_ : void = std.if(need, do_al, no_al)
+	}
+
+	// Emits `std.variadic.arg(ap, T)` for scalar, pointer, floating-point, and SIMD vector types (`F-Pack`).
+	va_arg_scalar_t : type = (ap_reg: compiler.assembler.register, out_reg: compiler.assembler.register, arg_type: compiler.entity)
+	_ : type = compiler.never_comptime(va_arg_scalar_t)
+	sysv_va_arg_scalar : va_arg_scalar_t = {
+		%0 : compiler.pointer_sized = 0
+		%4 : compiler.pointer_sized = 4
+		%8 : compiler.pointer_sized = 8
+		%16 : compiler.pointer_sized = 16
+		%32 : compiler.pointer_sized = 32
+		%40 : compiler.pointer_sized = 40
+		%64 : compiler.pointer_sized = 64
+		%160 : compiler.pointer_sized = 160
+		op_add : compiler.pointer_sized = 0x03
+		op_cmp_eax : compiler.pointer_sized = 0x3D
+		op_add_eax : compiler.pointer_sized = 0x05
+		cc_ja : compiler.pointer_sized = 0x87
+		u0 : machine.u1 = 0
+		is_xmm : machine.u1 = uses_xmm(arg_type)
+		is_vec : machine.u1 = std.meta.types.is_vector(arg_type)
+		is_flt : machine.u1 = std.meta.numbers.is_float(arg_type)
+		bits : compiler.pointer_sized = std.meta.types.size_bits(arg_type)
+		signed_raw : machine.u1 = std.meta.numbers.is_signed(arg_type)
+		not_flt : machine.u1 = std.logical_not(is_flt)
+		is_signed : machine.u1 = std.logical_and(signed_raw, not_flt)
+		// Move `ap_reg` to `r11` first so `out_reg == ap_reg` or `out_reg == r10` never conflicts.
+		_ : compiler.pointer_sized = x64.mov_rr(machine.r11, ap_reg)
+		off_field : compiler.pointer_sized = x64.pick(is_xmm, %4, %0)
+		max_off : compiler.pointer_sized = x64.pick(is_xmm, %160, %40)
+		reg_step : compiler.pointer_sized = x64.pick(is_xmm, %16, %8)
+		_ : compiler.pointer_sized = x64.load_typed(machine.rax, machine.r11, off_field, %32, u0, u0)
+		_ : compiler.pointer_sized = x64.emit_byte(op_cmp_eax)
+		_ : compiler.pointer_sized = x64.emit_u32(max_off)
+		ovf_jump : compiler.pointer_sized = emit_jcc32(cc_ja)
+		// Register-save-area path: `r10 = reg_save_area + offset; offset += reg_step`.
+		_ : compiler.pointer_sized = x64.load64(machine.r10, machine.r11, %16)
+		_ : compiler.pointer_sized = x64.binop_gpr(op_add, machine.r10, machine.r10, machine.rax)
+		_ : compiler.pointer_sized = x64.emit_byte(op_add_eax)
+		_ : compiler.pointer_sized = x64.emit_u32(reg_step)
+		_ : compiler.pointer_sized = x64.store_typed(machine.r11, off_field, machine.rax, %32, u0)
+		done_jump : compiler.pointer_sized = emit_jmp32()
+		// Overflow-stack path: align to 16 bytes for wide SIMD vectors and advance `overflow_arg_area`.
+		_ : void = patch_rel32(ovf_jump)
+		_ : compiler.pointer_sized = x64.load64(machine.r10, machine.r11, %8)
+		wide_vec_bits : machine.u1 = std.integer.is_greater(bits, %64)
+		wide_vec : machine.u1 = std.logical_and(is_vec, wide_vec_bits)
+		ovf_align : compiler.pointer_sized = x64.pick(wide_vec, %16, %8)
+		ovf_step : compiler.pointer_sized = x64.pick(wide_vec, %16, %8)
+		_ : void = align_r10(ovf_align)
+		_ : compiler.pointer_sized = x64.lea_mem(machine.rax, machine.r10, ovf_step)
+		_ : compiler.pointer_sized = x64.store64(machine.r11, %8, machine.rax)
+		// Load scalar/float/vector from `[r10]` into `out_reg` (`f32` narrows from promoted `f64`).
+		_ : void = patch_rel32(done_jump)
+		is_f32_bits : machine.u1 = std.integer.is_equal(bits, %32)
+		not_vec : machine.u1 = std.logical_not(is_vec)
+		is_scalar_f32 : machine.u1 = std.logical_and(is_flt, is_f32_bits)
+		is_promoted_f32 : machine.u1 = std.logical_and(is_scalar_f32, not_vec)
+		f32_blk : block = {
+			pf2 : compiler.pointer_sized = 0xF2
+			op_0f : compiler.pointer_sized = 0x0F
+			op_5a : compiler.pointer_sized = 0x5A
+			three : compiler.pointer_sized = 3
+			_ : compiler.pointer_sized = x64.load_sse_mem(pf2, out_reg, machine.r10, %0)
+			_ : compiler.pointer_sized = x64.emit_byte(pf2)
+			_ : compiler.pointer_sized = x64.emit_rex_opt(out_reg, out_reg)
+			_ : compiler.pointer_sized = x64.emit_byte(op_0f)
+			_ : compiler.pointer_sized = x64.emit_byte(op_5a)
+			_ : compiler.pointer_sized = x64.emit_modrm(three, out_reg, out_reg)
+		}
+		norm_blk : block = {
+			_ : compiler.pointer_sized = x64.load_typed(out_reg, machine.r10, %0, bits, is_flt, is_signed)
+		}
+		_ : void = std.if(is_promoted_f32, f32_blk, norm_blk)
+	}
+
+	// Emits `std.variadic.arg(ap, AggT)` for `MEMORY`-class aggregates passed in `overflow_arg_area` (`F-Pack`).
+	va_arg_mem_t : type = (ap_reg: compiler.assembler.register, dst_frame_offset: compiler.pointer_sized, byte_count: compiler.pointer_sized, align_bytes: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(va_arg_mem_t)
+	sysv_va_arg_memory : va_arg_mem_t = {
+		%0 : compiler.pointer_sized = 0
+		%7 : compiler.pointer_sized = 7
+		%8 : compiler.pointer_sized = 8
+		mask_8 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFF8
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		padded_raw : compiler.pointer_sized = std.integer.add(byte_count, %7)
+		padded : compiler.pointer_sized = std.bitwise_and(padded_raw, mask_8)
+		_ : compiler.pointer_sized = x64.mov_rr(machine.r11, ap_reg)
+		_ : compiler.pointer_sized = x64.load64(machine.r10, machine.r11, %8)
+		_ : void = align_r10(align_bytes)
+		_ : compiler.pointer_sized = x64.lea_mem(machine.rax, machine.r10, padded)
+		_ : compiler.pointer_sized = x64.store64(machine.r11, %8, machine.rax)
+		_ : void = lea_frame_slot(machine.r11, dummy, dst_frame_offset)
+		_ : void = copy_memory_loop(machine.r11, machine.r10, %0, byte_count)
+	}
+
+	// Copies one register-passed eightbyte from `reg_save_area` into `[r11 + chunk_off]` using `ap` saved at `[rsp]`.
+	va_copy_reg_eb_t : type = (eb_class: compiler.pointer_sized, chunk_off: compiler.pointer_sized, chunk_bytes: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(va_copy_reg_eb_t)
+	sysv_va_copy_reg_eb : va_copy_reg_eb_t = {
+		%0 : compiler.pointer_sized = 0
+		%1 : compiler.pointer_sized = 1
+		%4 : compiler.pointer_sized = 4
+		%8 : compiler.pointer_sized = 8
+		%16 : compiler.pointer_sized = 16
+		%32 : compiler.pointer_sized = 32
+		op_add : compiler.pointer_sized = 0x03
+		op_add_eax : compiler.pointer_sized = 0x05
+		u0 : machine.u1 = 0
+		is_sse : machine.u1 = std.integer.is_equal(eb_class, %1)
+		off_field : compiler.pointer_sized = x64.pick(is_sse, %4, %0)
+		step_val : compiler.pointer_sized = x64.pick(is_sse, %16, %8)
+		_ : compiler.pointer_sized = x64.load64(machine.r10, machine.rsp, %0)
+		_ : compiler.pointer_sized = x64.load_typed(machine.rax, machine.r10, off_field, %32, u0, u0)
+		_ : compiler.pointer_sized = x64.load64(machine.r10, machine.r10, %16)
+		_ : compiler.pointer_sized = x64.binop_gpr(op_add, machine.r10, machine.r10, machine.rax)
+		// Advance `r11` to chunk destination if `chunk_off != 0`.
+		has_off : machine.u1 = std.integer.is_greater(chunk_off, %0)
+		do_off : block = {
+			_ : compiler.pointer_sized = x64.lea_mem(machine.r11, machine.r11, chunk_off)
+		}
+		no_off : block = {}
+		_ : void = std.if(has_off, do_off, no_off)
+		_ : void = copy_memory_loop(machine.r11, machine.r10, %0, chunk_bytes)
+		_ : compiler.pointer_sized = x64.load64(machine.r10, machine.rsp, %0)
+		_ : compiler.pointer_sized = x64.load_typed(machine.rax, machine.r10, off_field, %32, u0, u0)
+		_ : compiler.pointer_sized = x64.emit_byte(op_add_eax)
+		_ : compiler.pointer_sized = x64.emit_u32(step_val)
+		_ : compiler.pointer_sized = x64.store_typed(machine.r10, off_field, machine.rax, %32, u0)
+	}
+
+	// Emits `std.variadic.arg(ap, AggT)` for `<= 16`-byte register-classified System V aggregates (`F-Pack`).
+	va_arg_reg_agg_t : type = (ap_reg: compiler.assembler.register, dst_frame_offset: compiler.pointer_sized, byte_count: compiler.pointer_sized, align_bytes: compiler.pointer_sized, eb0_class: compiler.pointer_sized, eb1_class: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(va_arg_reg_agg_t)
+	sysv_va_arg_reg_agg : va_arg_reg_agg_t = {
+		%0 : compiler.pointer_sized = 0
+		%1 : compiler.pointer_sized = 1
+		%2 : compiler.pointer_sized = 2
+		%4 : compiler.pointer_sized = 4
+		%7 : compiler.pointer_sized = 7
+		%8 : compiler.pointer_sized = 8
+		%16 : compiler.pointer_sized = 16
+		%32 : compiler.pointer_sized = 32
+		%48 : compiler.pointer_sized = 48
+		%176 : compiler.pointer_sized = 176
+		mask_8 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFF8
+		op_cmp_eax : compiler.pointer_sized = 0x3D
+		cc_ja : compiler.pointer_sized = 0x87
+		u0 : machine.u1 = 0
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		eb0_sse : machine.u1 = std.integer.is_equal(eb0_class, %1)
+		eb0_int : machine.u1 = std.integer.is_equal(eb0_class, %2)
+		eb1_sse : machine.u1 = std.integer.is_equal(eb1_class, %1)
+		eb1_int : machine.u1 = std.integer.is_equal(eb1_class, %2)
+		gp0 : compiler.pointer_sized = x64.pick(eb0_int, %8, %0)
+		gp1 : compiler.pointer_sized = x64.pick(eb1_int, %8, %0)
+		need_gp : compiler.pointer_sized = std.integer.add(gp0, gp1)
+		fp0 : compiler.pointer_sized = x64.pick(eb0_sse, %16, %0)
+		fp1 : compiler.pointer_sized = x64.pick(eb1_sse, %16, %0)
+		need_fp : compiler.pointer_sized = std.integer.add(fp0, fp1)
+		has_gp : machine.u1 = std.integer.is_greater(need_gp, %0)
+		has_fp : machine.u1 = std.integer.is_greater(need_fp, %0)
+		// Save `ap_reg` on `[rsp]` while checking both `gp_offset` and `fp_offset` bounds.
+		_ : compiler.pointer_sized = x64.push_r(ap_reg)
+		_ : compiler.pointer_sized = x64.load64(machine.r11, machine.rsp, %0)
+		chk_gp : block = {
+			max_gp : compiler.pointer_sized = std.integer.subtract(%48, need_gp)
+			_ : compiler.pointer_sized = x64.load_typed(machine.rax, machine.r11, %0, %32, u0, u0)
+			_ : compiler.pointer_sized = x64.emit_byte(op_cmp_eax)
+			_ : compiler.pointer_sized = x64.emit_u32(max_gp)
+			p : compiler.pointer_sized = emit_jcc32(cc_ja)
+			_ : _ = std.block_result(p)
+		}
+		no_gp : block = { _ : _ = std.block_result(%0) ; }
+		gp_jump : compiler.pointer_sized = std.if(has_gp, chk_gp, no_gp)
+		chk_fp : block = {
+			max_fp : compiler.pointer_sized = std.integer.subtract(%176, need_fp)
+			_ : compiler.pointer_sized = x64.load_typed(machine.rax, machine.r11, %4, %32, u0, u0)
+			_ : compiler.pointer_sized = x64.emit_byte(op_cmp_eax)
+			_ : compiler.pointer_sized = x64.emit_u32(max_fp)
+			p : compiler.pointer_sized = emit_jcc32(cc_ja)
+			_ : _ = std.block_result(p)
+		}
+		no_fp : block = { _ : _ = std.block_result(%0) ; }
+		fp_jump : compiler.pointer_sized = std.if(has_fp, chk_fp, no_fp)
+		// Register path: reassemble each eightbyte into the destination frame slot.
+		_ : void = lea_frame_slot(machine.r11, dummy, dst_frame_offset)
+		over8 : machine.u1 = std.integer.is_greater(byte_count, %8)
+		eb0_bytes : compiler.pointer_sized = x64.pick(over8, %8, byte_count)
+		_ : void = sysv_va_copy_reg_eb(eb0_class, %0, eb0_bytes)
+		has_eb1 : machine.u1 = std.integer.is_not_equal(eb1_class, %0)
+		do_eb1 : block = {
+			eb1_bytes : compiler.pointer_sized = std.integer.subtract(byte_count, %8)
+			_ : void = sysv_va_copy_reg_eb(eb1_class, %8, eb1_bytes)
+		}
+		skip_eb1 : block = {}
+		_ : void = std.if(has_eb1, do_eb1, skip_eb1)
+		done_jump : compiler.pointer_sized = emit_jmp32()
+		// Overflow path: patch both `ja` checks and read contiguously from `overflow_arg_area`.
+		patch_gp : block = { _ : void = patch_rel32(gp_jump) ; }
+		patch_fp : block = { _ : void = patch_rel32(fp_jump) ; }
+		nop_blk : block = {}
+		_ : void = std.if(has_gp, patch_gp, nop_blk)
+		_ : void = std.if(has_fp, patch_fp, nop_blk)
+		padded_raw : compiler.pointer_sized = std.integer.add(byte_count, %7)
+		padded : compiler.pointer_sized = std.bitwise_and(padded_raw, mask_8)
+		_ : compiler.pointer_sized = x64.load64(machine.r11, machine.rsp, %0)
+		_ : compiler.pointer_sized = x64.load64(machine.r10, machine.r11, %8)
+		_ : void = align_r10(align_bytes)
+		_ : compiler.pointer_sized = x64.lea_mem(machine.rax, machine.r10, padded)
+		_ : compiler.pointer_sized = x64.store64(machine.r11, %8, machine.rax)
+		_ : void = lea_frame_slot(machine.r11, dummy, dst_frame_offset)
+		_ : void = copy_memory_loop(machine.r11, machine.r10, %0, byte_count)
+		_ : void = patch_rel32(done_jump)
+		_ : compiler.pointer_sized = x64.add_rsp(%8)
 	}
 
 	// Emits `function` as a System V AMD64 callable entry point for cross-target bridges (`T-Bridge`).

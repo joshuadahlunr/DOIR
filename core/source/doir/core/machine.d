@@ -30,7 +30,8 @@ private enum string common =
 	"\tf16 : type = compiler.float_base_type(%16, %16)\n" ~
 	"\tbf16 : type = compiler.bfloat_base_type(%16, %16)\n" ~
 	"\tf32 : type = compiler.float_base_type(%32, %32)\n" ~
-	"\tf64 : type = compiler.float_base_type(%64, %64)\n";
+	"\tf64 : type = compiler.float_base_type(%64, %64)\n" ~
+	"\tva_list : type = {\n\t\targs_ptr : u64\n\t\toffset : u64\n\t\ttotal_bytes : u64\n\t}\n";
 
 private enum string pointers = size_t.sizeof == 8
 	? "\tpointer_sized : alias = u64\n\tpointer_difference : alias = i64\n"

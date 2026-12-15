@@ -14,6 +14,13 @@ export machine : namespace = {
 	_ : compiler.assembler.register = compiler.assembler.vector_callee_saved_registers(v16, v26)
 	_ : compiler.assembler.register = compiler.assembler.vector_scratch_registers(v27, v29)
 
+	// Mizu `va_list` storage (`args_ptr`, `offset`, `total_bytes`, 24 bytes, align 8, `F-Pack`, `T-Optional`).
+	va_list : type = {
+		args_ptr : compiler.byte_pointer
+		offset : pointer_sized
+		total_bytes : pointer_sized
+	}
+
 	// Closes the register classes; the return and yield registers are named per type, not per class.
 	_ : compiler.assembler.register = compiler.assembler.begin_register_allocation()
 }
@@ -189,12 +196,11 @@ export compiler_impl : namespace = {
 		_ : void = std.if(is_vec, store_vec, store_gpr)
 	}
 
-	// Marshals scalar arguments into `a0..a7` and vector arguments into `v0..v7` via separate bank indices.
-	pass_args_banked_t : type = (call: compiler.entity, i: machine.pointer_sized, gen_seen: machine.pointer_sized, vec_seen: machine.pointer_sized)
-	_ : type = compiler.never_comptime(pass_args_banked_t)
-	pass_args_banked : pass_args_banked_t = {
-		count : compiler.pointer_sized = compiler.argument_count(call)
-		more : machine.u1 = std.integer.is_less(i, count)
+	// Marshals scalar arguments `[i .. limit)` into `a0..a7` and vector arguments into `v0..v7` via separate bank indices.
+	pass_args_limit_t : type = (call: compiler.entity, i: machine.pointer_sized, limit: machine.pointer_sized, gen_seen: machine.pointer_sized, vec_seen: machine.pointer_sized)
+	_ : type = compiler.never_comptime(pass_args_limit_t)
+	pass_args_banked_limit : pass_args_limit_t = {
+		more : machine.u1 = std.integer.is_less(i, limit)
 		pass_one : block = {
 			one : compiler.pointer_sized = 1
 			argument : compiler.entity = compiler.argument(call, i)
@@ -206,14 +212,14 @@ export compiler_impl : namespace = {
 				slot_v : machine.pointer_sized = std.integer.add(first_v, vec_seen)
 				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.bitwise_or, slot_v, from, from)
 				next_vec : compiler.pointer_sized = std.integer.add(vec_seen, one)
-				_ : void = pass_args_banked(call, next_i, gen_seen, next_vec)
+				_ : void = pass_args_banked_limit(call, next_i, limit, gen_seen, next_vec)
 			}
 			pass_gpr : block = {
 				first_a : machine.pointer_sized = 22	// a0
 				slot_a : machine.pointer_sized = std.integer.add(first_a, gen_seen)
 				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, slot_a, from, machine.x0)
 				next_gen : compiler.pointer_sized = std.integer.add(gen_seen, one)
-				_ : void = pass_args_banked(call, next_i, next_gen, vec_seen)
+				_ : void = pass_args_banked_limit(call, next_i, limit, next_gen, vec_seen)
 			}
 			_ : void = std.if(is_vec, pass_vec, pass_gpr)
 		}
@@ -225,7 +231,8 @@ export compiler_impl : namespace = {
 	_ : type = compiler.never_comptime(pass_arguments_t)
 	pass_arguments : pass_arguments_t = {
 		zero : machine.pointer_sized = 0
-		_ : void = pass_args_banked(call, i, zero, zero)
+		count : compiler.pointer_sized = compiler.argument_count(call)
+		_ : void = pass_args_banked_limit(call, i, count, zero, zero)
 	}
 
 	// Copies the call result from `v0` (vector) or `a0` (scalar) into the destination register.
@@ -299,6 +306,256 @@ export compiler_impl : namespace = {
 		}
 		_ : void = std.if(is_vec, ret_vec, ret_gpr)
 		_ : void = epilogue(function)
+	}
+
+	// Saves incoming Mizu variadic buffer registers (`t13` pointer, `t14` byte length) into the callee's frame slot (`F-Pack`).
+	mizu_va_save_t : type = (va_save_offset: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(mizu_va_save_t)
+	mizu_save_va_args : mizu_va_save_t = {
+		eight : compiler.pointer_sized = 8
+		off_len : compiler.pointer_sized = std.integer.add(va_save_offset, eight)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, va_save_offset)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, machine.t13, machine.t16)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, off_len)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, machine.t14, machine.t16)
+	}
+
+	// Initializes a Mizu `va_list` structure pointed to by `ap_reg` from the saved `(args_ptr, total_bytes)` slot (`std.variadic.start`).
+	mizu_va_start_t : type = (ap_reg: compiler.assembler.register, va_save_offset: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(mizu_va_start_t)
+	mizu_va_start : mizu_va_start_t = {
+		eight : compiler.pointer_sized = 8
+		sixteen : compiler.pointer_sized = 16
+		off_len : compiler.pointer_sized = std.integer.add(va_save_offset, eight)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, va_save_offset)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, machine.t15, machine.t16, machine.x0)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_store_u64, machine.x0, machine.t15, ap_reg)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, eight)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t16, ap_reg, machine.t16)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_store_u64, machine.x0, machine.x0, machine.t16)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, off_len)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, machine.t15, machine.t16, machine.x0)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, sixteen)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t16, ap_reg, machine.t16)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_store_u64, machine.x0, machine.t15, machine.t16)
+	}
+
+	// Copies a 24-byte Mizu `va_list` from `src_reg` into `dst_reg` (`std.variadic.copy`).
+	mizu_va_copy_t : type = (dst_reg: compiler.assembler.register, src_reg: compiler.assembler.register)
+	_ : type = compiler.never_comptime(mizu_va_copy_t)
+	mizu_va_copy : mizu_va_copy_t = {
+		eight : compiler.pointer_sized = 8
+		sixteen : compiler.pointer_sized = 16
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_load_u64, machine.t15, src_reg, machine.x0)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_store_u64, machine.x0, machine.t15, dst_reg)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, eight)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t15, src_reg, machine.t16)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_load_u64, machine.t15, machine.t15, machine.x0)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t16, dst_reg, machine.t16)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_store_u64, machine.x0, machine.t15, machine.t16)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, sixteen)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t15, src_reg, machine.t16)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_load_u64, machine.t15, machine.t15, machine.x0)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t16, dst_reg, machine.t16)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_store_u64, machine.x0, machine.t15, machine.t16)
+	}
+
+	// Emits `std.variadic.arg(ap, T)` for scalar and vector types on Mizu (`F-Pack`).
+	mizu_va_arg_scalar_t : type = (ap_reg: compiler.assembler.register, out_reg: compiler.assembler.register, arg_type: compiler.entity)
+	_ : type = compiler.never_comptime(mizu_va_arg_scalar_t)
+	mizu_va_arg_scalar : mizu_va_arg_scalar_t = {
+		eight : compiler.pointer_sized = 8
+		sixteen : compiler.pointer_sized = 16
+		%32 : compiler.pointer_sized = 32
+		is_vec : machine.u1 = std.meta.types.is_vector(arg_type)
+		is_flt : machine.u1 = std.meta.numbers.is_float(arg_type)
+		bits : compiler.pointer_sized = std.meta.types.size_bits(arg_type)
+		signed_raw : machine.u1 = std.meta.numbers.is_signed(arg_type)
+		not_flt : machine.u1 = std.logical_not(is_flt)
+		is_signed : machine.u1 = std.logical_and(signed_raw, not_flt)
+		step_bytes : compiler.pointer_sized = mizu.by_sign(is_vec, eight, sixteen)
+		// Compute `t15 = ap.args_ptr + ap.offset`, then store `ap.offset + step_bytes`.
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_load_u64, machine.t15, ap_reg, machine.x0)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, eight)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t19, ap_reg, machine.t16)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_load_u64, machine.t16, machine.t19, machine.x0)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t15, machine.t15, machine.t16)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t19, step_bytes)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t16, machine.t16, machine.t19)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t19, eight)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t19, ap_reg, machine.t19)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_store_u64, machine.x0, machine.t16, machine.t19)
+		vec_blk : block = {
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.pointer_load, out_reg, machine.t15, machine.x0)
+		}
+		scalar_blk : block = {
+			is_32 : machine.u1 = std.integer.is_equal(bits, %32)
+			is_f32 : machine.u1 = std.logical_and(is_flt, is_32)
+			f32_blk : block = {
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_load_u64, out_reg, machine.t15, machine.x0)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.f64.convert_f64_to_f32, out_reg, out_reg, machine.x0)
+			}
+			norm_blk : block = {
+				id : compiler.pointer_sized = mizu.by_width(bits, instructions.unsafe.pointer_load_u8, instructions.unsafe.pointer_load_u16, instructions.unsafe.pointer_load_u32, instructions.unsafe.pointer_load_u64)
+				_ : compiler.pointer_sized = mizu.emit_opcode(id, out_reg, machine.t15, machine.x0)
+				_ : compiler.pointer_sized = mizu.normalize(bits, is_signed, out_reg)
+			}
+			_ : void = std.if(is_f32, f32_blk, norm_blk)
+		}
+		_ : void = std.if(is_vec, vec_blk, scalar_blk)
+	}
+
+	// Copies `remaining` bytes from `[t15]` into Mizu stack frame starting at `dst_off` using `t16` and `t19`.
+	mizu_copy_ptr_to_stack_t : type = (dst_off: compiler.pointer_sized, remaining: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(mizu_copy_ptr_to_stack_t)
+	mizu_copy_ptr_to_stack : mizu_copy_ptr_to_stack_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		eight : compiler.pointer_sized = 8
+		has8 : machine.u1 = std.integer.is_greater_equal(remaining, eight)
+		step8 : block = {
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_load_u64, machine.t19, machine.t15, machine.x0)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, dst_off)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, machine.t19, machine.t16)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, eight)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t15, machine.t15, machine.t16)
+			next_dst : compiler.pointer_sized = std.integer.add(dst_off, eight)
+			next_rem : compiler.pointer_sized = std.integer.subtract(remaining, eight)
+			_ : void = mizu_copy_ptr_to_stack(next_dst, next_rem)
+		}
+		tail1 : block = {
+			has1 : machine.u1 = std.integer.is_greater(remaining, zero)
+			step1 : block = {
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_load_u8, machine.t19, machine.t15, machine.x0)
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, dst_off)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u8, machine.x0, machine.t19, machine.t16)
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, one)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t15, machine.t15, machine.t16)
+				next_dst : compiler.pointer_sized = std.integer.add(dst_off, one)
+				next_rem : compiler.pointer_sized = std.integer.subtract(remaining, one)
+				_ : void = mizu_copy_ptr_to_stack(next_dst, next_rem)
+			}
+			done : block = {}
+			_ : void = std.if(has1, step1, done)
+		}
+		_ : void = std.if(has8, step8, tail1)
+	}
+
+	// Emits `std.variadic.arg(ap, AggT)` copying an aggregate from Mizu's variadic buffer into its local frame slot (`F-Pack`).
+	mizu_va_arg_agg_t : type = (ap_reg: compiler.assembler.register, dst_frame_offset: compiler.pointer_sized, byte_count: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(mizu_va_arg_agg_t)
+	mizu_va_arg_aggregate : mizu_va_arg_agg_t = {
+		seven : compiler.pointer_sized = 7
+		eight : compiler.pointer_sized = 8
+		mask_8 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFF8
+		padded_raw : compiler.pointer_sized = std.integer.add(byte_count, seven)
+		step_bytes : compiler.pointer_sized = std.bitwise_and(padded_raw, mask_8)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_load_u64, machine.t15, ap_reg, machine.x0)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, eight)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t19, ap_reg, machine.t16)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_load_u64, machine.t16, machine.t19, machine.x0)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t15, machine.t15, machine.t16)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t19, step_bytes)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t16, machine.t16, machine.t19)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t19, eight)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t19, ap_reg, machine.t19)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_store_u64, machine.x0, machine.t16, machine.t19)
+		_ : void = mizu_copy_ptr_to_stack(dst_frame_offset, byte_count)
+	}
+
+	// Stages one scalar or vector variadic argument into the caller's Mizu frame buffer at `buf_offset` (`F-Pack`).
+	mizu_va_stage_scalar_t : type = (buf_offset: compiler.pointer_sized, src_reg: compiler.assembler.register, is_vec: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(mizu_va_stage_scalar_t)
+	mizu_va_stage_scalar : mizu_va_stage_scalar_t = {
+		zero : compiler.pointer_sized = 0
+		vec_flag : machine.u1 = std.integer.is_not_equal(is_vec, zero)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, buf_offset)
+		stage_vec : block = {
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.vector.stack_store, machine.x0, src_reg, machine.t16)
+		}
+		stage_gpr : block = {
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, src_reg, machine.t16)
+		}
+		_ : void = std.if(vec_flag, stage_vec, stage_gpr)
+	}
+
+	// Copies `remaining` bytes between two Mizu frame slots (`src_off` -> `dst_off`) using `t15` and `t16`.
+	mizu_va_stage_agg_t : type = (dst_off: compiler.pointer_sized, src_off: compiler.pointer_sized, remaining: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(mizu_va_stage_agg_t)
+	mizu_va_stage_aggregate : mizu_va_stage_agg_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		eight : compiler.pointer_sized = 8
+		has8 : machine.u1 = std.integer.is_greater_equal(remaining, eight)
+		step8 : block = {
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, src_off)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u64, machine.t15, machine.t16, machine.x0)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, dst_off)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u64, machine.x0, machine.t15, machine.t16)
+			next_dst : compiler.pointer_sized = std.integer.add(dst_off, eight)
+			next_src : compiler.pointer_sized = std.integer.add(src_off, eight)
+			next_rem : compiler.pointer_sized = std.integer.subtract(remaining, eight)
+			_ : void = mizu_va_stage_aggregate(next_dst, next_src, next_rem)
+		}
+		tail1 : block = {
+			has1 : machine.u1 = std.integer.is_greater(remaining, zero)
+			step1 : block = {
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, src_off)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_load_u8, machine.t15, machine.t16, machine.x0)
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, dst_off)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.stack_store_u8, machine.x0, machine.t15, machine.t16)
+				next_dst : compiler.pointer_sized = std.integer.add(dst_off, one)
+				next_src : compiler.pointer_sized = std.integer.add(src_off, one)
+				next_rem : compiler.pointer_sized = std.integer.subtract(remaining, one)
+				_ : void = mizu_va_stage_aggregate(next_dst, next_src, next_rem)
+			}
+			done : block = {}
+			_ : void = std.if(has1, step1, done)
+		}
+		_ : void = std.if(has8, step8, tail1)
+	}
+
+	// Loads `(t13, t14)` with the caller's variadic buffer pointer and byte length (`0, 0` when empty).
+	mizu_set_va_regs_t : type = (buf_offset: compiler.pointer_sized, total_bytes: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(mizu_set_va_regs_t)
+	mizu_set_va_regs : mizu_set_va_regs_t = {
+		zero : compiler.pointer_sized = 0
+		has_va : machine.u1 = std.integer.is_greater(total_bytes, zero)
+		non_empty : block = {
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, buf_offset)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.unsafe.pointer_to_stack, machine.t13, machine.t16, machine.x0)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t14, total_bytes)
+		}
+		empty : block = {
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t13, machine.x0, machine.x0)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t14, machine.x0, machine.x0)
+		}
+		_ : void = std.if(has_va, non_empty, empty)
+	}
+
+	// Direct call to a Mizu `std.functions.runtime_variadic` callee (`F-Pack`).
+	mizu_call_va_dir_t : type = (function: compiler.entity, call: compiler.entity, fixed_count: compiler.pointer_sized, buf_offset: compiler.pointer_sized, total_bytes: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(mizu_call_va_dir_t)
+	mizu_call_variadic_direct : mizu_call_va_dir_t = {
+		zero : machine.pointer_sized = 0
+		_ : void = pass_args_banked_limit(call, zero, fixed_count, zero, zero)
+		_ : void = mizu_set_va_regs(buf_offset, total_bytes)
+		number : compiler.pointer_sized = compiler.assembler.label_number(function)
+		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, machine.t15, number)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.ra, machine.t15, machine.x0)
+		_ : void = capture_result(call)
+	}
+
+	// Indirect call through `target_register` to a Mizu `std.functions.runtime_variadic` callee (`F-Pack`, `FP-Call`).
+	mizu_call_va_ind_t : type = (target_register: compiler.assembler.register, call: compiler.entity, fixed_count: compiler.pointer_sized, buf_offset: compiler.pointer_sized, total_bytes: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(mizu_call_va_ind_t)
+	mizu_call_variadic_indirect : mizu_call_va_ind_t = {
+		zero : machine.pointer_sized = 0
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t15, target_register, machine.x0)
+		_ : void = pass_args_banked_limit(call, zero, fixed_count, zero, zero)
+		_ : void = mizu_set_va_regs(buf_offset, total_bytes)
+		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.ra, machine.t15, machine.x0)
+		_ : void = capture_result(call)
 	}
 
 	// Bridge hooks (`T-Bridge`), needed only in a build with several targets; each side writes its half.

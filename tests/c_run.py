@@ -282,6 +282,57 @@ def check_c_static_relocs(cc):
 	return []
 
 
+def check_c_variadic(cc):
+	"""Verifies C11 `runtime_variadic` executable (`H-Det` jit vs mizu) and mixed-C library + `.h` header interop."""
+	app_src = (NATIVE_DIR / "variadic.doir").read_text(encoding="utf-8")
+	outputs = {}
+	for host in ("jit", "mizu"):
+		with tempfile.TemporaryDirectory() as directory:
+			built = build_to_c(app_src, NATIVE_DIR, "variadic_app", directory, extra_args=(f"--comptime-host={host}",))
+			if built.returncode != 0:
+				return [f"c_variadic/{host}: build failed (exit {built.returncode}): {built.stderr.strip()}"]
+			c_path = pathlib.Path(directory) / "program.c"
+			if not c_path.exists():
+				return [f"c_variadic/{host}: missing `program.c` artifact"]
+			outputs[host] = c_path.read_bytes()
+			if host == "jit" and cc is not None:
+				bin_path = pathlib.Path(directory) / "variadic_c"
+				compiled = compile_c_strict(cc, [c_path], bin_path)
+				if compiled.returncode != 0:
+					return [f"c_variadic app: strict C11 compile failed:\n{compiled.stderr.strip()}"]
+				ran = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=30)
+				if ran.returncode != 0 or ran.stdout != "variadic ok\n":
+					return [f"c_variadic app: exited {ran.returncode}, stdout={ran.stdout!r}"]
+	if outputs["jit"] != outputs["mizu"]:
+		return ["c_variadic: `H-Det` mismatch between jit and mizu C11 outputs"]
+	script_text = (
+		'lib_src : compiler.byte_pointer = "../native/variadic_lib.doir"\n'
+		'c_out : compiler.byte_pointer = "doir_lib.c"\n'
+		"_ : compiler.pointer_sized = compiler.build.native_library(lib_src, targets.c11, c_out)\n"
+	)
+	with tempfile.TemporaryDirectory() as directory:
+		built = build_to_c(script_text, C_DIR, "build_c_variadic", directory, backends_path=BACKENDS_C_LIB)
+		if built.returncode != 0:
+			return [f"c_variadic lib: build failed (exit {built.returncode}): {built.stderr.strip()}"]
+		c_path = pathlib.Path(directory) / "doir_lib.c"
+		h_path = pathlib.Path(directory) / "doir_lib.h"
+		if not c_path.exists() or not h_path.exists():
+			return ["c_variadic lib: expected both `doir_lib.c` and `doir_lib.h` artifacts"]
+		h_text = h_path.read_text(encoding="utf-8")
+		for expected in ("#include <stdarg.h>", "extern int64_t doir_var_sum(int32_t, ...);", "extern int64_t doir_var_mix(int32_t, ...);", "extern int32_t doir_var_vfmt(void *, uint64_t, void *, ...);"):
+			if expected not in h_text:
+				return [f"c_variadic lib: generated header missing `{expected}`:\n{h_text}"]
+		if cc is not None:
+			bin_path = pathlib.Path(directory) / "variadic_lib_c"
+			compiled = compile_c_strict(cc, [NATIVE_DIR / "variadic_host.c", c_path], bin_path)
+			if compiled.returncode != 0:
+				return [f"c_variadic lib: strict C11 compile/link failed:\n{compiled.stderr.strip()}"]
+			ran = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=30)
+			if ran.returncode != 0 or ran.stdout != "variadic_host ok\n":
+				return [f"c_variadic lib: exited {ran.returncode}, stdout={ran.stdout!r}, stderr={ran.stderr!r}"]
+	return []
+
+
 def check_hdet_parity():
 	"""Verifies `--comptime-host=jit` and `--comptime-host=mizu` emit byte-identical C11 output (`H-Det`)."""
 	source_text = (NATIVE_DIR / "compute.doir").read_text(encoding="utf-8")
@@ -320,6 +371,7 @@ def main():
 		("extern_libc_stdout.doir", lambda: check_c_program(cc, "extern_libc_stdout.doir", "stdout ok\n", 0)),
 		("C11 extern globals + TLS interop", lambda: check_c_extern_globals(cc)),
 		("C11 static relocations + H-Det", lambda: check_c_static_relocs(cc)),
+		("C11 runtime_variadic + H-Det", lambda: check_c_variadic(cc)),
 		("multipath_lib.doir", lambda: check_c_program(cc, "multipath_lib.doir", "multipath ok\n", 0, extra_link=("-ldl",))),
 		("sysv_abi.doir", lambda: check_sysv_abi_c(cc)),
 		("simd.doir", lambda: check_c_program(cc, "simd.doir", "simd ok\n", 42, extra_args=("--comptime-timeout", "60"))),

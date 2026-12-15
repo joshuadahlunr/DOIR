@@ -47,12 +47,13 @@ enum Builtin : ubyte {
 	alwaysInline, /// `compiler.always_inline(t)`, the floor's `Inline` modifier (`M-Flag`).
 	neverComptime, /// `compiler.never_comptime(t)`, the floor's `NeverComptime` modifier (`M-Flag`).
 	markTerminator, /// `compiler.mark_terminator(t)`, marks a function type as a block terminator (`WF-Term`).
+	runtimeVariadic, /// `compiler.runtime_variadic(t)`, marks a trailing-`pack` function type as runtime C-ABI variadic (`F-Pack`).
 	disableLoweringProvenance, /// `compiler.disable_lowering_provenance()`, disables `LoweredFrom` provenance and detached IR retention.
 }
 
 private static immutable string[Builtin.max + 1] builtinNames = [
 	"", "base_type", "comptime_base_type", "signed_base_type", "float_base_type", "bfloat_base_type",
-	"pointer", "always_comptime", "always_inline", "never_comptime", "mark_terminator", "disable_lowering_provenance",
+	"pointer", "always_comptime", "always_inline", "never_comptime", "mark_terminator", "runtime_variadic", "disable_lowering_provenance",
 ];
 
 // The flag each floor modifier applies, 0 for a builtin that is no modifier.
@@ -62,6 +63,7 @@ private static immutable ulong[Builtin.max + 1] modifierFlag = [
 	doir.core.components.ast.Flags.Inline,
 	doir.core.components.ast.Flags.NeverComptime,
 	doir.core.components.ast.Flags.Terminator,
+	doir.core.components.ast.Flags.RuntimeVariadic,
 	0,
 ];
 
@@ -129,7 +131,7 @@ private Folded foldBaseType(ref doir.core.evaluation.Evaluation evaluation, ecrs
 	size_t unique = doir.core.components.ast.ReservedUnique.structural;
 	ulong flags = 0;
 	final switch (builtin) {
-		case Builtin.none, Builtin.pointer, Builtin.alwaysComptime, Builtin.alwaysInline, Builtin.neverComptime, Builtin.markTerminator, Builtin.disableLoweringProvenance:
+		case Builtin.none, Builtin.pointer, Builtin.alwaysComptime, Builtin.alwaysInline, Builtin.neverComptime, Builtin.markTerminator, Builtin.runtimeVariadic, Builtin.disableLoweringProvenance:
 			assert(false, "folding a base type from no base type builtin");
 		case Builtin.baseType:
 			flags = doir.core.components.ast.Flags.Integer;

@@ -1,0 +1,190 @@
+// Mixed-C runtime_variadic library fixture (`.o`, `.so`, and ISO C11 `.c`/`.h` interop, `F-Pack`, `T-Optional`).
+
+u1 : alias = std.numbers.u1
+u8 : alias = std.numbers.u8
+i8 : alias = std.numbers.i8
+u16 : alias = std.numbers.u16
+i32 : alias = std.numbers.i32
+u64 : alias = std.numbers.u64
+i64 : alias = std.numbers.i64
+f32 : alias = std.numbers.f32
+f64 : alias = std.numbers.f64
+ptr_sz : alias = std.pointer_sized
+byte_ptr : alias = std.byte_pointer
+i32_ptr : type = std.types.pointer(i32)
+i64_ptr : type = std.types.pointer(i64)
+f64_ptr : type = std.types.pointer(f64)
+va_ptr : type = std.types.pointer(std.variadic.list)
+
+// Imported libc `vsnprintf` and C host callback taking `va_list` directly.
+vsnprintf_t : type = (buf: byte_ptr, cap: ptr_sz, fmt: byte_ptr, ap: va_ptr) -> i32
+_ : type = std.types.never_comptime(vsnprintf_t)
+vsnprintf : vsnprintf_t
+
+c_host_vsum_t : type = (count: i32, ap: va_ptr) -> i64
+_ : type = std.types.never_comptime(c_host_vsum_t)
+c_host_vsum : c_host_vsum_t
+
+MixPair : type = {
+	tag : i64
+	weight : f64
+}
+MixPair_ptr : type = std.types.pointer(MixPair)
+f_mp_tag : std.meta.entity = std.meta.entity_of(MixPair.tag)
+f_mp_weight : std.meta.entity = std.meta.entity_of(MixPair.weight)
+
+BigTriple : type = {
+	a : i64
+	b : i64
+	c : i64
+}
+BigTriple_ptr : type = std.types.pointer(BigTriple)
+f_bt_a : std.meta.entity = std.meta.entity_of(BigTriple.a)
+f_bt_b : std.meta.entity = std.meta.entity_of(BigTriple.b)
+f_bt_c : std.meta.entity = std.meta.entity_of(BigTriple.c)
+
+// 1. Exported variadic i64 summer (also checks `va_copy` and passes `va_list` to C `c_host_vsum`).
+var_sum_t : type = (count: i32, rest: pack) -> i64
+_ : type = std.functions.runtime_variadic(var_sum_t)
+var_sum_fp : type = std.types.function_pointer(var_sum_t)
+
+// Sums `count` variadic `i64` arguments once in DOIR and once via C `c_host_vsum` using `va_copy`.
+export doir_var_sum : var_sum_t = {
+	ap : va_ptr = std.stack.allocate(std.variadic.list)
+	ap_c : va_ptr = std.stack.allocate(std.variadic.list)
+	_ : void = std.variadic.start(ap)
+	_ : void = std.variadic.copy(ap_c, ap)
+	c_sum : i64 = c_host_vsum(count, ap_c)
+	_ : void = std.variadic.end(ap_c)
+	c0 : i32 = 0
+	c1 : i32 = 1
+	z : i32 = std.comptime_to_runtime(c0)
+	o : i32 = std.comptime_to_runtime(c1)
+	z64_c : i64 = 0
+	z64 : i64 = std.comptime_to_runtime(z64_c)
+	i_c : i32_ptr = std.stack.allocate(i32)
+	acc_c : i64_ptr = std.stack.allocate(i64)
+	_ : i32 = std.pointers.store(i_c, z)
+	_ : i64 = std.pointers.store(acc_c, z64)
+	cond : block = {
+		i : i32 = std.pointers.load(i_c)
+		go : u1 = std.integer.is_less(i, count)
+		_ : _ = std.block_result(go)
+	}
+	body : block = {
+		v : i64 = std.variadic.arg(ap, i64)
+		acc : i64 = std.pointers.load(acc_c)
+		na : i64 = std.integer.add(acc, v)
+		_ : i64 = std.pointers.store(acc_c, na)
+		i : i32 = std.pointers.load(i_c)
+		ni : i32 = std.integer.add(i, o)
+		_ : i32 = std.pointers.store(i_c, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(cond, body)
+	_ : void = std.variadic.end(ap)
+	d_sum : i64 = std.pointers.load(acc_c)
+	total : i64 = std.integer.add(d_sum, c_sum)
+	_ : _ = std.return(total)
+}
+
+// 2. Exported variadic mixed-type reader (promotions + <=16B struct + 24B MEMORY struct + >8 XMM).
+var_mix_t : type = (tag: i32, rest: pack) -> i64
+_ : type = std.functions.runtime_variadic(var_mix_t)
+
+// Reads mixed promoted scalars, a 16B mixed struct, a 24B MEMORY struct, and 10 doubles from a C caller.
+export doir_var_mix : var_mix_t = {
+	ap : va_ptr = std.stack.allocate(std.variadic.list)
+	_ : void = std.variadic.start(ap)
+	s8_v : i8 = std.variadic.arg(ap, i8)
+	u16_v : u16 = std.variadic.arg(ap, u16)
+	f32_v : f32 = std.variadic.arg(ap, f32)
+	f64_v : f64 = std.variadic.arg(ap, f64)
+	mp : MixPair = std.variadic.arg(ap, MixPair)
+	bt : BigTriple = std.variadic.arg(ap, BigTriple)
+
+	// Read 10 additional doubles to cross the 8-XMM threshold into overflow_arg_area.
+	c0 : i32 = 0
+	c1 : i32 = 1
+	c10 : i32 = 10
+	z : i32 = std.comptime_to_runtime(c0)
+	o : i32 = std.comptime_to_runtime(c1)
+	ten : i32 = std.comptime_to_runtime(c10)
+	fz_c : f64 = 0.0
+	fz : f64 = std.comptime_to_runtime(fz_c)
+	i_c : i32_ptr = std.stack.allocate(i32)
+	facc_c : f64_ptr = std.stack.allocate(f64)
+	_ : i32 = std.pointers.store(i_c, z)
+	_ : f64 = std.pointers.store(facc_c, fz)
+	cond : block = {
+		i : i32 = std.pointers.load(i_c)
+		go : u1 = std.integer.is_less(i, ten)
+		_ : _ = std.block_result(go)
+	}
+	body : block = {
+		dv : f64 = std.variadic.arg(ap, f64)
+		fa : f64 = std.pointers.load(facc_c)
+		nfa : f64 = std.float.add(fa, dv)
+		_ : f64 = std.pointers.store(facc_c, nfa)
+		i : i32 = std.pointers.load(i_c)
+		ni : i32 = std.integer.add(i, o)
+		_ : i32 = std.pointers.store(i_c, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(cond, body)
+	_ : void = std.variadic.end(ap)
+
+	mp_s : MixPair_ptr = std.stack.allocate(MixPair)
+	_ : MixPair = std.pointers.store(mp_s, mp)
+	mp_t : i64 = std.pointers.load_field(mp_s, f_mp_tag)
+	mp_w : f64 = std.pointers.load_field(mp_s, f_mp_weight)
+	bt_s : BigTriple_ptr = std.stack.allocate(BigTriple)
+	_ : BigTriple = std.pointers.store(bt_s, bt)
+	bt_a : i64 = std.pointers.load_field(bt_s, f_bt_a)
+	bt_b : i64 = std.pointers.load_field(bt_s, f_bt_b)
+	bt_c : i64 = std.pointers.load_field(bt_s, f_bt_c)
+
+	tag64 : i64 = std.numbers.widen(tag)
+	s8_64 : i64 = std.numbers.widen(s8_v)
+	u16_u64 : u64 = std.numbers.widen(u16_v)
+	u16_64 : i64 = std.reinterpret_bits(u16_u64)
+	f32_64 : f64 = std.numbers.float_convert(f32_v)
+	f_extra : f64 = std.pointers.load(facc_c)
+	fs0 : f64 = std.float.add(f32_64, f64_v)
+	fs1 : f64 = std.float.add(fs0, mp_w)
+	fs2 : f64 = std.float.add(fs1, f_extra)
+	fs_i : i64 = std.numbers.float_convert(fs2)
+
+	r0 : i64 = std.integer.add(tag64, s8_64)
+	r1 : i64 = std.integer.add(r0, u16_64)
+	r2 : i64 = std.integer.add(r1, mp_t)
+	r3 : i64 = std.integer.add(r2, bt_a)
+	r4 : i64 = std.integer.add(r3, bt_b)
+	r5 : i64 = std.integer.add(r4, bt_c)
+	total : i64 = std.integer.add(r5, fs_i)
+	_ : _ = std.return(total)
+}
+
+// 3. Exported variadic `vsnprintf` wrapper callable from C.
+var_vfmt_t : type = (buf: byte_ptr, cap: ptr_sz, fmt: byte_ptr, rest: pack) -> i32
+_ : type = std.functions.runtime_variadic(var_vfmt_t)
+
+// Formats variadic arguments from C into `buf` by forwarding DOIR's `va_list` to libc `vsnprintf`.
+export doir_var_vfmt : var_vfmt_t = {
+	ap : va_ptr = std.stack.allocate(std.variadic.list)
+	_ : void = std.variadic.start(ap)
+	n : i32 = vsnprintf(buf, cap, fmt, ap)
+	_ : void = std.variadic.end(ap)
+	_ : _ = std.return(n)
+}
+
+// 4. Returns a function pointer to `doir_var_sum` for indirect variadic calls from C.
+get_var_fp_t : type = () -> var_sum_fp
+_ : type = std.types.never_comptime(get_var_fp_t)
+
+// Returns the address of `doir_var_sum` as a C-ABI variadic function pointer.
+export doir_get_var_sum_fp : get_var_fp_t = {
+	fp_ct : var_sum_fp = std.functions.address(doir_var_sum)
+	fp_rt : var_sum_fp = std.comptime_to_runtime(fp_ct)
+	_ : _ = std.return(fp_rt)
+}

@@ -436,7 +436,7 @@ private Folding dispatch(ref doir.core.evaluation.Evaluation evaluation, ecrs.re
 	// At the outer call site, a never-comptime callee is never folded (C-Call); inside a folded body, every call runs (C-Interpret).
 	if (depth == 0) {
 		if (auto calleeType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, callee)) {
-			if ((doir.core.types.flagsAt(evaluation, through(*evaluation.store, calleeType.type), doir.core.positions.end) & doir.core.components.ast.Flags.NeverComptime) != 0)
+			if ((doir.core.types.flagsAt(evaluation, through(*evaluation.store, calleeType.type), doir.core.positions.end) & (doir.core.components.ast.Flags.NeverComptime | doir.core.components.ast.Flags.RuntimeVariadic)) != 0)
 				return Folding.pending;
 		}
 	}
@@ -751,7 +751,7 @@ private bool isTargetAvailabilityCall(ref doir.core.evaluation.Evaluation evalua
 	if (call is null) return false;
 	char[256] buffer;
 	const path = pathBelowStd(evaluation, through(*evaluation.store, call.callee), buffer);
-	return path == "numbers.integer_available" || path == "numbers.float_available" || path == "numbers.bfloat_available";
+	return path == "numbers.integer_available" || path == "numbers.float_available" || path == "numbers.bfloat_available" || path == "variadic.available";
 }
 
 /// Folds the call `declaration` holds where it is declared, if every argument is a comptime value (`C-Call`), writing its value as its `Comptime` and making it an alias of a type or function it hands back (`A-Bind`).
@@ -890,7 +890,7 @@ bool isRuntimeCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry
 	auto store = evaluation.store;
 	if (evaluation.program == ecrs.registry.invalidEntity) return false;
 	if (!inProgram(evaluation, declaration) || !ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, declaration)) return false;
-	if (calleeFlags(evaluation, declaration) & doir.core.components.ast.Flags.NeverComptime) return true;
+	if (calleeFlags(evaluation, declaration) & (doir.core.components.ast.Flags.NeverComptime | doir.core.components.ast.Flags.RuntimeVariadic)) return true;
 	// A block's terminator hands its value back where lowering splices the block, and control flow runs blocks (B-Inline, B-If, B-Loop).
 	char[256] buffer;
 	immutable callee = through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, declaration).callee);

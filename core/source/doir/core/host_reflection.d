@@ -192,6 +192,20 @@ package(doir.core) extern(C) doir.core.host.HookResult bfloatAvailableHook(void*
 	return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], available ? 1 : 0, doir.core.components.semantics.ComptimeKind.integer));
 }
 
+/// Package-internal `HostServices` hook `variadicAvailableHook`.
+package(doir.core) extern(C) doir.core.host.HookResult variadicAvailableHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)*, size_t count, doir.core.components.semantics.Comptime* result) {
+	if (count != 0) return doir.core.host.HookResult.pending;
+	bool available = false;
+	if (host !is null) {
+		auto evaluation = &evaluationOf(host);
+		doir.core.evaluation.recordTargetSensitivity(*evaluation, doir.core.evaluation.TargetSensitivity.pointerWidth, site);
+		immutable check = targetMachineFeatureAvailable(*evaluation, site, "machine.va_list");
+		if (evaluation.refused) return doir.core.host.HookResult.failed;
+		available = check.hasMachine && check.available;
+	}
+	return answer(result, doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], available ? 1 : 0, doir.core.components.semantics.ComptimeKind.integer));
+}
+
 private enum FloatUnaryKind : ubyte { squareRoot, isInfinite, isNotANumber }
 
 private doir.core.host.HookResult floatUnary(void* host, ecrs.registry.EntityId prototype, const(doir.core.components.semantics.Comptime)[] given, FloatUnaryKind kind, doir.core.components.semantics.Comptime* result) {

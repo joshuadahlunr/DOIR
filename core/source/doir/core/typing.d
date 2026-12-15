@@ -484,11 +484,15 @@ private Typed typeIndirectCall(ref doir.core.evaluation.Evaluation evaluation, e
 		immutable deducedBuiltin = doir.core.resolution.builtinNamed(evaluation, "deduced_type");
 		immutable packBuiltin = doir.core.resolution.builtinNamed(evaluation, "pack");
 		immutable blockBuiltin = doir.core.resolution.builtinNamed(evaluation, "block");
-		foreach (parameter; fp.dynarray.slice(inputs.related)) {
+		immutable runtimeVariadic = doir.core.types.isRuntimeVariadicFunctionType(evaluation, functionType);
+		const parameters = fp.dynarray.slice(inputs.related);
+		foreach (index, parameter; parameters) {
 			doir.core.types.demand(evaluation, parameter);
 			const written = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
 			if (written is null) return Typed.pending;
 			immutable paramType = doir.core.types.demandThrough(evaluation, written.type);
+			if (paramType == packBuiltin && runtimeVariadic && index + 1 == parameters.length)
+				continue;
 			immutable alwaysCt = (doir.core.types.flagsAt(evaluation, paramType, doir.core.positions.end) & doir.core.components.ast.Flags.AlwaysComptime) != 0;
 			if (paramType == typeBuiltin || paramType == deducedBuiltin || paramType == packBuiltin || paramType == blockBuiltin || alwaysCt
 				|| doir.core.types.shapeOf(*store, paramType) == doir.core.types.Shape.function_) {
@@ -623,6 +627,7 @@ private Typed typeExternalVariadicCall(ref doir.core.evaluation.Evaluation evalu
 }
 
 private bool isExternalVariadicPrototype(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee, ecrs.registry.EntityId functionType) {
+	if (doir.core.types.isRuntimeVariadicFunctionType(evaluation, functionType)) return true;
 	if (doir.core.evaluation.hasBody(*evaluation.store, callee)) return false;
 	char[128] builtinBuf;
 	if (doir.core.profile.builtinPath(evaluation, callee, builtinBuf).length != 0) return false;

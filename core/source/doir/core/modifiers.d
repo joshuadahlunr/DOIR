@@ -43,9 +43,12 @@ version(unittest) static import fp.testing;
 @nogc nothrow:
 
 /// The pairs of flags no entity may carry both of (`M-Flag`).
-static immutable ulong[2][2] contradictions = [
+static immutable ulong[2][5] contradictions = [
 	[doir.core.components.ast.Flags.AlwaysComptime, doir.core.components.ast.Flags.NeverComptime],
 	[doir.core.components.ast.Flags.Inline, doir.core.components.ast.Flags.NeverInline],
+	[doir.core.components.ast.Flags.RuntimeVariadic, doir.core.components.ast.Flags.AlwaysComptime],
+	[doir.core.components.ast.Flags.RuntimeVariadic, doir.core.components.ast.Flags.Inline],
+	[doir.core.components.ast.Flags.RuntimeVariadic, doir.core.components.ast.Flags.Flatten],
 ];
 
 /// How to fix contradictory flags (`M-Flag`).
@@ -54,11 +57,11 @@ enum contradictionHint = "remove one of the two modifiers; no type is both Alway
 /// How to fix a modifier of a lower level's type (`M-Freeze`).
 enum frozenHint = "make a variant of the type with std.types.distinct_copy, and modify that; a lower level's types are frozen before this level runs";
 
-/// The flags of the flag modifiers, as `apply` takes them (`M-Flag`, `WF-Term`).
+/// The flags of the flag modifiers, as `apply` takes them (`M-Flag`, `WF-Term`, `F-Pack`).
 enum ulong modifierFlags = doir.core.components.ast.Flags.AlwaysComptime | doir.core.components.ast.Flags.NeverComptime
 	| doir.core.components.ast.Flags.Union | doir.core.components.ast.Flags.Packed | doir.core.components.ast.Flags.ReadOnly
 	| doir.core.components.ast.Flags.Inline | doir.core.components.ast.Flags.NeverInline | doir.core.components.ast.Flags.Flatten
-	| doir.core.components.ast.Flags.Terminator;
+	| doir.core.components.ast.Flags.Terminator | doir.core.components.ast.Flags.RuntimeVariadic;
 
 
 // --- levels ------------------------------------------------------------------
@@ -184,6 +187,10 @@ bool apply(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityI
 	}
 	if (targetRoot != ecrs.registry.invalidEntity && targetRoot != ownRoot && ecrs.context.hasComponent!(doir.core.components.effects.FrozenRoot)(*store, targetRoot)) {
 		reportFrozen(evaluation, caseItem, target, true);
+		return false;
+	}
+	if (flag == doir.core.components.ast.Flags.RuntimeVariadic && !doir.core.types.hasTrailingPack(evaluation, target)) {
+		cast(void) doir.core.evaluation.report(evaluation, caseItem, diagnose.Kind.error, "F-Pack: `runtime_variadic` requires a function type whose final parameter is `pack`", "declare a function type ending in `rest: pack` before applying `std.functions.runtime_variadic`");
 		return false;
 	}
 	immutable existing = doir.core.types.flagsAt(evaluation, target, doir.core.positions.end);
@@ -892,4 +899,35 @@ version(unittest) {
 	cast(void) ecrs.context.setComponent!(doir.core.components.types.PointerInformation)(fixture.store, lowerPtr, doir.core.components.types.PointerInformation([entry(fixture, fixture.evaluation.levels[1], 0)], 0, doir.core.components.types.PointerKind.pointer));
 	cast(void) ecrs.context.setComponent!(doir.core.components.ast.TypeOf)(fixture.store, lowerExt, doir.core.components.ast.TypeOf([lowerPtr]));
 	assert(!applyThreadLocal(fixture.evaluation, site, lowerExt), "M-Freeze rejects modifying lower-level extern declaration");
+}
+
+@system unittest { // runtime_variadic requires trailing pack, distinguishes function types, and contradicts always_comptime/always_inline/flatten
+	static import doir.core.semantics;
+	Fixture fixture;
+	setUp(fixture,
+		"v_t : type = (n: u64, rest: pack) -> u64\n"
+		~ "v_plain : type = (n: u64, rest: pack) -> u64\n"
+		~ "bad_t : type = (n: u64) -> u64\n"
+		~ "_ : type = compiler.runtime_variadic(v_t)\n"
+		~ "s_bad : type = {}\ns_ct : type = {}\ns_in : type = {}\ns_fl : type = {}\n",
+		"type : type = {}\npack : type = {}\nu64 : type = {}\ncompiler : namespace = {\n\truntime_variadic : type\n\talways_comptime : type\n\talways_inline : type\n\talways_inline_recursively : type\n}\n");
+	scope(exit) tearDown(fixture);
+	immutable varType = entry(fixture, fixture.root, 0);
+	immutable plainType = entry(fixture, fixture.root, 1);
+	immutable badType = entry(fixture, fixture.root, 2);
+	immutable applyDecl = entry(fixture, fixture.root, 3);
+	immutable badSite = entry(fixture, fixture.root, 4);
+	immutable ctSite = entry(fixture, fixture.root, 5);
+	immutable inSite = entry(fixture, fixture.root, 6);
+	immutable flSite = entry(fixture, fixture.root, 7);
+
+	assert(doir.core.semantics.evaluate(fixture.evaluation, applyDecl, null), "runtime_variadic applies cleanly to trailing-pack function type");
+	assert(doir.core.types.isRuntimeVariadicFunctionType(fixture.evaluation, varType), "isRuntimeVariadicFunctionType returns true");
+	assert(doir.core.types.runtimeVariadicFixedCount(fixture.evaluation, varType) == 1, "runtimeVariadicFixedCount excludes trailing pack");
+	assert(!doir.core.types.equivalent(fixture.evaluation, varType, plainType), "runtime_variadic distinguishes function types structurally");
+
+	assert(!apply(fixture.evaluation, badSite, badType, doir.core.components.ast.Flags.RuntimeVariadic), "rejects non-pack function type");
+	assert(!apply(fixture.evaluation, ctSite, varType, doir.core.components.ast.Flags.AlwaysComptime), "rejects runtime_variadic + always_comptime");
+	assert(!apply(fixture.evaluation, inSite, varType, doir.core.components.ast.Flags.Inline), "rejects runtime_variadic + always_inline");
+	assert(!apply(fixture.evaluation, flSite, varType, doir.core.components.ast.Flags.Flatten), "rejects runtime_variadic + always_inline_recursively");
 }

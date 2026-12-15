@@ -30,6 +30,14 @@ export machine : namespace = {
 	f32 : type = compiler.float_base_type(%32, %32)
 	f64 : type = compiler.float_base_type(%64, %64)
 
+	// Target `va_list` storage placeholder (`F-Pack`, `T-Optional`); `format.c.doir` emits ISO C11 `va_list`.
+	va_list : type = {
+		_va_gp : u32
+		_va_fp : u32
+		_va_ovf : compiler.byte_pointer
+		_va_reg : compiler.byte_pointer
+	}
+
 	// Target byte order (`0` little-endian) for comptime memory and static initializers (`T-Sig`, `H-Target`).
 	byte_order : compiler.pointer_sized = 0
 
@@ -315,6 +323,22 @@ export std : namespace = {
 			_ : compiler.pointer_sized = compiler.position(object.code)
 		}
 		fetch_xor : (Tptr: deduced type, Tvalue: deduced type, pointer: Tptr, value: Tvalue, order: compiler.atomic_ordering) -> Tvalue = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+	}
+
+	// C11 `<stdarg.h>` runtime variadic traversal primitives (`F-Pack`, `T-Optional`).
+	variadic : namespace = {
+		start : (Tptr: deduced type, ap: Tptr) -> void = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		arg : (Tptr: deduced type, ap: Tptr, T: type) -> T = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		copy : (Tdst: deduced type, Tsrc: deduced type, destination: Tdst, source: Tsrc) -> void = {
+			_ : compiler.pointer_sized = compiler.position(object.code)
+		}
+		end : (Tptr: deduced type, ap: Tptr) -> void = {
 			_ : compiler.pointer_sized = compiler.position(object.code)
 		}
 	}

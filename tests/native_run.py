@@ -682,6 +682,89 @@ def check_static_relocs_lib_and_negatives():
 	return []
 
 
+def check_variadic_lib_and_negatives():
+	"""Verifies mixed-C `runtime_variadic` `.o`/`.so` interop with `variadic_host.c`, `std.variadic.available() == 0` on x86-32, and `T-Optional`/`F-Pack` diagnostics."""
+	lib_src = (NATIVE_DIR / "variadic_lib.doir").resolve()
+	with tempfile.TemporaryDirectory() as directory:
+		out_dir = pathlib.Path(directory)
+		script = NATIVE_DIR / f".build_variadic_lib_{os.getpid()}.doir"
+		try:
+			script.write_text(
+				"// backends: backends.linux_elf.doir\n"
+				f'src : compiler.byte_pointer = "{lib_src.as_posix()}"\n'
+				'out_o : compiler.byte_pointer = "variadic_lib.o"\n'
+				'out_so : compiler.byte_pointer = "libvariadic_lib.so"\n'
+				"_ : compiler.pointer_sized = compiler.build.object_file(src, targets.linux, out_o)\n"
+				"_ : compiler.pointer_sized = compiler.build.native_library(src, targets.linux, out_so)\n",
+				encoding="utf-8",
+			)
+			built = build_program(script, directory)
+		finally:
+			if script.exists():
+				script.unlink()
+		if built.returncode != 0:
+			return [f"variadic_lib: .o/.so build failed (exit {built.returncode}): {built.stderr.strip()}"]
+		obj_path = out_dir / "variadic_lib.o"
+		so_path = out_dir / "libvariadic_lib.so"
+		if not obj_path.exists() or not so_path.exists():
+			return ["variadic_lib: missing `.o` or `.so` artifact"]
+		cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+		if can_execute_linux_x64() and cc is not None:
+			host_c = NATIVE_DIR / "variadic_host.c"
+			bin_o = out_dir / "variadic_o"
+			comp_o = subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", str(host_c), str(obj_path), "-o", str(bin_o)], capture_output=True, text=True, timeout=30)
+			if comp_o.returncode != 0:
+				return [f"variadic_lib .o link failed:\n{comp_o.stderr.strip()}"]
+			run_o = subprocess.run([str(bin_o)], capture_output=True, text=True, timeout=30)
+			if run_o.returncode != 0 or run_o.stdout != "variadic_host ok\n":
+				return [f"variadic_lib .o run failed (exit {run_o.returncode}, stdout={run_o.stdout!r}): {run_o.stderr.strip()}"]
+			bin_so = out_dir / "variadic_so"
+			comp_so = subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--export-dynamic", str(host_c), str(so_path), f"-Wl,-rpath,{directory}", "-o", str(bin_so)], capture_output=True, text=True, timeout=30)
+			if comp_so.returncode != 0:
+				return [f"variadic_lib .so link failed:\n{comp_so.stderr.strip()}"]
+			run_so = subprocess.run([str(bin_so)], capture_output=True, text=True, timeout=30)
+			if run_so.returncode != 0 or run_so.stdout != "variadic_host ok\n":
+				return [f"variadic_lib .so run failed (exit {run_so.returncode}, stdout={run_so.stdout!r}): {run_so.stderr.strip()}"]
+		# Positive T-Optional probe: x86-32 backend without `machine.va_list` reports `std.variadic.available() == 0` and builds cleanly.
+		opt_probe = NATIVE_DIR / f".pos_variadic_avail32_{os.getpid()}.doir"
+		try:
+			opt_probe.write_text(
+				"// backends: backends.linux_elf32.doir\n"
+				"avail : std.numbers.u1 = std.variadic.available()\n"
+				"absent : std.numbers.u1 = std.logical_not(avail)\n"
+				'msg : std.c_string = "x86-32 must report variadic unavailable"\n'
+				"_ : void = std.diagnostics.assert(absent, msg)\n"
+				"z : std.numbers.u8 = 0\n"
+				"z_rt : std.numbers.u8 = std.comptime_to_runtime(z)\n"
+				"_ : void = std.os.process.exit(z_rt)\n",
+				encoding="utf-8",
+			)
+			opt_ran = build_program(opt_probe, directory)
+		finally:
+			if opt_probe.exists():
+				opt_probe.unlink()
+		if opt_ran.returncode != 0:
+			return [f"variadic T-Optional probe on linux32 failed (exit {opt_ran.returncode}):\n{opt_ran.stderr.strip()}"]
+		# Negative diagnostics: missing `machine.va_list`, `va_start` outside `runtime_variadic`, non-pack `runtime_variadic`.
+		negatives = (
+			("missing_va_list", "// backends: backends.linux_elf32.doir\nva_ptr : type = std.types.pointer(std.numbers.u8)\nf_t : type = (n: std.numbers.i32, rest: pack) -> std.numbers.i32\n_ : type = std.functions.runtime_variadic(f_t)\nf : f_t = {\n\tp : va_ptr = std.stack.allocate(std.numbers.u8)\n\t_ : void = std.variadic.start(p)\n\t_ : _ = std.return(n)\n}\nc0 : std.numbers.i32 = 0\nr0 : std.numbers.i32 = std.comptime_to_runtime(c0)\n_ : std.numbers.i32 = f(r0)\nz : std.numbers.u8 = 0\nz_rt : std.numbers.u8 = std.comptime_to_runtime(z)\n_ : void = std.os.process.exit(z_rt)\n", "T-Optional:"),
+			("start_outside", "// backends: backends.linux_elf.doir\nva_ptr : type = std.types.pointer(std.variadic.list)\nf_t : type = (n: std.numbers.i32) -> std.numbers.i32\n_ : type = std.types.never_comptime(f_t)\nf : f_t = {\n\tap : va_ptr = std.stack.allocate(std.variadic.list)\n\t_ : void = std.variadic.start(ap)\n\t_ : _ = std.return(n)\n}\nc0 : std.numbers.i32 = 0\nr0 : std.numbers.i32 = std.comptime_to_runtime(c0)\n_ : std.numbers.i32 = f(r0)\nz : std.numbers.u8 = 0\nz_rt : std.numbers.u8 = std.comptime_to_runtime(z)\n_ : void = std.os.process.exit(z_rt)\n", "F-Pack:"),
+			("non_pack_mod", "// backends: backends.linux_elf.doir\nf_t : type = (n: std.numbers.i32) -> std.numbers.i32\n_ : type = std.functions.runtime_variadic(f_t)\n", "F-Pack:"),
+		)
+		for tag, src_text, rule in negatives:
+			neg_path = NATIVE_DIR / f".neg_variadic_{tag}_{os.getpid()}.doir"
+			try:
+				neg_path.write_text(src_text, encoding="utf-8")
+				ran = build_program(neg_path, directory)
+			finally:
+				if neg_path.exists():
+					neg_path.unlink()
+			out_text = ran.stdout + ran.stderr
+			if ran.returncode == 0 or rule not in out_text:
+				return [f"variadic negative `{tag}` expected `{rule}` failure, got rc={ran.returncode}:\n{out_text.strip()}"]
+	return []
+
+
 def check_debug_print():
 	"""Verifies `doir --debug-print` prints ECRS-annotated source IR and lowered flat-ANF IR without writing artifacts."""
 	with tempfile.TemporaryDirectory() as directory:
@@ -722,6 +805,8 @@ def main():
 		("extern_globals_lib.doir", check_extern_globals),
 		("static_relocs PIE/static", check_static_relocs_pie_and_static),
 		("static_relocs .o/.so/negatives", check_static_relocs_lib_and_negatives),
+		("variadic.doir", lambda: check_linux_elf("variadic.doir", "variadic ok\n", 0, ("vsnprintf", "strcmp", "write", "exit"))),
+		("variadic .o/.so/negatives", check_variadic_lib_and_negatives),
 		("fp_tail.doir", lambda: check_linux_elf("fp_tail.doir", "fp_tail ok\n", 0, ("write", "exit"))),
 		("sysv_abi.doir", check_sysv_abi),
 		("multipath_lib.doir", lambda: check_linux_elf("multipath_lib.doir", "multipath ok\n", 0, ("write", "exit", "dlopen", "dlsym"))),

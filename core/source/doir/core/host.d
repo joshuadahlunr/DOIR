@@ -260,10 +260,14 @@ private bool isGenericFunctionType(ref doir.core.evaluation.Evaluation evaluatio
 	immutable typeBuiltin = doir.core.resolution.builtinNamed(evaluation, "type");
 	immutable deducedBuiltin = doir.core.resolution.builtinNamed(evaluation, "deduced_type");
 	immutable packBuiltin = doir.core.resolution.builtinNamed(evaluation, "pack");
-	foreach (parameter; fp.dynarray.slice(inputs.related)) {
+	immutable runtimeVariadic = doir.core.types.isRuntimeVariadicFunctionType(evaluation, functionType);
+	const parameters = fp.dynarray.slice(inputs.related);
+	foreach (index, parameter; parameters) {
 		const paramType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
 		if (paramType is null) continue;
 		immutable resolved = doir.core.types.through(*store, paramType.type);
+		if (resolved == packBuiltin && runtimeVariadic && index + 1 == parameters.length)
+			continue;
 		if (resolved == typeBuiltin || resolved == deducedBuiltin || resolved == packBuiltin)
 			return true;
 	}
@@ -1650,6 +1654,7 @@ static immutable Entry[] entries = [
 	Entry("numbers.integer_available", &doir.core.host_reflection.integerAvailableHook),
 	Entry("numbers.float_available", &doir.core.host_reflection.floatAvailableHook),
 	Entry("numbers.bfloat_available", &doir.core.host_reflection.bfloatAvailableHook),
+	Entry("variadic.available", &doir.core.host_reflection.variadicAvailableHook),
 	Entry("numbers.widen", &convertHook!(Conversion.widen)), Entry("numbers.truncate", &convertHook!(Conversion.truncate)), Entry("numbers.float_convert", &convertHook!(Conversion.floatConvert)),
 	Entry("would_overflow.add", &primitiveHook!(doir.core.primitives.Operation.add, Family.overflow)),
 	Entry("would_overflow.subtract", &primitiveHook!(doir.core.primitives.Operation.subtract, Family.overflow)),
@@ -1943,7 +1948,7 @@ Hook findCompilerBuiltin(const(char)[] path) {
 
 	// Verify every slimmed HostServices entry is registered in `table` at `hostRevision`, and Level-0 `attributes.*`/`builder.*` hooks in `compilerEntries`.
 	static immutable string[] required = [
-		"is_comptime_evaluation", "numbers.integer_available", "numbers.float_available", "numbers.bfloat_available",
+		"is_comptime_evaluation", "numbers.integer_available", "numbers.float_available", "numbers.bfloat_available", "variadic.available",
 		"square_root", "is_infinite", "is_not_a_number", "would_overflow.truncate", "reinterpret_bits", "copy",
 		"meta.call_being_inlined", "meta.types.converts_implicitly",
 		"meta.source_location.start_line", "meta.source_location.start_column",

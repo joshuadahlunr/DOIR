@@ -39,6 +39,7 @@ export machine : namespace = {
 	// Mizu has 256 (`mizu.opcode.Registers`): `x0`, twenty temporaries, the return address, then the argument registers; these are the class bounds.
 	x0 : compiler.assembler.register = 0
 	t0 : compiler.assembler.register = 1
+	t13 : compiler.assembler.register = 14
 	t14 : compiler.assembler.register = 15
 	t15 : compiler.assembler.register = 16
 	t16 : compiler.assembler.register = 17
