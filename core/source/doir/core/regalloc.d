@@ -1126,7 +1126,42 @@ void free(ref AllocationResult result) {
 	result = AllocationResult.init;
 }
 
-/// Allocates virtual registers (`REG-Virt`), merges `REG-Share` equivalence classes, computes loop-extended live intervals, and writes per-target `VirtualReg` and `PhysicalReg` components onto `lowered`'s entities in `evaluation.store`.
+/// Builds the Level-0 `FrameLayout` ECRS component (`AT-Core` ID 22) summarizing `allocation`'s stack frame size, alignment, and callee-saved register list (`REG-Phys`).
+///
+/// Params:
+///   allocation = Finished register and stack allocation summary.
+///
+/// Returns: Populated `FrameLayout` ready to stamp onto a lowered function root.
+///
+/// Examples:
+/// ---
+/// AllocationResult result;
+/// result.stackFrameBytes = 32;
+/// result.stackFrameAlignment = 16;
+/// result.usedCalleeSavedMask[0] = (1UL << 3) | (1UL << 12);
+/// immutable layout = frameLayoutOf(result);
+/// assert(layout.frameSize == 32);
+/// assert(layout.calleeSavedCount == 2);
+/// assert(layout.calleeSaved[0] == 3);
+/// assert(layout.calleeSaved[1] == 12);
+/// ---
+doir.core.components.lowering.FrameLayout frameLayoutOf(ref const AllocationResult allocation) {
+	doir.core.components.lowering.FrameLayout layout;
+	layout.frameSize = allocation.stackFrameBytes;
+	layout.frameAlignment = allocation.stackFrameAlignment == 0 ? 16 : allocation.stackFrameAlignment;
+	layout.calleeSavedMask = allocation.usedCalleeSavedMask[0];
+	uint count = 0;
+	foreach (uint reg; 0 .. maxPhysicalRegs) {
+		if ((allocation.usedCalleeSavedMask[reg / 64] & (1UL << (reg % 64))) == 0) continue;
+		if (count < doir.core.components.lowering.maxCalleeSavedRegisters)
+			layout.calleeSaved[count] = reg;
+		++count;
+	}
+	layout.calleeSavedCount = count;
+	return layout;
+}
+
+/// Allocates virtual registers (`REG-Virt`), merges `REG-Share` equivalence classes, computes loop-extended live intervals, and writes per-target `VirtualReg`, `PhysicalReg`, `FrameLayout`, and `StackOffset` components onto `lowered`'s entities in `evaluation.store`.
 /// Returns `false` on semantic error (reported in `evaluation.diagnostics`) or allocation refusal (sets `evaluation.refused`).
 ///
 /// Params:
@@ -2187,6 +2222,14 @@ private bool writeComponents(ref Allocator state, ComponentWrite writeMode) {
 		if (writeMode == ComponentWrite.writeStore) {
 			if (!doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.VirtualReg)(*store, entry.entity, target, doir.core.components.lowering.VirtualReg(iv.canonicalId))
 				|| !doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, entry.entity, target, iv.assigned))
+				return refuse(state);
+		}
+	}
+	if (writeMode == ComponentWrite.writeStore) {
+		if (!doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.FrameLayout)(*store, state.lowered.root, target, frameLayoutOf(*state.result)))
+			return refuse(state);
+		foreach (ref slot; fp.dynarray.slice(state.result.stackAllocations)) {
+			if (!doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.StackOffset)(*store, slot.statement, target, doir.core.components.lowering.StackOffset(cast(long) slot.offset)))
 				return refuse(state);
 		}
 	}

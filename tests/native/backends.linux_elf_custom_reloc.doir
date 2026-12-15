@@ -1,0 +1,110 @@
+// Linux x86-64 ELF64 backend with a custom target-defined relocation (`kind = 64`) patched by pure-DOIR `compiler_impl.apply_relocation` (`O-Fixup`).
+x64_linux_custom_reloc : namespace = {
+	arch_path : compiler.byte_pointer = "../../architectures/architecture.x86.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "../../abis/abi.x86_64.sysv.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "../../os/os.linux.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	output_path : compiler.byte_pointer = "program"
+	elf_machine : compiler.pointer_sized = 62
+	elf_osabi : compiler.pointer_sized = 0
+	elf_interpreter : compiler.byte_pointer = "/lib64/ld-linux-x86-64.so.2"
+	elf_reloc_glob_dat : compiler.pointer_sized = 6
+	format_path : compiler.byte_pointer = "../../formats/format.elf.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+
+	// Target extension emitting a direct x86-64 `call rel32` using custom relocation kind `64` and sentinel bytes `AA BB CC DD`.
+	export custom_reloc : namespace = {
+		call_u64_t : type = (target_fn: compiler.entity, arg: machine.u64) -> machine.u64
+		_ : type = compiler.never_comptime(call_u64_t)
+		call_u64 : call_u64_t = {
+			zero : compiler.pointer_sized = 0
+			op_b8 : compiler.pointer_sized = 0xB8
+			op_e8 : compiler.pointer_sized = 0xE8
+			b_aa : compiler.pointer_sized = 0xAA
+			b_bb : compiler.pointer_sized = 0xBB
+			b_cc : compiler.pointer_sized = 0xCC
+			b_dd : compiler.pointer_sized = 0xDD
+			neg4 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFFC
+			arg_reg : compiler.assembler.register = compiler.assembler.register_for(machine.u64, arg)
+			out_reg : compiler.assembler.register = compiler.assembler.return_register(machine.u64)
+			_ : compiler.pointer_sized = x64.mov_rr(machine.rdi, arg_reg)
+			_ : compiler.pointer_sized = x64.emit_byte(op_b8)
+			_ : compiler.pointer_sized = x64.emit_u32(zero)
+			_ : compiler.pointer_sized = x64.emit_byte(op_e8)
+			pos : compiler.pointer_sized = compiler.position(object.code)
+			_ : compiler.pointer_sized = x64.emit_byte(b_aa)
+			_ : compiler.pointer_sized = x64.emit_byte(b_bb)
+			_ : compiler.pointer_sized = x64.emit_byte(b_cc)
+			_ : compiler.pointer_sized = x64.emit_byte(b_dd)
+			_ : compiler.pointer_sized = compiler.relocate(object.code, pos, target_fn, compiler.relocations.first_target, neg4)
+			_ : compiler.pointer_sized = x64.mov_rr(out_reg, machine.rax)
+			_ : machine.u64 = compiler.indicate_return(machine.u64)
+		}
+	}
+
+	// Optional ISA relocation patcher merged into `compiler_impl` (`R-Merge`, `O-Fixup`).
+	export compiler_impl : namespace = {
+		apply_relocation_t : type = (section: compiler.section, offset: compiler.pointer_sized, kind: compiler.pointer_sized, target_addr: compiler.u64, place_addr: compiler.u64, addend: compiler.i64) -> compiler.bit
+		_ : type = compiler.always_comptime(apply_relocation_t)
+		apply_relocation : apply_relocation_t = {
+			one_p : compiler.pointer_sized = 1
+			two_p : compiler.pointer_sized = 2
+			three_p : compiler.pointer_sized = 3
+			exp_aa : compiler.byte = 0xAA
+			exp_bb : compiler.byte = 0xBB
+			bit_zero : compiler.bit = 0
+			bit_one : compiler.bit = 1
+			is_custom : machine.u1 = std.integer.is_equal(kind, compiler.relocations.first_target)
+			patch_blk : block = {
+				off1 : compiler.pointer_sized = std.integer.add(offset, one_p)
+				off2 : compiler.pointer_sized = std.integer.add(offset, two_p)
+				off3 : compiler.pointer_sized = std.integer.add(offset, three_p)
+				cur0 : compiler.byte = compiler.sections.byte_at(section, offset)
+				cur1 : compiler.byte = compiler.sections.byte_at(section, off1)
+				ok0 : machine.u1 = std.integer.is_equal(cur0, exp_aa)
+				ok1 : machine.u1 = std.integer.is_equal(cur1, exp_bb)
+				sentinel_ok : machine.u1 = std.logical_and(ok0, ok1)
+				write_blk : block = {
+					s8 : compiler.u64 = 8
+					s16 : compiler.u64 = 16
+					s24 : compiler.u64 = 24
+					addend_u : compiler.u64 = std.reinterpret_bits(addend)
+					dest : compiler.u64 = std.integer.add(target_addr, addend_u)
+					disp : compiler.u64 = std.integer.subtract(dest, place_addr)
+					b0 : compiler.byte = std.numbers.truncate(disp)
+					w1 : compiler.u64 = std.shift_right(disp, s8)
+					b1 : compiler.byte = std.numbers.truncate(w1)
+					w2 : compiler.u64 = std.shift_right(disp, s16)
+					b2 : compiler.byte = std.numbers.truncate(w2)
+					w3 : compiler.u64 = std.shift_right(disp, s24)
+					b3 : compiler.byte = std.numbers.truncate(w3)
+					_ : compiler.byte = compiler.patch(section, offset, b0)
+					_ : compiler.byte = compiler.patch(section, off1, b1)
+					_ : compiler.byte = compiler.patch(section, off2, b2)
+					_ : compiler.byte = compiler.patch(section, off3, b3)
+					_ : _ = std.block_result(bit_one)
+				}
+				bad_blk : block = {
+					_ : _ = std.block_result(bit_zero)
+				}
+				written : compiler.bit = std.if(sentinel_ok, write_blk, bad_blk)
+				_ : _ = std.block_result(written)
+			}
+			skip_blk : block = {
+				_ : _ = std.block_result(bit_zero)
+			}
+			resolved : compiler.bit = std.if(is_custom, patch_blk, skip_blk)
+			_ : _ = std.return(resolved)
+		}
+	}
+}
+
+export targets : namespace = {
+	export linux_custom : compiler.level = compiler.levels.make(x64_linux_custom_reloc)
+	_ : compiler.level = compiler.levels.lower_to(linux_custom, compiler.levels.builtin, x64_linux_custom_reloc.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, linux_custom, x64_linux_custom_reloc.machine.std_schedule)
+	export host : alias = linux_custom
+	_ : compiler.level = compiler.levels.set_host(linux_custom)
+}

@@ -466,7 +466,8 @@ bool registerBuiltinChecks(ref PassRegistry registry) {
 bool registerBoundPasses(ref PassRegistry registry, ref const doir.tower.Tower tower, ref const doir.core.strings.Strings strings) {
 	foreach (ref item; fp.dynarray.slice(tower.bound)) {
 		const text = doir.core.strings.text(strings, item.name);
-		if (find(registry, text) !is null) continue;
+		const existing = find(registry, text);
+		if (existing !is null && (existing.kind != PassKind.compilerPass || text != "assign_registers")) continue;
 		auto owned = fp.string.clone(text);
 		if (owned.isNull && text.length > 0) return false;
 		auto entry = PassEntry([item.subject, item.site], owned.isNull ? fp.string.String.init : owned.get, PassKind.boundFunction, item.level, null, null, item.imported);
@@ -860,12 +861,15 @@ private PassOutcome executeUntilStable(ref const PassRegistry registry, ref Pass
 private PassOutcome executeWalk(ref const PassRegistry registry, ref PassContext context, ref const ScheduleAst ast, size_t childIdx, bool breadthFirst, ref bool changed) {
 	const childNode = &ast.nodes[childIdx];
 	if (childNode.kind == NodeKind.pass) {
-		const entry = find(registry, childNode.name);
+		const entry = findPassForEdge(registry, childNode.name, context);
 		if (entry !is null && entry.kind == PassKind.compilerPass)
 			return executePass(registry, context, childNode.name, WalkMode.whole, ecrs.registry.invalidEntity, changed);
 	}
 	if (context.loweredRoots.length > 0) {
+		immutable savedActive = context.activeRoot;
+		scope(exit) context.activeRoot = savedActive;
 		foreach (loweredRoot; context.loweredRoots) {
+			context.activeRoot = loweredRoot;
 			immutable outcome = breadthFirst
 				? walkBreadthFirst(registry, context, ast, childIdx, loweredRoot, changed)
 				: walkDepthFirst(registry, context, ast, childIdx, loweredRoot, 0, changed);
@@ -941,8 +945,24 @@ private bool isNestedLevelRoot(ref const PassContext context, ecrs.registry.Enti
 	return doir.tower.levelOfRoot(*context.tower, entity) != fp.pointer.notFound;
 }
 
+private const(PassEntry)* findPassForEdge(ref const PassRegistry registry, const(char)[] name, ref const PassContext context) {
+	const(PassEntry)* compilerFallback = null;
+	const(PassEntry)* invisibleBound = null;
+	foreach (ref entry; fp.dynarray.slice(registry.entries)) {
+		if (fp.string.slice(entry.name) != name) continue;
+		if (entry.kind == PassKind.boundFunction) {
+			if (context.tower is null || visibleForEdge(*context.tower, entry, context.fromLevel, context.toLevel))
+				return &entry;
+			if (invisibleBound is null) invisibleBound = &entry;
+		} else if (compilerFallback is null) {
+			compilerFallback = &entry;
+		}
+	}
+	return compilerFallback !is null ? compilerFallback : invisibleBound;
+}
+
 private PassOutcome executePass(ref const PassRegistry registry, ref PassContext context, const(char)[] name, WalkMode mode, ecrs.registry.EntityId targetEntity, ref bool changed) {
-	const entry = find(registry, name);
+	const entry = findPassForEdge(registry, name, context);
 	if (entry is null) {
 		auto message = fp.string.joined("L-Lower: unknown pass `", name, "` in lowering schedule");
 		if (message.isNull) {
@@ -965,13 +985,20 @@ private PassOutcome executePass(ref const PassRegistry registry, ref PassContext
 				return PassOutcome.failed;
 			}
 			if (!context.hasRuntimeCode) return PassOutcome.done;
-			immutable entity = mode == WalkMode.singleEntity ? targetEntity
-				: (context.activeRoot != ecrs.registry.invalidEntity ? context.activeRoot : context.program);
-			return runBoundPassEntity(context, *entry, entity, changed);
+			if (mode == WalkMode.whole && context.loweredRoots.length > 0) {
+				foreach (loweredRoot; context.loweredRoots) {
+					immutable outcome = runBoundPassEntity(context, *entry, loweredRoot, changed, loweredRoot);
+					if (outcome != PassOutcome.done) return outcome;
+				}
+				return PassOutcome.done;
+			}
+			immutable activeScope = context.activeRoot != ecrs.registry.invalidEntity ? context.activeRoot : context.program;
+			immutable entity = mode == WalkMode.singleEntity ? targetEntity : activeScope;
+			return runBoundPassEntity(context, *entry, entity, changed, activeScope);
 	}
 }
 
-private PassOutcome runBoundPassEntity(ref PassContext context, ref const PassEntry entry, ecrs.registry.EntityId entity, ref bool changed) {
+private PassOutcome runBoundPassEntity(ref PassContext context, ref const PassEntry entry, ecrs.registry.EntityId entity, ref bool changed, ecrs.registry.EntityId rewriteScope) {
 	auto evaluation = context.evaluation;
 	if (context.comptime is null) {
 		doir.core.evaluation.pending(*evaluation, context.edgeSite, "bound pass execution requires a comptime host");
@@ -982,8 +1009,13 @@ private PassOutcome runBoundPassEntity(ref PassContext context, ref const PassEn
 	immutable beforeMutations = evaluation.storeMutations;
 	immutable beforeErrors = countErrors(*evaluation);
 	immutable savedRewrite = evaluation.rewriteRoot;
-	evaluation.rewriteRoot = context.activeRoot != ecrs.registry.invalidEntity ? context.activeRoot : context.program;
-	scope(exit) evaluation.rewriteRoot = savedRewrite;
+	immutable savedTarget = evaluation.activeTarget;
+	evaluation.rewriteRoot = rewriteScope != ecrs.registry.invalidEntity ? rewriteScope : context.program;
+	evaluation.activeTarget = cast(uint) context.targetIndex;
+	scope(exit) {
+		evaluation.rewriteRoot = savedRewrite;
+		evaluation.activeTarget = savedTarget;
+	}
 
 	doir.core.components.semantics.Comptime[1] passed = [doir.core.components.semantics.Comptime([entity], 0, doir.core.components.semantics.ComptimeKind.entity)];
 	doir.core.components.semantics.Comptime result;

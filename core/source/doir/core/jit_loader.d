@@ -29,6 +29,19 @@ enum size_t maxImageBytes = 256 * 1024 * 1024;
 /// Optional host symbol resolver invoked before `fp.io.library` when binding `PlacedSymbol.isImported` entries.
 alias HostSymbolResolver = void* function(void* context, const(char)[] libraryPath, const(char)[] symbolName) @nogc nothrow;
 
+/// Optional callback invoked during `loadImage` to patch target-defined relocations (`kind >= 64`) directly into mapped writable JIT section bytes via `compiler_impl.apply_relocation` (`O-Fixup`).
+alias TargetRelocationHook = bool function(
+	void* context,
+	size_t sectionHandle,
+	ulong offset,
+	ulong kind,
+	ulong targetAddress,
+	ulong placeAddress,
+	long addend,
+	ubyte* sectionData,
+	size_t sectionSize,
+) @nogc nothrow;
+
 /// One defined symbol mapped inside a `LoadedImage`.
 struct LoadedSymbol {
 	mixin ecrs.relation.Relates!"entity";
@@ -150,6 +163,8 @@ void* findSymbolByEntity(ref const LoadedImage image, ecrs.registry.EntityId ent
 ///   image = Receives the loaded executable image (previous contents are freed).
 ///   resolver = Optional host symbol resolver called before `fp.io.library`.
 ///   resolverContext = Opaque context pointer passed to `resolver`.
+///   targetRelocHook = Optional callback invoking `compiler_impl.apply_relocation` for unresolved target-defined relocations (`kind >= 64`).
+///   targetRelocContext = Opaque context pointer passed to `targetRelocHook`.
 ///
 /// Returns: True if `image` is ready to execute, false on failure.
 /// Examples:
@@ -160,7 +175,7 @@ void* findSymbolByEntity(ref const LoadedImage image, ecrs.registry.EntityId ent
 /// scope(exit) free(image);
 /// assert(!loadImage(empty, image));
 /// ---
-bool loadImage(ref const doir.core.emission.PlacedObject placed, ref LoadedImage image, HostSymbolResolver resolver = null, void* resolverContext = null) @trusted {
+bool loadImage(ref const doir.core.emission.PlacedObject placed, ref LoadedImage image, HostSymbolResolver resolver = null, void* resolverContext = null, TargetRelocationHook targetRelocHook = null, void* targetRelocContext = null) @trusted {
 	free(image);
 	static if (!fp.pointer.executableMemorySupported) {
 		return false;
@@ -175,7 +190,7 @@ bool loadImage(ref const doir.core.emission.PlacedObject placed, ref LoadedImage
 		scope(exit) fp.dynarray.free(imports);
 		if (!copySections(placed, layout, image)
 			|| !bindImports(placed, layout, image, resolver, resolverContext, imports)
-			|| !patchRelocations(placed, layout, image, fp.dynarray.slice(imports))
+			|| !patchRelocations(placed, layout, image, fp.dynarray.slice(imports), targetRelocHook, targetRelocContext)
 			|| !recordDefinedSymbols(placed, layout, image)
 			|| !sealPages(placed, layout, image)) {
 			free(image);
@@ -349,19 +364,29 @@ private bool emitImportStub(ubyte* destination, size_t stubOffset, size_t gotOff
 	}
 }
 
-private bool patchRelocations(ref const doir.core.emission.PlacedObject placed, ref const ImageLayout layout, ref LoadedImage image, const(ImportBinding)[] imports) @trusted {
+private bool patchRelocations(ref const doir.core.emission.PlacedObject placed, ref const ImageLayout layout, ref LoadedImage image, const(ImportBinding)[] imports, TargetRelocationHook targetRelocHook, void* targetRelocContext) @trusted {
 	auto base = cast(ubyte*) image.base;
 	foreach (ref relocation; fp.dynarray.slice(placed.relocations)) {
 		const section = findPlacedSection(placed, relocation.section);
 		if (section is null) return false;
-		immutable patchOffset = cast(size_t) (section.address - layout.baseAddress + relocation.offset);
-		immutable width = relocation.kind == doir.core.emission.RelocationKind.absolute64 ? 8 : 4;
-		if (patchOffset + width > image.mappedBytes) return false;
+		immutable sectionOffset = cast(size_t) (section.address - layout.baseAddress);
+		immutable sectionSize = cast(size_t) placedSectionSize(*section);
+		immutable patchOffset = sectionOffset + cast(size_t) relocation.offset;
 		immutable patchAddress = cast(ulong) cast(size_t) (base + patchOffset);
 
+		immutable inCodeSection = (section.flags & doir.core.emission.SectionFlags.executable) != 0;
 		ulong targetAddress = 0;
-		if (!resolveRelocationTarget(placed, layout, image, imports, relocation, targetAddress))
+		if (!resolveRelocationTarget(placed, layout, image, imports, relocation, inCodeSection, targetAddress))
 			return false;
+		if (cast(ulong) relocation.kind >= doir.core.emission.firstTargetRelocationKind) {
+			if (targetRelocHook is null || relocation.offset > sectionSize || sectionOffset + sectionSize > image.mappedBytes)
+				return false;
+			if (!targetRelocHook(targetRelocContext, relocation.section, relocation.offset, cast(ulong) relocation.kind, targetAddress, patchAddress, relocation.addend, base + sectionOffset, sectionSize))
+				return false;
+			continue;
+		}
+		immutable width = relocation.kind == doir.core.emission.RelocationKind.absolute64 ? 8 : 4;
+		if (patchOffset + width > image.mappedBytes) return false;
 		final switch (relocation.kind) {
 			case doir.core.emission.RelocationKind.absolute64:
 				writeLittleEndian64(base + patchOffset, cast(ulong) (cast(long) targetAddress + relocation.addend));
@@ -383,12 +408,16 @@ private bool patchRelocations(ref const doir.core.emission.PlacedObject placed, 
 	return true;
 }
 
-private bool resolveRelocationTarget(ref const doir.core.emission.PlacedObject placed, ref const ImageLayout layout, ref const LoadedImage image, const(ImportBinding)[] imports, ref const doir.core.emission.Relocation relocation, ref ulong targetAddress) @trusted {
+private bool resolveRelocationTarget(ref const doir.core.emission.PlacedObject placed, ref const ImageLayout layout, ref const LoadedImage image, const(ImportBinding)[] imports, ref const doir.core.emission.Relocation relocation, bool inCodeSection, ref ulong targetAddress) @trusted {
 	foreach (ref item; imports) {
 		if (item.entity != relocation.target) continue;
-		const pointer = relocation.kind == doir.core.emission.RelocationKind.gotPcRelative32
-			? item.gotAddress
-			: (relocation.kind == doir.core.emission.RelocationKind.pcRelative32 ? item.stubAddress : item.resolvedAddress);
+		immutable useStub = relocation.kind == doir.core.emission.RelocationKind.pcRelative32
+			|| (cast(ulong) relocation.kind >= doir.core.emission.firstTargetRelocationKind && inCodeSection);
+		const(void)* pointer = item.resolvedAddress;
+		if (relocation.kind == doir.core.emission.RelocationKind.gotPcRelative32)
+			pointer = item.gotAddress;
+		else if (useStub)
+			pointer = item.stubAddress;
 		targetAddress = cast(ulong) cast(size_t) pointer;
 		return true;
 	}
@@ -575,6 +604,22 @@ version(unittest) {
 			alias EntryFn = extern(C) ulong function() @nogc nothrow;
 			auto entryFn = cast(EntryFn) image.entryAddress;
 			assert(entryFn() == 42, "10 (rodata) + 29 (data) + 3 (imported host callback) == 42");
+
+			// Wave B: target-defined relocation kind >= 64 resolved via targetRelocHook directly into writable JIT memory before W^X sealing.
+			placed.relocations[0].kind = cast(doir.core.emission.RelocationKind) 64;
+			static bool customJitReloc(void*, size_t, ulong offset, ulong kind, ulong targetAddress, ulong placeAddress, long addend, ubyte* sectionData, size_t sectionSize) @trusted {
+				if (kind != 64 || offset + 4 > sectionSize) return false;
+				immutable long delta = cast(long) targetAddress - cast(long) placeAddress + addend;
+				if (delta < int.min || delta > int.max) return false;
+				writeLittleEndian32(sectionData + cast(size_t) offset, cast(uint) cast(int) delta);
+				return true;
+			}
+			LoadedImage customImage;
+			scope(exit) free(customImage);
+			assert(!loadImage(placed, customImage, &testHostResolver), "unresolved kind 64 fails without targetRelocHook");
+			assert(loadImage(placed, customImage, &testHostResolver, null, &customJitReloc, null), "kind 64 loads via targetRelocHook");
+			auto customEntry = cast(EntryFn) customImage.entryAddress;
+			assert(customEntry() == 42, "JIT code patched by kind 64 hook executes cleanly under W^X");
 		}
 	}
 }

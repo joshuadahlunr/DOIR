@@ -67,6 +67,35 @@ enum RelocationKind : ulong {
 	gotPcRelative32 = 5, /// 32-bit PC-relative GOT slot for external symbols (`R_X86_64_REX_GOTPCRELX`).
 }
 
+/// First relocation kind value available for target-defined ISA relocations (`O-Fixup`); kinds `6..63` are reserved.
+enum ulong firstTargetRelocationKind = 64;
+
+/// Resolution outcome returned by a target's `compiler_impl.apply_relocation` hook during `placeSections` (`O-Fixup`).
+enum TargetRelocationOutcome : ubyte {
+	unresolved, /// Leave the relocation in `PlacedObject.relocations` for `write_object` or `jit_load_memory`.
+	resolved, /// Hook patched the section bytes and consumed the relocation.
+	failed, /// Hook reported an error or refused allocation.
+}
+
+/// Optional callback invoked during `placeSections` to dispatch intra-object target-defined relocations (`kind >= 64`) to `compiler_impl.apply_relocation` (`O-Fixup`).
+alias TargetRelocationHook = TargetRelocationOutcome function(
+	void* context,
+	ref doir.core.evaluation.Evaluation evaluation,
+	ref const Relocation reloc,
+	ulong targetAddr,
+	ulong placeAddr,
+	ubyte* sectionBytes,
+	size_t sectionSize,
+) @nogc nothrow;
+
+/// Temporary writable byte overlay exposed to `compiler.patch` and `compiler.sections.{byte_at, size}` while `compiler_impl.apply_relocation` runs (`O-Fixup`).
+struct PatchOverlay {
+	size_t section = fp.pointer.notFound; /// Section handle currently being relocated.
+	ubyte* data = null; /// Writable byte buffer (`PlacedSection.bytes`, `SectionContribution.bytes`, or mapped JIT memory).
+	size_t length = 0; /// Valid byte length of `data`.
+	bool active = false; /// True while an `apply_relocation` hook invocation is active.
+}
+
 /// One relocation recorded against a section or contribution (`O-Reloc`).
 struct Relocation {
 	mixin ecrs.relation.Relates!("site", "target");
@@ -314,6 +343,8 @@ struct PlacedObject {
 			hash = fp.algorithms.combine(hash, reloc.section);
 			hash = fp.algorithms.combine(hash, reloc.offset);
 			hash = fp.algorithms.combine(hash, reloc.target);
+			hash = fp.algorithms.combine(hash, cast(ulong) reloc.kind);
+			hash = fp.algorithms.combine(hash, cast(ulong) reloc.addend);
 		}
 		foreach (ref span; fp.dynarray.slice(self.spans)) {
 			hash = fp.algorithms.combine(hash, span.entity);
@@ -386,6 +417,7 @@ struct Emission {
 	fp.dynarray.DynamicArray!Relocation relocations; /// Relocations emitted directly on sections or appended from contributions; owned.
 	Contribution* activeContribution = null; /// Active isolated contribution while `EmitFunction` runs, or null for direct section writes.
 	const(PlacedObject)* placed = null; /// Active placed object while `compiler_impl.write_object` runs, or null before placement.
+	PatchOverlay patchOverlay; /// Temporary live byte view while `compiler_impl.apply_relocation` patches a section (`O-Fixup`).
 	fp.string.String outputPathOverride; /// Output path set by `compiler.build.*`, or empty for the format's default; owned.
 	OutputKind outputKind = OutputKind.executable; /// Requested output artifact kind (`O-Build`).
 	StaticPlacement staticPlacement = StaticPlacement.include; /// Whether `placeSections` includes store `StaticSlot`s.
@@ -738,6 +770,8 @@ private bool spansEqual(const(SpanEntry)[] left, const(SpanEntry)[] right) {
 ///   importedCallees = Referenced `ImportedFrom` prototype entities discovered during lowering.
 ///   output = Output `PlacedObject` populated on success (freed on failure).
 ///   callTargets = Optional direct lowered call-to-symbol mappings for structured source/IR backends.
+///   targetRelocHook = Optional callback invoking `compiler_impl.apply_relocation` for intra-object kinds `>= 64` (`O-Fixup`).
+///   targetRelocContext = Opaque context forwarded to `targetRelocHook`.
 ///
 /// Returns: True if placement and internal relocation resolution succeeded, false on error or refusal.
 /// Examples:
@@ -755,7 +789,7 @@ private bool spansEqual(const(SpanEntry)[] left, const(SpanEntry)[] right) {
 /// assert(placeSections(evaluation, emission, root, root, null, null, placed));
 /// assert(placed.ok);
 /// ---
-bool placeSections(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ecrs.registry.EntityId target, ecrs.registry.EntityId entry, const(PlacedContribution)[] contributions, const(ecrs.registry.EntityId)[] importedCallees, ref PlacedObject output, const(PlacedCallTarget)[] callTargets = null) {
+bool placeSections(ref doir.core.evaluation.Evaluation evaluation, ref const Emission emission, ecrs.registry.EntityId target, ecrs.registry.EntityId entry, const(PlacedContribution)[] contributions, const(ecrs.registry.EntityId)[] importedCallees, ref PlacedObject output, const(PlacedCallTarget)[] callTargets = null, TargetRelocationHook targetRelocHook = null, void* targetRelocContext = null) {
 	free(output);
 	output.entry = entry;
 	fp.dynarray.DynamicArray!Relocation pendingRelocs;
@@ -782,6 +816,8 @@ bool placeSections(ref doir.core.evaluation.Evaluation evaluation, ref const Emi
 		|| targetObjectInteger(evaluation, target, "dynamic_imports", 0) != 0
 		|| targetObjectInteger(evaluation, target, "keep_data_relocations", 0) != 0;
 	context.allowUnboundExternal = context.keepAllRelocations || emission.outputKind == OutputKind.sharedLibrary;
+	context.targetRelocHook = targetRelocHook;
+	context.targetRelocContext = targetRelocContext;
 	if (!resolveRelocations(evaluation, fp.dynarray.slice(pendingRelocs), context, output)) return abortPlacement(output);
 	output.ok = true;
 	return true;
@@ -1644,8 +1680,19 @@ private doir.core.host.HookResult rejectPartialTarget(ref Fold fold, ref WriteTa
 	return rejectJoined(fold, partialByteHint, left[], "O-Fixup: ", what, " needs a byte boundary, and section `", target.meta.name, "` is ", *target.partialBits, " bits into a byte, ", 8 - *target.partialBits, " still missing");
 }
 
-// `compiler.position(s)` and `compiler.patch(s, offset, b)`, within the section's or active contribution's buffer (O-Fixup).
-private doir.core.host.HookResult fixup(ref Fold fold, Builtin builtin) {
+// `compiler.position(s)` and `compiler.patch(s, offset, b)`, within the section's, active contribution's, or live relocation overlay buffer (O-Fixup).
+private doir.core.host.HookResult fixup(ref Fold fold, Builtin builtin) @trusted {
+	if (builtin == Builtin.patch && fold.emission.patchOverlay.active) {
+		const handle = integerAt(fold, 0);
+		if (!handle.isNull && cast(size_t) handle.get == fold.emission.patchOverlay.section) {
+			const offset = integerAt(fold, 1), value = integerAt(fold, 2);
+			if (offset.isNull || value.isNull) return reject(fold, "O-Fixup: `compiler.patch` takes an offset and a byte", "pass names bound to integers");
+			if (offset.get >= fold.emission.patchOverlay.length)
+				return rejectJoined(fold, "patch within the section bytes being relocated", null, "O-Fixup: this patches offset ", offset.get, ", past the ", fold.emission.patchOverlay.length, " bytes of the relocated section");
+			fold.emission.patchOverlay.data[cast(size_t) offset.get] = cast(ubyte) value.get;
+			return done(fold, value.get & 0xFF);
+		}
+	}
 	WriteTarget target;
 	if (!writeTargetAt(fold, 0, target)) return doir.core.host.HookResult.failed;
 	if (*target.partialBits != 0) return rejectPartialTarget(fold, target, builtin == Builtin.position ? "`compiler.position`" : "`compiler.patch`");
@@ -1662,7 +1709,7 @@ private doir.core.host.HookResult fixup(ref Fold fold, Builtin builtin) {
 	return done(fold, value.get & 0xFF);
 }
 
-// `compiler.relocate(s, offset, target, kind, addend)`: records a relocation against the active contribution or section (`O-Reloc`).
+// `compiler.relocate(s, offset, target, kind, addend)`: records a relocation against the active contribution or section (`O-Reloc`, `O-Fixup`).
 private doir.core.host.HookResult relocate(ref Fold fold) {
 	const section = sectionAt(fold, 0);
 	if (section is null) return doir.core.host.HookResult.failed;
@@ -1675,8 +1722,8 @@ private doir.core.host.HookResult relocate(ref Fold fold) {
 	immutable hasTarget = (targetArg.kind == doir.core.components.semantics.ComptimeKind.entity || targetArg.kind == doir.core.components.semantics.ComptimeKind.staticPointer) && targetArg.entity != ecrs.registry.invalidEntity;
 	if (offset.isNull || !hasTarget || kind.isNull || addend.isNull)
 		return reject(fold, "O-Reloc: `compiler.relocate` expects a section, byte offset, target entity, relocation kind, and addend", "pass a section, offset, entity handle, `compiler.relocations.*` kind, and signed addend");
-	if (kind.get > RelocationKind.gotPcRelative32)
-		return reject(fold, "O-Reloc: unknown relocation kind", "use a `compiler.relocations.*` kind");
+	if (kind.get > RelocationKind.gotPcRelative32 && kind.get < firstTargetRelocationKind)
+		return reject(fold, "O-Reloc: relocation kind is in reserved range 6..63", "use a built-in `compiler.relocations.*` kind (0..5) or a target-defined kind >= 64");
 	immutable entry = Relocation([fold.call, targetArg.entity], cast(size_t) integerAt(fold, 0).get, offset.get, cast(RelocationKind) kind.get, cast(long) addend.get);
 	auto targetList = fold.emission.activeContribution !is null ? &fold.emission.activeContribution.relocations : &fold.emission.relocations;
 	if (!fp.dynarray.pushBack(*targetList, entry)) return refuse(fold);
@@ -1748,14 +1795,35 @@ private doir.core.host.HookResult setAddress(ref Fold fold) {
 	return done(fold, integerAt(fold, 0).get);
 }
 
-// Folds `compiler.sections.{count, at, name, flags, address, size, byte_at}` (`O-Format`).
-private doir.core.host.HookResult foldSectionQuery(ref Fold fold, Builtin builtin) {
+private bool foldOverlaySectionQuery(ref Fold fold, Builtin builtin, ref doir.core.host.HookResult outResult) @trusted {
+	if (!fold.emission.patchOverlay.active) return false;
+	if (builtin != Builtin.sectionsByteAt && builtin != Builtin.sectionsSize) return false;
+	const overlayHandle = integerAt(fold, 0);
+	if (overlayHandle.isNull || cast(size_t) overlayHandle.get != fold.emission.patchOverlay.section)
+		return false;
+	if (builtin == Builtin.sectionsSize) {
+		outResult = done(fold, fold.emission.patchOverlay.length);
+		return true;
+	}
+	const offset = integerAt(fold, 1);
+	if (offset.isNull || offset.get >= fold.emission.patchOverlay.length) {
+		outResult = reject(fold, "O-Format: `compiler.sections.byte_at` offset out of bounds", "pass an offset below `compiler.sections.size(s)`");
+		return true;
+	}
+	outResult = done(fold, fold.emission.patchOverlay.data[cast(size_t) offset.get]);
+	return true;
+}
+
+// Folds `compiler.sections.{count, at, name, flags, address, size, byte_at}` (`O-Format`, `O-Fixup`).
+private doir.core.host.HookResult foldSectionQuery(ref Fold fold, Builtin builtin) @trusted {
 	if (builtin == Builtin.sectionsName || builtin == Builtin.sectionsFlags) {
 		const section = sectionAt(fold, 0);
 		if (section is null) return doir.core.host.HookResult.failed;
 		if (builtin == Builtin.sectionsFlags) return done(fold, section.flags);
 		return stringResult(fold, fp.string.slice(section.name));
 	}
+	doir.core.host.HookResult overlayResult;
+	if (foldOverlaySectionQuery(fold, builtin, overlayResult)) return overlayResult;
 	if (fold.emission.placed is null)
 		return reject(fold, "O-Format: placed section queries are available only after `place_sections` inside `compiler_impl.write_object`", "read placed section layout inside `compiler_impl.write_object`");
 	const placed = fold.emission.placed;
@@ -2309,9 +2377,11 @@ private struct RelocationContext {
 	bool keepAllRelocations = false;
 	bool keepDataAbsRelocations = false;
 	bool allowUnboundExternal = false;
+	TargetRelocationHook targetRelocHook = null;
+	void* targetRelocContext = null;
 }
 
-private bool resolveRelocations(ref doir.core.evaluation.Evaluation evaluation, const(Relocation)[] pendingRelocs, ref const RelocationContext context, ref PlacedObject output) {
+private bool resolveRelocations(ref doir.core.evaluation.Evaluation evaluation, const(Relocation)[] pendingRelocs, ref RelocationContext context, ref PlacedObject output) @trusted {
 	foreach (ref reloc; pendingRelocs) {
 		if (reloc.section >= fp.dynarray.size(output.sections)) {
 			cast(void) doir.core.evaluation.report(evaluation, reloc.site, diagnose.Kind.error, "O-Reloc: relocation refers to an unknown section", "pass a section created by `compiler.sections.make`");
@@ -2327,11 +2397,33 @@ private bool resolveRelocations(ref doir.core.evaluation.Evaluation evaluation, 
 			cast(void) doir.core.evaluation.report(evaluation, reloc.site, diagnose.Kind.error, "I-Extern: unresolved external symbol has no definition or library binding", "define a body, bind it with `load_from_library`, or emit a relocatable object (`.o`) or shared library (`.so`)");
 			return false;
 		}
-		immutable keepDataReloc = context.keepDataAbsRelocations
+		immutable bool isTargetDefined = cast(ulong) reloc.kind >= firstTargetRelocationKind;
+		immutable keepDataReloc = !isTargetDefined && context.keepDataAbsRelocations
 			&& reloc.section != context.codeSection
 			&& (reloc.kind == RelocationKind.absolute64 || reloc.kind == RelocationKind.absolute32);
 		if (context.keepAllRelocations || targetSym.isImported || keepDataReloc
-			|| reloc.kind == RelocationKind.threadLocalIndirectOffset32 || reloc.kind == RelocationKind.gotPcRelative32) {
+			|| (!isTargetDefined && (reloc.kind == RelocationKind.threadLocalIndirectOffset32 || reloc.kind == RelocationKind.gotPcRelative32))) {
+			if (!fp.dynarray.pushBack(output.relocations, reloc)) {
+				evaluation.refused = true;
+				return false;
+			}
+			continue;
+		}
+		if (isTargetDefined) {
+			if (context.targetRelocHook !is null) {
+				auto section = &output.sections[reloc.section];
+				auto buffer = fp.dynarray.slice(section.bytes);
+				immutable ulong targetAddr = output.sections[targetSym.section].address + targetSym.offset;
+				immutable ulong patchAddr = section.address + reloc.offset;
+				final switch (context.targetRelocHook(context.targetRelocContext, evaluation, reloc, targetAddr, patchAddr, buffer.ptr, buffer.length)) {
+					case TargetRelocationOutcome.resolved:
+						continue;
+					case TargetRelocationOutcome.unresolved:
+						break;
+					case TargetRelocationOutcome.failed:
+						return false;
+				}
+			}
 			if (!fp.dynarray.pushBack(output.relocations, reloc)) {
 				evaluation.refused = true;
 				return false;
@@ -3040,4 +3132,63 @@ version(unittest) {
 	assert(placeSections(evaluation, emission, targetNoRelro, ecrs.registry.invalidEntity, null, null, staticPlaced), "static exec places cleanly");
 	assert(findPlacedSymbol(staticPlaced, roRelocSlot).section == roSec, "static fallback routes to read_only section");
 	assert(fp.dynarray.size(staticPlaced.relocations) == 0, "static exec resolves data relocation in place");
+}
+
+@system unittest { // Wave B: target-defined relocation kinds >= 64 dispatch to targetRelocHook or survive into PlacedObject.relocations (O-Fixup)
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+	scope(exit) doir.core.evaluation.free(evaluation);
+
+	Emission emission;
+	scope(exit) free(emission);
+	Section textSection;
+	textSection.name = fp.string.clone(".text").get;
+	textSection.flags = SectionFlags.executable;
+	textSection.alignment = 16;
+	assert(fp.dynarray.pushBack(emission.sections, textSection), "adds text section");
+
+	immutable entryEntity = ecrs.context.addEntity(store);
+	immutable helperEntity = ecrs.context.addEntity(store);
+	Contribution entryContrib, helperContrib;
+	scope(exit) free(entryContrib);
+	scope(exit) free(helperContrib);
+	SectionContribution entryPart, helperPart;
+	entryPart.section = 0;
+	helperPart.section = 0;
+	immutable ubyte[8] entryBytes = [0xAA, 0x00, 0x00, 0x00, 0x00, 0xBB, 0xCC, 0xDD];
+	immutable ubyte[4] helperBytes = [0x90, 0x90, 0x90, 0xC3];
+	assert(fp.dynarray.concatenate(entryPart.bytes, entryBytes[]), "fills entry bytes");
+	assert(fp.dynarray.concatenate(helperPart.bytes, helperBytes[]), "fills helper bytes");
+	assert(fp.dynarray.pushBack(entryContrib.sections, entryPart), "attaches entry part");
+	assert(fp.dynarray.pushBack(helperContrib.sections, helperPart), "attaches helper part");
+	assert(fp.dynarray.pushBack(entryContrib.relocations, Relocation([entryEntity, helperEntity], 0, 1, cast(RelocationKind) 64, 3)), "adds resolved target reloc 64");
+	assert(fp.dynarray.pushBack(entryContrib.relocations, Relocation([entryEntity, helperEntity], 0, 5, cast(RelocationKind) 72, 0)), "adds unresolved target reloc 72");
+
+	static TargetRelocationOutcome testTargetRelocHook(void*, ref doir.core.evaluation.Evaluation, ref const Relocation relocation, ulong targetAddress, ulong placeAddress, ubyte* sectionBytes, size_t sectionSize) @trusted {
+		if (cast(ulong) relocation.kind != 64) return TargetRelocationOutcome.unresolved;
+		if (relocation.offset + 4 > sectionSize) return TargetRelocationOutcome.failed;
+		immutable uint delta = cast(uint) (cast(long) targetAddress - cast(long) placeAddress + relocation.addend);
+		foreach (byteIndex; 0 .. 4)
+			sectionBytes[cast(size_t) relocation.offset + byteIndex] = cast(ubyte) ((delta >> (byteIndex * 8)) & 0xFF);
+		return TargetRelocationOutcome.resolved;
+	}
+
+	PlacedContribution[2] items = [
+		PlacedContribution(entryEntity, &entryContrib),
+		PlacedContribution(helperEntity, &helperContrib),
+	];
+	PlacedObject placed;
+	scope(exit) free(placed);
+	assert(placeSections(evaluation, emission, ecrs.registry.invalidEntity, entryEntity, items[], null, placed, null, &testTargetRelocHook, null), "places target-defined relocations");
+	assert(fp.dynarray.size(placed.relocations) == 1, "resolved kind 64 consumed while unresolved kind 72 preserved");
+	assert(cast(ulong) placed.relocations[0].kind == 72, "preserved relocation keeps full kind >= 64");
+	const placedBytes = fp.dynarray.slice(placed.sections[0].bytes);
+	immutable uint patched = placedBytes[1] | (cast(uint) placedBytes[2] << 8) | (cast(uint) placedBytes[3] << 16) | (cast(uint) placedBytes[4] << 24);
+	// helper is aligned at offset 16 (or 8), placeAddress is offset 1, addend 3.
+	const helperSymbol = findPlacedSymbol(placed, helperEntity);
+	assert(helperSymbol !is null, "finds placed helper symbol");
+	assert(patched == cast(uint) (helperSymbol.offset - 1 + 3), "kind 64 relocation patched bytes in place");
 }

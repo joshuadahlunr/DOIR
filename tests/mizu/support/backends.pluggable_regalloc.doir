@@ -1,0 +1,145 @@
+// Mizu backend overriding built-in `assign_registers` with a pure-DOIR ECRS register allocator (`REG-Phys`, `L-Bind`).
+mizu_custom_ra : namespace = {
+	arch_path : compiler.byte_pointer = "../../../architectures/architecture.mizu.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(arch_path)
+	abi_path : compiler.byte_pointer = "../../../abis/abi.mizu.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(abi_path)
+	os_path : compiler.byte_pointer = "../../../os/os.freestanding.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(os_path)
+	format_path : compiler.byte_pointer = "../../../formats/format.mizu.doir"
+	output_path : compiler.byte_pointer = "program.mizu"
+	table_hash : alias = instructions.table_hash
+	format_version : alias = instructions.format_version
+	_ : compiler.pointer_sized = compiler.paste_file(format_path)
+
+	// Pure-DOIR register allocator assigning callee-saved Mizu registers `a8+` (`30..61`) and ECRS `FrameLayout`/`StackOffset`.
+	custom_ra : namespace = {
+		// Rounds `value` up to a 16-byte multiple for Mizu stack frames.
+		align16_t : type = (value: compiler.pointer_sized) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(align16_t)
+		align16 : align16_t = {
+			fifteen : compiler.pointer_sized = 15
+			bumped : compiler.pointer_sized = std.integer.add(value, fifteen)
+			inv_mask : compiler.pointer_sized = std.bitwise_not(fifteen)
+			aligned : compiler.pointer_sized = std.bitwise_and(bumped, inv_mask)
+			_ : _ = std.return(aligned)
+		}
+
+		// Stamps `PhysicalRegister` on parameters `[idx, count)` starting at register `reg32` (`>= 30`), returning updated `callee_saved_mask`.
+		assign_params_t : type = (fn_root: compiler.entity, idx: compiler.pointer_sized, count: compiler.pointer_sized, reg32: compiler.u32, bit_pos: compiler.u64, mask: compiler.u64) -> compiler.u64
+		_ : type = compiler.always_comptime(assign_params_t)
+		assign_params : assign_params_t = {
+			more : machine.u1 = std.integer.is_less(idx, count)
+			step : block = {
+				one_p : compiler.pointer_sized = 1
+				one32 : compiler.u32 = 1
+				one64 : compiler.u64 = 1
+				kind_reg : compiler.byte = 0
+				zero_off : compiler.i32 = 0
+				param : compiler.entity = compiler.builder.parameter_at(fn_root, idx)
+				pr : compiler.attributes.core.physical_register = compiler.attributes.core.physical_register(kind_reg, reg32, zero_off)
+				_ : compiler.attributes.core.physical_register = compiler.attributes.set(param, compiler.attributes.core.id_physical_register, pr)
+				bit : compiler.u64 = std.shift_left(one64, bit_pos)
+				next_mask : compiler.u64 = std.bitwise_or(mask, bit)
+				next_idx : compiler.pointer_sized = std.integer.add(idx, one_p)
+				next_reg : compiler.u32 = std.integer.add(reg32, one32)
+				next_bit : compiler.u64 = std.integer.add(bit_pos, one64)
+				out : compiler.u64 = assign_params(fn_root, next_idx, count, next_reg, next_bit, next_mask)
+				_ : _ = std.block_result(out)
+			}
+			done : block = {
+				_ : _ = std.block_result(mask)
+			}
+			final_mask : compiler.u64 = std.if(more, step, done)
+			_ : _ = std.return(final_mask)
+		}
+
+		// Stamps `PhysicalRegister` and `StackOffset` on statements `[idx, count)` starting at `reg32`, returning updated `callee_saved_mask`.
+		assign_stmts_t : type = (fn_root: compiler.entity, idx: compiler.pointer_sized, count: compiler.pointer_sized, reg32: compiler.u32, bit_pos: compiler.u64, stack_off: compiler.i64, mask: compiler.u64) -> compiler.u64
+		_ : type = compiler.always_comptime(assign_stmts_t)
+		assign_stmts : assign_stmts_t = {
+			more : machine.u1 = std.integer.is_less(idx, count)
+			step : block = {
+				one_p : compiler.pointer_sized = 1
+				one32 : compiler.u32 = 1
+				one64 : compiler.u64 = 1
+				eight_i : compiler.i64 = 8
+				kind_reg : compiler.byte = 0
+				zero_off : compiler.i32 = 0
+				stmt : compiler.entity = compiler.builder.statement_at(fn_root, idx)
+				pr : compiler.attributes.core.physical_register = compiler.attributes.core.physical_register(kind_reg, reg32, zero_off)
+				_ : compiler.attributes.core.physical_register = compiler.attributes.set(stmt, compiler.attributes.core.id_physical_register, pr)
+				so : compiler.attributes.core.stack_offset = compiler.attributes.core.stack_offset(stack_off)
+				_ : compiler.attributes.core.stack_offset = compiler.attributes.set(stmt, compiler.attributes.core.id_stack_offset, so)
+				bit : compiler.u64 = std.shift_left(one64, bit_pos)
+				next_mask : compiler.u64 = std.bitwise_or(mask, bit)
+				next_idx : compiler.pointer_sized = std.integer.add(idx, one_p)
+				next_reg : compiler.u32 = std.integer.add(reg32, one32)
+				next_bit : compiler.u64 = std.integer.add(bit_pos, one64)
+				next_off : compiler.i64 = std.integer.add(stack_off, eight_i)
+				out : compiler.u64 = assign_stmts(fn_root, next_idx, count, next_reg, next_bit, next_off, next_mask)
+				_ : _ = std.block_result(out)
+			}
+			done : block = {
+				_ : _ = std.block_result(mask)
+			}
+			final_mask : compiler.u64 = std.if(more, step, done)
+			_ : _ = std.return(final_mask)
+		}
+
+		// Pluggable `assign_registers` pass invoked once per lowered function root (`REG-Phys`, `L-Bind`).
+		pass_t : type = (fn_root: compiler.entity) -> void
+		_ : type = compiler.always_comptime(pass_t)
+		assign_registers_fn : pass_t = {
+			nothing : void = void()
+			zero_p : compiler.pointer_sized = 0
+			eight_p : compiler.pointer_sized = 8
+			sixteen_p : compiler.pointer_sized = 16
+			zero_mask : compiler.u64 = 0
+			base_reg : compiler.u32 = 30
+			base_bit : compiler.u64 = 30
+			base_off : compiler.i64 = 8
+
+			has_sig : machine.u1 = compiler.attributes.has(fn_root, compiler.attributes.core.id_function_signature)
+			sig_yes : block = {
+				sig : compiler.attributes.core.function_signature = compiler.attributes.get(fn_root, compiler.attributes.core.id_function_signature)
+				pc_field : compiler.entity = compiler.entity_of(compiler.attributes.core.function_signature.parameter_count)
+				pc : compiler.pointer_sized = compiler.field_of(sig, pc_field)
+				_ : _ = std.block_result(pc)
+			}
+			sig_no : block = {
+				_ : _ = std.block_result(zero_p)
+			}
+			param_count : compiler.pointer_sized = std.if(has_sig, sig_yes, sig_no)
+
+			blk_info : compiler.attributes.core.block = compiler.attributes.get(fn_root, compiler.attributes.core.id_block)
+			bc_field : compiler.entity = compiler.entity_of(compiler.attributes.core.block.count)
+			stmt_count : compiler.pointer_sized = compiler.field_of(blk_info, bc_field)
+
+			mask_after_params : compiler.u64 = assign_params(fn_root, zero_p, param_count, base_reg, base_bit, zero_mask)
+			param_count32 : compiler.u32 = std.numbers.truncate(param_count)
+			stmt_base_reg : compiler.u32 = std.integer.add(base_reg, param_count32)
+			stmt_base_bit : compiler.u64 = std.integer.add(base_bit, param_count)
+			final_mask : compiler.u64 = assign_stmts(fn_root, zero_p, stmt_count, stmt_base_reg, stmt_base_bit, base_off, mask_after_params)
+
+			total_cs : compiler.pointer_sized = std.integer.add(param_count, stmt_count)
+			raw_slots : compiler.pointer_sized = std.integer.multiply(stmt_count, eight_p)
+			raw_frame : compiler.pointer_sized = std.integer.add(raw_slots, sixteen_p)
+			frame_sz : compiler.pointer_sized = align16(raw_frame)
+			fl : compiler.attributes.core.frame_layout = compiler.attributes.core.frame_layout(frame_sz, sixteen_p, total_cs, final_mask)
+			_ : compiler.attributes.core.frame_layout = compiler.attributes.set(fn_root, compiler.attributes.core.id_frame_layout, fl)
+			_ : _ = std.return(nothing)
+		}
+	}
+
+	ra_pass_name : compiler.byte_pointer = "assign_registers"
+	_ : custom_ra.pass_t = compiler.levels.bind_pass(custom_ra.assign_registers_fn, ra_pass_name)
+}
+
+export targets : namespace = {
+	export mizu_ra : compiler.level = compiler.levels.make(mizu_custom_ra)
+	_ : compiler.level = compiler.levels.lower_to(mizu_ra, compiler.levels.builtin, mizu_custom_ra.machine.schedule)
+	_ : compiler.level = compiler.levels.lower_to(std.level, mizu_ra, mizu_custom_ra.machine.std_schedule)
+	export host : alias = mizu_ra
+	_ : compiler.level = compiler.levels.set_host(mizu_ra)
+}

@@ -404,8 +404,8 @@ doir.core.host.HookResult foldAssembler(ref EmitCore state, ref doir.core.evalua
 	if (path == "assembler.register_for") return foldRegisterFor(state, *active, evaluation, call, given, result);
 	if (path == "assembler.placed_label") return numberResult(evaluation, call, active.currentLabelNumber, result);
 	if (path == "assembler.label_number") return foldLabelNumber(*active, evaluation, call, given, result);
-	if (path == "assembler.frame_size") return numberResult(evaluation, call, active.allocation.stackFrameBytes, result);
-	if (path == "assembler.frame_alignment") return numberResult(evaluation, call, active.allocation.stackFrameAlignment, result);
+	if (path == "assembler.frame_size") return numberResult(evaluation, call, active.frameSize, result);
+	if (path == "assembler.frame_alignment") return numberResult(evaluation, call, active.frameAlignment, result);
 	if (path == "assembler.callee_saved_count") return numberResult(evaluation, call, active.calleeSavedCount, result);
 	if (path == "assembler.callee_saved_at") return foldCalleeSavedAt(*active, evaluation, call, given, result);
 	if (path == "assembler.stack_offset") return foldStackOffset(*active, evaluation, call, result);
@@ -448,6 +448,100 @@ doir.core.lowering.Lowered runZeroArgBody(ref EmitCore state, ref doir.core.eval
 	scope(exit) fp.dynarray.free(runner.bindings);
 	doir.core.components.semantics.Comptime ignored;
 	return executeBody(runner, site, bodyEntity, null, ecrs.registry.invalidEntity, 0, ignored);
+}
+
+/// Invokes a target's optional `compiler_impl.apply_relocation(section, offset, kind, target_addr, place_addr, addend) -> bit` hook on a live section buffer (`O-Fixup`).
+/// Returns `unresolved` when the target defines no `apply_relocation` hook or the hook returns `0`.
+///
+/// Params:
+///   state = Standalone emit state.
+///   evaluation = Active evaluation holding `target`.
+///   emission = Target emission receiving the temporary `PatchOverlay`.
+///   target = Host target backend root entity.
+///   site = Relocation call site entity for diagnostics.
+///   sectionHandle = Section handle in `emission.sections`.
+///   offset = Byte offset inside `sectionBytes` to patch.
+///   kind = Target-defined relocation kind (`>= 64`).
+///   targetAddr = Resolved virtual or runtime target address.
+///   placeAddr = Virtual or runtime address of the patch site.
+///   addend = Signed relocation addend.
+///   sectionBytes = Writable section byte buffer exposed to `compiler.patch` and `compiler.sections.byte_at`.
+///   sectionSize = Byte length of `sectionBytes`.
+///
+/// Returns: `resolved`, `unresolved`, or `failed`.
+/// Examples:
+/// ---
+/// static import doir.core.emission;
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// EmitCore state;
+/// doir.core.emission.Emission emission;
+/// immutable root = ecrs.context.addEntity(store);
+/// assert(applyTargetRelocation(state, evaluation, emission, root, root, 0, 0, 64, 0, 0, 0, null, 0) == doir.core.emission.TargetRelocationOutcome.unresolved);
+/// ---
+doir.core.emission.TargetRelocationOutcome applyTargetRelocation(
+	ref EmitCore state,
+	ref doir.core.evaluation.Evaluation evaluation,
+	ref doir.core.emission.Emission emission,
+	ecrs.registry.EntityId target,
+	ecrs.registry.EntityId site,
+	size_t sectionHandle,
+	ulong offset,
+	ulong kind,
+	ulong targetAddr,
+	ulong placeAddr,
+	long addend,
+	ubyte* sectionBytes,
+	size_t sectionSize,
+) @trusted {
+	immutable hook = findTargetHook(evaluation, target, "apply_relocation");
+	if (hook == ecrs.registry.invalidEntity) return doir.core.emission.TargetRelocationOutcome.unresolved;
+	if (!doir.core.evaluation.ensureBodyHydrated(evaluation, hook))
+		return doir.core.emission.TargetRelocationOutcome.failed;
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, hook)) {
+		cast(void) failEmit(evaluation, site, "O-Fixup: `compiler_impl.apply_relocation` must be a function with a body", "give `compiler_impl.apply_relocation` a body returning `compiler.bit`");
+		return doir.core.emission.TargetRelocationOutcome.failed;
+	}
+	doir.core.emission.PatchOverlay savedOverlay;
+	savedOverlay = emission.patchOverlay;
+	immutable savedBuiltinHook = evaluation.builtinHook;
+	void* savedBuiltinContext;
+	savedBuiltinContext = evaluation.builtinContext;
+	StandaloneFoldContext foldContext;
+	foldContext = StandaloneFoldContext(&state, &emission);
+	emission.patchOverlay = doir.core.emission.PatchOverlay(sectionHandle, sectionBytes, sectionSize, true);
+	if (evaluation.builtinHook is null) {
+		evaluation.builtinHook = &standaloneFoldBuiltin;
+		evaluation.builtinContext = &foldContext;
+	}
+	scope(exit) {
+		emission.patchOverlay = savedOverlay;
+		evaluation.builtinHook = savedBuiltinHook;
+		evaluation.builtinContext = savedBuiltinContext;
+	}
+	doir.core.components.semantics.Comptime[6] passed = [
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], sectionHandle, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], offset, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], kind, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], targetAddr, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], placeAddr, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) addend, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	BodyRunner runner;
+	runner.state = &state;
+	runner.evaluation = &evaluation;
+	runner.target = target;
+	scope(exit) fp.dynarray.free(runner.bindings);
+	doir.core.components.semantics.Comptime returned;
+	immutable ran = executeBody(runner, site, hook, passed[], ecrs.registry.invalidEntity, 0, returned);
+	if (ran != doir.core.lowering.Lowered.done)
+		return doir.core.emission.TargetRelocationOutcome.failed;
+	immutable resolved = returned.kind == doir.core.components.semantics.ComptimeKind.integer && returned.bits != 0;
+	return resolved ? doir.core.emission.TargetRelocationOutcome.resolved : doir.core.emission.TargetRelocationOutcome.unresolved;
 }
 
 /// Emits one lowered and register-allocated function into `contribution` directly against `evaluation` and `emission` without requiring a `QueryEngine` (`roadmap.md` Phase 12).
@@ -508,6 +602,7 @@ doir.core.lowering.Lowered emitStandaloneFunction(
 	ActiveFunction active;
 	scope(exit) fp.dynarray.free(active.localLabels);
 	active.state = &state;
+	active.store = evaluation.store;
 	active.key.routine = routine;
 	active.key.target = target;
 	active.key.targetIndex = profile.targetIndex;
@@ -518,7 +613,7 @@ doir.core.lowering.Lowered emitStandaloneFunction(
 	active.symbolEntity = symbolEntity;
 	active.standalone = hooks;
 	active.standaloneEntry = hooks !is null;
-	collectCalleeSaved(active);
+	resolveFrameLayout(active, evaluation);
 	if (!collectLocalLabels(active, evaluation, statements)) return refuseEmit(evaluation);
 
 	StandaloneFoldContext foldContext;
@@ -698,12 +793,15 @@ private struct ArgSlotCounters {
 
 private struct ActiveFunction {
 	EmitCore* state = null;
+	const(ecrs.context.Context)* store = null;
 	FunctionKey key;
 	const(doir.core.lowering.LoweredFunction)* lowered = null;
 	const(doir.core.regalloc.AllocationResult)* allocation = null;
 	doir.core.regalloc.RegisterProfile profile;
 	uint funcSlot = 0;
 	ecrs.registry.EntityId symbolEntity = ecrs.registry.invalidEntity;
+	ulong frameSize = 0;
+	ulong frameAlignment = 16;
 	uint[doir.core.regalloc.maxPhysicalRegs] calleeSavedRegs;
 	size_t calleeSavedCount = 0;
 	fp.dynarray.DynamicArray!LocalLabel localLabels;
@@ -793,6 +891,7 @@ doir.core.lowering.Lowered emitBoundFunction(ref EmitCore state, ref doir.core.e
 	ActiveFunction active;
 	scope(exit) fp.dynarray.free(active.localLabels);
 	active.state = &state;
+	active.store = evaluation.store;
 	active.key = key;
 	active.lowered = &lowered;
 	active.allocation = &allocation;
@@ -808,7 +907,7 @@ doir.core.lowering.Lowered emitBoundFunction(ref EmitCore state, ref doir.core.e
 	}
 	active.funcSlot = slot.slot;
 	active.symbolEntity = slot.symbol;
-	collectCalleeSaved(active);
+	resolveFrameLayout(active, evaluation);
 	if (!collectLocalLabels(active, evaluation, statements)) return refuseEmit(evaluation);
 
 	doir.core.emission.Contribution* savedContribution = null;
@@ -842,7 +941,7 @@ private doir.core.lowering.Lowered emitFunctionPrologue(ref ActiveFunction activ
 	if (exportedEntry) {
 		prologue = findTargetHook(evaluation, active.key.target, "export_entry");
 	} else {
-		if (active.allocation.stackFrameAlignment > 8)
+		if (active.frameAlignment > 8)
 			prologue = findTargetHook(evaluation, active.key.target, "prologue_aligned");
 		if (prologue == ecrs.registry.invalidEntity)
 			prologue = findTargetHook(evaluation, active.key.target, "prologue");
@@ -859,7 +958,7 @@ private doir.core.lowering.Lowered emitFunctionPrologue(ref ActiveFunction activ
 private doir.core.lowering.Lowered emitFunctionBody(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, const(ecrs.registry.EntityId)[] statements) {
 	immutable isStandalone = active.standaloneEntry;
 	immutable isProgram = active.key.routine == evaluation.program;
-	immutable needsPrologue = isStandalone || !isProgram || active.allocation.stackFrameBytes > 0
+	immutable needsPrologue = isStandalone || !isProgram || active.frameSize > 0
 		|| active.calleeSavedCount > 0 || fp.dynarray.size(active.lowered.callees) > 0
 		|| hasReturnStatement(evaluation, statements);
 	if (!isProgram) {
@@ -983,7 +1082,7 @@ private doir.core.lowering.Lowered emitIncomingParameters(ref ActiveFunction act
 		counters.generalIndex = 1;
 	}
 	foreach (parameter; parameters) {
-		const phys = findAssignment(*active.allocation, parameter);
+		const phys = findAssignment(active, parameter);
 		immutable type = entityType(evaluation, parameter);
 		if (sysv64 && doir.core.regalloc.isFrameBackedValueType(evaluation, type)) {
 			immutable plan = doir.core.regalloc.classifySysV(evaluation, type);
@@ -1221,7 +1320,7 @@ private doir.core.lowering.Lowered emitCallToResolvedSymbol(ref ActiveFunction a
 private doir.core.lowering.Lowered loadIndirectTargetRegister(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ecrs.registry.EntityId targetEntity, ref uint resolvedReg) {
 	immutable safeIdx = active.profile.generalScratchRegs.length > 1 ? 1 : 0;
 	immutable safeScratch = scratchReg(active.profile, doir.core.regalloc.RegisterClass.general, safeIdx);
-	const phys = findAssignment(*active.allocation, targetEntity);
+	const phys = findAssignment(active, targetEntity);
 	if (phys is null)
 		return failEmit(evaluation, statement, "FP-Call: indirect call target has no physical register or spill slot", "ensure the function pointer operand is a runtime value");
 	if (phys.kind == doir.core.components.lowering.PhysicalReg.Kind.spill) {
@@ -1457,7 +1556,7 @@ private ecrs.registry.EntityId resolvePrimitiveBody(ref ActiveFunction active, r
 	if (bodyEntity == ecrs.registry.invalidEntity)
 		bodyEntity = path.length != 0 ? findTargetStd(evaluation, active.key.target, path) : callee;
 	// Backends need not define `std.stack.allocate_aligned`; `stack_offset()` already provides the aligned slot offset.
-	if (!useComptimeBody && active.allocation.stackFrameAlignment > 8 && (path == "stack.allocate" || path == "stack.allocate_aligned") && operands.length >= 1) {
+	if (!useComptimeBody && active.frameAlignment > 8 && (path == "stack.allocate" || path == "stack.allocate_aligned") && operands.length >= 1) {
 		immutable alignedAlloc = findTargetHook(evaluation, active.key.target, "stack_allocate_aligned");
 		if (alignedAlloc != ecrs.registry.invalidEntity) {
 			callOperands = operands[0 .. 1];
@@ -1613,7 +1712,7 @@ private doir.core.lowering.Lowered pushComptimeHookOperand(ref ActiveFunction ac
 	active.usedGenScratch = 0;
 	active.usedFloatScratch = 0;
 	active.usedVectorScratch = 0;
-	if (const phys = findAssignment(*active.allocation, operand)) {
+	if (const phys = findAssignment(active, operand)) {
 		uint reg = phys.value;
 		if (phys.kind == doir.core.components.lowering.PhysicalReg.Kind.spill) {
 			immutable loaded = reloadOperandIfSpilled(active, evaluation, statement, operand);
@@ -1716,7 +1815,7 @@ private doir.core.lowering.Lowered emitSysVThreeWordHook(ref ActiveFunction acti
 
 private doir.core.lowering.Lowered emitSysVFourWordHook(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, string hookName, ulong first, ulong second, ulong third, ulong fourth) {
 	ecrs.registry.EntityId hook = ecrs.registry.invalidEntity;
-	if (active.allocation.stackFrameAlignment > 8) {
+	if (active.frameAlignment > 8) {
 		if (hookName == "load_frame_eightbyte") hook = findTargetHook(evaluation, active.key.target, "load_frame_eightbyte_aligned");
 		else if (hookName == "store_frame_eightbyte") hook = findTargetHook(evaluation, active.key.target, "store_frame_eightbyte_aligned");
 	}
@@ -1764,7 +1863,7 @@ private doir.core.lowering.Lowered placeIncomingSysVAggregate(ref ActiveFunction
 
 private doir.core.lowering.Lowered emitSysVAggregateReturn(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ecrs.registry.EntityId valueEntity) {
 	immutable plan = doir.core.regalloc.classifySysV(evaluation, entityType(evaluation, valueEntity));
-	const phys = findAssignment(*active.allocation, valueEntity);
+	const phys = findAssignment(active, valueEntity);
 	if (phys is null || plan.byteSize == 0) {
 		immutable epilogue = findTargetHook(evaluation, active.key.target, "epilogue");
 		if (epilogue == ecrs.registry.invalidEntity)
@@ -1815,7 +1914,7 @@ private doir.core.lowering.Lowered resolveScalarOperandReg(ref ActiveFunction ac
 	active.usedGenScratch = 0;
 	active.usedFloatScratch = 0;
 	active.usedVectorScratch = 0;
-	const phys = findAssignment(*active.allocation, operand);
+	const phys = findAssignment(active, operand);
 	if (phys is null) {
 		if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, operand)) {
 			doir.core.components.semantics.Comptime regRes;
@@ -1857,9 +1956,9 @@ private doir.core.lowering.Lowered tryEmitSysVAggregatePrimitive(ref ActiveFunct
 	handled = true;
 	immutable plan = doir.core.regalloc.classifySysV(evaluation, valType);
 	if (plan.byteSize == 0) return doir.core.lowering.Lowered.done;
-	const dstPhys = findAssignment(*active.allocation, statement);
+	const dstPhys = findAssignment(active, statement);
 	if (path == "copy") {
-		const srcPhys = findAssignment(*active.allocation, valEntity);
+		const srcPhys = findAssignment(active, valEntity);
 		if (dstPhys is null || srcPhys is null || dstPhys.value == srcPhys.value) return doir.core.lowering.Lowered.done;
 		return emitSysVThreeWordHook(active, evaluation, statement, "copy_frame_to_frame", dstPhys.value, srcPhys.value, plan.byteSize);
 	}
@@ -1872,7 +1971,7 @@ private doir.core.lowering.Lowered tryEmitSysVAggregatePrimitive(ref ActiveFunct
 		if (dstPhys is null) return doir.core.lowering.Lowered.done;
 		return emitSysVFourWordHook(active, evaluation, statement, "load_aggregate_mem", dstPhys.value, ptrReg, fieldBytes, plan.byteSize);
 	}
-	const valPhys = findAssignment(*active.allocation, valEntity);
+	const valPhys = findAssignment(active, valEntity);
 	if (valPhys is null) return failEmit(evaluation, statement, "REG-Phys: aggregate store source has no frame slot", "ensure the aggregate operand is initialized");
 	immutable stored = emitSysVFourWordHook(active, evaluation, statement, "store_aggregate_mem", valPhys.value, ptrReg, fieldBytes, plan.byteSize);
 	if (stored != doir.core.lowering.Lowered.done) return stored;
@@ -1913,7 +2012,7 @@ private bool buildSysVCallPlan(ref const ActiveFunction active, ref doir.core.ev
 	plan.retPlan = doir.core.regalloc.classifySysV(evaluation, entityType(evaluation, statement));
 	plan.hasSret = plan.retPlan.usesSret;
 	if (plan.hasSret) {
-		const dstPhys = findAssignment(*active.allocation, statement);
+		const dstPhys = findAssignment(active, statement);
 		if (dstPhys is null) return false;
 		plan.sretDestOffset = dstPhys.value;
 		plan.gprItems[plan.gprCount++] = SysVRegItem(SysVRegItem.Kind.sretAddr, ecrs.registry.invalidEntity, dstPhys.value, 0, 8);
@@ -1923,7 +2022,7 @@ private bool buildSysVCallPlan(ref const ActiveFunction active, ref doir.core.ev
 		if (doir.core.regalloc.isFrameBackedValueType(evaluation, opType)) {
 			immutable aggPlan = doir.core.regalloc.classifySysV(evaluation, opType);
 			if (aggPlan.byteSize == 0) continue;
-			const opPhys = findAssignment(*active.allocation, operand);
+			const opPhys = findAssignment(active, operand);
 			if (opPhys is null) return false;
 			size_t needGpr = 0, needXmm = 0;
 			foreach (i; 0 .. aggPlan.eightbyteCount) {
@@ -2029,7 +2128,7 @@ private doir.core.lowering.Lowered marshalSysVRegisterItems(ref ActiveFunction a
 private doir.core.lowering.Lowered captureSysVAggregateResult(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ref const SysVCallPlan plan) {
 	if (plan.hasSret) return doir.core.lowering.Lowered.done;
 	if (plan.retPlan.isFrameBacked) {
-		const dstPhys = findAssignment(*active.allocation, statement);
+		const dstPhys = findAssignment(active, statement);
 		if (dstPhys is null) return doir.core.lowering.Lowered.done;
 		if (plan.retPlan.returnKind == doir.core.regalloc.SysVReturnKind.x87 || plan.retPlan.returnKind == doir.core.regalloc.SysVReturnKind.complexX87) {
 			immutable hookName = plan.retPlan.returnKind == doir.core.regalloc.SysVReturnKind.x87 ? "capture_x87" : "capture_complex_x87";
@@ -2122,7 +2221,7 @@ private doir.core.lowering.Lowered emitVariadicPrologueSave(ref ActiveFunction a
 }
 
 private doir.core.lowering.Lowered resolveScalarOperandWithActiveScratch(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId operand, ref uint outReg) {
-	const phys = findAssignment(*active.allocation, operand);
+	const phys = findAssignment(active, operand);
 	if (phys is null) {
 		if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, operand)) {
 			doir.core.components.semantics.Comptime regRes;
@@ -2148,7 +2247,7 @@ private doir.core.lowering.Lowered emitVariadicArg(ref ActiveFunction active, re
 	immutable valType = entityType(evaluation, statement);
 	if (doir.core.regalloc.isFrameBackedValueType(evaluation, valType)) {
 		immutable plan = doir.core.regalloc.classifySysV(evaluation, valType);
-		const dstPhys = findAssignment(*active.allocation, statement);
+		const dstPhys = findAssignment(active, statement);
 		if (plan.byteSize == 0 || dstPhys is null) return doir.core.lowering.Lowered.done;
 		if (!sysv64) {
 			doir.core.components.semantics.Comptime[3] mizuArgs = [
@@ -2251,7 +2350,7 @@ private doir.core.lowering.Lowered emitMizuVariadicCall(ref ActiveFunction activ
 			immutable strideBytes = doir.core.regalloc.mizuVariadicArgBytes(evaluation, opType);
 			if (doir.core.regalloc.isFrameBackedValueType(evaluation, opType)) {
 				immutable plan = doir.core.regalloc.classifySysV(evaluation, opType);
-				const opPhys = findAssignment(*active.allocation, operand);
+				const opPhys = findAssignment(active, operand);
 				if (opPhys is null) return failEmit(evaluation, statement, "REG-Phys: aggregate variadic argument has no frame slot", "ensure aggregate values are allocated in frame slots");
 				doir.core.components.semantics.Comptime[3] stageAgg = [
 					doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cursor, doir.core.components.semantics.ComptimeKind.integer),
@@ -2321,7 +2420,7 @@ private doir.core.lowering.Lowered emitOptionalWideHook(ref ActiveFunction activ
 }
 
 private doir.core.lowering.Lowered emitComptimeWideToRuntime(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ref const doir.core.components.semantics.Comptime constant) {
-	const dstPhys = findAssignment(*active.allocation, statement);
+	const dstPhys = findAssignment(active, statement);
 	if (dstPhys is null) return doir.core.lowering.Lowered.done;
 	ubyte[16] rawBytes = 0;
 	if (evaluation.strings !is null)
@@ -2410,8 +2509,8 @@ private doir.core.lowering.Lowered emitWideReinterpretOrStack(ref ActiveFunction
 	if (path == "reinterpret_bits" && operands.length >= 1) {
 		immutable srcType = entityType(evaluation, operands[0]);
 		immutable dstType = entityType(evaluation, statement);
-		const srcPhys = findAssignment(*active.allocation, operands[0]);
-		const dstPhys = findAssignment(*active.allocation, statement);
+		const srcPhys = findAssignment(active, operands[0]);
+		const dstPhys = findAssignment(active, statement);
 		if (doir.core.regalloc.isFrameBackedValueType(evaluation, srcType) && doir.core.regalloc.isFrameBackedValueType(evaluation, dstType)) {
 			if (srcPhys is null || dstPhys is null || srcPhys.value == dstPhys.value) return doir.core.lowering.Lowered.done;
 			return emitSysVThreeWordHook(active, evaluation, statement, "copy_frame_to_frame", dstPhys.value, srcPhys.value, 16);
@@ -2433,7 +2532,7 @@ private doir.core.lowering.Lowered emitWideReinterpretOrStack(ref ActiveFunction
 		return ran == doir.core.lowering.Lowered.done ? finalizeStatementDestination(active, evaluation, statement) : ran;
 	}
 	if (path == "stack.load" && operands.length >= 1) {
-		const dstPhys = findAssignment(*active.allocation, statement);
+		const dstPhys = findAssignment(active, statement);
 		if (dstPhys is null) return doir.core.lowering.Lowered.done;
 		uint offReg;
 		offReg = 0;
@@ -2443,7 +2542,7 @@ private doir.core.lowering.Lowered emitWideReinterpretOrStack(ref ActiveFunction
 		return emitOptionalWideHook(active, evaluation, statement, "wide_stack_load", words[]);
 	}
 	if (path == "stack.store" && operands.length >= 2) {
-		const srcPhys = findAssignment(*active.allocation, operands[0]);
+		const srcPhys = findAssignment(active, operands[0]);
 		if (srcPhys is null) return failEmit(evaluation, statement, "REG-Phys: wide stack.store value has no frame slot", "ensure wide values live in frame slots");
 		uint offReg;
 		offReg = 0;
@@ -2452,7 +2551,7 @@ private doir.core.lowering.Lowered emitWideReinterpretOrStack(ref ActiveFunction
 		immutable ulong[2] words = [srcPhys.value, offReg];
 		immutable stored = emitOptionalWideHook(active, evaluation, statement, "wide_stack_store", words[]);
 		if (stored != doir.core.lowering.Lowered.done) return stored;
-		const dstPhys = findAssignment(*active.allocation, statement);
+		const dstPhys = findAssignment(active, statement);
 		if (dstPhys !is null && dstPhys.value != srcPhys.value)
 			return emitSysVThreeWordHook(active, evaluation, statement, "copy_frame_to_frame", dstPhys.value, srcPhys.value, 16);
 		return doir.core.lowering.Lowered.done;
@@ -2463,7 +2562,7 @@ private doir.core.lowering.Lowered emitWideReinterpretOrStack(ref ActiveFunction
 private doir.core.lowering.Lowered emitWideTruncateOverflow(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, const(ecrs.registry.EntityId)[] operands) {
 	immutable hasTypeArg = operands.length >= 2;
 	immutable valueEntity = hasTypeArg ? operands[1] : operands[0];
-	const srcPhys = findAssignment(*active.allocation, valueEntity);
+	const srcPhys = findAssignment(active, valueEntity);
 	if (srcPhys is null) return failEmit(evaluation, statement, "REG-Phys: wide truncate operand has no frame slot", "ensure wide values live in frame slots");
 	immutable srcNum = doir.core.regalloc.numberOf(evaluation, entityType(evaluation, valueEntity));
 	ecrs.registry.EntityId targetType = entityType(evaluation, statement);
@@ -2480,8 +2579,8 @@ private doir.core.lowering.Lowered emitWideTruncateOverflow(ref ActiveFunction a
 }
 
 private doir.core.lowering.Lowered emitWideFloatConvert(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ecrs.registry.EntityId sourceEntity, doir.core.primitives.Number srcNum, doir.core.primitives.Number dstNum) {
-	const srcPhys = findAssignment(*active.allocation, sourceEntity);
-	const dstPhys = findAssignment(*active.allocation, statement);
+	const srcPhys = findAssignment(active, sourceEntity);
+	const dstPhys = findAssignment(active, statement);
 	immutable fromCode = wideFloatTypeCode(srcNum);
 	immutable toCode = wideFloatTypeCode(dstNum);
 	if (srcNum.width > 64 && dstNum.width > 64) {
@@ -2513,8 +2612,8 @@ private doir.core.lowering.Lowered emitWideConvert(ref ActiveFunction active, re
 	immutable dstNum = doir.core.regalloc.numberOf(evaluation, entityType(evaluation, statement));
 	if (path == "numbers.float_convert")
 		return emitWideFloatConvert(active, evaluation, statement, operands[0], srcNum, dstNum);
-	const srcPhys = findAssignment(*active.allocation, operands[0]);
-	const dstPhys = findAssignment(*active.allocation, statement);
+	const srcPhys = findAssignment(active, operands[0]);
+	const dstPhys = findAssignment(active, statement);
 	if (srcNum.width > 64 && dstNum.width > 64) {
 		if (srcPhys is null || dstPhys is null || srcPhys.value == dstPhys.value) return doir.core.lowering.Lowered.done;
 		return emitSysVThreeWordHook(active, evaluation, statement, "copy_frame_to_frame", dstPhys.value, srcPhys.value, 16);
@@ -2577,9 +2676,9 @@ private doir.core.lowering.Lowered emitWideF80Op(ref ActiveFunction active, ref 
 
 private doir.core.lowering.Lowered emitWideArithmeticOrQuery(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, const(char)[] path, const(ecrs.registry.EntityId)[] operands) {
 	immutable firstNum = doir.core.regalloc.numberOf(evaluation, entityType(evaluation, operands[0]));
-	const leftPhys = findAssignment(*active.allocation, operands[0]);
-	const rightPhys = operands.length >= 2 ? findAssignment(*active.allocation, operands[1]) : null;
-	const dstPhys = findAssignment(*active.allocation, statement);
+	const leftPhys = findAssignment(active, operands[0]);
+	const rightPhys = operands.length >= 2 ? findAssignment(active, operands[1]) : null;
+	const dstPhys = findAssignment(active, statement);
 	if (leftPhys is null) return failEmit(evaluation, statement, "REG-Phys: wide operand has no frame slot", "ensure wide values live in frame slots");
 	immutable rightOff = rightPhys !is null ? rightPhys.value : 0UL;
 	if (firstNum.extendedFloat)
@@ -2638,7 +2737,7 @@ private doir.core.lowering.Lowered tryEmitWideScalarPrimitive(ref ActiveFunction
 
 private doir.core.lowering.Lowered reloadOperandIfSpilled(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId operand) {
 	if (findOverride(active, operand) !is null) return doir.core.lowering.Lowered.done;
-	const phys = findAssignment(*active.allocation, operand);
+	const phys = findAssignment(active, operand);
 	if (phys is null || phys.kind != doir.core.components.lowering.PhysicalReg.Kind.spill)
 		return doir.core.lowering.Lowered.done;
 	immutable type = entityType(evaluation, operand);
@@ -2654,7 +2753,7 @@ private doir.core.lowering.Lowered reloadOperandIfSpilled(ref ActiveFunction act
 private void prepareStatementDestination(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement) {
 	immutable type = entityType(evaluation, statement);
 	active.resultClass = doir.core.regalloc.registerClassOf(evaluation, type);
-	const phys = findAssignment(*active.allocation, statement);
+	const phys = findAssignment(active, statement);
 	if (phys is null) return;
 	if (phys.kind == doir.core.components.lowering.PhysicalReg.Kind.register) {
 		active.resultReg = phys.value;
@@ -2675,7 +2774,7 @@ private doir.core.lowering.Lowered finalizeStatementDestination(ref ActiveFuncti
 
 private doir.core.lowering.Lowered emitSpillOp(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, string hookName, ecrs.registry.EntityId type, uint reg, uint offset) {
 	ecrs.registry.EntityId hook = ecrs.registry.invalidEntity;
-	if (active.allocation.stackFrameAlignment > 8) {
+	if (active.frameAlignment > 8) {
 		if (hookName == "load_spill") hook = findTargetHook(evaluation, active.key.target, "load_spill_aligned");
 		else if (hookName == "store_spill") hook = findTargetHook(evaluation, active.key.target, "store_spill_aligned");
 	}
@@ -2700,7 +2799,7 @@ private doir.core.lowering.Lowered preCopyConflictingCallArgs(ref ActiveFunction
 	bool anyConflict = false;
 
 	foreach (operand; operands) {
-		const phys = findAssignment(*active.allocation, operand);
+		const phys = findAssignment(active, operand);
 		immutable type = entityType(evaluation, operand);
 		immutable regClass = doir.core.regalloc.registerClassOf(evaluation, type);
 		uint dstReg;
@@ -3093,12 +3192,12 @@ private doir.core.host.HookResult foldRegisterFor(ref EmitCore, ref ActiveFuncti
 	immutable target = given[1].entity;
 	if (const overridden = findOverride(active, target))
 		return numberResult(evaluation, call, overridden.register, result);
-	const phys = findAssignment(*active.allocation, target);
+	const phys = findAssignment(active, target);
 	if (phys is null) {
 		immutable through = doir.core.types.through(*evaluation.store, target);
 		if (const overThrough = findOverride(active, through))
 			return numberResult(evaluation, call, overThrough.register, result);
-		const physThrough = findAssignment(*active.allocation, through);
+		const physThrough = findAssignment(active, through);
 		if (physThrough is null) {
 			if (active.standalone !is null) {
 				const constant = doir.core.folding.valueOf(evaluation, target);
@@ -3214,9 +3313,13 @@ private doir.core.host.HookResult foldCalleeSavedAt(ref ActiveFunction active, r
 }
 
 private doir.core.host.HookResult foldStackOffset(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ref doir.core.components.semantics.Comptime result) {
-	foreach (ref slot; fp.dynarray.slice(active.allocation.stackAllocations))
-		if (slot.statement == active.currentStatement)
-			return numberResult(evaluation, call, slot.offset, result);
+	if (const stackOff = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.StackOffset)(*evaluation.store, active.currentStatement, active.key.targetIndex))
+		return numberResult(evaluation, call, cast(ulong) stackOff.offset, result);
+	if (active.allocation !is null) {
+		foreach (ref slot; fp.dynarray.slice(active.allocation.stackAllocations))
+			if (slot.statement == active.currentStatement)
+				return numberResult(evaluation, call, slot.offset, result);
+	}
 	return failHook(evaluation, call, "MEM-Stack: `stack_offset` called outside a `std.stack.allocate` statement", "call `compiler.assembler.stack_offset()` only inside `std.stack.allocate`");
 }
 
@@ -3318,8 +3421,25 @@ const(LabelSlot)* ensureSlot(ref EmitCore state, ref doir.core.evaluation.Evalua
 	return &state.labelSlots[fp.dynarray.size(state.labelSlots) - 1];
 }
 
-private void collectCalleeSaved(ref ActiveFunction active) {
+private void resolveFrameLayout(ref ActiveFunction active, ref const doir.core.evaluation.Evaluation evaluation) {
 	active.calleeSavedCount = 0;
+	active.frameSize = active.allocation !is null ? active.allocation.stackFrameBytes : 0;
+	active.frameAlignment = (active.allocation !is null && active.allocation.stackFrameAlignment != 0) ? active.allocation.stackFrameAlignment : 16;
+	const layout = active.lowered !is null
+		? doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.FrameLayout)(*evaluation.store, active.lowered.root, active.key.targetIndex)
+		: null;
+	const effective = layout !is null ? layout
+		: doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.FrameLayout)(*evaluation.store, active.key.routine, active.key.targetIndex);
+	if (effective !is null) {
+		active.frameSize = effective.frameSize;
+		active.frameAlignment = effective.frameAlignment != 0 ? effective.frameAlignment : 16;
+		if (effective.calleeSavedCount <= doir.core.components.lowering.maxCalleeSavedRegisters) {
+			foreach (i; 0 .. effective.calleeSavedCount)
+				active.calleeSavedRegs[active.calleeSavedCount++] = effective.calleeSaved[i];
+			return;
+		}
+	}
+	if (active.allocation is null) return;
 	foreach (reg; 0 .. doir.core.regalloc.maxPhysicalRegs) {
 		immutable word = reg / 64;
 		immutable bit = reg % 64;
@@ -3434,7 +3554,7 @@ private void recordLocalLabelOffset(ref ActiveFunction active, ref doir.core.eva
 	}
 }
 
-private bool resolveLocalLabelRelocations(ref const ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ref doir.core.emission.Contribution contribution) {
+private bool resolveLocalLabelRelocations(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ref doir.core.emission.Contribution contribution) {
 	auto relocs = fp.dynarray.slice(contribution.relocations);
 	if (relocs.length == 0) return true;
 	immutable bigEndian = targetByteOrder(evaluation, active.key.target) != 0;
@@ -3449,14 +3569,34 @@ private bool resolveLocalLabelRelocations(ref const ActiveFunction active, ref d
 			cast(void) failEmit(evaluation, reloc.site, "O-Reloc: intra-function jump targets an unplaced or cross-section label", "place the label in the same code section with `std.place_label`");
 			return false;
 		}
+		if (cast(ulong) reloc.kind >= doir.core.emission.firstTargetRelocationKind) {
+			if (!patchLocalTargetReloc(active, evaluation, contribution, reloc, label.byteOffset))
+				return false;
+			continue;
+		}
 		if (reloc.kind != doir.core.emission.RelocationKind.pcRelative32) {
-			cast(void) failEmit(evaluation, reloc.site, "O-Reloc: intra-function label relocation must use `pc_relative_32`", "use `compiler.relocations.pc_relative_32` for local branches");
+			cast(void) failEmit(evaluation, reloc.site, "O-Reloc: intra-function label relocation must use `pc_relative_32` or a target kind >= 64", "use `compiler.relocations.pc_relative_32` or define `compiler_impl.apply_relocation`");
 			return false;
 		}
 		if (!patchLocalDisp32(evaluation, contribution, reloc, label.byteOffset, bigEndian)) return false;
 	}
 	cast(void) fp.dynarray.resize(contribution.relocations, kept);
 	return true;
+}
+
+private bool patchLocalTargetReloc(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ref doir.core.emission.Contribution contribution, ref const doir.core.emission.Relocation reloc, ulong targetOffset) @trusted {
+	if (active.state is null || active.state.emission is null) return false;
+	foreach (ref part; fp.dynarray.slice(contribution.sections)) {
+		if (part.section != reloc.section) continue;
+		auto buffer = fp.dynarray.slice(part.bytes);
+		immutable outcome = applyTargetRelocation(*active.state, evaluation, *active.state.emission, active.key.target, reloc.site, reloc.section, reloc.offset, cast(ulong) reloc.kind, targetOffset, reloc.offset, reloc.addend, buffer.ptr, buffer.length);
+		if (outcome == doir.core.emission.TargetRelocationOutcome.resolved) return true;
+		if (outcome == doir.core.emission.TargetRelocationOutcome.failed) return false;
+		cast(void) failEmit(evaluation, reloc.site, "O-Reloc: intra-function target relocation was not resolved by `compiler_impl.apply_relocation`", "implement `compiler_impl.apply_relocation` returning `1` for local target relocation kinds >= 64");
+		return false;
+	}
+	cast(void) failEmit(evaluation, reloc.site, "O-Reloc: local label relocation section has no contribution bytes", "emit placeholder bytes before calling `compiler.relocate`");
+	return false;
 }
 
 private bool patchLocalDisp32(ref doir.core.evaluation.Evaluation evaluation, ref doir.core.emission.Contribution contribution, ref const doir.core.emission.Relocation reloc, ulong targetOffset, bool bigEndian) {
@@ -3516,9 +3656,15 @@ private const(OperandOverride)* findOverride(ref const ActiveFunction active, ec
 	return null;
 }
 
-private const(doir.core.components.lowering.PhysicalReg)* findAssignment(ref const doir.core.regalloc.AllocationResult allocation, ecrs.registry.EntityId entity) {
-	foreach (ref item; fp.dynarray.slice(allocation.assignments))
-		if (item.entity == entity) return &item.physicalReg;
+private const(doir.core.components.lowering.PhysicalReg)* findAssignment(ref const ActiveFunction active, ecrs.registry.EntityId entity) {
+	if (active.store !is null) {
+		if (const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*active.store, entity, active.key.targetIndex))
+			return phys;
+	}
+	if (active.allocation !is null) {
+		foreach (ref item; fp.dynarray.slice(active.allocation.assignments))
+			if (item.entity == entity) return &item.physicalReg;
+	}
 	return null;
 }
 

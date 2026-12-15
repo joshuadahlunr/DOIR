@@ -1864,6 +1864,28 @@ private void* nativeCreateLazyStub(void* raw, size_t slot) @trusted {
 	return slotStubAddress(runtime.slab, slot);
 }
 
+private doir.core.emission.TargetRelocationOutcome applyNativePlaceRelocation(void* rawRuntime, ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.emission.Relocation reloc, ulong targetAddr, ulong placeAddr, ubyte* sectionBytes, size_t sectionSize) @trusted {
+	auto runtime = cast(NativeJitRuntime*) rawRuntime;
+	if (runtime is null) return doir.core.emission.TargetRelocationOutcome.unresolved;
+	return doir.core.emit.applyTargetRelocation(runtime.emitState, evaluation, runtime.emission, runtime.targetRoot, reloc.site, reloc.section, reloc.offset, cast(ulong) reloc.kind, targetAddr, placeAddr, reloc.addend, sectionBytes, sectionSize);
+}
+
+private bool applyNativeImageRelocation(void* rawRuntime, size_t sectionHandle, ulong offset, ulong kind, ulong targetAddr, ulong placeAddr, long addend, ubyte* sectionData, size_t sectionSize) @trusted {
+	auto runtime = cast(NativeJitRuntime*) rawRuntime;
+	if (runtime is null || runtime.evaluation is null) return false;
+	immutable savedBuiltinHook = runtime.evaluation.builtinHook;
+	void* savedBuiltinContext;
+	savedBuiltinContext = runtime.evaluation.builtinContext;
+	runtime.evaluation.builtinHook = &backendBuildFold;
+	runtime.evaluation.builtinContext = &runtime.emission;
+	scope(exit) {
+		runtime.evaluation.builtinHook = savedBuiltinHook;
+		runtime.evaluation.builtinContext = savedBuiltinContext;
+	}
+	return doir.core.emit.applyTargetRelocation(runtime.emitState, *runtime.evaluation, runtime.emission, runtime.targetRoot, runtime.targetRoot, sectionHandle, offset, kind, targetAddr, placeAddr, addend, sectionData, sectionSize)
+		== doir.core.emission.TargetRelocationOutcome.resolved;
+}
+
 private bool placeNativeSlot(ref NativeJitRuntime runtime, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId symEntity, ref doir.core.emission.Contribution contribution, ref doir.core.emission.PlacedObject placed) @trusted {
 	doir.core.emission.PlacedContribution[1] items = [doir.core.emission.PlacedContribution(symEntity, &contribution)];
 	immutable savedBuiltinHook = evaluation.builtinHook;
@@ -1878,7 +1900,7 @@ private bool placeNativeSlot(ref NativeJitRuntime runtime, ref doir.core.evaluat
 		evaluation.builtinContext = savedBuiltinContext;
 		evaluation.demand.ensureEvaluated = savedEnsureEvaluated;
 	}
-	return doir.core.emission.placeSections(evaluation, runtime.emission, runtime.targetRoot, symEntity, items[], null, placed);
+	return doir.core.emission.placeSections(evaluation, runtime.emission, runtime.targetRoot, symEntity, items[], null, placed, null, &applyNativePlaceRelocation, &runtime);
 }
 
 private bool emitAndPlaceNativeSlot(ref NativeJitRuntime runtime, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId symEntity, ref const doir.core.lowering.LoweredFunction lowered, const(doir.core.regalloc.AllocationResult)* allocation, const(doir.core.regalloc.RegisterProfile)* profile, ref doir.core.emit.StandaloneHooks hooks, ref doir.core.emission.PlacedObject placed, ref uint codeSize) @trusted {
@@ -1951,7 +1973,7 @@ private bool nativeCompileSlot(void* raw, size_t slot, ref doir.core.evaluation.
 		return false;
 
 	doir.core.jit_loader.LoadedImage image;
-	if (!doir.core.jit_loader.loadImage(placed, image, &resolveNativeImageSymbol, runtime))
+	if (!doir.core.jit_loader.loadImage(placed, image, &resolveNativeImageSymbol, runtime, &applyNativeImageRelocation, runtime))
 		return false;
 	if (image.entryAddress is null) {
 		doir.core.jit_loader.free(image);

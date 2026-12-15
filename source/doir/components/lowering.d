@@ -13,7 +13,7 @@
 module doir.components.lowering;
 
 static import doir.components.query;
-public import doir.core.components.lowering : findPerTarget, isPerTarget, perTargetComponent, PhysicalReg, VirtualReg;
+public import doir.core.components.lowering : findPerTarget, FrameLayout, isPerTarget, perTargetComponent, PhysicalReg, StackOffset, VirtualReg;
 static import doir.core.logs;
 static import doir.core.positions;
 static import doir.engine.logs;

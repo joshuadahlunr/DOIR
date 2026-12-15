@@ -858,6 +858,71 @@ def check_wide_abi_and_optional():
 	return []
 
 
+def check_wave_b_seams():
+	"""Verifies Phase 15.6 Wave B pluggable ECRS `assign_registers`, target relocation kinds >= 64 (`compiler_impl.apply_relocation`), and rejection of reserved relocation kinds 6..63."""
+	problems = check_linux_elf("custom_relocation.doir", "custom reloc ok\n", 47, ("write", "exit"))
+	if problems:
+		return problems
+	with tempfile.TemporaryDirectory() as directory:
+		mizu_prog = ROOT / "tests" / "mizu" / "pluggable_regalloc.doir"
+		dbg = subprocess.run([str(DOIR), "--debug-print", "--verify-passes", str(mizu_prog)], cwd=directory, capture_output=True, text=True, timeout=60)
+		if dbg.returncode != 0:
+			return [f"pluggable_regalloc.doir --debug-print failed (exit {dbg.returncode}): {dbg.stderr.strip()}"]
+		if "reg=r30" not in dbg.stdout or "reg=r1\n" in dbg.stdout or "reg=r1 " in dbg.stdout:
+			return [f"pluggable_regalloc.doir did not emit custom ECRS registers r30+:\n{dbg.stdout[:1200]}"]
+		# Negative O-Fixup probe: reserved relocation kind 6 must be rejected.
+		neg_backend = pathlib.Path(directory) / "backends.bad_reloc.doir"
+		arch_rel = os.path.relpath(ROOT / "architectures/architecture.x86.doir", directory)
+		abi_rel = os.path.relpath(ROOT / "abis/abi.x86_64.sysv.doir", directory)
+		os_rel = os.path.relpath(ROOT / "os/os.freestanding.doir", directory)
+		fmt_rel = os.path.relpath(ROOT / "formats/format.flat.doir", directory)
+		neg_backend.write_text(
+			"bad_reloc_target : namespace = {\n"
+			f'\tarch_path : compiler.byte_pointer = "{arch_rel}"\n'
+			"\t_ : compiler.pointer_sized = compiler.paste_file(arch_path)\n"
+			f'\tabi_path : compiler.byte_pointer = "{abi_rel}"\n'
+			"\t_ : compiler.pointer_sized = compiler.paste_file(abi_path)\n"
+			f'\tos_path : compiler.byte_pointer = "{os_rel}"\n'
+			"\t_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
+			'\toutput_path : compiler.byte_pointer = "bad.bin"\n'
+			f'\tformat_path : compiler.byte_pointer = "{fmt_rel}"\n'
+			"\t_ : compiler.pointer_sized = compiler.paste_file(format_path)\n"
+			"\texport bad_reloc : namespace = {\n"
+			"\t\temit_bad_t : type = (target_fn: compiler.entity) -> void\n"
+			"\t\t_ : type = compiler.never_comptime(emit_bad_t)\n"
+			"\t\temit_bad : emit_bad_t = {\n"
+			"\t\t\tzero : compiler.pointer_sized = 0\n"
+			"\t\t\tbad_kind : compiler.pointer_sized = 6\n"
+			"\t\t\tpos : compiler.pointer_sized = compiler.position(object.code)\n"
+			"\t\t\t_ : compiler.pointer_sized = x64.emit_u32(zero)\n"
+			"\t\t\t_ : compiler.pointer_sized = compiler.relocate(object.code, pos, target_fn, bad_kind, zero)\n"
+			"\t\t}\n"
+			"\t}\n"
+			"}\n"
+			"export targets : namespace = {\n"
+			"\texport bad : compiler.level = compiler.levels.make(bad_reloc_target)\n"
+			"\t_ : compiler.level = compiler.levels.lower_to(bad, compiler.levels.builtin, bad_reloc_target.machine.schedule)\n"
+			"\t_ : compiler.level = compiler.levels.lower_to(std.level, bad, bad_reloc_target.machine.std_schedule)\n"
+			"\t_ : compiler.level = compiler.levels.set_host(bad)\n"
+			"}\n",
+			encoding="utf-8",
+		)
+		neg_prog = pathlib.Path(directory) / "bad_reloc.doir"
+		neg_prog.write_text(
+			"// backends: backends.bad_reloc.doir\n"
+			"callee : () -> void = { _ : _ = std.return(std.nothing) ; }\n"
+			"fn_ent : compiler.entity = std.meta.entity_of(callee)\n"
+			"_ : void = callee()\n"
+			"_ : void = bad_reloc.emit_bad(fn_ent)\n",
+			encoding="utf-8",
+		)
+		ran_neg = subprocess.run([str(DOIR), str(neg_prog)], cwd=directory, capture_output=True, text=True, timeout=60)
+		neg_out = ran_neg.stdout + ran_neg.stderr
+		if ran_neg.returncode == 0 or "O-Reloc:" not in neg_out:
+			return [f"reserved relocation kind 6 expected `O-Reloc:` failure, got rc={ran_neg.returncode}:\n{neg_out.strip()}"]
+	return []
+
+
 def check_debug_print():
 	"""Verifies `doir --debug-print` prints ECRS-annotated source IR and lowered flat-ANF IR without writing artifacts."""
 	with tempfile.TemporaryDirectory() as directory:
@@ -910,6 +975,7 @@ def main():
 		("higher_half_elf.doir", check_higher_half_elf),
 		("dwarf_debug.doir", check_dwarf_debug),
 		("builtin.doir & overlay", check_builtin_registry_and_overlay),
+		("Wave B seams (regalloc & relocs)", check_wave_b_seams),
 		("--debug-print", check_debug_print),
 		("simd.doir", lambda: check_linux_elf("simd.doir", "simd ok\n", 42, ("write", "exit"), forbidden_opcodes=("pshufb", "pmulld", "pcmpeqq", "vfmadd213ps", "vfmadd213pd", "vcvtph2ps", "vcvtps2ph"))),
 		("simd_features.doir", lambda: check_linux_elf("simd_features.doir", "simd features ok\n", 42, ("write", "exit"), required_opcodes=("pshufb", "pmulld", "pcmpeqq", "vfmadd213ps", "vfmadd213pd", "vcvtph2ps", "vcvtps2ph"), required_cpu_flags=("ssse3", "sse4_1", "fma", "f16c"))),

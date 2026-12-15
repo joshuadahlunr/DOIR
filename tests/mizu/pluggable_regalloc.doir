@@ -1,0 +1,39 @@
+// backends: support/backends.pluggable_regalloc.doir
+// End-to-end test for Phase 15.6 Wave B pluggable ECRS register allocation (`REG-Phys`, `L-Bind`):
+// overrides built-in `assign_registers` with a pure-DOIR pass stamping `PhysicalRegister` (`a8+`, ids `>= 30`), `StackOffset`, and `FrameLayout`.
+// expect: u64 = 84,
+// expect: u64 = 126,
+
+double_val : (x: std.numbers.u64) -> std.numbers.u64 = {
+	out : std.numbers.u64 = std.integer.add(x, x)
+	_ : _ = std.return(out)
+}
+
+add_via_stack : (a: std.numbers.u64, b: std.numbers.u64) -> std.numbers.u64 = {
+	u64_ptr : type = std.types.pointer(std.numbers.u64)
+	slot : u64_ptr = std.stack.allocate(std.numbers.u64)
+	sum : std.numbers.u64 = std.integer.add(a, b)
+	_ : std.numbers.u64 = std.pointers.store(slot, sum)
+	// Nested call exercises callee-saved register preservation from ECRS `FrameLayout`.
+	doubled_b : std.numbers.u64 = double_val(b)
+	loaded : std.numbers.u64 = std.pointers.load(slot)
+	total : std.numbers.u64 = std.integer.add(loaded, doubled_b)
+	_ : _ = std.return(total)
+}
+
+c12 : std.numbers.u64 = 12
+c24 : std.numbers.u64 = 24
+c30 : std.numbers.u64 = 30
+r12 : std.numbers.u64 = std.comptime_to_runtime(c12)
+r24 : std.numbers.u64 = std.comptime_to_runtime(c24)
+r30 : std.numbers.u64 = std.comptime_to_runtime(c30)
+
+// 12 + 24 + 2*24 = 84
+res1 : std.numbers.u64 = add_via_stack(r12, r24)
+_ : void = mizu.debug_print(res1)
+
+// 30 + 32? No: 36 + 30 + 2*30 = 126
+r36 : std.numbers.u64 = std.integer.add(r12, r24)
+res2 : std.numbers.u64 = add_via_stack(r36, r30)
+_ : void = mizu.debug_print(res2)
+_ : _ = std.halt()

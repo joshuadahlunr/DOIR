@@ -130,10 +130,10 @@ struct Tower {
 	bool failed; /// Whether the scan reported an error.
 }
 
-/// The checks and passes the compiler provides (`H-Boot`, `L-Sema`, `L-Lower`), which `bind_pass` may not rebind.
-static immutable string[11] providedNames = [
+/// The checks and passes the compiler provides (`H-Boot`, `L-Sema`, `L-Lower`), which `bind_pass` may not rebind (`assign_registers` is pluggable under `REG-Phys`).
+static immutable string[10] providedNames = [
 	"nameReuse", "functionArity", "function_arity",
-	"inline_functions", "assign_registers", "materialize_immediates", "materialize_labels", "lower_functions", "place_sections", "write_object", "jit_load_memory",
+	"inline_functions", "materialize_immediates", "materialize_labels", "lower_functions", "place_sections", "write_object", "jit_load_memory",
 ];
 
 /// What every target `std` sits over provides (`T-Sig`), relative to its backend namespace; one of `machine.u32` and `machine.u64` too.

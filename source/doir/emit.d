@@ -355,6 +355,7 @@ struct EmitState {
 	const(ecrs.registry.EntityId)[] exportedEntries = null; /// Routines exported by the active target across a `T-Bridge` or native library build (`O-Build`).
 	bool emitProgramRoot = true; /// True when the active target runs top-level program statements; false on non-host targets or native libraries.
 	bool useExportEntryHook = true; /// True when `exportedEntries` emit through `compiler_impl.export_entry` (`T-Bridge`); false for native `.so`/`.o` library exports.
+	bool useExternalRegalloc = false; /// True while `lower_functions` emits from ECRS allocations written by a custom `bind_pass` allocator (`REG-Phys`).
 	doir.core.lowering.BridgePredicate isBridgeCall = null; /// Optional predicate identifying cross-target bridge calls (`T-Order`, `T-Bridge`).
 	ecrs.registry.EntityId function(void* context, ecrs.registry.EntityId callSite, ecrs.registry.EntityId callee) @nogc nothrow resolveBridgeHook = null; /// Optional resolver returning `compiler_impl.bridges.<peer>.call` for cross-target calls (`T-Bridge`).
 	void* bridgeContext = null; /// Opaque context forwarded to `isBridgeCall` and `resolveBridgeHook`.
@@ -917,6 +918,66 @@ private doir.passes.PassOutcome passMaterializeLabels(ref doir.passes.PassContex
 	return doir.passes.PassOutcome.done;
 }
 
+private bool rootHasEcrsRegalloc(ref const ecrs.context.Context store, ecrs.registry.EntityId loweredRoot, size_t targetIndex) {
+	if (doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.FrameLayout)(store, loweredRoot, targetIndex) !is null)
+		return true;
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(store, loweredRoot);
+	if (block is null || fp.dynarray.size(block.related) == 0) return true;
+	foreach (statement; fp.dynarray.slice(block.related))
+		if (doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(store, statement, targetIndex) !is null)
+			return true;
+	if (!ecrs.context.hasComponent!(doir.core.components.ast.Call)(store, loweredRoot)) {
+		if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(store, loweredRoot)) {
+			foreach (parameter; fp.dynarray.slice(inputs.related))
+				if (doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(store, parameter, targetIndex) !is null)
+					return true;
+		}
+	}
+	return false;
+}
+
+private bool allLoweredRootsHaveEcrsRegalloc(ref const ecrs.context.Context store, const(ecrs.registry.EntityId)[] roots, size_t targetIndex) {
+	if (roots.length == 0) return false;
+	foreach (root; roots)
+		if (!rootHasEcrsRegalloc(store, root, targetIndex)) return false;
+	return true;
+}
+
+private bool mirrorSourcePhysicalRegsFromEcrs(ref doir.core.evaluation.Evaluation evaluation, const(ecrs.registry.EntityId)[] roots, size_t targetIndex) {
+	auto store = evaluation.store;
+	foreach (root; roots) {
+		const layout = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.FrameLayout)(*store, root, targetIndex);
+		immutable int frameBase = layout is null ? 0 : cast(int) (layout.calleeSavedCount * 8 + layout.frameSize);
+		if (!ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, root)) {
+			if (const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, root)) {
+				foreach (parameter; fp.dynarray.slice(inputs.related))
+					if (!mirrorOnePhysicalReg(evaluation, parameter, frameBase, targetIndex)) return false;
+			}
+		}
+		if (const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, root)) {
+			foreach (statement; fp.dynarray.slice(block.related))
+				if (!mirrorOnePhysicalReg(evaluation, statement, frameBase, targetIndex)) return false;
+		}
+	}
+	return true;
+}
+
+private bool mirrorOnePhysicalReg(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, int frameBase, size_t targetIndex) {
+	auto store = evaluation.store;
+	const phys = doir.core.components.lowering.findPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, entity, targetIndex);
+	if (phys is null) return true;
+	const prov = ecrs.context.findComponent!(doir.core.components.lowering.LoweredFrom)(*store, entity);
+	if (prov is null || prov.source == ecrs.registry.invalidEntity || prov.source == entity) return true;
+	doir.core.components.lowering.PhysicalReg mirrored = *phys;
+	if (mirrored.kind == doir.core.components.lowering.PhysicalReg.Kind.spill)
+		mirrored.value = cast(uint) (cast(int) mirrored.value - frameBase);
+	if (!doir.core.components.lowering.setPerTarget!(doir.core.components.lowering.PhysicalReg)(*store, prov.source, targetIndex, mirrored)) {
+		evaluation.refused = true;
+		return false;
+	}
+	return true;
+}
+
 private doir.passes.PassOutcome passLowerFunctions(ref doir.passes.PassContext context, ref bool) @trusted {
 	auto pipeline = cast(EmitPipeline*) context.driver;
 	if (pipeline is null || pipeline.state is null) return doir.passes.PassOutcome.done;
@@ -928,10 +989,18 @@ private doir.passes.PassOutcome passLowerFunctions(ref doir.passes.PassContext c
 		return doir.passes.PassOutcome.done;
 	}
 	if (pipeline.state.runtimeLines == 0 || pipeline.loweredFunctions) return doir.passes.PassOutcome.done;
-	if (!pipeline.registersAssigned) {
-		cast(void) failEmit(*context.evaluation, context.edgeSite, "L-Lower: `lower_functions` requires `assign_registers` to run first", "add `assign_registers` before `lower_functions` in the lowering schedule");
-		return doir.passes.PassOutcome.failed;
+	immutable bool useExternal = !pipeline.registersAssigned;
+	if (useExternal) {
+		if (!allLoweredRootsHaveEcrsRegalloc(*context.evaluation.store, fp.dynarray.slice(pipeline.loweredRoots), context.targetIndex)) {
+			cast(void) failEmit(*context.evaluation, context.edgeSite, "L-Lower: `lower_functions` requires `assign_registers` to run first", "add `assign_registers` (or a custom ECRS register allocator pass stamping `PhysicalRegister`/`FrameLayout`) before `lower_functions` in the lowering schedule");
+			return doir.passes.PassOutcome.failed;
+		}
+		if (!mirrorSourcePhysicalRegsFromEcrs(*context.evaluation, fp.dynarray.slice(pipeline.loweredRoots), context.targetIndex))
+			return doir.passes.PassOutcome.failed;
 	}
+	immutable savedExternal = pipeline.state.useExternalRegalloc;
+	pipeline.state.useExternalRegalloc = useExternal;
+	scope(exit) pipeline.state.useExternalRegalloc = savedExternal;
 	foreach (functionKey; fp.dynarray.slice(pipeline.worklist)) {
 		const emitted = doir.query.query!EmitFunction(*context.engine, functionKey);
 		if (emitted is null) {
@@ -998,7 +1067,9 @@ private doir.passes.PassOutcome passJitLoadMemory(ref doir.passes.PassContext co
 		cast(void) failEmit(*context.evaluation, context.edgeSite, "L-Lower: `jit_load_memory` requires a build-owned `LoadedImage` slot", "invoke lowering through `doir.build`");
 		return doir.passes.PassOutcome.failed;
 	}
-	if (!doir.core.jit_loader.loadImage(*pipeline.placed, *pipeline.jitImage, pipeline.jitResolver, pipeline.jitResolverContext)) {
+	TargetRelocDispatchContext jitRelocContext;
+	jitRelocContext = TargetRelocDispatchContext(pipeline.state, context.evaluation, pipeline.emission, context.target, context.edgeSite);
+	if (!doir.core.jit_loader.loadImage(*pipeline.placed, *pipeline.jitImage, pipeline.jitResolver, pipeline.jitResolverContext, &jitTargetRelocationCallback, &jitRelocContext)) {
 		cast(void) failEmit(*context.evaluation, context.edgeSite, "L-Lower: `jit_load_memory` failed to map, relocate, or W^X-seal the placed image", "ensure sections are page-aligned (`format.jit.doir`), imports are resolvable, and the host allows executable pages");
 		return doir.passes.PassOutcome.failed;
 	}
@@ -1090,6 +1161,14 @@ private AllocatedResult computeAllocateRegisters(ref doir.query.QueryEngine engi
 		vreg.id = item.virtualReg;
 		*preg = item.physicalReg;
 	}
+	auto frameLayout = doir.components.lowering.producePerTarget!(doir.components.lowering.FrameLayout)(engine, lowered.lowered.root, key.targetIndex);
+	if (frameLayout is null) return result;
+	*frameLayout = doir.core.regalloc.frameLayoutOf(result.allocation);
+	foreach (ref slot; fp.dynarray.slice(result.allocation.stackAllocations)) {
+		auto stackOff = doir.components.lowering.producePerTarget!(doir.components.lowering.StackOffset)(engine, slot.statement, key.targetIndex);
+		if (stackOff is null) return result;
+		*stackOff = doir.components.lowering.StackOffset(cast(long) slot.offset);
+	}
 	result.ok = true;
 	return result;
 }
@@ -1109,10 +1188,15 @@ private EmittedResult computeEmitFunction(ref doir.query.QueryEngine engine, Fun
 		result.pendingReason = lowered.pendingReason;
 		return result;
 	}
-	const allocated = doir.query.query!AllocateRegisters(engine, key);
-	if (allocated is null || !allocated.ok) {
-		result.outcome = doir.core.lowering.Lowered.failed;
-		return result;
+	doir.core.regalloc.AllocationResult emptyAllocation;
+	const(doir.core.regalloc.AllocationResult)* activeAllocation = &emptyAllocation;
+	if (!state.useExternalRegalloc) {
+		const allocated = doir.query.query!AllocateRegisters(engine, key);
+		if (allocated is null || !allocated.ok) {
+			result.outcome = doir.core.lowering.Lowered.failed;
+			return result;
+		}
+		activeAllocation = &allocated.allocation;
 	}
 	auto emission = state.emission;
 	assert(emission !is null, "EmitState.emission must be bound before EmitFunction runs");
@@ -1140,7 +1224,7 @@ private EmittedResult computeEmitFunction(ref doir.query.QueryEngine engine, Fun
 		hooks.context = state.bridgeContext;
 		useHooks = true;
 	}
-	result.outcome = doir.core.emit.emitBoundFunction(state.core, *evaluation, *emission, key, lowered.lowered, allocated.allocation, result.contribution, useHooks ? &hooks : null);
+	result.outcome = doir.core.emit.emitBoundFunction(state.core, *evaluation, *emission, key, lowered.lowered, *activeAllocation, result.contribution, useHooks ? &hooks : null);
 	if (result.outcome == doir.core.lowering.Lowered.pending) {
 		result.pendingAt = evaluation.pendingAt;
 		result.pendingReason = evaluation.pendingReason;
@@ -1199,7 +1283,8 @@ private PlacedResult computePlaceSections(ref doir.query.QueryEngine engine, Pla
 		return result;
 	immutable useExportEntry = !state.emitProgramRoot && state.exportedEntries.length > 0;
 	immutable entrySymbol = useExportEntry ? state.exportedEntries[0] : key.program;
-	immutable ok = doir.core.emission.placeSections(*evaluation, *emission, key.target, entrySymbol, fp.dynarray.slice(items), fp.dynarray.slice(imports), result.placed, fp.dynarray.slice(callTargets));
+	auto placeRelocContext = TargetRelocDispatchContext(state, evaluation, emission, key.target, key.program);
+	immutable ok = doir.core.emission.placeSections(*evaluation, *emission, key.target, entrySymbol, fp.dynarray.slice(items), fp.dynarray.slice(imports), result.placed, fp.dynarray.slice(callTargets), &placeTargetRelocationCallback, &placeRelocContext);
 	result.outcome = ok ? doir.core.lowering.Lowered.done : doir.core.lowering.Lowered.failed;
 	transferDiagnostics(engine, *evaluation, reported);
 	if (evaluation.refused) {
@@ -1489,6 +1574,58 @@ doir.core.lowering.Lowered runWriteBundle(ref EmitState state, ref doir.core.eva
 		}
 	}
 	return mapCoreOutcome(evaluation, doir.core.emit.runZeroArgBody(state.core, evaluation, site, writer, bundleRoot), evaluation.pendingAt, evaluation.pendingReason);
+}
+
+private struct TargetRelocDispatchContext {
+	EmitState* state = null;
+	doir.core.evaluation.Evaluation* evaluation = null;
+	doir.core.emission.Emission* emission = null;
+	ecrs.registry.EntityId target = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId fallbackSite = ecrs.registry.invalidEntity;
+}
+
+private doir.core.emission.TargetRelocationOutcome invokeTargetRelocationHook(ref TargetRelocDispatchContext context, ecrs.registry.EntityId site, size_t sectionHandle, ulong offset, ulong kind, ulong targetAddr, ulong placeAddr, long addend, ubyte* sectionBytes, size_t sectionSize) @trusted {
+	if (context.state is null || context.evaluation is null || context.emission is null)
+		return doir.core.emission.TargetRelocationOutcome.unresolved;
+	immutable hook = doir.core.emit.findTargetHook(*context.evaluation, context.target, "apply_relocation");
+	if (hook == ecrs.registry.invalidEntity)
+		return doir.core.emission.TargetRelocationOutcome.unresolved;
+	if (context.state.comptime is null) {
+		return doir.core.emit.applyTargetRelocation(context.state.core, *context.evaluation, *context.emission, context.target, site, sectionHandle, offset, kind, targetAddr, placeAddr, addend, sectionBytes, sectionSize);
+	}
+	doir.core.emission.PatchOverlay savedOverlay;
+	savedOverlay = context.emission.patchOverlay;
+	context.emission.patchOverlay = doir.core.emission.PatchOverlay(sectionHandle, sectionBytes, sectionSize, true);
+	scope(exit) context.emission.patchOverlay = savedOverlay;
+	doir.core.components.semantics.Comptime[6] passed = [
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], sectionHandle, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], offset, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], kind, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], targetAddr, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], placeAddr, doir.core.components.semantics.ComptimeKind.integer),
+		doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], cast(ulong) addend, doir.core.components.semantics.ComptimeKind.integer),
+	];
+	doir.core.components.semantics.Comptime result;
+	final switch (doir.comptime.evaluate(*context.state.comptime, *context.evaluation, site, hook, passed[], result, doir.comptime.FailurePolicy.reportErrors)) {
+		case doir.core.host.HookResult.done:
+			immutable resolved = result.kind == doir.core.components.semantics.ComptimeKind.integer && result.bits != 0;
+			return resolved ? doir.core.emission.TargetRelocationOutcome.resolved : doir.core.emission.TargetRelocationOutcome.unresolved;
+		case doir.core.host.HookResult.pending, doir.core.host.HookResult.failed:
+			return doir.core.emission.TargetRelocationOutcome.failed;
+	}
+}
+
+private doir.core.emission.TargetRelocationOutcome placeTargetRelocationCallback(void* rawContext, ref doir.core.evaluation.Evaluation, ref const doir.core.emission.Relocation reloc, ulong targetAddr, ulong placeAddr, ubyte* sectionBytes, size_t sectionSize) @trusted {
+	auto context = cast(TargetRelocDispatchContext*) rawContext;
+	if (context is null) return doir.core.emission.TargetRelocationOutcome.unresolved;
+	return invokeTargetRelocationHook(*context, reloc.site, reloc.section, reloc.offset, cast(ulong) reloc.kind, targetAddr, placeAddr, reloc.addend, sectionBytes, sectionSize);
+}
+
+private bool jitTargetRelocationCallback(void* rawContext, size_t sectionHandle, ulong offset, ulong kind, ulong targetAddr, ulong placeAddr, long addend, ubyte* sectionData, size_t sectionSize) @trusted {
+	auto context = cast(TargetRelocDispatchContext*) rawContext;
+	if (context is null) return false;
+	return invokeTargetRelocationHook(*context, context.fallbackSite, sectionHandle, offset, kind, targetAddr, placeAddr, addend, sectionData, sectionSize)
+		== doir.core.emission.TargetRelocationOutcome.resolved;
 }
 
 private doir.core.lowering.Lowered runWriteObject(ref EmitState state, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId program, ecrs.registry.EntityId target) {

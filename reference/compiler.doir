@@ -700,13 +700,14 @@ compiler : namespace = {
 	relocate_t : type = (s: section, offset: pointer_sized, target: entity, kind: pointer_sized, addend: pointer_sized) -> pointer_sized	// Comptime
 	relocate : relocate_t
 	relocations : namespace = {
-		// The kinds, neutral of format: a writer maps each onto its own (`R_X86_64_PC32`, `IMAGE_REL_AMD64_REL32`, `R_X86_64_TPOFF32`, `R_X86_64_GOTTPOFF`).
+		// Portable built-in kinds 0..5 (6..63 reserved; >= 64 target-defined and dispatched to optional `compiler_impl.apply_relocation`, `O-Fixup`).
 		absolute_64 : pointer_sized = 0
 		absolute_32 : pointer_sized = 1
 		pc_relative_32 : pointer_sized = 2
 		thread_local_offset_32 : pointer_sized = 3
 		thread_local_indirect_offset_32 : pointer_sized = 4
 		got_pc_relative_32 : pointer_sized = 5
+		first_target : pointer_sized = 64
 		// The relocations placement left to the writer, indexed from 0: imports, and every one when the format writes a relocatable object.
 		count : sections.count_t
 		index_t : type = (i: pointer_sized) -> pointer_sized	// Comptime

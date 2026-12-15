@@ -852,7 +852,9 @@ private bool writeRegallocCoreAttribute(ref doir.core.evaluation.Evaluation eval
 			if ((layout.calleeSavedMask & (1UL << reg)) == 0) continue;
 			if (written < doir.core.components.lowering.maxCalleeSavedRegisters) layout.calleeSaved[written++] = reg;
 		}
-		layout.calleeSavedCount = fields[2].bits != 0 ? cast(uint) fields[2].bits : written;
+		immutable requested = cast(uint) fields[2].bits;
+		immutable withinWritten = requested != 0 && requested <= written;
+		layout.calleeSavedCount = withinWritten ? requested : written;
 		return writePerTargetOwned(evaluation, target, layout);
 	}
 	if (coreId == Core.stackOffset) {

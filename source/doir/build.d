@@ -5637,3 +5637,99 @@ version(unittest) private bool hasDiagnostic(ref const Build build, const(char)[
 		assert(fp.string.slice(arts[1].path) == "built_app.c", "second artifact is C11");
 	}
 }
+
+@system unittest { // Phase 15.6 Wave B: target-defined relocation kind >= 64 resolved inside `jit_load_memory` via pure-DOIR `compiler_impl.apply_relocation`
+	version(Posix) version(X86_64) {
+		static if (fp.pointer.executableMemorySupported) {
+			enum jitCustomBackends = "x64_jit_reloc : namespace = {\n"
+				~ "\tarch_path : compiler.byte_pointer = \"../architectures/architecture.x86.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(arch_path)\n"
+				~ "\tabi_path : compiler.byte_pointer = \"../abis/abi.x86_64.sysv.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(abi_path)\n"
+				~ "\tos_path : compiler.byte_pointer = \"../os/os.freestanding.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(os_path)\n"
+				~ "\tformat_path : compiler.byte_pointer = \"../formats/format.jit.doir\"\n\t_ : compiler.pointer_sized = compiler.paste_file(format_path)\n"
+				~ "\texport host_api : namespace = {\n"
+				~ "\t\thost_lib_name : compiler.byte_pointer = \"doir-host\"\n\t\tself_lib : compiler.library = compiler.load_library(host_lib_name)\n"
+				~ "\t\tbonus_t : type = (v: machine.u64) -> machine.u64\n\t\t_ : type = compiler.never_comptime(bonus_t)\n"
+				~ "\t\texport host_bonus : bonus_t\n"
+				~ "\t\tbonus_sym : compiler.byte_pointer = \"host_bonus\"\n\t\t_ : _ = compiler.set_symbol_name(host_bonus, bonus_sym)\n"
+				~ "\t\t_ : _ = compiler.load_from_library(self_lib, host_bonus)\n"
+				~ "\t\tcall_bonus_custom_t : type = (target_fn: compiler.entity, v: machine.u64) -> machine.u64\n"
+				~ "\t\t_ : type = compiler.never_comptime(call_bonus_custom_t)\n"
+				~ "\t\texport call_bonus_custom : call_bonus_custom_t = {\n"
+				~ "\t\t\tzero : compiler.pointer_sized = 0\n\t\t\top_b8 : compiler.pointer_sized = 0xB8\n\t\t\top_e8 : compiler.pointer_sized = 0xE8\n"
+				~ "\t\t\tb_aa : compiler.pointer_sized = 0xAA\n\t\t\tb_bb : compiler.pointer_sized = 0xBB\n\t\t\tb_cc : compiler.pointer_sized = 0xCC\n\t\t\tb_dd : compiler.pointer_sized = 0xDD\n"
+				~ "\t\t\tneg4 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFFC\n"
+				~ "\t\t\targ_reg : compiler.assembler.register = compiler.assembler.register_for(machine.u64, v)\n"
+				~ "\t\t\tout_reg : compiler.assembler.register = compiler.assembler.return_register(machine.u64)\n"
+				~ "\t\t\t_ : compiler.pointer_sized = x64.mov_rr(machine.rdi, arg_reg)\n"
+				~ "\t\t\t_ : compiler.pointer_sized = x64.emit_byte(op_b8)\n\t\t\t_ : compiler.pointer_sized = x64.emit_u32(zero)\n"
+				~ "\t\t\t_ : compiler.pointer_sized = x64.emit_byte(op_e8)\n"
+				~ "\t\t\tpos : compiler.pointer_sized = compiler.position(object.code)\n"
+				~ "\t\t\t_ : compiler.pointer_sized = x64.emit_byte(b_aa)\n\t\t\t_ : compiler.pointer_sized = x64.emit_byte(b_bb)\n"
+				~ "\t\t\t_ : compiler.pointer_sized = x64.emit_byte(b_cc)\n\t\t\t_ : compiler.pointer_sized = x64.emit_byte(b_dd)\n"
+				~ "\t\t\t_ : compiler.pointer_sized = compiler.relocate(object.code, pos, target_fn, compiler.relocations.first_target, neg4)\n"
+				~ "\t\t\t_ : compiler.pointer_sized = x64.mov_rr(out_reg, machine.rax)\n"
+				~ "\t\t\t_ : machine.u64 = compiler.indicate_return(machine.u64)\n"
+				~ "\t\t}\n"
+				~ "\t}\n"
+				~ "\texport compiler_impl : namespace = {\n"
+				~ "\t\tapply_relocation_t : type = (section: compiler.section, offset: compiler.pointer_sized, kind: compiler.pointer_sized, target_addr: compiler.u64, place_addr: compiler.u64, addend: compiler.i64) -> compiler.bit\n"
+				~ "\t\t_ : type = compiler.always_comptime(apply_relocation_t)\n"
+				~ "\t\tapply_relocation : apply_relocation_t = {\n"
+				~ "\t\t\tone_p : compiler.pointer_sized = 1\n\t\t\ttwo_p : compiler.pointer_sized = 2\n\t\t\tthree_p : compiler.pointer_sized = 3\n"
+				~ "\t\t\texp_aa : compiler.byte = 0xAA\n\t\t\tbit_zero : compiler.bit = 0\n\t\t\tbit_one : compiler.bit = 1\n"
+				~ "\t\t\tis_custom : machine.u1 = std.integer.is_equal(kind, compiler.relocations.first_target)\n"
+				~ "\t\t\tcur0 : compiler.byte = compiler.sections.byte_at(section, offset)\n"
+				~ "\t\t\tsent_ok : machine.u1 = std.integer.is_equal(cur0, exp_aa)\n"
+				~ "\t\t\tdo_it : machine.u1 = std.logical_and(is_custom, sent_ok)\n"
+				~ "\t\t\tpatch_blk : block = {\n"
+				~ "\t\t\t\ts8 : compiler.u64 = 8\n\t\t\t\ts16 : compiler.u64 = 16\n\t\t\t\ts24 : compiler.u64 = 24\n"
+				~ "\t\t\t\toff1 : compiler.pointer_sized = std.integer.add(offset, one_p)\n"
+				~ "\t\t\t\toff2 : compiler.pointer_sized = std.integer.add(offset, two_p)\n"
+				~ "\t\t\t\toff3 : compiler.pointer_sized = std.integer.add(offset, three_p)\n"
+				~ "\t\t\t\taddend_u : compiler.u64 = std.reinterpret_bits(addend)\n"
+				~ "\t\t\t\tdest : compiler.u64 = std.integer.add(target_addr, addend_u)\n"
+				~ "\t\t\t\tdisp : compiler.u64 = std.integer.subtract(dest, place_addr)\n"
+				~ "\t\t\t\tb0 : compiler.byte = std.numbers.truncate(disp)\n"
+				~ "\t\t\t\tw1 : compiler.u64 = std.shift_right(disp, s8)\n\t\t\t\tb1 : compiler.byte = std.numbers.truncate(w1)\n"
+				~ "\t\t\t\tw2 : compiler.u64 = std.shift_right(disp, s16)\n\t\t\t\tb2 : compiler.byte = std.numbers.truncate(w2)\n"
+				~ "\t\t\t\tw3 : compiler.u64 = std.shift_right(disp, s24)\n\t\t\t\tb3 : compiler.byte = std.numbers.truncate(w3)\n"
+				~ "\t\t\t\t_ : compiler.byte = compiler.patch(section, offset, b0)\n"
+				~ "\t\t\t\t_ : compiler.byte = compiler.patch(section, off1, b1)\n"
+				~ "\t\t\t\t_ : compiler.byte = compiler.patch(section, off2, b2)\n"
+				~ "\t\t\t\t_ : compiler.byte = compiler.patch(section, off3, b3)\n"
+				~ "\t\t\t\t_ : _ = std.block_result(bit_one)\n"
+				~ "\t\t\t}\n"
+				~ "\t\t\tskip_blk : block = { _ : _ = std.block_result(bit_zero) ; }\n"
+				~ "\t\t\tout_bit : compiler.bit = std.if(do_it, patch_blk, skip_blk)\n"
+				~ "\t\t\t_ : _ = std.return(out_bit)\n"
+				~ "\t\t}\n"
+				~ "\t}\n"
+				~ "}\n"
+				~ "export targets : namespace = {\n"
+				~ "\texport jit_reloc : compiler.level = compiler.levels.make(x64_jit_reloc)\n"
+				~ "\t_ : compiler.level = compiler.levels.lower_to(jit_reloc, compiler.levels.builtin, x64_jit_reloc.object.jit_schedule)\n"
+				~ "\t_ : compiler.level = compiler.levels.lower_to(std.level, jit_reloc, x64_jit_reloc.machine.std_schedule)\n"
+				~ "\t_ : compiler.level = compiler.levels.set_host(jit_reloc)\n"
+				~ "}\n";
+			enum jitCustomProgram = "// backends: bin/wave_b_jit_reloc_backends.doir\n"
+				~ "c42 : std.numbers.u64 = 42\n"
+				~ "r42 : std.numbers.u64 = std.comptime_to_runtime(c42)\n"
+				~ "fn_ent : compiler.entity = std.meta.entity_of(host_api.host_bonus)\n"
+				~ "dummy : std.numbers.u64 = host_api.host_bonus(r42)\n"
+				~ "custom : std.numbers.u64 = host_api.call_bonus_custom(fn_ent, dummy)\n"
+				~ "_ : std.numbers.u64 = std.return(custom)\n";
+			assert(fp.io.writeFile("bin/wave_b_jit_reloc_backends.doir", jitCustomBackends), "writes Wave B JIT custom-reloc backend");
+			scope(exit) cast(void) fp.io.removeFile("bin/wave_b_jit_reloc_backends.doir");
+			Build jitBuild;
+			scope(exit) free(jitBuild);
+			jitBuild.jitResolver = &testJitHostResolver;
+			assert(open(jitBuild, Prelude.init, "wave_b_jit_reloc_prog.doir", jitCustomProgram), "opens Wave B JIT custom-reloc program");
+			assert(evaluate(jitBuild) == Outcome.built, "Wave B JIT custom-reloc build succeeds");
+			assert(jitBuild.jitImage.ok, "Wave B JIT LoadedImage is W^X sealed");
+			alias EntryFn = extern(C) ulong function() @nogc nothrow;
+			auto entryFn = cast(EntryFn) jitBuild.jitImage.entryAddress;
+			// 42 + 100 (normal host_bonus) + 100 (custom kind=64 host_bonus patched in jit_load_memory) == 242
+			assert(entryFn() == 242, "JIT code patched by pure-DOIR compiler_impl.apply_relocation returns 242");
+		}
+	}
+}

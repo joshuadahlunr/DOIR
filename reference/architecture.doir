@@ -74,6 +74,11 @@ export compiler_impl : namespace = {
 	// Emits an indirect jump stub into `section` transferring control from `stub_address` through pointer slot `slot_address` (`O-Format`).
 	import_stub_t : type = (section: compiler.section, stub_address: compiler.pointer_sized, slot_address: compiler.pointer_sized) -> compiler.pointer_sized
 	emit_import_stub : import_stub_t
+
+	// Optional ISA relocation patcher invoked during local fixups, `place_sections`, and `jit_load_memory` for target-defined kinds >= 64 (`O-Fixup`).
+	// Reads existing bytes via `compiler.sections.byte_at` and patches via `compiler.patch`; return 1 if resolved, or 0 to leave the relocation in `compiler.relocations.*`.
+	apply_relocation_t : type = (section: compiler.section, offset: compiler.pointer_sized, kind: compiler.pointer_sized, target_addr: compiler.u64, place_addr: compiler.u64, addend: compiler.i64) -> compiler.bit
+	apply_relocation : apply_relocation_t
 }
 
 // Required minimal backend primitives (`T-Sig`, `I-Extern`, `reference/architecture.doir`): every other `std` operation runs in software from `std/standard.emulated.doir` unless overridden below.
