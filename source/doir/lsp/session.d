@@ -7,8 +7,10 @@ static import doir.components.source;
 static import doir.core.imports;
 static import doir.core.strings;
 static import doir.format;
+static import doir.frontend;
 static import doir.lsp.positions;
 static import doir.lsp.semantics;
+static import doir.parser;
 static import doir.query;
 static import doir.source;
 static import ecrs.context;
@@ -31,6 +33,79 @@ package(doir) struct Opened {
 	long version_; ///
 	bool open; /// Closed documents keep their file, so reopening one finds it.
 	bool stale; /// Changed since its diagnostics were last published.
+	bool foreign; /// True when the document is handled by a non-`.doir` `I-Language` frontend.
+	bool foreignLowered; /// True once the current foreign text has been lowered into `file`'s `FileRoot`.
+	fp.string.String frontendName; /// Registered frontend name for foreign documents; owned.
+	ecrs.context.Context cstStore; /// Isolated ECRS store holding a foreign document's live `libparse` CST.
+	ecrs.registry.EntityId cstRoot = ecrs.registry.invalidEntity; /// Live CST root inside `cstStore`.
+	bool hasCst; /// True when `cstStore` was initialized and holds a live CST.
+}
+
+/// Releases owned strings and live `libparse` CST storage belonging to `opened`.
+///
+/// Params:
+///   opened = Opened document entry to clean up.
+///
+/// Examples:
+/// ---
+/// Opened item;
+/// freeOpened(item);
+/// assert(!item.hasCst);
+/// ---
+package(doir) void freeOpened(ref Opened opened) @trusted {
+	fp.string.free(opened.uri);
+	fp.string.free(opened.frontendName);
+	if (opened.hasCst) {
+		ecrs.context.free(opened.cstStore);
+		opened.cstStore = ecrs.context.Context.init;
+		opened.cstRoot = ecrs.registry.invalidEntity;
+		opened.hasCst = false;
+	}
+}
+
+/// Returns the registered `FrontendEntry` for a foreign `opened` document, or null if not foreign or unavailable.
+///
+/// Params:
+///   session = Active LSP session.
+///   opened = Opened document entry.
+///
+/// Returns: Pointer to the matching `FrontendEntry`, or null.
+///
+/// Examples:
+/// ---
+/// Session session;
+/// Opened item;
+/// assert(frontendEntryOf(session, item) is null);
+/// ---
+package(doir) doir.frontend.FrontendEntry* frontendEntryOf(ref Session session, ref const Opened opened) @trusted {
+	if (!opened.foreign || session.workspace is null || !session.workspace.opened) return null;
+	const name = fp.string.slice(opened.frontendName);
+	if (name.length == 0) return null;
+	return doir.frontend.findFrontend(session.workspace.base.frontends, name);
+}
+
+/// Returns the compiled `libparse` grammar for `opened` (DOIR's singleton grammar or its registered PEG frontend), or null if none applies.
+///
+/// Params:
+///   session = Active LSP session.
+///   opened = Opened document entry.
+///
+/// Returns: Pointer to the active `parse.grammar.CompiledGrammar`, or null.
+///
+/// Examples:
+/// ---
+/// Session session;
+/// Opened item;
+/// assert(grammarOf(session, item) !is null);
+/// ---
+package(doir) const(doir.frontend.CompiledGrammar)* grammarOf(ref Session session, ref const Opened opened) @trusted {
+	if (!opened.foreign) {
+		const grammar = doir.parser.doirGrammar();
+		return grammar is null ? null : &grammar.compiled;
+	}
+	auto entry = frontendEntryOf(session, opened);
+	if (entry is null || !doir.frontend.ensureCompiled(*entry)) return null;
+	return &entry.compiledGrammar;
 }
 
 /// A background imported `.doir` file loaded from disk into the server's store for cross-file navigation.
@@ -536,7 +611,7 @@ version (unittest) {
 	/// ---
 	package(doir) void free(ref Fixture fixture) @trusted {
 		freeImported(fixture.session);
-		foreach (ref opened; fp.dynarray.slice(fixture.session.opened)) fp.string.free(opened.uri);
+		foreach (ref opened; fp.dynarray.slice(fixture.session.opened)) freeOpened(opened);
 		fp.dynarray.free(fixture.session.opened);
 		bc.json.free(fixture.request);
 		bc.json.free(fixture.requestId);

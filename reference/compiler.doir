@@ -614,6 +614,37 @@ compiler : namespace = {
 		// Structural `IR-Invariants` and `T-Legal` verifier callable directly from passes or frontends.
 		verify_t : type = (scope: entity) -> bit	// Comptime
 		verify : verify_t
+		// Lossless CST navigation and source slicing for `I-Language` frontends (`AT-Core` IDs 24..28).
+		syntax_child_at : indexed_t
+		syntax_text_t : type = (cst_root: entity, start_byte: pointer_sized, byte_length: pointer_sized) -> byte_pointer	// Comptime
+		syntax_text : syntax_text_t
+		string_equal_t : type = (left: byte_pointer, right: byte_pointer) -> bit	// Comptime
+		string_equal : string_equal_t
+		string_concat_t : type = (left: byte_pointer, right: byte_pointer) -> byte_pointer	// Comptime
+		string_concat : string_concat_t
+		string_from_u64_t : type = (value: u64) -> byte_pointer	// Comptime
+		string_from_u64 : string_from_u64_t
+		// Pre-resolution AST constructors allowing `I-Language` frontends to emit ECRS IR directly without text round-trips (`IR-Build`).
+		create_lookup_call_t : type = (block: entity, insert_before: entity, name: byte_pointer, type_path: byte_pointer, callee_path: byte_pointer) -> entity	// Comptime
+		create_lookup_call : create_lookup_call_t
+		append_lookup_argument_t : type = (call: entity, argument_path: byte_pointer) -> entity	// Comptime
+		append_lookup_argument : append_lookup_argument_t
+		create_lookup_reference_t : type = (block: entity, insert_before: entity, name: byte_pointer, type_path: byte_pointer, value_path: byte_pointer) -> entity	// Comptime
+		create_lookup_reference : create_lookup_reference_t
+		create_lookup_literal_t : type = (block: entity, insert_before: entity, name: byte_pointer, type_path: byte_pointer, literal_text: byte_pointer) -> entity	// Comptime
+		create_lookup_literal : create_lookup_literal_t
+		create_lookup_block_t : type = (block: entity, insert_before: entity, name: byte_pointer, type_path: byte_pointer) -> entity	// Comptime
+		create_lookup_block : create_lookup_block_t
+		create_lookup_valueless_t : type = (block: entity, insert_before: entity, name: byte_pointer, type_path: byte_pointer) -> entity	// Comptime
+		create_lookup_valueless : create_lookup_valueless_t
+		create_lookup_function_type_t : type = (parent: entity, insert_before: entity, name: byte_pointer, return_type_path: byte_pointer) -> entity	// Comptime
+		create_lookup_function_type : create_lookup_function_type_t
+		create_lookup_parameter_t : type = (function_type: entity, name: byte_pointer, type_path: byte_pointer, default_text: byte_pointer) -> entity	// Comptime
+		create_lookup_parameter : create_lookup_parameter_t
+		set_type_entity_t : type = (target: entity, type_entity: entity) -> entity	// Comptime
+		set_type_entity : set_type_entity_t
+		set_source_span_t : type = (target: entity, cst_root: entity, byte_start: pointer_sized, byte_end: pointer_sized) -> entity	// Comptime
+		set_source_span : set_source_span_t
 	}
 
 	// Call introspection primitives for compiler_impl hooks (L-Mono, T-Bridge).
@@ -806,6 +837,17 @@ compiler : namespace = {
 		bind_pass : bind_pass_t
 		// Binds `name` to the read-only function `f` as a memoized incremental query with automatic ECRS read tracking and early cutoff (`Q-Library`, `M-Freeze`).
 		bind_query : bind_pass_t
+		// Registers raw-byte frontend function `f` under language `name` (`I-Language`).
+		bind_frontend : bind_pass_t
+		// Registers declarative `libparse` PEG grammar `peg_source` and CST lowerer `lower_fn` under language `name` (`I-Language`).
+		bind_peg_frontend_t : type = (T: deduced type, name: byte_pointer, peg_source: byte_pointer, lower_fn: T) -> T	// Comptime
+		bind_peg_frontend : bind_peg_frontend_t
+		// Maps file extension `ext` (such as `".doirp"`) to registered frontend `name` (`I-Language`).
+		bind_frontend_extension_t : type = (ext: byte_pointer, name: byte_pointer) -> byte_pointer	// Comptime
+		bind_frontend_extension : bind_frontend_extension_t
+		// Registers optional source formatter `format_fn` for frontend `name`, invoked by `doir lsp` formatting requests (`I-Language`).
+		bind_frontend_formatter_t : type = (T: deduced type, name: byte_pointer, format_fn: T) -> T	// Comptime
+		bind_frontend_formatter : bind_frontend_formatter_t
 		// The builtin block as a level: a level that lowers onto it with passes is a target.
 		builtin : level
 		// Marks the target that runs the program's root as a script (L-Entry).

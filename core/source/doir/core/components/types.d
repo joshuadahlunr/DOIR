@@ -615,6 +615,15 @@ struct SyntaxDiagnostic {
 	ubyte severity = 2; /// Severity (`0=info, 1=warning, 2=error`).
 }
 
+/// Verbatim source text and file origin attached to a CST root entity for Level-0 `syntax_text` and `set_source_span` (`I-Language`, `AT-Source`).
+struct SyntaxSource {
+	doir.core.strings.StringId file = doir.core.strings.unnamed; /// Interned source file path.
+	doir.core.strings.StringId text = doir.core.strings.unnamed; /// Interned verbatim UTF-8 source text.
+	uint baseByteOffset = 0; /// Starting byte offset in the enclosing file (non-zero for embedded `language "..." { ... }` blocks).
+	uint baseLine = 1; /// 1-based starting line number in `file`.
+	uint baseColumn = 1; /// 1-based starting column number on `baseLine`.
+}
+
 /// Alias analysis scope metadata attached to a memory access or pointer (`AT-Core` ID 29, `E-Remap`).
 struct AliasScope {
 	mixin ecrs.relation.Relates!"domain";

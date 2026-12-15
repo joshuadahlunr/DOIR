@@ -9,6 +9,7 @@ static import fp.dynarray;
 static import fp.pointer;
 static import fp.rope;
 static import fp.string;
+static import parse.editor;
 
 @nogc nothrow:
 
@@ -31,13 +32,6 @@ package(doir) void selectionRange(ref doir.lsp.session.Session session, bc.json.
 	auto ranges = bc.json.setArray(doir.lsp.session.response(doc, id), "result");
 	foreach (position; bc.json.elements(parameters["positions"])) {
 		immutable at = doir.lsp.session.offsetAt(session, position, text);
-		auto enc = doir.lsp.store.enclosingAt(session, opened.file, at);
-		scope(exit) fp.dynarray.free(enc.chain);
-		auto chain = enc.chain;
-		auto matched = doir.lsp.store.identifierAt(text, at, &session.refused);
-		scope(exit) fp.string.free(matched.name);
-		auto name = matched.name;
-		immutable nameStart = matched.start;
 		size_t lastStart = fp.pointer.notFound, lastEnd;
 		bc.json.Value current;
 		// Each range is the parent of the one before, so one equal to it adds nothing.
@@ -48,6 +42,21 @@ package(doir) void selectionRange(ref doir.lsp.session.Session session, bc.json.
 			lastStart = start;
 			lastEnd = end;
 		}
+		if (opened.foreign && opened.hasCst) {
+			auto ancestors = parse.editor.collectAncestorsAtOffset(opened.cstStore, opened.cstRoot, at);
+			scope(exit) fp.dynarray.free(ancestors);
+			foreach (ref node; fp.dynarray.slice(ancestors))
+				level(node.span.startByte, node.span.endByte);
+			level(0, fp.rope.size(text));
+			continue;
+		}
+		auto enc = doir.lsp.store.enclosingAt(session, opened.file, at);
+		scope(exit) fp.dynarray.free(enc.chain);
+		auto chain = enc.chain;
+		auto matched = doir.lsp.store.identifierAt(text, at, &session.refused);
+		scope(exit) fp.string.free(matched.name);
+		auto name = matched.name;
+		immutable nameStart = matched.start;
 		level(name.isNull ? at : nameStart, name.isNull ? at : nameStart + fp.string.size(name));
 		foreach_reverse (ref fixture; fp.dynarray.slice(chain)) level(fixture.start, fixture.end);
 		level(0, fp.rope.size(text));

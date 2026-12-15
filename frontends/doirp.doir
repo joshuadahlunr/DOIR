@@ -1,0 +1,2639 @@
+// Native pure-DOIR `DOIR+` frontend (`I-Language`, `roadmap.md` Phase 15.6 Wave C).
+// Registered lazily in `builtin.doir` via `compiler.levels.bind_peg_frontend("doirp", ...)` and `bind_frontend_extension(".doirp", "doirp")`.
+// Parses `.doirp` files and embedded `language "doirp" { ... }` blocks with `libparse`, then walks the ECRS CST (`AT-Core` IDs 24..28) and emits DOIR IR directly via `compiler.builder` with `AT-Source` spans and `S-Error` recovery.
+
+grammar : compiler.byte_pointer = """"
+@top
+plus_program <- _ (statement / bad_top_stmt)* !.
+
+statement <- (declaration / expression_statement) ~stmt_err(recover_stmt)
+
+@symbol
+declaration <- exported? Identifier wsc (inferred / declared) wsc statement_end
+
+exported <- export_kw
+inferred <- ':=' ^stmt_err _ expr
+declared <- ':' ^stmt_err _ plus_type (wsc '=' ^stmt_err _ expr)?
+expression_statement <- expr wsc statement_end
+statement_end <- (SourceInfo wsc)? (Terminator / &'}' / !.) _
+
+expr <- pipe_expr (wsc type_annot)?
+type_annot <- ':' _ plus_type
+pipe_expr <- infix_expr (wsc pipe)*
+pipe <- '|>' _ call_modifier? Identifier (wsc call_suffix)?
+infix_expr <- call_expr (wsc infix)*
+infix <- '`' wsc Identifier wsc '`' _ call_expr
+call_expr <- call_modifier? primary (wsc call_suffix)*
+call_modifier <- call_mod_kw
+
+@parens
+call_suffix <- '(' _ (expr _ (',' _ expr _)*)? ')'
+
+primary <- function_literal / function_type / paren_expr / plus_block / Constant / Identifier
+function_literal <- function_type wsc (fn_arrow_body / fn_block_body)
+fn_arrow_body <- '=>' _ expr
+fn_block_body <- '=' _ plus_block
+
+@parens
+paren_expr <- '(' _ expr _ ')'
+
+@braces
+plus_block <- ('{' ^block_err _ (statement / bad_block_stmt)* '}') ~block_err('')
+
+plus_type <- function_type / type_call / Identifier
+type_call <- Identifier wsc call_suffix
+
+@parens
+function_type <- '(' _ (plus_parameter _ (',' _ plus_parameter _)*)? ')' (wsc return_type)?
+return_type <- '->' _ plus_type
+plus_parameter <- Identifier _ ':' _ (deduced / plus_type (wsc param_default)?)
+param_default <- '=' _ (Constant / Identifier)
+deduced <- deduced_kw
+
+Identifier <- ident_tok
+Constant <- StringConst / ScalarConst
+StringConst <- RawString / StringLiteral
+ScalarConst <- CharLiteral / NumberConstant
+SourceInfo <- source_info_tok
+
+@inline
+recover_comment <- '/*' (!'*/' .)* '*/'?
+
+recover_brace <- '{' (recover_brace / recover_comment / LineComment / RawString / StringLiteral / CharLiteral / ![{}] .)* '}'
+
+@inline
+recover_atom <- recover_brace / recover_comment / LineComment / RawString / StringLiteral / CharLiteral / !(';' / '\n' / '\r' / '}') .
+
+@inline
+recover_stmt <- recover_atom* (';' / '\r\n' / '\n' / '\r')? _
+
+@inline
+recover_top_stmt <- ((recover_brace / recover_comment / LineComment / RawString / StringLiteral / CharLiteral / !(';' / '\n' / '\r') .)+ (';' / '\r\n' / '\n' / '\r')? / (';' / '\r\n' / '\n' / '\r')) _
+
+@inline
+recover_block_stmt <- (recover_atom+ (';' / '\r\n' / '\n' / '\r')? / (';' / '\r\n' / '\n' / '\r')) _
+
+bad_top_stmt <- &. ((^stmt_err !'') ~stmt_err(recover_top_stmt))
+
+bad_block_stmt <- !'}' &. ((^stmt_err !'') ~stmt_err(recover_block_stmt))
+
+@token
+@semantic(keyword)
+export_kw <- 'export' !IdentCont _
+
+@token
+@semantic(keyword)
+call_mod_kw <- ('flatten' / 'inline' / 'tail') !IdentCont [ \t]+
+
+@token
+@semantic(keyword)
+deduced_kw <- 'deduced' !IdentCont _ 'type' !IdentCont
+
+@token
+@semantic(identifier)
+ident_tok <- IdentSeg ('.' IdentSeg)*
+
+@inline
+IdentSeg <- '%' '"' StringChar* '"' / IdentStart IdentCont*
+
+@inline
+IdentStart <- [A-Za-z_%]
+
+@inline
+IdentCont <- [A-Za-z0-9_%]
+
+@token
+@semantic(string)
+RawString <- '"""' '"'* (!'"""' .)* '"""' '"'*
+
+@token
+@semantic(string)
+StringLiteral <- '"' StringChar* '"'
+
+@token
+@semantic(string)
+CharLiteral <- '\'' StringChar '\''
+
+@inline
+StringChar <- (!["\n\r\\] .) / ('\\' ['"?\\%abfnrtv]) / ('\\' [0-7]+) / ('\\x' HexDigit+) / ('\\u' HexDigit HexDigit HexDigit HexDigit) / ('\\U' HexDigit HexDigit HexDigit HexDigit HexDigit HexDigit HexDigit HexDigit)
+
+@token
+@semantic(number)
+NumberConstant <- '-'? (HexNumber / BinNumber / DotFloat / DecOrOctNumber)
+
+@inline
+HexNumber <- '0' [xX] (HexDigit+ ('.' HexDigit* HexExponent? / HexExponent)? / '.' HexDigit+ HexExponent?)
+
+@inline
+BinNumber <- '0' [bB] [01_]+
+
+@inline
+DotFloat <- '.' [0-9]+ DecExponent?
+
+@inline
+DecOrOctNumber <- '0' (!([0-9.] / [eE]) / [0-9_]* ('.' [0-9_]* DecExponent? / DecExponent) / [0-7_]*) / [1-9] [0-9_]* ('.' [0-9_]* DecExponent? / DecExponent)?
+
+@inline
+HexDigit <- [a-fA-F0-9]
+
+@inline
+HexExponent <- [pP] [-+]? [0-9]+
+
+@inline
+DecExponent <- [eE] [-+]? [0-9]+
+
+@token
+@semantic(punctuation)
+source_info_tok <- ('<"' (!'"' .)* '":' / '<' (!':' .)* ':') [0-9]+ ('-' [0-9]+)? ':' [0-9]+ ('-' [0-9]+)? '>'
+
+@token
+Terminator <- ';' / '\r\n' / '\n' / '\r'
+
+@trivia
+_ <- ([ \t\r\n] / LongComment / LineComment)*
+
+@trivia
+wsc <- ([ \t] / LongComment / LineComment)*
+
+@trivia
+@semantic(comment)
+LongComment <- '/*' (!'*/' .)* '*/'
+
+@trivia
+@semantic(comment)
+LineComment <- ('//' / '#') (!('\n' / '\r') .)*
+
+@fixit(DP001) {
+	bad:     "$name:Identifier = $val:Constant"
+	good:    "$name := $val"
+	message: "use `:=` for inferred declarations or `: Type =` for typed declarations"
+	title:   "Replace `=` with `:=`"
+	sample:  name = "x", val = "1"
+}
+""""
+
+// --- state and result types --------------------------------------------------
+
+str_ptr : type = compiler.pointer(compiler.byte_pointer)
+ent_ptr : type = compiler.pointer(compiler.entity)
+word_ptr : type = compiler.pointer(compiler.pointer_sized)
+bit_ptr : type = compiler.pointer(compiler.bit)
+
+str_buf_16 : type = {
+	e0 : compiler.byte_pointer
+	e1 : compiler.byte_pointer
+	e2 : compiler.byte_pointer
+	e3 : compiler.byte_pointer
+	e4 : compiler.byte_pointer
+	e5 : compiler.byte_pointer
+	e6 : compiler.byte_pointer
+	e7 : compiler.byte_pointer
+	e8 : compiler.byte_pointer
+	e9 : compiler.byte_pointer
+	e10 : compiler.byte_pointer
+	e11 : compiler.byte_pointer
+	e12 : compiler.byte_pointer
+	e13 : compiler.byte_pointer
+	e14 : compiler.byte_pointer
+	e15 : compiler.byte_pointer
+}
+str_buf_32 : type = {
+	a : str_buf_16
+	b : str_buf_16
+}
+str_buf_64 : type = {
+	a : str_buf_32
+	b : str_buf_32
+}
+str_buf_128 : type = {
+	a : str_buf_64
+	b : str_buf_64
+}
+ent_buf_16 : type = {
+	e0 : compiler.entity
+	e1 : compiler.entity
+	e2 : compiler.entity
+	e3 : compiler.entity
+	e4 : compiler.entity
+	e5 : compiler.entity
+	e6 : compiler.entity
+	e7 : compiler.entity
+	e8 : compiler.entity
+	e9 : compiler.entity
+	e10 : compiler.entity
+	e11 : compiler.entity
+	e12 : compiler.entity
+	e13 : compiler.entity
+	e14 : compiler.entity
+	e15 : compiler.entity
+}
+str_buf_16_ptr : type = compiler.pointer(str_buf_16)
+str_buf_32_ptr : type = compiler.pointer(str_buf_32)
+str_buf_128_ptr : type = compiler.pointer(str_buf_128)
+ent_buf_16_ptr : type = compiler.pointer(ent_buf_16)
+
+lower_state : type = {
+	cst_root : compiler.entity
+	next_id : compiler.u64
+	in_function : compiler.pointer_sized
+	in_type_expr : compiler.pointer_sized
+	fn_types : str_ptr
+	fn_type_count : compiler.pointer_sized
+	fn_type_cap : compiler.pointer_sized
+}
+state_ptr : type = compiler.pointer(lower_state)
+
+// Return metadata written by `lower_expr_into` for expression statements and subexpressions.
+expr_out : type = {
+	name : compiler.byte_pointer
+	entity : compiler.entity
+	is_terminator : compiler.bit
+	is_constant : compiler.bit
+	is_string : compiler.bit
+	is_name : compiler.bit
+	start_byte : compiler.pointer_sized
+	end_byte : compiler.pointer_sized
+}
+expr_out_ptr : type = compiler.pointer(expr_out)
+
+// --- CST inspection helpers --------------------------------------------------
+
+node_rule_name : (node: compiler.entity) -> compiler.byte_pointer = {
+	empty : compiler.byte_pointer = ""
+	has_n : compiler.bit = compiler.attributes.has(node, compiler.attributes.core.id_name)
+	t_b : block = {
+		nm : compiler.attributes.core.name = compiler.attributes.get(node, compiler.attributes.core.id_name)
+		fld : compiler.entity = compiler.entity_of(compiler.attributes.core.name.text)
+		txt : compiler.byte_pointer = compiler.field_of(nm, fld)
+		_ : _ = std.block_result(txt)
+	}
+	f_b : block = {
+		_ : _ = std.block_result(empty)
+	}
+	res : compiler.byte_pointer = std.if(has_n, t_b, f_b)
+	_ : _ = std.return(res)
+}
+
+node_is_rule : (node: compiler.entity, wanted: compiler.byte_pointer) -> compiler.bit = {
+	rname : compiler.byte_pointer = node_rule_name(node)
+	eq : compiler.bit = compiler.builder.string_equal(rname, wanted)
+	_ : _ = std.return(eq)
+}
+
+node_kind : (node: compiler.entity) -> compiler.byte = {
+	z : compiler.byte = 0
+	has_sn : compiler.bit = compiler.attributes.has(node, compiler.attributes.core.id_syntax_node)
+	t_b : block = {
+		sn : compiler.attributes.core.syntax_node = compiler.attributes.get(node, compiler.attributes.core.id_syntax_node)
+		fld : compiler.entity = compiler.entity_of(compiler.attributes.core.syntax_node.kind)
+		k : compiler.byte = compiler.field_of(sn, fld)
+		_ : _ = std.block_result(k)
+	}
+	f_b : block = {
+		_ : _ = std.block_result(z)
+	}
+	res : compiler.byte = std.if(has_sn, t_b, f_b)
+	_ : _ = std.return(res)
+}
+
+node_is_error : (node: compiler.entity) -> compiler.bit = {
+	k : compiler.byte = node_kind(node)
+	is_e : compiler.bit = std.integer.is_equal(k, compiler.attributes.syntax_node_kind.error)
+	is_m : compiler.bit = std.integer.is_equal(k, compiler.attributes.syntax_node_kind.missing)
+	em : compiler.bit = std.logical_or(is_e, is_m)
+	btop : compiler.byte_pointer = "bad_top_stmt"
+	bblk : compiler.byte_pointer = "bad_block_stmt"
+	rname : compiler.byte_pointer = node_rule_name(node)
+	is_bt : compiler.bit = compiler.builder.string_equal(rname, btop)
+	is_bb : compiler.bit = compiler.builder.string_equal(rname, bblk)
+	bad_r : compiler.bit = std.logical_or(is_bt, is_bb)
+	res : compiler.bit = std.logical_or(em, bad_r)
+	_ : _ = std.return(res)
+}
+
+node_start : (node: compiler.entity) -> compiler.pointer_sized = {
+	z : compiler.pointer_sized = 0
+	has_sn : compiler.bit = compiler.attributes.has(node, compiler.attributes.core.id_syntax_node)
+	t_b : block = {
+		sn : compiler.attributes.core.syntax_node = compiler.attributes.get(node, compiler.attributes.core.id_syntax_node)
+		fld : compiler.entity = compiler.entity_of(compiler.attributes.core.syntax_node.start_byte)
+		s : compiler.pointer_sized = compiler.field_of(sn, fld)
+		_ : _ = std.block_result(s)
+	}
+	f_b : block = {
+		_ : _ = std.block_result(z)
+	}
+	res : compiler.pointer_sized = std.if(has_sn, t_b, f_b)
+	_ : _ = std.return(res)
+}
+
+node_len : (node: compiler.entity) -> compiler.pointer_sized = {
+	z : compiler.pointer_sized = 0
+	has_sn : compiler.bit = compiler.attributes.has(node, compiler.attributes.core.id_syntax_node)
+	t_b : block = {
+		sn : compiler.attributes.core.syntax_node = compiler.attributes.get(node, compiler.attributes.core.id_syntax_node)
+		fld : compiler.entity = compiler.entity_of(compiler.attributes.core.syntax_node.byte_length)
+		l32 : compiler.u32 = compiler.field_of(sn, fld)
+		l64 : compiler.pointer_sized = std.numbers.widen(l32)
+		_ : _ = std.block_result(l64)
+	}
+	f_b : block = {
+		_ : _ = std.block_result(z)
+	}
+	res : compiler.pointer_sized = std.if(has_sn, t_b, f_b)
+	_ : _ = std.return(res)
+}
+
+node_end : (node: compiler.entity) -> compiler.pointer_sized = {
+	s : compiler.pointer_sized = node_start(node)
+	l : compiler.pointer_sized = node_len(node)
+	e : compiler.pointer_sized = std.integer.add(s, l)
+	_ : _ = std.return(e)
+}
+
+node_text : (st: state_ptr, node: compiler.entity) -> compiler.byte_pointer = {
+	cst_fld : compiler.entity = compiler.entity_of(lower_state.cst_root)
+	cst_root : compiler.entity = std.pointers.load_field(st, cst_fld)
+	s : compiler.pointer_sized = node_start(node)
+	l : compiler.pointer_sized = node_len(node)
+	txt : compiler.byte_pointer = compiler.builder.syntax_text(cst_root, s, l)
+	_ : _ = std.return(txt)
+}
+
+child_count : (node: compiler.entity) -> compiler.pointer_sized = {
+	z : compiler.pointer_sized = 0
+	has_c : compiler.bit = compiler.attributes.has(node, compiler.attributes.core.id_syntax_children)
+	t_b : block = {
+		sc : compiler.attributes.core.syntax_children = compiler.attributes.get(node, compiler.attributes.core.id_syntax_children)
+		fld : compiler.entity = compiler.entity_of(compiler.attributes.core.syntax_children.count)
+		c : compiler.pointer_sized = compiler.field_of(sc, fld)
+		_ : _ = std.block_result(c)
+	}
+	f_b : block = {
+		_ : _ = std.block_result(z)
+	}
+	res : compiler.pointer_sized = std.if(has_c, t_b, f_b)
+	_ : _ = std.return(res)
+}
+
+find_child : (node: compiler.entity, rule_name: compiler.byte_pointer) -> compiler.entity = {
+	z : compiler.pointer_sized = 0
+	one : compiler.pointer_sized = 1
+	cnt : compiler.pointer_sized = child_count(node)
+	i_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+	out_cell : ent_ptr = std.stack.allocate(compiler.entity)
+	_ : compiler.pointer_sized = std.pointers.store(i_cell, z)
+	_ : compiler.entity = std.pointers.store(out_cell, compiler.invalid_entity)
+	cond : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_cell)
+		cur : compiler.entity = std.pointers.load(out_cell)
+		in_b : compiler.bit = std.integer.is_less(i, cnt)
+		not_f : compiler.bit = compiler.handle_equal(cur, compiler.invalid_entity)
+		go : compiler.bit = std.logical_and(in_b, not_f)
+		_ : _ = std.block_result(go)
+	}
+	step : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_cell)
+		ch : compiler.entity = compiler.builder.syntax_child_at(node, i)
+		m : compiler.bit = node_is_rule(ch, rule_name)
+		t_b : block = {
+			_ : compiler.entity = std.pointers.store(out_cell, ch)
+			_ : _ = std.block_result(std.nothing)
+		}
+		f_b : block = {
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(m, t_b, f_b)
+		ni : compiler.pointer_sized = std.integer.add(i, one)
+		_ : compiler.pointer_sized = std.pointers.store(i_cell, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(cond, step)
+	found : compiler.entity = std.pointers.load(out_cell)
+	_ : _ = std.return(found)
+}
+
+is_valid : (e: compiler.entity) -> compiler.bit = {
+	inv : compiler.bit = compiler.handle_equal(e, compiler.invalid_entity)
+	ok : compiler.bit = std.logical_not(inv)
+	_ : _ = std.return(ok)
+}
+
+// --- state helpers -----------------------------------------------------------
+
+fresh_name : (st: state_ptr, prefix: compiler.byte_pointer) -> compiler.byte_pointer = {
+	id_fld : compiler.entity = compiler.entity_of(lower_state.next_id)
+	cur : compiler.u64 = std.pointers.load_field(st, id_fld)
+	one : compiler.u64 = 1
+	nxt : compiler.u64 = std.integer.add(cur, one)
+	_ : compiler.u64 = std.pointers.store_field(st, id_fld, nxt)
+	num_s : compiler.byte_pointer = compiler.builder.string_from_u64(cur)
+	res : compiler.byte_pointer = compiler.builder.string_concat(prefix, num_s)
+	_ : _ = std.return(res)
+}
+
+stamp_span : (st: state_ptr, target: compiler.entity, start_b: compiler.pointer_sized, end_b: compiler.pointer_sized) -> void = {
+	ok : compiler.bit = is_valid(target)
+	t_b : block = {
+		cst_fld : compiler.entity = compiler.entity_of(lower_state.cst_root)
+		cst_root : compiler.entity = std.pointers.load_field(st, cst_fld)
+		_ : compiler.entity = compiler.builder.set_source_span(target, cst_root, start_b, end_b)
+		_ : _ = std.block_result(std.nothing)
+	}
+	f_b : block = {
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(ok, t_b, f_b)
+	_ : _ = std.return(std.nothing)
+}
+
+record_fn_type : (st: state_ptr, name: compiler.byte_pointer) -> void = {
+	cnt_fld : compiler.entity = compiler.entity_of(lower_state.fn_type_count)
+	cap_fld : compiler.entity = compiler.entity_of(lower_state.fn_type_cap)
+	arr_fld : compiler.entity = compiler.entity_of(lower_state.fn_types)
+	cnt : compiler.pointer_sized = std.pointers.load_field(st, cnt_fld)
+	cap : compiler.pointer_sized = std.pointers.load_field(st, cap_fld)
+	room : compiler.bit = std.integer.is_less(cnt, cap)
+	t_b : block = {
+		arr : str_ptr = std.pointers.load_field(st, arr_fld)
+		slot : str_ptr = std.pointers.element_pointer(arr, cnt)
+		_ : compiler.byte_pointer = std.pointers.store(slot, name)
+		one : compiler.pointer_sized = 1
+		nc : compiler.pointer_sized = std.integer.add(cnt, one)
+		_ : compiler.pointer_sized = std.pointers.store_field(st, cnt_fld, nc)
+		_ : _ = std.block_result(std.nothing)
+	}
+	f_b : block = {
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(room, t_b, f_b)
+	_ : _ = std.return(std.nothing)
+}
+
+is_known_fn_type : (st: state_ptr, name: compiler.byte_pointer) -> compiler.bit = {
+	z : compiler.pointer_sized = 0
+	one : compiler.pointer_sized = 1
+	b0 : compiler.bit = 0
+	b1 : compiler.bit = 1
+	cnt_fld : compiler.entity = compiler.entity_of(lower_state.fn_type_count)
+	arr_fld : compiler.entity = compiler.entity_of(lower_state.fn_types)
+	cnt : compiler.pointer_sized = std.pointers.load_field(st, cnt_fld)
+	arr : str_ptr = std.pointers.load_field(st, arr_fld)
+	i_cell : word_ptr = std.stack.allocate(compiler.pointer_sized)
+	hit_cell : bit_ptr = std.stack.allocate(compiler.bit)
+	_ : compiler.pointer_sized = std.pointers.store(i_cell, z)
+	_ : compiler.bit = std.pointers.store(hit_cell, b0)
+	cond : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_cell)
+		h : compiler.bit = std.pointers.load(hit_cell)
+		in_b : compiler.bit = std.integer.is_less(i, cnt)
+		nh : compiler.bit = std.logical_not(h)
+		go : compiler.bit = std.logical_and(in_b, nh)
+		_ : _ = std.block_result(go)
+	}
+	step : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_cell)
+		slot : str_ptr = std.pointers.element_pointer(arr, i)
+		cur : compiler.byte_pointer = std.pointers.load(slot)
+		eq : compiler.bit = compiler.builder.string_equal(cur, name)
+		t_b : block = {
+			_ : compiler.bit = std.pointers.store(hit_cell, b1)
+			_ : _ = std.block_result(std.nothing)
+		}
+		f_b : block = {
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(eq, t_b, f_b)
+		ni : compiler.pointer_sized = std.integer.add(i, one)
+		_ : compiler.pointer_sized = std.pointers.store(i_cell, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(cond, step)
+	res : compiler.bit = std.pointers.load(hit_cell)
+	_ : _ = std.return(res)
+}
+
+is_terminator_callee : (name: compiler.byte_pointer) -> compiler.bit = {
+	s1 : compiler.byte_pointer = "std.block_result"
+	s2 : compiler.byte_pointer = "std.return"
+	s3 : compiler.byte_pointer = "std.halt"
+	s4 : compiler.byte_pointer = "std.jump_to"
+	s5 : compiler.byte_pointer = "std.os.process.exit"
+	s6 : compiler.byte_pointer = "compiler.return"
+	s7 : compiler.byte_pointer = "compiler.block_result"
+	e1 : compiler.bit = compiler.builder.string_equal(name, s1)
+	e2 : compiler.bit = compiler.builder.string_equal(name, s2)
+	e3 : compiler.bit = compiler.builder.string_equal(name, s3)
+	e4 : compiler.bit = compiler.builder.string_equal(name, s4)
+	e5 : compiler.bit = compiler.builder.string_equal(name, s5)
+	e6 : compiler.bit = compiler.builder.string_equal(name, s6)
+	e7 : compiler.bit = compiler.builder.string_equal(name, s7)
+	a1 : compiler.bit = std.logical_or(e1, e2)
+	a2 : compiler.bit = std.logical_or(e3, e4)
+	a3 : compiler.bit = std.logical_or(e5, e6)
+	b1 : compiler.bit = std.logical_or(a1, a2)
+	b2 : compiler.bit = std.logical_or(a3, e7)
+	res : compiler.bit = std.logical_or(b1, b2)
+	_ : _ = std.return(res)
+}
+
+is_void_stmt_callee : (name: compiler.byte_pointer) -> compiler.bit = {
+	s1 : compiler.byte_pointer = "std.if"
+	s2 : compiler.byte_pointer = "std.while"
+	s3 : compiler.byte_pointer = "std.for"
+	e1 : compiler.bit = compiler.builder.string_equal(name, s1)
+	e2 : compiler.bit = compiler.builder.string_equal(name, s2)
+	e3 : compiler.bit = compiler.builder.string_equal(name, s3)
+	a1 : compiler.bit = std.logical_or(e1, e2)
+	res : compiler.bit = std.logical_or(a1, e3)
+	_ : _ = std.return(res)
+}
+
+modifier_flag_bit : (st: state_ptr, mod_node: compiler.entity) -> compiler.u64 = {
+	z64 : compiler.u64 = 0
+	ok : compiler.bit = is_valid(mod_node)
+	t_b : block = {
+		raw : compiler.byte_pointer = node_text(st, mod_node)
+		// `call_mod_kw` includes trailing spaces/tabs; check leading prefix via starts-with? No, slice first 4..7 bytes!
+		st_b : compiler.pointer_sized = node_start(mod_node)
+		cst_fld : compiler.entity = compiler.entity_of(lower_state.cst_root)
+		cst_root : compiler.entity = std.pointers.load_field(st, cst_fld)
+		l4 : compiler.pointer_sized = 4
+		l6 : compiler.pointer_sized = 6
+		l7 : compiler.pointer_sized = 7
+		p4 : compiler.byte_pointer = compiler.builder.syntax_text(cst_root, st_b, l4)
+		p6 : compiler.byte_pointer = compiler.builder.syntax_text(cst_root, st_b, l6)
+		p7 : compiler.byte_pointer = compiler.builder.syntax_text(cst_root, st_b, l7)
+		s_tail : compiler.byte_pointer = "tail"
+		s_inl : compiler.byte_pointer = "inline"
+		s_flat : compiler.byte_pointer = "flatten"
+		is_t : compiler.bit = compiler.builder.string_equal(p4, s_tail)
+		is_i : compiler.bit = compiler.builder.string_equal(p6, s_inl)
+		is_f : compiler.bit = compiler.builder.string_equal(p7, s_flat)
+		tb : block = {
+			_ : _ = std.block_result(compiler.attributes.flag_bits.tail_flag)
+		}
+		fb : block = {
+			ib : block = {
+				_ : _ = std.block_result(compiler.attributes.flag_bits.inline_flag)
+			}
+			fb2 : block = {
+				flb : block = {
+					_ : _ = std.block_result(compiler.attributes.flag_bits.flatten_flag)
+				}
+				zb : block = {
+					_ : _ = std.block_result(z64)
+				}
+				r2 : compiler.u64 = std.if(is_f, flb, zb)
+				_ : _ = std.block_result(r2)
+			}
+			r1 : compiler.u64 = std.if(is_i, ib, fb2)
+			_ : _ = std.block_result(r1)
+		}
+		r0 : compiler.u64 = std.if(is_t, tb, fb)
+		_ : _ = std.block_result(r0)
+	}
+	f_b : block = {
+		_ : _ = std.block_result(z64)
+	}
+	res : compiler.u64 = std.if(ok, t_b, f_b)
+	_ : _ = std.return(res)
+}
+
+apply_optional_flags : (target: compiler.entity, flag_bits: compiler.u64) -> void = {
+	z64 : compiler.u64 = 0
+	ok_e : compiler.bit = is_valid(target)
+	has_f : compiler.bit = std.integer.is_not_equal(flag_bits, z64)
+	both : compiler.bit = std.logical_and(ok_e, has_f)
+	t_b : block = {
+		_ : compiler.entity = compiler.builder.apply_flag(target, flag_bits)
+		_ : _ = std.block_result(std.nothing)
+	}
+	f_b : block = {
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(both, t_b, f_b)
+	_ : _ = std.return(std.nothing)
+}
+
+should_auto_runtime : (st: state_ptr, is_string: compiler.bit) -> compiler.bit = {
+	z : compiler.pointer_sized = 0
+	fn_fld : compiler.entity = compiler.entity_of(lower_state.in_function)
+	ty_fld : compiler.entity = compiler.entity_of(lower_state.in_type_expr)
+	in_fn : compiler.pointer_sized = std.pointers.load_field(st, fn_fld)
+	in_ty : compiler.pointer_sized = std.pointers.load_field(st, ty_fld)
+	c1 : compiler.bit = std.integer.is_not_equal(in_fn, z)
+	c2 : compiler.bit = std.integer.is_equal(in_ty, z)
+	c3 : compiler.bit = std.logical_not(is_string)
+	a : compiler.bit = std.logical_and(c1, c2)
+	res : compiler.bit = std.logical_and(a, c3)
+	_ : _ = std.return(res)
+}
+
+emit_constant_temp : (st: state_ptr, blk: compiler.entity, before: compiler.entity, lit_text: compiler.byte_pointer, ty_path: compiler.byte_pointer, is_string: compiler.bit, stmt_start: compiler.pointer_sized) -> compiler.byte_pointer = {
+	c_pfx : compiler.byte_pointer = "_c"
+	cname : compiler.byte_pointer = fresh_name(st, c_pfx)
+	cent : compiler.entity = compiler.builder.create_lookup_literal(blk, before, cname, ty_path, lit_text)
+	_ : void = stamp_span(st, cent, stmt_start, stmt_start)
+	auto_rt : compiler.bit = should_auto_runtime(st, is_string)
+	t_b : block = {
+		r_pfx : compiler.byte_pointer = "_r"
+		rname : compiler.byte_pointer = fresh_name(st, r_pfx)
+		us : compiler.byte_pointer = "_"
+		conv : compiler.byte_pointer = "std.comptime_to_runtime_if_needed"
+		rcall : compiler.entity = compiler.builder.create_lookup_call(blk, before, rname, us, conv)
+		_ : compiler.entity = compiler.builder.append_lookup_argument(rcall, cname)
+		_ : void = stamp_span(st, rcall, stmt_start, stmt_start)
+		_ : _ = std.block_result(rname)
+	}
+	f_b : block = {
+		_ : _ = std.block_result(cname)
+	}
+	res : compiler.byte_pointer = std.if(auto_rt, t_b, f_b)
+	_ : _ = std.return(res)
+}
+
+emit_error_poison : (st: state_ptr, blk: compiler.entity, before: compiler.entity, name: compiler.byte_pointer, s_b: compiler.pointer_sized, e_b: compiler.pointer_sized) -> compiler.entity = {
+	err_ty : compiler.byte_pointer = "compiler.error_type"
+	decl : compiler.entity = compiler.builder.create_lookup_valueless(blk, before, name, err_ty)
+	_ : void = stamp_span(st, decl, s_b, e_b)
+	_ : _ = std.return(decl)
+}
+
+// --- dependent-type identifier scanner (`D-Assert` / `D-Return`) -------------
+
+has_param_ref_in : (st: state_ptr, node: compiler.entity, p_names: str_ptr, p_count: compiler.pointer_sized) -> compiler.bit = {
+	z : compiler.pointer_sized = 0
+	one : compiler.pointer_sized = 1
+	b0 : compiler.bit = 0
+	b1 : compiler.bit = 1
+	id_rule : compiler.byte_pointer = "Identifier"
+	is_id : compiler.bit = node_is_rule(node, id_rule)
+	id_b : block = {
+		txt : compiler.byte_pointer = node_text(st, node)
+		pi_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		hit_c : bit_ptr = std.stack.allocate(compiler.bit)
+		_ : compiler.pointer_sized = std.pointers.store(pi_c, z)
+		_ : compiler.bit = std.pointers.store(hit_c, b0)
+		pcond : block = {
+			pi : compiler.pointer_sized = std.pointers.load(pi_c)
+			h : compiler.bit = std.pointers.load(hit_c)
+			in_b : compiler.bit = std.integer.is_less(pi, p_count)
+			nh : compiler.bit = std.logical_not(h)
+			go : compiler.bit = std.logical_and(in_b, nh)
+			_ : _ = std.block_result(go)
+		}
+		pstep : block = {
+			pi : compiler.pointer_sized = std.pointers.load(pi_c)
+			slot : str_ptr = std.pointers.element_pointer(p_names, pi)
+			pn : compiler.byte_pointer = std.pointers.load(slot)
+			eq : compiler.bit = compiler.builder.string_equal(txt, pn)
+			tb : block = {
+				_ : compiler.bit = std.pointers.store(hit_c, b1)
+				_ : _ = std.block_result(std.nothing)
+			}
+			fb : block = {
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(eq, tb, fb)
+			npi : compiler.pointer_sized = std.integer.add(pi, one)
+			_ : compiler.pointer_sized = std.pointers.store(pi_c, npi)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(pcond, pstep)
+		hres : compiler.bit = std.pointers.load(hit_c)
+		_ : _ = std.block_result(hres)
+	}
+	rec_b : block = {
+		cnt : compiler.pointer_sized = child_count(node)
+		ci_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		hit_c : bit_ptr = std.stack.allocate(compiler.bit)
+		_ : compiler.pointer_sized = std.pointers.store(ci_c, z)
+		_ : compiler.bit = std.pointers.store(hit_c, b0)
+		ccond : block = {
+			ci : compiler.pointer_sized = std.pointers.load(ci_c)
+			h : compiler.bit = std.pointers.load(hit_c)
+			in_b : compiler.bit = std.integer.is_less(ci, cnt)
+			nh : compiler.bit = std.logical_not(h)
+			go : compiler.bit = std.logical_and(in_b, nh)
+			_ : _ = std.block_result(go)
+		}
+		cstep : block = {
+			ci : compiler.pointer_sized = std.pointers.load(ci_c)
+			ch : compiler.entity = compiler.builder.syntax_child_at(node, ci)
+			sub : compiler.bit = has_param_ref_in(st, ch, p_names, p_count)
+			tb : block = {
+				_ : compiler.bit = std.pointers.store(hit_c, b1)
+				_ : _ = std.block_result(std.nothing)
+			}
+			fb : block = {
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(sub, tb, fb)
+			nci : compiler.pointer_sized = std.integer.add(ci, one)
+			_ : compiler.pointer_sized = std.pointers.store(ci_c, nci)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(ccond, cstep)
+		rres : compiler.bit = std.pointers.load(hit_c)
+		_ : _ = std.block_result(rres)
+	}
+	res : compiler.bit = std.if(is_id, id_b, rec_b)
+	_ : _ = std.return(res)
+}
+
+// --- forward-callable types & expressions ------------------------------------
+
+// Unwraps a `expr` node when it is a plain `primary` with no pipes, infix ops, modifiers, or call suffixes, AND no `: type` annotation.
+// Returns the inner primary child (`plus_block`, `function_literal`, `function_type`, `Constant`, `Identifier`, `paren_expr`), or `invalid_entity`.
+unwrap_plain_primary : (expr_node: compiler.entity) -> compiler.entity = {
+	r_ta : compiler.byte_pointer = "type_annot"
+	r_pe : compiler.byte_pointer = "pipe_expr"
+	r_pi : compiler.byte_pointer = "pipe"
+	r_ie : compiler.byte_pointer = "infix_expr"
+	r_in : compiler.byte_pointer = "infix"
+	r_ce : compiler.byte_pointer = "call_expr"
+	r_cm : compiler.byte_pointer = "call_modifier"
+	r_cs : compiler.byte_pointer = "call_suffix"
+	r_pr : compiler.byte_pointer = "primary"
+	ta : compiler.entity = find_child(expr_node, r_ta)
+	has_ta : compiler.bit = is_valid(ta)
+	b_bad : block = {
+		_ : _ = std.block_result(compiler.invalid_entity)
+	}
+	b_ok1 : block = {
+		pe : compiler.entity = find_child(expr_node, r_pe)
+		pi : compiler.entity = find_child(pe, r_pi)
+		has_pi : compiler.bit = is_valid(pi)
+		b_ok2 : block = {
+			ie : compiler.entity = find_child(pe, r_ie)
+			inf : compiler.entity = find_child(ie, r_in)
+			has_inf : compiler.bit = is_valid(inf)
+			b_ok3 : block = {
+				ce : compiler.entity = find_child(ie, r_ce)
+				cm : compiler.entity = find_child(ce, r_cm)
+				cs : compiler.entity = find_child(ce, r_cs)
+				has_cm : compiler.bit = is_valid(cm)
+				has_cs : compiler.bit = is_valid(cs)
+				has_any : compiler.bit = std.logical_or(has_cm, has_cs)
+				b_ok4 : block = {
+					pr : compiler.entity = find_child(ce, r_pr)
+					cnt : compiler.pointer_sized = child_count(pr)
+					z : compiler.pointer_sized = 0
+					has_ch : compiler.bit = std.integer.is_not_equal(cnt, z)
+					b_ch : block = {
+						inner : compiler.entity = compiler.builder.syntax_child_at(pr, z)
+						_ : _ = std.block_result(inner)
+					}
+					r4 : compiler.entity = std.if(has_ch, b_ch, b_bad)
+					_ : _ = std.block_result(r4)
+				}
+				r3 : compiler.entity = std.if(has_any, b_bad, b_ok4)
+				_ : _ = std.block_result(r3)
+			}
+			r2 : compiler.entity = std.if(has_inf, b_bad, b_ok3)
+			_ : _ = std.block_result(r2)
+		}
+		r1 : compiler.entity = std.if(has_pi, b_bad, b_ok2)
+		_ : _ = std.block_result(r1)
+	}
+	res : compiler.entity = std.if(has_ta, b_bad, b_ok1)
+	_ : _ = std.return(res)
+}
+
+// Emits call arguments from `call_suffix` onto `call_entity` (hoisting any non-name arguments into `blk` before `before`).
+append_suffix_args : (st: state_ptr, suffix_node: compiler.entity, blk: compiler.entity, before: compiler.entity, call_entity: compiler.entity, stmt_start: compiler.pointer_sized) -> void = {
+	z : compiler.pointer_sized = 0
+	one : compiler.pointer_sized = 1
+	r_expr : compiler.byte_pointer = "expr"
+	cnt : compiler.pointer_sized = child_count(suffix_node)
+	i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+	_ : compiler.pointer_sized = std.pointers.store(i_c, z)
+	cond : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_c)
+		go : compiler.bit = std.integer.is_less(i, cnt)
+		_ : _ = std.block_result(go)
+	}
+	step : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_c)
+		ch : compiler.entity = compiler.builder.syntax_child_at(suffix_node, i)
+		is_e : compiler.bit = node_is_rule(ch, r_expr)
+		tb : block = {
+			arg_name : compiler.byte_pointer = lower_expr_to_name(st, ch, blk, before, stmt_start)
+			_ : compiler.entity = compiler.builder.append_lookup_argument(call_entity, arg_name)
+			_ : _ = std.block_result(std.nothing)
+		}
+		fb : block = {
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_e, tb, fb)
+		ni : compiler.pointer_sized = std.integer.add(i, one)
+		_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(cond, step)
+	_ : _ = std.return(std.nothing)
+}
+
+// Lowers a `type_call` (`Identifier(args...)`) into a hoisted `_t_typeN : type = ...` binding and returns its name.
+lower_type_call : (st: state_ptr, tc_node: compiler.entity, blk: compiler.entity, before: compiler.entity, stmt_start: compiler.pointer_sized) -> compiler.byte_pointer = {
+	ty_fld : compiler.entity = compiler.entity_of(lower_state.in_type_expr)
+	one : compiler.pointer_sized = 1
+	old_ty : compiler.pointer_sized = std.pointers.load_field(st, ty_fld)
+	inc_ty : compiler.pointer_sized = std.integer.add(old_ty, one)
+	_ : compiler.pointer_sized = std.pointers.store_field(st, ty_fld, inc_ty)
+	r_id : compiler.byte_pointer = "Identifier"
+	r_cs : compiler.byte_pointer = "call_suffix"
+	id_n : compiler.entity = find_child(tc_node, r_id)
+	cs_n : compiler.entity = find_child(tc_node, r_cs)
+	callee : compiler.byte_pointer = node_text(st, id_n)
+	tpfx : compiler.byte_pointer = "_t_type"
+	tname : compiler.byte_pointer = fresh_name(st, tpfx)
+	kw_type : compiler.byte_pointer = "type"
+	call_e : compiler.entity = compiler.builder.create_lookup_call(blk, before, tname, kw_type, callee)
+	_ : void = append_suffix_args(st, cs_n, blk, call_e, call_e, stmt_start)
+	_ : void = stamp_span(st, call_e, stmt_start, stmt_start)
+	_ : compiler.pointer_sized = std.pointers.store_field(st, ty_fld, old_ty)
+	_ : _ = std.return(tname)
+}
+
+// Lowers a `plus_type` CST node to a type path string (hoisting `type_call` or `function_type` temporaries into `blk` before `before`).
+lower_type_to_path : (st: state_ptr, ty_node: compiler.entity, blk: compiler.entity, before: compiler.entity, stmt_start: compiler.pointer_sized) -> compiler.byte_pointer = {
+	z : compiler.pointer_sized = 0
+	one : compiler.pointer_sized = 1
+	ty_fld : compiler.entity = compiler.entity_of(lower_state.in_type_expr)
+	old_ty : compiler.pointer_sized = std.pointers.load_field(st, ty_fld)
+	inc_ty : compiler.pointer_sized = std.integer.add(old_ty, one)
+	_ : compiler.pointer_sized = std.pointers.store_field(st, ty_fld, inc_ty)
+	cnt : compiler.pointer_sized = child_count(ty_node)
+	has_ch : compiler.bit = std.integer.is_not_equal(cnt, z)
+	t_b : block = {
+		inner : compiler.entity = compiler.builder.syntax_child_at(ty_node, z)
+		r_tc : compiler.byte_pointer = "type_call"
+		r_ft : compiler.byte_pointer = "function_type"
+		is_tc : compiler.bit = node_is_rule(inner, r_tc)
+		is_ft : compiler.bit = node_is_rule(inner, r_ft)
+		tc_b : block = {
+			rn : compiler.byte_pointer = lower_type_call(st, inner, blk, before, stmt_start)
+			_ : _ = std.block_result(rn)
+		}
+		other_b : block = {
+			ft_b : block = {
+				fpfx : compiler.byte_pointer = "_t_fn"
+				fname : compiler.byte_pointer = fresh_name(st, fpfx)
+				p_zero : compiler.pointer_sized = 0
+				p_null : ent_ptr = std.reinterpret_bits(p_zero)
+				s_null : str_ptr = std.reinterpret_bits(p_zero)
+				w_null : word_ptr = std.reinterpret_bits(p_zero)
+				_ : compiler.entity = build_function_type(st, inner, blk, before, fname, stmt_start, p_null, s_null, w_null)
+				_ : _ = std.block_result(fname)
+			}
+			id_b : block = {
+				txt : compiler.byte_pointer = node_text(st, inner)
+				_ : _ = std.block_result(txt)
+			}
+			r2 : compiler.byte_pointer = std.if(is_ft, ft_b, id_b)
+			_ : _ = std.block_result(r2)
+		}
+		r1 : compiler.byte_pointer = std.if(is_tc, tc_b, other_b)
+		_ : _ = std.block_result(r1)
+	}
+	f_b : block = {
+		err_t : compiler.byte_pointer = "compiler.error_type"
+		_ : _ = std.block_result(err_t)
+	}
+	res : compiler.byte_pointer = std.if(has_ch, t_b, f_b)
+	_ : compiler.pointer_sized = std.pointers.store_field(st, ty_fld, old_ty)
+	_ : _ = std.return(res)
+}
+
+// Builds a `LookupFunctionType` (either named in `parent` or in-place owned by `parent` when `fn_name == ""` and `before == parent`).
+// When `pro_nodes != null`, records any dependent `D-Assert` / `D-Return` type_call nodes into `pro_nodes` / `pro_params` / `pro_count`.
+build_function_type : (st: state_ptr, ft_node: compiler.entity, parent: compiler.entity, before: compiler.entity, fn_name: compiler.byte_pointer, stmt_start: compiler.pointer_sized, pro_nodes: ent_ptr, pro_params: str_ptr, pro_count: word_ptr) -> compiler.entity = {
+	z : compiler.pointer_sized = 0
+	one : compiler.pointer_sized = 1
+	p_raw : str_buf_32_ptr = std.stack.allocate(str_buf_32)
+	p_names : str_ptr = std.reinterpret_bits(p_raw)
+	p_cnt_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+	_ : compiler.pointer_sized = std.pointers.store(p_cnt_c, z)
+
+	// Pre-collect parameter names so `return_type` (`D-Return`) can detect parameter dependencies.
+	r_pp : compiler.byte_pointer = "plus_parameter"
+	r_id : compiler.byte_pointer = "Identifier"
+	r_rt : compiler.byte_pointer = "return_type"
+	r_pt : compiler.byte_pointer = "plus_type"
+	r_tc : compiler.byte_pointer = "type_call"
+	r_ded : compiler.byte_pointer = "deduced"
+	r_def : compiler.byte_pointer = "param_default"
+	cnt : compiler.pointer_sized = child_count(ft_node)
+	scan_i : word_ptr = std.stack.allocate(compiler.pointer_sized)
+	_ : compiler.pointer_sized = std.pointers.store(scan_i, z)
+	scond : block = {
+		i : compiler.pointer_sized = std.pointers.load(scan_i)
+		go : compiler.bit = std.integer.is_less(i, cnt)
+		_ : _ = std.block_result(go)
+	}
+	sstep : block = {
+		i : compiler.pointer_sized = std.pointers.load(scan_i)
+		ch : compiler.entity = compiler.builder.syntax_child_at(ft_node, i)
+		is_p : compiler.bit = node_is_rule(ch, r_pp)
+		tb : block = {
+			idn : compiler.entity = find_child(ch, r_id)
+			ok : compiler.bit = is_valid(idn)
+			pc : compiler.pointer_sized = std.pointers.load(p_cnt_c)
+			lim : compiler.pointer_sized = 32
+			room : compiler.bit = std.integer.is_less(pc, lim)
+			both : compiler.bit = std.logical_and(ok, room)
+			tb2 : block = {
+				pn : compiler.byte_pointer = node_text(st, idn)
+				sl : str_ptr = std.pointers.element_pointer(p_names, pc)
+				_ : compiler.byte_pointer = std.pointers.store(sl, pn)
+				npc : compiler.pointer_sized = std.integer.add(pc, one)
+				_ : compiler.pointer_sized = std.pointers.store(p_cnt_c, npc)
+				_ : _ = std.block_result(std.nothing)
+			}
+			fb2 : block = {
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(both, tb2, fb2)
+			_ : _ = std.block_result(std.nothing)
+		}
+		fb : block = {
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_p, tb, fb)
+		ni : compiler.pointer_sized = std.integer.add(i, one)
+		_ : compiler.pointer_sized = std.pointers.store(scan_i, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(scond, sstep)
+	all_p_cnt : compiler.pointer_sized = std.pointers.load(p_cnt_c)
+
+	// Decide block where type-call hoists live: `parent` if named, else parent's enclosing block (unused when `before != parent`).
+	pro_addr : compiler.pointer_sized = std.reinterpret_bits(pro_nodes)
+	has_pro : compiler.bit = std.integer.is_not_equal(pro_addr, z)
+
+	// Resolve return type (checking `D-Return` when `has_pro` is true).
+	empty_s : compiler.byte_pointer = ""
+	ded_ty_s : compiler.byte_pointer = "deduced type"
+	ret_cell : str_ptr = std.stack.allocate(compiler.byte_pointer)
+	lead_ret_cell : str_ptr = std.stack.allocate(compiler.byte_pointer)
+	_ : compiler.byte_pointer = std.pointers.store(ret_cell, empty_s)
+	_ : compiler.byte_pointer = std.pointers.store(lead_ret_cell, empty_s)
+	rt_n : compiler.entity = find_child(ft_node, r_rt)
+	has_rt : compiler.bit = is_valid(rt_n)
+	rt_tb : block = {
+		rpt : compiler.entity = find_child(rt_n, r_pt)
+		rcnt : compiler.pointer_sized = child_count(rpt)
+		rhas : compiler.bit = std.integer.is_not_equal(rcnt, z)
+		rt_in : block = {
+			rinner : compiler.entity = compiler.builder.syntax_child_at(rpt, z)
+			r_is_tc : compiler.bit = node_is_rule(rinner, r_tc)
+			r_dep : compiler.bit = has_param_ref_in(st, rinner, p_names, all_p_cnt)
+			d1 : compiler.bit = std.logical_and(has_pro, r_is_tc)
+			is_dret : compiler.bit = std.logical_and(d1, r_dep)
+			dr_tb : block = {
+				tpfx : compiler.byte_pointer = "_t_type"
+				dpn : compiler.byte_pointer = fresh_name(st, tpfx)
+				_ : compiler.byte_pointer = std.pointers.store(ret_cell, dpn)
+				_ : compiler.byte_pointer = std.pointers.store(lead_ret_cell, dpn)
+				idx : compiler.pointer_sized = std.pointers.load(pro_count)
+				nsl : ent_ptr = std.pointers.element_pointer(pro_nodes, idx)
+				psl : str_ptr = std.pointers.element_pointer(pro_params, idx)
+				_ : compiler.entity = std.pointers.store(nsl, rinner)
+				_ : compiler.byte_pointer = std.pointers.store(psl, dpn)
+				nidx : compiler.pointer_sized = std.integer.add(idx, one)
+				_ : compiler.pointer_sized = std.pointers.store(pro_count, nidx)
+				_ : _ = std.block_result(std.nothing)
+			}
+			dr_fb : block = {
+				rp : compiler.byte_pointer = lower_type_to_path(st, rpt, parent, before, stmt_start)
+				_ : compiler.byte_pointer = std.pointers.store(ret_cell, rp)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_dret, dr_tb, dr_fb)
+			_ : _ = std.block_result(std.nothing)
+		}
+		rt_no : block = {
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(rhas, rt_in, rt_no)
+		_ : _ = std.block_result(std.nothing)
+	}
+	rt_fb : block = {
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(has_rt, rt_tb, rt_fb)
+
+	ret_path : compiler.byte_pointer = std.pointers.load(ret_cell)
+	fn_ty : compiler.entity = compiler.builder.create_lookup_function_type(parent, before, fn_name, ret_path)
+	ft_s : compiler.pointer_sized = node_start(ft_node)
+	ft_e : compiler.pointer_sized = node_end(ft_node)
+	_ : void = stamp_span(st, fn_ty, ft_s, ft_e)
+
+	// Prepend leading `D-Return` deduced parameter if needed.
+	lead_ret : compiler.byte_pointer = std.pointers.load(lead_ret_cell)
+	lead_empty : compiler.bit = compiler.builder.string_equal(lead_ret, empty_s)
+	has_lead : compiler.bit = std.logical_not(lead_empty)
+	lead_tb : block = {
+		_ : compiler.entity = compiler.builder.create_lookup_parameter(fn_ty, lead_ret, ded_ty_s, empty_s)
+		_ : _ = std.block_result(std.nothing)
+	}
+	lead_fb : block = {
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(has_lead, lead_tb, lead_fb)
+
+	// Emit each `plus_parameter`, tracking prefix count for `D-Assert` dependencies.
+	seen_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+	pi_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+	_ : compiler.pointer_sized = std.pointers.store(seen_c, z)
+	_ : compiler.pointer_sized = std.pointers.store(pi_c, z)
+	pcond : block = {
+		i : compiler.pointer_sized = std.pointers.load(pi_c)
+		go : compiler.bit = std.integer.is_less(i, cnt)
+		_ : _ = std.block_result(go)
+	}
+	pstep : block = {
+		i : compiler.pointer_sized = std.pointers.load(pi_c)
+		ch : compiler.entity = compiler.builder.syntax_child_at(ft_node, i)
+		is_p : compiler.bit = node_is_rule(ch, r_pp)
+		tb : block = {
+			idn : compiler.entity = find_child(ch, r_id)
+			pname : compiler.byte_pointer = node_text(st, idn)
+			ded_n : compiler.entity = find_child(ch, r_ded)
+			is_ded : compiler.bit = is_valid(ded_n)
+			p_s : compiler.pointer_sized = node_start(ch)
+			p_e : compiler.pointer_sized = node_end(ch)
+			ded_b : block = {
+				pe : compiler.entity = compiler.builder.create_lookup_parameter(fn_ty, pname, ded_ty_s, empty_s)
+				_ : void = stamp_span(st, pe, p_s, p_e)
+				_ : _ = std.block_result(std.nothing)
+			}
+			norm_b : block = {
+				pt_n : compiler.entity = find_child(ch, r_pt)
+				def_n : compiler.entity = find_child(ch, r_def)
+				def_txt_c : str_ptr = std.stack.allocate(compiler.byte_pointer)
+				_ : compiler.byte_pointer = std.pointers.store(def_txt_c, empty_s)
+				has_def : compiler.bit = is_valid(def_n)
+				def_tb : block = {
+					dc : compiler.pointer_sized = child_count(def_n)
+					dh : compiler.bit = std.integer.is_not_equal(dc, z)
+					d_in : block = {
+						dch : compiler.entity = compiler.builder.syntax_child_at(def_n, z)
+						dtx : compiler.byte_pointer = node_text(st, dch)
+						_ : compiler.byte_pointer = std.pointers.store(def_txt_c, dtx)
+						_ : _ = std.block_result(std.nothing)
+					}
+					d_no : block = {
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(dh, d_in, d_no)
+					_ : _ = std.block_result(std.nothing)
+				}
+				def_fb : block = {
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(has_def, def_tb, def_fb)
+				def_str : compiler.byte_pointer = std.pointers.load(def_txt_c)
+
+				// Check `D-Assert` on parameter `type_call` referencing earlier parameters.
+				seen : compiler.pointer_sized = std.pointers.load(seen_c)
+				ptc : compiler.pointer_sized = child_count(pt_n)
+				pth : compiler.bit = std.integer.is_not_equal(ptc, z)
+				pty_c : str_ptr = std.stack.allocate(compiler.byte_pointer)
+				_ : compiler.byte_pointer = std.pointers.store(pty_c, empty_s)
+				pt_tb : block = {
+					pinner : compiler.entity = compiler.builder.syntax_child_at(pt_n, z)
+					is_ptc : compiler.bit = node_is_rule(pinner, r_tc)
+					p_dep : compiler.bit = has_param_ref_in(st, pinner, p_names, seen)
+					da1 : compiler.bit = std.logical_and(has_pro, is_ptc)
+					is_da : compiler.bit = std.logical_and(da1, p_dep)
+					da_tb : block = {
+						tpfx : compiler.byte_pointer = "_t_type"
+						dpn : compiler.byte_pointer = fresh_name(st, tpfx)
+						_ : compiler.entity = compiler.builder.create_lookup_parameter(fn_ty, dpn, ded_ty_s, empty_s)
+						_ : compiler.byte_pointer = std.pointers.store(pty_c, dpn)
+						idx : compiler.pointer_sized = std.pointers.load(pro_count)
+						nsl : ent_ptr = std.pointers.element_pointer(pro_nodes, idx)
+						psl : str_ptr = std.pointers.element_pointer(pro_params, idx)
+						_ : compiler.entity = std.pointers.store(nsl, pinner)
+						_ : compiler.byte_pointer = std.pointers.store(psl, dpn)
+						nidx : compiler.pointer_sized = std.integer.add(idx, one)
+						_ : compiler.pointer_sized = std.pointers.store(pro_count, nidx)
+						_ : _ = std.block_result(std.nothing)
+					}
+					da_fb : block = {
+						pp : compiler.byte_pointer = lower_type_to_path(st, pt_n, parent, before, stmt_start)
+						_ : compiler.byte_pointer = std.pointers.store(pty_c, pp)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(is_da, da_tb, da_fb)
+					_ : _ = std.block_result(std.nothing)
+				}
+				pt_fb : block = {
+					err_t : compiler.byte_pointer = "compiler.error_type"
+					_ : compiler.byte_pointer = std.pointers.store(pty_c, err_t)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(pth, pt_tb, pt_fb)
+				pty_str : compiler.byte_pointer = std.pointers.load(pty_c)
+				pe : compiler.entity = compiler.builder.create_lookup_parameter(fn_ty, pname, pty_str, def_str)
+				_ : void = stamp_span(st, pe, p_s, p_e)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_ded, ded_b, norm_b)
+			seen_now : compiler.pointer_sized = std.pointers.load(seen_c)
+			nseen : compiler.pointer_sized = std.integer.add(seen_now, one)
+			_ : compiler.pointer_sized = std.pointers.store(seen_c, nseen)
+			_ : _ = std.block_result(std.nothing)
+		}
+		fb : block = {
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_p, tb, fb)
+		ni : compiler.pointer_sized = std.integer.add(i, one)
+		_ : compiler.pointer_sized = std.pointers.store(pi_c, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(pcond, pstep)
+	_ : _ = std.return(fn_ty)
+}
+
+// Emits `D-Assert` / `D-Return` prologue checks at the start of a function body block.
+emit_dependent_prologue : (st: state_ptr, fn_blk: compiler.entity, pro_nodes: ent_ptr, pro_params: str_ptr, pro_cnt: compiler.pointer_sized, stmt_start: compiler.pointer_sized) -> void = {
+	z : compiler.pointer_sized = 0
+	one : compiler.pointer_sized = 1
+	i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+	_ : compiler.pointer_sized = std.pointers.store(i_c, z)
+	cond : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_c)
+		go : compiler.bit = std.integer.is_less(i, pro_cnt)
+		_ : _ = std.block_result(go)
+	}
+	step : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_c)
+		nsl : ent_ptr = std.pointers.element_pointer(pro_nodes, i)
+		psl : str_ptr = std.pointers.element_pointer(pro_params, i)
+		tc_n : compiler.entity = std.pointers.load(nsl)
+		dpn : compiler.byte_pointer = std.pointers.load(psl)
+		built : compiler.byte_pointer = lower_type_call(st, tc_n, fn_blk, compiler.invalid_entity, stmt_start)
+		c_pfx : compiler.byte_pointer = "_c"
+		cond_n : compiler.byte_pointer = fresh_name(st, c_pfx)
+		msg_n : compiler.byte_pointer = fresh_name(st, c_pfx)
+		t_u1 : compiler.byte_pointer = "std.u1"
+		t_cs : compiler.byte_pointer = "std.c_string"
+		t_void : compiler.byte_pointer = "void"
+		us : compiler.byte_pointer = "_"
+		f_same : compiler.byte_pointer = "std.types.is_same_type"
+		f_assert : compiler.byte_pointer = "std.diagnostics.assert"
+		msg_lit : compiler.byte_pointer = "\"D-Assert: parameter or return type does not match constructed type\""
+		ce : compiler.entity = compiler.builder.create_lookup_call(fn_blk, compiler.invalid_entity, cond_n, t_u1, f_same)
+		_ : compiler.entity = compiler.builder.append_lookup_argument(ce, dpn)
+		_ : compiler.entity = compiler.builder.append_lookup_argument(ce, built)
+		_ : void = stamp_span(st, ce, stmt_start, stmt_start)
+		me : compiler.entity = compiler.builder.create_lookup_literal(fn_blk, compiler.invalid_entity, msg_n, t_cs, msg_lit)
+		_ : void = stamp_span(st, me, stmt_start, stmt_start)
+		ae : compiler.entity = compiler.builder.create_lookup_call(fn_blk, compiler.invalid_entity, us, t_void, f_assert)
+		_ : compiler.entity = compiler.builder.append_lookup_argument(ae, cond_n)
+		_ : compiler.entity = compiler.builder.append_lookup_argument(ae, msg_n)
+		_ : void = stamp_span(st, ae, stmt_start, stmt_start)
+		ni : compiler.pointer_sized = std.integer.add(i, one)
+		_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(cond, step)
+	_ : _ = std.return(std.nothing)
+}
+
+// Lowers a `function_literal` (`(params) -> ret => expr` or `= { ... }`) into a function declaration `decl_name` inside `blk` before `before`.
+lower_function_literal : (st: state_ptr, fl_node: compiler.entity, blk: compiler.entity, before: compiler.entity, decl_name: compiler.byte_pointer, decl_flags: compiler.u64, span_s: compiler.pointer_sized, span_e: compiler.pointer_sized) -> compiler.entity = {
+	z : compiler.pointer_sized = 0
+	one : compiler.pointer_sized = 1
+	empty_s : compiler.byte_pointer = ""
+	r_ft : compiler.byte_pointer = "function_type"
+	r_ab : compiler.byte_pointer = "fn_arrow_body"
+	r_bb : compiler.byte_pointer = "fn_block_body"
+	r_expr : compiler.byte_pointer = "expr"
+	r_pb : compiler.byte_pointer = "plus_block"
+	ft_n : compiler.entity = find_child(fl_node, r_ft)
+	pn_raw : ent_buf_16_ptr = std.stack.allocate(ent_buf_16)
+	pp_raw : str_buf_16_ptr = std.stack.allocate(str_buf_16)
+	pro_nodes : ent_ptr = std.reinterpret_bits(pn_raw)
+	pro_params : str_ptr = std.reinterpret_bits(pp_raw)
+	pro_cnt_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+	_ : compiler.pointer_sized = std.pointers.store(pro_cnt_c, z)
+
+	fn_decl : compiler.entity = compiler.builder.create_lookup_block(blk, before, decl_name, empty_s)
+	_ : void = apply_optional_flags(fn_decl, decl_flags)
+	_ : void = stamp_span(st, fn_decl, span_s, span_e)
+
+	fn_ty : compiler.entity = build_function_type(st, ft_n, fn_decl, fn_decl, empty_s, span_s, pro_nodes, pro_params, pro_cnt_c)
+	_ : compiler.entity = compiler.builder.set_type_entity(fn_decl, fn_ty)
+
+	fn_fld : compiler.entity = compiler.entity_of(lower_state.in_function)
+	old_fn : compiler.pointer_sized = std.pointers.load_field(st, fn_fld)
+	inc_fn : compiler.pointer_sized = std.integer.add(old_fn, one)
+	_ : compiler.pointer_sized = std.pointers.store_field(st, fn_fld, inc_fn)
+
+	pro_cnt : compiler.pointer_sized = std.pointers.load(pro_cnt_c)
+	_ : void = emit_dependent_prologue(st, fn_decl, pro_nodes, pro_params, pro_cnt, span_s)
+
+	ab_n : compiler.entity = find_child(fl_node, r_ab)
+	has_ab : compiler.bit = is_valid(ab_n)
+	ret_term : compiler.byte_pointer = "std.return"
+	ab_b : block = {
+		ex_n : compiler.entity = find_child(ab_n, r_expr)
+		plain_p : compiler.entity = unwrap_plain_primary(ex_n)
+		is_blk : compiler.bit = node_is_rule(plain_p, r_pb)
+		blk_b : block = {
+			_ : void = lower_block_body(st, plain_p, fn_decl, compiler.invalid_entity, ret_term)
+			_ : _ = std.block_result(std.nothing)
+		}
+		exp_b : block = {
+			ex_s : compiler.pointer_sized = node_start(ex_n)
+			ex_e : compiler.pointer_sized = node_end(ex_n)
+			out_v : expr_out_ptr = std.stack.allocate(expr_out)
+			us : compiler.byte_pointer = "_"
+			z64 : compiler.u64 = 0
+			b0 : compiler.bit = 0
+			_ : void = lower_expr_into(st, ex_n, fn_decl, compiler.invalid_entity, us, us, b0, z64, ex_s, ex_e, out_v)
+			it_fld : compiler.entity = compiler.entity_of(expr_out.is_terminator)
+			was_t : compiler.bit = std.pointers.load_field(out_v, it_fld)
+			t_done : block = {
+				_ : _ = std.block_result(std.nothing)
+			}
+			t_ret : block = {
+				nm_fld : compiler.entity = compiler.entity_of(expr_out.name)
+				vname : compiler.byte_pointer = std.pointers.load_field(out_v, nm_fld)
+				rc : compiler.entity = compiler.builder.create_lookup_call(fn_decl, compiler.invalid_entity, us, us, ret_term)
+				_ : compiler.entity = compiler.builder.append_lookup_argument(rc, vname)
+				_ : void = stamp_span(st, rc, ex_s, ex_e)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(was_t, t_done, t_ret)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_blk, blk_b, exp_b)
+		_ : _ = std.block_result(std.nothing)
+	}
+	bb_b : block = {
+		bb_n : compiler.entity = find_child(fl_node, r_bb)
+		pb_n : compiler.entity = find_child(bb_n, r_pb)
+		_ : void = lower_block_body(st, pb_n, fn_decl, compiler.invalid_entity, ret_term)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(has_ab, ab_b, bb_b)
+
+	_ : compiler.pointer_sized = std.pointers.store_field(st, fn_fld, old_fn)
+	_ : _ = std.return(fn_decl)
+}
+
+// Lowers a `primary` CST node into a bound name (hoisting constants, blocks, or inline functions when needed).
+lower_primary_to_name : (st: state_ptr, prim_node: compiler.entity, blk: compiler.entity, before: compiler.entity, stmt_start: compiler.pointer_sized) -> compiler.byte_pointer = {
+	z : compiler.pointer_sized = 0
+	cnt : compiler.pointer_sized = child_count(prim_node)
+	has_ch : compiler.bit = std.integer.is_not_equal(cnt, z)
+	t_b : block = {
+		inner : compiler.entity = compiler.builder.syntax_child_at(prim_node, z)
+		r_id : compiler.byte_pointer = "Identifier"
+		r_co : compiler.byte_pointer = "Constant"
+		r_pe : compiler.byte_pointer = "paren_expr"
+		r_pb : compiler.byte_pointer = "plus_block"
+		r_fl : compiler.byte_pointer = "function_literal"
+		r_ft : compiler.byte_pointer = "function_type"
+		is_id : compiler.bit = node_is_rule(inner, r_id)
+		b_id : block = {
+			nm : compiler.byte_pointer = node_text(st, inner)
+			_ : _ = std.block_result(nm)
+		}
+		b_nid : block = {
+			is_co : compiler.bit = node_is_rule(inner, r_co)
+			b_co : block = {
+				lit : compiler.byte_pointer = node_text(st, inner)
+				cch : compiler.entity = compiler.builder.syntax_child_at(inner, z)
+				r_sc : compiler.byte_pointer = "StringConst"
+				is_str : compiler.bit = node_is_rule(cch, r_sc)
+				us : compiler.byte_pointer = "_"
+				cn : compiler.byte_pointer = emit_constant_temp(st, blk, before, lit, us, is_str, stmt_start)
+				_ : _ = std.block_result(cn)
+			}
+			b_nco : block = {
+				is_pe : compiler.bit = node_is_rule(inner, r_pe)
+				b_pe : block = {
+					r_ex : compiler.byte_pointer = "expr"
+					ex : compiler.entity = find_child(inner, r_ex)
+					en : compiler.byte_pointer = lower_expr_to_name(st, ex, blk, before, stmt_start)
+					_ : _ = std.block_result(en)
+				}
+				b_npe : block = {
+					is_pb : compiler.bit = node_is_rule(inner, r_pb)
+					b_pb : block = {
+						bpfx : compiler.byte_pointer = "_blk"
+						bname : compiler.byte_pointer = fresh_name(st, bpfx)
+						kw_blk : compiler.byte_pointer = "block"
+						be : compiler.entity = compiler.builder.create_lookup_block(blk, before, bname, kw_blk)
+						_ : void = stamp_span(st, be, stmt_start, stmt_start)
+						br_term : compiler.byte_pointer = "std.block_result"
+						_ : void = lower_block_body(st, inner, be, compiler.invalid_entity, br_term)
+						_ : _ = std.block_result(bname)
+					}
+					b_npb : block = {
+						is_fl : compiler.bit = node_is_rule(inner, r_fl)
+						b_fl : block = {
+							fpfx : compiler.byte_pointer = "_fn"
+							fname : compiler.byte_pointer = fresh_name(st, fpfx)
+							z64 : compiler.u64 = 0
+							fl_s : compiler.pointer_sized = node_start(inner)
+							fl_e : compiler.pointer_sized = node_end(inner)
+							_ : compiler.entity = lower_function_literal(st, inner, blk, before, fname, z64, fl_s, fl_e)
+							_ : _ = std.block_result(fname)
+						}
+						b_ft : block = {
+							is_ft : compiler.bit = node_is_rule(inner, r_ft)
+							ft_ok : block = {
+								tpfx : compiler.byte_pointer = "_t_fn"
+								tname : compiler.byte_pointer = fresh_name(st, tpfx)
+								p_zero : compiler.pointer_sized = 0
+								p_null : ent_ptr = std.reinterpret_bits(p_zero)
+								s_null : str_ptr = std.reinterpret_bits(p_zero)
+								w_null : word_ptr = std.reinterpret_bits(p_zero)
+								_ : compiler.entity = build_function_type(st, inner, blk, before, tname, stmt_start, p_null, s_null, w_null)
+								_ : _ = std.block_result(tname)
+							}
+							ft_err : block = {
+								epfx : compiler.byte_pointer = "_err"
+								ename : compiler.byte_pointer = fresh_name(st, epfx)
+								_ : compiler.entity = emit_error_poison(st, blk, before, ename, stmt_start, stmt_start)
+								_ : _ = std.block_result(ename)
+							}
+							r5 : compiler.byte_pointer = std.if(is_ft, ft_ok, ft_err)
+							_ : _ = std.block_result(r5)
+						}
+						r4 : compiler.byte_pointer = std.if(is_fl, b_fl, b_ft)
+						_ : _ = std.block_result(r4)
+					}
+					r3 : compiler.byte_pointer = std.if(is_pb, b_pb, b_npb)
+					_ : _ = std.block_result(r3)
+				}
+				r2 : compiler.byte_pointer = std.if(is_pe, b_pe, b_npe)
+				_ : _ = std.block_result(r2)
+			}
+			r1 : compiler.byte_pointer = std.if(is_co, b_co, b_nco)
+			_ : _ = std.block_result(r1)
+		}
+		r0 : compiler.byte_pointer = std.if(is_id, b_id, b_nid)
+		_ : _ = std.block_result(r0)
+	}
+	f_b : block = {
+		epfx : compiler.byte_pointer = "_err"
+		ename : compiler.byte_pointer = fresh_name(st, epfx)
+		_ : compiler.entity = emit_error_poison(st, blk, before, ename, stmt_start, stmt_start)
+		_ : _ = std.block_result(ename)
+	}
+	res : compiler.byte_pointer = std.if(has_ch, t_b, f_b)
+	_ : _ = std.return(res)
+}
+
+// Lowers a `call_expr` (`[mod] primary (args)*`). If `emit_direct` is true and there is at least one `call_suffix`,
+// the final call is emitted directly as `dst_name : dst_type = ...` with `decl_flags` and `(span_s, span_e)`.
+lower_call_expr : (st: state_ptr, ce_node: compiler.entity, blk: compiler.entity, before: compiler.entity, dst_name: compiler.byte_pointer, dst_type: compiler.byte_pointer, emit_direct: compiler.bit, decl_flags: compiler.u64, span_s: compiler.pointer_sized, span_e: compiler.pointer_sized, out_v: expr_out_ptr) -> void = {
+	z : compiler.pointer_sized = 0
+	one : compiler.pointer_sized = 1
+	b0 : compiler.bit = 0
+	b1 : compiler.bit = 1
+	z64 : compiler.u64 = 0
+	r_cm : compiler.byte_pointer = "call_modifier"
+	r_pr : compiler.byte_pointer = "primary"
+	r_cs : compiler.byte_pointer = "call_suffix"
+	cm_n : compiler.entity = find_child(ce_node, r_cm)
+	pr_n : compiler.entity = find_child(ce_node, r_pr)
+	mod_flag : compiler.u64 = modifier_flag_bit(st, cm_n)
+
+	// Count `call_suffix` children.
+	cnt : compiler.pointer_sized = child_count(ce_node)
+	cs_cnt_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+	i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+	_ : compiler.pointer_sized = std.pointers.store(cs_cnt_c, z)
+	_ : compiler.pointer_sized = std.pointers.store(i_c, z)
+	ccond : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_c)
+		go : compiler.bit = std.integer.is_less(i, cnt)
+		_ : _ = std.block_result(go)
+	}
+	cstep : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_c)
+		ch : compiler.entity = compiler.builder.syntax_child_at(ce_node, i)
+		is_cs : compiler.bit = node_is_rule(ch, r_cs)
+		tb : block = {
+			c : compiler.pointer_sized = std.pointers.load(cs_cnt_c)
+			nc : compiler.pointer_sized = std.integer.add(c, one)
+			_ : compiler.pointer_sized = std.pointers.store(cs_cnt_c, nc)
+			_ : _ = std.block_result(std.nothing)
+		}
+		fb : block = {
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_cs, tb, fb)
+		ni : compiler.pointer_sized = std.integer.add(i, one)
+		_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(ccond, cstep)
+	cs_total : compiler.pointer_sized = std.pointers.load(cs_cnt_c)
+
+	nm_fld : compiler.entity = compiler.entity_of(expr_out.name)
+	ent_fld : compiler.entity = compiler.entity_of(expr_out.entity)
+	it_fld : compiler.entity = compiler.entity_of(expr_out.is_terminator)
+	ic_fld : compiler.entity = compiler.entity_of(expr_out.is_constant)
+	is_fld : compiler.entity = compiler.entity_of(expr_out.is_string)
+	in_fld : compiler.entity = compiler.entity_of(expr_out.is_name)
+
+	_ : compiler.entity = std.pointers.store_field(out_v, ent_fld, compiler.invalid_entity)
+	_ : compiler.bit = std.pointers.store_field(out_v, it_fld, b0)
+	_ : compiler.bit = std.pointers.store_field(out_v, ic_fld, b0)
+	_ : compiler.bit = std.pointers.store_field(out_v, is_fld, b0)
+	_ : compiler.bit = std.pointers.store_field(out_v, in_fld, b0)
+
+	no_calls : compiler.bit = std.integer.is_equal(cs_total, z)
+	nc_b : block = {
+		// Report diagnostic if a call modifier appeared without any call suffix.
+		has_mod : compiler.bit = std.integer.is_not_equal(mod_flag, z64)
+		m_err : block = {
+			msg : compiler.byte_pointer = "DOIR+: call modifier requires a call"
+			hlp : compiler.byte_pointer = "follow `tail`, `inline`, or `flatten` with a function call `f(...)`"
+			_ : compiler.entity = compiler.builder.report_diagnostic(compiler.attributes.diagnostic_severity.error, msg, hlp, ce_node)
+			_ : _ = std.block_result(std.nothing)
+		}
+		m_ok : block = {
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(has_mod, m_err, m_ok)
+
+		p_cnt : compiler.pointer_sized = child_count(pr_n)
+		p_has : compiler.bit = std.integer.is_not_equal(p_cnt, z)
+		p_tb : block = {
+			p_in : compiler.entity = compiler.builder.syntax_child_at(pr_n, z)
+			r_id : compiler.byte_pointer = "Identifier"
+			r_co : compiler.byte_pointer = "Constant"
+			is_id : compiler.bit = node_is_rule(p_in, r_id)
+			is_co : compiler.bit = node_is_rule(p_in, r_co)
+			id_b : block = {
+				id_tx : compiler.byte_pointer = node_text(st, p_in)
+				_ : compiler.byte_pointer = std.pointers.store_field(out_v, nm_fld, id_tx)
+				_ : compiler.bit = std.pointers.store_field(out_v, in_fld, b1)
+				_ : _ = std.block_result(std.nothing)
+			}
+			nid_b : block = {
+				co_b : block = {
+					lit : compiler.byte_pointer = node_text(st, p_in)
+					cch : compiler.entity = compiler.builder.syntax_child_at(p_in, z)
+					r_sc : compiler.byte_pointer = "StringConst"
+					is_str : compiler.bit = node_is_rule(cch, r_sc)
+					_ : compiler.byte_pointer = std.pointers.store_field(out_v, nm_fld, lit)
+					_ : compiler.bit = std.pointers.store_field(out_v, ic_fld, b1)
+					_ : compiler.bit = std.pointers.store_field(out_v, is_fld, is_str)
+					_ : _ = std.block_result(std.nothing)
+				}
+				oth_b : block = {
+					nm : compiler.byte_pointer = lower_primary_to_name(st, pr_n, blk, before, span_s)
+					_ : compiler.byte_pointer = std.pointers.store_field(out_v, nm_fld, nm)
+					_ : compiler.bit = std.pointers.store_field(out_v, in_fld, b1)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_co, co_b, oth_b)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_id, id_b, nid_b)
+			_ : _ = std.block_result(std.nothing)
+		}
+		p_fb : block = {
+			epfx : compiler.byte_pointer = "_err"
+			en : compiler.byte_pointer = fresh_name(st, epfx)
+			_ : compiler.entity = emit_error_poison(st, blk, before, en, span_s, span_e)
+			_ : compiler.byte_pointer = std.pointers.store_field(out_v, nm_fld, en)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(p_has, p_tb, p_fb)
+		_ : _ = std.block_result(std.nothing)
+	}
+	hc_b : block = {
+		// Reject `tail` followed by chained call suffixes (`tail g()()`).
+		is_tail_m : compiler.bit = std.integer.is_equal(mod_flag, compiler.attributes.flag_bits.tail_flag)
+		multi_cs : compiler.bit = std.integer.is_less(one, cs_total)
+		bad_tail : compiler.bit = std.logical_and(is_tail_m, multi_cs)
+		bt_err : block = {
+			msg : compiler.byte_pointer = "DOIR+: `tail` call cannot be followed by another call"
+			hlp : compiler.byte_pointer = "remove the extra call suffix or hoist the inner call before `tail`"
+			_ : compiler.entity = compiler.builder.report_diagnostic(compiler.attributes.diagnostic_severity.error, msg, hlp, ce_node)
+			_ : _ = std.block_result(std.nothing)
+		}
+		bt_ok : block = {
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(bad_tail, bt_err, bt_ok)
+
+		callee_c : str_ptr = std.stack.allocate(compiler.byte_pointer)
+		first_callee : compiler.byte_pointer = lower_primary_to_name(st, pr_n, blk, before, span_s)
+		_ : compiler.byte_pointer = std.pointers.store(callee_c, first_callee)
+
+		idx_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		seen_cs : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(idx_c, z)
+		_ : compiler.pointer_sized = std.pointers.store(seen_cs, z)
+		wcond : block = {
+			i : compiler.pointer_sized = std.pointers.load(idx_c)
+			go : compiler.bit = std.integer.is_less(i, cnt)
+			_ : _ = std.block_result(go)
+		}
+		wstep : block = {
+			i : compiler.pointer_sized = std.pointers.load(idx_c)
+			ch : compiler.entity = compiler.builder.syntax_child_at(ce_node, i)
+			is_cs : compiler.bit = node_is_rule(ch, r_cs)
+			tb : block = {
+				s_num : compiler.pointer_sized = std.pointers.load(seen_cs)
+				n_num : compiler.pointer_sized = std.integer.add(s_num, one)
+				_ : compiler.pointer_sized = std.pointers.store(seen_cs, n_num)
+				is_first : compiler.bit = std.integer.is_equal(s_num, z)
+				is_last : compiler.bit = std.integer.is_equal(n_num, cs_total)
+				cur_callee : compiler.byte_pointer = std.pointers.load(callee_c)
+				sm_t : block = {
+					_ : _ = std.block_result(mod_flag)
+				}
+				sm_f : block = {
+					_ : _ = std.block_result(z64)
+				}
+				step_mod : compiler.u64 = std.if(is_first, sm_t, sm_f)
+				is_step_tail : compiler.bit = std.integer.is_equal(step_mod, compiler.attributes.flag_bits.tail_flag)
+				is_term_name : compiler.bit = is_terminator_callee(cur_callee)
+				step_term : compiler.bit = std.logical_or(is_step_tail, is_term_name)
+				use_dir : compiler.bit = std.logical_and(is_last, emit_direct)
+				us : compiler.byte_pointer = "_"
+				t_void : compiler.byte_pointer = "void"
+				dn_us : compiler.bit = compiler.builder.string_equal(dst_name, us)
+				dt_us : compiler.bit = compiler.builder.string_equal(dst_type, us)
+				vc_cal : compiler.bit = is_void_stmt_callee(cur_callee)
+				v_a1 : compiler.bit = std.logical_and(dt_us, vc_cal)
+				v_a2 : compiler.bit = std.logical_and(dn_us, v_a1)
+				use_stmt_void : compiler.bit = std.logical_and(use_dir, v_a2)
+				cn_t : block = {
+					_ : _ = std.block_result(dst_name)
+				}
+				cn_f : block = {
+					tpfx : compiler.byte_pointer = "_t"
+					tn : compiler.byte_pointer = fresh_name(st, tpfx)
+					_ : _ = std.block_result(tn)
+				}
+				call_name : compiler.byte_pointer = std.if(use_dir, cn_t, cn_f)
+				ct_t : block = {
+					_ : _ = std.block_result(t_void)
+				}
+				ct_f : block = {
+					ct_d : block = {
+						_ : _ = std.block_result(dst_type)
+					}
+					ct_u : block = {
+						_ : _ = std.block_result(us)
+					}
+					rt : compiler.byte_pointer = std.if(use_dir, ct_d, ct_u)
+					_ : _ = std.block_result(rt)
+				}
+				call_type : compiler.byte_pointer = std.if(use_stmt_void, ct_t, ct_f)
+				ef_t : block = {
+					comb : compiler.u64 = std.bitwise_or(decl_flags, step_mod)
+					_ : _ = std.block_result(comb)
+				}
+				ef_f : block = {
+					_ : _ = std.block_result(step_mod)
+				}
+				extra_flags : compiler.u64 = std.if(use_dir, ef_t, ef_f)
+				ce : compiler.entity = compiler.builder.create_lookup_call(blk, before, call_name, call_type, cur_callee)
+				_ : void = apply_optional_flags(ce, extra_flags)
+				_ : void = append_suffix_args(st, ch, blk, ce, ce, span_s)
+				ce_t : block = {
+					_ : _ = std.block_result(span_e)
+				}
+				ce_f : block = {
+					_ : _ = std.block_result(span_s)
+				}
+				c_end : compiler.pointer_sized = std.if(use_dir, ce_t, ce_f)
+				_ : void = stamp_span(st, ce, span_s, c_end)
+				_ : compiler.byte_pointer = std.pointers.store(callee_c, call_name)
+				_ : compiler.byte_pointer = std.pointers.store_field(out_v, nm_fld, call_name)
+				_ : compiler.entity = std.pointers.store_field(out_v, ent_fld, ce)
+				_ : compiler.bit = std.pointers.store_field(out_v, it_fld, step_term)
+				_ : _ = std.block_result(std.nothing)
+			}
+			fb : block = {
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_cs, tb, fb)
+			ni : compiler.pointer_sized = std.integer.add(i, one)
+			_ : compiler.pointer_sized = std.pointers.store(idx_c, ni)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(wcond, wstep)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(no_calls, nc_b, hc_b)
+	_ : _ = std.return(std.nothing)
+}
+
+// Ensures an `expr_out` has a bound identifier name (hoisting constants into `_cN` + optional `_rM` when needed).
+materialize_out_name : (st: state_ptr, out_v: expr_out_ptr, blk: compiler.entity, before: compiler.entity, stmt_start: compiler.pointer_sized) -> compiler.byte_pointer = {
+	nm_fld : compiler.entity = compiler.entity_of(expr_out.name)
+	ic_fld : compiler.entity = compiler.entity_of(expr_out.is_constant)
+	is_fld : compiler.entity = compiler.entity_of(expr_out.is_string)
+	is_co : compiler.bit = std.pointers.load_field(out_v, ic_fld)
+	cur : compiler.byte_pointer = std.pointers.load_field(out_v, nm_fld)
+	tb : block = {
+		is_str : compiler.bit = std.pointers.load_field(out_v, is_fld)
+		us : compiler.byte_pointer = "_"
+		cn : compiler.byte_pointer = emit_constant_temp(st, blk, before, cur, us, is_str, stmt_start)
+		_ : _ = std.block_result(cn)
+	}
+	fb : block = {
+		_ : _ = std.block_result(cur)
+	}
+	res : compiler.byte_pointer = std.if(is_co, tb, fb)
+	_ : _ = std.return(res)
+}
+
+// Lowers an `infix_expr` (`call_expr (`op` call_expr)*`).
+lower_infix_expr : (st: state_ptr, ie_node: compiler.entity, blk: compiler.entity, before: compiler.entity, dst_name: compiler.byte_pointer, dst_type: compiler.byte_pointer, emit_direct: compiler.bit, decl_flags: compiler.u64, span_s: compiler.pointer_sized, span_e: compiler.pointer_sized, out_v: expr_out_ptr) -> void = {
+	z : compiler.pointer_sized = 0
+	one : compiler.pointer_sized = 1
+	b0 : compiler.bit = 0
+	z64 : compiler.u64 = 0
+	r_ce : compiler.byte_pointer = "call_expr"
+	r_in : compiler.byte_pointer = "infix"
+	r_id : compiler.byte_pointer = "Identifier"
+	cnt : compiler.pointer_sized = child_count(ie_node)
+
+	// Count `infix` children.
+	in_cnt_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+	i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+	_ : compiler.pointer_sized = std.pointers.store(in_cnt_c, z)
+	_ : compiler.pointer_sized = std.pointers.store(i_c, z)
+	ccond : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_c)
+		go : compiler.bit = std.integer.is_less(i, cnt)
+		_ : _ = std.block_result(go)
+	}
+	cstep : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_c)
+		ch : compiler.entity = compiler.builder.syntax_child_at(ie_node, i)
+		is_in : compiler.bit = node_is_rule(ch, r_in)
+		tb : block = {
+			c : compiler.pointer_sized = std.pointers.load(in_cnt_c)
+			nc : compiler.pointer_sized = std.integer.add(c, one)
+			_ : compiler.pointer_sized = std.pointers.store(in_cnt_c, nc)
+			_ : _ = std.block_result(std.nothing)
+		}
+		fb : block = {
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_in, tb, fb)
+		ni : compiler.pointer_sized = std.integer.add(i, one)
+		_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(ccond, cstep)
+	in_total : compiler.pointer_sized = std.pointers.load(in_cnt_c)
+
+	first_ce : compiler.entity = find_child(ie_node, r_ce)
+	no_in : compiler.bit = std.integer.is_equal(in_total, z)
+	n_b : block = {
+		_ : void = lower_call_expr(st, first_ce, blk, before, dst_name, dst_type, emit_direct, decl_flags, span_s, span_e, out_v)
+		_ : _ = std.block_result(std.nothing)
+	}
+	y_b : block = {
+		us : compiler.byte_pointer = "_"
+		left_out : expr_out_ptr = std.stack.allocate(expr_out)
+		_ : void = lower_call_expr(st, first_ce, blk, before, us, us, b0, z64, span_s, span_s, left_out)
+		left_c : str_ptr = std.stack.allocate(compiler.byte_pointer)
+		first_ln : compiler.byte_pointer = materialize_out_name(st, left_out, blk, before, span_s)
+		_ : compiler.byte_pointer = std.pointers.store(left_c, first_ln)
+
+		nm_fld : compiler.entity = compiler.entity_of(expr_out.name)
+		ent_fld : compiler.entity = compiler.entity_of(expr_out.entity)
+		it_fld : compiler.entity = compiler.entity_of(expr_out.is_terminator)
+		ic_fld : compiler.entity = compiler.entity_of(expr_out.is_constant)
+		is_fld : compiler.entity = compiler.entity_of(expr_out.is_string)
+		in_fld : compiler.entity = compiler.entity_of(expr_out.is_name)
+
+		idx_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		seen_in : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(idx_c, z)
+		_ : compiler.pointer_sized = std.pointers.store(seen_in, z)
+		wcond : block = {
+			i : compiler.pointer_sized = std.pointers.load(idx_c)
+			go : compiler.bit = std.integer.is_less(i, cnt)
+			_ : _ = std.block_result(go)
+		}
+		wstep : block = {
+			i : compiler.pointer_sized = std.pointers.load(idx_c)
+			ch : compiler.entity = compiler.builder.syntax_child_at(ie_node, i)
+			is_in : compiler.bit = node_is_rule(ch, r_in)
+			tb : block = {
+				sn : compiler.pointer_sized = std.pointers.load(seen_in)
+				nn : compiler.pointer_sized = std.integer.add(sn, one)
+				_ : compiler.pointer_sized = std.pointers.store(seen_in, nn)
+				is_last : compiler.bit = std.integer.is_equal(nn, in_total)
+				op_n : compiler.entity = find_child(ch, r_id)
+				rhs_ce : compiler.entity = find_child(ch, r_ce)
+				op_name : compiler.byte_pointer = node_text(st, op_n)
+				rhs_out : expr_out_ptr = std.stack.allocate(expr_out)
+				_ : void = lower_call_expr(st, rhs_ce, blk, before, us, us, b0, z64, span_s, span_s, rhs_out)
+				rhs_name : compiler.byte_pointer = materialize_out_name(st, rhs_out, blk, before, span_s)
+				lhs_name : compiler.byte_pointer = std.pointers.load(left_c)
+				use_dir : compiler.bit = std.logical_and(is_last, emit_direct)
+				icn_t : block = {
+					_ : _ = std.block_result(dst_name)
+				}
+				icn_f : block = {
+					tpfx : compiler.byte_pointer = "_t"
+					tn : compiler.byte_pointer = fresh_name(st, tpfx)
+					_ : _ = std.block_result(tn)
+				}
+				cname : compiler.byte_pointer = std.if(use_dir, icn_t, icn_f)
+				ict_t : block = {
+					_ : _ = std.block_result(dst_type)
+				}
+				ict_f : block = {
+					_ : _ = std.block_result(us)
+				}
+				ctype : compiler.byte_pointer = std.if(use_dir, ict_t, ict_f)
+				ce : compiler.entity = compiler.builder.create_lookup_call(blk, before, cname, ctype, op_name)
+				_ : compiler.entity = compiler.builder.append_lookup_argument(ce, lhs_name)
+				_ : compiler.entity = compiler.builder.append_lookup_argument(ce, rhs_name)
+				id_t : block = {
+					_ : void = apply_optional_flags(ce, decl_flags)
+					_ : void = stamp_span(st, ce, span_s, span_e)
+					_ : _ = std.block_result(std.nothing)
+				}
+				id_f : block = {
+					_ : void = stamp_span(st, ce, span_s, span_s)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(use_dir, id_t, id_f)
+				_ : compiler.byte_pointer = std.pointers.store(left_c, cname)
+				_ : compiler.byte_pointer = std.pointers.store_field(out_v, nm_fld, cname)
+				_ : compiler.entity = std.pointers.store_field(out_v, ent_fld, ce)
+				op_term : compiler.bit = is_terminator_callee(op_name)
+				_ : compiler.bit = std.pointers.store_field(out_v, it_fld, op_term)
+				_ : compiler.bit = std.pointers.store_field(out_v, ic_fld, b0)
+				_ : compiler.bit = std.pointers.store_field(out_v, is_fld, b0)
+				_ : compiler.bit = std.pointers.store_field(out_v, in_fld, b0)
+				_ : _ = std.block_result(std.nothing)
+			}
+			fb : block = {
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_in, tb, fb)
+			ni : compiler.pointer_sized = std.integer.add(i, one)
+			_ : compiler.pointer_sized = std.pointers.store(idx_c, ni)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(wcond, wstep)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(no_in, n_b, y_b)
+	_ : _ = std.return(std.nothing)
+}
+
+// Lowers a `pipe_expr` (`infix_expr (|> [mod] fn(args))*`).
+lower_pipe_expr : (st: state_ptr, pe_node: compiler.entity, blk: compiler.entity, before: compiler.entity, dst_name: compiler.byte_pointer, dst_type: compiler.byte_pointer, emit_direct: compiler.bit, decl_flags: compiler.u64, span_s: compiler.pointer_sized, span_e: compiler.pointer_sized, out_v: expr_out_ptr) -> void = {
+	z : compiler.pointer_sized = 0
+	one : compiler.pointer_sized = 1
+	b0 : compiler.bit = 0
+	z64 : compiler.u64 = 0
+	r_ie : compiler.byte_pointer = "infix_expr"
+	r_pi : compiler.byte_pointer = "pipe"
+	r_cm : compiler.byte_pointer = "call_modifier"
+	r_id : compiler.byte_pointer = "Identifier"
+	r_cs : compiler.byte_pointer = "call_suffix"
+	cnt : compiler.pointer_sized = child_count(pe_node)
+
+	pi_cnt_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+	i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+	_ : compiler.pointer_sized = std.pointers.store(pi_cnt_c, z)
+	_ : compiler.pointer_sized = std.pointers.store(i_c, z)
+	ccond : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_c)
+		go : compiler.bit = std.integer.is_less(i, cnt)
+		_ : _ = std.block_result(go)
+	}
+	cstep : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_c)
+		ch : compiler.entity = compiler.builder.syntax_child_at(pe_node, i)
+		is_pi : compiler.bit = node_is_rule(ch, r_pi)
+		tb : block = {
+			c : compiler.pointer_sized = std.pointers.load(pi_cnt_c)
+			nc : compiler.pointer_sized = std.integer.add(c, one)
+			_ : compiler.pointer_sized = std.pointers.store(pi_cnt_c, nc)
+			_ : _ = std.block_result(std.nothing)
+		}
+		fb : block = {
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_pi, tb, fb)
+		ni : compiler.pointer_sized = std.integer.add(i, one)
+		_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(ccond, cstep)
+	pi_total : compiler.pointer_sized = std.pointers.load(pi_cnt_c)
+
+	first_ie : compiler.entity = find_child(pe_node, r_ie)
+	no_pi : compiler.bit = std.integer.is_equal(pi_total, z)
+	n_b : block = {
+		_ : void = lower_infix_expr(st, first_ie, blk, before, dst_name, dst_type, emit_direct, decl_flags, span_s, span_e, out_v)
+		_ : _ = std.block_result(std.nothing)
+	}
+	y_b : block = {
+		us : compiler.byte_pointer = "_"
+		left_out : expr_out_ptr = std.stack.allocate(expr_out)
+		_ : void = lower_infix_expr(st, first_ie, blk, before, us, us, b0, z64, span_s, span_s, left_out)
+		left_c : str_ptr = std.stack.allocate(compiler.byte_pointer)
+		first_ln : compiler.byte_pointer = materialize_out_name(st, left_out, blk, before, span_s)
+		_ : compiler.byte_pointer = std.pointers.store(left_c, first_ln)
+
+		nm_fld : compiler.entity = compiler.entity_of(expr_out.name)
+		ent_fld : compiler.entity = compiler.entity_of(expr_out.entity)
+		it_fld : compiler.entity = compiler.entity_of(expr_out.is_terminator)
+		ic_fld : compiler.entity = compiler.entity_of(expr_out.is_constant)
+		is_fld : compiler.entity = compiler.entity_of(expr_out.is_string)
+		in_fld : compiler.entity = compiler.entity_of(expr_out.is_name)
+
+		idx_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		seen_pi : word_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(idx_c, z)
+		_ : compiler.pointer_sized = std.pointers.store(seen_pi, z)
+		wcond : block = {
+			i : compiler.pointer_sized = std.pointers.load(idx_c)
+			go : compiler.bit = std.integer.is_less(i, cnt)
+			_ : _ = std.block_result(go)
+		}
+		wstep : block = {
+			i : compiler.pointer_sized = std.pointers.load(idx_c)
+			ch : compiler.entity = compiler.builder.syntax_child_at(pe_node, i)
+			is_pi : compiler.bit = node_is_rule(ch, r_pi)
+			tb : block = {
+				sn : compiler.pointer_sized = std.pointers.load(seen_pi)
+				nn : compiler.pointer_sized = std.integer.add(sn, one)
+				_ : compiler.pointer_sized = std.pointers.store(seen_pi, nn)
+				is_last : compiler.bit = std.integer.is_equal(nn, pi_total)
+				cm_n : compiler.entity = find_child(ch, r_cm)
+				id_n : compiler.entity = find_child(ch, r_id)
+				cs_n : compiler.entity = find_child(ch, r_cs)
+				mod_f : compiler.u64 = modifier_flag_bit(st, cm_n)
+				fn_name : compiler.byte_pointer = node_text(st, id_n)
+				lhs_name : compiler.byte_pointer = std.pointers.load(left_c)
+				is_t_m : compiler.bit = std.integer.is_equal(mod_f, compiler.attributes.flag_bits.tail_flag)
+				fn_term : compiler.bit = is_terminator_callee(fn_name)
+				step_term : compiler.bit = std.logical_or(is_t_m, fn_term)
+				use_dir : compiler.bit = std.logical_and(is_last, emit_direct)
+				pcn_t : block = {
+					_ : _ = std.block_result(dst_name)
+				}
+				pcn_f : block = {
+					tpfx : compiler.byte_pointer = "_t"
+					tn : compiler.byte_pointer = fresh_name(st, tpfx)
+					_ : _ = std.block_result(tn)
+				}
+				cname : compiler.byte_pointer = std.if(use_dir, pcn_t, pcn_f)
+				pct_t : block = {
+					_ : _ = std.block_result(dst_type)
+				}
+				pct_f : block = {
+					_ : _ = std.block_result(us)
+				}
+				ctype : compiler.byte_pointer = std.if(use_dir, pct_t, pct_f)
+				paf_t : block = {
+					cf : compiler.u64 = std.bitwise_or(decl_flags, mod_f)
+					_ : _ = std.block_result(cf)
+				}
+				paf_f : block = {
+					_ : _ = std.block_result(mod_f)
+				}
+				all_f : compiler.u64 = std.if(use_dir, paf_t, paf_f)
+				ce : compiler.entity = compiler.builder.create_lookup_call(blk, before, cname, ctype, fn_name)
+				_ : void = apply_optional_flags(ce, all_f)
+				_ : compiler.entity = compiler.builder.append_lookup_argument(ce, lhs_name)
+				has_cs : compiler.bit = is_valid(cs_n)
+				pcs_t : block = {
+					_ : void = append_suffix_args(st, cs_n, blk, ce, ce, span_s)
+					_ : _ = std.block_result(std.nothing)
+				}
+				pcs_f : block = {
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(has_cs, pcs_t, pcs_f)
+				pce_t : block = {
+					_ : _ = std.block_result(span_e)
+				}
+				pce_f : block = {
+					_ : _ = std.block_result(span_s)
+				}
+				c_end : compiler.pointer_sized = std.if(use_dir, pce_t, pce_f)
+				_ : void = stamp_span(st, ce, span_s, c_end)
+				_ : compiler.byte_pointer = std.pointers.store(left_c, cname)
+				_ : compiler.byte_pointer = std.pointers.store_field(out_v, nm_fld, cname)
+				_ : compiler.entity = std.pointers.store_field(out_v, ent_fld, ce)
+				_ : compiler.bit = std.pointers.store_field(out_v, it_fld, step_term)
+				_ : compiler.bit = std.pointers.store_field(out_v, ic_fld, b0)
+				_ : compiler.bit = std.pointers.store_field(out_v, is_fld, b0)
+				_ : compiler.bit = std.pointers.store_field(out_v, in_fld, b0)
+				_ : _ = std.block_result(std.nothing)
+			}
+			fb : block = {
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_pi, tb, fb)
+			ni : compiler.pointer_sized = std.integer.add(i, one)
+			_ : compiler.pointer_sized = std.pointers.store(idx_c, ni)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(wcond, wstep)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(no_pi, n_b, y_b)
+	_ : _ = std.return(std.nothing)
+}
+
+// Lowers an `expr` (`pipe_expr (: plus_type)?`) into `out_v`, optionally binding directly to `dst_name : dst_type`.
+lower_expr_into : (st: state_ptr, ex_node: compiler.entity, blk: compiler.entity, before: compiler.entity, dst_name: compiler.byte_pointer, dst_type: compiler.byte_pointer, emit_direct: compiler.bit, decl_flags: compiler.u64, span_s: compiler.pointer_sized, span_e: compiler.pointer_sized, out_v: expr_out_ptr) -> void = {
+	b0 : compiler.bit = 0
+	b1 : compiler.bit = 1
+	z64 : compiler.u64 = 0
+	r_pe : compiler.byte_pointer = "pipe_expr"
+	r_ta : compiler.byte_pointer = "type_annot"
+	r_pt : compiler.byte_pointer = "plus_type"
+	pe_n : compiler.entity = find_child(ex_node, r_pe)
+	ta_n : compiler.entity = find_child(ex_node, r_ta)
+	has_ta : compiler.bit = is_valid(ta_n)
+	ta_b : block = {
+		pt_n : compiler.entity = find_child(ta_n, r_pt)
+		ty_path : compiler.byte_pointer = lower_type_to_path(st, pt_n, blk, before, span_s)
+		us : compiler.byte_pointer = "_"
+		sub_out : expr_out_ptr = std.stack.allocate(expr_out)
+		_ : void = lower_pipe_expr(st, pe_n, blk, before, us, ty_path, b0, z64, span_s, span_s, sub_out)
+		nm_fld : compiler.entity = compiler.entity_of(expr_out.name)
+		ent_fld : compiler.entity = compiler.entity_of(expr_out.entity)
+		it_fld : compiler.entity = compiler.entity_of(expr_out.is_terminator)
+		ic_fld : compiler.entity = compiler.entity_of(expr_out.is_constant)
+		is_fld : compiler.entity = compiler.entity_of(expr_out.is_string)
+		in_fld : compiler.entity = compiler.entity_of(expr_out.is_name)
+		is_co : compiler.bit = std.pointers.load_field(sub_out, ic_fld)
+		sub_nm : compiler.byte_pointer = std.pointers.load_field(sub_out, nm_fld)
+		sub_str : compiler.bit = std.pointers.load_field(sub_out, is_fld)
+		sub_ent : compiler.entity = std.pointers.load_field(sub_out, ent_fld)
+		co_b : block = {
+			use_lit_dir : compiler.bit = emit_direct
+			dir_b : block = {
+				dst_is_us : compiler.bit = compiler.builder.string_equal(dst_type, us)
+				ut_t : block = {
+					_ : _ = std.block_result(ty_path)
+				}
+				ut_f : block = {
+					_ : _ = std.block_result(dst_type)
+				}
+				use_ty : compiler.byte_pointer = std.if(dst_is_us, ut_t, ut_f)
+				le : compiler.entity = compiler.builder.create_lookup_literal(blk, before, dst_name, use_ty, sub_nm)
+				_ : void = apply_optional_flags(le, decl_flags)
+				_ : void = stamp_span(st, le, span_s, span_e)
+				_ : compiler.byte_pointer = std.pointers.store_field(out_v, nm_fld, dst_name)
+				_ : compiler.entity = std.pointers.store_field(out_v, ent_fld, le)
+				_ : compiler.bit = std.pointers.store_field(out_v, it_fld, b0)
+				_ : compiler.bit = std.pointers.store_field(out_v, ic_fld, b0)
+				_ : compiler.bit = std.pointers.store_field(out_v, is_fld, b0)
+				_ : compiler.bit = std.pointers.store_field(out_v, in_fld, b1)
+				_ : _ = std.block_result(std.nothing)
+			}
+			tmp_b : block = {
+				cn : compiler.byte_pointer = emit_constant_temp(st, blk, before, sub_nm, ty_path, sub_str, span_s)
+				_ : compiler.byte_pointer = std.pointers.store_field(out_v, nm_fld, cn)
+				_ : compiler.entity = std.pointers.store_field(out_v, ent_fld, compiler.invalid_entity)
+				_ : compiler.bit = std.pointers.store_field(out_v, it_fld, b0)
+				_ : compiler.bit = std.pointers.store_field(out_v, ic_fld, b0)
+				_ : compiler.bit = std.pointers.store_field(out_v, is_fld, b0)
+				_ : compiler.bit = std.pointers.store_field(out_v, in_fld, b1)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(use_lit_dir, dir_b, tmp_b)
+			_ : _ = std.block_result(std.nothing)
+		}
+		nco_b : block = {
+			tpfx : compiler.byte_pointer = "_t"
+			tn_t : block = {
+				_ : _ = std.block_result(dst_name)
+			}
+			tn_f : block = {
+				tn : compiler.byte_pointer = fresh_name(st, tpfx)
+				_ : _ = std.block_result(tn)
+			}
+			tname : compiler.byte_pointer = std.if(emit_direct, tn_t, tn_f)
+			re : compiler.entity = compiler.builder.create_lookup_reference(blk, before, tname, ty_path, sub_nm)
+			rf_t : block = {
+				_ : void = apply_optional_flags(re, decl_flags)
+				_ : void = stamp_span(st, re, span_s, span_e)
+				_ : _ = std.block_result(std.nothing)
+			}
+			rf_f : block = {
+				_ : void = stamp_span(st, re, span_s, span_s)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(emit_direct, rf_t, rf_f)
+			_ : compiler.byte_pointer = std.pointers.store_field(out_v, nm_fld, tname)
+			_ : compiler.entity = std.pointers.store_field(out_v, ent_fld, re)
+			_ : compiler.bit = std.pointers.store_field(out_v, it_fld, b0)
+			_ : compiler.bit = std.pointers.store_field(out_v, ic_fld, b0)
+			_ : compiler.bit = std.pointers.store_field(out_v, is_fld, b0)
+			_ : compiler.bit = std.pointers.store_field(out_v, in_fld, b1)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_co, co_b, nco_b)
+		_ : _ = std.block_result(std.nothing)
+	}
+	nta_b : block = {
+		_ : void = lower_pipe_expr(st, pe_n, blk, before, dst_name, dst_type, emit_direct, decl_flags, span_s, span_e, out_v)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(has_ta, ta_b, nta_b)
+	_ : _ = std.return(std.nothing)
+}
+
+// Convenience wrapper returning a bound identifier name for any `expr` CST node.
+lower_expr_to_name : (st: state_ptr, ex_node: compiler.entity, blk: compiler.entity, before: compiler.entity, stmt_start: compiler.pointer_sized) -> compiler.byte_pointer = {
+	b0 : compiler.bit = 0
+	z64 : compiler.u64 = 0
+	us : compiler.byte_pointer = "_"
+	out_v : expr_out_ptr = std.stack.allocate(expr_out)
+	_ : void = lower_expr_into(st, ex_node, blk, before, us, us, b0, z64, stmt_start, stmt_start, out_v)
+	nm : compiler.byte_pointer = materialize_out_name(st, out_v, blk, before, stmt_start)
+	_ : _ = std.return(nm)
+}
+
+// --- statements, declarations, and blocks ------------------------------------
+
+// Lowers a declaration's RHS expression into `blk` before `before` as `decl_name`.
+// `declared_ty` is `""` for `:=` (inferred) or the resolved declared type path.
+lower_decl_rhs : (st: state_ptr, rhs_expr: compiler.entity, blk: compiler.entity, before: compiler.entity, decl_name: compiler.byte_pointer, declared_ty: compiler.byte_pointer, decl_flags: compiler.u64, span_s: compiler.pointer_sized, span_e: compiler.pointer_sized) -> void = {
+	z : compiler.pointer_sized = 0
+	one : compiler.pointer_sized = 1
+	b1 : compiler.bit = 1
+	empty_s : compiler.byte_pointer = ""
+	us : compiler.byte_pointer = "_"
+	kw_ns : compiler.byte_pointer = "namespace"
+	kw_ty : compiler.byte_pointer = "type"
+	kw_al : compiler.byte_pointer = "alias"
+	r_pb : compiler.byte_pointer = "plus_block"
+	r_fl : compiler.byte_pointer = "function_literal"
+	r_ft : compiler.byte_pointer = "function_type"
+	r_co : compiler.byte_pointer = "Constant"
+	r_id : compiler.byte_pointer = "Identifier"
+	r_ta : compiler.byte_pointer = "type_annot"
+
+	is_empty_dt : compiler.bit = compiler.builder.string_equal(declared_ty, empty_s)
+	has_decl_ty : compiler.bit = std.logical_not(is_empty_dt)
+	et_t : block = {
+		_ : _ = std.block_result(declared_ty)
+	}
+	et_f : block = {
+		_ : _ = std.block_result(us)
+	}
+	eff_ty : compiler.byte_pointer = std.if(has_decl_ty, et_t, et_f)
+	plain : compiler.entity = unwrap_plain_primary(rhs_expr)
+	has_plain : compiler.bit = is_valid(plain)
+
+	p_b : block = {
+		is_pb : compiler.bit = node_is_rule(plain, r_pb)
+		pb_b : block = {
+			is_ns : compiler.bit = compiler.builder.string_equal(declared_ty, kw_ns)
+			is_ty : compiler.bit = compiler.builder.string_equal(declared_ty, kw_ty)
+			is_scope : compiler.bit = std.logical_or(is_ns, is_ty)
+			sc_b : block = {
+				be : compiler.entity = compiler.builder.create_lookup_block(blk, before, decl_name, declared_ty)
+				_ : void = apply_optional_flags(be, decl_flags)
+				_ : void = stamp_span(st, be, span_s, span_e)
+				fn_fld : compiler.entity = compiler.entity_of(lower_state.in_function)
+				saved_fn : compiler.pointer_sized = std.pointers.load_field(st, fn_fld)
+				_ : compiler.pointer_sized = std.pointers.store_field(st, fn_fld, z)
+				_ : void = lower_scope_statements(st, plain, be)
+				_ : compiler.pointer_sized = std.pointers.store_field(st, fn_fld, saved_fn)
+				_ : _ = std.block_result(std.nothing)
+			}
+			nsc_b : block = {
+				is_fn_alias : compiler.bit = is_known_fn_type(st, declared_ty)
+				be : compiler.entity = compiler.builder.create_lookup_block(blk, before, decl_name, eff_ty)
+				_ : void = apply_optional_flags(be, decl_flags)
+				_ : void = stamp_span(st, be, span_s, span_e)
+				fn_b : block = {
+					fn_fld : compiler.entity = compiler.entity_of(lower_state.in_function)
+					old_fn : compiler.pointer_sized = std.pointers.load_field(st, fn_fld)
+					inc_fn : compiler.pointer_sized = std.integer.add(old_fn, one)
+					_ : compiler.pointer_sized = std.pointers.store_field(st, fn_fld, inc_fn)
+					ret_t : compiler.byte_pointer = "std.return"
+					_ : void = lower_block_body(st, plain, be, compiler.invalid_entity, ret_t)
+					_ : compiler.pointer_sized = std.pointers.store_field(st, fn_fld, old_fn)
+					_ : _ = std.block_result(std.nothing)
+				}
+				vb_b : block = {
+					br_t : compiler.byte_pointer = "std.block_result"
+					_ : void = lower_block_body(st, plain, be, compiler.invalid_entity, br_t)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_fn_alias, fn_b, vb_b)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_scope, sc_b, nsc_b)
+			_ : _ = std.block_result(std.nothing)
+		}
+		npb_b : block = {
+			is_fl : compiler.bit = node_is_rule(plain, r_fl)
+			fl_b : block = {
+				_ : compiler.entity = lower_function_literal(st, plain, blk, before, decl_name, decl_flags, span_s, span_e)
+				_ : _ = std.block_result(std.nothing)
+			}
+			nfl_b : block = {
+				is_ft : compiler.bit = node_is_rule(plain, r_ft)
+				ft_b : block = {
+					_ : void = record_fn_type(st, decl_name)
+					p_zero : compiler.pointer_sized = 0
+					p_null : ent_ptr = std.reinterpret_bits(p_zero)
+					s_null : str_ptr = std.reinterpret_bits(p_zero)
+					w_null : word_ptr = std.reinterpret_bits(p_zero)
+					fte : compiler.entity = build_function_type(st, plain, blk, before, decl_name, span_s, p_null, s_null, w_null)
+					_ : void = apply_optional_flags(fte, decl_flags)
+					_ : void = stamp_span(st, fte, span_s, span_e)
+					_ : _ = std.block_result(std.nothing)
+				}
+				nft_b : block = {
+					is_co : compiler.bit = node_is_rule(plain, r_co)
+					co_b : block = {
+						no_ty : compiler.bit = std.logical_not(has_decl_ty)
+						err_b : block = {
+							msg : compiler.byte_pointer = "V-Literal: a constant's type cannot be inferred; write it explicitly"
+							hlp : compiler.byte_pointer = "write `x : std.i64 = 1` or `x := 1 : std.i64`"
+							_ : compiler.entity = compiler.builder.report_diagnostic(compiler.attributes.diagnostic_severity.error, msg, hlp, plain)
+							_ : compiler.entity = emit_error_poison(st, blk, before, decl_name, span_s, span_e)
+							_ : _ = std.block_result(std.nothing)
+						}
+						ok_b : block = {
+							lit : compiler.byte_pointer = node_text(st, plain)
+							le : compiler.entity = compiler.builder.create_lookup_literal(blk, before, decl_name, declared_ty, lit)
+							_ : void = apply_optional_flags(le, decl_flags)
+							_ : void = stamp_span(st, le, span_s, span_e)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(no_ty, err_b, ok_b)
+						_ : _ = std.block_result(std.nothing)
+					}
+					nco_b : block = {
+						is_id : compiler.bit = node_is_rule(plain, r_id)
+						id_b : block = {
+							vpath : compiler.byte_pointer = node_text(st, plain)
+							re : compiler.entity = compiler.builder.create_lookup_reference(blk, before, decl_name, kw_al, vpath)
+							_ : void = apply_optional_flags(re, decl_flags)
+							_ : void = stamp_span(st, re, span_s, span_e)
+							_ : _ = std.block_result(std.nothing)
+						}
+						gen_b : block = {
+							_ : void = lower_general_decl_expr(st, rhs_expr, blk, before, decl_name, declared_ty, eff_ty, decl_flags, span_s, span_e)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(is_id, id_b, gen_b)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(is_co, co_b, nco_b)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_ft, ft_b, nft_b)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_fl, fl_b, nfl_b)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_pb, pb_b, npb_b)
+		_ : _ = std.block_result(std.nothing)
+	}
+	np_b : block = {
+		_ : void = lower_general_decl_expr(st, rhs_expr, blk, before, decl_name, declared_ty, eff_ty, decl_flags, span_s, span_e)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(has_plain, p_b, np_b)
+	_ : _ = std.return(std.nothing)
+}
+
+lower_general_decl_expr : (st: state_ptr, rhs_expr: compiler.entity, blk: compiler.entity, before: compiler.entity, decl_name: compiler.byte_pointer, declared_ty: compiler.byte_pointer, eff_ty: compiler.byte_pointer, decl_flags: compiler.u64, span_s: compiler.pointer_sized, span_e: compiler.pointer_sized) -> void = {
+	one : compiler.pointer_sized = 1
+	b1 : compiler.bit = 1
+	kw_ty : compiler.byte_pointer = "type"
+	kw_al : compiler.byte_pointer = "alias"
+	is_ty_decl : compiler.bit = compiler.builder.string_equal(declared_ty, kw_ty)
+	ty_fld : compiler.entity = compiler.entity_of(lower_state.in_type_expr)
+	old_ty : compiler.pointer_sized = std.pointers.load_field(st, ty_fld)
+	it_t : block = {
+		inc : compiler.pointer_sized = std.integer.add(old_ty, one)
+		_ : compiler.pointer_sized = std.pointers.store_field(st, ty_fld, inc)
+		_ : _ = std.block_result(std.nothing)
+	}
+	it_f : block = {
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(is_ty_decl, it_t, it_f)
+	out_v : expr_out_ptr = std.stack.allocate(expr_out)
+	_ : void = lower_expr_into(st, rhs_expr, blk, before, decl_name, eff_ty, b1, decl_flags, span_s, span_e, out_v)
+	_ : compiler.pointer_sized = std.pointers.store_field(st, ty_fld, old_ty)
+
+	ent_fld : compiler.entity = compiler.entity_of(expr_out.entity)
+	nm_fld : compiler.entity = compiler.entity_of(expr_out.name)
+	made : compiler.entity = std.pointers.load_field(out_v, ent_fld)
+	already_made : compiler.bit = is_valid(made)
+	am_t : block = {
+		_ : _ = std.block_result(std.nothing)
+	}
+	am_f : block = {
+		vname : compiler.byte_pointer = materialize_out_name(st, out_v, blk, before, span_s)
+		re : compiler.entity = compiler.builder.create_lookup_reference(blk, before, decl_name, kw_al, vname)
+		_ : void = apply_optional_flags(re, decl_flags)
+		_ : void = stamp_span(st, re, span_s, span_e)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(already_made, am_t, am_f)
+	_ : _ = std.return(std.nothing)
+}
+
+// Lowers one `declaration` CST node into `blk` before `before`.
+lower_declaration : (st: state_ptr, decl_node: compiler.entity, blk: compiler.entity, before: compiler.entity) -> void = {
+	z : compiler.pointer_sized = 0
+	one : compiler.pointer_sized = 1
+	z64 : compiler.u64 = 0
+	empty_s : compiler.byte_pointer = ""
+	r_exp : compiler.byte_pointer = "exported"
+	r_id : compiler.byte_pointer = "Identifier"
+	r_inf : compiler.byte_pointer = "inferred"
+	r_dec : compiler.byte_pointer = "declared"
+	r_pt : compiler.byte_pointer = "plus_type"
+	r_ft : compiler.byte_pointer = "function_type"
+	r_pb : compiler.byte_pointer = "plus_block"
+	r_ex : compiler.byte_pointer = "expr"
+
+	span_s : compiler.pointer_sized = node_start(decl_node)
+	span_e : compiler.pointer_sized = node_end(decl_node)
+	id_n : compiler.entity = find_child(decl_node, r_id)
+	has_id : compiler.bit = is_valid(id_n)
+	id_ok : block = {
+		dname : compiler.byte_pointer = node_text(st, id_n)
+		exp_n : compiler.entity = find_child(decl_node, r_exp)
+		has_exp : compiler.bit = is_valid(exp_n)
+		df_t : block = {
+			_ : _ = std.block_result(compiler.attributes.flag_bits.export_flag)
+		}
+		df_f : block = {
+			_ : _ = std.block_result(z64)
+		}
+		dflags : compiler.u64 = std.if(has_exp, df_t, df_f)
+		inf_n : compiler.entity = find_child(decl_node, r_inf)
+		has_inf : compiler.bit = is_valid(inf_n)
+		inf_b : block = {
+			ex_n : compiler.entity = find_child(inf_n, r_ex)
+			has_ex : compiler.bit = is_valid(ex_n)
+			ex_ok : block = {
+				_ : void = lower_decl_rhs(st, ex_n, blk, before, dname, empty_s, dflags, span_s, span_e)
+				_ : _ = std.block_result(std.nothing)
+			}
+			ex_err : block = {
+				_ : compiler.entity = emit_error_poison(st, blk, before, dname, span_s, span_e)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(has_ex, ex_ok, ex_err)
+			_ : _ = std.block_result(std.nothing)
+		}
+		dec_b : block = {
+			dec_n : compiler.entity = find_child(decl_node, r_dec)
+			has_dec : compiler.bit = is_valid(dec_n)
+			dec_ok : block = {
+				pt_n : compiler.entity = find_child(dec_n, r_pt)
+				ex_n : compiler.entity = find_child(dec_n, r_ex)
+				has_pt : compiler.bit = is_valid(pt_n)
+				pt_ok : block = {
+					pt_cnt : compiler.pointer_sized = child_count(pt_n)
+					pt_has_in : compiler.bit = std.integer.is_not_equal(pt_cnt, z)
+					pi_t : block = {
+						c0 : compiler.entity = compiler.builder.syntax_child_at(pt_n, z)
+						_ : _ = std.block_result(c0)
+					}
+					pi_f : block = {
+						_ : _ = std.block_result(compiler.invalid_entity)
+					}
+					pt_inner : compiler.entity = std.if(pt_has_in, pi_t, pi_f)
+					has_ex : compiler.bit = is_valid(ex_n)
+					ty_is_ft : compiler.bit = node_is_rule(pt_inner, r_ft)
+					rp_t : block = {
+						rp : compiler.entity = unwrap_plain_primary(ex_n)
+						_ : _ = std.block_result(rp)
+					}
+					rp_f : block = {
+						_ : _ = std.block_result(compiler.invalid_entity)
+					}
+					rhs_plain : compiler.entity = std.if(has_ex, rp_t, rp_f)
+					rhs_is_blk : compiler.bit = node_is_rule(rhs_plain, r_pb)
+					is_inline_fn_def : compiler.bit = std.logical_and(ty_is_ft, rhs_is_blk)
+					ifn_b : block = {
+						// `f : (a: T) -> R = { ... }`: in-place function type + function body block with `D-Assert` support.
+						pn_raw : ent_buf_16_ptr = std.stack.allocate(ent_buf_16)
+						pp_raw : str_buf_16_ptr = std.stack.allocate(str_buf_16)
+						pro_nodes : ent_ptr = std.reinterpret_bits(pn_raw)
+						pro_params : str_ptr = std.reinterpret_bits(pp_raw)
+						pro_cnt_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+						_ : compiler.pointer_sized = std.pointers.store(pro_cnt_c, z)
+
+						fn_decl : compiler.entity = compiler.builder.create_lookup_block(blk, before, dname, empty_s)
+						_ : void = apply_optional_flags(fn_decl, dflags)
+						_ : void = stamp_span(st, fn_decl, span_s, span_e)
+						fn_ty : compiler.entity = build_function_type(st, pt_inner, fn_decl, fn_decl, empty_s, span_s, pro_nodes, pro_params, pro_cnt_c)
+						_ : compiler.entity = compiler.builder.set_type_entity(fn_decl, fn_ty)
+
+						fn_fld : compiler.entity = compiler.entity_of(lower_state.in_function)
+						old_fn : compiler.pointer_sized = std.pointers.load_field(st, fn_fld)
+						inc_fn : compiler.pointer_sized = std.integer.add(old_fn, one)
+						_ : compiler.pointer_sized = std.pointers.store_field(st, fn_fld, inc_fn)
+						pro_cnt : compiler.pointer_sized = std.pointers.load(pro_cnt_c)
+						_ : void = emit_dependent_prologue(st, fn_decl, pro_nodes, pro_params, pro_cnt, span_s)
+						ret_t : compiler.byte_pointer = "std.return"
+						_ : void = lower_block_body(st, rhs_plain, fn_decl, compiler.invalid_entity, ret_t)
+						_ : compiler.pointer_sized = std.pointers.store_field(st, fn_fld, old_fn)
+						_ : _ = std.block_result(std.nothing)
+					}
+					nifn_b : block = {
+						ty_path : compiler.byte_pointer = lower_type_to_path(st, pt_n, blk, before, span_s)
+						val_b : block = {
+							_ : void = lower_decl_rhs(st, ex_n, blk, before, dname, ty_path, dflags, span_s, span_e)
+							_ : _ = std.block_result(std.nothing)
+						}
+						nval_b : block = {
+							ve : compiler.entity = compiler.builder.create_lookup_valueless(blk, before, dname, ty_path)
+							_ : void = apply_optional_flags(ve, dflags)
+							_ : void = stamp_span(st, ve, span_s, span_e)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(has_ex, val_b, nval_b)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(is_inline_fn_def, ifn_b, nifn_b)
+					_ : _ = std.block_result(std.nothing)
+				}
+				pt_err : block = {
+					_ : compiler.entity = emit_error_poison(st, blk, before, dname, span_s, span_e)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(has_pt, pt_ok, pt_err)
+				_ : _ = std.block_result(std.nothing)
+			}
+			dec_err : block = {
+				_ : compiler.entity = emit_error_poison(st, blk, before, dname, span_s, span_e)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(has_dec, dec_ok, dec_err)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(has_inf, inf_b, dec_b)
+		_ : _ = std.block_result(std.nothing)
+	}
+	id_err : block = {
+		us : compiler.byte_pointer = "_"
+		_ : compiler.entity = emit_error_poison(st, blk, before, us, span_s, span_e)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(has_id, id_ok, id_err)
+	_ : _ = std.return(std.nothing)
+}
+
+// Lowers one statement node inside `blk` before `before`.
+// When `is_last_value` is 1, a trailing non-terminator expression statement emits `_ : _ = <terminator>(val)` and returns 1.
+// Returns 1 if the statement terminated the block, 0 otherwise.
+lower_statement : (st: state_ptr, stmt_node: compiler.entity, blk: compiler.entity, before: compiler.entity, is_last_value: compiler.bit, terminator: compiler.byte_pointer) -> compiler.bit = {
+	z : compiler.pointer_sized = 0
+	b0 : compiler.bit = 0
+	b1 : compiler.bit = 1
+	z64 : compiler.u64 = 0
+	us : compiler.byte_pointer = "_"
+	is_err : compiler.bit = node_is_error(stmt_node)
+	err_b : block = {
+		s_b : compiler.pointer_sized = node_start(stmt_node)
+		e_b : compiler.pointer_sized = node_end(stmt_node)
+		_ : compiler.entity = emit_error_poison(st, blk, before, us, s_b, e_b)
+		_ : _ = std.block_result(b0)
+	}
+	ok_b : block = {
+		cnt : compiler.pointer_sized = child_count(stmt_node)
+		has_ch : compiler.bit = std.integer.is_not_equal(cnt, z)
+		ch_b : block = {
+			inner : compiler.entity = compiler.builder.syntax_child_at(stmt_node, z)
+			in_err : compiler.bit = node_is_error(inner)
+			r_decl : compiler.byte_pointer = "declaration"
+			r_exprs : compiler.byte_pointer = "expression_statement"
+			r_ex : compiler.byte_pointer = "expr"
+			ie_b : block = {
+				s_b : compiler.pointer_sized = node_start(inner)
+				e_b : compiler.pointer_sized = node_end(inner)
+				_ : compiler.entity = emit_error_poison(st, blk, before, us, s_b, e_b)
+				_ : _ = std.block_result(b0)
+			}
+			nie_b : block = {
+				is_decl : compiler.bit = node_is_rule(inner, r_decl)
+				d_b : block = {
+					_ : void = lower_declaration(st, inner, blk, before)
+					_ : _ = std.block_result(b0)
+				}
+				nd_b : block = {
+					is_es : compiler.bit = node_is_rule(inner, r_exprs)
+					es_b : block = {
+						ex_n : compiler.entity = find_child(inner, r_ex)
+						has_ex : compiler.bit = is_valid(ex_n)
+						ex_ok : block = {
+							s_b : compiler.pointer_sized = node_start(ex_n)
+							e_b : compiler.pointer_sized = node_end(ex_n)
+							// For a trailing value expression in a block, avoid binding directly unless it's already a terminator call.
+							out_v : expr_out_ptr = std.stack.allocate(expr_out)
+							emit_dir : compiler.bit = std.logical_not(is_last_value)
+							_ : void = lower_expr_into(st, ex_n, blk, before, us, us, emit_dir, z64, s_b, e_b, out_v)
+							it_fld : compiler.entity = compiler.entity_of(expr_out.is_terminator)
+							ent_fld : compiler.entity = compiler.entity_of(expr_out.entity)
+							was_t : compiler.bit = std.pointers.load_field(out_v, it_fld)
+							last_v : block = {
+								t_done : block = {
+									// Terminator call was hoisted as `_tN` when `emit_dir == 0`, which still terminates the block!
+									_ : _ = std.block_result(b1)
+								}
+								t_wrap : block = {
+									vname : compiler.byte_pointer = materialize_out_name(st, out_v, blk, before, s_b)
+									tc : compiler.entity = compiler.builder.create_lookup_call(blk, before, us, us, terminator)
+									_ : compiler.entity = compiler.builder.append_lookup_argument(tc, vname)
+									_ : void = stamp_span(st, tc, s_b, e_b)
+									_ : _ = std.block_result(b1)
+								}
+								r_lv : compiler.bit = std.if(was_t, t_done, t_wrap)
+								_ : _ = std.block_result(r_lv)
+							}
+							nlast_v : block = {
+								// Non-trailing expression statement: if `lower_expr_into` emitted a call, done; otherwise ignore bare value.
+								_ : _ = std.block_result(was_t)
+							}
+							r_es : compiler.bit = std.if(is_last_value, last_v, nlast_v)
+							_ : _ = std.block_result(r_es)
+						}
+						ex_bad : block = {
+							s_b : compiler.pointer_sized = node_start(inner)
+							e_b : compiler.pointer_sized = node_end(inner)
+							_ : compiler.entity = emit_error_poison(st, blk, before, us, s_b, e_b)
+							_ : _ = std.block_result(b0)
+						}
+						r_ok : compiler.bit = std.if(has_ex, ex_ok, ex_bad)
+						_ : _ = std.block_result(r_ok)
+					}
+					nes_b : block = {
+						_ : _ = std.block_result(b0)
+					}
+					r2 : compiler.bit = std.if(is_es, es_b, nes_b)
+					_ : _ = std.block_result(r2)
+				}
+				r1 : compiler.bit = std.if(is_decl, d_b, nd_b)
+				_ : _ = std.block_result(r1)
+			}
+			r0 : compiler.bit = std.if(in_err, ie_b, nie_b)
+			_ : _ = std.block_result(r0)
+		}
+		nch_b : block = {
+			_ : _ = std.block_result(b0)
+		}
+		res_ok : compiler.bit = std.if(has_ch, ch_b, nch_b)
+		_ : _ = std.block_result(res_ok)
+	}
+	res : compiler.bit = std.if(is_err, err_b, ok_b)
+	_ : _ = std.return(res)
+}
+
+// Lowers all statements of a `namespace` or `type` block (no implicit terminator).
+lower_scope_statements : (st: state_ptr, scope_node: compiler.entity, blk: compiler.entity) -> void = {
+	z : compiler.pointer_sized = 0
+	one : compiler.pointer_sized = 1
+	b0 : compiler.bit = 0
+	empty_s : compiler.byte_pointer = ""
+	cnt : compiler.pointer_sized = child_count(scope_node)
+	i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+	_ : compiler.pointer_sized = std.pointers.store(i_c, z)
+	cond : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_c)
+		go : compiler.bit = std.integer.is_less(i, cnt)
+		_ : _ = std.block_result(go)
+	}
+	step : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_c)
+		ch : compiler.entity = compiler.builder.syntax_child_at(scope_node, i)
+		_ : compiler.bit = lower_statement(st, ch, blk, compiler.invalid_entity, b0, empty_s)
+		ni : compiler.pointer_sized = std.integer.add(i, one)
+		_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(cond, step)
+	_ : _ = std.return(std.nothing)
+}
+
+// Lowers all statements of a `plus_block` with implicit `<terminator>(...)` / `<terminator>(std.nothing)` (`WF-Term`).
+lower_block_body : (st: state_ptr, pb_node: compiler.entity, blk: compiler.entity, before: compiler.entity, terminator: compiler.byte_pointer) -> void = {
+	z : compiler.pointer_sized = 0
+	one : compiler.pointer_sized = 1
+	b0 : compiler.bit = 0
+	cnt : compiler.pointer_sized = child_count(pb_node)
+	i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+	term_c : bit_ptr = std.stack.allocate(compiler.bit)
+	_ : compiler.pointer_sized = std.pointers.store(i_c, z)
+	_ : compiler.bit = std.pointers.store(term_c, b0)
+	cond : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_c)
+		go : compiler.bit = std.integer.is_less(i, cnt)
+		_ : _ = std.block_result(go)
+	}
+	step : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_c)
+		ni : compiler.pointer_sized = std.integer.add(i, one)
+		is_last : compiler.bit = std.integer.is_equal(ni, cnt)
+		ch : compiler.entity = compiler.builder.syntax_child_at(pb_node, i)
+		did_term : compiler.bit = lower_statement(st, ch, blk, before, is_last, terminator)
+		il_t : block = {
+			_ : compiler.bit = std.pointers.store(term_c, did_term)
+			_ : _ = std.block_result(std.nothing)
+		}
+		il_f : block = {
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_last, il_t, il_f)
+		_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(cond, step)
+	was_term : compiler.bit = std.pointers.load(term_c)
+	wt_t : block = {
+		_ : _ = std.block_result(std.nothing)
+	}
+	wt_f : block = {
+		us : compiler.byte_pointer = "_"
+		noth : compiler.byte_pointer = "std.nothing"
+		tc : compiler.entity = compiler.builder.create_lookup_call(blk, before, us, us, terminator)
+		_ : compiler.entity = compiler.builder.append_lookup_argument(tc, noth)
+		pb_e : compiler.pointer_sized = node_end(pb_node)
+		_ : void = stamp_span(st, tc, pb_e, pb_e)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.if(was_term, wt_t, wt_f)
+	_ : _ = std.return(std.nothing)
+}
+
+// Entry point registered with `compiler.levels.bind_peg_frontend("doirp", grammar, lower)`.
+export lower : (cst_root: compiler.entity, target_block: compiler.entity, insert_before: compiler.entity) -> compiler.pointer_sized = {
+	z : compiler.pointer_sized = 0
+	z64 : compiler.u64 = 0
+	one : compiler.pointer_sized = 1
+	b0 : compiler.bit = 0
+	empty_s : compiler.byte_pointer = ""
+	f_raw : str_buf_128_ptr = std.stack.allocate(str_buf_128)
+	f_arr : str_ptr = std.reinterpret_bits(f_raw)
+	st : state_ptr = std.stack.allocate(lower_state)
+	f_cst : compiler.entity = compiler.entity_of(lower_state.cst_root)
+	f_nid : compiler.entity = compiler.entity_of(lower_state.next_id)
+	f_ifn : compiler.entity = compiler.entity_of(lower_state.in_function)
+	f_ity : compiler.entity = compiler.entity_of(lower_state.in_type_expr)
+	f_fty : compiler.entity = compiler.entity_of(lower_state.fn_types)
+	f_fcnt : compiler.entity = compiler.entity_of(lower_state.fn_type_count)
+	f_fcap : compiler.entity = compiler.entity_of(lower_state.fn_type_cap)
+	_ : compiler.entity = std.pointers.store_field(st, f_cst, cst_root)
+	_ : compiler.u64 = std.pointers.store_field(st, f_nid, z64)
+	_ : compiler.pointer_sized = std.pointers.store_field(st, f_ifn, z)
+	_ : compiler.pointer_sized = std.pointers.store_field(st, f_ity, z)
+	_ : str_ptr = std.pointers.store_field(st, f_fty, f_arr)
+	_ : compiler.pointer_sized = std.pointers.store_field(st, f_fcnt, z)
+	cap_w : compiler.pointer_sized = 128
+	_ : compiler.pointer_sized = std.pointers.store_field(st, f_fcap, cap_w)
+
+	cnt : compiler.pointer_sized = child_count(cst_root)
+	i_c : word_ptr = std.stack.allocate(compiler.pointer_sized)
+	_ : compiler.pointer_sized = std.pointers.store(i_c, z)
+	cond : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_c)
+		go : compiler.bit = std.integer.is_less(i, cnt)
+		_ : _ = std.block_result(go)
+	}
+	step : block = {
+		i : compiler.pointer_sized = std.pointers.load(i_c)
+		ch : compiler.entity = compiler.builder.syntax_child_at(cst_root, i)
+		_ : compiler.bit = lower_statement(st, ch, target_block, insert_before, b0, empty_s)
+		ni : compiler.pointer_sized = std.integer.add(i, one)
+		_ : compiler.pointer_sized = std.pointers.store(i_c, ni)
+		_ : _ = std.block_result(std.nothing)
+	}
+	_ : void = std.while(cond, step)
+	_ : _ = std.return(z)
+}

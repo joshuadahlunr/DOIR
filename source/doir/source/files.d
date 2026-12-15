@@ -14,6 +14,7 @@ static import doir.core.strings;
 static import doir.core.syntax.lexer;
 static import doir.core.syntax.parser;
 static import doir.engine.locations;
+static import doir.parser;
 static import doir.query;
 static import ecrs.context;
 static import ecrs.registry;
@@ -72,6 +73,8 @@ version(unittest) static import fp.testing;
 /// assert(doir.core.strings.text(strings, ecrs.context.getComponent!(doir.components.source.SourceFile)(store, file).path) == "a.doir");
 /// ---
 ecrs.registry.EntityId addFile(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const(char)[] path) {
+	// Pre-compile the singleton libparse DOIR grammar before allocation-limited commit regions.
+	cast(void) doir.parser.warmDoirGrammar();
 	// Index lists run to an entity's highest component id, so what most parsed entities hold, `ReadBy` included, takes the lowest ids; refused registration repeats later.
 	static foreach (C; imported!"std.meta".AliasSeq!(
 		doir.components.query.ChangedAt, doir.components.query.ReadBy,

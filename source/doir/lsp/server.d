@@ -29,6 +29,7 @@ static import doir.build;
 static import doir.components.source;
 static import doir.core.diagnostics;
 static import doir.core.strings;
+static import doir.frontend;
 static import doir.lsp.features.actions;
 static import doir.lsp.features.completion;
 static import doir.lsp.features.definition;
@@ -48,6 +49,7 @@ static import doir.lsp.positions;
 static import doir.lsp.semantics;
 static import doir.lsp.session;
 static import doir.lsp.tokens;
+static import doir.parser;
 static import doir.query;
 static import doir.source;
 static import ecrs.context;
@@ -58,6 +60,9 @@ static import fp.pointer;
 static import fp.rope;
 static import fp.string;
 static import fp.string.ascii;
+static import parse.cst;
+static import parse.editor;
+static import parse.vm;
 
 @nogc nothrow:
 
@@ -89,6 +94,25 @@ private size_t offsetOf(const fp.rope.Rope text, diagnose.LineColumn at) {
 	return offset > total ? total : offset;
 }
 
+// Resolved byte span and file name for either a line/column or byte-range libdiagnose Location.
+private struct LocationSpan {
+	const(char)[] file;
+	size_t start;
+	size_t end;
+}
+
+private LocationSpan locationSpan(const fp.rope.Rope text, const diagnose.Location location) {
+	if (location.kind == diagnose.LocationKind.byteRange) {
+		immutable total = fp.rope.size(text);
+		immutable start = location.byteRange.startByte <= total ? location.byteRange.startByte : total;
+		immutable end = location.byteRange.endByte <= total ? location.byteRange.endByte : total;
+		return LocationSpan(location.byteRange.file, start, end >= start ? end : start);
+	}
+	immutable start = offsetOf(text, location.lineColumn.start);
+	immutable end = location.lineColumn.end.line ? offsetOf(text, location.lineColumn.end) : start;
+	return LocationSpan(location.lineColumn.file, start, end >= start ? end : start);
+}
+
 // Finds an opened document by its store file path, or null if not open.
 private doir.lsp.session.Opened* openedByPath(ref doir.lsp.session.Session session, const(char)[] path) {
 	foreach (ref item; fp.dynarray.slice(session.opened)) {
@@ -112,12 +136,12 @@ private void sendDiagnostics(ref doir.lsp.session.Session session, ref doir.lsp.
 	if (opened.open) {
 		const path = doir.core.strings.text(*session.strings, ecrs.context.getComponent!(doir.components.source.SourceFile)(*session.engine.store, opened.file).path);
 		foreach (ref doc; fp.dynarray.slice(manager.diagnostics)) {
-			const primary = doc.location.lineColumn;
+			const primary = locationSpan(text, doc.location);
 			if (primary.file != path) continue;
 			const messageText = fp.string.slice(doc.message);
 			auto annotations = fp.dynarray.slice(doc.annotations);
 			auto diagnostic = bc.json.appendObject(diagnostics);
-			doir.lsp.session.range(session, bc.json.setObject(diagnostic, "range"), text, offsetOf(text, primary.start), offsetOf(text, primary.end));
+			doir.lsp.session.range(session, bc.json.setObject(diagnostic, "range"), text, primary.start, primary.end);
 			bc.json.set(diagnostic, "severity", doc.kind == diagnose.Kind.error ? 1 : doc.kind == diagnose.Kind.warning ? 2 : doc.kind == diagnose.Kind.note ? 3 : 4);
 			bc.json.set(diagnostic, "source", "doir");
 			if (doc.code.length) bc.json.set(diagnostic, "code", doc.code);
@@ -136,30 +160,53 @@ private void sendDiagnostics(ref doir.lsp.session.Session session, ref doir.lsp.
 					auto fix = bc.json.appendObject(fixes);
 					bc.json.set(fix, "title", fp.string.slice(fileEntity.title));
 					if (fileEntity.preferred) bc.json.set(fix, "isPreferred", true);
-					const fixRange = fileEntity.range.lineColumn;
-					doir.lsp.session.range(session, bc.json.setObject(fix, "range"), text, offsetOf(text, fixRange.start), offsetOf(text, fixRange.end));
+					const fixRange = locationSpan(text, fileEntity.range);
+					doir.lsp.session.range(session, bc.json.setObject(fix, "range"), text, fixRange.start, fixRange.end);
 					bc.json.set(fix, "newText", fp.string.slice(fileEntity.replacement));
 				}
 			}
 			if (annotations.length > 1) {
 				auto related = bc.json.setArray(diagnostic, "relatedInformation");
 				foreach (ref annotation; annotations[1 .. $]) {
-					const annRange = annotation.range.lineColumn;
-					auto targetDoc = annRange.file.length ? openedByPath(session, annRange.file) : &opened;
+					const annFile = annotation.range.kind == diagnose.LocationKind.byteRange ? annotation.range.byteRange.file : annotation.range.lineColumn.file;
+					auto targetDoc = annFile.length ? openedByPath(session, annFile) : &opened;
 					if (targetDoc is null) continue;
 					const targetText = doir.source.textOf(*session.engine, targetDoc.file);
-					immutable startAt = offsetOf(targetText, annRange.start);
-					immutable endAt = annRange.end.line ? offsetOf(targetText, annRange.end) : startAt;
+					const annSpan = locationSpan(targetText, annotation.range);
 					auto information = bc.json.appendObject(related);
 					auto location = bc.json.setObject(information, "location");
 					bc.json.set(location, "uri", fp.string.slice(targetDoc.uri));
-					doir.lsp.session.range(session, bc.json.setObject(location, "range"), targetText, startAt, endAt);
+					doir.lsp.session.range(session, bc.json.setObject(location, "range"), targetText, annSpan.start, annSpan.end);
 					bc.json.set(information, "message", fp.string.slice(annotation.message));
 				}
 			}
 		}
 	}
 	doir.lsp.session.send(session, message);
+}
+
+// Collects syntax (via `libparse` for foreign documents or `doir.source` for `.doir`) and semantic diagnostics for one open document.
+private void collectDocumentDiagnostics(ref doir.lsp.session.Session session, ref doir.lsp.session.Opened opened, ref diagnose.Manager manager) {
+	if (!opened.open) return;
+	session.engine.refused = false;
+	const prelude = doir.build.Prelude(session.prelude, session.moduleRoot, null, session.builtinOverlay);
+	if (opened.foreign) {
+		const path = doir.core.strings.text(*session.strings, ecrs.context.getComponent!(doir.components.source.SourceFile)(*session.engine.store, opened.file).path);
+		if (opened.hasCst && !parse.editor.populateDiagnoseManager(manager, path, opened.cstStore, opened.cstRoot))
+			cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory gathering foreign diagnostics\n");
+		if (session.workspace !is null) {
+			if (!doir.lsp.semantics.checkForeignDocument(*session.workspace, *session.engine, *session.strings, prelude, opened.file, &manager))
+				cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory checking a foreign document\n");
+			else opened.foreignLowered = true;
+		}
+		return;
+	}
+	if (!doir.source.reportSyntaxErrors(*session.engine, opened.file, manager))
+		cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory gathering diagnostics\n");
+	if (session.workspace !is null) {
+		if (!doir.lsp.semantics.checkDocument(*session.workspace, *session.engine, *session.strings, prelude, opened.file, manager))
+			cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory checking a document\n");
+	}
 }
 
 // Publishes diagnostics for every stale open document in one shared check pass so multi-document bursts do not drop diagnostics.
@@ -176,16 +223,8 @@ private void publishStale(ref doir.lsp.session.Session session) {
 	scope(exit) diagnose.free(manager);
 	session.engine.diagnostics = &manager;
 	scope(exit) session.engine.diagnostics = null;
-	foreach (ref opened; fp.dynarray.slice(session.opened)) {
-		if (!opened.stale) continue;
-		session.engine.refused = false;
-		if (opened.open && !doir.source.reportSyntaxErrors(*session.engine, opened.file, manager)) cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory gathering diagnostics\n");
-		if (opened.open && session.workspace !is null) {
-			const prelude = doir.build.Prelude(session.prelude, session.moduleRoot, null, session.builtinOverlay);
-			if (!doir.lsp.semantics.checkDocument(*session.workspace, *session.engine, *session.strings, prelude, opened.file, manager))
-				cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory checking a document\n");
-		}
-	}
+	foreach (ref opened; fp.dynarray.slice(session.opened))
+		if (opened.stale) collectDocumentDiagnostics(session, opened, manager);
 	foreach (ref opened; fp.dynarray.slice(session.opened)) {
 		if (!opened.stale) continue;
 		opened.stale = false;
@@ -201,13 +240,7 @@ private void publish(ref doir.lsp.session.Session session, ref doir.lsp.session.
 	if (opened.open) {
 		session.engine.diagnostics = &manager;
 		scope(exit) session.engine.diagnostics = null;
-		session.engine.refused = false;
-		if (!doir.source.reportSyntaxErrors(*session.engine, opened.file, manager)) cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory gathering diagnostics\n");
-		if (session.workspace !is null) {
-			const prelude = doir.build.Prelude(session.prelude, session.moduleRoot, null, session.builtinOverlay);
-			if (!doir.lsp.semantics.checkDocument(*session.workspace, *session.engine, *session.strings, prelude, opened.file, manager))
-				cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory checking a document\n");
-		}
+		collectDocumentDiagnostics(session, opened, manager);
 	}
 	sendDiagnostics(session, opened, manager);
 }
@@ -258,9 +291,90 @@ private void initialize(ref doir.lsp.session.Session session, bc.json.Value para
 	doir.lsp.session.send(session, doc);
 }
 
+// Marks `opened` as a foreign document when `path` matches a registered `I-Language` extension.
+private void configureForeignDocument(ref doir.lsp.session.Session session, ref doir.lsp.session.Opened opened, const(char)[] path) {
+	if (!doir.build.isForeignSourcePath(path) || session.workspace is null || session.prelude.length == 0) return;
+	const prelude = doir.build.Prelude(session.prelude, session.moduleRoot, null, session.builtinOverlay);
+	if (!doir.lsp.semantics.ensureSharedBase(*session.workspace, *session.engine, *session.strings, prelude)) return;
+	auto entry = doir.frontend.findFrontendForPath(session.workspace.base.frontends, path);
+	if (entry is null) return;
+	const copied = fp.string.clone(fp.string.slice(entry.name));
+	if (copied.isNull) return;
+	fp.string.free(opened.frontendName);
+	opened.frontendName = cast(fp.string.String) copied.get;
+	opened.foreign = true;
+}
+
+// Replaces `opened`'s text and reparses its isolated `libparse` CST from scratch; false on allocation refusal.
+private bool commitForeignWhole(ref doir.lsp.session.Session session, ref doir.lsp.session.Opened opened, const(char)[] text) @trusted {
+	auto made = fp.rope.create(text);
+	if (made.isNull) return false;
+	auto rope = made.get;
+	made.nullify();
+	const path = doir.core.strings.text(*session.strings, ecrs.context.getComponent!(doir.components.source.SourceFile)(*session.engine.store, opened.file).path);
+	if (!ecrs.context.setComponent!(doir.components.source.SourceText)(*session.engine.store, opened.file, doir.components.source.SourceText(path, rope))) {
+		fp.rope.free(rope);
+		return false;
+	}
+	opened.foreignLowered = false;
+	auto entry = doir.lsp.session.frontendEntryOf(session, opened);
+	if (entry is null || entry.kind != doir.frontend.FrontendKind.peg || !doir.frontend.ensureCompiled(*entry)) return true;
+	if (opened.hasCst) {
+		ecrs.context.free(opened.cstStore);
+		opened.cstRoot = ecrs.registry.invalidEntity;
+		opened.hasCst = false;
+	}
+	opened.cstStore = ecrs.context.create();
+	auto options = doir.frontend.scaledParseOptions(text.length, doir.frontend.advisorOf(*entry));
+	immutable parsed = parse.vm.parseInto(entry.compiledGrammar, opened.cstStore, text, entry.compiledGrammar.startRule, options);
+	if (parsed.allocationFailed || parsed.root == ecrs.registry.invalidEntity) {
+		ecrs.context.free(opened.cstStore);
+		opened.cstStore = ecrs.context.Context.init;
+		return false;
+	}
+	opened.cstRoot = parsed.root;
+	opened.hasCst = true;
+	return true;
+}
+
+// Applies an incremental byte-range edit to a foreign document's rope and `libparse` CST via `parse.vm.parseIncremental`.
+private bool commitForeignEdit(ref doir.lsp.session.Session session, ref doir.lsp.session.Opened opened, size_t start, size_t end, const(char)[] replacement) @trusted {
+	const oldRope = doir.source.textOf(*session.engine, opened.file);
+	auto made = fp.rope.edit(oldRope, start, end, replacement);
+	if (made.isNull) return false;
+	auto rope = made.get;
+	made.nullify();
+	const path = doir.core.strings.text(*session.strings, ecrs.context.getComponent!(doir.components.source.SourceFile)(*session.engine.store, opened.file).path);
+	if (!ecrs.context.setComponent!(doir.components.source.SourceText)(*session.engine.store, opened.file, doir.components.source.SourceText(path, rope))) {
+		fp.rope.free(rope);
+		return false;
+	}
+	opened.foreignLowered = false;
+	auto entry = doir.lsp.session.frontendEntryOf(session, opened);
+	if (entry is null || entry.kind != doir.frontend.FrontendKind.peg || !doir.frontend.ensureCompiled(*entry)) return true;
+	const newRope = doir.source.textOf(*session.engine, opened.file);
+	if (opened.hasCst && opened.cstRoot != ecrs.registry.invalidEntity) {
+		auto options = doir.frontend.scaledParseOptions(fp.rope.size(newRope), doir.frontend.advisorOf(*entry));
+		immutable inc = parse.vm.parseIncremental(entry.compiledGrammar, opened.cstStore, opened.cstRoot, parse.cst.SourceEdit(start, end, replacement), options);
+		if (!inc.allocationFailed && inc.root != ecrs.registry.invalidEntity) {
+			opened.cstRoot = inc.root;
+			return true;
+		}
+	}
+	auto whole = fp.rope.text(newRope, 0, fp.rope.size(newRope));
+	if (whole.isNull && fp.rope.size(newRope) != 0) return false;
+	scope(exit) if (!whole.isNull) fp.string.free(whole.get);
+	return commitForeignWhole(session, opened, whole.isNull ? "" : fp.string.slice(whole.get));
+}
+
 // Commits `text` whole as `o`'s new contents; false on refusal.
 private bool commitWhole(ref doir.lsp.session.Session session, ref doir.lsp.session.Opened opened, const(char)[] text) {
-	if (doir.source.commit(*session.engine, *session.strings, opened.file, text) != fp.pointer.allocationRefused) return true;
+	if (opened.foreign) {
+		if (commitForeignWhole(session, opened, text)) return true;
+		cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory committing a foreign document; it keeps its previous text\n");
+		return false;
+	}
+	if (doir.source.commit(*session.engine, *session.strings, opened.file, text, doir.parser.LanguageMode.record) != fp.pointer.allocationRefused) return true;
 	cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory committing a document; it keeps its previous text\n");
 	return false;
 }
@@ -293,6 +407,7 @@ private void didOpen(ref doir.lsp.session.Session session, bc.json.Value paramet
 			return;
 		}
 		opened = &session.opened[fp.dynarray.size(session.opened) - 1];
+		configureForeignDocument(session, *opened, fp.string.slice(path));
 		added = true;
 	}
 	immutable wasOpen = opened.open;
@@ -302,7 +417,7 @@ private void didOpen(ref doir.lsp.session.Session session, bc.json.Value paramet
 	opened.version_ = bc.json.integer(document["version"]).get(0);
 	if (!commitWhole(session, *opened, fp.string.slice(text))) {
 		if (added) {
-			fp.string.free(opened.uri);
+			doir.lsp.session.freeOpened(*opened);
 			cast(void) fp.dynarray.removeLast(session.opened);
 		} else {
 			opened.open = wasOpen;
@@ -344,7 +459,10 @@ private void didChange(ref doir.lsp.session.Session session, bc.json.Value param
 			at[k] = doir.lsp.positions.offsetOf(current, session.encoding, rawLine < 0 ? 0 : cast(size_t) rawLine, rawChar < 0 ? 0 : cast(size_t) rawChar);
 		}
 		if (at[1] < at[0]) at[1] = at[0];
-		if (doir.source.commitEdit(*session.engine, *session.strings, opened.file, at[0], at[1], fp.string.slice(text)) == fp.pointer.allocationRefused)
+		if (opened.foreign) {
+			if (!commitForeignEdit(session, *opened, at[0], at[1], fp.string.slice(text)))
+				cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory committing a foreign change; the document keeps its previous text\n");
+		} else if (doir.source.commitEdit(*session.engine, *session.strings, opened.file, at[0], at[1], fp.string.slice(text), doir.parser.LanguageMode.record) == fp.pointer.allocationRefused)
 			cast(void) fp.io.print(fp.io.Console.error, "doir lsp: out of memory committing a change; the document keeps its previous text\n");
 	}
 }
@@ -355,6 +473,16 @@ private void didClose(ref doir.lsp.session.Session session, bc.json.Value parame
 	opened.open = false;
 	// A closed document's diagnostics are cleared: the client shows only open ones.
 	publish(session, *opened);
+}
+
+// Ensures a foreign document's lowered DOIR AST is up to date before semantic LSP queries run on it.
+private void ensureForeignLowered(ref doir.lsp.session.Session session, bc.json.Value parameters) {
+	if (session.workspace is null || session.prelude.length == 0) return;
+	auto opened = doir.lsp.session.findJsonUri(session, parameters["textDocument"]["uri"]);
+	if (opened is null || !opened.open || !opened.foreign || opened.foreignLowered) return;
+	const prelude = doir.build.Prelude(session.prelude, session.moduleRoot, null, session.builtinOverlay);
+	if (doir.lsp.semantics.checkForeignDocument(*session.workspace, *session.engine, *session.strings, prelude, opened.file, null))
+		opened.foreignLowered = true;
 }
 
 // Dispatches an LSP feature request; returns false if `method` is not a feature method.
@@ -373,33 +501,42 @@ private bool dispatchFeature(ref doir.lsp.session.Session session, const(char)[]
 			doir.lsp.features.folding.foldingRange(session, parameters, id);
 			return true;
 		case "textDocument/definition":
+			ensureForeignLowered(session, parameters);
 			doir.lsp.features.definition.definition(session, parameters, id);
 			return true;
 		case "textDocument/typeDefinition":
+			ensureForeignLowered(session, parameters);
 			doir.lsp.features.typedefinition.typeDefinition(session, parameters, id);
 			return true;
 		case "textDocument/hover":
+			ensureForeignLowered(session, parameters);
 			doir.lsp.features.hover.hover(session, parameters, id);
 			return true;
 		case "textDocument/selectionRange":
 			doir.lsp.features.selection.selectionRange(session, parameters, id);
 			return true;
 		case "textDocument/signatureHelp":
+			ensureForeignLowered(session, parameters);
 			doir.lsp.features.signature.signatureHelp(session, parameters, id);
 			return true;
 		case "textDocument/completion":
+			ensureForeignLowered(session, parameters);
 			doir.lsp.features.completion.completion(session, parameters, id);
 			return true;
 		case "textDocument/documentHighlight":
+			ensureForeignLowered(session, parameters);
 			doir.lsp.features.highlights.documentHighlight(session, parameters, id);
 			return true;
 		case "textDocument/references":
+			ensureForeignLowered(session, parameters);
 			doir.lsp.features.references.references(session, parameters, id);
 			return true;
 		case "textDocument/prepareRename":
+			ensureForeignLowered(session, parameters);
 			doir.lsp.features.references.prepareRename(session, parameters, id);
 			return true;
 		case "textDocument/rename":
+			ensureForeignLowered(session, parameters);
 			doir.lsp.features.references.rename(session, parameters, id);
 			return true;
 		case "workspace/symbol":
@@ -409,6 +546,7 @@ private bool dispatchFeature(ref doir.lsp.session.Session session, const(char)[]
 			doir.lsp.features.actions.codeAction(session, parameters, id);
 			return true;
 		case "textDocument/inlayHint":
+			ensureForeignLowered(session, parameters);
 			doir.lsp.features.inlay.inlayHint(session, parameters, id);
 			return true;
 		case "textDocument/formatting", "textDocument/rangeFormatting", "textDocument/onTypeFormatting":
@@ -517,7 +655,7 @@ int run(fp.io.Descriptor input, fp.io.Descriptor output, const(char)[] prelude =
 	session.workspace = &workspace;
 	scope(exit) {
 		doir.lsp.session.freeImported(session);
-		foreach (ref opened; fp.dynarray.slice(session.opened)) fp.string.free(opened.uri);
+		foreach (ref opened; fp.dynarray.slice(session.opened)) doir.lsp.session.freeOpened(opened);
 		fp.dynarray.free(session.opened);
 	}
 

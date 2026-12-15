@@ -1913,6 +1913,21 @@ static immutable Entry[] compilerEntries = [
 	Entry("builder.use_at", &doir.core.ir_builder.builderUseAtHook),
 	Entry("builder.report_diagnostic", &doir.core.ir_builder.builderReportDiagnosticHook),
 	Entry("builder.verify", &doir.core.ir_builder.builderVerifyHook),
+	Entry("builder.syntax_child_at", &doir.core.ir_builder.builderSyntaxChildAtHook),
+	Entry("builder.syntax_text", &doir.core.ir_builder.builderSyntaxTextHook),
+	Entry("builder.string_equal", &doir.core.ir_builder.builderStringEqualHook),
+	Entry("builder.string_concat", &doir.core.ir_builder.builderStringConcatHook),
+	Entry("builder.string_from_u64", &doir.core.ir_builder.builderStringFromU64Hook),
+	Entry("builder.create_lookup_call", &doir.core.ir_builder.builderCreateLookupCallHook),
+	Entry("builder.append_lookup_argument", &doir.core.ir_builder.builderAppendLookupArgumentHook),
+	Entry("builder.create_lookup_reference", &doir.core.ir_builder.builderCreateLookupReferenceHook),
+	Entry("builder.create_lookup_literal", &doir.core.ir_builder.builderCreateLookupLiteralHook),
+	Entry("builder.create_lookup_block", &doir.core.ir_builder.builderCreateLookupBlockHook),
+	Entry("builder.create_lookup_valueless", &doir.core.ir_builder.builderCreateLookupValuelessHook),
+	Entry("builder.create_lookup_function_type", &doir.core.ir_builder.builderCreateLookupFunctionTypeHook),
+	Entry("builder.create_lookup_parameter", &doir.core.ir_builder.builderCreateLookupParameterHook),
+	Entry("builder.set_type_entity", &doir.core.ir_builder.builderSetTypeEntityHook),
+	Entry("builder.set_source_span", &doir.core.ir_builder.builderSetSourceSpanHook),
 ];
 
 /// Looks up a Level-0 core compiler builtin hook by its path below `compiler` (such as `"attributes.get"` or `"builder.create_call"`), or returns null if `path` is not a core Level-0 hook.

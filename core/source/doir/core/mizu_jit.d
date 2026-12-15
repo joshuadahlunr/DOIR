@@ -1065,7 +1065,25 @@ bool executeSlot(ref MizuRuntime runtime, size_t slot, const(ulong)[] arguments,
 	environment.memory[runtimeReg] = cast(ulong) cast(size_t) &runtime;
 	foreach (i, value; arguments)
 		environment.memory[mizu.opcode.Registers.a(i)] = value;
-	cast(void) mizu.opcode.startFromEnvironment(trampoline[], environment);
+	static if (!mizu.config.noHardwareThreads) {
+		fp.dynarray.DynamicArray!ubyte comptimeStack;
+		scope(exit) fp.dynarray.free(comptimeStack);
+		if (runtime.comptimeMemory !is null) {
+			enum size_t comptimeStackBytes = 512 * 1024;
+			if (fp.dynarray.growToSize(comptimeStack, comptimeStackBytes) !is null) {
+				environment.stackBoundary = comptimeStack.ptr;
+				environment.stackBottom = comptimeStack.ptr + comptimeStackBytes;
+				auto programCounter = cast(mizu.opcode.Opcode*) trampoline.ptr;
+				cast(void) programCounter.instruction(programCounter, environment.memory.ptr, &environment, environment.stackBottom);
+			} else {
+				cast(void) mizu.opcode.startFromEnvironment(trampoline[], environment);
+			}
+		} else {
+			cast(void) mizu.opcode.startFromEnvironment(trampoline[], environment);
+		}
+	} else {
+		cast(void) mizu.opcode.startFromEnvironment(trampoline[], environment);
+	}
 	runtime.lastTrapCode = environment.trap.code;
 	if (runtime.hookPending || runtime.failed || environment.trap.code != mizu.opcode.TrapCode.none) {
 		if (!runtime.hookPending) runtime.failed = true;

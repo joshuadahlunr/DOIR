@@ -10,7 +10,8 @@
 		"source"
 	],
 	"stringImportPaths": [
-		"reference"
+		"reference",
+		"."
 	],
 	"dependencies": {
 		"bc-fetch": {
@@ -32,6 +33,10 @@
 		"libdiagnose": {
 			"repository": "git+https://github.com/doir-lang/libdiagnose.git",
 			"version": "87eeca6d6acb25b041b3c6cd8a00fe4516cf5592"
+		},
+		"libparse": {
+			"repository": "git+https://github.com/doir-lang/libparse.git",
+			"version": "e2a8deaf2098f020c17bdd1ae9c0cf32535d3eb6"
 		},
 		"mizu": {
 			"path": "mizu"
@@ -168,6 +173,7 @@
 		}
 	],
 	"subConfigurations": {
-		"bc-threads": "library"
+		"bc-threads": "library",
+		"libparse": "library"
 	}
 }

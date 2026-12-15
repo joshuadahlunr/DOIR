@@ -75,10 +75,16 @@ struct TypeRef {
 	ecrs.registry.EntityId part = ecrs.registry.invalidEntity; /// The function type, as a `Write` names a part.
 }
 
+/// Controls how `skim` handles embedded `language "name" { ... }` blocks (`I-Language`).
+enum LanguageMode : ubyte {
+	reject, /// Report `SyntaxError.Kind.language` (core profile default).
+	record, /// Record each `language` block as a declaration with `LanguageBlock` for frontend expansion.
+}
+
 /// One store write `describe` records and `apply` replays: which `doir.core.builders` call it is, on which of the declaration's entities, and with what.
 struct Write {
 	/// The builder it replays.
-	enum Kind : ubyte { span, inPlaceFunctionType, parameter, defaultValue, defaultName, returnType, functionType, valueless, constant, namespace, aggregate, block, call, alias_, reference, flags }
+	enum Kind : ubyte { span, inPlaceFunctionType, parameter, defaultValue, defaultName, returnType, functionType, valueless, constant, namespace, aggregate, block, call, alias_, reference, flags, languageBlock }
 	Kind kind; /// Which.
 	ecrs.registry.EntityId target; /// `declarationRef` or a part.
 	ecrs.registry.EntityId other = ecrs.registry.invalidEntity; /// An in-place function type's owner, or a parameter's function type.
@@ -136,6 +142,7 @@ private struct Parser {
 	doir.core.strings.Strings* strings; // where a description's names are interned
 	const(Record)* record; // the record being built
 	uint currentRecord; // the record being skimmed
+	LanguageMode languageMode = LanguageMode.reject; // whether `language` blocks are recorded or rejected
 }
 
 private bool refuse(ref Parser parser) {
@@ -635,10 +642,44 @@ private bool changeLanguage(ref Parser parser) {
 	immutable name = cast(uint) parser.pos++;
 	skipBlank(parser);
 	if (!currentIs(parser, doir.core.syntax.lexer.TokenKind.languageBody)) { parser.pos = start; return false; }
-	++parser.pos;
+	immutable bodyTokenIdx = cast(uint) parser.pos++;
 	skipBlank(parser);
-	error(parser, SyntaxError.Kind.language, parser.tokens[start].start, name);
-	return true;
+	if (parser.description is null && parser.languageMode == LanguageMode.reject) {
+		error(parser, SyntaxError.Kind.language, parser.tokens[start].start, name);
+		return true;
+	}
+	immutable bodyToken = parser.tokens[bodyTokenIdx];
+	if (parser.syntax !is null) {
+		immutable recordIndex = cast(uint) fp.dynarray.size(parser.syntax.records);
+		if (!fp.dynarray.pushBack(parser.syntax.records, Record.init)) return refuse(parser);
+		auto rec = &parser.syntax.records[recordIndex];
+		rec.first = cast(uint) start;
+		rec.terminator = bodyTokenIdx;
+		rec.end = cast(uint) fp.dynarray.size(parser.syntax.records);
+		rec.name = unnamed;
+		rec.spanStart = parser.tokens[start].start;
+		rec.spanEnd = bodyToken.start + bodyToken.length;
+		rec.hash = hashTokens(hashStart, *parser.syntax, parser.source, rec.first, bodyTokenIdx + 1, noToken);
+		return true;
+	}
+	if (parser.description is null) return true;
+	const nameRaw = doir.core.syntax.lexer.text(parser.tokens[name], parser.source);
+	const nameInner = nameRaw.length >= 2 ? nameRaw[1 .. $ - 1] : nameRaw;
+	fp.string.String decodedName;
+	scope(exit) fp.string.free(decodedName);
+	if (decodeString(nameInner, &decodedName).refused) return refuse(parser);
+	immutable langId = intern(parser, fp.string.slice(decodedName));
+	if (langId == doir.core.strings.refused) return false;
+	const bodyRaw = doir.core.syntax.lexer.text(bodyToken, parser.source);
+	immutable hasBraces = bodyRaw.length >= 2 && bodyRaw[0] == '{' && bodyRaw[$ - 1] == '}';
+	const bodyInner = hasBraces ? bodyRaw[1 .. $ - 1] : bodyRaw;
+	immutable bodyStart = bodyToken.start + (hasBraces ? 1u : 0u);
+	immutable bodyId = intern(parser, bodyInner);
+	if (bodyId == doir.core.strings.refused) return false;
+	auto write = Write(kind: Write.Kind.languageBlock, target: declarationRef, type: TypeRef(bodyId), name: langId);
+	write.from = bodyStart;
+	write.count = cast(uint) bodyInner.length;
+	return record(parser, write);
 }
 
 /// Where a `Record.hash` starts, before `hashTokens` mixes in its tokens.
@@ -979,6 +1020,7 @@ private void statement(ref Parser parser) {
 ///   source = The DOIR source text.
 ///   out_ = Output buffer populated on success.
 ///   depth = The enclosing block nesting depth.
+///   languageMode = Whether embedded `language` blocks are rejected or recorded.
 ///
 /// Returns: True on success, or false on failure or allocation refusal.
 /// Examples:
@@ -990,7 +1032,7 @@ private void statement(ref Parser parser) {
 /// assert(fp.dynarray.size(syntax.records) == 2);
 /// assert(fp.dynarray.size(syntax.errors) == 1);
 /// ---
-bool skim(const(char)[] source, ref Syntax out_, uint depth = 0) {
+bool skim(const(char)[] source, ref Syntax out_, uint depth = 0, LanguageMode languageMode = LanguageMode.reject) {
 	assert(out_.tokens.isNull, "out_.tokens.isNull");
 	assert(out_.records.isNull, "out_.records.isNull");
 	assert(out_.errors.isNull, "out_.errors.isNull");
@@ -1003,11 +1045,50 @@ bool skim(const(char)[] source, ref Syntax out_, uint depth = 0) {
 	parser.syntax = &out_;
 	parser.currentRecord = uint.max;
 	parser.depth = depth;
+	parser.languageMode = languageMode;
 	skipBlank(parser);
 	while (!parser.refused && parser.tokens[parser.pos].kind != doir.core.syntax.lexer.TokenKind.end) statement(parser);
 	if (!parser.refused) return true;
 	free(out_);
 	return false;
+}
+
+/// Decodes one DOIR constant literal `text` (integer, negative integer, 128-bit integer, float, character, or string) into `outValue` (`V-Literal`, `IR-Build`).
+///
+/// Params:
+///   text = Raw DOIR literal spelling.
+///   strings = Interned string table receiving decoded string or wide-integer payloads.
+///   outValue = Populated `ConstantVal` on success.
+///
+/// Returns: True when `text` decoded cleanly as a single constant literal.
+/// Examples:
+/// ---
+/// static import doir.core.components.ast;
+/// static import doir.core.strings;
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// doir.core.components.ast.ConstantVal value;
+/// assert(parseLiteral("0x2A", strings, value));
+/// assert(value.integerValue == 42);
+/// ---
+bool parseLiteral(const(char)[] text, ref doir.core.strings.Strings strings, ref doir.core.components.ast.ConstantVal outValue) {
+	auto tokens = doir.core.syntax.lexer.lex(text);
+	if (tokens.isNull) return false;
+	scope(exit) fp.dynarray.free(tokens);
+	Description dummy;
+	scope(exit) free(dummy);
+	Parser parser;
+	parser.source = text;
+	parser.tokens = fp.dynarray.slice(tokens);
+	parser.description = &dummy;
+	parser.strings = &strings;
+	skipBlank(parser);
+	const parsed = constant(parser);
+	if (parsed.isNull || parser.refused) return false;
+	skipBlank(parser);
+	if (parser.tokens[parser.pos].kind != doir.core.syntax.lexer.TokenKind.end) return false;
+	outValue = parsed.get.value;
+	return true;
 }
 
 /// Records what `build` would write for record `r` of `syntax`, skimmed from `source`, into `out_`, which must be empty: its type, value, flags, parts and their spans, but not its `Name`, `Parent`, span or nested declarations, which the commit writes.
@@ -1099,6 +1180,8 @@ private bool applyWrite(ref const Description description, ref Builder builder, 
 			return withRef!(typeRef => doir.core.builders.attachReference(*store, target, typeRef, write.name))(write.type, parts);
 		case flags:
 			return doir.core.builders.addFlags(*store, target, write.flags);
+		case languageBlock:
+			return ecrs.context.setComponent!(doir.core.components.ast.LanguageBlock)(*store, target, doir.core.components.ast.LanguageBlock(write.name, write.type.name, write.from, write.from + write.count));
 	}
 }
 
@@ -1209,6 +1292,7 @@ alias ParsedComponents = imported!"std.meta".AliasSeq!(
 	doir.core.components.ast.LookupFunctionInputs,
 	doir.core.components.ast.LookupAlias,
 	doir.core.components.ast.LookupValue,
+	doir.core.components.ast.LanguageBlock,
 	doir.core.components.source.SourceAnnotation,
 );
 

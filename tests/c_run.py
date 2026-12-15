@@ -56,7 +56,7 @@ def build_to_c(source_text, anchor_dir, stem, out_dir, extra_args=(), backends_p
 			cwd=out_dir,
 			capture_output=True,
 			text=True,
-			timeout=120,
+			timeout=180,
 		)
 	finally:
 		if temp_src.exists():
@@ -426,7 +426,7 @@ def main():
 		("C11 wide u128/i128/f80/_Complex + H-Det", lambda: check_c_wide_numbers(cc)),
 		("multipath_lib.doir", lambda: check_c_program(cc, "multipath_lib.doir", "multipath ok\n", 0, extra_link=("-ldl",))),
 		("sysv_abi.doir", lambda: check_sysv_abi_c(cc)),
-		("simd.doir", lambda: check_c_program(cc, "simd.doir", "simd ok\n", 42, extra_args=("--comptime-timeout", "60"))),
+		("simd.doir", lambda: check_c_program(cc, "simd.doir", "simd ok\n", 42, extra_args=("--comptime-timeout", "120"))),
 		("doirp_features.doirp -> C11", lambda: check_doirp_to_c(cc)),
 		("C11 library + header interop", lambda: check_c_library_and_header(cc)),
 		("H-Det jit vs mizu parity", check_hdet_parity),

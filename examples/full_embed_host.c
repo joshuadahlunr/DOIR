@@ -64,6 +64,119 @@ static doir_status_t host_mul(
 	return DOIR_OK;
 }
 
+/*
+ * Native C99 `I-Language` frontend parsing `fn <name>(x) = x + <N>;`
+ * directly into DOIR ECRS IR via `doir_builder_create_lookup_*`.
+ */
+static doir_status_t mini_c_frontend(
+	void* userdata,
+	doir_context_t* ctx,
+	const char* source,
+	size_t source_len,
+	const char* file_path,
+	uint32_t base_byte_offset,
+	uint32_t base_line,
+	uint32_t base_column,
+	doir_entity_t target_block,
+	doir_entity_t insert_before
+) {
+	(void) userdata;
+	(void) file_path;
+	(void) base_byte_offset;
+	(void) base_line;
+	(void) base_column;
+
+	size_t i = 0u;
+	while (i < source_len) {
+		while (i < source_len && (source[i] == ' ' || source[i] == '\t' || source[i] == '\n' || source[i] == '\r')) {
+			++i;
+		}
+		if (i >= source_len) {
+			break;
+		}
+		if (i + 3u > source_len || memcmp(source + i, "fn ", 3u) != 0) {
+			return DOIR_ERR_PARSE;
+		}
+		i += 3u;
+		while (i < source_len && source[i] == ' ') {
+			++i;
+		}
+		char fn_name[64];
+		size_t name_len = 0u;
+		while (i < source_len && source[i] != '(' && source[i] != ' ' && name_len + 1u < sizeof(fn_name)) {
+			fn_name[name_len++] = source[i++];
+		}
+		fn_name[name_len] = '\0';
+		while (i < source_len && source[i] != '+') {
+			++i;
+		}
+		if (i >= source_len) {
+			return DOIR_ERR_PARSE;
+		}
+		++i;
+		while (i < source_len && source[i] == ' ') {
+			++i;
+		}
+		char lit_buf[32];
+		size_t lit_len = 0u;
+		while (i < source_len && source[i] >= '0' && source[i] <= '9' && lit_len + 1u < sizeof(lit_buf)) {
+			lit_buf[lit_len++] = source[i++];
+		}
+		lit_buf[lit_len] = '\0';
+		while (i < source_len && source[i] != ';') {
+			++i;
+		}
+		if (i < source_len && source[i] == ';') {
+			++i;
+		}
+		if (name_len == 0u || lit_len == 0u) {
+			return DOIR_ERR_PARSE;
+		}
+
+		char type_name[80];
+		snprintf(type_name, sizeof(type_name), "%s_t", fn_name);
+		doir_entity_t fn_ty = doir_builder_create_lookup_function_type(
+			ctx, target_block, insert_before, type_name, "std.numbers.u64"
+		);
+		if (fn_ty == DOIR_INVALID_ENTITY) {
+			return DOIR_ERR_COMPILE;
+		}
+		if (doir_builder_create_lookup_parameter(ctx, fn_ty, "x", "std.numbers.u64", NULL) == DOIR_INVALID_ENTITY) {
+			return DOIR_ERR_COMPILE;
+		}
+		doir_entity_t fn_blk = doir_builder_create_lookup_block(
+			ctx, target_block, insert_before, fn_name, type_name
+		);
+		if (fn_blk == DOIR_INVALID_ENTITY) {
+			return DOIR_ERR_COMPILE;
+		}
+		if (doir_builder_create_lookup_literal(ctx, fn_blk, DOIR_INVALID_ENTITY, "k", "std.numbers.u64", lit_buf) == DOIR_INVALID_ENTITY) {
+			return DOIR_ERR_COMPILE;
+		}
+		doir_entity_t c2r = doir_builder_create_lookup_call(
+			ctx, fn_blk, DOIR_INVALID_ENTITY, "kr", "std.numbers.u64", "std.comptime_to_runtime"
+		);
+		if (c2r == DOIR_INVALID_ENTITY || doir_builder_append_lookup_argument(ctx, c2r, "k") == DOIR_INVALID_ENTITY) {
+			return DOIR_ERR_COMPILE;
+		}
+		doir_entity_t add_call = doir_builder_create_lookup_call(
+			ctx, fn_blk, DOIR_INVALID_ENTITY, "sum", "std.numbers.u64", "std.integer.add"
+		);
+		if (add_call == DOIR_INVALID_ENTITY
+			|| doir_builder_append_lookup_argument(ctx, add_call, "x") == DOIR_INVALID_ENTITY
+			|| doir_builder_append_lookup_argument(ctx, add_call, "kr") == DOIR_INVALID_ENTITY) {
+			return DOIR_ERR_COMPILE;
+		}
+		doir_entity_t ret_call = doir_builder_create_lookup_call(
+			ctx, fn_blk, DOIR_INVALID_ENTITY, "_", "_", "std.return"
+		);
+		if (ret_call == DOIR_INVALID_ENTITY || doir_builder_append_lookup_argument(ctx, ret_call, "sum") == DOIR_INVALID_ENTITY) {
+			return DOIR_ERR_COMPILE;
+		}
+	}
+	return DOIR_OK;
+}
+
 static const char INCREMENTAL_SCRIPT[] =
 	"c_bonus : (x: std.numbers.u64) -> std.numbers.u64\n"
 	"c_mul : (x: std.numbers.u64) -> std.numbers.u64\n"
@@ -273,7 +386,26 @@ int main(int argc, char** argv) {
 	CHECK(strcmp(doir_context_backend_name(ctx), "mizu") == 0, "jit_backend(mizu) selects mizu backend");
 	CHECK(doir_call_raw(ctx, "fib", &fib_in, 1u, &fib_out) == DOIR_OK && fib_out == 6765u, "mizu override fib(20) == 6765");
 
-	/* 5. Ariadne diagnostics on bad source */
+	/* 5. Native C99 `I-Language` frontend (`language "mini_c"` + whole-file `.minic`) */
+	CHECK(doir_register_frontend(ctx, "mini_c", mini_c_frontend, NULL) == DOIR_OK, "register mini_c frontend");
+	CHECK(doir_register_frontend_extension(ctx, ".minic", "mini_c") == DOIR_OK, "register .minic extension");
+
+	static const char EMBEDDED_MINI_C[] =
+		"language \"mini_c\" { fn add_seven(x) = x + 7; }\n"
+		"call_mini : (x: std.numbers.u64) -> std.numbers.u64 = {\n"
+		"\tr : std.numbers.u64 = add_seven(x)\n"
+		"\t_ : _ = std.return(r)\n"
+		"}\n";
+	CHECK(doir_load_source(ctx, "mixed.doir", EMBEDDED_MINI_C, sizeof(EMBEDDED_MINI_C) - 1u) == DOIR_OK, "load embedded language \"mini_c\"");
+	arg = doir_val_u64(35u);
+	CHECK(doir_call(ctx, "call_mini", &arg, 1u, &res) == DOIR_OK && res.as.u64 == 42u, "embedded mini_c call_mini(35) == 42");
+
+	static const char STANDALONE_MINI_C[] = "fn add_nineteen(x) = x + 19;\n";
+	CHECK(doir_load_source(ctx, "standalone.minic", STANDALONE_MINI_C, sizeof(STANDALONE_MINI_C) - 1u) == DOIR_OK, "load standalone .minic file");
+	arg = doir_val_u64(23u);
+	CHECK(doir_call(ctx, "add_nineteen", &arg, 1u, &res) == DOIR_OK && res.as.u64 == 42u, "standalone .minic add_nineteen(23) == 42");
+
+	/* 6. Ariadne diagnostics on bad source */
 	static const char BAD[] = "bad : std.u8 = does_not_exist\n";
 	CHECK(doir_load_source(ctx, "bad_full.doir", BAD, sizeof(BAD) - 1u) == DOIR_ERR_SEMANTIC, "bad source returns DOIR_ERR_SEMANTIC");
 	char* report = doir_diagnostics_text(ctx, false);

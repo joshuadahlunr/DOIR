@@ -354,6 +354,14 @@ struct LookupValue {
 	doir.core.strings.StringId name; /// Interned value target path.
 }
 
+/// An embedded foreign-language block `language "name" { body }` awaiting frontend expansion (`I-Language`).
+struct LanguageBlock {
+	doir.core.strings.StringId languageName = doir.core.strings.unnamed; /// Interned frontend language name.
+	doir.core.strings.StringId bodyText = doir.core.strings.unnamed; /// Interned UTF-8 text strictly inside `{ ... }`.
+	uint bodyStartByte = 0; /// Absolute byte offset in source right after the opening `{`.
+	uint bodyEndByte = 0; /// Absolute byte offset in source of the closing `}`.
+}
+
 @system unittest { // libECRS silently skips a holder whose hook is not `@nogc nothrow`; every holder of an entity id must pass (E-Remap)
 	static assert(ecrs.registry.hasRemapEntities!Parent, "Parent must have remapEntities");
 	static assert(ecrs.registry.hasRemapEntities!Block, "Block must have remapEntities");

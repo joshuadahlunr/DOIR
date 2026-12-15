@@ -12,9 +12,9 @@ static import doir.core.diagnostics;
 static import doir.core.limits;
 static import doir.core.positions;
 static import doir.core.strings;
-static import doir.core.syntax.lexer;
 static import doir.core.syntax.parser;
 static import doir.engine.locations;
+static import doir.parser;
 static import doir.query;
 static import doir.source.files;
 static import ecrs.context;
@@ -65,7 +65,7 @@ private struct Commit {
 	doir.query.QueryEngine* engine;
 	ecrs.context.Context* store;
 	doir.core.strings.Strings* strings;
-	doir.core.syntax.parser.Syntax* syntax;
+	doir.parser.ParsedSyntax* syntax;
 	const(char)[] fileText; // the new text whole, for a whole-file commit
 	const(char)[] text; // what `syntax` was skimmed from: the file, a chunk of it, or one declaration
 	fp.rope.Rope oldText; // borrowed from the `SourceText` the commit replaces
@@ -74,10 +74,11 @@ private struct Commit {
 	size_t base; // where `text` starts in the file
 	fp.dynarray.DynamicArray!HeldError owned; // each syntax error with the record whose block holds it, ordered by record
 	fp.dynarray.DynamicArray!(doir.core.syntax.parser.Description) described; // descriptions of `describedSyntax`'s records, made on workers, which `rebuild` applies
-	const(doir.core.syntax.parser.Syntax)* describedSyntax;
+	const(doir.parser.ParsedSyntax)* describedSyntax;
 	fp.dynarray.DynamicArray!Deferred deferred; // rebuilds `commitRecord` leaves to workers, while it is collecting them
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) removed; // entities removed in the transaction, notified once it commits
 	bool deferring;
+	doir.parser.LanguageMode languageMode = doir.parser.LanguageMode.reject;
 }
 
 // A rebuild `commitRecord` leaves for a worker, which also writes what the rebuild would clear: `entity`'s name, parent and block, and its change marks.
@@ -149,7 +150,7 @@ private bool rebuild(ref Commit commitState, size_t record, ecrs.registry.Entity
 	doir.components.source.ParsedParts built;
 	scope(exit) built.finalize();
 	immutable useDescribed = !commitState.described.isNull && commitState.describedSyntax is commitState.syntax;
-	immutable ok = useDescribed ? doir.core.syntax.parser.apply(commitState.described[record], blockEntity) : doir.core.syntax.parser.build(*commitState.syntax, commitState.text, record, blockEntity);
+	immutable ok = useDescribed ? doir.core.syntax.parser.apply(commitState.described[record], blockEntity) : doir.parser.build(*commitState.syntax, commitState.text, record, blockEntity);
 	built.related = blockEntity.parts;
 	if (!ok) return false;
 	immutable used = fp.dynarray.size(blockEntity.parts) < old.length ? fp.dynarray.size(blockEntity.parts) : old.length;
@@ -287,7 +288,7 @@ private bool assignPositions(ref Commit commitState, doir.core.positions.Positio
 }
 
 // Whether `e`'s old text, starting at `oldStart`, equals `record`'s up to `end`; `whole` also requires the same length.
-private bool sameText(ref Commit commitState, size_t oldStart, uint oldLength, ref const doir.core.syntax.parser.Record record, size_t end, bool whole) {
+private bool sameText(ref Commit commitState, size_t oldStart, uint oldLength, ref const doir.parser.ParsedRecord record, size_t end, bool whole) {
 	assert(record.spanStart <= end, "comparing text past the commit's");
 	assert(end <= commitState.text.length, "comparing text past the commit's");
 	immutable length = end - record.spanStart;
@@ -297,30 +298,15 @@ private bool sameText(ref Commit commitState, size_t oldStart, uint oldLength, r
 
 // --- syntax errors -----------------------------------------------------------
 
-// Fills `c.owned`: each error's innermost record whose block holds its token, the closing brace included, ordered by that record.
+// Fills `c.owned`: each error's innermost record whose block holds it, ordered by that record.
 // False on refusal.
 private bool assignErrors(ref Commit commitState) @trusted {
 	auto records = fp.dynarray.slice(commitState.syntax.records);
 	auto errors = fp.dynarray.slice(commitState.syntax.errors);
 	if (errors.length == 0) return true;
-	fp.dynarray.DynamicArray!uint parents;
-	fp.dynarray.DynamicArray!uint open;
-	scope(exit) { fp.dynarray.free(parents); fp.dynarray.free(open); }
-	if (records.length && fp.dynarray.growToSize(parents, records.length) is null) return false;
-	foreach (recordIndex, record; records) {
-		while (fp.dynarray.size(open) && records[open[fp.dynarray.size(open) - 1]].end <= recordIndex) cast(void) fp.dynarray.removeLast(open);
-		parents[recordIndex] = fp.dynarray.size(open) ? open[fp.dynarray.size(open) - 1] : rootOwner;
-		if (!fp.dynarray.pushBack(open, cast(uint) recordIndex)) return false;
-	}
 	if (fp.dynarray.growToSize(commitState.owned, errors.length) is null) return false;
-	foreach (i, error; errors) {
-		// The last record starting at or before the token, then out through its parents to one whose block holds it.
-		immutable after = fp.algorithms.lowerBound!((record, token) => record.first <= token)(records, error.token);
-		uint record = after == 0 ? rootOwner : cast(uint) (after - 1);
-		while (record != rootOwner && !(records[record].blockOpen != doir.core.syntax.parser.noBlock && records[record].blockOpen < error.token && error.token <= records[record].blockClose))
-			record = parents[record];
-		commitState.owned[i] = HeldError(record, cast(uint) i);
-	}
+	foreach (i, ref error; errors)
+		commitState.owned[i] = HeldError(error.ownerRecord, cast(uint) i);
 	std.algorithm.sorting.sort!((ref annotation, ref blockEntity) => annotation.owner != blockEntity.owner ? annotation.owner < blockEntity.owner : annotation.error < blockEntity.error)(commitState.owned[0 .. errors.length]);
 	foreach (i; 0 .. errors.length) assert(commitState.owned[i].owner == rootOwner || commitState.owned[i].owner < records.length, "an error held by a record the syntax does not have");
 	return true;
@@ -335,16 +321,16 @@ private bool gatherErrors(ref Commit commitState, uint owner, size_t holderStart
 	while (end < owned.length && owned[end].owner == owner) ++end;
 	immutable before = fp.dynarray.size(list.errors);
 	foreach (offset; owned[first .. end]) {
-		immutable error = commitState.syntax.errors[offset.error];
+		const error = &commitState.syntax.errors[offset.error];
 		assert(commitState.base + error.at >= holderStart, "an error before the block that holds it");
 		doir.core.components.source.StoredError stored;
 		stored.at = cast(uint) (commitState.base + error.at - holderStart);
-		immutable open = doir.core.syntax.parser.opening(*commitState.syntax, error);
-		if (open != fp.pointer.notFound) stored.opening = cast(uint) (commitState.base + open - holderStart);
-		stored.message = doir.core.syntax.parser.describe(*commitState.syntax, commitState.text, error);
-		stored.hint = doir.core.syntax.parser.hint(*commitState.syntax, commitState.text, error);
-		stored.note = doir.core.syntax.parser.explain(*commitState.syntax, commitState.text, error);
-		stored.fixes = doir.core.syntax.parser.fixes(*commitState.syntax, commitState.text, error);
+		if (error.opening != doir.core.components.source.noOpening && commitState.base + error.opening >= holderStart)
+			stored.opening = cast(uint) (commitState.base + error.opening - holderStart);
+		stored.message = fp.string.clone(fp.string.slice(error.message)).get(fp.string.String.init);
+		stored.hint = fp.string.clone(fp.string.slice(error.hint)).get(fp.string.String.init);
+		stored.note = fp.string.clone(fp.string.slice(error.note)).get(fp.string.String.init);
+		stored.fixes = error.fixes;
 		if (stored.message.isNull || stored.hint.isNull || stored.note.isNull) {
 			fp.string.free(stored.message);
 			fp.string.free(stored.hint);
@@ -441,7 +427,7 @@ private bool runDeferred(ref Commit commitState, ref Deferred declaration) {
 	auto store = commitState.store;
 	doir.core.components.ast.Block list;
 	// Only a declaration that still has a block keeps the list its contents wrote; a rebuild clears any other.
-	auto block = commitState.syntax.records[declaration.record].blockOpen == doir.core.syntax.parser.noBlock ? null : ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, declaration.entity);
+	auto block = commitState.syntax.records[declaration.record].blockOpenByte == doir.parser.noBlock ? null : ecrs.context.findComponent!(doir.core.components.ast.Block)(*store, declaration.entity);
 	if (block !is null) {
 		list.related = fp.dynarray.clone(block.related);
 		if (list.related.isNull && fp.dynarray.size(block.related)) return false;
@@ -508,9 +494,9 @@ private bool flushDeferred(ref Commit commitState) @trusted {
 	return true;
 }
 
-private bool buildRecordEntity(ref Commit commitState, ecrs.registry.EntityId block, size_t recordIndex, ecrs.registry.EntityId entity, ref const doir.core.syntax.parser.Record record, bool deferred) {
-	immutable name = record.name == doir.core.syntax.parser.unnamed ? doir.core.strings.unnamed : doir.core.syntax.parser.internSpelling(doir.core.syntax.lexer.text(commitState.syntax.tokens[record.name], commitState.text), *commitState.strings);
-	if (record.name != doir.core.syntax.parser.unnamed && name == doir.core.strings.refused) return false;
+private bool buildRecordEntity(ref Commit commitState, ecrs.registry.EntityId block, size_t recordIndex, ecrs.registry.EntityId entity, ref const doir.parser.ParsedRecord record, bool deferred) {
+	immutable name = record.nameStart == doir.parser.noName ? doir.core.strings.unnamed : doir.core.syntax.parser.internSpelling(commitState.text[record.nameStart .. record.nameEnd], *commitState.strings);
+	if (record.nameStart != doir.parser.noName && name == doir.core.strings.refused) return false;
 	if (deferred) return defer(commitState, recordIndex, entity, block, name);
 	if (!rebuild(commitState, recordIndex, entity)) return false;
 	if (name != doir.core.strings.unnamed && !ecrs.context.setComponent!(doir.core.components.ast.Name)(*commitState.store, entity, doir.core.components.ast.Name(name))) return false;
@@ -537,9 +523,9 @@ private bool commitRecord(ref Commit commitState, ecrs.registry.EntityId block, 
 		if (kept && sameText(commitState, oldStart, oldSpan.length, record, record.spanEnd, true))
 			return ecrs.context.setComponent!(doir.core.components.source.SourceSpan)(*commitState.store, entity, span);
 		if (auto inner = ecrs.context.findComponent!(doir.core.components.ast.Block)(*commitState.store, entity)) oldChildren = fp.dynarray.slice(inner.related);
-		immutable header = record.blockOpen == doir.core.syntax.parser.noBlock ? record.spanEnd : commitState.syntax.tokens[record.blockOpen].start;
+		immutable header = record.blockOpenByte == doir.parser.noBlock ? record.spanEnd : record.blockOpenByte;
 		if (ecrs.context.getComponent!(doir.components.source.SyntaxHash)(*commitState.store, entity).value != record.hash) changed = built = true;
-		else if (!sameText(commitState, oldStart, oldSpan.length, record, header, record.blockOpen == doir.core.syntax.parser.noBlock))
+		else if (!sameText(commitState, oldStart, oldSpan.length, record, header, record.blockOpenByte == doir.parser.noBlock))
 			built = true; // only trivia moved in its own text: rebuilt for its parts' spans, unchanged
 	} else {
 		entity = ecrs.context.addEntity(*commitState.store);
@@ -550,7 +536,7 @@ private bool commitRecord(ref Commit commitState, ecrs.registry.EntityId block, 
 
 	immutable deferred = built && commitState.deferring && !commitState.described.isNull && commitState.describedSyntax is commitState.syntax;
 	if (built && !buildRecordEntity(commitState, block, recordIndex, entity, record, deferred)) return false;
-	if (record.name != doir.core.syntax.parser.unnamed && !ecrs.context.setComponent!(doir.components.source.PathHash)(*commitState.store, entity, doir.components.source.PathHash(path))) return false;
+	if (record.nameStart != doir.parser.noName && !ecrs.context.setComponent!(doir.components.source.PathHash)(*commitState.store, entity, doir.components.source.PathHash(path))) return false;
 	if (!ecrs.context.setComponent!(doir.components.source.SyntaxHash)(*commitState.store, entity, doir.components.source.SyntaxHash(record.hash))) return false;
 	if (!ecrs.context.setComponent!(doir.core.components.source.SourceSpan)(*commitState.store, entity, span)) return false;
 
@@ -564,7 +550,7 @@ private bool commitRecord(ref Commit commitState, ecrs.registry.EntityId block, 
 	}
 
 	assert(ecrs.context.getComponent!(doir.core.components.source.SourceSpan)(*commitState.store, entity) == span, "a committed record with another span");
-	if (record.blockOpen == doir.core.syntax.parser.noBlock) {
+	if (record.blockOpenByte == doir.parser.noBlock) {
 		if (ecrs.context.hasComponent!(doir.core.components.source.SyntaxErrors)(*commitState.store, entity) && !ecrs.context.removeComponent!(doir.core.components.source.SyntaxErrors)(*commitState.store, entity)) return false;
 		foreach (child; oldChildren)
 			if (!removeTree(commitState, child)) return false;
@@ -627,8 +613,8 @@ private bool commitBlock(ref Commit commitState, ecrs.registry.EntityId block, c
 	fp.dynarray.DynamicArray!(doir.core.positions.Position) keys;
 	scope(exit) { fp.dynarray.free(newRecords); fp.dynarray.free(names); fp.dynarray.free(hashes); fp.dynarray.free(matched); fp.dynarray.free(entries); fp.dynarray.free(paths); fp.dynarray.free(keys); }
 	for (size_t record = low; record < high; record = records[record].end) {
-		immutable name = records[record].name == doir.core.syntax.parser.unnamed ? doir.core.strings.unnamed : doir.core.syntax.parser.internSpelling(doir.core.syntax.lexer.text(commitState.syntax.tokens[records[record].name], commitState.text), *commitState.strings);
-		if ((records[record].name != doir.core.syntax.parser.unnamed && name == doir.core.strings.refused)
+		immutable name = records[record].nameStart == doir.parser.noName ? doir.core.strings.unnamed : doir.core.syntax.parser.internSpelling(commitState.text[records[record].nameStart .. records[record].nameEnd], *commitState.strings);
+		if ((records[record].nameStart != doir.parser.noName && name == doir.core.strings.refused)
 			|| !fp.dynarray.pushBack(newRecords, cast(uint) record) || !fp.dynarray.pushBack(names, name) || !fp.dynarray.pushBack(hashes, records[record].hash))
 			return false;
 	}
@@ -792,28 +778,28 @@ private bool cut(const(char)[] text, size_t low, size_t high, ref fp.dynarray.Dy
 	return cutAll;
 }
 
-// Whether a piece in `syntax` ends between statements: no unterminated token, no error at its end, and no statement closed there unless the file ends.
-private bool endsBetweenStatements(ref const doir.core.syntax.parser.Syntax syntax, bool atEnd) {
-	if (atEnd) return true;
-	assert(fp.dynarray.size(syntax.tokens) > 0, "a skimmed piece without its end token");
-	immutable last = fp.dynarray.size(syntax.tokens) - 1;
-	foreach (token; fp.dynarray.slice(syntax.tokens)) {
-		if (token.kind == doir.core.syntax.lexer.TokenKind.unterminated) return false;
+// Whether a piece ends between statements: no unterminated token, end error, stray `}` inside a block, or EOF-closed statement.
+private bool endsBetweenStatements(ref const doir.parser.ParsedSyntax syntax, const(char)[] text, bool atEnd, bool insideBlock) {
+	if (insideBlock) {
+		foreach (ref error; fp.dynarray.slice(syntax.errors))
+			if (error.ownerRecord == rootOwner && error.at < text.length && text[error.at] == '}') return false;
 	}
-	foreach (error; fp.dynarray.slice(syntax.errors)) {
-		if (error.token == last) return false;
+	if (atEnd) return true;
+	if (syntax.hasUnterminated) return false;
+	foreach (ref error; fp.dynarray.slice(syntax.errors)) {
+		if (error.at >= text.length) return false;
 	}
 	auto records = fp.dynarray.slice(syntax.records);
 	for (size_t record = 0; record < records.length; record = records[record].end) {
-		if (records[record].terminator == last) return false;
+		if (records[record].terminatorByte >= text.length) return false;
 	}
 	return true;
 }
 
 // Skims `piece`, a large declaration, leaving out its contents: header, empty block and what follows, into `syntax` and caller-freed `text`.
 // False on refusal.
-private bool skimHeader(ref Commit commitState, ref const Piece piece, uint depth, ref doir.core.syntax.parser.Syntax syntax, ref fp.string.String text) {
-	doir.core.syntax.parser.free(syntax);
+private bool skimHeader(ref Commit commitState, ref const Piece piece, uint depth, ref doir.parser.ParsedSyntax syntax, ref fp.string.String text) {
+	doir.parser.free(syntax);
 	fp.string.free(text);
 	assert(piece.large, "a header of a piece that is not a large declaration");
 	assert(piece.start <= piece.blockOpen, "a header of a piece that is not a large declaration");
@@ -821,7 +807,7 @@ private bool skimHeader(ref Commit commitState, ref const Piece piece, uint dept
 	assert(piece.blockClose < piece.end, "a header of a piece that is not a large declaration");
 	text = fp.string.joined(commitState.fileText[piece.start .. piece.blockOpen], "{}", commitState.fileText[piece.blockClose + 1 .. piece.end]).get(fp.string.String.init);
 	assert(text.isNull || fp.string.size(text) == piece.end - piece.start - (piece.blockClose - piece.blockOpen - 1), "a header that kept some of its contents");
-	return !text.isNull && doir.core.syntax.parser.skim(fp.string.slice(text), syntax, depth);
+	return !text.isNull && doir.parser.skim(fp.string.slice(text), syntax, depth, commitState.languageMode);
 }
 
 // How many pieces each worker skims ahead: enough to keep it busy while the store is written, few enough to keep tokens small.
@@ -833,7 +819,8 @@ private struct SkimJob {
 	uint depth;
 	size_t piece;
 	doir.core.strings.Strings* strings;
-	doir.core.syntax.parser.Syntax syntax;
+	doir.parser.LanguageMode languageMode = doir.parser.LanguageMode.reject;
+	doir.parser.ParsedSyntax syntax;
 	fp.dynarray.DynamicArray!(doir.core.syntax.parser.Description) described; // one per record
 	bool skimmed;
 }
@@ -845,13 +832,13 @@ private void freeDescribed(ref fp.dynarray.DynamicArray!(doir.core.syntax.parser
 
 // False if the piece could not be skimmed or described, which `SkimJob.skimmed` also records.
 private bool skimJob(ref doir.query.QueryEngine, ref SkimJob j) @trusted {
-	j.skimmed = doir.core.syntax.parser.skim(j.text, j.syntax, j.depth);
+	j.skimmed = doir.parser.skim(j.text, j.syntax, j.depth, j.languageMode);
 	if (!j.skimmed || j.strings is null) return j.skimmed;
 	immutable count = fp.dynarray.size(j.syntax.records);
 	if (count && fp.dynarray.growToSize(j.described, count) is null) return j.skimmed = false;
 	foreach (record; 0 .. count) {
 		j.described[record] = doir.core.syntax.parser.Description.init;
-		if (!doir.core.syntax.parser.describe(j.syntax, j.text, record, *j.strings, j.described[record])) return j.skimmed = false;
+		if (!doir.parser.describe(j.syntax, j.text, record, *j.strings, j.described[record])) return j.skimmed = false;
 	}
 	assert(fp.dynarray.size(j.described) == count, "a description per record, it is not");
 	return true;
@@ -866,7 +853,7 @@ private struct SkimmedAhead {
 
 private void free(ref SkimmedAhead ahead) {
 	foreach (ref job; fp.dynarray.slice(ahead.jobs)) {
-		doir.core.syntax.parser.free(job.syntax);
+		doir.parser.free(job.syntax);
 		freeDescribed(job.described);
 	}
 	fp.dynarray.free(ahead.jobs);
@@ -875,7 +862,7 @@ private void free(ref SkimmedAhead ahead) {
 
 // Skims piece `p` into empty `syntax`, from `ahead` or a fresh batch on the workers; with `described`, describes records ahead for `rebuild`.
 // False on refusal.
-private bool skimPiece(ref Commit commitState, ref SkimmedAhead ahead, const(Piece)[] pieces, const(bool)[] wanted, size_t pieceIndex, uint depth, ref doir.core.syntax.parser.Syntax syntax, fp.dynarray.DynamicArray!(doir.core.syntax.parser.Description)* described = null) @trusted {
+private bool skimPiece(ref Commit commitState, ref SkimmedAhead ahead, const(Piece)[] pieces, const(bool)[] wanted, size_t pieceIndex, uint depth, ref doir.parser.ParsedSyntax syntax, fp.dynarray.DynamicArray!(doir.core.syntax.parser.Description)* described = null) @trusted {
 	if (ahead.next == fp.dynarray.size(ahead.jobs) || ahead.jobs[ahead.next].piece != pieceIndex) {
 		free(ahead);
 		auto pool = commitState.engine.workers;
@@ -883,7 +870,7 @@ private bool skimPiece(ref Commit commitState, ref SkimmedAhead ahead, const(Pie
 		for (size_t nextPiece = pieceIndex; nextPiece < pieces.length && fp.dynarray.size(ahead.jobs) < batch; ++nextPiece) {
 			if (nextPiece == pieceIndex || wanted[nextPiece]) {
 				immutable serial = described is null || pool is null;
-				if (!fp.dynarray.pushBack(ahead.jobs, SkimJob(commitState.fileText[pieces[nextPiece].start .. pieces[nextPiece].end], depth, nextPiece, serial ? null : commitState.strings))) return false;
+				if (!fp.dynarray.pushBack(ahead.jobs, SkimJob(commitState.fileText[pieces[nextPiece].start .. pieces[nextPiece].end], depth, nextPiece, serial ? null : commitState.strings, commitState.languageMode))) return false;
 			}
 		}
 		// A piece that fails is seen below, through its `skimmed`, only when it is the one wanted.
@@ -893,7 +880,7 @@ private bool skimPiece(ref Commit commitState, ref SkimmedAhead ahead, const(Pie
 	assert(job.piece == pieceIndex, "handed a piece skimmed for another");
 	if (!job.skimmed) return false;
 	syntax = job.syntax;
-	job.syntax = doir.core.syntax.parser.Syntax.init;
+	job.syntax = doir.parser.ParsedSyntax.init;
 	if (described !is null) {
 		*described = job.described;
 		job.described = typeof(job.described).init;
@@ -904,11 +891,11 @@ private bool skimPiece(ref Commit commitState, ref SkimmedAhead ahead, const(Pie
 // Surveys contents from `low` to `high`: cuts and skims pieces, merges unsafe cuts, records entries, errors and `s.hash`'s hash; false when uncuttable, null on refusal.
 private std.typecons.Nullable!bool survey(ref Commit commitState, size_t low, size_t high, uint depth, bool atEnd, size_t holderStart, ref Survey surveyState) {
 	if (!cut(commitState.fileText, low, high, surveyState.pieces)) return typeof(return).init;
-	doir.core.syntax.parser.Syntax syntax;
+	doir.parser.ParsedSyntax syntax;
 	fp.string.String header;
 	SkimmedAhead ahead;
 	fp.dynarray.DynamicArray!bool wanted;
-	scope(exit) { doir.core.syntax.parser.free(syntax); fp.string.free(header); free(ahead); fp.dynarray.free(wanted); }
+	scope(exit) { doir.parser.free(syntax); fp.string.free(header); free(ahead); fp.dynarray.free(wanted); }
 	foreach (piece; fp.dynarray.slice(surveyState.pieces))
 		if (!fp.dynarray.pushBack(wanted, !piece.large)) return typeof(return).init;
 	for (size_t pieceIndex = 0; pieceIndex < fp.dynarray.size(surveyState.pieces);) {
@@ -917,25 +904,26 @@ private std.typecons.Nullable!bool survey(ref Commit commitState, size_t low, si
 		if (piece.large) {
 			if (!skimHeader(commitState, piece, depth, syntax, header)) return typeof(return).init;
 			auto records = fp.dynarray.slice(syntax.records);
-			if (!endsBetweenStatements(syntax, atEnd && last) || fp.dynarray.size(syntax.errors) || records.length != 1 || records[0].blockOpen == doir.core.syntax.parser.noBlock || records[0].name == doir.core.syntax.parser.unnamed) {
+			if (!endsBetweenStatements(syntax, fp.string.slice(header), atEnd && last, depth > 0) || fp.dynarray.size(syntax.errors) || records.length != 1 || records[0].blockOpenByte == doir.parser.noBlock || records[0].nameStart == doir.parser.noName) {
 				surveyState.pieces[pieceIndex].large = false; // taken as an ordinary piece instead
 				wanted[pieceIndex] = true;
 				continue;
 			}
-			immutable name = doir.core.syntax.parser.internSpelling(doir.core.syntax.lexer.text(syntax.tokens[records[0].name], fp.string.slice(header)), *commitState.strings);
+			const headerSlice = fp.string.slice(header);
+			immutable name = doir.core.syntax.parser.internSpelling(headerSlice[records[0].nameStart .. records[0].nameEnd], *commitState.strings);
 			if (name == doir.core.strings.refused) return typeof(return).init;
 			// Past the empty block, the header's offsets are the file's less the contents left out.
 			immutable start = piece.start + records[0].spanStart, end = piece.start + records[0].spanEnd + (piece.blockClose - piece.blockOpen - 1);
 			if (!fp.dynarray.pushBack(surveyState.children, Child(start, end, name, 0, pieceIndex))) return typeof(return).init;
-			if (surveyState.hashed) surveyState.hash = doir.core.syntax.parser.hashTokens(surveyState.hash, syntax, fp.string.slice(header), 0, fp.dynarray.size(syntax.tokens) - 1, 0);
+			if (surveyState.hashed) surveyState.hash = doir.parser.hashAllTokens(surveyState.hash, syntax, headerSlice);
 			++pieceIndex;
 			continue;
 		}
 		commitState.text = commitState.fileText[piece.start .. piece.end];
 		commitState.base = piece.start;
-		doir.core.syntax.parser.free(syntax);
+		doir.parser.free(syntax);
 		if (!skimPiece(commitState, ahead, fp.dynarray.slice(surveyState.pieces), fp.dynarray.slice(wanted), pieceIndex, depth, syntax)) return typeof(return).init;
-		if (!endsBetweenStatements(syntax, atEnd && last)) {
+		if (!endsBetweenStatements(syntax, commitState.text, atEnd && last, depth > 0)) {
 			if (last) return typeof(return)(false);
 			version(unittest) ++mergedPieces;
 			surveyState.pieces[pieceIndex + 1].start = piece.start;
@@ -954,11 +942,11 @@ private std.typecons.Nullable!bool survey(ref Commit commitState, size_t low, si
 		if (!gathered) return typeof(return).init;
 		auto records = fp.dynarray.slice(syntax.records);
 		for (size_t record = 0; record < records.length; record = records[record].end) {
-			immutable name = records[record].name == doir.core.syntax.parser.unnamed ? doir.core.strings.unnamed : doir.core.syntax.parser.internSpelling(doir.core.syntax.lexer.text(syntax.tokens[records[record].name], commitState.text), *commitState.strings);
-			if (records[record].name != doir.core.syntax.parser.unnamed && name == doir.core.strings.refused) return typeof(return).init;
+			immutable name = records[record].nameStart == doir.parser.noName ? doir.core.strings.unnamed : doir.core.syntax.parser.internSpelling(commitState.text[records[record].nameStart .. records[record].nameEnd], *commitState.strings);
+			if (records[record].nameStart != doir.parser.noName && name == doir.core.strings.refused) return typeof(return).init;
 			if (!fp.dynarray.pushBack(surveyState.children, Child(piece.start + records[record].spanStart, piece.start + records[record].spanEnd, name, records[record].hash, pieceIndex))) return typeof(return).init;
 		}
-		if (surveyState.hashed) surveyState.hash = doir.core.syntax.parser.hashTokens(surveyState.hash, syntax, commitState.text, 0, fp.dynarray.size(syntax.tokens) - 1, records.length ? 0 : doir.core.syntax.parser.noToken);
+		if (surveyState.hashed) surveyState.hash = doir.parser.hashAllTokens(surveyState.hash, syntax, commitState.text);
 		++pieceIndex;
 	}
 	foreach (k; 1 .. fp.dynarray.size(surveyState.children)) assert(surveyState.children[k - 1].end <= surveyState.children[k].start, "surveyed entries out of order or overlapping");
@@ -978,11 +966,11 @@ private bool onlyMoved(ref Commit commitState, ref const Child child, ecrs.regis
 // False on refusal.
 private bool commitWhole(ref Commit commitState, ecrs.registry.EntityId block, ref const Piece piece, ecrs.registry.EntityId entity, ulong path, doir.core.positions.Position key, uint depth, size_t parentStart, size_t oldBase, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) entries) {
 	version(unittest) ++largeFallbacks;
-	doir.core.syntax.parser.Syntax whole;
-	scope(exit) doir.core.syntax.parser.free(whole);
+	doir.parser.ParsedSyntax whole;
+	scope(exit) doir.parser.free(whole);
 	commitState.text = commitState.fileText[piece.start .. piece.end];
 	commitState.base = piece.start;
-	if (!doir.core.syntax.parser.skim(commitState.text, whole, depth)) return false;
+	if (!doir.parser.skim(commitState.text, whole, depth, commitState.languageMode)) return false;
 	assert(fp.dynarray.size(whole.records) >= 1, "a large declaration that skimmed to no record");
 	commitState.syntax = &whole;
 	fp.dynarray.free(commitState.owned);
@@ -997,16 +985,16 @@ private bool commitLarge(ref Commit commitState, ecrs.registry.EntityId block, r
 	if (onlyMoved(commitState, child, entity, key, oldBase))
 		return fp.dynarray.pushBack(entries, entity) && ecrs.context.setComponent!(doir.core.components.source.SourceSpan)(*commitState.store, entity, span);
 
-	doir.core.syntax.parser.Syntax header;
+	doir.parser.ParsedSyntax header;
 	fp.string.String headerText;
 	Survey inner;
-	scope(exit) { doir.core.syntax.parser.free(header); fp.string.free(headerText); free(inner); }
+	scope(exit) { doir.parser.free(header); fp.string.free(headerText); free(inner); }
 	if (!skimHeader(commitState, piece, depth, header, headerText)) return false;
 	assert(fp.dynarray.size(header.records) == 1, "a large declaration's header that is not one block-valued record");
-	assert(header.records[0].blockOpen != doir.core.syntax.parser.noBlock, "a large declaration's header that is not one block-valued record");
+	assert(header.records[0].blockOpenByte != doir.parser.noBlock, "a large declaration's header that is not one block-valued record");
 	immutable record = header.records[0];
 	inner.hashed = true;
-	inner.hash = doir.core.syntax.parser.hashTokens(doir.core.syntax.parser.hashStart, header, fp.string.slice(headerText), record.first, record.blockOpen + 1);
+	inner.hash = doir.parser.hashTokensRange(doir.parser.hashStart, header, fp.string.slice(headerText), record.firstToken, record.blockOpenToken + 1);
 	immutable surveyed = survey(commitState, piece.blockOpen + 1, piece.blockClose, depth + 1, false, child.start, inner);
 	if (surveyed.isNull) return false;
 	if (!surveyed.get) return commitWhole(commitState, block, piece, entity, path, key, depth, parentStart, oldBase, entries);
@@ -1037,7 +1025,7 @@ private bool commitLarge(ref Commit commitState, ecrs.registry.EntityId block, r
 	if (!ecrs.context.setComponent!(doir.core.components.source.LexicalPosition)(*commitState.store, entity, doir.core.components.source.LexicalPosition(key))) return false;
 
 	if (!commitRegion(commitState, entity, oldChildren, inner, depth + 1, path, key, child.start, oldStart, moved)) return false;
-	immutable hash = doir.core.syntax.parser.hashTokens(inner.hash, header, fp.string.slice(headerText), record.blockClose, record.terminator);
+	immutable hash = doir.parser.hashTokensRange(inner.hash, header, fp.string.slice(headerText), record.blockCloseToken, record.firstToken + record.tokenCount);
 	// Only now is the hash known, so the declaration is rebuilt after its contents; the rebuild empties their `Block`, which is put back.
 	if (fresh || headerMoved || hash != oldHash) {
 		doir.core.components.ast.Block list;
@@ -1069,8 +1057,8 @@ private bool commitRegion(ref Commit commitState, ecrs.registry.EntityId block, 
 	fp.dynarray.DynamicArray!ulong hashes, paths;
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) matched, entries;
 	fp.dynarray.DynamicArray!(doir.core.positions.Position) keys;
-	doir.core.syntax.parser.Syntax syntax;
-	scope(exit) { fp.dynarray.free(names); fp.dynarray.free(hashes); fp.dynarray.free(matched); fp.dynarray.free(entries); fp.dynarray.free(paths); fp.dynarray.free(keys); doir.core.syntax.parser.free(syntax); }
+	doir.parser.ParsedSyntax syntax;
+	scope(exit) { fp.dynarray.free(names); fp.dynarray.free(hashes); fp.dynarray.free(matched); fp.dynarray.free(entries); fp.dynarray.free(paths); fp.dynarray.free(keys); doir.parser.free(syntax); }
 	foreach (child; children)
 		if (!fp.dynarray.pushBack(names, child.name) || !fp.dynarray.pushBack(hashes, child.hash)) return false;
 	if (count) {
@@ -1110,7 +1098,7 @@ private bool commitRegion(ref Commit commitState, ecrs.registry.EntityId block, 
 		}
 		commitState.text = commitState.fileText[piece.start .. piece.end];
 		commitState.base = piece.start;
-		doir.core.syntax.parser.free(syntax);
+		doir.parser.free(syntax);
 		fp.dynarray.DynamicArray!(doir.core.syntax.parser.Description) described;
 		scope(exit) freeDescribed(described);
 		if (!skimPiece(commitState, ahead, fp.dynarray.slice(surveyState.pieces), fp.dynarray.slice(wanted), pieceIndex, depth, syntax, &described)) return false;
@@ -1225,10 +1213,10 @@ private bool applyBlock(ref Commit commitState, ecrs.registry.EntityId file, fp.
 	auto oldChildren = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, entity).related);
 	// As `commitBlock` treats a matched declaration: a new hash is a change, and trivia moved before the block a rebuild alone.
 	immutable hashChanged = ecrs.context.getComponent!(doir.components.source.SyntaxHash)(*store, entity).value != record.hash;
-	if (hashChanged || !sameText(commitState, commitState.base, oldLength, record, commitState.syntax.tokens[record.blockOpen].start, false)) {
+	if (hashChanged || !sameText(commitState, commitState.base, oldLength, record, record.blockOpenByte, false)) {
 		if (!rebuild(commitState, 0, entity)) return false;
-		if (record.name != doir.core.syntax.parser.unnamed) {
-			immutable name = doir.core.syntax.parser.internSpelling(doir.core.syntax.lexer.text(commitState.syntax.tokens[record.name], commitState.text), *commitState.strings);
+		if (record.nameStart != doir.parser.noName) {
+			immutable name = doir.core.syntax.parser.internSpelling(commitState.text[record.nameStart .. record.nameEnd], *commitState.strings);
 			if (name == doir.core.strings.refused || !ecrs.context.setComponent!(doir.core.components.ast.Name)(*store, entity, doir.core.components.ast.Name(name))) return false;
 		}
 		if (!ecrs.context.setComponent!(doir.core.components.ast.Parent)(*store, entity, doir.core.components.ast.Parent([parent]))) return false;
@@ -1287,14 +1275,15 @@ struct FileCommit {
 private struct FileSkim {
 	ecrs.registry.EntityId file;
 	const(char)[] text;
-	doir.core.syntax.parser.Syntax syntax;
+	doir.parser.LanguageMode languageMode = doir.parser.LanguageMode.reject;
+	doir.parser.ParsedSyntax syntax;
 	bool preskimmed;
 	bool ok;
 }
 
 private bool skimFile(ref doir.query.QueryEngine, ref FileSkim job) @trusted {
 	if (job.text.length > chunkBytes) return job.ok = true;
-	job.ok = doir.core.syntax.parser.skim(job.text, job.syntax, 0);
+	job.ok = doir.parser.skim(job.text, job.syntax, 0, job.languageMode);
 	job.preskimmed = job.ok;
 	return job.ok;
 }
@@ -1308,6 +1297,7 @@ private bool applyBatchJob(ref doir.query.QueryEngine engine, ref doir.core.stri
 	commitState.store = engine.store;
 	commitState.strings = &strings;
 	commitState.fileText = job.text;
+	commitState.languageMode = job.languageMode;
 	commitState.removed = removed;
 	removed = typeof(removed).init;
 	scope(exit) {
@@ -1328,6 +1318,7 @@ private bool applyBatchJob(ref doir.query.QueryEngine engine, ref doir.core.stri
 ///   engine = The query engine, with no query running and no transaction open.
 ///   strings = The interned string table.
 ///   files = Distinct source files and their new texts.
+///   languageMode = Whether embedded `language "name" { ... }` blocks are rejected or recorded as `LanguageBlock` entities.
 ///
 /// Returns: Total syntax error count across `files`, or `fp.pointer.allocationRefused` on refusal.
 /// Examples:
@@ -1346,7 +1337,7 @@ private bool applyBatchJob(ref doir.query.QueryEngine engine, ref doir.core.stri
 /// immutable FileCommit[2] batch = [FileCommit(first, "a : T = 1\n"), FileCommit(second, "b : = 2\n")];
 /// assert(commitFiles(engine, strings, batch[]) == 1);
 /// ---
-size_t commitFiles(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const(FileCommit)[] files) @trusted {
+size_t commitFiles(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const(FileCommit)[] files, doir.parser.LanguageMode languageMode = doir.parser.LanguageMode.reject) @trusted {
 	if (files.length == 0) return 0;
 	foreach (i, ref item; files) {
 		assert(ecrs.context.hasComponent!(doir.components.source.SourceFile)(*engine.store, item.file), "committing into an entity that is not a file");
@@ -1355,11 +1346,11 @@ size_t commitFiles(ref doir.query.QueryEngine engine, ref doir.core.strings.Stri
 	}
 	fp.dynarray.DynamicArray!FileSkim jobs;
 	scope(exit) {
-		foreach (ref job; fp.dynarray.slice(jobs)) doir.core.syntax.parser.free(job.syntax);
+		foreach (ref job; fp.dynarray.slice(jobs)) doir.parser.free(job.syntax);
 		fp.dynarray.free(jobs);
 	}
 	foreach (ref item; files)
-		if (!fp.dynarray.pushBack(jobs, FileSkim(item.file, item.text))) return fp.pointer.allocationRefused;
+		if (!fp.dynarray.pushBack(jobs, FileSkim(item.file, item.text, languageMode))) return fp.pointer.allocationRefused;
 	cast(void) ecrs.schedules.parallel!skimFile(engine, engine.workers, fp.dynarray.slice(jobs));
 	foreach (ref job; fp.dynarray.slice(jobs))
 		if (!job.ok) return fp.pointer.allocationRefused;
@@ -1399,6 +1390,7 @@ size_t commitFiles(ref doir.query.QueryEngine engine, ref doir.core.strings.Stri
 ///   strings = Input `strings`.
 ///   file = Input `file`.
 ///   text = Input `text`.
+///   languageMode = Whether embedded `language "name" { ... }` blocks are rejected or recorded as `LanguageBlock` entities.
 ///
 /// Returns: Result of the operation.
 ///
@@ -1420,7 +1412,7 @@ size_t commitFiles(ref doir.query.QueryEngine engine, ref doir.core.strings.Stri
 /// assert(commit(engine, strings, file, "a : T = 1\nb : = 2\nc : T = 3\n") == 1);
 /// assert(fp.dynarray.size(ecrs.context.getComponent!(doir.core.components.ast.Block)(store, rootOf(engine, file)).related) == 2);
 /// ---
-size_t commit(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ecrs.registry.EntityId file, const(char)[] text) {
+size_t commit(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ecrs.registry.EntityId file, const(char)[] text, doir.parser.LanguageMode languageMode = doir.parser.LanguageMode.reject) {
 	assert(ecrs.context.hasComponent!(doir.components.source.SourceFile)(*engine.store, file), "committing into an entity that is not a file");
 	if (text.length >= uint.max) return fp.pointer.allocationRefused;
 	doir.query.beginRevision(engine);
@@ -1433,6 +1425,7 @@ size_t commit(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings s
 	commitState.store = engine.store;
 	commitState.strings = &strings;
 	commitState.fileText = text;
+	commitState.languageMode = languageMode;
 	return transact!applyFile(commitState, file, made.get);
 }
 
@@ -1468,12 +1461,12 @@ private bool reparsesInPlace(ref Commit commitState, ecrs.registry.EntityId enti
 	auto records = fp.dynarray.slice(commitState.syntax.records);
 	if (records.length == 0) return false;
 	immutable record = records[0];
-	if (record.end != records.length || record.spanStart != 0 || record.spanEnd != source.length || record.blockOpen == doir.core.syntax.parser.noBlock) return false;
-	foreach (error; fp.dynarray.slice(commitState.syntax.errors))
-		if (error.token <= record.blockOpen || error.token > record.blockClose) return false;
+	if (record.end != records.length || record.spanStart != 0 || record.spanEnd != source.length || record.blockOpenByte == doir.parser.noBlock) return false;
+	foreach (ref error; fp.dynarray.slice(commitState.syntax.errors))
+		if (error.at <= record.blockOpenByte || error.at > record.blockCloseByte) return false;
 	if (record.hash == ecrs.context.getComponent!(doir.components.source.SyntaxHash)(*commitState.store, entity).value) return true;
-	if (record.name == doir.core.syntax.parser.unnamed || !ecrs.context.hasComponent!(doir.components.source.PathHash)(*commitState.store, entity)) return false;
-	immutable name = doir.core.syntax.parser.internSpelling(doir.core.syntax.lexer.text(commitState.syntax.tokens[record.name], source), *commitState.strings);
+	if (record.nameStart == doir.parser.noName || !ecrs.context.hasComponent!(doir.components.source.PathHash)(*commitState.store, entity)) return false;
+	immutable name = doir.core.syntax.parser.internSpelling(source[record.nameStart .. record.nameEnd], *commitState.strings);
 	return name != doir.core.strings.refused && name == ecrs.context.getComponent!(doir.core.components.ast.Name)(*commitState.store, entity).value;
 }
 
@@ -1491,6 +1484,7 @@ private bool reparsesInPlace(ref Commit commitState, ecrs.registry.EntityId enti
 ///   start = Input `start`.
 ///   end = Input `end`.
 ///   replacement = Input `replacement`.
+///   languageMode = Whether embedded `language "name" { ... }` blocks are rejected or recorded as `LanguageBlock` entities.
 ///
 /// Returns: Result of the operation.
 ///
@@ -1512,7 +1506,7 @@ private bool reparsesInPlace(ref Commit commitState, ecrs.registry.EntityId enti
 /// assert(commitEdit(engine, strings, file, 28, 29, "2") == 0);
 /// assert(fp.rope.equalAt(textOf(engine, file), 20, "x : T = 2"));
 /// ---
-size_t commitEdit(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ecrs.registry.EntityId file, size_t start, size_t end, const(char)[] replacement) {
+size_t commitEdit(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ecrs.registry.EntityId file, size_t start, size_t end, const(char)[] replacement, doir.parser.LanguageMode languageMode = doir.parser.LanguageMode.reject) {
 	auto store = engine.store;
 	auto source = ecrs.context.findForWriting!(doir.components.source.SourceText)(*store, file);
 	assert(source !is null, "the file has no text, or the range is outside it");
@@ -1546,21 +1540,22 @@ size_t commitEdit(ref doir.query.QueryEngine engine, ref doir.core.strings.Strin
 		rawEdited = rawEdited || fp.string.contains(flat[0 .. to - from], `"""`);
 	}
 
-	doir.core.syntax.parser.Syntax syntax;
-	scope(exit) doir.core.syntax.parser.free(syntax);
+	doir.parser.ParsedSyntax syntax;
+	scope(exit) doir.parser.free(syntax);
 	Commit commitState;
 	commitState.engine = &engine;
 	commitState.store = store;
 	commitState.strings = &strings;
 	commitState.syntax = &syntax;
+	commitState.languageMode = languageMode;
 	for (size_t depth = rawEdited ? 0 : fp.dynarray.size(chain); depth > 0; --depth) {
 		immutable entity = chain[depth - 1];
 		immutable length = ecrs.context.getComponent!(doir.core.components.source.SourceSpan)(*store, entity).length + delta;
 		if (fp.dynarray.growToSize(flat, length) is null) return fp.pointer.allocationRefused;
 		fp.rope.copy(text, starts[depth - 1], starts[depth - 1] + length, flat[0 .. length]);
 		if (fp.string.contains(flat[0 .. length], `"""`)) break;
-		doir.core.syntax.parser.free(syntax);
-		if (!doir.core.syntax.parser.skim(flat[0 .. length], syntax, cast(uint) (depth - 1))) return fp.pointer.allocationRefused;
+		doir.parser.free(syntax);
+		if (!doir.parser.skim(flat[0 .. length], syntax, cast(uint) (depth - 1), languageMode)) return fp.pointer.allocationRefused;
 		if (!reparsesInPlace(commitState, entity, flat[0 .. length])) continue;
 		version(unittest) ++blockCommits;
 		commitState.text = flat[0 .. length];

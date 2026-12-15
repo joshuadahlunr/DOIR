@@ -73,6 +73,104 @@ DOIR_API doir_status_t doir_edit_source(
 /* Returns the current query engine revision (0 for non-Full-JIT contexts). */
 DOIR_API uint64_t doir_full_revision(const doir_context_t* ctx);
 
+/* --- pluggable native host frontends (`I-Language`) ---------------------- */
+
+/*
+ * Native host frontend callback registered via `doir_register_frontend`.
+ * Parses `source[0 .. source_len]` and emits declarations into `target_block`
+ * before `insert_before` via `doir_builder_*` / `doir_builder_create_lookup_*`.
+ * Return `DOIR_OK` on success, or an error status on failure.
+ */
+typedef doir_status_t (*doir_frontend_fn_t)(
+	void* userdata,
+	doir_context_t* ctx,
+	const char* source,
+	size_t source_len,
+	const char* file_path,
+	uint32_t base_byte_offset,
+	uint32_t base_line,
+	uint32_t base_column,
+	doir_entity_t target_block,
+	doir_entity_t insert_before
+);
+
+DOIR_API doir_status_t doir_register_frontend(
+	doir_context_t* ctx,
+	const char* language_name,
+	doir_frontend_fn_t callback,
+	void* userdata
+);
+
+DOIR_API doir_status_t doir_register_frontend_extension(
+	doir_context_t* ctx,
+	const char* extension,
+	const char* language_name
+);
+
+/* Pre-resolution AST constructors for native `I-Language` frontends (`IR-Build`). */
+DOIR_API doir_entity_t doir_builder_create_lookup_call(
+	doir_context_t* ctx,
+	doir_entity_t block,
+	doir_entity_t insert_before,
+	const char* name,
+	const char* type_path,
+	const char* callee_path
+);
+DOIR_API doir_entity_t doir_builder_append_lookup_argument(
+	doir_context_t* ctx,
+	doir_entity_t call,
+	const char* argument_path
+);
+DOIR_API doir_entity_t doir_builder_create_lookup_reference(
+	doir_context_t* ctx,
+	doir_entity_t block,
+	doir_entity_t insert_before,
+	const char* name,
+	const char* type_path,
+	const char* value_path
+);
+DOIR_API doir_entity_t doir_builder_create_lookup_literal(
+	doir_context_t* ctx,
+	doir_entity_t block,
+	doir_entity_t insert_before,
+	const char* name,
+	const char* type_path,
+	const char* literal_text
+);
+DOIR_API doir_entity_t doir_builder_create_lookup_block(
+	doir_context_t* ctx,
+	doir_entity_t block,
+	doir_entity_t insert_before,
+	const char* name,
+	const char* type_path
+);
+DOIR_API doir_entity_t doir_builder_create_lookup_valueless(
+	doir_context_t* ctx,
+	doir_entity_t block,
+	doir_entity_t insert_before,
+	const char* name,
+	const char* type_path
+);
+DOIR_API doir_entity_t doir_builder_create_lookup_function_type(
+	doir_context_t* ctx,
+	doir_entity_t parent,
+	doir_entity_t insert_before,
+	const char* name,
+	const char* return_type_path
+);
+DOIR_API doir_entity_t doir_builder_create_lookup_parameter(
+	doir_context_t* ctx,
+	doir_entity_t function_type,
+	const char* name,
+	const char* type_path,
+	const char* default_text
+);
+DOIR_API doir_entity_t doir_builder_set_type_entity(
+	doir_context_t* ctx,
+	doir_entity_t target,
+	doir_entity_t type_entity
+);
+
 #ifdef __cplusplus
 }
 #endif

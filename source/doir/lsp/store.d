@@ -62,7 +62,10 @@ package(doir) const(ecrs.registry.EntityId)[] childrenOf(ref doir.lsp.session.Se
 /// assert(childrenBefore(fixture.session, children, 0, 12) == 2);
 /// ---
 package(doir) size_t childrenBefore(ref doir.lsp.session.Session session, const(ecrs.registry.EntityId)[] children, size_t base, size_t at) {
-	return fp.algorithms.upperBound!((offset, child) => offset < base + ecrs.context.getComponent!(doir.core.components.source.SourceSpan)(*session.engine.store, child).offset)(children, at);
+	return fp.algorithms.upperBound!((offset, child) {
+		const span = ecrs.context.findComponent!(doir.core.components.source.SourceSpan)(*session.engine.store, child);
+		return offset < base + (span is null ? 0 : span.offset);
+	})(children, at);
 }
 
 /// The last child of `parent`, which starts at `base`, starting at or before byte `at`, or a null `Found`.
@@ -81,7 +84,8 @@ package(doir) Found childAt(ref doir.lsp.session.Session session, ecrs.registry.
 	auto children = childrenOf(session, parent);
 	immutable count = childrenBefore(session, children, base, at);
 	if (count == 0) return Found(ecrs.registry.invalidEntity);
-	immutable span = ecrs.context.getComponent!(doir.core.components.source.SourceSpan)(*session.engine.store, children[count - 1]);
+	const spanPtr = ecrs.context.findComponent!(doir.core.components.source.SourceSpan)(*session.engine.store, children[count - 1]);
+	immutable span = spanPtr is null ? doir.core.components.source.SourceSpan(0, 0) : *spanPtr;
 	return Found(children[count - 1], base + span.offset, base + span.offset + span.length);
 }
 
@@ -152,7 +156,8 @@ package(doir) long symbolKind(ref doir.lsp.session.Session session, ecrs.registr
 private Found entryNamed(ref doir.lsp.session.Session session, ecrs.registry.EntityId file, ecrs.registry.EntityId block, size_t base, doir.core.strings.StringId id) {
 	immutable child = doir.names.entryNamed(*session.engine, block, id);
 	if (child == ecrs.registry.invalidEntity) return Found(ecrs.registry.invalidEntity);
-	immutable span = ecrs.context.getComponent!(doir.core.components.source.SourceSpan)(*session.engine.store, child);
+	const spanPtr = ecrs.context.findComponent!(doir.core.components.source.SourceSpan)(*session.engine.store, child);
+	immutable span = spanPtr is null ? doir.core.components.source.SourceSpan(0, 0) : *spanPtr;
 	return Found(child, base + span.offset, base + span.offset + span.length, file, false);
 }
 

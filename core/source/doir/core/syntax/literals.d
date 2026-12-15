@@ -13,14 +13,14 @@ static import fp.string.utf;
 // --- literals ----------------------------------------------------------------
 
 /// The decoded result of one `StringChar` escape or character.
-package(doir.core.syntax) struct DecodedChar {
+package(doir) struct DecodedChar {
 	uint value; /// The decoded code point or byte value.
 	bool isByte; /// True for `\x` and octal byte escapes.
 	bool overflow; /// True when the escape exceeded the valid range.
 }
 
 /// Decodes one `StringChar` at `text[index]`.
-package(doir.core.syntax) DecodedChar stringChar(const(char)[] text, ref size_t index) {
+package(doir) DecodedChar stringChar(const(char)[] text, ref size_t index) {
 	if (text[index] != '\\') {
 		return DecodedChar(fp.string.utf.decode(text, index).codepoint, false, false);
 	}
@@ -100,13 +100,13 @@ package(doir) DecodedString decodeString(const(char)[] content, fp.string.String
 }
 
 /// The parsed magnitude of an integer literal and whether it overflowed.
-package(doir.core.syntax) struct ParsedInteger {
+package(doir) struct ParsedInteger {
 	ulong value; /// The parsed magnitude (ignoring any leading `-`).
 	bool overflow; /// True when the value needs more than 64 bits (or 63 for negative).
 }
 
 /// Parses an integer literal's magnitude, flagging overflow when it does not fit in 64 bits (or 63 for negative).
-package(doir.core.syntax) ParsedInteger integerValue(const(char)[] text) {
+package(doir) ParsedInteger integerValue(const(char)[] text) {
 	immutable negative = text.length > 0 && text[0] == '-';
 	size_t index = negative ? 1 : 0;
 	uint base = 10;
@@ -125,7 +125,7 @@ package(doir.core.syntax) ParsedInteger integerValue(const(char)[] text) {
 }
 
 /// Returns the inner text of a raw string literal token without its delimiters.
-package(doir.core.syntax) const(char)[] rawContent(const(char)[] text) {
+package(doir) const(char)[] rawContent(const(char)[] text) {
 	size_t count = 0;
 	while (text[count] == '"') ++count;
 	return text[count .. $ - count];

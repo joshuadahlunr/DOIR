@@ -97,6 +97,31 @@ enum BindingKind : ubyte {
 	query, /// Bound via `compiler.levels.bind_query`.
 }
 
+/// A pluggable frontend registered at level scope (`bind_frontend` / `bind_peg_frontend`, `I-Language`).
+struct FrontendBinding {
+	mixin ecrs.relation.Relates!("site", "lowerFn", "pegDecl");
+	doir.core.strings.StringId name; /// Registered language name (such as `"doirp"`).
+	doir.core.strings.StringId pegSource; /// PEG grammar source text for `bind_peg_frontend`, or `unnamed` for raw-byte `bind_frontend`.
+	size_t level; /// Level index owning `lowerFn`.
+	bool isPeg; /// True for `bind_peg_frontend`, false for raw-byte `bind_frontend`.
+	bool imported; /// True when bound inside a frozen module loaded via `std.import`.
+}
+
+/// A file-extension-to-frontend mapping (`bind_frontend_extension`, `I-Language`).
+struct ExtensionBinding {
+	mixin ecrs.relation.Relates!"site";
+	doir.core.strings.StringId extension; /// Extension text (such as `".doirp"`).
+	doir.core.strings.StringId language; /// Registered frontend name.
+	size_t level; /// Level index declaring the mapping.
+}
+
+/// An optional formatter function registered for a frontend (`bind_frontend_formatter`, `I-Language`).
+struct FormatterBinding {
+	mixin ecrs.relation.Relates!("site", "formatFn");
+	doir.core.strings.StringId language; /// Registered frontend name.
+	size_t level; /// Level index owning `formatFn`.
+}
+
 /// Whether a registered binding came from a tower level file or an imported library (`std.import`).
 enum BindingSource : ubyte {
 	level, /// Declared directly inside a tower level file.
@@ -116,6 +141,9 @@ struct Tower {
 	fp.dynarray.DynamicArray!Named checks; /// The checks the levels are given, in the order they are written.
 	fp.dynarray.DynamicArray!Named bound; /// The functions `bind_pass` names, in the order they are written.
 	fp.dynarray.DynamicArray!Named boundQueries; /// The functions `bind_query` names (`Q-Library`), in the order they are written.
+	fp.dynarray.DynamicArray!FrontendBinding frontends; /// Frontends bound via `bind_frontend` / `bind_peg_frontend` (`I-Language`).
+	fp.dynarray.DynamicArray!ExtensionBinding frontendExtensions; /// File-extension mappings bound via `bind_frontend_extension` (`I-Language`).
+	fp.dynarray.DynamicArray!FormatterBinding frontendFormatters; /// Formatters bound via `bind_frontend_formatter` (`I-Language`).
 	fp.dynarray.DynamicArray!size_t targets; /// The levels with an explicit edge onto `builtin` (`L-Lower`), by index.
 	fp.dynarray.DynamicArray!size_t hosts; /// The targets `set_host` names, by index.
 	fp.dynarray.DynamicArray!size_t jitBackends; /// The levels `compiler.jit_backend` names, by index.
@@ -180,6 +208,9 @@ void free(ref Tower tower) {
 	fp.dynarray.free(tower.checks);
 	fp.dynarray.free(tower.bound);
 	fp.dynarray.free(tower.boundQueries);
+	fp.dynarray.free(tower.frontends);
+	fp.dynarray.free(tower.frontendExtensions);
+	fp.dynarray.free(tower.frontendFormatters);
 	fp.dynarray.free(tower.targets);
 	fp.dynarray.free(tower.hosts);
 	fp.dynarray.free(tower.jitBackends);
@@ -560,9 +591,33 @@ doir.core.host.HookResult fold(ref const Tower tower, ref doir.core.evaluation.E
 		*result = doir.core.components.semantics.Comptime([arguments[0].entity], 0, doir.core.components.semantics.ComptimeKind.entity);
 		return doir.core.host.HookResult.done;
 	}
+	if (name == "bind_peg_frontend") {
+		if (arguments.length != 3 || arguments[2].kind != doir.core.components.semantics.ComptimeKind.entity) {
+			doir.core.evaluation.pending(evaluation, call, "this tower builtin is not recognized by the tower scan");
+			return doir.core.host.HookResult.pending;
+		}
+		*result = doir.core.components.semantics.Comptime([arguments[2].entity], 0, doir.core.components.semantics.ComptimeKind.entity);
+		return doir.core.host.HookResult.done;
+	}
+	if (name == "bind_frontend_extension") {
+		if (arguments.length != 2 || arguments[0].kind != doir.core.components.semantics.ComptimeKind.bytes) {
+			doir.core.evaluation.pending(evaluation, call, "this tower builtin is not recognized by the tower scan");
+			return doir.core.host.HookResult.pending;
+		}
+		*result = arguments[0];
+		return doir.core.host.HookResult.done;
+	}
+	if (name == "bind_frontend_formatter") {
+		if (arguments.length != 2 || arguments[1].kind != doir.core.components.semantics.ComptimeKind.entity) {
+			doir.core.evaluation.pending(evaluation, call, "this tower builtin is not recognized by the tower scan");
+			return doir.core.host.HookResult.pending;
+		}
+		*result = doir.core.components.semantics.Comptime([arguments[1].entity], 0, doir.core.components.semantics.ComptimeKind.entity);
+		return doir.core.host.HookResult.done;
+	}
 	size_t arity = 0;
 	if (name == "make" || name == "set_host" || name == "jit_backend") arity = 1;
-	else if (name == "check" || name == "bind_pass" || name == "bind_query") arity = 2;
+	else if (name == "check" || name == "bind_pass" || name == "bind_query" || name == "bind_frontend") arity = 2;
 	else if (name == "lower_to") arity = 3;
 	if (arity == 0 || arguments.length != arity || arguments[0].kind != doir.core.components.semantics.ComptimeKind.entity) {
 		doir.core.evaluation.pending(evaluation, call, "this tower builtin is not recognized by the tower scan");
@@ -641,6 +696,55 @@ bool registerDynamicBinding(ref Tower tower, ecrs.registry.EntityId site, ecrs.r
 	return fp.dynarray.pushBack(*list, Named([site, targetFn], nameId, levelIndex, source == BindingSource.imported));
 }
 
+private doir.core.strings.StringId readFoldedBytesId(ref const ecrs.context.Context store, ecrs.registry.EntityId declaration) {
+	if (const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(store, declaration)) {
+		if (folded.kind == doir.core.components.semantics.ComptimeKind.bytes) return doir.core.strings.StringId(cast(uint) folded.bits);
+	}
+	if (const literal = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(store, declaration)) {
+		if (literal.kind == doir.core.components.ast.ConstantVal.Kind.bytes) return literal.bytesValue;
+	}
+	return doir.core.strings.unnamed;
+}
+
+private bool recordCachedFrontend(ref Tower tower, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, const(char)[] path, const(ecrs.registry.EntityId)[] arguments, size_t levelIndex, BindingSource source) {
+	auto store = evaluation.store;
+	if (path == "levels.bind_frontend" && arguments.length == 2) {
+		immutable targetFn = doir.core.types.through(*store, arguments[0]);
+		immutable nameId = readFoldedBytesId(*store, doir.core.types.through(*store, arguments[1]));
+		if (!doir.core.evaluation.hasBody(*store, targetFn) || nameId == doir.core.strings.unnamed) return true;
+		foreach (ref existing; fp.dynarray.slice(tower.frontends))
+			if (existing.name == nameId) return true;
+		return fp.dynarray.pushBack(tower.frontends, FrontendBinding([entity, targetFn, ecrs.registry.invalidEntity], nameId, doir.core.strings.unnamed, levelIndex, false, source == BindingSource.imported));
+	}
+	if (path == "levels.bind_peg_frontend" && arguments.length == 3) {
+		immutable nameId = readFoldedBytesId(*store, doir.core.types.through(*store, arguments[0]));
+		immutable pegDeclaration = doir.core.types.through(*store, arguments[1]);
+		immutable pegId = readFoldedBytesId(*store, pegDeclaration);
+		immutable lowerFn = doir.core.types.through(*store, arguments[2]);
+		if (!doir.core.evaluation.hasBody(*store, lowerFn) || nameId == doir.core.strings.unnamed || pegId == doir.core.strings.unnamed) return true;
+		foreach (ref existing; fp.dynarray.slice(tower.frontends))
+			if (existing.name == nameId) return true;
+		return fp.dynarray.pushBack(tower.frontends, FrontendBinding([entity, lowerFn, pegDeclaration], nameId, pegId, levelIndex, true, source == BindingSource.imported));
+	}
+	if (path == "levels.bind_frontend_extension" && arguments.length == 2) {
+		immutable extId = readFoldedBytesId(*store, doir.core.types.through(*store, arguments[0]));
+		immutable langId = readFoldedBytesId(*store, doir.core.types.through(*store, arguments[1]));
+		if (extId == doir.core.strings.unnamed || langId == doir.core.strings.unnamed) return true;
+		foreach (ref existing; fp.dynarray.slice(tower.frontendExtensions))
+			if (existing.extension == extId) return true;
+		return fp.dynarray.pushBack(tower.frontendExtensions, ExtensionBinding([entity], extId, langId, levelIndex));
+	}
+	if (path == "levels.bind_frontend_formatter" && arguments.length == 2) {
+		immutable langId = readFoldedBytesId(*store, doir.core.types.through(*store, arguments[0]));
+		immutable formatterFn = doir.core.types.through(*store, arguments[1]);
+		if (langId == doir.core.strings.unnamed || !doir.core.evaluation.hasBody(*store, formatterFn)) return true;
+		foreach (ref existing; fp.dynarray.slice(tower.frontendFormatters))
+			if (existing.language == langId) return true;
+		return fp.dynarray.pushBack(tower.frontendFormatters, FormatterBinding([entity, formatterFn], langId, levelIndex));
+	}
+	return true;
+}
+
 private bool recordCachedBoundPass(ref Tower tower, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, size_t levelIndex, BindingSource source) {
 	auto store = evaluation.store;
 	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*store, entity);
@@ -648,18 +752,16 @@ private bool recordCachedBoundPass(ref Tower tower, ref doir.core.evaluation.Eva
 	immutable callee = doir.core.types.through(*store, call.callee);
 	char[128] pathBuf;
 	const path = doir.core.profile.builtinPath(evaluation, callee, pathBuf);
-	if (path != "levels.bind_pass" && path != "levels.bind_query") return true;
 	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, entity);
-	if (inputs is null || fp.dynarray.size(inputs.related) != 2) return true;
-	immutable targetFn = doir.core.types.through(*store, inputs.related[0]);
-	immutable nameDecl = doir.core.types.through(*store, inputs.related[1]);
+	if (inputs is null) return true;
+	const arguments = fp.dynarray.slice(inputs.related);
+	if (path == "levels.bind_frontend" || path == "levels.bind_peg_frontend" || path == "levels.bind_frontend_extension" || path == "levels.bind_frontend_formatter")
+		return recordCachedFrontend(tower, evaluation, entity, path, arguments, levelIndex, source);
+	if ((path != "levels.bind_pass" && path != "levels.bind_query") || arguments.length != 2) return true;
+	immutable targetFn = doir.core.types.through(*store, arguments[0]);
+	immutable nameDeclaration = doir.core.types.through(*store, arguments[1]);
 	if (!doir.core.evaluation.hasBody(*store, targetFn)) return true;
-	doir.core.strings.StringId nameId = doir.core.strings.unnamed;
-	if (const folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, nameDecl)) {
-		if (folded.kind == doir.core.components.semantics.ComptimeKind.bytes) nameId = doir.core.strings.StringId(cast(uint) folded.bits);
-	} else if (const literal = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*store, nameDecl)) {
-		if (literal.kind == doir.core.components.ast.ConstantVal.Kind.bytes) nameId = literal.bytesValue;
-	}
+	immutable nameId = readFoldedBytesId(*store, nameDeclaration);
 	immutable kind = path == "levels.bind_query" ? BindingKind.query : BindingKind.pass;
 	return registerDynamicBinding(tower, entity, targetFn, nameId, levelIndex, kind, source);
 }
@@ -670,9 +772,24 @@ private bool recordCachedBoundPass(ref Tower tower, ref doir.core.evaluation.Eva
 private enum Pass : ubyte { levels, calls }
 
 // The tower calls the scan reads, by the callee spelled out.
-private enum Call : ubyte { none, make, thisFile, lowerTo, check, bindPass, bindQuery, setHost, bundle, jitBackend }
+private enum Call : ubyte { none, make, thisFile, lowerTo, check, bindPass, bindQuery, bindFrontend, bindPegFrontend, bindFrontendExtension, bindFrontendFormatter, setHost, bundle, jitBackend }
 
-private static immutable string[Call.max + 1] callNames = ["", "compiler.levels.make", "compiler.levels.this_file", "compiler.levels.lower_to", "compiler.levels.check", "compiler.levels.bind_pass", "compiler.levels.bind_query", "compiler.levels.set_host", "compiler.levels.bundle", "compiler.jit_backend"];
+private static immutable string[Call.max + 1] callNames = [
+	"",
+	"compiler.levels.make",
+	"compiler.levels.this_file",
+	"compiler.levels.lower_to",
+	"compiler.levels.check",
+	"compiler.levels.bind_pass",
+	"compiler.levels.bind_query",
+	"compiler.levels.bind_frontend",
+	"compiler.levels.bind_peg_frontend",
+	"compiler.levels.bind_frontend_extension",
+	"compiler.levels.bind_frontend_formatter",
+	"compiler.levels.set_host",
+	"compiler.levels.bundle",
+	"compiler.jit_backend",
+];
 
 // A name an entity writes.
 private struct Use {
@@ -773,6 +890,8 @@ private string belowScopeMessage(ref Scan scan, Call call) {
 		case Call.check: return "L-Sema: a level's checks are found without running anything, so this check cannot be written below level scope";
 		case Call.bindPass: return "L-Bind: a bound pass is found without running anything, so this bind_pass cannot be written below level scope";
 		case Call.bindQuery: return "Q-Library: a bound query is found without running anything, so this bind_query cannot be written below level scope";
+		case Call.bindFrontend, Call.bindPegFrontend, Call.bindFrontendExtension, Call.bindFrontendFormatter:
+			return "I-Language: a frontend registration is read before lowering foreign blocks, so it cannot be written below level scope";
 	}
 }
 
@@ -807,6 +926,10 @@ private bool read(ref Scan scan, ecrs.registry.EntityId entity, Call call) {
 		case Call.check: return scan.readCheck(entity, arguments);
 		case Call.bindPass: return scan.readBindPass(entity, arguments, BindingKind.pass);
 		case Call.bindQuery: return scan.readBindPass(entity, arguments, BindingKind.query);
+		case Call.bindFrontend: return scan.readBindFrontend(entity, arguments);
+		case Call.bindPegFrontend: return scan.readBindPegFrontend(entity, arguments);
+		case Call.bindFrontendExtension: return scan.readBindFrontendExtension(entity, arguments);
+		case Call.bindFrontendFormatter: return scan.readBindFrontendFormatter(entity, arguments);
 		case Call.setHost:
 			if (arguments.length != 1) return scan.fail(entity, "T-Value: set_host takes the one level that runs the program's root", "pass the target that is the host, as in `compiler.levels.set_host(mizu)`");
 			immutable led = scan.levelNamed(entity, arguments[0]);
@@ -895,6 +1018,76 @@ private bool readBindPass(ref Scan scan, ecrs.registry.EntityId entity, const(do
 		&& fp.dynarray.pushBack(*targetList, Named([entity, function_.declaration], name, scan.levelContaining(function_.declaration), false));
 }
 
+private bool readBindFrontend(ref Scan scan, ecrs.registry.EntityId entity, const(doir.core.strings.StringId)[] arguments) {
+	if (arguments.length != 2)
+		return scan.fail(entity, "I-Language: bind_frontend takes the lowering function and language name", "write `compiler.levels.bind_frontend(lower_fn, name)`");
+	immutable lowerFn = scan.resolve(entity, arguments[0]);
+	if (lowerFn.declaration == ecrs.registry.invalidEntity || !doir.core.evaluation.hasBody(*scan.store, lowerFn.declaration) || scan.isNamespace(lowerFn.declaration))
+		return scan.fail(entity, "I-Language: bind_frontend requires a function declared with a body", "pass a comptime function taking `(source, len, target_block, insert_before)`");
+	immutable name = scan.stringNamed(entity, arguments[1]);
+	if (name == doir.core.strings.unnamed || doir.core.strings.text(*scan.strings, name).length == 0)
+		return scan.fail(entity, "I-Language: frontend name must fold to a non-empty string literal", "name a declaration whose value is a string literal, as in `lang : compiler.byte_pointer = \"mini\"`");
+	foreach (ref other; fp.dynarray.slice(scan.tower.frontends))
+		if (other.name == name) {
+			immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([other.site], "the frontend is first registered here")];
+			return scan.fail(entity, "I-Language: this language name is already bound to another frontend", "choose a unique language name for each frontend", related[]);
+		}
+	immutable ecrs.registry.EntityId[2] written = [lowerFn.declaration, scan.resolve(entity, arguments[1]).declaration];
+	return scan.record(entity, Call.bindFrontend, written[])
+		&& fp.dynarray.pushBack(scan.tower.frontends, FrontendBinding([entity, lowerFn.declaration, ecrs.registry.invalidEntity], name, doir.core.strings.unnamed, scan.levelContaining(lowerFn.declaration), false, false));
+}
+
+private bool readBindPegFrontend(ref Scan scan, ecrs.registry.EntityId entity, const(doir.core.strings.StringId)[] arguments) {
+	if (arguments.length != 3)
+		return scan.fail(entity, "I-Language: bind_peg_frontend takes language name, PEG grammar source, and lowering function", "write `compiler.levels.bind_peg_frontend(name, grammar, lower_fn)`");
+	immutable name = scan.stringNamed(entity, arguments[0]);
+	if (name == doir.core.strings.unnamed || doir.core.strings.text(*scan.strings, name).length == 0)
+		return scan.fail(entity, "I-Language: frontend name must fold to a non-empty string literal", "pass a string-literal declaration for the language name");
+	immutable pegDecl = scan.resolve(entity, arguments[1]);
+	immutable pegText = scan.stringNamed(entity, arguments[1]);
+	if (pegText == doir.core.strings.unnamed || doir.core.strings.text(*scan.strings, pegText).length == 0)
+		return scan.fail(entity, "I-Language: PEG grammar source must fold to a non-empty string literal", "bind the PEG grammar to a raw string literal constant");
+	immutable lowerFn = scan.resolve(entity, arguments[2]);
+	if (lowerFn.declaration == ecrs.registry.invalidEntity || !doir.core.evaluation.hasBody(*scan.store, lowerFn.declaration) || scan.isNamespace(lowerFn.declaration))
+		return scan.fail(entity, "I-Language: bind_peg_frontend requires a CST lowering function with a body", "pass a function taking `(cst_root, target_block, insert_before)`");
+	foreach (ref other; fp.dynarray.slice(scan.tower.frontends))
+		if (other.name == name) {
+			immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([other.site], "the frontend is first registered here")];
+			return scan.fail(entity, "I-Language: this language name is already bound to another frontend", "choose a unique language name for each frontend", related[]);
+		}
+	immutable ecrs.registry.EntityId[3] written = [scan.resolve(entity, arguments[0]).declaration, pegDecl.declaration, lowerFn.declaration];
+	return scan.record(entity, Call.bindPegFrontend, written[])
+		&& fp.dynarray.pushBack(scan.tower.frontends, FrontendBinding([entity, lowerFn.declaration, pegDecl.declaration], name, pegText, scan.levelContaining(lowerFn.declaration), true, false));
+}
+
+private bool readBindFrontendExtension(ref Scan scan, ecrs.registry.EntityId entity, const(doir.core.strings.StringId)[] arguments) {
+	if (arguments.length != 2)
+		return scan.fail(entity, "I-Language: bind_frontend_extension takes a file extension and a frontend name", "write `compiler.levels.bind_frontend_extension(ext, name)`");
+	immutable ext = scan.stringNamed(entity, arguments[0]);
+	immutable lang = scan.stringNamed(entity, arguments[1]);
+	if (ext == doir.core.strings.unnamed || doir.core.strings.text(*scan.strings, ext).length == 0)
+		return scan.fail(entity, "I-Language: file extension must fold to a non-empty string literal", "bind an extension string such as `\".doirp\"`");
+	if (lang == doir.core.strings.unnamed || doir.core.strings.text(*scan.strings, lang).length == 0)
+		return scan.fail(entity, "I-Language: frontend name must fold to a non-empty string literal", "pass the registered frontend name");
+	immutable ecrs.registry.EntityId[2] written = [scan.resolve(entity, arguments[0]).declaration, scan.resolve(entity, arguments[1]).declaration];
+	return scan.record(entity, Call.bindFrontendExtension, written[])
+		&& fp.dynarray.pushBack(scan.tower.frontendExtensions, ExtensionBinding([entity], ext, lang, scan.levelContaining(entity)));
+}
+
+private bool readBindFrontendFormatter(ref Scan scan, ecrs.registry.EntityId entity, const(doir.core.strings.StringId)[] arguments) {
+	if (arguments.length != 2)
+		return scan.fail(entity, "I-Language: bind_frontend_formatter takes a frontend name and formatter function", "write `compiler.levels.bind_frontend_formatter(name, format_fn)`");
+	immutable lang = scan.stringNamed(entity, arguments[0]);
+	if (lang == doir.core.strings.unnamed || doir.core.strings.text(*scan.strings, lang).length == 0)
+		return scan.fail(entity, "I-Language: frontend name must fold to a non-empty string literal", "pass the registered frontend name");
+	immutable formatFn = scan.resolve(entity, arguments[1]);
+	if (formatFn.declaration == ecrs.registry.invalidEntity || !doir.core.evaluation.hasBody(*scan.store, formatFn.declaration) || scan.isNamespace(formatFn.declaration))
+		return scan.fail(entity, "I-Language: bind_frontend_formatter requires a formatter function with a body", "pass a comptime function taking `(cst_root)`");
+	immutable ecrs.registry.EntityId[2] written = [scan.resolve(entity, arguments[0]).declaration, formatFn.declaration];
+	return scan.record(entity, Call.bindFrontendFormatter, written[])
+		&& fp.dynarray.pushBack(scan.tower.frontendFormatters, FormatterBinding([entity, formatFn.declaration], lang, scan.levelContaining(formatFn.declaration)));
+}
+
 private bool readBundle(ref Scan scan, ecrs.registry.EntityId entity, const(doir.core.strings.StringId)[] arguments) {
 	if (scan.tower.bundled) {
 		immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([scan.tower.bundleSite], "first bundle declared here")];
@@ -976,7 +1169,7 @@ private bool importMakesNoLevel(ref Scan scan, ecrs.registry.EntityId site, cons
 	scope(exit) fp.string.free(read.get);
 	const text = fp.string.slice(read.get);
 	foreach (i, name; callNames) {
-		if (i == 0 || i == Call.bindPass || i == Call.bindQuery || !hasTowerCallOutsideComments(text, name)) continue;
+		if (i == 0 || i == Call.bindPass || i == Call.bindQuery || i == Call.bindFrontend || i == Call.bindPegFrontend || i == Call.bindFrontendExtension || i == Call.bindFrontendFormatter || !hasTowerCallOutsideComments(text, name)) continue;
 		return scan.fail(site, "L-Scan: an imported file arrives finished, so the tower call in it cannot shape this build's tower", "paste the file with compiler.paste_file instead, or move the call into a file the build names");
 	}
 	return true;
@@ -1277,6 +1470,10 @@ private void namesOf(ref Scan scan, ecrs.registry.EntityId entity, ref doir.core
 private bool usesIn(ref Scan scan, size_t index, ecrs.registry.EntityId block, ref fp.dynarray.DynamicArray!Use uses) {
 	foreach (entity; scan.childrenOf(block)) {
 		if (levelOfRoot(*scan.tower, entity) != fp.pointer.notFound) continue;
+		if (ecrs.context.hasComponent!(doir.core.components.ast.LanguageBlock)(*scan.store, entity)) {
+			immutable stdName = doir.core.strings.find(*scan.strings, "std");
+			if (stdName != doir.core.strings.unnamed && !fp.dynarray.pushBack(uses, Use([entity], stdName))) return false;
+		}
 		doir.core.strings.StringId[8] buffer;
 		size_t count;
 		const(doir.core.strings.StringId)[] arguments;

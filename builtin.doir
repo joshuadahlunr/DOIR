@@ -61,3 +61,15 @@ export targets : namespace = {
 	export host : alias = x86_linux
 	_ : compiler.level = compiler.levels.set_host(x86_linux)
 }
+
+doirp_frontend : namespace = {
+	frontend_path : compiler.byte_pointer = "frontends/doirp.doir"
+	_ : compiler.pointer_sized = compiler.paste_file(frontend_path)
+}
+
+export frontends : namespace = {
+	doirp_name : compiler.byte_pointer = "doirp"
+	doirp_ext : compiler.byte_pointer = ".doirp"
+	_ : _ = compiler.levels.bind_peg_frontend(doirp_name, doirp_frontend.grammar, doirp_frontend.lower)
+	_ : compiler.byte_pointer = compiler.levels.bind_frontend_extension(doirp_ext, doirp_name)
+}

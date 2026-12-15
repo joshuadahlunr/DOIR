@@ -170,6 +170,7 @@ private bool storeErrors(ref ecrs.context.Context store, ref const doir.core.syn
 ///   positions = The lexical position table.
 ///   source = The DOIR source text.
 ///   placement = Optional lexical placement within an enclosing block.
+///   languageMode = Whether embedded `language` blocks are rejected or recorded.
 ///
 /// Returns: The computed value, or an empty `Nullable` if unavailable.
 /// Examples:
@@ -187,11 +188,11 @@ private bool storeErrors(ref ecrs.context.Context store, ref const doir.core.syn
 /// assert(parsed.errors == 1);
 /// assert(ecrs.context.getComponent!(doir.core.components.source.SourceSpan)(store, parsed.root).length == 15);
 /// ---
-std.typecons.Nullable!Parsed parse(ref ecrs.context.Context store, ref doir.core.strings.Strings strings, ref doir.core.positions.Positions positions, const(char)[] source, Placement placement = Placement.init) {
+std.typecons.Nullable!Parsed parse(ref ecrs.context.Context store, ref doir.core.strings.Strings strings, ref doir.core.positions.Positions positions, const(char)[] source, Placement placement = Placement.init, doir.core.syntax.parser.LanguageMode languageMode = doir.core.syntax.parser.LanguageMode.reject) {
 	if (source.length > maxLength) return typeof(return).init;
 	doir.core.syntax.parser.Syntax syntax;
 	scope(exit) doir.core.syntax.parser.free(syntax);
-	if (!doir.core.syntax.parser.skim(source, syntax)) return typeof(return).init;
+	if (!doir.core.syntax.parser.skim(source, syntax, 0, languageMode)) return typeof(return).init;
 
 	immutable before = ecrs.context.entityCount(store);
 	ecrs.context.beginTransaction(store);

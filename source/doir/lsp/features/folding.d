@@ -11,9 +11,11 @@ static import doir.lsp.store;
 static import doir.source;
 static import ecrs.context;
 static import ecrs.registry;
+static import fp.dynarray;
 static import fp.rope;
 static import fp.string;
 static import fp.tree;
+static import parse.editor;
 
 @nogc nothrow:
 
@@ -25,7 +27,8 @@ private void foldings(ref doir.lsp.session.Session session, bc.json.Value ranges
 	auto walk = fp.tree.walk(doir.source.BlockTree(session.engine.store), root);
 	foreach (step; walk) {
 		if (step.event != fp.tree.Event.enter || step.depth == 0) continue;
-		immutable span = ecrs.context.getComponent!(doir.core.components.source.SourceSpan)(*session.engine.store, step.index);
+		const spanPtr = ecrs.context.findComponent!(doir.core.components.source.SourceSpan)(*session.engine.store, step.index);
+		immutable span = spanPtr is null ? doir.core.components.source.SourceSpan(0, 0) : *spanPtr;
 		immutable start = starts[step.depth] = starts[step.depth - 1] + span.offset;
 		if (!ecrs.context.hasComponent!(doir.core.components.ast.Block)(*session.engine.store, step.index)) continue;
 		immutable first = doir.lsp.positions.positionOf(text, session.encoding, start).line;
@@ -106,6 +109,22 @@ package(doir) void foldingRange(ref doir.lsp.session.Session session, bc.json.Va
 	const text = doir.source.textOf(*session.engine, opened.file);
 	bc.json.Document doc;
 	auto ranges = bc.json.setArray(doir.lsp.session.response(doc, id), "result");
+	if (opened.foreign) {
+		const grammar = doir.lsp.session.grammarOf(session, *opened);
+		if (opened.hasCst && grammar !is null) {
+			auto folds = parse.editor.collectFoldingRanges(*grammar, opened.cstStore, opened.cstRoot);
+			scope(exit) fp.dynarray.free(folds);
+			foreach (ref fold; fp.dynarray.slice(folds)) {
+				if (fold.endLine <= fold.startLine) continue;
+				auto range = bc.json.appendObject(ranges);
+				bc.json.set(range, "startLine", fold.startLine - 1);
+				bc.json.set(range, "endLine", fold.endLine - 1);
+				if (fold.kind == parse.editor.FoldingKind.comment) bc.json.set(range, "kind", "comment");
+			}
+		}
+		doir.lsp.session.send(session, doc);
+		return;
+	}
 	foldings(session, ranges, text, doir.source.rootOf(*session.engine, opened.file));
 	if (!commentFoldings(ranges, text)) {
 		bc.json.free(doc);

@@ -21,6 +21,7 @@ static import doir.core.capi;
 static import doir.core.components.ast;
 static import doir.core.diagnostics;
 static import doir.core.evaluation;
+static import doir.core.ir_builder;
 static import doir.core.jit;
 static import doir.core.jit_native;
 static import doir.core.lowering;
@@ -28,7 +29,9 @@ static import doir.core.modules;
 static import doir.core.paste;
 static import doir.core.std.os;
 static import doir.core.strings;
+static import doir.frontend;
 static import doir.module_cache;
+static import doir.parser;
 static import doir.query;
 static import doir.semantics;
 static import doir.source;
@@ -193,11 +196,285 @@ export extern(C) ulong doir_full_revision(const(doir.core.capi.DoirContext)* con
 }
 
 
+/// Native host frontend callback signature matching `doir_frontend_fn_t` (`I-Language`).
+alias DoirFrontendFn = extern(C) int function(void* userdata, doir.core.capi.DoirContext* context, const(char)* source, size_t source_len, const(char)* file_path, uint base_byte_offset, uint base_line, uint base_column, ecrs.registry.EntityId target_block, ecrs.registry.EntityId insert_before) @nogc nothrow;
+
+/// Registers native host frontend `callback` under `language_name` on Full JIT `context` (`I-Language`).
+///
+/// Params:
+///   context = Full JIT context.
+///   language_name = NUL-terminated language name (e.g. `"mini_c"`).
+///   callback = Native frontend callback emitting declarations into `target_block`.
+///   userdata = Opaque user pointer forwarded to `callback`.
+///
+/// Returns: `DoirStatus` result code.
+///
+/// Examples:
+/// ---
+/// static import doir.core.capi;
+/// assert(doir_register_frontend(null, "mini", null, null) == doir.core.capi.DoirStatus.DOIR_ERR_INVALID_ARG);
+/// ---
+export extern(C) int doir_register_frontend(doir.core.capi.DoirContext* context, const(char)* language_name, DoirFrontendFn callback, void* userdata) @trusted {
+	if (context is null || context.ops !is &fullContextOps || language_name is null || language_name[0] == '\0' || callback is null)
+		return doir.core.capi.DoirStatus.DOIR_ERR_INVALID_ARG;
+	auto full = cast(FullContext*) context;
+	const langSlice = fp.string.slice(language_name);
+	if (!upsertNativeFrontend(*full, langSlice, callback, userdata))
+		return doir.core.capi.DoirStatus.DOIR_ERR_OOM;
+	if (!doir.frontend.registerNativeFrontend(full.baseBuild.frontends, langSlice, &nativeFrontendTrampoline, findNativeFrontendBinding(*full, langSlice)))
+		return doir.core.capi.DoirStatus.DOIR_ERR_OOM;
+	return doir.core.capi.DoirStatus.DOIR_OK;
+}
+
+/// Maps file `extension` (such as `".minic"`) to registered frontend `language_name` on Full JIT `context` (`I-Language`).
+///
+/// Params:
+///   context = Full JIT context.
+///   extension = NUL-terminated file extension (e.g. `".minic"`).
+///   language_name = NUL-terminated registered frontend name.
+///
+/// Returns: `DoirStatus` result code.
+///
+/// Examples:
+/// ---
+/// static import doir.core.capi;
+/// assert(doir_register_frontend_extension(null, ".minic", "mini_c") == doir.core.capi.DoirStatus.DOIR_ERR_INVALID_ARG);
+/// ---
+export extern(C) int doir_register_frontend_extension(doir.core.capi.DoirContext* context, const(char)* extension, const(char)* language_name) @trusted {
+	if (context is null || context.ops !is &fullContextOps || extension is null || extension[0] == '\0' || language_name is null || language_name[0] == '\0')
+		return doir.core.capi.DoirStatus.DOIR_ERR_INVALID_ARG;
+	auto full = cast(FullContext*) context;
+	const extSlice = fp.string.slice(extension);
+	const langSlice = fp.string.slice(language_name);
+	if (!upsertNativeExtension(*full, extSlice, langSlice))
+		return doir.core.capi.DoirStatus.DOIR_ERR_OOM;
+	if (!doir.frontend.registerExtension(full.baseBuild.frontends, extSlice, langSlice, ecrs.registry.invalidEntity))
+		return doir.core.capi.DoirStatus.DOIR_ERR_OOM;
+	return doir.core.capi.DoirStatus.DOIR_OK;
+}
+
+/// Creates a pre-resolution `LookupCall` declaration inside `block` before `insert_before` (`IR-Build`).
+///
+/// Params:
+///   context = Active context.
+///   block = Target enclosing block entity.
+///   insert_before = Existing sibling entity or `DOIR_INVALID_ENTITY` to append.
+///   name = Optional NUL-terminated declaration name.
+///   type_path = NUL-terminated declared type path (e.g. `"_"` or `"std.numbers.u64"`).
+///   callee_path = NUL-terminated dotted callee path.
+///
+/// Returns: Created entity id, or `DOIR_INVALID_ENTITY` on failure.
+///
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// assert(doir_builder_create_lookup_call(null, 0, 0, "x", "_", "f") == ecrs.registry.invalidEntity);
+/// ---
+export extern(C) ecrs.registry.EntityId doir_builder_create_lookup_call(doir.core.capi.DoirContext* context, ecrs.registry.EntityId block, ecrs.registry.EntityId insert_before, const(char)* name, const(char)* type_path, const(char)* callee_path) @trusted {
+	auto evaluation = evaluationForBuilder(context);
+	if (evaluation is null || type_path is null || callee_path is null) return ecrs.registry.invalidEntity;
+	return doir.core.ir_builder.createLookupCall(*evaluation, block, block, insert_before, cSliceOrEmpty(name), fp.string.slice(type_path), fp.string.slice(callee_path));
+}
+
+/// Appends unresolved dotted argument path `argument_path` onto `call` (`IR-Build`).
+///
+/// Params:
+///   context = Active context.
+///   call = Target call entity created by `doir_builder_create_lookup_call`.
+///   argument_path = NUL-terminated dotted argument name.
+///
+/// Returns: `call` on success, or `DOIR_INVALID_ENTITY` on failure.
+///
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// assert(doir_builder_append_lookup_argument(null, 0, "x") == ecrs.registry.invalidEntity);
+/// ---
+export extern(C) ecrs.registry.EntityId doir_builder_append_lookup_argument(doir.core.capi.DoirContext* context, ecrs.registry.EntityId call, const(char)* argument_path) @trusted {
+	auto evaluation = evaluationForBuilder(context);
+	if (evaluation is null || argument_path is null) return ecrs.registry.invalidEntity;
+	return doir.core.ir_builder.appendLookupArgument(*evaluation, call, call, fp.string.slice(argument_path));
+}
+
+/// Creates a pre-resolution `LookupValue` reference or alias declaration inside `block` (`IR-Build`).
+///
+/// Params:
+///   context = Active context.
+///   block = Target enclosing block entity.
+///   insert_before = Existing sibling entity or `DOIR_INVALID_ENTITY` to append.
+///   name = Optional NUL-terminated declaration name.
+///   type_path = NUL-terminated declared type path.
+///   value_path = NUL-terminated dotted value path.
+///
+/// Returns: Created entity id, or `DOIR_INVALID_ENTITY` on failure.
+///
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// assert(doir_builder_create_lookup_reference(null, 0, 0, "x", "_", "y") == ecrs.registry.invalidEntity);
+/// ---
+export extern(C) ecrs.registry.EntityId doir_builder_create_lookup_reference(doir.core.capi.DoirContext* context, ecrs.registry.EntityId block, ecrs.registry.EntityId insert_before, const(char)* name, const(char)* type_path, const(char)* value_path) @trusted {
+	auto evaluation = evaluationForBuilder(context);
+	if (evaluation is null || type_path is null || value_path is null) return ecrs.registry.invalidEntity;
+	return doir.core.ir_builder.createLookupReference(*evaluation, block, block, insert_before, cSliceOrEmpty(name), fp.string.slice(type_path), fp.string.slice(value_path));
+}
+
+/// Creates a pre-resolution typed literal declaration inside `block` (`IR-Build`).
+///
+/// Params:
+///   context = Active context.
+///   block = Target enclosing block entity.
+///   insert_before = Existing sibling entity or `DOIR_INVALID_ENTITY` to append.
+///   name = Optional NUL-terminated declaration name.
+///   type_path = NUL-terminated declared type path.
+///   literal_text = NUL-terminated DOIR literal spelling (integer, float, string, or char).
+///
+/// Returns: Created entity id, or `DOIR_INVALID_ENTITY` on failure.
+///
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// assert(doir_builder_create_lookup_literal(null, 0, 0, "x", "std.u8", "1") == ecrs.registry.invalidEntity);
+/// ---
+export extern(C) ecrs.registry.EntityId doir_builder_create_lookup_literal(doir.core.capi.DoirContext* context, ecrs.registry.EntityId block, ecrs.registry.EntityId insert_before, const(char)* name, const(char)* type_path, const(char)* literal_text) @trusted {
+	auto evaluation = evaluationForBuilder(context);
+	if (evaluation is null || type_path is null || literal_text is null) return ecrs.registry.invalidEntity;
+	return doir.core.ir_builder.createLookupLiteral(*evaluation, block, block, insert_before, cSliceOrEmpty(name), fp.string.slice(type_path), fp.string.slice(literal_text));
+}
+
+/// Creates a pre-resolution block, namespace, or aggregate declaration inside `block` (`IR-Build`).
+///
+/// Params:
+///   context = Active context.
+///   block = Target enclosing block entity.
+///   insert_before = Existing sibling entity or `DOIR_INVALID_ENTITY` to append.
+///   name = Optional NUL-terminated declaration name.
+///   type_path = NUL-terminated declared type path (`"block"`, `"namespace"`, `"type"`, or a function type name).
+///
+/// Returns: Created block entity id, or `DOIR_INVALID_ENTITY` on failure.
+///
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// assert(doir_builder_create_lookup_block(null, 0, 0, "b", "block") == ecrs.registry.invalidEntity);
+/// ---
+export extern(C) ecrs.registry.EntityId doir_builder_create_lookup_block(doir.core.capi.DoirContext* context, ecrs.registry.EntityId block, ecrs.registry.EntityId insert_before, const(char)* name, const(char)* type_path) @trusted {
+	auto evaluation = evaluationForBuilder(context);
+	if (evaluation is null || type_path is null) return ecrs.registry.invalidEntity;
+	return doir.core.ir_builder.createLookupBlock(*evaluation, block, block, insert_before, cSliceOrEmpty(name), fp.string.slice(type_path));
+}
+
+/// Creates a pre-resolution valueless declaration (`name : type_path`) inside `block` (`IR-Build`).
+///
+/// Params:
+///   context = Active context.
+///   block = Target enclosing block entity.
+///   insert_before = Existing sibling entity or `DOIR_INVALID_ENTITY` to append.
+///   name = Optional NUL-terminated declaration name.
+///   type_path = NUL-terminated declared type path.
+///
+/// Returns: Created entity id, or `DOIR_INVALID_ENTITY` on failure.
+///
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// assert(doir_builder_create_lookup_valueless(null, 0, 0, "x", "std.u8") == ecrs.registry.invalidEntity);
+/// ---
+export extern(C) ecrs.registry.EntityId doir_builder_create_lookup_valueless(doir.core.capi.DoirContext* context, ecrs.registry.EntityId block, ecrs.registry.EntityId insert_before, const(char)* name, const(char)* type_path) @trusted {
+	auto evaluation = evaluationForBuilder(context);
+	if (evaluation is null || type_path is null) return ecrs.registry.invalidEntity;
+	return doir.core.ir_builder.createLookupValueless(*evaluation, block, block, insert_before, cSliceOrEmpty(name), fp.string.slice(type_path));
+}
+
+/// Creates a pre-resolution `FunctionType` declaration inside `parent` (`IR-Build`).
+///
+/// Params:
+///   context = Active context.
+///   parent = Enclosing parent block entity.
+///   insert_before = Existing sibling entity or `DOIR_INVALID_ENTITY` to append.
+///   name = Optional NUL-terminated type declaration name.
+///   return_type_path = Optional NUL-terminated return type path (empty for void).
+///
+/// Returns: Created function-type entity id, or `DOIR_INVALID_ENTITY` on failure.
+///
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// assert(doir_builder_create_lookup_function_type(null, 0, 0, "ft", "std.u8") == ecrs.registry.invalidEntity);
+/// ---
+export extern(C) ecrs.registry.EntityId doir_builder_create_lookup_function_type(doir.core.capi.DoirContext* context, ecrs.registry.EntityId parent, ecrs.registry.EntityId insert_before, const(char)* name, const(char)* return_type_path) @trusted {
+	auto evaluation = evaluationForBuilder(context);
+	if (evaluation is null) return ecrs.registry.invalidEntity;
+	return doir.core.ir_builder.createLookupFunctionType(*evaluation, parent, parent, insert_before, cSliceOrEmpty(name), cSliceOrEmpty(return_type_path));
+}
+
+/// Appends a pre-resolution parameter to `function_type` (`IR-Build`).
+///
+/// Params:
+///   context = Active context.
+///   function_type = Function-type entity created by `doir_builder_create_lookup_function_type`.
+///   name = Optional NUL-terminated parameter name.
+///   type_path = NUL-terminated parameter type path.
+///   default_text = Optional NUL-terminated default-value spelling.
+///
+/// Returns: Created parameter entity id, or `DOIR_INVALID_ENTITY` on failure.
+///
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// assert(doir_builder_create_lookup_parameter(null, 0, "x", "std.u8", null) == ecrs.registry.invalidEntity);
+/// ---
+export extern(C) ecrs.registry.EntityId doir_builder_create_lookup_parameter(doir.core.capi.DoirContext* context, ecrs.registry.EntityId function_type, const(char)* name, const(char)* type_path, const(char)* default_text) @trusted {
+	auto evaluation = evaluationForBuilder(context);
+	if (evaluation is null || type_path is null) return ecrs.registry.invalidEntity;
+	return doir.core.ir_builder.createLookupParameter(*evaluation, function_type, function_type, cSliceOrEmpty(name), fp.string.slice(type_path), cSliceOrEmpty(default_text));
+}
+
+/// Attaches resolved or in-place `type_entity` directly as `target`'s declared `TypeOf` (`IR-Build`).
+///
+/// Params:
+///   context = Active context.
+///   target = Declaration entity to update.
+///   type_entity = Function-type or type entity id.
+///
+/// Returns: `target` on success, or `DOIR_INVALID_ENTITY` on failure.
+///
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// assert(doir_builder_set_type_entity(null, 0, 0) == ecrs.registry.invalidEntity);
+/// ---
+export extern(C) ecrs.registry.EntityId doir_builder_set_type_entity(doir.core.capi.DoirContext* context, ecrs.registry.EntityId target, ecrs.registry.EntityId type_entity) @trusted {
+	auto evaluation = evaluationForBuilder(context);
+	if (evaluation is null) return ecrs.registry.invalidEntity;
+	return doir.core.ir_builder.setTypeEntity(*evaluation, target, target, type_entity);
+}
+
+private doir.core.evaluation.Evaluation* evaluationForBuilder(doir.core.capi.DoirContext* context) @trusted {
+	if (context is null || context.ops is null || context.ops.builderEvaluation is null) return null;
+	return context.ops.builderEvaluation(context);
+}
+
+private const(char)[] cSliceOrEmpty(const(char)* text) @trusted {
+	return text is null ? null : fp.string.slice(text);
+}
+
 // --- concrete FullContext state and ContextOps vtable ------------------------
 
 private struct NativeFnBinding {
 	fp.string.String name;
 	void* nativeEntry = null;
+}
+
+private struct NativeFrontendBinding {
+	fp.string.String name;
+	DoirFrontendFn callback = null;
+	void* userdata = null;
+}
+
+private struct NativeExtensionBinding {
+	fp.string.String extension;
+	fp.string.String language;
 }
 
 private struct FullContext {
@@ -239,6 +516,8 @@ private struct FullContext {
 
 	fp.dynarray.DynamicArray!(doir.core.capi.HostFnBinding*) hostBindings;
 	fp.dynarray.DynamicArray!NativeFnBinding nativeBindings;
+	fp.dynarray.DynamicArray!(NativeFrontendBinding*) frontendBindings;
+	fp.dynarray.DynamicArray!NativeExtensionBinding frontendExtensions;
 	fp.dynarray.DynamicArray!(doir.core.capi.CachedDiagnostic) diagnostics;
 	fp.string.String lastTrapOwned;
 }
@@ -335,10 +614,82 @@ private int initFullBase(ref FullContext context, ref const DoirFullOptions opts
 	return initJitOnBuild(context, context.baseBuild, context.baseJit, context.baseNativeContext, context.baseBackendTarget, context.baseNativeActive);
 }
 
+private int nativeFrontendTrampoline(void* userData, void* hostContext, const(char)* source, size_t sourceLen, const(char)* filePath, uint baseByteOffset, uint baseLine, uint baseColumn, ecrs.registry.EntityId targetBlock, ecrs.registry.EntityId insertBefore) @trusted {
+	auto binding = cast(NativeFrontendBinding*) userData;
+	if (binding is null || binding.callback is null) return doir.core.capi.DoirStatus.DOIR_ERR_INVALID_ARG;
+	return binding.callback(binding.userdata, cast(doir.core.capi.DoirContext*) hostContext, source, sourceLen, filePath, baseByteOffset, baseLine, baseColumn, targetBlock, insertBefore);
+}
+
+private NativeFrontendBinding* findNativeFrontendBinding(ref FullContext context, const(char)[] language) {
+	foreach (binding; fp.dynarray.slice(context.frontendBindings))
+		if (binding !is null && fp.string.slice(binding.name) == language) return binding;
+	return null;
+}
+
+private bool upsertNativeFrontend(ref FullContext context, const(char)[] language, DoirFrontendFn callback, void* userdata) @trusted {
+	if (auto existing = findNativeFrontendBinding(context, language)) {
+		existing.callback = callback;
+		existing.userdata = userdata;
+		return true;
+	}
+	auto created = cast(NativeFrontendBinding*) fp.pointer.allocator(null, NativeFrontendBinding.sizeof);
+	if (created is null) return false;
+	*created = NativeFrontendBinding.init;
+	const cloned = fp.string.clone(language);
+	if (cloned.isNull) {
+		cast(void) fp.pointer.allocator(created, 0);
+		return false;
+	}
+	created.name = cast(fp.string.String) cloned.get;
+	created.callback = callback;
+	created.userdata = userdata;
+	if (!fp.dynarray.pushBack(context.frontendBindings, created)) {
+		fp.string.free(created.name);
+		cast(void) fp.pointer.allocator(created, 0);
+		return false;
+	}
+	return true;
+}
+
+private bool upsertNativeExtension(ref FullContext context, const(char)[] extension, const(char)[] language) @trusted {
+	foreach (ref item; fp.dynarray.slice(context.frontendExtensions)) {
+		if (fp.string.slice(item.extension) != extension) continue;
+		const cloned = fp.string.clone(language);
+		if (cloned.isNull) return false;
+		fp.string.free(item.language);
+		item.language = cast(fp.string.String) cloned.get;
+		return true;
+	}
+	const extCopy = fp.string.clone(extension);
+	const langCopy = fp.string.clone(language);
+	if (extCopy.isNull || langCopy.isNull) {
+		if (!extCopy.isNull) fp.string.free(cast(fp.string.String) extCopy.get);
+		if (!langCopy.isNull) fp.string.free(cast(fp.string.String) langCopy.get);
+		return false;
+	}
+	auto entry = NativeExtensionBinding(cast(fp.string.String) extCopy.get, cast(fp.string.String) langCopy.get);
+	if (!fp.dynarray.pushBack(context.frontendExtensions, entry)) {
+		fp.string.free(entry.extension);
+		fp.string.free(entry.language);
+		return false;
+	}
+	return true;
+}
+
+private void syncNativeFrontendsToBuild(ref FullContext context, ref doir.build.Build build) @trusted {
+	build.nativeFrontendContext = &context.header;
+	foreach (binding; fp.dynarray.slice(context.frontendBindings))
+		if (binding !is null)
+			cast(void) doir.frontend.registerNativeFrontend(build.frontends, fp.string.slice(binding.name), &nativeFrontendTrampoline, binding);
+	foreach (ref ext; fp.dynarray.slice(context.frontendExtensions))
+		cast(void) doir.frontend.registerExtension(build.frontends, fp.string.slice(ext.extension), fp.string.slice(ext.language), ecrs.registry.invalidEntity);
+}
+
 private void configureBuildRuntime(ref FullContext context, ref doir.build.Build build) @trusted {
 	build.comptime.host = context.comptimeHost;
 	if (context.timeoutNs != 0) build.comptime.timeout = cast(double) context.timeoutNs / 1e9;
 	build.semantics.evaluation.disableLoweringProvenance = context.disableLoweringProvenance;
+	syncNativeFrontendsToBuild(context, build);
 	if (context.readFileFn !is null) {
 		build.semantics.evaluation.readFileHook = &fullReadFileHook;
 		build.semantics.evaluation.readFileContext = &context;
@@ -563,9 +914,39 @@ private int loadCustomTowerDocument(ref FullContext context, const(char)[] path,
 	return initJitOnBuild(context, context.customBuild, context.customJit, context.customNativeContext, context.customBackendTarget, context.customNativeActive);
 }
 
+private int loadForeignBaseDocument(ref FullContext context, const(char)[] path, const(char)[] source) {
+	doir.query.beginRevision(context.engine);
+	immutable root = doir.build.createForeignDocumentRoot(context.engine, context.strings, path, source);
+	if (root == ecrs.registry.invalidEntity) return doir.core.capi.DoirStatus.DOIR_ERR_OOM;
+	context.activeFile = ecrs.registry.invalidEntity;
+	context.activeRoot = root;
+	fp.string.free(context.activePath);
+	const cloned = fp.string.clone(path);
+	if (cloned.isNull) return doir.core.capi.DoirStatus.DOIR_ERR_OOM;
+	context.activePath = cast(fp.string.String) cloned.get;
+	if (!syncDocumentFileEntry(context.baseBuild.semantics.evaluation, root, path, source))
+		return doir.core.capi.DoirStatus.DOIR_ERR_OOM;
+	clearBuildEvalDiagnostics(context.baseBuild.semantics.evaluation);
+	doir.core.jit.clearLastTrap(context.baseJit);
+	if (!doir.build.evaluateDocument(context.baseBuild, root))
+		return doir.core.capi.DoirStatus.DOIR_ERR_OOM;
+	if (!doir.build.gatherDiagnostics(context.baseBuild))
+		return doir.core.capi.DoirStatus.DOIR_ERR_OOM;
+	collectFullDiagnostics(context);
+	foreach (ref item; fp.dynarray.slice(context.baseBuild.semantics.evaluation.diagnostics))
+		if (item.kind == diagnose.Kind.error) return doir.core.capi.DoirStatus.DOIR_ERR_SEMANTIC;
+	invalidateChangedBaseSlots(context, root, true);
+	return doir.core.capi.DoirStatus.DOIR_OK;
+}
+
 private int fullReloadSource(ref FullContext context, const(char)[] path, const(char)[] newSource) {
 	if (context.customMode || needsCustomTowerBuild(newSource))
 		return loadCustomTowerDocument(context, path, newSource);
+	if (doir.build.isForeignSourcePath(path)) {
+		if (doir.frontend.findFrontendForPath(context.baseBuild.frontends, path) !is null)
+			return loadForeignBaseDocument(context, path, newSource);
+		return loadCustomTowerDocument(context, path, newSource);
+	}
 	bool switchedFile = false;
 	if (context.activeFile == ecrs.registry.invalidEntity || fp.string.slice(context.activePath) != path) {
 		context.activeFile = doir.source.addFile(context.engine, context.strings, path);
@@ -576,7 +957,7 @@ private int fullReloadSource(ref FullContext context, const(char)[] path, const(
 		context.activePath = cast(fp.string.String) cloned.get;
 		switchedFile = true;
 	}
-	if (doir.source.commit(context.engine, context.strings, context.activeFile, newSource) == fp.pointer.allocationRefused)
+	if (doir.source.commit(context.engine, context.strings, context.activeFile, newSource, doir.parser.LanguageMode.record) == fp.pointer.allocationRefused)
 		return doir.core.capi.DoirStatus.DOIR_ERR_OOM;
 	return finishIncrementalDocument(context, path, switchedFile);
 }
@@ -597,7 +978,7 @@ private int fullEditSource(ref FullContext context, const(char)[] path, size_t b
 		return doir.core.capi.DoirStatus.DOIR_ERR_NOT_FOUND;
 	const current = doir.source.textOf(context.engine, context.activeFile);
 	if (byteEnd > fp.rope.size(current)) return doir.core.capi.DoirStatus.DOIR_ERR_INVALID_ARG;
-	if (doir.source.commitEdit(context.engine, context.strings, context.activeFile, byteStart, byteEnd, replacement) == fp.pointer.allocationRefused)
+	if (doir.source.commitEdit(context.engine, context.strings, context.activeFile, byteStart, byteEnd, replacement, doir.parser.LanguageMode.record) == fp.pointer.allocationRefused)
 		return doir.core.capi.DoirStatus.DOIR_ERR_OOM;
 	return finishIncrementalDocument(context, path, false);
 }
@@ -625,6 +1006,18 @@ private void fullDestroy(doir.core.capi.DoirContext* raw) @trusted {
 	foreach (ref entry; fp.dynarray.slice(context.nativeBindings))
 		fp.string.free(entry.name);
 	fp.dynarray.free(context.nativeBindings);
+	foreach (binding; fp.dynarray.slice(context.frontendBindings)) {
+		if (binding !is null) {
+			fp.string.free(binding.name);
+			cast(void) fp.pointer.allocator(binding, 0);
+		}
+	}
+	fp.dynarray.free(context.frontendBindings);
+	foreach (ref ext; fp.dynarray.slice(context.frontendExtensions)) {
+		fp.string.free(ext.extension);
+		fp.string.free(ext.language);
+	}
+	fp.dynarray.free(context.frontendExtensions);
 	doir.core.capi.freeCachedDiagnostics(context.diagnostics);
 	fp.string.free(context.activePath);
 	fp.string.free(context.customPath);

@@ -461,6 +461,56 @@ def test_cross_file_modules(server):
 		check(cached.close() == 0, "cached LSP server did not exit cleanly", "exit after shutdown should return 0")
 
 
+def test_foreign_doirp_lsp(server):
+	"""Plugged `.doirp` frontend delegates syntax queries (incremental reparse, @fixit quick-fixes, semantic tokens, folding, symbols, selection ranges) to `libparse` while sharing generic semantic hover & go-to-definition via `AT-Source` + `S-Error` (roadmap.md Phase 15.6 Wave C)."""
+	client = Client(server, ["utf-8"])
+	uri = "file:///tmp/plug_test.doirp"
+	text = (
+		"/* header\n"
+		"   comment */\n"
+		"i64 : alias = std.numbers.i64\n"
+		"base : i64 = 40\n"
+		"add_two := (v: i64) -> i64 => {\n"
+		"\tres := v `std.integer.add` (2 : i64)\n"
+		"\tres\n"
+		"}\n"
+		"ans := add_two(base)\n"
+	)
+	check(open_document(client, uri, text) == [], "valid .doirp document produced diagnostics", "native doirp frontend should parse and type-check cleanly in LSP")
+	legend = client.capabilities["semanticTokensProvider"]["legend"]["tokenTypes"]
+	full = decode(client.request("textDocument/semanticTokens/full", {"textDocument": {"uri": uri}})["data"])
+	kinds = {legend[t[3]] for t in full}
+	check({"comment", "variable", "number"}.issubset(kinds), f".doirp semantic tokens missing expected kinds: {kinds}", "libparse semantic tokens should classify comments, identifiers, and numbers")
+	folds = client.request("textDocument/foldingRange", {"textDocument": {"uri": uri}})
+	check(any(f.get("kind") == "comment" and f["startLine"] == 0 and f["endLine"] == 1 for f in folds), f".doirp comment fold missing: {folds}", "multi-line comment should fold via libparse")
+	check(any(f["startLine"] == 4 and f["endLine"] == 7 for f in folds), f".doirp block fold missing: {folds}", "multi-line plus_block should fold via libparse")
+	symbols = client.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
+	sym_names = [s["name"] for s in symbols]
+	check(sym_names == ["i64", "base", "add_two", "ans"], f".doirp outline gave {sym_names}", "@symbol declarations should appear in documentSymbol via libparse")
+	check([c["name"] for c in symbols[2].get("children", [])] == ["res"], f".doirp nested outline gave {symbols[2]}", "nested declaration inside add_two should nest under add_two")
+	sel = client.request("textDocument/selectionRange", {"textDocument": {"uri": uri}, "positions": [{"line": 5, "character": 8}]})
+	depth = 0
+	cur = sel[0] if sel else None
+	while cur:
+		depth += 1
+		cur = cur.get("parent")
+	check(depth >= 3, f".doirp selectionRange chain too shallow ({depth}): {sel}", "collectAncestorsAtOffset should return nested CST spans")
+	defn = client.request("textDocument/definition", {"textDocument": {"uri": uri}, "position": {"line": 8, "character": 16}})
+	check(defn and defn["range"]["start"]["line"] == 3, f".doirp definition of base returned {defn}", "go-to-definition should work generically on lowered .doirp IR via AT-Source")
+	hov = client.request("textDocument/hover", {"textDocument": {"uri": uri}, "position": {"line": 8, "character": 1}})
+	check(hov and "type: `i64`" in hov["contents"]["value"] and "value: `42`" in hov["contents"]["value"], f".doirp hover on ans showed {hov}", "comptime hover should show deduced type and folded value on .doirp")
+
+	# Incremental edit introduces a syntax error with @fixit(DP001) quick-fix, then fixes it back.
+	change(client, uri, 2, (8, 0), (8, 0), "bad = 1\n")
+	diags = client.diagnostics(uri, 2)
+	check(len(diags) >= 1, f"expected syntax diagnostic for `bad = 1`, got {diags}", "incremental libparse reparse must report syntax errors on .doirp")
+	actions = client.request("textDocument/codeAction", {"textDocument": {"uri": uri}, "range": diags[0]["range"], "context": {"diagnostics": diags[:1]}})
+	check(actions and any(":=" in e["newText"] for a in actions for e in a["edit"]["changes"][uri]), f"expected DP001 quickfix for `bad = 1`, got {actions}", "libparse @fixit should produce LSP codeAction quick-fixes")
+	change(client, uri, 3, (8, 0), (9, 0), "")
+	check(client.diagnostics(uri, 3) == [], "removing syntax error left .doirp diagnostics", "incremental reparse should clear diagnostics cleanly")
+	check(client.close() == 0, "the server did not exit cleanly", "exit after shutdown should return 0")
+
+
 def test_errors(server):
 	"""Unknown requests and malformed messages get JSON-RPC errors; exiting without shutdown exits 1."""
 	client = Client(server, [])
@@ -477,7 +527,7 @@ def test_errors(server):
 def main():
 	"""Runs every check; returns 0 if all pass."""
 	server = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "bin" / ("doir.exe" if sys.platform == "win32" else "doir")
-	tests = [test_encodings_and_diagnostics, test_incremental_edits, test_features, test_comptime, test_cross_file_modules, test_errors]
+	tests = [test_encodings_and_diagnostics, test_incremental_edits, test_features, test_comptime, test_cross_file_modules, test_foreign_doirp_lsp, test_errors]
 	for test in tests:
 		try:
 			test(server)

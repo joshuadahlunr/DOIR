@@ -33,11 +33,11 @@ static import doir.build;
 static import doir.comptime;
 static import doir.core.emission;
 static import doir.core.strings;
-static import doir.core.syntax.parser;
 static import doir.lsp.server;
 static import doir.mizu_runner;
 static import doir.module_cache;
 static import doir.modules;
+static import doir.parser;
 static import doir.printer;
 static import doir.query;
 static import doir.source;
@@ -61,16 +61,13 @@ private bool syntaxOnly(const(char)* path) {
 	auto text = read.get;
 	scope(exit) fp.string.free(text);
 	auto source = fp.string.slice(text);
-	doir.core.syntax.parser.Syntax syntax;
-	scope(exit) doir.core.syntax.parser.free(syntax);
-	if (!doir.core.syntax.parser.skim(source, syntax)) return false;
-	foreach (error; fp.dynarray.slice(syntax.errors)) {
-		if (error.kind != doir.core.syntax.parser.SyntaxError.Kind.syntax && error.kind != doir.core.syntax.parser.SyntaxError.Kind.nesting) continue;
+	doir.parser.ParsedSyntax syntax;
+	scope(exit) doir.parser.free(syntax);
+	if (!doir.parser.skim(source, syntax)) return false;
+	foreach (ref error; fp.dynarray.slice(syntax.errors)) {
+		if (!error.syntaxOrNesting) continue;
 		immutable at = diagnose.lineColumn(source, error.at);
-		auto message = doir.core.syntax.parser.describe(syntax, source, error);
-		if (message.isNull) return false;
-		scope(exit) fp.string.free(message);
-		return !fp.io.print(path, ": line ", at.line, ':', at.column, ": ", message, '\n').isNull;
+		return !fp.io.print(path, ": line ", at.line, ':', at.column, ": ", fp.string.slice(error.message), '\n').isNull;
 	}
 	return !fp.io.print(path, ": ok\n").isNull;
 }
@@ -327,7 +324,7 @@ private bool commitInputFiles(ref doir.query.QueryEngine engine, ref doir.core.s
 			|| !fp.dynarray.pushBack(files, file) || !fp.dynarray.pushBack(commits, doir.source.FileCommit(file, fp.string.slice(text))))
 			return false;
 	}
-	if (doir.source.commitFiles(engine, strings, fp.dynarray.slice(commits)) == fp.pointer.allocationRefused) return false;
+	if (doir.source.commitFiles(engine, strings, fp.dynarray.slice(commits), doir.parser.LanguageMode.record) == fp.pointer.allocationRefused) return false;
 	foreach (file; fp.dynarray.slice(files))
 		if (!doir.source.reportSyntaxErrors(engine, file, manager)) return false;
 	return true;
@@ -733,6 +730,30 @@ private int compile(int argc, char** argv, int first, bool printing, bool writin
 	}
 	if (!readInputs(inputs, argc, argv, first)) return 1;
 	prelude.moduleRoot = inputs.moduleRoot;
+
+	bool hasForeignInput = false;
+	foreach (path; fp.dynarray.slice(inputs.paths))
+		if (doir.build.isForeignSourcePath(fp.string.slice(path))) hasForeignInput = true;
+	if (!printing && hasForeignInput) {
+		foreach (path; fp.dynarray.slice(inputs.paths)) {
+			auto read = fp.io.readFile(fp.string.slice(path));
+			if (read.isNull) {
+				if (!reportUnreadable(manager, path)) return outOfMemory();
+				continue;
+			}
+			auto text = read.get;
+			read.nullify();
+			if (!fp.dynarray.pushBack(texts, text)) {
+				fp.string.free(text);
+				return outOfMemory();
+			}
+		}
+		if (diagnose.hasErrors(manager) || fp.dynarray.size(inputs.paths) == 0) return printAll(manager);
+		auto builds = fp.pointer.allocate!(doir.build.Build*)(fp.dynarray.size(inputs.paths));
+		scope(exit) fp.pointer.free(builds);
+		if (builds is null) return outOfMemory();
+		return buildAll(0, true, fp.pointer.slice(builds), fp.dynarray.slice(inputs.paths), fp.dynarray.slice(texts), inputs, writing, prelude, engine.workers, manager);
+	}
 
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) files;
 	scope(exit) fp.dynarray.free(files);

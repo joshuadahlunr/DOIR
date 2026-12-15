@@ -122,7 +122,8 @@ bool appendModifiers(ulong flags, ref fp.string.String out_) {
 /// ---
 bool ensureSharedBase(ref Workspace workspace, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const doir.build.Prelude prelude) {
 	if (workspace.opened) return true;
-	if (!doir.build.openSharedBase(workspace.base, engine, strings, prelude)) {
+	immutable mode = prelude.directory.length > 0 ? doir.build.FrontendLoadMode.keepAll : doir.build.FrontendLoadMode.prune;
+	if (!doir.build.openSharedBase(workspace.base, engine, strings, prelude, mode)) {
 		doir.build.free(workspace.base);
 		workspace.base = doir.build.Build.init;
 		return false;
@@ -345,6 +346,89 @@ bool checkDocument(ref Workspace workspace, ref doir.query.QueryEngine engine, r
 	return doir.build.evaluateDocument(workspace.base, root, doir.build.DocumentDiagnostics.emit);
 }
 
+/// Lowers and evaluates a foreign-language open document against `workspace`'s shared base, refreshing `file`'s `FileRoot` and emitting semantic diagnostics into `manager` when non-null.
+///
+/// Params:
+///   workspace = Shared semantic workspace.
+///   engine = Session query engine.
+///   strings = Session string table.
+///   prelude = Prelude directory and optional `--module-root`.
+///   file = Foreign document `SourceFile` entity.
+///   manager = Optional diagnostic manager receiving semantic diagnostics (null for silent evaluation).
+///
+/// Returns: True on success, or false on allocation refusal.
+/// Examples:
+/// ---
+/// static import doir.build;
+/// static import doir.core.strings;
+/// static import doir.query;
+/// static import doir.source;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// engine.strings = &strings;
+/// immutable file = doir.source.addFile(engine, strings, "t.doirp");
+/// Workspace workspace;
+/// scope(exit) free(workspace);
+/// assert(checkForeignDocument(workspace, engine, strings, doir.build.Prelude.init, file, null));
+/// ---
+bool checkForeignDocument(ref Workspace workspace, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const doir.build.Prelude prelude, ecrs.registry.EntityId file, diagnose.Manager* manager) @trusted {
+	if (prelude.directory.length == 0) return true;
+	if (!ensureSharedBase(workspace, engine, strings, prelude)) return false;
+	if (workspace.base.unreadable || workspace.base.tower.failed) return true;
+	const source = ecrs.context.findComponent!(doir.components.source.SourceFile)(*engine.store, file);
+	const path = source is null ? "document" : doir.core.strings.text(strings, source.path);
+	const rope = doir.source.textOf(engine, file);
+	immutable total = fp.rope.size(rope);
+	auto flat = fp.rope.text(rope, 0, total);
+	if (flat.isNull && total != 0) return false;
+	scope(exit) if (!flat.isNull) fp.string.free(flat.get);
+	const textSlice = flat.isNull ? "" : fp.string.slice(flat.get);
+	doir.query.beginRevision(engine);
+	immutable root = doir.build.createForeignDocumentRoot(engine, strings, path, textSlice);
+	if (root == ecrs.registry.invalidEntity) return false;
+	if (!ecrs.context.setComponent!(doir.components.source.InFile)(*engine.store, root, doir.components.source.InFile([file]))
+		|| !ecrs.context.setComponent!(doir.components.source.FileRoot)(*engine.store, file, doir.components.source.FileRoot([root])))
+		return false;
+	if (!syncForeignFileEntry(workspace.base.semantics.evaluation, root, path, textSlice)) return false;
+	workspace.base.comptime.programBytes = total;
+	diagnose.Manager* saved;
+	saved = engine.diagnostics;
+	engine.diagnostics = manager;
+	scope(exit) engine.diagnostics = saved;
+	immutable mode = manager !is null ? doir.build.DocumentDiagnostics.emit : doir.build.DocumentDiagnostics.silent;
+	return doir.build.evaluateDocument(workspace.base, root, mode);
+}
+
+private bool syncForeignFileEntry(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId root, const(char)[] path, const(char)[] text) @trusted {
+	const textCopy = fp.string.clone(text);
+	if (textCopy.isNull && text.length > 0) return false;
+	auto ownedText = textCopy.isNull ? fp.string.String.init : cast(fp.string.String) textCopy.get;
+	foreach (ref item; fp.dynarray.slice(evaluation.files)) {
+		if (fp.string.slice(item.path) != path) continue;
+		fp.string.free(item.text);
+		item.root = root;
+		item.text = ownedText;
+		return true;
+	}
+	const pathCopy = fp.string.clone(path);
+	if (pathCopy.isNull) {
+		fp.string.free(ownedText);
+		return false;
+	}
+	auto ownedPath = cast(fp.string.String) pathCopy.get;
+	if (!fp.dynarray.pushBack(evaluation.files, doir.core.evaluation.File([root], ownedPath, ownedText))) {
+		fp.string.free(ownedPath);
+		fp.string.free(ownedText);
+		return false;
+	}
+	return true;
+}
+
 
 // --- helpers -----------------------------------------------------------------
 
@@ -429,6 +513,7 @@ private bool needsStandaloneBuild(ref const ecrs.context.Context store, ref cons
 	}
 	alias Tree = ecrs.tree.View!(doir.core.components.ast.Block, doir.core.limits.maxNesting + 2);
 	foreach (entity; fp.tree.nodes!(fp.tree.Order.preorder)(Tree(&store), root)) {
+		if (ecrs.context.hasComponent!(doir.core.components.ast.LanguageBlock)(store, entity)) return true;
 		const call = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(store, entity);
 		if (call is null) continue;
 		const callee = doir.core.strings.text(strings, call.name);
