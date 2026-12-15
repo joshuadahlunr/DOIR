@@ -24,12 +24,14 @@ static import doir.core.host;
 static import doir.core.limits;
 static import doir.core.lowering;
 static import doir.core.positions;
+static import doir.core.primitives;
 static import doir.core.profile;
 static import doir.core.regalloc;
 static import doir.core.resolution;
 static import doir.core.std.vector;
 static import doir.core.strings;
 static import doir.core.types;
+static import doir.core.wide_numbers;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
@@ -983,7 +985,7 @@ private doir.core.lowering.Lowered emitIncomingParameters(ref ActiveFunction act
 	foreach (parameter; parameters) {
 		const phys = findAssignment(*active.allocation, parameter);
 		immutable type = entityType(evaluation, parameter);
-		if (sysv64 && doir.core.regalloc.isAggregateValueType(evaluation, type)) {
+		if (sysv64 && doir.core.regalloc.isFrameBackedValueType(evaluation, type)) {
 			immutable plan = doir.core.regalloc.classifySysV(evaluation, type);
 			if (plan.byteSize == 0) continue;
 			immutable placed = placeIncomingSysVAggregate(active, evaluation, plan, phys, counters, stackArgIndex, stackAggs, stackAggCount);
@@ -994,6 +996,8 @@ private doir.core.lowering.Lowered emitIncomingParameters(ref ActiveFunction act
 		uint argReg;
 		argReg = 0;
 		if (!nextArgumentReg(active.profile, regClass, counters, argReg)) {
+			if (regClass == doir.core.regalloc.RegisterClass.vector && active.profile.vectorArgRegs.length != 0)
+				stackArgIndex = fp.algorithms.alignUp(stackArgIndex, 2);
 			if (phys !is null && stackParamCount < stackParams.length)
 				stackParams[stackParamCount++] = StackParam(type, *phys, stackArgIndex, regClass);
 			stackArgIndex += (regClass == doir.core.regalloc.RegisterClass.vector && active.profile.vectorArgRegs.length != 0) ? 2 : 1;
@@ -1088,7 +1092,7 @@ private doir.core.lowering.Lowered emitReturnStatement(ref ActiveFunction active
 		doir.core.components.semantics.Comptime[1] frameArg = [doir.core.components.semantics.Comptime([active.key.routine], 0, doir.core.components.semantics.ComptimeKind.entity)];
 		return runHook(active, evaluation, statement, epilogue, frameArg[], ecrs.registry.invalidEntity);
 	}
-	if (doir.core.regalloc.isSysV64Profile(active.profile) && doir.core.regalloc.isAggregateValueType(evaluation, entityType(evaluation, operands[0])))
+	if (doir.core.regalloc.isSysV64Profile(active.profile) && doir.core.regalloc.isFrameBackedValueType(evaluation, entityType(evaluation, operands[0])))
 		return emitSysVAggregateReturn(active, evaluation, statement, operands[0]);
 	immutable reloaded = reloadOperandIfSpilled(active, evaluation, statement, operands[0]);
 	if (reloaded != doir.core.lowering.Lowered.done) return reloaded;
@@ -1117,12 +1121,12 @@ private bool canSiblingTailCall(ref const ActiveFunction active, ref doir.core.e
 	if (bridgeHook != ecrs.registry.invalidEntity || active.allocation.hasSret) return false;
 	if (active.standalone !is null && active.standalone.comptimeMode && active.standalone.hasComptimeMemory)
 		return false;
-	if (active.currentStatement != ecrs.registry.invalidEntity && doir.core.regalloc.isAggregateValueType(evaluation, entityType(evaluation, active.currentStatement)))
+	if (active.currentStatement != ecrs.registry.invalidEntity && doir.core.regalloc.isFrameBackedValueType(evaluation, entityType(evaluation, active.currentStatement)))
 		return false;
 	if (active.currentStatement != ecrs.registry.invalidEntity && doir.core.regalloc.variadicCallInfoOf(evaluation, *active.lowered, active.currentStatement).isVariadic)
 		return false;
 	foreach (operand; operands)
-		if (doir.core.regalloc.isAggregateValueType(evaluation, entityType(evaluation, operand)))
+		if (doir.core.regalloc.isFrameBackedValueType(evaluation, entityType(evaluation, operand)))
 			return false;
 	if (active.profile.generalArgRegs.length == 0) return operands.length == 0;
 	if (active.profile.unifiedArgSlots) return operands.length <= active.profile.generalArgRegs.length;
@@ -1418,6 +1422,10 @@ private doir.core.lowering.Lowered tryEmitComptimeToRuntimeConstant(ref ActiveFu
 		handled = true;
 		return emitComptimeVectorToRuntime(active, evaluation, statement, *constant);
 	}
+	if (doir.core.components.semantics.isWideNumberKind(constant.kind)) {
+		handled = true;
+		return emitComptimeWideToRuntime(active, evaluation, statement, *constant);
+	}
 	if (constant.kind == doir.core.components.semantics.ComptimeKind.pointer) {
 		handled = true;
 		return emitComptimeIntToRuntime(active, evaluation, statement, constant.bits);
@@ -1476,11 +1484,17 @@ private doir.core.lowering.Lowered emitPrimitiveStatement(ref ActiveFunction act
 	}
 	if (fp.string.startsWith(path, "variadic.") && path != "variadic.available")
 		return emitVariadicPrimitive(active, evaluation, statement, path, operands);
-	if (doir.core.regalloc.isSysV64Profile(active.profile) && (path == "pointers.load" || path == "pointers.store" || path == "pointers.load_field" || path == "pointers.store_field" || path == "copy")) {
+	if (doir.core.regalloc.isSysV64Profile(active.profile) && (path == "pointers.load" || path == "pointers.store" || path == "pointers.load_volatile" || path == "pointers.store_volatile" || path == "pointers.load_field" || path == "pointers.store_field" || path == "copy")) {
 		bool handledAgg;
 		handledAgg = false;
 		immutable aggStatus = tryEmitSysVAggregatePrimitive(active, evaluation, statement, path, operands, handledAgg);
 		if (handledAgg) return aggStatus;
+	}
+	{
+		bool handledWide;
+		handledWide = false;
+		immutable wideStatus = tryEmitWideScalarPrimitive(active, evaluation, statement, path, operands, handledWide);
+		if (handledWide) return wideStatus;
 	}
 	immutable useComptimeBody = path.length != 0 && (
 		(comptimeMode && (hasCtMem || (!fp.string.startsWith(path, "stack.") && !fp.string.startsWith(path, "pointers."))))
@@ -1728,6 +1742,8 @@ private doir.core.lowering.Lowered placeIncomingSysVAggregate(ref ActiveFunction
 		&& counters.generalIndex + needGpr <= active.profile.generalArgRegs.length
 		&& counters.floatIndex + needXmm <= active.profile.floatArgRegs.length;
 	if (!fitsRegs) {
+		immutable slotAlignWords = plan.alignBytes > 8 ? cast(size_t) (plan.alignBytes / 8) : 1;
+		stackArgIndex = fp.algorithms.alignUp(stackArgIndex, slotAlignWords);
 		if (phys !is null && stackAggCount < stackAggs.length)
 			stackAggs[stackAggCount++] = StackAggParam(phys.value, stackArgIndex, plan.byteSize);
 		stackArgIndex += cast(size_t) (fp.algorithms.alignUp(plan.byteSize, 8) / 8);
@@ -1755,6 +1771,17 @@ private doir.core.lowering.Lowered emitSysVAggregateReturn(ref ActiveFunction ac
 			return failEmit(evaluation, statement, "T-Sig: the host target has no `compiler_impl.epilogue`", "give the machine an `epilogue` body");
 		doir.core.components.semantics.Comptime[1] frameArg = [doir.core.components.semantics.Comptime([active.key.routine], 0, doir.core.components.semantics.ComptimeKind.entity)];
 		return runHook(active, evaluation, statement, epilogue, frameArg[], ecrs.registry.invalidEntity);
+	}
+	if (plan.returnKind == doir.core.regalloc.SysVReturnKind.x87 || plan.returnKind == doir.core.regalloc.SysVReturnKind.complexX87) {
+		immutable hookName = plan.returnKind == doir.core.regalloc.SysVReturnKind.x87 ? "return_x87" : "return_complex_x87";
+		immutable hook = findTargetHook(evaluation, active.key.target, hookName);
+		if (hook == ecrs.registry.invalidEntity)
+			return failEmit(evaluation, statement, "T-Optional: target backend lacks x87 return ABI hook", "provide `return_x87` and `return_complex_x87` in the target ABI");
+		doir.core.components.semantics.Comptime[2] retArgs = [
+			doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], phys.value, doir.core.components.semantics.ComptimeKind.integer),
+			doir.core.components.semantics.Comptime([active.key.routine], 0, doir.core.components.semantics.ComptimeKind.entity),
+		];
+		return runHook(active, evaluation, statement, hook, retArgs[], ecrs.registry.invalidEntity);
 	}
 	if (active.allocation.hasSret) {
 		immutable hook = findTargetHook(evaluation, active.key.target, "return_aggregate_sret");
@@ -1821,12 +1848,12 @@ private ulong resolveFieldByteOffset(ref doir.core.evaluation.Evaluation evaluat
 }
 
 private doir.core.lowering.Lowered tryEmitSysVAggregatePrimitive(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, const(char)[] path, const(ecrs.registry.EntityId)[] operands, ref bool handled) {
-	immutable isStore = path == "pointers.store" || path == "pointers.store_field";
+	immutable isStore = path == "pointers.store" || path == "pointers.store_volatile" || path == "pointers.store_field";
 	immutable isField = path == "pointers.load_field" || path == "pointers.store_field";
 	immutable valEntity = path == "copy" ? (operands.length >= 2 ? operands[1] : ecrs.registry.invalidEntity)
 		: (isStore ? (operands.length > (isField ? 2 : 1) ? operands[isField ? 2 : 1] : ecrs.registry.invalidEntity) : statement);
 	immutable valType = entityType(evaluation, valEntity);
-	if (!doir.core.regalloc.isAggregateValueType(evaluation, valType)) return doir.core.lowering.Lowered.done;
+	if (!doir.core.regalloc.isFrameBackedValueType(evaluation, valType)) return doir.core.lowering.Lowered.done;
 	handled = true;
 	immutable plan = doir.core.regalloc.classifySysV(evaluation, valType);
 	if (plan.byteSize == 0) return doir.core.lowering.Lowered.done;
@@ -1856,9 +1883,9 @@ private doir.core.lowering.Lowered tryEmitSysVAggregatePrimitive(ref ActiveFunct
 
 private bool needsSysVCallPlan(ref const ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, const(ecrs.registry.EntityId)[] operands) {
 	if (!doir.core.regalloc.isSysV64Profile(active.profile)) return false;
-	if (doir.core.regalloc.isAggregateValueType(evaluation, entityType(evaluation, statement))) return true;
+	if (doir.core.regalloc.isFrameBackedValueType(evaluation, entityType(evaluation, statement))) return true;
 	foreach (operand; operands)
-		if (doir.core.regalloc.isAggregateValueType(evaluation, entityType(evaluation, operand))) return true;
+		if (doir.core.regalloc.isFrameBackedValueType(evaluation, entityType(evaluation, operand))) return true;
 	if (operands.length > 6 || doir.core.regalloc.variadicCallInfoOf(evaluation, *active.lowered, statement).isVariadic)
 		return findTargetHook(evaluation, active.key.target, "sysv_emit_call_direct") != ecrs.registry.invalidEntity;
 	return false;
@@ -1884,7 +1911,7 @@ private bool appendSysVStackItem(ref doir.core.evaluation.Evaluation evaluation,
 
 private bool buildSysVCallPlan(ref const ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, const(ecrs.registry.EntityId)[] operands, ref SysVCallPlan plan) {
 	plan.retPlan = doir.core.regalloc.classifySysV(evaluation, entityType(evaluation, statement));
-	plan.hasSret = plan.retPlan.isAggregate && plan.retPlan.isMemory;
+	plan.hasSret = plan.retPlan.usesSret;
 	if (plan.hasSret) {
 		const dstPhys = findAssignment(*active.allocation, statement);
 		if (dstPhys is null) return false;
@@ -1893,7 +1920,7 @@ private bool buildSysVCallPlan(ref const ActiveFunction active, ref doir.core.ev
 	}
 	foreach (operand; operands) {
 		immutable opType = entityType(evaluation, operand);
-		if (doir.core.regalloc.isAggregateValueType(evaluation, opType)) {
+		if (doir.core.regalloc.isFrameBackedValueType(evaluation, opType)) {
 			immutable aggPlan = doir.core.regalloc.classifySysV(evaluation, opType);
 			if (aggPlan.byteSize == 0) continue;
 			const opPhys = findAssignment(*active.allocation, operand);
@@ -2001,9 +2028,15 @@ private doir.core.lowering.Lowered marshalSysVRegisterItems(ref ActiveFunction a
 
 private doir.core.lowering.Lowered captureSysVAggregateResult(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ref const SysVCallPlan plan) {
 	if (plan.hasSret) return doir.core.lowering.Lowered.done;
-	if (plan.retPlan.isAggregate) {
+	if (plan.retPlan.isFrameBacked) {
 		const dstPhys = findAssignment(*active.allocation, statement);
-		if (dstPhys is null || plan.retPlan.eightbyteCount == 0) return doir.core.lowering.Lowered.done;
+		if (dstPhys is null) return doir.core.lowering.Lowered.done;
+		if (plan.retPlan.returnKind == doir.core.regalloc.SysVReturnKind.x87 || plan.retPlan.returnKind == doir.core.regalloc.SysVReturnKind.complexX87) {
+			immutable hookName = plan.retPlan.returnKind == doir.core.regalloc.SysVReturnKind.x87 ? "capture_x87" : "capture_complex_x87";
+			immutable ulong[1] words = [dstPhys.value];
+			return emitOptionalWideHook(active, evaluation, statement, hookName, words[]);
+		}
+		if (plan.retPlan.eightbyteCount == 0) return doir.core.lowering.Lowered.done;
 		size_t intIndex = 0, sseIndex = 0;
 		foreach (chunk; 0 .. plan.retPlan.eightbyteCount) {
 			immutable chunkOff = cast(uint) (chunk * 8);
@@ -2113,7 +2146,7 @@ private doir.core.lowering.Lowered resolveScalarOperandWithActiveScratch(ref Act
 
 private doir.core.lowering.Lowered emitVariadicArg(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, uint apReg, bool sysv64) {
 	immutable valType = entityType(evaluation, statement);
-	if (doir.core.regalloc.isAggregateValueType(evaluation, valType)) {
+	if (doir.core.regalloc.isFrameBackedValueType(evaluation, valType)) {
 		immutable plan = doir.core.regalloc.classifySysV(evaluation, valType);
 		const dstPhys = findAssignment(*active.allocation, statement);
 		if (plan.byteSize == 0 || dstPhys is null) return doir.core.lowering.Lowered.done;
@@ -2216,7 +2249,7 @@ private doir.core.lowering.Lowered emitMizuVariadicCall(ref ActiveFunction activ
 		foreach (operand; extraOperands) {
 			immutable opType = entityType(evaluation, operand);
 			immutable strideBytes = doir.core.regalloc.mizuVariadicArgBytes(evaluation, opType);
-			if (doir.core.regalloc.isAggregateValueType(evaluation, opType)) {
+			if (doir.core.regalloc.isFrameBackedValueType(evaluation, opType)) {
 				immutable plan = doir.core.regalloc.classifySysV(evaluation, opType);
 				const opPhys = findAssignment(*active.allocation, operand);
 				if (opPhys is null) return failEmit(evaluation, statement, "REG-Phys: aggregate variadic argument has no frame slot", "ensure aggregate values are allocated in frame slots");
@@ -2271,6 +2304,333 @@ private doir.core.lowering.Lowered emitMizuVariadicCall(ref ActiveFunction activ
 	];
 	immutable ran = emitOptionalVariadicHook(active, evaluation, statement, mode == SysVCallMode.direct ? "mizu_call_variadic_direct" : "mizu_call_variadic_indirect", callArgs[], entityType(evaluation, statement));
 	return ran == doir.core.lowering.Lowered.done ? finalizeStatementDestination(active, evaluation, statement) : ran;
+}
+
+
+// --- optional wide scalar (`u128`, `i128`, `f80`, `T-Optional`) helpers ------
+
+private doir.core.lowering.Lowered emitOptionalWideHook(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, string hookName, const(ulong)[] words) {
+	immutable hook = findTargetHook(evaluation, active.key.target, hookName);
+	if (hook == ecrs.registry.invalidEntity)
+		return failEmit(evaluation, site, "T-Optional: target backend lacks required wide-number hook", "provide optional wide-number hooks in the target architecture");
+	doir.core.components.semantics.Comptime[6] hookArgs;
+	immutable count = words.length <= hookArgs.length ? words.length : hookArgs.length;
+	foreach (i; 0 .. count)
+		hookArgs[i] = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], words[i], doir.core.components.semantics.ComptimeKind.integer);
+	return runHook(active, evaluation, site, hook, hookArgs[0 .. count], ecrs.registry.invalidEntity);
+}
+
+private doir.core.lowering.Lowered emitComptimeWideToRuntime(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ref const doir.core.components.semantics.Comptime constant) {
+	const dstPhys = findAssignment(*active.allocation, statement);
+	if (dstPhys is null) return doir.core.lowering.Lowered.done;
+	ubyte[16] rawBytes = 0;
+	if (evaluation.strings !is null)
+		cast(void) doir.core.wide_numbers.readWideBytes(*evaluation.strings, constant.bits, rawBytes);
+	immutable pair = doir.core.wide_numbers.u128FromBytes(rawBytes);
+	immutable ulong[3] words = [dstPhys.value, pair.low, pair.high];
+	return emitOptionalWideHook(active, evaluation, statement, "wide_store_const", words[]);
+}
+
+private bool involvesWideScalar(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, const(ecrs.registry.EntityId)[] operands) {
+	if (doir.core.regalloc.isWideScalarType(evaluation, entityType(evaluation, statement))) return true;
+	foreach (operand; operands)
+		if (doir.core.regalloc.isWideScalarType(evaluation, entityType(evaluation, operand))) return true;
+	return false;
+}
+
+private ulong wideFloatTypeCode(doir.core.primitives.Number number) {
+	if (number.float_) {
+		if (number.extendedFloat) return 2;
+		if (number.bfloat) return 4;
+		if (number.width == 16) return 3;
+		if (number.width == 32) return 0;
+		return 1;
+	}
+	if (number.width == 1) return 15;
+	immutable ulong base = number.signed ? 20 : 10;
+	if (number.width == 8) return base;
+	if (number.width == 16) return base + 1;
+	if (number.width == 32) return base + 2;
+	if (number.width == 64) return base + 3;
+	return base + 4;
+}
+
+private ulong wideIntBinaryCode(doir.core.primitives.Operation operation, ref bool matched) {
+	alias Op = doir.core.primitives.Operation;
+	matched = true;
+	switch (operation) {
+		case Op.add: return 0;
+		case Op.subtract: return 1;
+		case Op.multiply: return 2;
+		case Op.divide: return 3;
+		case Op.remainder: return 4;
+		case Op.max: return 5;
+		case Op.min: return 6;
+		case Op.bitwiseAnd: return 7;
+		case Op.bitwiseOr: return 8;
+		case Op.bitwiseXor: return 9;
+		case Op.shiftLeft: return 10;
+		case Op.shiftRight: return 11;
+		default: matched = false; return 0;
+	}
+}
+
+private ulong wideCompareCode(doir.core.primitives.Operation operation, ref bool matched) {
+	alias Op = doir.core.primitives.Operation;
+	matched = true;
+	switch (operation) {
+		case Op.isEqual: return 0;
+		case Op.isNotEqual: return 1;
+		case Op.isLess: return 2;
+		case Op.isLessEqual: return 3;
+		case Op.isGreater: return 4;
+		case Op.isGreaterEqual: return 5;
+		case Op.isNegative: return 6;
+		case Op.isPositive: return 7;
+		default: matched = false; return 0;
+	}
+}
+
+private ulong wideOverflowCode(doir.core.primitives.Operation operation, ref bool matched) {
+	alias Op = doir.core.primitives.Operation;
+	matched = true;
+	switch (operation) {
+		case Op.add: return 8;
+		case Op.subtract: return 9;
+		case Op.multiply: return 10;
+		case Op.divide: return 11;
+		case Op.remainder: return 12;
+		case Op.shiftLeft: return 13;
+		case Op.negate: return 14;
+		default: matched = false; return 0;
+	}
+}
+
+private doir.core.lowering.Lowered emitWideReinterpretOrStack(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, const(char)[] path, const(ecrs.registry.EntityId)[] operands) {
+	if (path == "reinterpret_bits" && operands.length >= 1) {
+		immutable srcType = entityType(evaluation, operands[0]);
+		immutable dstType = entityType(evaluation, statement);
+		const srcPhys = findAssignment(*active.allocation, operands[0]);
+		const dstPhys = findAssignment(*active.allocation, statement);
+		if (doir.core.regalloc.isFrameBackedValueType(evaluation, srcType) && doir.core.regalloc.isFrameBackedValueType(evaluation, dstType)) {
+			if (srcPhys is null || dstPhys is null || srcPhys.value == dstPhys.value) return doir.core.lowering.Lowered.done;
+			return emitSysVThreeWordHook(active, evaluation, statement, "copy_frame_to_frame", dstPhys.value, srcPhys.value, 16);
+		}
+		if (doir.core.regalloc.isWideScalarType(evaluation, dstType)) {
+			if (dstPhys is null) return doir.core.lowering.Lowered.done;
+			uint vecReg;
+			vecReg = 0;
+			immutable got = resolveScalarOperandReg(active, evaluation, statement, operands[0], vecReg);
+			if (got != doir.core.lowering.Lowered.done) return got;
+			immutable ulong[2] words = [dstPhys.value, vecReg];
+			return emitOptionalWideHook(active, evaluation, statement, "wide_from_vector", words[]);
+		}
+		if (srcPhys is null) return failEmit(evaluation, statement, "REG-Phys: wide reinterpret source has no frame slot", "ensure wide values live in frame slots");
+		prepareStatementDestination(active, evaluation, statement);
+		immutable outReg = assignReturnReg(active);
+		immutable ulong[2] words = [outReg, srcPhys.value];
+		immutable ran = emitOptionalWideHook(active, evaluation, statement, "wide_to_vector", words[]);
+		return ran == doir.core.lowering.Lowered.done ? finalizeStatementDestination(active, evaluation, statement) : ran;
+	}
+	if (path == "stack.load" && operands.length >= 1) {
+		const dstPhys = findAssignment(*active.allocation, statement);
+		if (dstPhys is null) return doir.core.lowering.Lowered.done;
+		uint offReg;
+		offReg = 0;
+		immutable got = resolveScalarOperandReg(active, evaluation, statement, operands[0], offReg);
+		if (got != doir.core.lowering.Lowered.done) return got;
+		immutable ulong[2] words = [dstPhys.value, offReg];
+		return emitOptionalWideHook(active, evaluation, statement, "wide_stack_load", words[]);
+	}
+	if (path == "stack.store" && operands.length >= 2) {
+		const srcPhys = findAssignment(*active.allocation, operands[0]);
+		if (srcPhys is null) return failEmit(evaluation, statement, "REG-Phys: wide stack.store value has no frame slot", "ensure wide values live in frame slots");
+		uint offReg;
+		offReg = 0;
+		immutable got = resolveScalarOperandReg(active, evaluation, statement, operands[1], offReg);
+		if (got != doir.core.lowering.Lowered.done) return got;
+		immutable ulong[2] words = [srcPhys.value, offReg];
+		immutable stored = emitOptionalWideHook(active, evaluation, statement, "wide_stack_store", words[]);
+		if (stored != doir.core.lowering.Lowered.done) return stored;
+		const dstPhys = findAssignment(*active.allocation, statement);
+		if (dstPhys !is null && dstPhys.value != srcPhys.value)
+			return emitSysVThreeWordHook(active, evaluation, statement, "copy_frame_to_frame", dstPhys.value, srcPhys.value, 16);
+		return doir.core.lowering.Lowered.done;
+	}
+	return failEmit(evaluation, statement, "T-Optional: unsupported wide-scalar operation", "use standard wide arithmetic, comparison, conversion, or memory operations");
+}
+
+private doir.core.lowering.Lowered emitWideTruncateOverflow(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, const(ecrs.registry.EntityId)[] operands) {
+	immutable hasTypeArg = operands.length >= 2;
+	immutable valueEntity = hasTypeArg ? operands[1] : operands[0];
+	const srcPhys = findAssignment(*active.allocation, valueEntity);
+	if (srcPhys is null) return failEmit(evaluation, statement, "REG-Phys: wide truncate operand has no frame slot", "ensure wide values live in frame slots");
+	immutable srcNum = doir.core.regalloc.numberOf(evaluation, entityType(evaluation, valueEntity));
+	ecrs.registry.EntityId targetType = entityType(evaluation, statement);
+	if (hasTypeArg) {
+		const typeConst = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, operands[0]);
+		targetType = (typeConst !is null && typeConst.kind == doir.core.components.semantics.ComptimeKind.entity) ? typeConst.entity : operands[0];
+	}
+	immutable dstNum = doir.core.regalloc.numberOf(evaluation, targetType);
+	prepareStatementDestination(active, evaluation, statement);
+	immutable outReg = assignReturnReg(active);
+	immutable ulong[6] words = [2, dstNum.width, dstNum.signed ? 1UL : 0UL, srcNum.signed ? 1UL : 0UL, outReg, srcPhys.value];
+	immutable ran = emitOptionalWideHook(active, evaluation, statement, "wide_int_convert", words[]);
+	return ran == doir.core.lowering.Lowered.done ? finalizeStatementDestination(active, evaluation, statement) : ran;
+}
+
+private doir.core.lowering.Lowered emitWideFloatConvert(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ecrs.registry.EntityId sourceEntity, doir.core.primitives.Number srcNum, doir.core.primitives.Number dstNum) {
+	const srcPhys = findAssignment(*active.allocation, sourceEntity);
+	const dstPhys = findAssignment(*active.allocation, statement);
+	immutable fromCode = wideFloatTypeCode(srcNum);
+	immutable toCode = wideFloatTypeCode(dstNum);
+	if (srcNum.width > 64 && dstNum.width > 64) {
+		if (srcPhys is null || dstPhys is null) return doir.core.lowering.Lowered.done;
+		immutable ulong[5] words = [fromCode, toCode, 0, srcPhys.value, dstPhys.value];
+		return emitOptionalWideHook(active, evaluation, statement, "wide_float_convert", words[]);
+	}
+	if (dstNum.width > 64) {
+		if (dstPhys is null) return doir.core.lowering.Lowered.done;
+		uint inReg;
+		inReg = 0;
+		immutable got = resolveScalarOperandReg(active, evaluation, statement, sourceEntity, inReg);
+		if (got != doir.core.lowering.Lowered.done) return got;
+		immutable ulong[5] words = [fromCode, toCode, inReg, 0, dstPhys.value];
+		return emitOptionalWideHook(active, evaluation, statement, "wide_float_convert", words[]);
+	}
+	if (srcPhys is null) return failEmit(evaluation, statement, "REG-Phys: wide conversion source has no frame slot", "ensure wide values live in frame slots");
+	prepareStatementDestination(active, evaluation, statement);
+	immutable outReg = assignReturnReg(active);
+	immutable ulong[5] words = [fromCode, toCode, outReg, srcPhys.value, 0];
+	immutable ran = emitOptionalWideHook(active, evaluation, statement, "wide_float_convert", words[]);
+	return ran == doir.core.lowering.Lowered.done ? finalizeStatementDestination(active, evaluation, statement) : ran;
+}
+
+private doir.core.lowering.Lowered emitWideConvert(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, const(char)[] path, const(ecrs.registry.EntityId)[] operands) {
+	if (path == "would_overflow.truncate")
+		return emitWideTruncateOverflow(active, evaluation, statement, operands);
+	immutable srcNum = doir.core.regalloc.numberOf(evaluation, entityType(evaluation, operands[0]));
+	immutable dstNum = doir.core.regalloc.numberOf(evaluation, entityType(evaluation, statement));
+	if (path == "numbers.float_convert")
+		return emitWideFloatConvert(active, evaluation, statement, operands[0], srcNum, dstNum);
+	const srcPhys = findAssignment(*active.allocation, operands[0]);
+	const dstPhys = findAssignment(*active.allocation, statement);
+	if (srcNum.width > 64 && dstNum.width > 64) {
+		if (srcPhys is null || dstPhys is null || srcPhys.value == dstPhys.value) return doir.core.lowering.Lowered.done;
+		return emitSysVThreeWordHook(active, evaluation, statement, "copy_frame_to_frame", dstPhys.value, srcPhys.value, 16);
+	}
+	if (path == "numbers.widen") {
+		if (dstPhys is null) return doir.core.lowering.Lowered.done;
+		uint inReg;
+		inReg = 0;
+		immutable got = resolveScalarOperandReg(active, evaluation, statement, operands[0], inReg);
+		if (got != doir.core.lowering.Lowered.done) return got;
+		immutable ulong[6] words = [0, srcNum.width, srcNum.signed ? 1UL : 0UL, dstNum.signed ? 1UL : 0UL, inReg, dstPhys.value];
+		return emitOptionalWideHook(active, evaluation, statement, "wide_int_convert", words[]);
+	}
+	if (srcPhys is null) return failEmit(evaluation, statement, "REG-Phys: wide truncate operand has no frame slot", "ensure wide values live in frame slots");
+	prepareStatementDestination(active, evaluation, statement);
+	immutable outReg = assignReturnReg(active);
+	immutable ulong[6] words = [1, dstNum.width, dstNum.signed ? 1UL : 0UL, srcNum.signed ? 1UL : 0UL, outReg, srcPhys.value];
+	immutable ran = emitOptionalWideHook(active, evaluation, statement, "wide_int_convert", words[]);
+	return ran == doir.core.lowering.Lowered.done ? finalizeStatementDestination(active, evaluation, statement) : ran;
+}
+
+private doir.core.lowering.Lowered emitWideF80Op(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, const(char)[] path, const(doir.core.components.lowering.PhysicalReg)* leftPhys, const(doir.core.components.lowering.PhysicalReg)* rightPhys, const(doir.core.components.lowering.PhysicalReg)* dstPhys, ulong rightOff) {
+	if (path == "square_root") {
+		if (dstPhys is null) return doir.core.lowering.Lowered.done;
+		immutable ulong[3] words = [1, dstPhys.value, leftPhys.value];
+		return emitOptionalWideHook(active, evaluation, statement, "wide_f80_unary", words[]);
+	}
+	if (path == "is_infinite" || path == "is_not_a_number") {
+		prepareStatementDestination(active, evaluation, statement);
+		immutable outReg = assignReturnReg(active);
+		immutable ulong[4] words = [path == "is_infinite" ? 8UL : 9UL, outReg, leftPhys.value, 0];
+		immutable ran = emitOptionalWideHook(active, evaluation, statement, "wide_f80_compare", words[]);
+		return ran == doir.core.lowering.Lowered.done ? finalizeStatementDestination(active, evaluation, statement) : ran;
+	}
+	immutable maybeOp = doir.core.regalloc.operationOf(path);
+	if (maybeOp.isNull) return failEmit(evaluation, statement, "T-Optional: unsupported f80 operation", "use standard float operations on f80");
+	if (maybeOp.get == doir.core.primitives.Operation.negate) {
+		if (dstPhys is null) return doir.core.lowering.Lowered.done;
+		immutable ulong[3] words = [0, dstPhys.value, leftPhys.value];
+		return emitOptionalWideHook(active, evaluation, statement, "wide_f80_unary", words[]);
+	}
+	bool isCmp;
+	isCmp = false;
+	immutable cmpCode = wideCompareCode(maybeOp.get, isCmp);
+	if (isCmp) {
+		prepareStatementDestination(active, evaluation, statement);
+		immutable outReg = assignReturnReg(active);
+		immutable ulong[4] words = [cmpCode, outReg, leftPhys.value, rightOff];
+		immutable ran = emitOptionalWideHook(active, evaluation, statement, "wide_f80_compare", words[]);
+		return ran == doir.core.lowering.Lowered.done ? finalizeStatementDestination(active, evaluation, statement) : ran;
+	}
+	bool isBin;
+	isBin = false;
+	immutable binCode = wideIntBinaryCode(maybeOp.get, isBin);
+	if (!isBin || binCode > 6 || rightPhys is null) return failEmit(evaluation, statement, "T-Optional: unsupported f80 binary operation", "use standard float operations on f80");
+	if (dstPhys is null) return doir.core.lowering.Lowered.done;
+	immutable ulong[4] words = [binCode, dstPhys.value, leftPhys.value, rightPhys.value];
+	return emitOptionalWideHook(active, evaluation, statement, "wide_f80_binary", words[]);
+}
+
+private doir.core.lowering.Lowered emitWideArithmeticOrQuery(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, const(char)[] path, const(ecrs.registry.EntityId)[] operands) {
+	immutable firstNum = doir.core.regalloc.numberOf(evaluation, entityType(evaluation, operands[0]));
+	const leftPhys = findAssignment(*active.allocation, operands[0]);
+	const rightPhys = operands.length >= 2 ? findAssignment(*active.allocation, operands[1]) : null;
+	const dstPhys = findAssignment(*active.allocation, statement);
+	if (leftPhys is null) return failEmit(evaluation, statement, "REG-Phys: wide operand has no frame slot", "ensure wide values live in frame slots");
+	immutable rightOff = rightPhys !is null ? rightPhys.value : 0UL;
+	if (firstNum.extendedFloat)
+		return emitWideF80Op(active, evaluation, statement, path, leftPhys, rightPhys, dstPhys, rightOff);
+	immutable signedFlag = firstNum.signed ? 1UL : 0UL;
+	if (fp.string.startsWith(path, "would_overflow.")) {
+		immutable ovOp = doir.core.regalloc.wouldOverflowOf(path);
+		bool isOv;
+		isOv = false;
+		immutable ovCode = ovOp.isNull ? 0UL : wideOverflowCode(ovOp.get, isOv);
+		if (!isOv) return failEmit(evaluation, statement, "T-Optional: unsupported wide would_overflow operation", "use standard integer would_overflow primitives");
+		prepareStatementDestination(active, evaluation, statement);
+		immutable outReg = assignReturnReg(active);
+		immutable ulong[5] words = [ovCode, signedFlag, outReg, leftPhys.value, rightOff];
+		immutable ran = emitOptionalWideHook(active, evaluation, statement, "wide_int_compare", words[]);
+		return ran == doir.core.lowering.Lowered.done ? finalizeStatementDestination(active, evaluation, statement) : ran;
+	}
+	immutable maybeOp = doir.core.regalloc.operationOf(path);
+	if (maybeOp.isNull) return failEmit(evaluation, statement, "T-Optional: unsupported 128-bit integer operation", "use standard integer or bitwise operations");
+	if (maybeOp.get == doir.core.primitives.Operation.negate || maybeOp.get == doir.core.primitives.Operation.bitwiseNot) {
+		if (dstPhys is null) return doir.core.lowering.Lowered.done;
+		immutable ulong[3] words = [maybeOp.get == doir.core.primitives.Operation.negate ? 0UL : 1UL, dstPhys.value, leftPhys.value];
+		return emitOptionalWideHook(active, evaluation, statement, "wide_int_unary", words[]);
+	}
+	bool isCmp;
+	isCmp = false;
+	immutable cmpCode = wideCompareCode(maybeOp.get, isCmp);
+	if (isCmp) {
+		prepareStatementDestination(active, evaluation, statement);
+		immutable outReg = assignReturnReg(active);
+		immutable ulong[5] words = [cmpCode, signedFlag, outReg, leftPhys.value, rightOff];
+		immutable ran = emitOptionalWideHook(active, evaluation, statement, "wide_int_compare", words[]);
+		return ran == doir.core.lowering.Lowered.done ? finalizeStatementDestination(active, evaluation, statement) : ran;
+	}
+	bool isBin;
+	isBin = false;
+	immutable binCode = wideIntBinaryCode(maybeOp.get, isBin);
+	if (!isBin || rightPhys is null) return failEmit(evaluation, statement, "T-Optional: unsupported 128-bit binary operation", "use standard integer or bitwise operations");
+	if (dstPhys is null) return doir.core.lowering.Lowered.done;
+	immutable ulong[5] words = [binCode, signedFlag, dstPhys.value, leftPhys.value, rightPhys.value];
+	return emitOptionalWideHook(active, evaluation, statement, "wide_int_binary", words[]);
+}
+
+private doir.core.lowering.Lowered tryEmitWideScalarPrimitive(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, const(char)[] path, const(ecrs.registry.EntityId)[] operands, ref bool handled) {
+	if (operands.length == 0 || !involvesWideScalar(evaluation, statement, operands)) return doir.core.lowering.Lowered.done;
+	handled = true;
+	if (path == "reinterpret_bits" || path == "stack.load" || path == "stack.store")
+		return emitWideReinterpretOrStack(active, evaluation, statement, path, operands);
+	if (path == "numbers.widen" || path == "numbers.truncate" || path == "numbers.float_convert" || path == "would_overflow.truncate")
+		return emitWideConvert(active, evaluation, statement, path, operands);
+	return emitWideArithmeticOrQuery(active, evaluation, statement, path, operands);
 }
 
 
@@ -2698,11 +3058,13 @@ private bool tryFastMetaQuery(ref BodyRunner runner, ecrs.registry.EntityId line
 		outValue = doir.core.components.semantics.Comptime([resultType], offset.get, doir.core.components.semantics.ComptimeKind.integer);
 		return true;
 	}
-	if (path == "meta.numbers.is_float" || path == "meta.numbers.is_bfloat" || path == "meta.numbers.is_signed") {
+	if (path == "meta.numbers.is_float" || path == "meta.numbers.is_bfloat" || path == "meta.numbers.is_extended_float" || path == "meta.numbers.is_signed" || path == "meta.types.is_complex") {
 		immutable flags = doir.core.types.flagsAt(*evaluation, target, doir.core.positions.end);
 		ulong bit = doir.core.components.ast.Flags.Signed;
 		if (path == "meta.numbers.is_float") bit = doir.core.components.ast.Flags.Float;
 		else if (path == "meta.numbers.is_bfloat") bit = doir.core.components.ast.Flags.BFloat;
+		else if (path == "meta.numbers.is_extended_float") bit = doir.core.components.ast.Flags.ExtendedFloat;
+		else if (path == "meta.types.is_complex") bit = doir.core.components.ast.Flags.Complex;
 		outValue = doir.core.components.semantics.Comptime([resultType], (flags & bit) != 0 ? 1UL : 0UL, doir.core.components.semantics.ComptimeKind.integer);
 		return true;
 	}

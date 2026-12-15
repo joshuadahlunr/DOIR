@@ -166,6 +166,12 @@ Typed typeLiteral(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.
 		case doir.core.components.ast.ConstantVal.Kind.negativeInteger:
 			fit = shape == doir.core.types.Shape.base && !float_ && signed && layout.get.size > 0 && fits(0 - value.integerValue - 1, layout.get.size - 1);
 			break;
+		case doir.core.components.ast.ConstantVal.Kind.wideInteger:
+			fit = shape == doir.core.types.Shape.base && !float_ && layout.get.size >= 128;
+			break;
+		case doir.core.components.ast.ConstantVal.Kind.wideNegativeInteger:
+			fit = shape == doir.core.types.Shape.base && !float_ && signed && layout.get.size >= 128;
+			break;
 		case doir.core.components.ast.ConstantVal.Kind.float_:
 			fit = shape == doir.core.types.Shape.base && float_;
 			break;

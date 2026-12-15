@@ -34,6 +34,7 @@ static import doir.core.std.memory;
 static import doir.core.std.vector;
 static import doir.core.strings;
 static import doir.core.types;
+static import doir.core.wide_numbers;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.storage;
@@ -146,7 +147,8 @@ private extern(C) HookResult fromEntityHook(void* host, ecrs.registry.EntityId, 
 			|| folded.kind == doir.core.components.semantics.ComptimeKind.bytes
 			|| folded.kind == doir.core.components.semantics.ComptimeKind.pointer
 			|| folded.kind == doir.core.components.semantics.ComptimeKind.staticPointer
-			|| folded.kind == doir.core.components.semantics.ComptimeKind.vector)
+			|| folded.kind == doir.core.components.semantics.ComptimeKind.vector
+			|| doir.core.components.semantics.isWideNumberKind(folded.kind))
 			return answer(result, *folded);
 	}
 	return answer(result, given[0]);
@@ -412,7 +414,7 @@ private bool unpackBindArguments(ref doir.core.evaluation.Evaluation evaluation,
 private ecrs.registry.EntityId boundValueTypeOf(ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.components.semantics.Comptime value) {
 	auto store = evaluation.store;
 	alias Kind = doir.core.components.semantics.ComptimeKind;
-	if (value.kind == Kind.integer || value.kind == Kind.float_ || value.kind == Kind.pointer || value.kind == Kind.vector)
+	if (value.kind == Kind.integer || value.kind == Kind.float_ || value.kind == Kind.pointer || value.kind == Kind.vector || doir.core.components.semantics.isWideNumberKind(value.kind))
 		return value.entity == ecrs.registry.invalidEntity ? ecrs.registry.invalidEntity : doir.core.types.demandThrough(evaluation, value.entity);
 	if (value.kind == Kind.entity && value.entity != ecrs.registry.invalidEntity) {
 		immutable resolved = doir.core.types.demandThrough(evaluation, value.entity);
@@ -435,6 +437,8 @@ private void unwrapMetaBoundValue(ref doir.core.evaluation.Evaluation evaluation
 		immutable valType = typed is null ? ecrs.registry.invalidEntity : doir.core.types.demandThrough(evaluation, typed.type);
 		if (literal.kind == doir.core.components.ast.ConstantVal.Kind.integer || literal.kind == doir.core.components.ast.ConstantVal.Kind.negativeInteger)
 			value = doir.core.components.semantics.Comptime([valType], literal.integerValue, doir.core.components.semantics.ComptimeKind.integer);
+		else if (literal.kind == doir.core.components.ast.ConstantVal.Kind.wideInteger || literal.kind == doir.core.components.ast.ConstantVal.Kind.wideNegativeInteger)
+			value = doir.core.components.semantics.Comptime([valType], literal.bytesValue.value, doir.core.components.semantics.ComptimeKind.wideInteger);
 		else if (literal.kind == doir.core.components.ast.ConstantVal.Kind.bytes)
 			value = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], literal.bytesValue.value, doir.core.components.semantics.ComptimeKind.bytes);
 	}
@@ -1149,6 +1153,17 @@ private HookResult fillReadOnlyPayload(
 		if (!doir.core.std.vector.readVectorBytes(evaluation, value, fp.dynarray.slice(payload))) return HookResult.failed;
 		return HookResult.done;
 	}
+	if (doir.core.components.semantics.isWideNumberKind(value.kind)) {
+		if (evaluation.strings is null) return HookResult.pending;
+		ubyte[16] raw;
+		if (!doir.core.wide_numbers.readWideBytes(*evaluation.strings, value.bits, raw)) return HookResult.failed;
+		typeEntity = value.entity;
+		sizeBytes = 16;
+		alignBytes = 16;
+		if (!fp.dynarray.resize(payload, 16)) { evaluation.refused = true; return HookResult.failed; }
+		foreach (i; 0 .. 16) payload[i] = raw[i];
+		return HookResult.done;
+	}
 	return fillReadOnlyCompositeOrPointer(evaluation, site, value, typeEntity, sizeBytes, alignBytes, payload, relocs);
 }
 
@@ -1524,9 +1539,16 @@ private enum Family : ubyte { integer, float_, overflow }
 // The number type of `t`: its width and whether it is signed or a float; invalid width 0 if it is no base type.
 private doir.core.primitives.Number numberOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity) {
 	auto layout = doir.core.types.layoutOf(evaluation, typeEntity);
-	if (layout.isNull || doir.core.types.shapeOf(*evaluation.store, typeEntity) != doir.core.types.Shape.base || layout.get.size == 0 || layout.get.size > 64) return doir.core.primitives.Number.init;
+	if (layout.isNull || doir.core.types.shapeOf(*evaluation.store, typeEntity) != doir.core.types.Shape.base) return doir.core.primitives.Number.init;
+	if (layout.get.size == 0 || (layout.get.size > 64 && layout.get.size != 128)) return doir.core.primitives.Number.init;
 	immutable flags = doir.core.types.flagsAt(evaluation, typeEntity, doir.core.positions.end);
-	return doir.core.primitives.Number(layout.get.size, (flags & doir.core.components.ast.Flags.Signed) != 0, (flags & doir.core.components.ast.Flags.Float) != 0, (flags & doir.core.components.ast.Flags.BFloat) != 0);
+	return doir.core.primitives.Number(
+		layout.get.size,
+		(flags & doir.core.components.ast.Flags.Signed) != 0,
+		(flags & doir.core.components.ast.Flags.Float) != 0,
+		(flags & doir.core.components.ast.Flags.BFloat) != 0,
+		(flags & doir.core.components.ast.Flags.ExtendedFloat) != 0,
+	);
 }
 
 // The type `prototype` returns, through its aliases: what a comparison's 0 or 1 is.
@@ -1538,6 +1560,45 @@ private ecrs.registry.EntityId returnTypeOf(ref doir.core.evaluation.Evaluation 
 	auto returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*store, functionType);
 	if (returned is null) return ecrs.registry.invalidEntity;
 	return doir.core.types.demandThrough(evaluation, returned.type);
+}
+
+private HookResult widePrimitive(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId prototype, const(doir.core.components.semantics.Comptime)[] given, doir.core.primitives.Operation operation, Family family, doir.core.primitives.Number number, doir.core.components.semantics.Comptime* result) {
+	if (evaluation.strings is null) return HookResult.pending;
+	ubyte[16] leftRaw = 0;
+	ubyte[16] rightRaw = 0;
+	if (!doir.core.wide_numbers.readWideBytes(*evaluation.strings, given[0].bits, leftRaw)) return HookResult.pending;
+	if (given.length == 2 && !doir.core.wide_numbers.readWideBytes(*evaluation.strings, given[1].bits, rightRaw)) return HookResult.pending;
+	immutable bool compares = family == Family.overflow || (operation >= doir.core.primitives.Operation.isEqual && operation <= doir.core.primitives.Operation.isPositive);
+	immutable resultType = compares ? returnTypeOf(evaluation, prototype) : given[0].entity;
+	if (resultType == ecrs.registry.invalidEntity) return HookResult.pending;
+	if (family == Family.overflow) {
+		if (number.float_) return HookResult.pending;
+		immutable sign = number.signed ? doir.core.wide_numbers.Signedness.signed : doir.core.wide_numbers.Signedness.unsigned;
+		immutable ovf = doir.core.wide_numbers.wouldOverflowInt128(operation, sign, doir.core.wide_numbers.u128FromBytes(leftRaw), doir.core.wide_numbers.u128FromBytes(rightRaw));
+		if (ovf.status == doir.core.primitives.Status.unsupported) return HookResult.pending;
+		if (ovf.status == doir.core.primitives.Status.undefined) {
+			cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "N-Undefined: this comptime evaluation meets an undefined operation, a division by zero or a shift by at least the width", undefinedHint);
+			return HookResult.failed;
+		}
+		return answer(result, doir.core.components.semantics.Comptime([resultType], ovf.bits, doir.core.components.semantics.ComptimeKind.integer));
+	}
+	immutable wideAns = number.extendedFloat
+		? doir.core.wide_numbers.evaluateF80(operation, doir.core.wide_numbers.f80FromBytes(leftRaw), doir.core.wide_numbers.f80FromBytes(rightRaw))
+		: doir.core.wide_numbers.evaluateInt128(operation, number.signed ? doir.core.wide_numbers.Signedness.signed : doir.core.wide_numbers.Signedness.unsigned, doir.core.wide_numbers.u128FromBytes(leftRaw), doir.core.wide_numbers.u128FromBytes(rightRaw));
+	if (wideAns.status == doir.core.primitives.Status.unsupported) return HookResult.pending;
+	if (wideAns.status == doir.core.primitives.Status.undefined) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "N-Undefined: this comptime evaluation meets an undefined operation, a division by zero or a shift by at least the width", undefinedHint);
+		return HookResult.failed;
+	}
+	if (compares) return answer(result, doir.core.components.semantics.Comptime([resultType], wideAns.scalar, doir.core.components.semantics.ComptimeKind.integer));
+	ulong idBits;
+	idBits = 0;
+	if (!doir.core.wide_numbers.internWideBytes(*evaluation.strings, wideAns.bytes, idBits)) {
+		evaluation.refused = true;
+		return HookResult.failed;
+	}
+	immutable kind = number.float_ ? doir.core.components.semantics.ComptimeKind.wideFloat : doir.core.components.semantics.ComptimeKind.wideInteger;
+	return answer(result, doir.core.components.semantics.Comptime([resultType], idBits, kind));
 }
 
 // Runs `operation` on the call's operands, of the type the first carries (C-Interpret); an undefined one is reported at `site`.
@@ -1555,10 +1616,12 @@ private HookResult primitive(void* host, ecrs.registry.EntityId site, ecrs.regis
 		return HookResult.done;
 	}
 	foreach (ref givenArgs; given)
-		if ((givenArgs.kind != doir.core.components.semantics.ComptimeKind.integer && givenArgs.kind != doir.core.components.semantics.ComptimeKind.float_) || givenArgs.entity == ecrs.registry.invalidEntity) return HookResult.pending;
+		if ((givenArgs.kind != doir.core.components.semantics.ComptimeKind.integer && givenArgs.kind != doir.core.components.semantics.ComptimeKind.float_ && !doir.core.components.semantics.isWideNumberKind(givenArgs.kind)) || givenArgs.entity == ecrs.registry.invalidEntity) return HookResult.pending;
 	immutable type = given[0].entity;
 	immutable number = numberOf(*evaluation, type);
 	if (number.width == 0 || (family == Family.float_) != number.float_) return HookResult.pending;
+	if (number.width > 64 || doir.core.components.semantics.isWideNumberKind(given[0].kind))
+		return widePrimitive(*evaluation, site, prototype, given, operation, family, number, result);
 	immutable secondType = given.length == 2 ? given[1].bits : 0;
 	immutable answer = family == Family.overflow ? doir.core.primitives.wouldOverflow(operation, number, given[0].bits, secondType) : doir.core.primitives.evaluate(operation, number, given[0].bits, secondType);
 	final switch (answer.status) {
@@ -1579,11 +1642,36 @@ private HookResult primitive(void* host, ecrs.registry.EntityId site, ecrs.regis
 // Which numeric conversion hook is being invoked.
 private enum Conversion : ubyte { widen, truncate, floatConvert }
 
+private HookResult wideConversion(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ecrs.registry.EntityId to, doir.core.primitives.Number from, doir.core.primitives.Number into, const doir.core.components.semantics.Comptime input, doir.core.components.semantics.Comptime* result) {
+	if (evaluation.strings is null) return HookResult.pending;
+	ubyte[16] raw = 0;
+	if (doir.core.components.semantics.isWideNumberKind(input.kind)) {
+		if (!doir.core.wide_numbers.readWideBytes(*evaluation.strings, input.bits, raw)) return HookResult.pending;
+	}
+	immutable wideAns = doir.core.wide_numbers.convertWide(from, into, raw, input.bits);
+	if (wideAns.status == doir.core.primitives.Status.unsupported) return HookResult.pending;
+	if (wideAns.status == doir.core.primitives.Status.undefined) {
+		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "N-FloatConvert: this comptime conversion gives a value the destination's type cannot hold", "convert a value that fits the destination's type, or widen the destination");
+		return HookResult.failed;
+	}
+	if (into.width > 64) {
+		ulong idBits;
+		idBits = 0;
+		if (!doir.core.wide_numbers.internWideBytes(*evaluation.strings, wideAns.bytes, idBits)) {
+			evaluation.refused = true;
+			return HookResult.failed;
+		}
+		immutable kind = into.float_ ? doir.core.components.semantics.ComptimeKind.wideFloat : doir.core.components.semantics.ComptimeKind.wideInteger;
+		return answer(result, doir.core.components.semantics.Comptime([to], idBits, kind));
+	}
+	return answer(result, doir.core.components.semantics.Comptime([to], wideAns.scalar, into.float_ ? doir.core.components.semantics.ComptimeKind.float_ : doir.core.components.semantics.ComptimeKind.integer));
+}
+
 // numbers.widen, truncate and float_convert: the operand as the type the call's destination declares (N-Convert, N-FloatConvert).
 private HookResult conversion(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, const(doir.core.components.semantics.Comptime)[] given, Conversion kind, doir.core.components.semantics.Comptime* result) {
 	auto evaluation = &evaluationOf(host);
 	auto store = evaluation.store;
-	if (given.length != 1 || (given[0].kind != doir.core.components.semantics.ComptimeKind.integer && given[0].kind != doir.core.components.semantics.ComptimeKind.float_) || given[0].entity == ecrs.registry.invalidEntity) return HookResult.pending;
+	if (given.length != 1 || (given[0].kind != doir.core.components.semantics.ComptimeKind.integer && given[0].kind != doir.core.components.semantics.ComptimeKind.float_ && !doir.core.components.semantics.isWideNumberKind(given[0].kind)) || given[0].entity == ecrs.registry.invalidEntity) return HookResult.pending;
 	auto destination = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, call);
 	if (destination is null) return HookResult.pending;
 	ecrs.registry.EntityId to = doir.core.types.demandThrough(*evaluation, destination.type);
@@ -1593,6 +1681,8 @@ private HookResult conversion(void* host, ecrs.registry.EntityId site, ecrs.regi
 	if (kind != Conversion.floatConvert && (from.float_ || into.float_)) return HookResult.pending;
 	if (kind == Conversion.widen && into.width < from.width) return HookResult.pending;
 	if (kind == Conversion.truncate && into.width > from.width) return HookResult.pending;
+	if (from.width > 64 || into.width > 64)
+		return wideConversion(*evaluation, site, to, from, into, given[0], result);
 	immutable answer = doir.core.primitives.convert(from, into, given[0].bits);
 	if (answer.status == doir.core.primitives.Status.unsupported) return HookResult.pending;
 	if (answer.status == doir.core.primitives.Status.undefined) {

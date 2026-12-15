@@ -695,7 +695,8 @@ private bool enqueueTier1SemanticReferences(ref WriterState state, ecrs.registry
 	if (const comptime = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, entity))
 		if (comptime.kind == doir.core.components.semantics.ComptimeKind.entity
 			|| comptime.kind == doir.core.components.semantics.ComptimeKind.staticPointer
-			|| comptime.kind == doir.core.components.semantics.ComptimeKind.vector)
+			|| comptime.kind == doir.core.components.semantics.ComptimeKind.vector
+			|| doir.core.components.semantics.isWideNumberKind(comptime.kind))
 			if (!enqueueTier1(state, comptime.entity)) return false;
 	if (const agg = ecrs.context.findComponent!(doir.core.components.semantics.ComptimeAggregate)(*store, entity))
 		foreach (item; fp.dynarray.slice(agg.items))

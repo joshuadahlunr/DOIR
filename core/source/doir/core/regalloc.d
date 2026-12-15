@@ -520,16 +520,38 @@ enum SysVClass : ubyte {
 	sse = 1, /// Floating-point or vector eightbyte passed in XMM registers.
 	integer = 2, /// Integer, pointer, or mixed eightbyte passed in GPRs.
 	memory = 3, /// Passed on the stack and returned through hidden `sret` in `rdi`.
+	x87 = 4, /// Low 8 bytes of an 80-bit x87 extended float (`long double`).
+	x87Up = 5, /// High 8 bytes (exponent + padding) of an 80-bit x87 extended float.
 }
 
-/// System V AMD64 psABI §3.2.3 aggregate passing and return plan.
+/// System V AMD64 psABI §3.2.3 return register convention for aggregate and wide scalar types.
+enum SysVReturnKind : ubyte {
+	normal = 0, /// Returned in `rax`/`rdx`/`xmm0`/`xmm1` per `eightbytes`.
+	sret = 1, /// Returned through caller-provided hidden `sret` pointer in `rdi`.
+	x87 = 2, /// Returned on top of the x87 stack (`st(0)`).
+	complexX87 = 3, /// Returned on the x87 stack: real in `st(0)`, imaginary in `st(1)`.
+}
+
+/// System V AMD64 psABI §3.2.3 aggregate and wide-scalar passing and return plan.
 struct SysVAggregatePlan {
 	SysVClass[2] eightbytes = [SysVClass.noClass, SysVClass.noClass]; /// Classification of up to two 8-byte chunks.
 	uint byteSize = 0; /// Storage size in bytes (`storage(T) / 8`).
 	uint alignBytes = 1; /// Alignment in bytes (`storedAlignment(T) / 8`).
 	ubyte eightbyteCount = 0; /// Number of register eightbytes (`0`, `1`, or `2`).
+	SysVReturnKind returnKind = SysVReturnKind.normal; /// Return passing convention.
 	bool isAggregate = false; /// True when the type is a struct, union, or fixed-size array.
-	bool isMemory = false; /// True when passed on stack or returned via hidden `sret`.
+	bool isWideScalar = false; /// True when the type is a `> 64`-bit scalar base type (`u128`, `i128`, `f80`).
+	bool isMemory = false; /// True when passed on the stack (not in GPR/XMM argument registers).
+
+	/// Whether values of this type occupy frame-backed slots rather than single scalar registers.
+	///
+	/// Returns: `true` for aggregates and wide (`> 64`-bit) scalars.
+	@property bool isFrameBacked() const @nogc nothrow { return isAggregate || isWideScalar; }
+
+	/// Whether System V returns values of this type through a hidden `sret` pointer in `rdi`.
+	///
+	/// Returns: `true` when returned through a caller-supplied hidden `sret` pointer.
+	@property bool usesSret() const @nogc nothrow { return (isAggregate || isWideScalar) && returnKind == SysVReturnKind.sret; }
 }
 
 /// Whether `profile` describes the 64-bit System V AMD64 calling convention (`rdi..r9`, `xmm0..xmm7`, separate banks).
@@ -594,6 +616,57 @@ bool isAggregateValueType(ref doir.core.evaluation.Evaluation evaluation, ecrs.r
 	return !layout.isNull && layout.get.size > 0;
 }
 
+/// Whether `typeEntity` is a wide scalar base type exceeding 64 bits (`u128`, `i128`, `f80`, `T-Optional`).
+///
+/// Params:
+///   evaluation = Core evaluation owning the entity store.
+///   typeEntity = Type entity to inspect.
+///
+/// Returns: `true` when `typeEntity` is a base type wider than 64 bits.
+///
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(!isWideScalarType(evaluation, ecrs.registry.invalidEntity));
+/// ---
+bool isWideScalarType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity) {
+	if (typeEntity == ecrs.registry.invalidEntity) return false;
+	immutable resolved = doir.core.types.demandThrough(evaluation, typeEntity);
+	if (resolved == ecrs.registry.invalidEntity) return false;
+	if (doir.core.types.shapeOf(*evaluation.store, resolved) != doir.core.types.Shape.base) return false;
+	const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*evaluation.store, resolved);
+	return definition !is null && definition.size > 64;
+}
+
+/// Whether `typeEntity` lives in a frame-backed stack slot (an aggregate or a wide `> 64`-bit scalar).
+///
+/// Params:
+///   evaluation = Core evaluation owning the entity store.
+///   typeEntity = Type entity to inspect.
+///
+/// Returns: `true` for structs, unions, fixed arrays, and `u128`/`i128`/`f80`.
+///
+/// Examples:
+/// ---
+/// static import doir.core.evaluation;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto evaluation = doir.core.evaluation.Evaluation(&store);
+/// scope(exit) doir.core.evaluation.free(evaluation);
+/// assert(!isFrameBackedValueType(evaluation, ecrs.registry.invalidEntity));
+/// ---
+bool isFrameBackedValueType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity) {
+	return isAggregateValueType(evaluation, typeEntity) || isWideScalarType(evaluation, typeEntity);
+}
+
 /// Returns the resolved return type entity of function `routine`, or `invalidEntity` if none.
 ///
 /// Params:
@@ -627,7 +700,37 @@ private SysVClass mergeSysVClass(SysVClass first, SysVClass second) {
 	if (second == SysVClass.noClass) return first;
 	if (first == SysVClass.memory || second == SysVClass.memory) return SysVClass.memory;
 	if (first == SysVClass.integer || second == SysVClass.integer) return SysVClass.integer;
+	if (first == SysVClass.x87 || first == SysVClass.x87Up || second == SysVClass.x87 || second == SysVClass.x87Up)
+		return SysVClass.memory;
 	return SysVClass.sse;
+}
+
+private void mergeSysVExtendedFloat(ulong baseBitOffset, doir.core.types.Layout layout, ref SysVAggregatePlan plan) {
+	immutable alignBits = layout.alignment;
+	if ((baseBitOffset % 8) != 0 || (alignBits >= 8 && (baseBitOffset % alignBits) != 0)) {
+		plan.isMemory = true;
+		return;
+	}
+	immutable startChunk = (baseBitOffset / 8) / 8;
+	if (startChunk != 0) {
+		plan.isMemory = true;
+		return;
+	}
+	plan.eightbytes[0] = mergeSysVClass(plan.eightbytes[0], SysVClass.x87);
+	plan.eightbytes[1] = mergeSysVClass(plan.eightbytes[1], SysVClass.x87Up);
+}
+
+private bool isComplexExtendedFloatAggregate(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId resolved) {
+	if ((doir.core.types.flagsAt(evaluation, resolved, doir.core.positions.end) & doir.core.components.ast.Flags.Complex) == 0)
+		return false;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
+	scope(exit) fp.dynarray.free(fields);
+	if (!doir.core.types.fieldsOf(evaluation, resolved, fields) || fp.dynarray.size(fields) != 2)
+		return false;
+	const firstDecl = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, fields[0]);
+	if (firstDecl is null) return false;
+	immutable elemType = doir.core.types.demandThrough(evaluation, firstDecl.type);
+	return (doir.core.types.flagsAt(evaluation, elemType, doir.core.positions.end) & doir.core.components.ast.Flags.ExtendedFloat) != 0;
 }
 
 private void mergeSysVSpan(ulong baseBitOffset, doir.core.types.Layout layout, SysVClass leafClass, ref SysVAggregatePlan plan) {
@@ -656,6 +759,10 @@ private void classifySysVFields(ref doir.core.evaluation.Evaluation evaluation, 
 	immutable shape = doir.core.types.shapeOf(*evaluation.store, resolved);
 	if (shape == doir.core.types.Shape.base) {
 		immutable flags = doir.core.types.flagsAt(evaluation, resolved, doir.core.positions.end);
+		if ((flags & doir.core.components.ast.Flags.ExtendedFloat) != 0) {
+			mergeSysVExtendedFloat(baseBitOffset, layout.get, plan);
+			return;
+		}
 		immutable leafClass = ((flags & doir.core.components.ast.Flags.Float) != 0 && layout.get.size >= 32) ? SysVClass.sse : SysVClass.integer;
 		mergeSysVSpan(baseBitOffset, layout.get, leafClass, plan);
 		return;
@@ -717,18 +824,28 @@ private void classifySysVFields(ref doir.core.evaluation.Evaluation evaluation, 
 /// ---
 SysVAggregatePlan classifySysV(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity) {
 	SysVAggregatePlan plan;
-	if (!isAggregateValueType(evaluation, typeEntity)) return plan;
+	immutable isAgg = isAggregateValueType(evaluation, typeEntity);
+	immutable isWide = !isAgg && isWideScalarType(evaluation, typeEntity);
+	if (!isAgg && !isWide) return plan;
 	immutable resolved = doir.core.types.demandThrough(evaluation, typeEntity);
 	immutable layout = doir.core.types.layoutOf(evaluation, resolved, doir.core.positions.end);
 	if (layout.isNull) return plan;
-	plan.isAggregate = true;
+	plan.isAggregate = isAgg;
+	plan.isWideScalar = isWide;
 	plan.byteSize = cast(uint) (doir.core.types.storage(layout.get) / 8);
 	plan.alignBytes = cast(uint) (doir.core.types.storedAlignment(layout.get) / 8);
 	if (plan.alignBytes == 0) plan.alignBytes = 1;
 	if (plan.byteSize == 0) return plan;
+	if (isAgg && plan.byteSize == 32 && isComplexExtendedFloatAggregate(evaluation, resolved)) {
+		plan.isMemory = true;
+		plan.eightbytes = [SysVClass.memory, SysVClass.memory];
+		plan.returnKind = SysVReturnKind.complexX87;
+		return plan;
+	}
 	if (plan.byteSize > 16) {
 		plan.isMemory = true;
 		plan.eightbytes = [SysVClass.memory, SysVClass.memory];
+		plan.returnKind = SysVReturnKind.sret;
 		return plan;
 	}
 	classifySysVFields(evaluation, resolved, 0, plan, 0);
@@ -736,8 +853,24 @@ SysVAggregatePlan classifySysV(ref doir.core.evaluation.Evaluation evaluation, e
 		plan.isMemory = true;
 		plan.eightbytes = [SysVClass.memory, SysVClass.memory];
 		plan.eightbyteCount = 0;
+		plan.returnKind = SysVReturnKind.sret;
 		return plan;
 	}
+	if (plan.eightbytes[0] == SysVClass.x87 && plan.eightbytes[1] == SysVClass.x87Up) {
+		plan.isMemory = true;
+		plan.eightbyteCount = 0;
+		plan.returnKind = SysVReturnKind.x87;
+		return plan;
+	}
+	if (plan.eightbytes[0] == SysVClass.x87 || plan.eightbytes[0] == SysVClass.x87Up
+		|| plan.eightbytes[1] == SysVClass.x87 || plan.eightbytes[1] == SysVClass.x87Up) {
+		plan.isMemory = true;
+		plan.eightbytes = [SysVClass.memory, SysVClass.memory];
+		plan.eightbyteCount = 0;
+		plan.returnKind = SysVReturnKind.sret;
+		return plan;
+	}
+	plan.returnKind = SysVReturnKind.normal;
 	plan.eightbyteCount = plan.byteSize <= 8 ? 1 : 2;
 	if (plan.eightbyteCount == 2 && plan.eightbytes[1] == SysVClass.noClass) plan.eightbyteCount = 1;
 	if (plan.eightbyteCount == 1 && plan.eightbytes[0] == SysVClass.noClass) plan.eightbyteCount = 0;
@@ -773,7 +906,7 @@ RegisterClass registerClassOf(ref doir.core.evaluation.Evaluation evaluation, ec
 	}
 	if ((doir.core.types.flagsAt(evaluation, resolved, doir.core.positions.end) & doir.core.components.ast.Flags.Float) != 0) {
 		const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*evaluation.store, resolved);
-		if (definition !is null && definition.size >= 32)
+		if (definition !is null && definition.size >= 32 && definition.size <= 64)
 			return RegisterClass.floating;
 	}
 	return RegisterClass.general;
@@ -816,9 +949,16 @@ doir.core.primitives.Number numberOf(ref doir.core.evaluation.Evaluation evaluat
 		return doir.core.primitives.Number(evaluation.targetPointerBits != 0 ? evaluation.targetPointerBits : size_t.sizeof * 8, false, false);
 	if (shape != doir.core.types.Shape.base) return doir.core.primitives.Number(0, false, false);
 	const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*evaluation.store, resolved);
-	if (definition is null || definition.size == 0 || definition.size > 64) return doir.core.primitives.Number(0, false, false);
+	if (definition is null || definition.size == 0 || (definition.size > 64 && definition.size != 128))
+		return doir.core.primitives.Number(0, false, false);
 	immutable flags = doir.core.types.flagsAt(evaluation, resolved, doir.core.positions.end);
-	return doir.core.primitives.Number(definition.size, (flags & doir.core.components.ast.Flags.Signed) != 0, (flags & doir.core.components.ast.Flags.Float) != 0, (flags & doir.core.components.ast.Flags.BFloat) != 0);
+	return doir.core.primitives.Number(
+		definition.size,
+		(flags & doir.core.components.ast.Flags.Signed) != 0,
+		(flags & doir.core.components.ast.Flags.Float) != 0,
+		(flags & doir.core.components.ast.Flags.BFloat) != 0,
+		(flags & doir.core.components.ast.Flags.ExtendedFloat) != 0,
+	);
 }
 
 /// Computes the element stride in bytes for a pointer type's pointee (`pointers.element_pointer`), or `1` if unavailable.
@@ -1106,7 +1246,7 @@ VariadicCallInfo variadicCallInfoOf(ref doir.core.evaluation.Evaluation evaluati
 /// assert(mizuVariadicArgBytes(evaluation, ecrs.context.addEntity(store)) == 8);
 /// ---
 uint mizuVariadicArgBytes(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type) {
-	if (isAggregateValueType(evaluation, type)) {
+	if (isFrameBackedValueType(evaluation, type)) {
 		immutable plan = classifySysV(evaluation, type);
 		return plan.byteSize == 0 ? 8 : cast(uint) fp.algorithms.alignUp(plan.byteSize, 8);
 	}
@@ -1453,21 +1593,24 @@ private bool discoverValues(ref Allocator state) {
 	auto store = evaluation.store;
 	size_t genArg = 0, floatArg = 0, vectorArg = 0, unifiedArg = 0, overflowBytes = 0;
 	immutable sysv64 = isSysV64Profile(*state.profile);
-	if (sysv64 && state.lowered.source != evaluation.program) {
+	if (state.lowered.source != evaluation.program) {
 		immutable retPlan = classifySysV(*evaluation, functionReturnTypeOf(*evaluation, state.lowered.source));
-		if (retPlan.isAggregate && retPlan.isMemory) {
+		immutable needSret = sysv64 ? retPlan.usesSret : (retPlan.isFrameBacked && retPlan.byteSize > 0);
+		if (needSret) {
 			state.result.hasSret = true;
 			state.result.sretSlotOffset = allocateSpillSlot(state, RegisterClass.general);
-			genArg = 1;
+			if (sysv64) genArg = 1;
+			else unifiedArg = 1;
 		}
 	}
 	foreach (parameter; fp.dynarray.slice(state.lowered.parameters)) {
 		if (!producesRuntimeValue(*evaluation, parameter, null, null)) continue;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, parameter);
 		immutable aggPlan = classifySysV(*evaluation, declared.type);
-		if (aggPlan.isAggregate) {
+		if (aggPlan.isFrameBacked) {
 			if (aggPlan.byteSize == 0) continue;
 			if (sysv64) advanceSysVAggregateCounters(aggPlan, genArg, floatArg, overflowBytes);
+			else ++unifiedArg;
 			immutable aggIdx = cast(uint) fp.dynarray.size(state.values);
 			if (!fp.dynarray.pushBack(state.values, ValueEntry(parameter, ecrs.registry.invalidEntity, 0, aggIdx, noRegisterHint, noRegisterHint, aggPlan.byteSize, aggPlan.alignBytes, RegisterClass.general)))
 				return refuse(state);
@@ -1548,10 +1691,10 @@ private bool discoverStatements(ref Allocator state) {
 		if (!producesRuntimeValue(*evaluation, statement, path, builtin)) continue;
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, statement);
 		immutable aggPlan = classifySysV(*evaluation, declared.type);
-		if (aggPlan.isAggregate && aggPlan.byteSize == 0) continue;
-		immutable regClass = aggPlan.isAggregate ? RegisterClass.general : registerClassOf(*evaluation, declared.type);
+		if (aggPlan.isFrameBacked && aggPlan.byteSize == 0) continue;
+		immutable regClass = aggPlan.isFrameBacked ? RegisterClass.general : registerClassOf(*evaluation, declared.type);
 		immutable index = cast(uint) fp.dynarray.size(state.values);
-		if (!fp.dynarray.pushBack(state.values, ValueEntry(statement, ecrs.registry.invalidEntity, pos, index, noRegisterHint, noRegisterHint, aggPlan.isAggregate ? aggPlan.byteSize : 0, aggPlan.isAggregate ? aggPlan.alignBytes : 1, regClass))) return refuse(state);
+		if (!fp.dynarray.pushBack(state.values, ValueEntry(statement, ecrs.registry.invalidEntity, pos, index, noRegisterHint, noRegisterHint, aggPlan.isFrameBacked ? aggPlan.byteSize : 0, aggPlan.isFrameBacked ? aggPlan.alignBytes : 1, regClass))) return refuse(state);
 	}
 	if (state.result.vaCallBufBytes > 0)
 		state.result.vaCallBufOffset = allocateAggregateSlot(state, state.result.vaCallBufBytes, 8);
@@ -2093,7 +2236,7 @@ version(unittest) {
 
 	private enum testBuiltin = "type : type = {}\nblock : type = {}\nvoid : type = {}\ndeduced_type : type = {}\npack : type = {}\nalias : type = {}\nnamespace : type = {}\n_ : type = {}\n"
 		~ "compiler : namespace = {\n"
-		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tbfloat_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
+		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tbfloat_base_type : base_type_t\n\textended_float_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
 		~ "\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n"
 		~ "\tentity : type = comptime_base_type(%64, %64)\n"
 		~ "\tpointer : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n\tdisable_lowering_provenance : () -> void\n"
@@ -2581,6 +2724,89 @@ version(unittest) {
 	assert(pArr.eightbytes[0] == SysVClass.sse, "f64[2] low eightbyte is SSE");
 	assert(pArr.eightbytes[1] == SysVClass.sse, "f64[2] high eightbyte is SSE");
 	assert(!classifySysV(fixture.evaluation, doir.core.resolution.builtinNamed(fixture.evaluation, "void")).isAggregate, "zero-size builtin void is not an aggregate");
+}
+
+@system unittest { // System V AMD64 psABI §3.2.3 wide scalar (u128, i128, f80) and x87/_Complex long double classification
+	Fixture fixture;
+	openFixture(fixture,
+		"SingleLD : type = { x : machine.f80 ; }\n"
+		~ "UnionLD : type = { a : machine.f80 ; b : machine.u128 ; }\n"
+		~ "PairLD : type = { re : machine.f80 ; im : machine.f80 ; }\n"
+		~ "ComplexLD : type = { re : machine.f80 ; im : machine.f80 ; }\n"
+		~ "ComplexF64 : type = { re : machine.f64 ; im : machine.f64 ; }\n"
+		~ "WideFields : type = { u : machine.u128 ; i : machine.i128 ; f : machine.f80 ; }\n");
+	scope(exit) closeFixture(fixture);
+
+	const decls = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, fixture.program).related);
+	immutable singleLd = doir.core.types.demandThrough(fixture.evaluation, decls[0]);
+	immutable unionLd = doir.core.types.demandThrough(fixture.evaluation, decls[1]);
+	immutable pairLd = doir.core.types.demandThrough(fixture.evaluation, decls[2]);
+	immutable complexLd = doir.core.types.demandThrough(fixture.evaluation, decls[3]);
+	immutable complexF64 = doir.core.types.demandThrough(fixture.evaluation, decls[4]);
+	immutable wideFields = doir.core.types.demandThrough(fixture.evaluation, decls[5]);
+	const wideFieldDecls = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(fixture.store, wideFields).related);
+	immutable u128Type = ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(fixture.store, wideFieldDecls[0]).type;
+	immutable i128Type = ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(fixture.store, wideFieldDecls[1]).type;
+	immutable f80Type = ecrs.context.getComponent!(doir.core.components.ast.TypeOf)(fixture.store, wideFieldDecls[2]).type;
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Flags)(fixture.store, unionLd, doir.core.components.ast.Flags(doir.core.components.ast.Flags.Union)), "marks UnionLD union");
+	if (unionLd < fp.dynarray.size(fixture.evaluation.layouts))
+		fixture.evaluation.layouts[unionLd].valid = false;
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Flags)(fixture.store, complexLd, doir.core.components.ast.Flags(doir.core.components.ast.Flags.Complex)), "marks ComplexLD complex");
+	assert(ecrs.context.setComponent!(doir.core.components.ast.Flags)(fixture.store, complexF64, doir.core.components.ast.Flags(doir.core.components.ast.Flags.Complex)), "marks ComplexF64 complex");
+
+	immutable pU128 = classifySysV(fixture.evaluation, u128Type);
+	assert(pU128.isWideScalar, "u128 is a wide scalar");
+	assert(pU128.isFrameBacked, "u128 is frame-backed");
+	assert(!pU128.isMemory, "u128 passes in integer registers");
+	assert(pU128.byteSize == 16, "u128 is 16 bytes");
+	assert(pU128.alignBytes == 16, "u128 is 16-byte aligned");
+	assert(pU128.eightbyteCount == 2, "u128 spans two eightbytes");
+	assert(pU128.eightbytes[0] == SysVClass.integer, "u128 low eightbyte is INTEGER");
+	assert(pU128.eightbytes[1] == SysVClass.integer, "u128 high eightbyte is INTEGER");
+	assert(pU128.returnKind == SysVReturnKind.normal, "u128 returns in rax:rdx");
+
+	immutable pI128 = classifySysV(fixture.evaluation, i128Type);
+	assert(pI128.isWideScalar, "i128 is a wide scalar");
+	assert(!pI128.isMemory, "i128 passes in registers");
+	assert(pI128.returnKind == SysVReturnKind.normal, "i128 returns in rax:rdx");
+
+	immutable pF80 = classifySysV(fixture.evaluation, f80Type);
+	assert(pF80.isWideScalar, "f80 is a wide scalar");
+	assert(pF80.isMemory, "f80 passes on stack");
+	assert(!pF80.usesSret, "f80 does not use sret");
+	assert(pF80.byteSize == 16, "f80 is 16 bytes");
+	assert(pF80.alignBytes == 16, "f80 is 16-byte aligned");
+	assert(pF80.returnKind == SysVReturnKind.x87, "f80 returns in x87 st(0)");
+
+	immutable pSingle = classifySysV(fixture.evaluation, singleLd);
+	assert(pSingle.isAggregate, "SingleLD is an aggregate");
+	assert(pSingle.isMemory, "SingleLD passes on stack");
+	assert(!pSingle.usesSret, "SingleLD does not use sret");
+	assert(pSingle.returnKind == SysVReturnKind.x87, "struct { f80 } returns in x87 st(0)");
+
+	immutable pUnion = classifySysV(fixture.evaluation, unionLd);
+	assert(pUnion.isAggregate, "UnionLD is an aggregate");
+	assert(!pUnion.isMemory, "UnionLD passes in registers");
+	assert(pUnion.eightbytes[0] == SysVClass.integer, "UnionLD low eightbyte merges to INTEGER");
+	assert(pUnion.eightbytes[1] == SysVClass.integer, "UnionLD high eightbyte merges to INTEGER");
+
+	immutable pPair = classifySysV(fixture.evaluation, pairLd);
+	assert(pPair.isAggregate, "PairLD is an aggregate");
+	assert(pPair.isMemory, "PairLD passes on stack");
+	assert(pPair.usesSret, "plain struct { f80, f80 } uses hidden sret");
+	assert(pPair.returnKind == SysVReturnKind.sret, "plain struct { f80, f80 } returnKind is sret");
+
+	immutable pComplexLd = classifySysV(fixture.evaluation, complexLd);
+	assert(pComplexLd.isAggregate, "ComplexLD is an aggregate");
+	assert(pComplexLd.isMemory, "ComplexLD passes on stack");
+	assert(!pComplexLd.usesSret, "_Complex long double does not use sret");
+	assert(pComplexLd.returnKind == SysVReturnKind.complexX87, "_Complex long double returns in st(0)/st(1)");
+
+	immutable pComplexF64 = classifySysV(fixture.evaluation, complexF64);
+	assert(pComplexF64.isAggregate, "ComplexF64 is an aggregate");
+	assert(!pComplexF64.isMemory, "ComplexF64 passes in XMM registers");
+	assert(pComplexF64.eightbytes[0] == SysVClass.sse, "ComplexF64 low eightbyte is SSE");
+	assert(pComplexF64.eightbytes[1] == SysVClass.sse, "ComplexF64 high eightbyte is SSE");
 }
 
 @system unittest { // stack.allocate_aligned aligns slot offsets and bumps stackFrameAlignment and stackFrameBytes

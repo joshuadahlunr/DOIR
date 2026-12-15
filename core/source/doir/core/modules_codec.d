@@ -882,8 +882,12 @@ private bool copyAstBindings(ref const ecrs.context.Context source, ref StagingM
 		if (!ecrs.context.setComponent!(doir.core.components.ast.Call)(*destination, stagedEntity, doir.core.components.ast.Call([stageEntity(map, call.callee)]))) return false;
 	if (const constant = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(source, hostEntity)) {
 		doir.core.components.ast.ConstantVal copy = *constant;
-		if (copy.kind == doir.core.components.ast.ConstantVal.Kind.bytes)
+		if (copy.kind == doir.core.components.ast.ConstantVal.Kind.bytes
+			|| copy.kind == doir.core.components.ast.ConstantVal.Kind.wideInteger
+			|| copy.kind == doir.core.components.ast.ConstantVal.Kind.wideNegativeInteger)
 			copy.bytesValue = mapString(tables, copy.bytesValue);
+		if (copy.rawText != doir.core.strings.unnamed)
+			copy.rawText = mapString(tables, copy.rawText);
 		if (!ecrs.context.setComponent!(doir.core.components.ast.ConstantVal)(*destination, stagedEntity, copy)) return false;
 	}
 	if (const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(source, hostEntity))
@@ -1010,7 +1014,7 @@ private bool copySemanticAndSourceComponents(ref const ecrs.context.Context sour
 		if (comptime.kind != doir.core.components.semantics.ComptimeKind.pointer && comptime.kind != doir.core.components.semantics.ComptimeKind.coreAttribute) {
 			doir.core.components.semantics.Comptime copy = *comptime;
 			copy.entity = stageEntity(map, copy.entity);
-			if (copy.kind == doir.core.components.semantics.ComptimeKind.bytes || copy.kind == doir.core.components.semantics.ComptimeKind.vector)
+			if (doir.core.components.semantics.isInternedBytesKind(copy.kind))
 				copy.bits = mapString(tables, doir.core.strings.StringId(cast(uint) copy.bits)).value;
 			if (!ecrs.context.setComponent!(doir.core.components.semantics.Comptime)(*destination, stagedEntity, copy)) return false;
 		}
@@ -1021,7 +1025,7 @@ private bool copySemanticAndSourceComponents(ref const ecrs.context.Context sour
 		foreach (item; fp.dynarray.slice(agg.items)) {
 			doir.core.components.semantics.Comptime copy = item;
 			copy.entity = stageEntity(map, copy.entity);
-			if (copy.kind == doir.core.components.semantics.ComptimeKind.bytes || copy.kind == doir.core.components.semantics.ComptimeKind.vector)
+			if (doir.core.components.semantics.isInternedBytesKind(copy.kind))
 				copy.bits = mapString(tables, doir.core.strings.StringId(cast(uint) copy.bits)).value;
 			if (!fp.dynarray.pushBack(outAgg.items, copy)) return false;
 		}
@@ -1033,7 +1037,7 @@ private bool copySemanticAndSourceComponents(ref const ecrs.context.Context sour
 			doir.core.components.semantics.PackItem copy = item;
 			copy.source = stageEntity(map, copy.source);
 			copy.value.entity = stageEntity(map, copy.value.entity);
-			if (copy.value.kind == doir.core.components.semantics.ComptimeKind.bytes || copy.value.kind == doir.core.components.semantics.ComptimeKind.vector)
+			if (doir.core.components.semantics.isInternedBytesKind(copy.value.kind))
 				copy.value.bits = mapString(tables, doir.core.strings.StringId(cast(uint) copy.value.bits)).value;
 			if (!fp.dynarray.pushBack(outPack.items, copy)) return false;
 		}
@@ -1099,9 +1103,14 @@ package(doir.core) bool remapSplicedMetadata(
 private void remapEntityStringsAndPositions(ref ecrs.context.Context store, ecrs.registry.EntityId entity, const(doir.core.strings.StringId)[] stringMap, const(doir.core.positions.Position)[] posMap) {
 	if (auto name = ecrs.context.findForWriting!(doir.core.components.ast.Name)(store, entity))
 		name.value = lookupString(stringMap, name.value);
-	if (auto constant = ecrs.context.findForWriting!(doir.core.components.ast.ConstantVal)(store, entity))
-		if (constant.kind == doir.core.components.ast.ConstantVal.Kind.bytes)
+	if (auto constant = ecrs.context.findForWriting!(doir.core.components.ast.ConstantVal)(store, entity)) {
+		if (constant.kind == doir.core.components.ast.ConstantVal.Kind.bytes
+			|| constant.kind == doir.core.components.ast.ConstantVal.Kind.wideInteger
+			|| constant.kind == doir.core.components.ast.ConstantVal.Kind.wideNegativeInteger)
 			constant.bytesValue = lookupString(stringMap, constant.bytesValue);
+		if (constant.rawText != doir.core.strings.unnamed)
+			constant.rawText = lookupString(stringMap, constant.rawText);
+	}
 	if (auto item = ecrs.context.findForWriting!(doir.core.components.ast.LookupTypeOf)(store, entity))
 		item.name = lookupString(stringMap, item.name);
 	if (auto item = ecrs.context.findForWriting!(doir.core.components.ast.LookupFunctionReturn)(store, entity))
@@ -1127,15 +1136,15 @@ private void remapEntityStringsAndPositions(ref ecrs.context.Context store, ecrs
 		linker.symbolVersion = lookupString(stringMap, linker.symbolVersion);
 	}
 	if (auto comptime = ecrs.context.findForWriting!(doir.core.components.semantics.Comptime)(store, entity))
-		if (comptime.kind == doir.core.components.semantics.ComptimeKind.bytes || comptime.kind == doir.core.components.semantics.ComptimeKind.vector)
+		if (doir.core.components.semantics.isInternedBytesKind(comptime.kind))
 			comptime.bits = lookupString(stringMap, doir.core.strings.StringId(cast(uint) comptime.bits)).value;
 	if (auto agg = ecrs.context.findForWriting!(doir.core.components.semantics.ComptimeAggregate)(store, entity))
 		foreach (ref item; fp.dynarray.slice(agg.items))
-			if (item.kind == doir.core.components.semantics.ComptimeKind.bytes || item.kind == doir.core.components.semantics.ComptimeKind.vector)
+			if (doir.core.components.semantics.isInternedBytesKind(item.kind))
 				item.bits = lookupString(stringMap, doir.core.strings.StringId(cast(uint) item.bits)).value;
 	if (auto pack = ecrs.context.findForWriting!(doir.core.components.semantics.PackValue)(store, entity))
 		foreach (ref item; fp.dynarray.slice(pack.items))
-			if (item.value.kind == doir.core.components.semantics.ComptimeKind.bytes || item.value.kind == doir.core.components.semantics.ComptimeKind.vector)
+			if (doir.core.components.semantics.isInternedBytesKind(item.value.kind))
 				item.value.bits = lookupString(stringMap, doir.core.strings.StringId(cast(uint) item.value.bits)).value;
 	if (auto pos = ecrs.context.findForWriting!(doir.core.components.source.LexicalPosition)(store, entity))
 		pos.at = lookupPosition(posMap, pos.at);

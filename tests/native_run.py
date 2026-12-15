@@ -765,6 +765,99 @@ def check_variadic_lib_and_negatives():
 	return []
 
 
+def check_wide_abi_and_optional():
+	"""Verifies mixed-C `u128`/`i128`/`f80`/`_Complex long double` `.o`/`.so` ABI interop with `wide_abi_host.c`, `T-Optional` absence on x86-32, and `std.types.complex` validation diagnostics."""
+	lib_src = (NATIVE_DIR / "wide_abi_lib.doir").resolve()
+	with tempfile.TemporaryDirectory() as directory:
+		out_dir = pathlib.Path(directory)
+		script = NATIVE_DIR / f".build_wide_abi_lib_{os.getpid()}.doir"
+		try:
+			script.write_text(
+				"// backends: backends.linux_elf.doir\n"
+				f'src : compiler.byte_pointer = "{lib_src.as_posix()}"\n'
+				'out_o : compiler.byte_pointer = "wide_abi_lib.o"\n'
+				'out_so : compiler.byte_pointer = "libwide_abi_lib.so"\n'
+				"_ : compiler.pointer_sized = compiler.build.object_file(src, targets.linux, out_o)\n"
+				"_ : compiler.pointer_sized = compiler.build.native_library(src, targets.linux, out_so)\n",
+				encoding="utf-8",
+			)
+			built = build_program(script, directory)
+		finally:
+			if script.exists():
+				script.unlink()
+		if built.returncode != 0:
+			return [f"wide_abi_lib: .o/.so build failed (exit {built.returncode}): {built.stderr.strip()}"]
+		obj_path = out_dir / "wide_abi_lib.o"
+		so_path = out_dir / "libwide_abi_lib.so"
+		if not obj_path.exists() or not so_path.exists():
+			return ["wide_abi_lib: missing `.o` or `.so` artifact"]
+		cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+		if can_execute_linux_x64() and cc is not None:
+			host_c = NATIVE_DIR / "wide_abi_host.c"
+			bin_o = out_dir / "wide_abi_o"
+			comp_o = subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", str(host_c), str(obj_path), "-lm", "-o", str(bin_o)], capture_output=True, text=True, timeout=30)
+			if comp_o.returncode != 0:
+				return [f"wide_abi_lib .o link failed:\n{comp_o.stderr.strip()}"]
+			run_o = subprocess.run([str(bin_o)], capture_output=True, text=True, timeout=30)
+			if run_o.returncode != 0 or run_o.stdout != "wide_abi_host ok\n":
+				return [f"wide_abi_lib .o run failed (exit {run_o.returncode}, stdout={run_o.stdout!r}): {run_o.stderr.strip()}"]
+			bin_so = out_dir / "wide_abi_so"
+			comp_so = subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--export-dynamic", str(host_c), str(so_path), f"-Wl,-rpath,{directory}", "-lm", "-o", str(bin_so)], capture_output=True, text=True, timeout=30)
+			if comp_so.returncode != 0:
+				return [f"wide_abi_lib .so link failed:\n{comp_so.stderr.strip()}"]
+			run_so = subprocess.run([str(bin_so)], capture_output=True, text=True, timeout=30)
+			if run_so.returncode != 0 or run_so.stdout != "wide_abi_host ok\n":
+				return [f"wide_abi_lib .so run failed (exit {run_so.returncode}, stdout={run_so.stdout!r}): {run_so.stderr.strip()}"]
+		# Positive T-Optional probe: x86-32 backend omits `u128`/`i128`/`f80` and compiles cleanly.
+		opt_probe = NATIVE_DIR / f".pos_wide_opt32_{os.getpid()}.doir"
+		try:
+			opt_probe.write_text(
+				"// backends: backends.linux_elf32.doir\n"
+				"%128 : std.pointer_sized = 128\n"
+				"%80 : std.pointer_sized = 80\n"
+				"c0 : std.numbers.u1 = 0\n"
+				"c1 : std.numbers.u1 = 1\n"
+				"has_u : std.numbers.u1 = std.numbers.integer_available(%128, c0)\n"
+				"has_i : std.numbers.u1 = std.numbers.integer_available(%128, c1)\n"
+				"has_f : std.numbers.u1 = std.numbers.float_available(%80)\n"
+				"no_u : std.numbers.u1 = std.logical_not(has_u)\n"
+				"no_i : std.numbers.u1 = std.logical_not(has_i)\n"
+				"no_f : std.numbers.u1 = std.logical_not(has_f)\n"
+				'msg : std.c_string = "x86-32 must omit optional u128/i128/f80"\n'
+				"_ : void = std.diagnostics.assert(no_u, msg)\n"
+				"_ : void = std.diagnostics.assert(no_i, msg)\n"
+				"_ : void = std.diagnostics.assert(no_f, msg)\n"
+				"z : std.numbers.u8 = 0\n"
+				"z_rt : std.numbers.u8 = std.comptime_to_runtime(z)\n"
+				"_ : void = std.os.process.exit(z_rt)\n",
+				encoding="utf-8",
+			)
+			opt_ran = build_program(opt_probe, directory)
+		finally:
+			if opt_probe.exists():
+				opt_probe.unlink()
+		if opt_ran.returncode != 0:
+			return [f"wide T-Optional probe on linux32 failed (exit {opt_ran.returncode}):\n{opt_ran.stderr.strip()}"]
+		# Negative diagnostics for `std.types.complex` validation (`M-Flag`).
+		negatives = (
+			("complex_int", "// backends: backends.linux_elf.doir\nBad : type = { a : std.numbers.i64 ; b : std.numbers.i64 ; }\n_ : type = std.types.complex(Bad)\n", "M-Flag:"),
+			("complex_union", "// backends: backends.linux_elf.doir\nBad : type = { a : std.numbers.f64 ; b : std.numbers.f64 ; }\n_ : type = std.types.union(Bad)\n_ : type = std.types.complex(Bad)\n", "M-Flag:"),
+			("complex_three", "// backends: backends.linux_elf.doir\nBad : type = { a : std.numbers.f64 ; b : std.numbers.f64 ; c : std.numbers.f64 ; }\n_ : type = std.types.complex(Bad)\n", "M-Flag:"),
+		)
+		for tag, src_text, rule in negatives:
+			neg_path = NATIVE_DIR / f".neg_wide_{tag}_{os.getpid()}.doir"
+			try:
+				neg_path.write_text(src_text, encoding="utf-8")
+				ran = build_program(neg_path, directory)
+			finally:
+				if neg_path.exists():
+					neg_path.unlink()
+			out_text = ran.stdout + ran.stderr
+			if ran.returncode == 0 or rule not in out_text:
+				return [f"wide negative `{tag}` expected `{rule}` failure, got rc={ran.returncode}:\n{out_text.strip()}"]
+	return []
+
+
 def check_debug_print():
 	"""Verifies `doir --debug-print` prints ECRS-annotated source IR and lowered flat-ANF IR without writing artifacts."""
 	with tempfile.TemporaryDirectory() as directory:
@@ -807,6 +900,8 @@ def main():
 		("static_relocs .o/.so/negatives", check_static_relocs_lib_and_negatives),
 		("variadic.doir", lambda: check_linux_elf("variadic.doir", "variadic ok\n", 0, ("vsnprintf", "strcmp", "write", "exit"))),
 		("variadic .o/.so/negatives", check_variadic_lib_and_negatives),
+		("wide_numbers.doir", lambda: check_linux_elf("wide_numbers.doir", "wide_numbers ok\n", 0, ("write", "exit"))),
+		("wide_abi .o/.so/T-Optional", check_wide_abi_and_optional),
 		("fp_tail.doir", lambda: check_linux_elf("fp_tail.doir", "fp_tail ok\n", 0, ("write", "exit"))),
 		("sysv_abi.doir", check_sysv_abi),
 		("multipath_lib.doir", lambda: check_linux_elf("multipath_lib.doir", "multipath ok\n", 0, ("write", "exit", "dlopen", "dlsym"))),

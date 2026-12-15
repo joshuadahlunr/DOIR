@@ -270,11 +270,14 @@ export compiler_impl : namespace = {
 	_ : type = compiler.never_comptime(uses_xmm_t)
 	uses_xmm : uses_xmm_t = {
 		%32 : compiler.pointer_sized = 32
+		%64 : compiler.pointer_sized = 64
 		is_vec : machine.u1 = std.meta.types.is_vector(arg_type)
 		is_flt : machine.u1 = std.meta.numbers.is_float(arg_type)
 		bits : compiler.pointer_sized = std.meta.types.size_bits(arg_type)
-		wide_flt : machine.u1 = std.integer.is_greater_equal(bits, %32)
-		scalar_xmm : machine.u1 = std.logical_and(is_flt, wide_flt)
+		ge32 : machine.u1 = std.integer.is_greater_equal(bits, %32)
+		le64 : machine.u1 = std.integer.is_less_equal(bits, %64)
+		sse_flt : machine.u1 = std.logical_and(ge32, le64)
+		scalar_xmm : machine.u1 = std.logical_and(is_flt, sse_flt)
 		ans : machine.u1 = std.logical_or(is_vec, scalar_xmm)
 		_ : _ = std.return(ans)
 	}
@@ -955,17 +958,29 @@ export compiler_impl : namespace = {
 		zero : compiler.pointer_sized = 0
 		one : compiler.pointer_sized = 1
 		two : compiler.pointer_sized = 2
+		four : compiler.pointer_sized = 4
 		eight : compiler.pointer_sized = 8
+		pf2 : compiler.pointer_sized = 0xF2
+		pf3 : compiler.pointer_sized = 0xF3
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		_ : void = lea_frame_slot(machine.r10, dummy, frame_offset)
 		eb0_sse : machine.u1 = std.integer.is_equal(eb0_class, one)
 		eb0_int : machine.u1 = std.integer.is_equal(eb0_class, two)
 		eb1_sse : machine.u1 = std.integer.is_equal(eb1_class, one)
 		eb1_int : machine.u1 = std.integer.is_equal(eb1_class, two)
 		over8 : machine.u1 = std.integer.is_greater(byte_count, eight)
 		eb0_bytes : compiler.pointer_sized = x64.pick(over8, eight, byte_count)
-		eb0_reg : compiler.assembler.register = x64.pick_reg(eb0_sse, machine.xmm0, machine.rax)
 		eb0_used : machine.u1 = std.logical_or(eb0_sse, eb0_int)
 		do_eb0 : block = {
-			_ : void = load_frame_eightbyte(eb0_reg, frame_offset, zero, eb0_bytes)
+			eb0_flt_blk : block = {
+				small4 : machine.u1 = std.integer.is_less_equal(eb0_bytes, four)
+				pref : compiler.pointer_sized = x64.pick(small4, pf3, pf2)
+				_ : compiler.pointer_sized = x64.load_sse_mem(pref, machine.xmm0, machine.r10, zero)
+			}
+			eb0_gpr_blk : block = {
+				_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, zero)
+			}
+			_ : void = std.if(eb0_sse, eb0_flt_blk, eb0_gpr_blk)
 		}
 		no_eb0 : block = {}
 		_ : void = std.if(eb0_used, do_eb0, no_eb0)
@@ -974,8 +989,15 @@ export compiler_impl : namespace = {
 			eb1_bytes : compiler.pointer_sized = std.integer.subtract(byte_count, eight)
 			eb1_sse_reg : compiler.assembler.register = x64.pick_reg(eb0_sse, machine.xmm1, machine.xmm0)
 			eb1_int_reg : compiler.assembler.register = x64.pick_reg(eb0_int, machine.rdx, machine.rax)
-			eb1_reg : compiler.assembler.register = x64.pick_reg(eb1_sse, eb1_sse_reg, eb1_int_reg)
-			_ : void = load_frame_eightbyte(eb1_reg, frame_offset, eight, eb1_bytes)
+			eb1_flt_blk : block = {
+				small4 : machine.u1 = std.integer.is_less_equal(eb1_bytes, four)
+				pref : compiler.pointer_sized = x64.pick(small4, pf3, pf2)
+				_ : compiler.pointer_sized = x64.load_sse_mem(pref, eb1_sse_reg, machine.r10, eight)
+			}
+			eb1_gpr_blk : block = {
+				_ : compiler.pointer_sized = x64.load64(eb1_int_reg, machine.r10, eight)
+			}
+			_ : void = std.if(eb1_sse, eb1_flt_blk, eb1_gpr_blk)
 		}
 		no_eb1 : block = {}
 		_ : void = std.if(eb1_used, do_eb1, no_eb1)
@@ -1506,3 +1528,7 @@ export compiler_impl : namespace = {
 	}
 	bridges : namespace = {}
 }
+
+// Optional 128-bit integer (`u128`/`i128`) and x87 80-bit extended float (`f80`) ISA/ABI extension (`T-Optional`, `H-Det`).
+x86_64_wide_path : compiler.byte_pointer = "../architectures/architecture.x86.64.wide.doir"
+_ : compiler.pointer_sized = compiler.paste_file(x86_64_wide_path)

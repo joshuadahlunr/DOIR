@@ -42,6 +42,7 @@ enum Builtin : ubyte {
 	signedBaseType, /// `compiler.signed_base_type`: `Integer | Signed`, and the signed discriminator (`S-Numeric`).
 	floatBaseType, /// `compiler.float_base_type`: `Float`, and the float discriminator (`S-Numeric`).
 	bfloatBaseType, /// `compiler.bfloat_base_type`: `Float | BFloat`, and the bfloat discriminator (`S-Numeric`, `N-Float`).
+	extendedFloatBaseType, /// `compiler.extended_float_base_type`: `Float | ExtendedFloat`, and the extended-float discriminator (`S-Numeric`, `N-Float`, `T-Optional`).
 	pointer, /// `compiler.pointer(T)`, the pointer to `T` (`M-Ctor`).
 	alwaysComptime, /// `compiler.always_comptime(t)`, the floor's `AlwaysComptime` modifier (`M-Flag`).
 	alwaysInline, /// `compiler.always_inline(t)`, the floor's `Inline` modifier (`M-Flag`).
@@ -52,13 +53,13 @@ enum Builtin : ubyte {
 }
 
 private static immutable string[Builtin.max + 1] builtinNames = [
-	"", "base_type", "comptime_base_type", "signed_base_type", "float_base_type", "bfloat_base_type",
+	"", "base_type", "comptime_base_type", "signed_base_type", "float_base_type", "bfloat_base_type", "extended_float_base_type",
 	"pointer", "always_comptime", "always_inline", "never_comptime", "mark_terminator", "runtime_variadic", "disable_lowering_provenance",
 ];
 
 // The flag each floor modifier applies, 0 for a builtin that is no modifier.
 private static immutable ulong[Builtin.max + 1] modifierFlag = [
-	0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0,
 	doir.core.components.ast.Flags.AlwaysComptime,
 	doir.core.components.ast.Flags.Inline,
 	doir.core.components.ast.Flags.NeverComptime,
@@ -151,6 +152,10 @@ private Folded foldBaseType(ref doir.core.evaluation.Evaluation evaluation, ecrs
 		case Builtin.bfloatBaseType:
 			unique = doir.core.components.ast.ReservedUnique.bfloat;
 			flags = doir.core.components.ast.Flags.Float | doir.core.components.ast.Flags.BFloat;
+			break;
+		case Builtin.extendedFloatBaseType:
+			unique = doir.core.components.ast.ReservedUnique.extendedFloat;
+			flags = doir.core.components.ast.Flags.Float | doir.core.components.ast.Flags.ExtendedFloat;
 			break;
 	}
 	if (!ecrs.context.setComponent!(doir.core.components.ast.TypeDefinition)(*store, declaration, doir.core.components.ast.TypeDefinition(cast(size_t) size.integerValue, cast(size_t) alignment.integerValue, unique))

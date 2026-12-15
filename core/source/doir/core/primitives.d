@@ -21,12 +21,13 @@ version(unittest) static import fp.algorithms;
 
 // --- types -------------------------------------------------------------------
 
-/// What a primitive's operands are: an integer of `width` bits, `signed` or not, or a float of `width` bits (`f16`, `bf16`, `f32`, or `f64`).
+/// What a primitive's operands are: an integer of `width` bits, `signed` or not, or a float of `width` bits (`f16`, `bf16`, `f32`, `f64`, or x87 `f80`).
 struct Number {
-	ulong width; /// Bits, 1 to 64.
+	ulong width; /// Storage width in bits (`1..64`, or `128` for `u128`/`i128`/`f80`).
 	bool signed; /// Read as two's complement.
-	bool float_; /// An IEEE 754 binary float (`f16`, `bf16`, `f32`, or `f64`).
+	bool float_; /// An IEEE 754 binary float (`f16`, `bf16`, `f32`, `f64`, or `f80`).
 	bool bfloat = false; /// True for brain floating-point (`bf16`), false for standard IEEE binary formats.
+	bool extendedFloat = false; /// True for 80-bit IEEE extended floating-point (`f80`, stored in 128 bits on x86-64).
 }
 
 /// The primitives.
@@ -189,6 +190,7 @@ private F floatOf(F)(ulong bits) @trusted {
 /// ---
 bool isSupportedFloat(Number numberType) {
 	if (!numberType.float_) return false;
+	if (numberType.extendedFloat) return numberType.width == 128 && !numberType.bfloat;
 	if (numberType.bfloat) return numberType.width == 16;
 	return numberType.width == 16 || numberType.width == 32 || numberType.width == 64;
 }
@@ -294,7 +296,7 @@ private Answer floatOperation16(Operation operation, Number numberType, ulong le
 /// ---
 Answer evaluate(Operation operation, Number numberType, ulong leftBits, ulong rightBits) {
 	if (numberType.float_) {
-		if (!isSupportedFloat(numberType)) return Answer(0, Status.unsupported);
+		if (!isSupportedFloat(numberType) || numberType.extendedFloat) return Answer(0, Status.unsupported);
 		if (numberType.width == 16) return floatOperation16(operation, numberType, leftBits, rightBits);
 		if (numberType.width == 32) return floatOperation!float(operation, floatOf!float(leftBits), floatOf!float(rightBits));
 		return floatOperation!double(operation, floatOf!double(leftBits), floatOf!double(rightBits));
@@ -330,7 +332,7 @@ Answer evaluate(Operation operation, Number numberType, ulong leftBits, ulong ri
 Answer convert(Number from, Number to, ulong inputBits) {
 	if ((!from.float_ && (from.width == 0 || from.width > 64)) || (!to.float_ && (to.width == 0 || to.width > 64))) return Answer(0, Status.unsupported);
 	if (!from.float_ && !to.float_) return Answer((from.signed ? cast(ulong) signedOf(inputBits, from.width) : inputBits & maskOf(from.width)) & maskOf(to.width));
-	if ((from.float_ && !isSupportedFloat(from)) || (to.float_ && !isSupportedFloat(to))) return Answer(0, Status.unsupported);
+	if ((from.float_ && (!isSupportedFloat(from) || from.extendedFloat)) || (to.float_ && (!isSupportedFloat(to) || to.extendedFloat))) return Answer(0, Status.unsupported);
 	immutable double value = from.float_ ? decodeFloat64(from, inputBits) : 0.0;
 	if (!to.float_) {
 		if (value != value) return Answer(0, Status.undefined);

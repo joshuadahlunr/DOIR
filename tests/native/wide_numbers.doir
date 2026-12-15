@@ -1,0 +1,545 @@
+// backends: backends.linux_elf.doir
+// End-to-end verification of optional `u128`, `i128`, `f80` (80-bit extended float), and `std.types.complex` (`T-Optional`, `H-Det`, `N-Float`, `N-Overflow`).
+// Runs identically on Linux x86-64 ELF (`tests/native_run.py`) and ISO C11 (`tests/c_run.py`).
+
+u1 : alias = std.numbers.u1
+u8 : alias = std.numbers.u8
+i32 : alias = std.numbers.i32
+u64 : alias = std.numbers.u64
+i64 : alias = std.numbers.i64
+u128 : alias = std.numbers.u128
+i128 : alias = std.numbers.i128
+f64 : alias = std.numbers.f64
+f80 : alias = std.numbers.f80
+ptr_sz : alias = std.pointer_sized
+byte_ptr : alias = std.byte_pointer
+u128_ptr : type = std.types.pointer(u128)
+f80_ptr : type = std.types.pointer(f80)
+va_ptr : type = std.types.pointer(std.variadic.list)
+
+PairLD : type = {
+	re : f80
+	im : f80
+}
+ComplexLD : type = {
+	re : f80
+	im : f80
+}
+_ : type = std.types.complex(ComplexLD)
+
+ComplexF64 : type = {
+	re : f64
+	im : f64
+}
+_ : type = std.types.complex(ComplexF64)
+
+// Comptime availability, reflection, layout, and constant-folding checks.
+%128 : ptr_sz = 128
+%80 : ptr_sz = 80
+%256 : ptr_sz = 256
+c_u0 : u1 = 0
+c_u1 : u1 = 1
+has_u128 : u1 = std.numbers.integer_available(%128, c_u0)
+has_i128 : u1 = std.numbers.integer_available(%128, c_u1)
+has_f80 : u1 = std.numbers.float_available(%80)
+e_u128 : std.meta.entity = std.meta.entity_of(u128)
+e_f80 : std.meta.entity = std.meta.entity_of(f80)
+e_f64 : std.meta.entity = std.meta.entity_of(f64)
+e_cld : std.meta.entity = std.meta.entity_of(ComplexLD)
+e_pld : std.meta.entity = std.meta.entity_of(PairLD)
+e_cf64 : std.meta.entity = std.meta.entity_of(ComplexF64)
+
+f80_ext : u1 = std.meta.numbers.is_extended_float(e_f80)
+f64_ext : u1 = std.meta.numbers.is_extended_float(e_f64)
+cld_is_cx : u1 = std.meta.types.is_complex(e_cld)
+pld_is_cx : u1 = std.meta.types.is_complex(e_pld)
+cf64_is_cx : u1 = std.meta.types.is_complex(e_cf64)
+sz_u128 : ptr_sz = std.meta.types.size_bits(e_u128)
+al_u128 : ptr_sz = std.meta.types.align_bits(e_u128)
+sz_f80 : ptr_sz = std.meta.types.size_bits(e_f80)
+al_f80 : ptr_sz = std.meta.types.align_bits(e_f80)
+sz_cld : ptr_sz = std.meta.types.size_bits(e_cld)
+al_cld : ptr_sz = std.meta.types.align_bits(e_cld)
+
+msg_avail : std.c_string = "wide types must be available on x86-64/C11"
+_ : void = std.diagnostics.assert(has_u128, msg_avail)
+_ : void = std.diagnostics.assert(has_i128, msg_avail)
+_ : void = std.diagnostics.assert(has_f80, msg_avail)
+_ : void = std.diagnostics.assert(f80_ext, msg_avail)
+not_f64_ext : u1 = std.logical_not(f64_ext)
+_ : void = std.diagnostics.assert(not_f64_ext, msg_avail)
+_ : void = std.diagnostics.assert(cld_is_cx, msg_avail)
+not_pld_cx : u1 = std.logical_not(pld_is_cx)
+_ : void = std.diagnostics.assert(not_pld_cx, msg_avail)
+_ : void = std.diagnostics.assert(cf64_is_cx, msg_avail)
+eq_sz_u : u1 = std.integer.is_equal(sz_u128, %128)
+eq_al_u : u1 = std.integer.is_equal(al_u128, %128)
+eq_sz_f : u1 = std.integer.is_equal(sz_f80, %128)
+eq_al_f : u1 = std.integer.is_equal(al_f80, %128)
+eq_sz_c : u1 = std.integer.is_equal(sz_cld, %256)
+eq_al_c : u1 = std.integer.is_equal(al_cld, %128)
+_ : void = std.diagnostics.assert(eq_sz_u, msg_avail)
+_ : void = std.diagnostics.assert(eq_al_u, msg_avail)
+_ : void = std.diagnostics.assert(eq_sz_f, msg_avail)
+_ : void = std.diagnostics.assert(eq_al_f, msg_avail)
+_ : void = std.diagnostics.assert(eq_sz_c, msg_avail)
+_ : void = std.diagnostics.assert(eq_al_c, msg_avail)
+
+// Comptime 128-bit & f80 folding + read-only static storage.
+ct_big_a : u128 = 18446744073709551616
+ct_big_b : u128 = 42
+ct_big_sum : u128 = std.integer.add(ct_big_a, ct_big_b)
+ct_expected_sum : u128 = 18446744073709551658
+ct_sum_ok : u1 = std.integer.is_equal(ct_big_sum, ct_expected_sum)
+_ : void = std.diagnostics.assert(ct_sum_ok, msg_avail)
+
+ct_f80_one : f80 = 1.0
+ct_f80_eps : f80 = 0.000000000000000001
+ct_f80_sum : f80 = std.float.add(ct_f80_one, ct_f80_eps)
+ct_f80_gt : u1 = std.float.is_greater(ct_f80_sum, ct_f80_one)
+_ : void = std.diagnostics.assert(ct_f80_gt, msg_avail)
+
+ro_u128 : u128_ptr = std.static.allocate_read_only(ct_big_sum)
+ro_f80 : f80_ptr = std.static.allocate_read_only(ct_f80_sum)
+
+// Exits immediately with `code` when `cond == 0`.
+check_t : type = (cond: u1, code: u8) -> void
+_ : type = std.types.never_comptime(check_t)
+check : check_t = {
+	ok_blk : block = {
+		_ : _ = std.block_result(std.nothing)
+	}
+	fail_blk : block = {
+		_ : void = std.os.process.exit(code)
+	}
+	_ : void = std.if(cond, ok_blk, fail_blk)
+	_ : _ = std.return(std.nothing)
+}
+
+// Runtime opaque barrier helpers preventing comptime folding.
+id_u128_t : type = (x: u128) -> u128
+_ : type = std.types.never_comptime(id_u128_t)
+id_u128 : id_u128_t = { _ : _ = std.return(x) ; }
+
+id_i128_t : type = (x: i128) -> i128
+_ : type = std.types.never_comptime(id_i128_t)
+id_i128 : id_i128_t = { _ : _ = std.return(x) ; }
+
+id_f80_t : type = (x: f80) -> f80
+_ : type = std.types.never_comptime(id_f80_t)
+id_f80 : id_f80_t = { _ : _ = std.return(x) ; }
+
+id_u64_t : type = (x: u64) -> u64
+_ : type = std.types.never_comptime(id_u64_t)
+id_u64 : id_u64_t = { _ : _ = std.return(x) ; }
+
+id_i64_t : type = (x: i64) -> i64
+_ : type = std.types.never_comptime(id_i64_t)
+id_i64 : id_i64_t = { _ : _ = std.return(x) ; }
+
+// Tests runtime `u128` and `i128` arithmetic, shifts, division, comparisons, conversions, and overflow predicates.
+test_int128_t : type = () -> void
+_ : type = std.types.never_comptime(test_int128_t)
+test_int128 : test_int128_t = {
+	c1 : u8 = 1
+	c2 : u8 = 2
+	c3 : u8 = 3
+	c4 : u8 = 4
+	c5 : u8 = 5
+	c6 : u8 = 6
+	c7 : u8 = 7
+	c8 : u8 = 8
+	c9 : u8 = 9
+	c10 : u8 = 10
+	c11 : u8 = 11
+	c12 : u8 = 12
+	c13 : u8 = 13
+	c14 : u8 = 14
+	c15 : u8 = 15
+	r1 : u8 = std.comptime_to_runtime(c1)
+	r2 : u8 = std.comptime_to_runtime(c2)
+	r3 : u8 = std.comptime_to_runtime(c3)
+	r4 : u8 = std.comptime_to_runtime(c4)
+	r5 : u8 = std.comptime_to_runtime(c5)
+	r6 : u8 = std.comptime_to_runtime(c6)
+	r7 : u8 = std.comptime_to_runtime(c7)
+	r8 : u8 = std.comptime_to_runtime(c8)
+	r9 : u8 = std.comptime_to_runtime(c9)
+	r10 : u8 = std.comptime_to_runtime(c10)
+	r11 : u8 = std.comptime_to_runtime(c11)
+	r12 : u8 = std.comptime_to_runtime(c12)
+	r13 : u8 = std.comptime_to_runtime(c13)
+	r14 : u8 = std.comptime_to_runtime(c14)
+	r15 : u8 = std.comptime_to_runtime(c15)
+
+	// 1. Static read-only `u128` matches expected 2^64 + 42.
+	p_ro : u128_ptr = std.comptime_to_runtime(ro_u128)
+	v_ro : u128 = std.pointers.load(p_ro)
+	exp_ro : u128 = std.comptime_to_runtime(ct_expected_sum)
+	ok1 : u1 = std.integer.is_equal(v_ro, exp_ro)
+	_ : void = check(ok1, r1)
+
+	// 2. Carry across bit 64 (`0xFFFF_FFFF_FFFF_FFFF + 43 == 2^64 + 42`) and borrow on subtract.
+	u_max64_c : u128 = 18446744073709551615
+	u_43_c : u128 = 43
+	u_max64_rt : u128 = std.comptime_to_runtime(u_max64_c)
+	u_43_rt : u128 = std.comptime_to_runtime(u_43_c)
+	a_u : u128 = id_u128(u_max64_rt)
+	b_u : u128 = id_u128(u_43_rt)
+	sum_u : u128 = std.integer.add(a_u, b_u)
+	ok2 : u1 = std.integer.is_equal(sum_u, exp_ro)
+	_ : void = check(ok2, r2)
+	diff_u : u128 = std.integer.subtract(sum_u, b_u)
+	ok3 : u1 = std.integer.is_equal(diff_u, a_u)
+	_ : void = check(ok3, r3)
+
+	// 3. Full 128-bit multiplication: `(2^64 + 3) * (2^32 + 5) = 2^96 + 5*2^64 + 3*2^32 + 15`.
+	m_a_c : u128 = 18446744073709551619
+	m_b_c : u128 = 4294967301
+	m_exp_c : u128 = 79228162606498057974976610319
+	m_a_rt : u128 = std.comptime_to_runtime(m_a_c)
+	m_b_rt : u128 = std.comptime_to_runtime(m_b_c)
+	m_exp_rt : u128 = std.comptime_to_runtime(m_exp_c)
+	m_a : u128 = id_u128(m_a_rt)
+	m_b : u128 = id_u128(m_b_rt)
+	m_prod : u128 = std.integer.multiply(m_a, m_b)
+	ok4 : u1 = std.integer.is_equal(m_prod, m_exp_rt)
+	_ : void = check(ok4, r4)
+
+	// 4. Unsigned 128-bit division and remainder: `(m_prod + 77) / m_a == m_b` rem `77`.
+	u_77_c : u128 = 77
+	u_77_rt : u128 = std.comptime_to_runtime(u_77_c)
+	u_77 : u128 = id_u128(u_77_rt)
+	div_in : u128 = std.integer.add(m_prod, u_77)
+	u_q : u128 = std.integer.divide(div_in, m_a)
+	u_r : u128 = std.integer.remainder(div_in, m_a)
+	ok5 : u1 = std.integer.is_equal(u_q, m_b)
+	ok6 : u1 = std.integer.is_equal(u_r, u_77)
+	_ : void = check(ok5, r5)
+	_ : void = check(ok6, r6)
+
+	// 5. Signed `i128` division, remainder, and sign queries.
+	s_a_c : i128 = -1000000000000000000000
+	s_b_c : i128 = 300000000000000000000
+	s_q_exp_c : i128 = -3
+	s_r_exp_c : i128 = -100000000000000000000
+	s_a_rt : i128 = std.comptime_to_runtime(s_a_c)
+	s_b_rt : i128 = std.comptime_to_runtime(s_b_c)
+	s_q_exp : i128 = std.comptime_to_runtime(s_q_exp_c)
+	s_r_exp : i128 = std.comptime_to_runtime(s_r_exp_c)
+	s_a : i128 = id_i128(s_a_rt)
+	s_b : i128 = id_i128(s_b_rt)
+	s_q : i128 = std.integer.divide(s_a, s_b)
+	s_r : i128 = std.integer.remainder(s_a, s_b)
+	ok7 : u1 = std.integer.is_equal(s_q, s_q_exp)
+	ok8 : u1 = std.integer.is_equal(s_r, s_r_exp)
+	ok9a : u1 = std.integer.is_negative(s_a)
+	ok9b : u1 = std.integer.is_positive(s_b)
+	_ : void = check(ok7, r7)
+	_ : void = check(ok8, r8)
+	_ : void = check(ok9a, r9)
+	_ : void = check(ok9b, r9)
+
+	// 6. Shifts across 64-bit boundary (logical `u128` and arithmetic `i128`).
+	sh64_u_c : u128 = 64
+	sh70_u_c : u128 = 70
+	sh1_u_c : u128 = 1
+	sh64_u_rt : u128 = std.comptime_to_runtime(sh64_u_c)
+	sh70_u_rt : u128 = std.comptime_to_runtime(sh70_u_c)
+	sh1_u_rt : u128 = std.comptime_to_runtime(sh1_u_c)
+	u_sh64 : u128 = id_u128(sh64_u_rt)
+	u_sh70 : u128 = id_u128(sh70_u_rt)
+	u_one : u128 = id_u128(sh1_u_rt)
+	two64 : u128 = std.shift_left(u_one, u_sh64)
+	exp_two64 : u128 = std.comptime_to_runtime(ct_big_a)
+	ok10a : u1 = std.integer.is_equal(two64, exp_two64)
+	_ : void = check(ok10a, r10)
+	back1 : u128 = std.shift_right(two64, u_sh64)
+	ok10b : u1 = std.integer.is_equal(back1, u_one)
+	_ : void = check(ok10b, r10)
+	sh70_i_c : i128 = 70
+	i_neg1_c : i128 = -1
+	i_min_c : i128 = std.numbers.min_value(i128)
+	i_min_rt : i128 = std.comptime_to_runtime(i_min_c)
+	i_sh70_rt : i128 = std.comptime_to_runtime(sh70_i_c)
+	i_neg1_rt : i128 = std.comptime_to_runtime(i_neg1_c)
+	i_min : i128 = id_i128(i_min_rt)
+	i_sh70 : i128 = id_i128(i_sh70_rt)
+	sar_v : i128 = std.shift_right(i_min, i_sh70)
+	ok11a : u1 = std.integer.is_negative(sar_v)
+	_ : void = check(ok11a, r11)
+	i_127_c : i128 = 127
+	i_127_rt : i128 = std.comptime_to_runtime(i_127_c)
+	i_127 : i128 = id_i128(i_127_rt)
+	sar_all : i128 = std.shift_right(i_min, i_127)
+	ok11b : u1 = std.integer.is_equal(sar_all, i_neg1_rt)
+	_ : void = check(ok11b, r11)
+	sh70_l : u128 = std.shift_left(u_one, u_sh70)
+	sh70_r : u128 = std.shift_right(sh70_l, u_sh70)
+	ok11c : u1 = std.integer.is_equal(sh70_r, u_one)
+	_ : void = check(ok11c, r11)
+
+	// 7. Widen & truncate round-trip (`u64`/`i64` <-> `u128`/`i128`).
+	w64_c : u64 = 0xDEADBEEFCAFEBABE
+	w64_rt : u64 = std.comptime_to_runtime(w64_c)
+	w64_r : u64 = id_u64(w64_rt)
+	w128_u : u128 = std.numbers.widen(w64_r)
+	back64 : u64 = std.numbers.truncate(w128_u)
+	ok12a : u1 = std.integer.is_equal(back64, w64_r)
+	_ : void = check(ok12a, r12)
+	neg64_c : i64 = -1234567890123
+	neg64_rt : i64 = std.comptime_to_runtime(neg64_c)
+	neg64_r : i64 = id_i64(neg64_rt)
+	w128_s : i128 = std.numbers.widen(neg64_r)
+	ok12b : u1 = std.integer.is_negative(w128_s)
+	_ : void = check(ok12b, r12)
+	back_s64 : i64 = std.numbers.truncate(w128_s)
+	ok12c : u1 = std.integer.is_equal(back_s64, neg64_r)
+	_ : void = check(ok12c, r12)
+
+	// 8. `would_overflow` predicates on `u128` and `i128`.
+	u_max_c : u128 = std.numbers.max_value(u128)
+	u_max_rt : u128 = std.comptime_to_runtime(u_max_c)
+	u_max : u128 = id_u128(u_max_rt)
+	i_max_c : i128 = std.numbers.max_value(i128)
+	i_max_rt : i128 = std.comptime_to_runtime(i_max_c)
+	i_max : i128 = id_i128(i_max_rt)
+	i_one_c : i128 = 1
+	i_one_rt : i128 = std.comptime_to_runtime(i_one_c)
+	i_one : i128 = id_i128(i_one_rt)
+	i_neg1 : i128 = id_i128(i_neg1_rt)
+	ov_uadd1 : u1 = std.would_overflow.add(u_max, u_one)
+	ov_uadd0 : u1 = std.would_overflow.add(a_u, b_u)
+	not_uadd0 : u1 = std.logical_not(ov_uadd0)
+	ov_usub1 : u1 = std.would_overflow.subtract(u_one, two64)
+	_ : void = check(ov_uadd1, r13)
+	_ : void = check(not_uadd0, r13)
+	_ : void = check(ov_usub1, r13)
+	ov_iadd1 : u1 = std.would_overflow.add(i_max, i_one)
+	ov_isub1 : u1 = std.would_overflow.subtract(i_min, i_one)
+	ov_ineg1 : u1 = std.would_overflow.negate(i_min)
+	ov_idiv1 : u1 = std.would_overflow.divide(i_min, i_neg1)
+	ov_irem0 : u1 = std.would_overflow.remainder(i_min, i_neg1)
+	not_irem0 : u1 = std.logical_not(ov_irem0)
+	_ : void = check(ov_iadd1, r14)
+	_ : void = check(ov_isub1, r14)
+	_ : void = check(ov_ineg1, r14)
+	_ : void = check(ov_idiv1, r14)
+	_ : void = check(not_irem0, r14)
+	ov_umul1 : u1 = std.would_overflow.multiply(two64, two64)
+	ov_umul0 : u1 = std.would_overflow.multiply(m_a, m_b)
+	not_umul0 : u1 = std.logical_not(ov_umul0)
+	ov_shl1 : u1 = std.would_overflow.shift_left(two64, u_sh64)
+	ov_shl0 : u1 = std.would_overflow.shift_left(u_one, u_sh64)
+	not_shl0 : u1 = std.logical_not(ov_shl0)
+	_ : void = check(ov_umul1, r15)
+	_ : void = check(not_umul0, r15)
+	_ : void = check(ov_shl1, r15)
+	_ : void = check(not_shl0, r15)
+	_ : _ = std.return(std.nothing)
+}
+
+// Tests runtime `f80` 64-bit significand precision, arithmetic, sqrt, rem, NaN/Inf, and conversions.
+test_f80_t : type = () -> void
+_ : type = std.types.never_comptime(test_f80_t)
+test_f80 : test_f80_t = {
+	c20 : u8 = 20
+	c21 : u8 = 21
+	c22 : u8 = 22
+	c23 : u8 = 23
+	c24 : u8 = 24
+	c25 : u8 = 25
+	c26 : u8 = 26
+	c27 : u8 = 27
+	c28 : u8 = 28
+	r20 : u8 = std.comptime_to_runtime(c20)
+	r21 : u8 = std.comptime_to_runtime(c21)
+	r22 : u8 = std.comptime_to_runtime(c22)
+	r23 : u8 = std.comptime_to_runtime(c23)
+	r24 : u8 = std.comptime_to_runtime(c24)
+	r25 : u8 = std.comptime_to_runtime(c25)
+	r26 : u8 = std.comptime_to_runtime(c26)
+	r27 : u8 = std.comptime_to_runtime(c27)
+	r28 : u8 = std.comptime_to_runtime(c28)
+
+	// 1. 64-bit significand precision (`1.0 + 1e-18 > 1.0`, lost in `f64`) and static read-only `f80`.
+	f1_rt : f80 = std.comptime_to_runtime(ct_f80_one)
+	feps_rt : f80 = std.comptime_to_runtime(ct_f80_eps)
+	f1 : f80 = id_f80(f1_rt)
+	feps : f80 = id_f80(feps_rt)
+	fsum : f80 = std.float.add(f1, feps)
+	ok20 : u1 = std.float.is_greater(fsum, f1)
+	_ : void = check(ok20, r20)
+	p_ro : f80_ptr = std.comptime_to_runtime(ro_f80)
+	v_ro : f80 = std.pointers.load(p_ro)
+	ok21 : u1 = std.float.is_equal(v_ro, fsum)
+	_ : void = check(ok21, r21)
+
+	// 2. Arithmetic (`sub`, `mul`, `div`, `rem`, `neg`, `min`, `max`, `sqrt`).
+	f7_5_c : f80 = 7.5
+	f2_c : f80 = 2.0
+	f1_5_c : f80 = 1.5
+	f3_75_c : f80 = 3.75
+	f5_5_c : f80 = 5.5
+	f15_c : f80 = 15.0
+	f7_5_rt : f80 = std.comptime_to_runtime(f7_5_c)
+	f2_rt : f80 = std.comptime_to_runtime(f2_c)
+	f1_5_rt : f80 = std.comptime_to_runtime(f1_5_c)
+	f3_75_rt : f80 = std.comptime_to_runtime(f3_75_c)
+	f5_5_rt : f80 = std.comptime_to_runtime(f5_5_c)
+	f15_rt : f80 = std.comptime_to_runtime(f15_c)
+	f7_5 : f80 = id_f80(f7_5_rt)
+	f2 : f80 = id_f80(f2_rt)
+	fsub : f80 = std.float.subtract(f7_5, f2)
+	fmul : f80 = std.float.multiply(f7_5, f2)
+	fdiv : f80 = std.float.divide(f7_5, f2)
+	frem : f80 = std.float.remainder(f7_5, f2)
+	fmax : f80 = std.float.max(f7_5, f2)
+	fmin : f80 = std.float.min(f7_5, f2)
+	ok22a : u1 = std.float.is_equal(fsub, f5_5_rt)
+	ok22b : u1 = std.float.is_equal(fmul, f15_rt)
+	ok22c : u1 = std.float.is_equal(fdiv, f3_75_rt)
+	ok23a : u1 = std.float.is_equal(frem, f1_5_rt)
+	ok23b : u1 = std.float.is_equal(fmax, f7_5)
+	ok23c : u1 = std.float.is_equal(fmin, f2)
+	_ : void = check(ok22a, r22)
+	_ : void = check(ok22b, r22)
+	_ : void = check(ok22c, r22)
+	_ : void = check(ok23a, r23)
+	_ : void = check(ok23b, r23)
+	_ : void = check(ok23c, r23)
+	neg2 : f80 = std.float.negate(f2)
+	ok23d : u1 = std.float.is_negative(neg2)
+	ok23e : u1 = std.float.is_positive(f2)
+	_ : void = check(ok23d, r23)
+	_ : void = check(ok23e, r23)
+
+	// `sqrt(2.0)^2` within `1e-17` of `2.0`.
+	sq2 : f80 = std.square_root(f2)
+	sq2_sq : f80 = std.float.multiply(sq2, sq2)
+	err : f80 = std.float.subtract(sq2_sq, f2)
+	lo_tol_c : f80 = -0.00000000000000001
+	hi_tol_c : f80 = 0.00000000000000001
+	lo_tol : f80 = std.comptime_to_runtime(lo_tol_c)
+	hi_tol : f80 = std.comptime_to_runtime(hi_tol_c)
+	ok24a : u1 = std.float.is_greater(err, lo_tol)
+	ok24b : u1 = std.float.is_less(err, hi_tol)
+	_ : void = check(ok24a, r24)
+	_ : void = check(ok24b, r24)
+
+	// 3. Inf and NaN predicates + unordered NaN comparisons.
+	inf_c : f80 = std.numbers.infinity(f80)
+	nan_c : f80 = std.numbers.not_a_number(f80)
+	inf_rt : f80 = std.comptime_to_runtime(inf_c)
+	nan_rt : f80 = std.comptime_to_runtime(nan_c)
+	inf_v : f80 = id_f80(inf_rt)
+	nan_v : f80 = id_f80(nan_rt)
+	inf_is_inf : u1 = std.is_infinite(inf_v)
+	inf_is_nan : u1 = std.is_not_a_number(inf_v)
+	inf_not_nan : u1 = std.logical_not(inf_is_nan)
+	nan_is_nan : u1 = std.is_not_a_number(nan_v)
+	nan_is_inf : u1 = std.is_infinite(nan_v)
+	nan_not_inf : u1 = std.logical_not(nan_is_inf)
+	_ : void = check(inf_is_inf, r25)
+	_ : void = check(inf_not_nan, r25)
+	_ : void = check(nan_is_nan, r25)
+	_ : void = check(nan_not_inf, r25)
+	nan_eq : u1 = std.float.is_equal(nan_v, nan_v)
+	not_nan_eq : u1 = std.logical_not(nan_eq)
+	nan_ne : u1 = std.float.is_not_equal(nan_v, nan_v)
+	nan_lt : u1 = std.float.is_less(nan_v, f1)
+	not_nan_lt : u1 = std.logical_not(nan_lt)
+	nan_gt : u1 = std.float.is_greater(nan_v, f1)
+	not_nan_gt : u1 = std.logical_not(nan_gt)
+	_ : void = check(not_nan_eq, r26)
+	_ : void = check(nan_ne, r26)
+	_ : void = check(not_nan_lt, r26)
+	_ : void = check(not_nan_gt, r26)
+
+	// 4. Conversions across `f64`, `u64` (>= 2^63), `u128`, `i128` <-> `f80`.
+	big_u64_c : u64 = 10000000000000000005
+	big_u64_rt : u64 = std.comptime_to_runtime(big_u64_c)
+	big_u64 : u64 = id_u64(big_u64_rt)
+	big_u64_f80 : f80 = std.numbers.float_convert(big_u64)
+	back_u64 : u64 = std.numbers.float_convert(big_u64_f80)
+	ok27 : u1 = std.integer.is_equal(back_u64, big_u64)
+	_ : void = check(ok27, r27)
+
+	u128_v_c : u128 = 18446744073709551616
+	u128_v_rt : u128 = std.comptime_to_runtime(u128_v_c)
+	u128_v : u128 = id_u128(u128_v_rt)
+	u128_f80 : f80 = std.numbers.float_convert(u128_v)
+	u128_back : u128 = std.numbers.float_convert(u128_f80)
+	ok28a : u1 = std.integer.is_equal(u128_back, u128_v)
+	_ : void = check(ok28a, r28)
+
+	i128_neg_c : i128 = -18446744073709551616
+	i128_neg_rt : i128 = std.comptime_to_runtime(i128_neg_c)
+	i128_neg : i128 = id_i128(i128_neg_rt)
+	i128_f80 : f80 = std.numbers.float_convert(i128_neg)
+	i128_back : i128 = std.numbers.float_convert(i128_f80)
+	ok28b : u1 = std.integer.is_equal(i128_back, i128_neg)
+	_ : void = check(ok28b, r28)
+
+	as_f64 : f64 = std.numbers.float_convert(f7_5)
+	back_f80 : f80 = std.numbers.float_convert(as_f64)
+	ok28c : u1 = std.float.is_equal(back_f80, f7_5)
+	_ : void = check(ok28c, r28)
+	_ : _ = std.return(std.nothing)
+}
+
+// Runtime variadic test carrying `u128`, `i128`, and `f80`.
+var_wide_t : type = (tag: i32, rest: pack) -> i64
+_ : type = std.functions.runtime_variadic(var_wide_t)
+var_wide : var_wide_t = {
+	ap : va_ptr = std.stack.allocate(std.variadic.list)
+	_ : void = std.variadic.start(ap)
+	v_u : u128 = std.variadic.arg(ap, u128)
+	v_i : i128 = std.variadic.arg(ap, i128)
+	v_f : f80 = std.variadic.arg(ap, f80)
+	_ : void = std.variadic.end(ap)
+	u_lo : u64 = std.numbers.truncate(v_u)
+	i_lo : i64 = std.numbers.truncate(v_i)
+	f_i : i64 = std.numbers.float_convert(v_f)
+	t64 : i64 = std.numbers.widen(tag)
+	u_s : i64 = std.reinterpret_bits(u_lo)
+	s1 : i64 = std.integer.add(t64, u_s)
+	s2 : i64 = std.integer.add(s1, i_lo)
+	s3 : i64 = std.integer.add(s2, f_i)
+	_ : _ = std.return(s3)
+}
+
+ok_msg : std.c_string = "wide_numbers ok\n"
+ok_buf : byte_ptr = std.static.allocate_read_only(ok_msg)
+
+// Entry point running all 128-bit integer, `f80`, and variadic checks.
+_ : void = test_int128()
+_ : void = test_f80()
+
+tag_c : i32 = 10
+va_u_c : u128 = 18446744073709551666
+va_i_c : i128 = -7
+va_f_c : f80 = 25.0
+tag_rt : i32 = std.comptime_to_runtime(tag_c)
+va_u_rt : u128 = std.comptime_to_runtime(va_u_c)
+va_i_rt : i128 = std.comptime_to_runtime(va_i_c)
+va_f_rt : f80 = std.comptime_to_runtime(va_f_c)
+va_u : u128 = id_u128(va_u_rt)
+va_i : i128 = id_i128(va_i_rt)
+va_f : f80 = id_f80(va_f_rt)
+res : i64 = var_wide(tag_rt, va_u, va_i, va_f)
+exp_var_c : i64 = 78
+exp_var : i64 = std.comptime_to_runtime(exp_var_c)
+c30 : u8 = 30
+r30 : u8 = std.comptime_to_runtime(c30)
+ok30 : u1 = std.integer.is_equal(res, exp_var)
+_ : void = check(ok30, r30)
+
+out : i64 = std.os.files.standard_output()
+len_c : ptr_sz = 16
+buf_rt : byte_ptr = std.comptime_to_runtime(ok_buf)
+len_rt : ptr_sz = std.comptime_to_runtime(len_c)
+_ : i64 = std.os.files.write(out, buf_rt, len_rt)
+zero_c : u8 = 0
+zero_rt : u8 = std.comptime_to_runtime(zero_c)
+_ : void = std.os.process.exit(zero_rt)

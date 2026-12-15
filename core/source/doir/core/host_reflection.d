@@ -15,6 +15,7 @@ static import doir.core.std.numbers;
 static import doir.core.std.vector;
 static import doir.core.strings;
 static import doir.core.types;
+static import doir.core.wide_numbers;
 static import ecrs.context;
 static import ecrs.registry;
 static import fp.dynarray;
@@ -56,10 +57,18 @@ private ecrs.registry.EntityId typeArgument(ref doir.core.evaluation.Evaluation 
 
 private doir.core.std.numbers.Number numberOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity) {
 	immutable layout = doir.core.types.layoutOf(evaluation, typeEntity);
-	if (layout.isNull || doir.core.types.shapeOf(*evaluation.store, typeEntity) != doir.core.types.Shape.base || layout.get.size == 0 || layout.get.size > 64)
+	if (layout.isNull || doir.core.types.shapeOf(*evaluation.store, typeEntity) != doir.core.types.Shape.base)
+		return doir.core.std.numbers.Number.init;
+	if (layout.get.size == 0 || (layout.get.size > 64 && layout.get.size != 128))
 		return doir.core.std.numbers.Number.init;
 	immutable flags = doir.core.types.flagsAt(evaluation, typeEntity, doir.core.positions.end);
-	return doir.core.std.numbers.Number(layout.get.size, (flags & doir.core.components.ast.Flags.Signed) != 0, (flags & doir.core.components.ast.Flags.Float) != 0, (flags & doir.core.components.ast.Flags.BFloat) != 0);
+	return doir.core.std.numbers.Number(
+		layout.get.size,
+		(flags & doir.core.components.ast.Flags.Signed) != 0,
+		(flags & doir.core.components.ast.Flags.Float) != 0,
+		(flags & doir.core.components.ast.Flags.BFloat) != 0,
+		(flags & doir.core.components.ast.Flags.ExtendedFloat) != 0,
+	);
 }
 
 private ecrs.registry.EntityId returnTypeOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId prototype) {
@@ -89,6 +98,7 @@ private const(char)[] integerFeaturePath(ulong bits, bool signed) {
 			case 16: return "machine.i16";
 			case 32: return "machine.i32";
 			case 64: return "machine.i64";
+			case 128: return "machine.i128";
 			default: return null;
 		}
 	}
@@ -98,6 +108,7 @@ private const(char)[] integerFeaturePath(ulong bits, bool signed) {
 		case 16: return "machine.u16";
 		case 32: return "machine.u32";
 		case 64: return "machine.u64";
+		case 128: return "machine.u128";
 		default: return null;
 	}
 }
@@ -107,6 +118,7 @@ private const(char)[] floatFeaturePath(ulong bits) {
 		case 16: return "machine.f16";
 		case 32: return "machine.f32";
 		case 64: return "machine.f64";
+		case 80: return "machine.f80";
 		default: return null;
 	}
 }
@@ -208,9 +220,36 @@ package(doir.core) extern(C) doir.core.host.HookResult variadicAvailableHook(voi
 
 private enum FloatUnaryKind : ubyte { squareRoot, isInfinite, isNotANumber }
 
+private doir.core.host.HookResult floatUnaryWide(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId prototype, const doir.core.components.semantics.Comptime input, FloatUnaryKind kind, doir.core.components.semantics.Comptime* result) {
+	if (evaluation.strings is null) return doir.core.host.HookResult.pending;
+	ubyte[16] raw;
+	if (!doir.core.wide_numbers.readWideBytes(*evaluation.strings, input.bits, raw))
+		return doir.core.host.HookResult.pending;
+	immutable value = doir.core.wide_numbers.f80FromBytes(raw);
+	if (kind == FloatUnaryKind.squareRoot) {
+		immutable root = doir.core.wide_numbers.f80Sqrt(value);
+		ulong idBits;
+		idBits = 0;
+		if (!doir.core.wide_numbers.internWideBytes(*evaluation.strings, doir.core.wide_numbers.f80ToBytes(root), idBits)) {
+			evaluation.refused = true;
+			return doir.core.host.HookResult.failed;
+		}
+		return answer(result, doir.core.components.semantics.Comptime([input.entity], idBits, doir.core.components.semantics.ComptimeKind.wideFloat));
+	}
+	immutable ulong bit = kind == FloatUnaryKind.isInfinite
+		? (doir.core.wide_numbers.f80IsInf(value) ? 1UL : 0UL)
+		: (doir.core.wide_numbers.f80IsNaN(value) ? 1UL : 0UL);
+	immutable retType = returnTypeOf(evaluation, prototype);
+	return answer(result, doir.core.components.semantics.Comptime([retType], bit, doir.core.components.semantics.ComptimeKind.integer));
+}
+
 private doir.core.host.HookResult floatUnary(void* host, ecrs.registry.EntityId prototype, const(doir.core.components.semantics.Comptime)[] given, FloatUnaryKind kind, doir.core.components.semantics.Comptime* result) {
 	auto evaluation = &evaluationOf(host);
-	if (given.length != 1 || given[0].kind != doir.core.components.semantics.ComptimeKind.float_ || given[0].entity == ecrs.registry.invalidEntity)
+	if (given.length != 1 || given[0].entity == ecrs.registry.invalidEntity)
+		return doir.core.host.HookResult.pending;
+	if (given[0].kind == doir.core.components.semantics.ComptimeKind.wideFloat)
+		return floatUnaryWide(*evaluation, prototype, given[0], kind, result);
+	if (given[0].kind != doir.core.components.semantics.ComptimeKind.float_)
 		return doir.core.host.HookResult.pending;
 	immutable number = numberOf(*evaluation, given[0].entity);
 	doir.core.std.numbers.Answer computed;
@@ -256,10 +295,11 @@ package(doir.core) extern(C) doir.core.host.HookResult wouldOverflowTruncateHook
 	const given = argumentsOf(arguments, count);
 	ecrs.registry.EntityId targetType = ecrs.registry.invalidEntity;
 	doir.core.components.semantics.Comptime input;
-	if (given.length == 2 && given[0].kind == doir.core.components.semantics.ComptimeKind.entity && given[1].kind == doir.core.components.semantics.ComptimeKind.integer) {
+	if (given.length == 2 && given[0].kind == doir.core.components.semantics.ComptimeKind.entity
+		&& (given[1].kind == doir.core.components.semantics.ComptimeKind.integer || given[1].kind == doir.core.components.semantics.ComptimeKind.wideInteger)) {
 		targetType = doir.core.types.demandThrough(*evaluation, given[0].entity);
 		input = given[1];
-	} else if (given.length == 1 && given[0].kind == doir.core.components.semantics.ComptimeKind.integer) {
+	} else if (given.length == 1 && (given[0].kind == doir.core.components.semantics.ComptimeKind.integer || given[0].kind == doir.core.components.semantics.ComptimeKind.wideInteger)) {
 		const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, call);
 		if (declared !is null) targetType = doir.core.types.demandThrough(*evaluation, declared.type);
 		input = given[0];
@@ -269,6 +309,18 @@ package(doir.core) extern(C) doir.core.host.HookResult wouldOverflowTruncateHook
 	if (targetType == ecrs.registry.invalidEntity || input.entity == ecrs.registry.invalidEntity) return doir.core.host.HookResult.pending;
 	immutable from = numberOf(*evaluation, input.entity);
 	immutable into = numberOf(*evaluation, targetType);
+	if (input.kind == doir.core.components.semantics.ComptimeKind.wideInteger) {
+		if (from.width != 128 || from.float_ || into.float_ || into.width == 0 || evaluation.strings is null)
+			return doir.core.host.HookResult.pending;
+		ubyte[16] raw;
+		if (!doir.core.wide_numbers.readWideBytes(*evaluation.strings, input.bits, raw))
+			return doir.core.host.HookResult.pending;
+		immutable fromSign = from.signed ? doir.core.wide_numbers.Signedness.signed : doir.core.wide_numbers.Signedness.unsigned;
+		immutable toSign = into.signed ? doir.core.wide_numbers.Signedness.signed : doir.core.wide_numbers.Signedness.unsigned;
+		immutable bool overflows = doir.core.wide_numbers.wouldOverflowTruncate128(doir.core.wide_numbers.u128FromBytes(raw), fromSign, into.width, toSign);
+		immutable retType = returnTypeOf(*evaluation, prototype);
+		return answer(result, doir.core.components.semantics.Comptime([retType], overflows ? 1UL : 0UL, doir.core.components.semantics.ComptimeKind.integer));
+	}
 	immutable computed = doir.core.std.numbers.wouldOverflowTruncate(from, into, input.bits);
 	if (computed.status != doir.core.std.numbers.Status.defined) {
 		cast(void) site;
@@ -323,7 +375,15 @@ package(doir.core) extern(C) doir.core.host.HookResult reinterpretBitsHook(void*
 	immutable shape = doir.core.types.shapeOf(*evaluation.store, toType);
 	const toPtr = shape == doir.core.types.Shape.pointer ? ecrs.context.findComponent!(doir.core.components.types.PointerInformation)(*evaluation.store, toType) : null;
 	immutable toIsVector = toPtr !is null && toPtr.kind == doir.core.components.types.PointerKind.vector;
-	if (toIsVector && given[0].kind == doir.core.components.semantics.ComptimeKind.vector)
+	immutable toIsWideScalar = shape == doir.core.types.Shape.base && toLayout.get.size == 128;
+	immutable fromIsInterned128 = given[0].kind == doir.core.components.semantics.ComptimeKind.vector
+		|| doir.core.components.semantics.isWideNumberKind(given[0].kind);
+	if (toIsWideScalar && fromIsInterned128) {
+		immutable wideKind = (flags & doir.core.components.ast.Flags.Float) != 0
+			? doir.core.components.semantics.ComptimeKind.wideFloat : doir.core.components.semantics.ComptimeKind.wideInteger;
+		return answer(result, doir.core.components.semantics.Comptime([toType], given[0].bits, wideKind));
+	}
+	if (toIsVector && fromIsInterned128)
 		return answer(result, doir.core.components.semantics.Comptime([toType], given[0].bits, doir.core.components.semantics.ComptimeKind.vector));
 	if (toIsVector && (given[0].kind == doir.core.components.semantics.ComptimeKind.integer || given[0].kind == doir.core.components.semantics.ComptimeKind.float_)) {
 		immutable size_t byteWidth = cast(size_t) ((toLayout.get.size + 7) / 8);

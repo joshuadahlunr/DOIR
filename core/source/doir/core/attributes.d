@@ -29,6 +29,7 @@ static import doir.core.modifiers;
 static import doir.core.positions;
 static import doir.core.strings;
 static import doir.core.types;
+static import doir.core.wide_numbers;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
@@ -1127,7 +1128,7 @@ private doir.core.host.HookResult projectComptimeValueField(ref doir.core.evalua
 	if (const folded = doir.core.components.lowering.findPerTarget!(doir.core.components.semantics.Comptime)(*store, target, targetIndex)) {
 		value = *folded;
 	} else if (const literal = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*store, target)) {
-		value = comptimeFromLiteral(*literal);
+		value = comptimeFromLiteral(evaluation, target, *literal);
 	} else {
 		return doir.core.host.HookResult.pending;
 	}
@@ -1135,7 +1136,7 @@ private doir.core.host.HookResult projectComptimeValueField(ref doir.core.evalua
 	else if (fieldName == "bits") outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], value.bits, doir.core.components.semantics.ComptimeKind.integer);
 	else if (fieldName == "entity_reference") outValue = doir.core.components.semantics.Comptime([value.entity], 0, doir.core.components.semantics.ComptimeKind.entity);
 	else if (fieldName == "bytes_value") {
-		if (value.kind == doir.core.components.semantics.ComptimeKind.bytes || value.kind == doir.core.components.semantics.ComptimeKind.vector)
+		if (doir.core.components.semantics.isInternedBytesKind(value.kind))
 			outValue = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], value.bits, doir.core.components.semantics.ComptimeKind.bytes);
 		else
 			return projectInternedBytes(evaluation, null, outValue);
@@ -1143,19 +1144,46 @@ private doir.core.host.HookResult projectComptimeValueField(ref doir.core.evalua
 	return doir.core.host.HookResult.done;
 }
 
-private doir.core.components.semantics.Comptime comptimeFromLiteral(doir.core.components.ast.ConstantVal literal) {
+private doir.core.components.semantics.Comptime comptimeFromLiteral(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target, doir.core.components.ast.ConstantVal literal) {
 	alias Lit = doir.core.components.ast.ConstantVal.Kind;
 	alias Kind = doir.core.components.semantics.ComptimeKind;
+	ecrs.registry.EntityId targetType = ecrs.registry.invalidEntity;
+	if (const typeOf = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, target))
+		targetType = doir.core.types.through(*evaluation.store, typeOf.type);
 	final switch (literal.kind) {
 		case Lit.integer, Lit.negativeInteger:
-			return doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], literal.integerValue, Kind.integer);
+			const def = targetType == ecrs.registry.invalidEntity ? null : ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*evaluation.store, targetType);
+			if (def !is null && def.size == 128 && evaluation.strings !is null) {
+				immutable high = literal.kind == Lit.negativeInteger ? ulong.max : 0UL;
+				immutable encoded = doir.core.wide_numbers.u128ToBytes(doir.core.wide_numbers.U128(literal.integerValue, high));
+				ulong idBits;
+				idBits = 0;
+				if (doir.core.wide_numbers.internWideBytes(*evaluation.strings, encoded, idBits))
+					return doir.core.components.semantics.Comptime([targetType], idBits, Kind.wideInteger);
+			}
+			return doir.core.components.semantics.Comptime([targetType], literal.integerValue, Kind.integer);
+		case Lit.wideInteger, Lit.wideNegativeInteger:
+			return doir.core.components.semantics.Comptime([targetType], literal.bytesValue.value, Kind.wideInteger);
 		case Lit.float_:
-			union Bits {
+			union FloatBits {
 				double value;
 				ulong raw;
 			}
-			Bits bits = Bits(literal.floatValue);
-			return doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], bits.raw, Kind.float_);
+			FloatBits bits = FloatBits(literal.floatValue);
+			if (targetType != ecrs.registry.invalidEntity && evaluation.strings !is null
+				&& (doir.core.types.flagsAt(evaluation, targetType, doir.core.positions.end) & doir.core.components.ast.Flags.ExtendedFloat) != 0) {
+				doir.core.wide_numbers.F80 extended;
+				if (literal.rawText != doir.core.strings.unnamed)
+					extended = doir.core.wide_numbers.parseF80(doir.core.strings.text(*evaluation.strings, literal.rawText));
+				else
+					extended = doir.core.wide_numbers.f64ToF80(bits.raw);
+				immutable encoded = doir.core.wide_numbers.f80ToBytes(extended);
+				ulong idBits;
+				idBits = 0;
+				if (doir.core.wide_numbers.internWideBytes(*evaluation.strings, encoded, idBits))
+					return doir.core.components.semantics.Comptime([targetType], idBits, Kind.wideFloat);
+			}
+			return doir.core.components.semantics.Comptime([targetType], bits.raw, Kind.float_);
 		case Lit.bytes:
 			return doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], literal.bytesValue.value, Kind.bytes);
 	}
@@ -1175,8 +1203,8 @@ private ulong effectKindCode(doir.core.components.lowering.EffectKind kind) {
 private ulong comptimeKindCode(doir.core.components.semantics.ComptimeKind kind) {
 	alias Kind = doir.core.components.semantics.ComptimeKind;
 	final switch (kind) {
-		case Kind.integer, Kind.none: return 0;
-		case Kind.float_: return 1;
+		case Kind.integer, Kind.wideInteger, Kind.none: return 0;
+		case Kind.float_, Kind.wideFloat: return 1;
 		case Kind.bytes, Kind.vector: return 2;
 		case Kind.entity, Kind.staticPointer, Kind.pointer: return 3;
 		case Kind.coreAttribute: return 4;

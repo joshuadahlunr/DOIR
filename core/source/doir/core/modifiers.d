@@ -43,12 +43,14 @@ version(unittest) static import fp.testing;
 @nogc nothrow:
 
 /// The pairs of flags no entity may carry both of (`M-Flag`).
-static immutable ulong[2][5] contradictions = [
+static immutable ulong[2][7] contradictions = [
 	[doir.core.components.ast.Flags.AlwaysComptime, doir.core.components.ast.Flags.NeverComptime],
 	[doir.core.components.ast.Flags.Inline, doir.core.components.ast.Flags.NeverInline],
 	[doir.core.components.ast.Flags.RuntimeVariadic, doir.core.components.ast.Flags.AlwaysComptime],
 	[doir.core.components.ast.Flags.RuntimeVariadic, doir.core.components.ast.Flags.Inline],
 	[doir.core.components.ast.Flags.RuntimeVariadic, doir.core.components.ast.Flags.Flatten],
+	[doir.core.components.ast.Flags.Complex, doir.core.components.ast.Flags.Union],
+	[doir.core.components.ast.Flags.Complex, doir.core.components.ast.Flags.Packed],
 ];
 
 /// How to fix contradictory flags (`M-Flag`).
@@ -61,7 +63,7 @@ enum frozenHint = "make a variant of the type with std.types.distinct_copy, and 
 enum ulong modifierFlags = doir.core.components.ast.Flags.AlwaysComptime | doir.core.components.ast.Flags.NeverComptime
 	| doir.core.components.ast.Flags.Union | doir.core.components.ast.Flags.Packed | doir.core.components.ast.Flags.ReadOnly
 	| doir.core.components.ast.Flags.Inline | doir.core.components.ast.Flags.NeverInline | doir.core.components.ast.Flags.Flatten
-	| doir.core.components.ast.Flags.Terminator | doir.core.components.ast.Flags.RuntimeVariadic;
+	| doir.core.components.ast.Flags.Terminator | doir.core.components.ast.Flags.RuntimeVariadic | doir.core.components.ast.Flags.Complex;
 
 
 // --- levels ------------------------------------------------------------------
@@ -143,6 +145,22 @@ private void reportFrozen(ref doir.core.evaluation.Evaluation evaluation, ecrs.r
 	cast(void) doir.core.evaluation.report(evaluation, caseItem, diagnose.Kind.error, fp.string.slice(message), frozenHint, related[]); // a refusal sets `refused`
 }
 
+private bool isValidComplexAggregate(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId target) {
+	auto store = evaluation.store;
+	if (doir.core.types.shapeOf(*store, target) != doir.core.types.Shape.aggregate) return false;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) fields;
+	scope(exit) fp.dynarray.free(fields);
+	if (!doir.core.types.fieldsOf(evaluation, target, fields) || fp.dynarray.size(fields) != 2) return false;
+	const firstDecl = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, fields[0]);
+	const secondDecl = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, fields[1]);
+	if (firstDecl is null || secondDecl is null) return false;
+	immutable firstType = doir.core.types.demandThrough(evaluation, firstDecl.type);
+	immutable secondType = doir.core.types.demandThrough(evaluation, secondDecl.type);
+	if (doir.core.types.shapeOf(*store, firstType) != doir.core.types.Shape.base) return false;
+	if (!doir.core.types.equivalent(evaluation, firstType, secondType)) return false;
+	return (doir.core.types.flagsAt(evaluation, firstType, doir.core.positions.end) & doir.core.components.ast.Flags.Float) != 0;
+}
+
 /// Applies the flag modifier of `flag` from declaration `c` to what `target` stands for (`M-Flag`, `M-Alias`): an entry of its positioned log at `c`'s position, owned by `c`, and `c` made an alias of it (`A-Bind`).
 /// A target of a lower level than `c`'s is `M-Freeze`, and one that would carry two contradictory flags is `M-Flag`, both reported at `c` with nothing applied.
 /// Returns false for those and on a refused allocation, which sets `evaluation.refused` and applies nothing.
@@ -191,6 +209,10 @@ bool apply(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityI
 	}
 	if (flag == doir.core.components.ast.Flags.RuntimeVariadic && !doir.core.types.hasTrailingPack(evaluation, target)) {
 		cast(void) doir.core.evaluation.report(evaluation, caseItem, diagnose.Kind.error, "F-Pack: `runtime_variadic` requires a function type whose final parameter is `pack`", "declare a function type ending in `rest: pack` before applying `std.functions.runtime_variadic`");
+		return false;
+	}
+	if (flag == doir.core.components.ast.Flags.Complex && !isValidComplexAggregate(evaluation, target)) {
+		cast(void) doir.core.evaluation.report(evaluation, caseItem, diagnose.Kind.error, "M-Flag: `complex` requires an aggregate with exactly two fields of the same floating-point type", "declare a struct with two floating-point fields (`real` and `imag`) before applying `std.types.complex`");
 		return false;
 	}
 	immutable existing = doir.core.types.flagsAt(evaluation, target, doir.core.positions.end);

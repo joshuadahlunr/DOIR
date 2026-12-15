@@ -628,6 +628,8 @@ private bool splitCallArguments(
 			if (output.specCount >= output.specKeys.length) return false;
 			output.specKeys[output.specCount++] = doir.core.lowering.KeyEntry([parameter], boundValue);
 		} else {
+			if (doir.core.components.semantics.isWideNumberKind(boundValue.kind) || boundValue.kind == doir.core.components.semantics.ComptimeKind.vector)
+				return false;
 			if (output.runtimeArgCount >= output.runtimeArgs.length) return false;
 			immutable argType = valueTypeOf(evaluation, boundValue, paramType);
 			output.argClasses[output.runtimeArgCount] = doir.core.regalloc.registerClassOf(evaluation, argType);
@@ -760,7 +762,7 @@ private ecrs.registry.EntityId declaredTypeOf(ref doir.core.evaluation.Evaluatio
 }
 
 private ecrs.registry.EntityId valueTypeOf(ref doir.core.evaluation.Evaluation evaluation, ref const doir.core.components.semantics.Comptime value, ecrs.registry.EntityId fallback) {
-	immutable isNumber = value.kind == doir.core.components.semantics.ComptimeKind.integer || value.kind == doir.core.components.semantics.ComptimeKind.float_;
+	immutable isNumber = value.kind == doir.core.components.semantics.ComptimeKind.integer || value.kind == doir.core.components.semantics.ComptimeKind.float_ || doir.core.components.semantics.isWideNumberKind(value.kind);
 	if (isNumber && value.entity != ecrs.registry.invalidEntity)
 		return doir.core.types.through(*evaluation.store, value.entity);
 	return fallback;
@@ -943,7 +945,7 @@ version(unittest) {
 @system unittest { // ComptimeRunner drives NativeEngine overrides through installComptimeHook and maps traps cleanly
 	enum testBuiltin = "type : type = {}\nblock : type = {}\nvoid : type = {}\ndeduced_type : type = {}\npack : type = {}\nalias : type = {}\nnamespace : type = {}\n_ : type = {}\n"
 		~ "compiler : namespace = {\n"
-		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tbfloat_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
+		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tbfloat_base_type : base_type_t\n\textended_float_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
 		~ "\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n"
 		~ "\tentity : type = comptime_base_type(%64, %64)\n\tnever_comptime : (T: type) -> type\n}\n";
 	enum testStd = "std : namespace = {\n"
@@ -1003,7 +1005,7 @@ version(unittest) {
 @system unittest { // StringId(0) comptime byte strings survive VM register round-trips without colliding with null pointers
 	enum testBuiltin = "type : type = {}\nblock : type = {}\nvoid : type = {}\ndeduced_type : type = {}\npack : type = {}\nalias : type = {}\nnamespace : type = {}\n_ : type = {}\n"
 		~ "compiler : namespace = {\n"
-		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tbfloat_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
+		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tbfloat_base_type : base_type_t\n\textended_float_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
 		~ "\t%8 : pointer_sized = 8\n\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n\tbyte : type = base_type(%8, %8)\n"
 		~ "\tentity : type = comptime_base_type(%64, %64)\n\tnever_comptime : (T: type) -> type\n"
 		~ "\tpointer : (T: type) -> type\n\tbyte_pointer : type = pointer(byte)\n}\n";

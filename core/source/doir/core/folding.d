@@ -33,6 +33,7 @@ static import doir.core.resolution;
 static import doir.core.std.memory;
 static import doir.core.strings;
 static import doir.core.types;
+static import doir.core.wide_numbers;
 static import ecrs.context;
 static import ecrs.registry;
 static import fp.dynarray;
@@ -130,8 +131,13 @@ private ecrs.registry.EntityId through(ref const ecrs.context.Context store, ecr
 /// ---
 std.typecons.Nullable!(doir.core.components.semantics.Comptime) valueOf(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
 	auto store = evaluation.store;
-	if (auto folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, entity)) return typeof(return)(*folded);
-	if (auto literal = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*store, entity)) {
+	const literal = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*store, entity);
+	if (auto folded = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*store, entity)) {
+		immutable retypeLiteral = literal !is null && evaluation.typeHook !is null && folded.entity != ecrs.registry.invalidEntity
+			&& through(*store, evaluation.typeHook(evaluation.typeContext, folded.entity)) != through(*store, folded.entity);
+		if (!retypeLiteral) return typeof(return)(*folded);
+	}
+	if (literal !is null) {
 		// A number carries its type, which a primitive reads its width and kind from (C-Interpret).
 		auto declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, entity);
 		ecrs.registry.EntityId type = declared is null ? ecrs.registry.invalidEntity : through(*store, declared.type);
@@ -139,8 +145,10 @@ std.typecons.Nullable!(doir.core.components.semantics.Comptime) valueOf(ref doir
 			type = through(*store, evaluation.typeHook(evaluation.typeContext, type));
 		final switch (literal.kind) {
 			case doir.core.components.ast.ConstantVal.Kind.integer, doir.core.components.ast.ConstantVal.Kind.negativeInteger:
-				return typeof(return)(doir.core.components.semantics.Comptime([type], literal.integerValue, doir.core.components.semantics.ComptimeKind.integer));
-			case doir.core.components.ast.ConstantVal.Kind.float_: return typeof(return)(floatLiteral(*store, type, literal.floatValue));
+				return integerLiteral(evaluation, type, literal.integerValue, literal.kind == doir.core.components.ast.ConstantVal.Kind.negativeInteger);
+			case doir.core.components.ast.ConstantVal.Kind.wideInteger, doir.core.components.ast.ConstantVal.Kind.wideNegativeInteger:
+				return typeof(return)(doir.core.components.semantics.Comptime([type], literal.bytesValue.value, doir.core.components.semantics.ComptimeKind.wideInteger));
+			case doir.core.components.ast.ConstantVal.Kind.float_: return floatLiteral(evaluation, type, *literal);
 			case doir.core.components.ast.ConstantVal.Kind.bytes: return typeof(return)(doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], literal.bytesValue.value, doir.core.components.semantics.ComptimeKind.bytes));
 		}
 	}
@@ -188,20 +196,50 @@ private std.typecons.Nullable!(doir.core.components.semantics.Comptime) valueIn(
 
 // --- what a callee is --------------------------------------------------------
 
-// A float literal's value as the type it is declared with: rounded to binary16, bfloat16, binary32, or binary64 (V-Literal).
-private doir.core.components.semantics.Comptime floatLiteral(ref const ecrs.context.Context store, ecrs.registry.EntityId type, double value) @trusted {
-	const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(store, type);
+// An integer literal's value as `type`: inline 64-bit `integer`, or 16-byte interned `wideInteger` when `type` is 128-bit (`V-Literal`).
+private std.typecons.Nullable!(doir.core.components.semantics.Comptime) integerLiteral(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type, ulong bits, bool negative) {
+	const definition = type == ecrs.registry.invalidEntity ? null : ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*evaluation.store, type);
+	if (definition !is null && definition.size == 128 && evaluation.strings !is null) {
+		immutable wideVal = doir.core.wide_numbers.U128(bits, negative ? ulong.max : 0UL);
+		ulong idBits;
+		idBits = 0;
+		if (!doir.core.wide_numbers.internWideBytes(*evaluation.strings, doir.core.wide_numbers.u128ToBytes(wideVal), idBits)) {
+			evaluation.refused = true;
+			return typeof(return).init;
+		}
+		return typeof(return)(doir.core.components.semantics.Comptime([type], idBits, doir.core.components.semantics.ComptimeKind.wideInteger));
+	}
+	return typeof(return)(doir.core.components.semantics.Comptime([type], bits, doir.core.components.semantics.ComptimeKind.integer));
+}
+
+// A float literal's value as the type it is declared with: rounded to binary16, bfloat16, binary32, binary64, or 80-bit extended (`V-Literal`).
+private std.typecons.Nullable!(doir.core.components.semantics.Comptime) floatLiteral(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type, ref const doir.core.components.ast.ConstantVal literal) @trusted {
+	auto store = evaluation.store;
+	const definition = type == ecrs.registry.invalidEntity ? null : ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*store, type);
+	const flags = type == ecrs.registry.invalidEntity ? null : ecrs.context.findComponent!(doir.core.components.ast.Flags)(*store, type);
+	immutable double value = literal.floatValue;
+	if (definition !is null && flags !is null && (flags.flags & doir.core.components.ast.Flags.ExtendedFloat) != 0 && evaluation.strings !is null) {
+		immutable doir.core.wide_numbers.F80 extended = literal.rawText != doir.core.strings.unnamed
+			? doir.core.wide_numbers.parseF80(doir.core.strings.text(*evaluation.strings, literal.rawText))
+			: doir.core.wide_numbers.f64ToF80(*cast(const(ulong)*) &value);
+		ulong idBits;
+		idBits = 0;
+		if (!doir.core.wide_numbers.internWideBytes(*evaluation.strings, doir.core.wide_numbers.f80ToBytes(extended), idBits)) {
+			evaluation.refused = true;
+			return typeof(return).init;
+		}
+		return typeof(return)(doir.core.components.semantics.Comptime([type], idBits, doir.core.components.semantics.ComptimeKind.wideFloat));
+	}
 	if (definition !is null && definition.size == 16) {
-		const flags = ecrs.context.findComponent!(doir.core.components.ast.Flags)(store, type);
 		immutable bool isBFloat = flags !is null && (flags.flags & doir.core.components.ast.Flags.BFloat) != 0;
 		immutable ulong encoded = doir.core.primitives.encodeFloatBits(doir.core.primitives.Number(16, false, true, isBFloat), value);
-		return doir.core.components.semantics.Comptime([type], encoded, doir.core.components.semantics.ComptimeKind.float_);
+		return typeof(return)(doir.core.components.semantics.Comptime([type], encoded, doir.core.components.semantics.ComptimeKind.float_));
 	}
 	if (definition !is null && definition.size == 32) {
 		float narrowed = cast(float) value;
-		return doir.core.components.semantics.Comptime([type], *cast(uint*) &narrowed, doir.core.components.semantics.ComptimeKind.float_);
+		return typeof(return)(doir.core.components.semantics.Comptime([type], *cast(uint*) &narrowed, doir.core.components.semantics.ComptimeKind.float_));
 	}
-	return doir.core.components.semantics.Comptime([type], *cast(ulong*) &value, doir.core.components.semantics.ComptimeKind.float_);
+	return typeof(return)(doir.core.components.semantics.Comptime([type], *cast(const(ulong)*) &value, doir.core.components.semantics.ComptimeKind.float_));
 }
 
 /// The path of `entity` below a `std` namespace directly in a level's root, the name its hook has, written into `buffer`; empty if it is not in one.
@@ -398,6 +436,9 @@ private Folding foldInlineBootstrap(ref doir.core.evaluation.Evaluation evaluati
 	} else if (name == "bfloat_base_type") {
 		flags = doir.core.components.ast.Flags.Float | doir.core.components.ast.Flags.BFloat;
 		unique = doir.core.components.ast.ReservedUnique.bfloat;
+	} else if (name == "extended_float_base_type") {
+		flags = doir.core.components.ast.Flags.Float | doir.core.components.ast.Flags.ExtendedFloat;
+		unique = doir.core.components.ast.ReservedUnique.extendedFloat;
 	} else {
 		return Folding.notACall;
 	}
@@ -528,7 +569,10 @@ private Folding foldAggregateConstructor(ref doir.core.evaluation.Evaluation eva
 
 // A number a hook handed back untyped takes the type `declaration` declares, so a primitive reading its width can use it (C-Interpret).
 private void typeByDestination(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration, ref doir.core.components.semantics.Comptime value) {
-	immutable number = value.kind == doir.core.components.semantics.ComptimeKind.integer || value.kind == doir.core.components.semantics.ComptimeKind.float_ || value.kind == doir.core.components.semantics.ComptimeKind.vector;
+	immutable number = value.kind == doir.core.components.semantics.ComptimeKind.integer
+		|| value.kind == doir.core.components.semantics.ComptimeKind.float_
+		|| value.kind == doir.core.components.semantics.ComptimeKind.vector
+		|| doir.core.components.semantics.isWideNumberKind(value.kind);
 	if (!number || value.entity != ecrs.registry.invalidEntity) return;
 	auto declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, declaration);
 	if (declared !is null) {
@@ -578,7 +622,7 @@ private bool bindDeducedParameters(ref doir.core.evaluation.Evaluation evaluatio
 		foreach (ref blockEntity; fp.dynarray.slice(frame.bound)) {
 			const typed = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, blockEntity.entity);
 			if (typed is null || through(*store, typed.type) != parameter) continue;
-			if ((blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.integer || blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.float_ || blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.pointer || blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.vector) && blockEntity.value.entity != ecrs.registry.invalidEntity)
+			if ((blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.integer || blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.float_ || blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.pointer || blockEntity.value.kind == doir.core.components.semantics.ComptimeKind.vector || doir.core.components.semantics.isWideNumberKind(blockEntity.value.kind)) && blockEntity.value.entity != ecrs.registry.invalidEntity)
 				deducedType = blockEntity.value.entity;
 			else if (blockEntity.source != ecrs.registry.invalidEntity)
 				if (const sourceType = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*store, blockEntity.source))

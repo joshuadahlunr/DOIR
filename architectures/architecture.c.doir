@@ -9,6 +9,7 @@ export machine : namespace = {
 	%16 : compiler.pointer_sized = 16
 	%32 : compiler.pointer_sized = 32
 	%64 : compiler.pointer_sized = 64
+	%128 : compiler.pointer_sized = 128
 
 	// Scalar integer types (`T-Sig`, `T-Optional`).
 	u1 : type = compiler.base_type(%1, %1)
@@ -16,12 +17,14 @@ export machine : namespace = {
 	u16 : type = compiler.base_type(%16, %16)
 	u32 : type = compiler.base_type(%32, %32)
 	u64 : type = compiler.base_type(%64, %64)
+	u128 : type = compiler.base_type(%128, %128)
 	pointer_sized : alias = u64
 
 	i8 : type = compiler.signed_base_type(%8, %8)
 	i16 : type = compiler.signed_base_type(%16, %16)
 	i32 : type = compiler.signed_base_type(%32, %32)
 	i64 : type = compiler.signed_base_type(%64, %64)
+	i128 : type = compiler.signed_base_type(%128, %128)
 	pointer_difference : alias = i64
 
 	// Floating-point scalar types (`T-Optional`, `N-Float`).
@@ -29,6 +32,7 @@ export machine : namespace = {
 	bf16 : type = compiler.bfloat_base_type(%16, %16)
 	f32 : type = compiler.float_base_type(%32, %32)
 	f64 : type = compiler.float_base_type(%64, %64)
+	f80 : type = compiler.extended_float_base_type(%128, %128)
 
 	// Target `va_list` storage placeholder (`F-Pack`, `T-Optional`); `format.c.doir` emits ISO C11 `va_list`.
 	va_list : type = {
@@ -149,6 +153,10 @@ export std : namespace = {
 			}
 			is_signed : (e: compiler.entity) -> machine.u1 = {
 				out : machine.u1 = has_flag(e, compiler.attributes.flag_bits.signed_flag)
+				_ : _ = compiler.return(out)
+			}
+			is_extended_float : (e: compiler.entity) -> machine.u1 = {
+				out : machine.u1 = has_flag(e, compiler.attributes.flag_bits.extended_float_flag)
 				_ : _ = compiler.return(out)
 			}
 		}

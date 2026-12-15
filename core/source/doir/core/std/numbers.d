@@ -35,36 +35,38 @@ enum Signedness : ubyte {
 ///   width = Requested integer bit width.
 ///   signedness = Signed or unsigned interpretation.
 ///
-/// Returns: True if `width` is in `1 .. 64`.
+/// Returns: True if `width` is in `1 .. 64` or `128`.
 ///
 /// Examples:
 /// ---
 /// assert(integerAvailable(8, Signedness.unsigned));
 /// assert(integerAvailable(64, Signedness.signed));
+/// assert(integerAvailable(128, Signedness.signed));
 /// assert(!integerAvailable(0, Signedness.unsigned));
-/// assert(!integerAvailable(128, Signedness.signed));
+/// assert(!integerAvailable(256, Signedness.signed));
 /// ---
 bool integerAvailable(ulong width, Signedness signedness) {
 	cast(void) signedness;
-	return width >= 1 && width <= 64;
+	return (width >= 1 && width <= 64) || width == 128;
 }
 
-/// Reports whether the native host supports an IEEE 754 binary float of `width` bits (`T-Optional`).
+/// Reports whether the native host supports an IEEE 754 binary or extended float of `width` bits (`T-Optional`).
 ///
 /// Params:
 ///   width = Requested float bit width.
 ///
-/// Returns: True for 16-bit, 32-bit, and 64-bit IEEE binary floats.
+/// Returns: True for 16-bit, 32-bit, 64-bit IEEE binary floats and 80-bit IEEE extended float (`f80`).
 ///
 /// Examples:
 /// ---
 /// assert(floatAvailable(16));
 /// assert(floatAvailable(32));
 /// assert(floatAvailable(64));
+/// assert(floatAvailable(80));
 /// assert(!floatAvailable(8));
 /// ---
 bool floatAvailable(ulong width) {
-	return width == 16 || width == 32 || width == 64;
+	return width == 16 || width == 32 || width == 64 || width == 80;
 }
 
 /// Reports whether the native host supports a brain float (`bf16`) of `width` bits (`T-Optional`).

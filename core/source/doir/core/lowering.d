@@ -812,7 +812,7 @@ private ecrs.registry.EntityId createComptimeHolder(ref State state, ecrs.regist
 	if (!setDetached!(doir.core.components.ast.Parent)(state, holder, doir.core.components.ast.Parent([state.lowered.root]))
 		|| !setDetached!(doir.core.components.semantics.Comptime)(state, holder, value))
 		return ecrs.registry.invalidEntity;
-	immutable isTypedValue = value.kind == doir.core.components.semantics.ComptimeKind.integer || value.kind == doir.core.components.semantics.ComptimeKind.float_ || value.kind == doir.core.components.semantics.ComptimeKind.vector;
+	immutable isTypedValue = value.kind == doir.core.components.semantics.ComptimeKind.integer || value.kind == doir.core.components.semantics.ComptimeKind.float_ || value.kind == doir.core.components.semantics.ComptimeKind.vector || doir.core.components.semantics.isWideNumberKind(value.kind);
 	immutable resolvedType = type != ecrs.registry.invalidEntity ? type : (isTypedValue ? value.entity : ecrs.registry.invalidEntity);
 	if (resolvedType != ecrs.registry.invalidEntity && !setDetached!(doir.core.components.ast.TypeOf)(state, holder, doir.core.components.ast.TypeOf([resolvedType])))
 		return ecrs.registry.invalidEntity;
@@ -934,7 +934,7 @@ private ecrs.registry.EntityId resolvedLineType(ref State state, ecrs.registry.E
 
 private ecrs.registry.EntityId bindingType(ref State state, ref const Binding binding, ecrs.registry.EntityId fallbackEntity) {
 	if (binding.type != ecrs.registry.invalidEntity) return resolveTypeEntity(state, binding.type);
-	if (binding.kind == BindingKind.comptime && (binding.value.kind == doir.core.components.semantics.ComptimeKind.integer || binding.value.kind == doir.core.components.semantics.ComptimeKind.float_ || binding.value.kind == doir.core.components.semantics.ComptimeKind.vector) && binding.value.entity != ecrs.registry.invalidEntity)
+	if (binding.kind == BindingKind.comptime && (binding.value.kind == doir.core.components.semantics.ComptimeKind.integer || binding.value.kind == doir.core.components.semantics.ComptimeKind.float_ || binding.value.kind == doir.core.components.semantics.ComptimeKind.vector || doir.core.components.semantics.isWideNumberKind(binding.value.kind)) && binding.value.entity != ecrs.registry.invalidEntity)
 		return resolveTypeEntity(state, binding.value.entity);
 	return resolvedLineType(state, fallbackEntity);
 }
@@ -979,10 +979,17 @@ private std.typecons.Nullable!Binding lookUpOperand(ref State state, ecrs.regist
 	if (const found = findBinding(state, argument)) return typeof(return)(*found);
 	immutable target = doir.core.types.through(*store, argument);
 	if (const found = findBinding(state, target)) return typeof(return)(*found);
+	immutable savedHook = evaluation.typeHook;
+	void* savedContext;
+	savedContext = evaluation.typeContext;
+	evaluation.typeHook = &stateTypeHook;
+	evaluation.typeContext = &state;
 	const constant = doir.core.folding.valueOf(*evaluation, argument);
+	evaluation.typeHook = savedHook;
+	evaluation.typeContext = savedContext;
 	if (!constant.isNull) {
 		doir.core.components.semantics.Comptime resolved = constant.get;
-		immutable isTypedValue = resolved.kind == doir.core.components.semantics.ComptimeKind.integer || resolved.kind == doir.core.components.semantics.ComptimeKind.float_ || resolved.kind == doir.core.components.semantics.ComptimeKind.vector;
+		immutable isTypedValue = resolved.kind == doir.core.components.semantics.ComptimeKind.integer || resolved.kind == doir.core.components.semantics.ComptimeKind.float_ || resolved.kind == doir.core.components.semantics.ComptimeKind.vector || doir.core.components.semantics.isWideNumberKind(resolved.kind);
 		if (isTypedValue && resolved.entity != ecrs.registry.invalidEntity)
 			resolved.entity = resolveTypeEntity(state, resolved.entity);
 		immutable type = isTypedValue ? resolved.entity : resolvedLineType(state, target);
@@ -1643,12 +1650,60 @@ private ExternResolution resolveStdEmulatedFallback(ref State state, ecrs.regist
 	return ExternResolution.init;
 }
 
+private bool isWideScalarEntity(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity) {
+	if (typeEntity == ecrs.registry.invalidEntity) return false;
+	immutable resolved = doir.core.types.demandThrough(evaluation, typeEntity);
+	if (resolved == ecrs.registry.invalidEntity || doir.core.types.shapeOf(*evaluation.store, resolved) != doir.core.types.Shape.base)
+		return false;
+	const definition = ecrs.context.findComponent!(doir.core.components.ast.TypeDefinition)(*evaluation.store, resolved);
+	return definition !is null && definition.size > 64;
+}
+
+private const(char)[] wideHookForPath(const(char)[] path) {
+	if (path == "float.remainder") return "wide_f80_binary";
+	if (path == "integer.max" || path == "integer.min") return "wide_int_binary";
+	if (path == "would_overflow.truncate") return "wide_int_convert";
+	if (fp.string.startsWith(path, "would_overflow.")) return "wide_int_compare";
+	return null;
+}
+
+private ecrs.registry.EntityId findTargetWideHook(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId targetHost, const(char)[] hook) {
+	const(char)[][2] segments = ["compiler_impl", hook];
+	immutable direct = findTargetPath(evaluation, targetHost, segments[]);
+	if (direct != ecrs.registry.invalidEntity) return direct;
+	immutable targetLvl = doir.core.evaluation.levelOf(evaluation, targetHost);
+	if (targetLvl == fp.pointer.notFound) return ecrs.registry.invalidEntity;
+	const levels = fp.dynarray.slice(evaluation.levels);
+	foreach (i, root; levels) {
+		if (i == targetLvl || root == targetHost) continue;
+		if (!doir.core.evaluation.sees(evaluation, targetLvl, i)) continue;
+		immutable found = findTargetPath(evaluation, root, segments[]);
+		if (found != ecrs.registry.invalidEntity) return found;
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+private bool usesTargetWideHook(ref State state, ecrs.registry.EntityId line, const(char)[] path, const(Binding)[] given) {
+	const hook = wideHookForPath(path);
+	if (hook.length == 0) return false;
+	bool wide = isWideScalarEntity(*state.evaluation, resolvedLineType(state, line));
+	foreach (ref bound; given) {
+		if (wide) break;
+		wide = isWideScalarEntity(*state.evaluation, bindingType(state, bound, ecrs.registry.invalidEntity));
+	}
+	if (!wide) return false;
+	if (state.mode == LowerMode.comptime) return true;
+	return findTargetWideHook(*state.evaluation, state.targetHost, hook) != ecrs.registry.invalidEntity;
+}
+
 // bounded: `maxDepth`, through `inlineUserCall`
 private Lowered lowerTargetCall(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(Binding)[] given, size_t depth, RegionMode mode, ref Yield yield) {
 	auto evaluation = state.evaluation;
 	auto store = evaluation.store;
 	if (ecrs.context.hasComponent!(doir.core.components.types.ImportedFrom)(*store, callee))
 		return emitDirectUserCall(state, line, callee, given, yield);
+	if (usesTargetWideHook(state, line, path, given))
+		return emitFlatPrimitive(state, line, callee, path, given);
 	if (doir.core.evaluation.hasBody(*store, callee)) {
 		immutable defRoot = owningLevelRoot(*evaluation, callee);
 		if (defRoot != ecrs.registry.invalidEntity && isMachineEmitterBody(*evaluation, callee, defRoot))
@@ -1749,7 +1804,7 @@ private Lowered foldCallLine(ref State state, ecrs.registry.EntityId line, const
 	}
 	final switch (doir.core.folding.foldCallWith(*evaluation, line, line, fp.dynarray.slice(values), result)) {
 		case doir.core.folding.Folding.folded:
-			immutable isTypedValue = result.kind == doir.core.components.semantics.ComptimeKind.integer || result.kind == doir.core.components.semantics.ComptimeKind.float_ || result.kind == doir.core.components.semantics.ComptimeKind.vector;
+			immutable isTypedValue = result.kind == doir.core.components.semantics.ComptimeKind.integer || result.kind == doir.core.components.semantics.ComptimeKind.float_ || result.kind == doir.core.components.semantics.ComptimeKind.vector || doir.core.components.semantics.isWideNumberKind(result.kind);
 			if (isTypedValue && result.entity != ecrs.registry.invalidEntity)
 				result.entity = resolveTypeEntity(state, result.entity);
 			immutable type = isTypedValue ? result.entity : resolvedLineType(state, line);
@@ -2474,7 +2529,7 @@ version(unittest) {
 
 	private enum testBuiltin = "type : type = {}\nblock : type = {}\nvoid : type = {}\ndeduced_type : type = {}\npack : type = {}\nalias : type = {}\nnamespace : type = {}\n_ : type = {}\n"
 		~ "compiler : namespace = {\n"
-		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tbfloat_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
+		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tbfloat_base_type : base_type_t\n\textended_float_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
 		~ "\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n"
 		~ "\tentity : type = comptime_base_type(%64, %64)\n"
 		~ "\tpointer : (T: type) -> type\n\talways_inline : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n"

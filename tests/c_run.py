@@ -333,6 +333,57 @@ def check_c_variadic(cc):
 	return []
 
 
+def check_c_wide_numbers(cc):
+	"""Verifies C11 `u128`/`i128`/`f80`/`_Complex` executable (`H-Det` jit vs mizu) and mixed-C library + `.h` header interop."""
+	app_src = (NATIVE_DIR / "wide_numbers.doir").read_text(encoding="utf-8")
+	outputs = {}
+	for host in ("jit", "mizu"):
+		with tempfile.TemporaryDirectory() as directory:
+			built = build_to_c(app_src, NATIVE_DIR, "wide_numbers_app", directory, extra_args=(f"--comptime-host={host}",))
+			if built.returncode != 0:
+				return [f"c_wide_numbers/{host}: build failed (exit {built.returncode}): {built.stderr.strip()}"]
+			c_path = pathlib.Path(directory) / "program.c"
+			if not c_path.exists():
+				return [f"c_wide_numbers/{host}: missing `program.c` artifact"]
+			outputs[host] = c_path.read_bytes()
+			if host == "jit" and cc is not None:
+				bin_path = pathlib.Path(directory) / "wide_numbers_c"
+				compiled = compile_c_strict(cc, [c_path], bin_path)
+				if compiled.returncode != 0:
+					return [f"c_wide_numbers app: strict C11 compile failed:\n{compiled.stderr.strip()}"]
+				ran = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=30)
+				if ran.returncode != 0 or ran.stdout != "wide_numbers ok\n":
+					return [f"c_wide_numbers app: exited {ran.returncode}, stdout={ran.stdout!r}"]
+	if outputs["jit"] != outputs["mizu"]:
+		return ["c_wide_numbers: `H-Det` mismatch between jit and mizu C11 outputs"]
+	script_text = (
+		'lib_src : compiler.byte_pointer = "../native/wide_abi_lib.doir"\n'
+		'c_out : compiler.byte_pointer = "doir_lib.c"\n'
+		"_ : compiler.pointer_sized = compiler.build.native_library(lib_src, targets.c11, c_out)\n"
+	)
+	with tempfile.TemporaryDirectory() as directory:
+		built = build_to_c(script_text, C_DIR, "build_c_wide_abi", directory, backends_path=BACKENDS_C_LIB)
+		if built.returncode != 0:
+			return [f"c_wide_abi lib: build failed (exit {built.returncode}): {built.stderr.strip()}"]
+		c_path = pathlib.Path(directory) / "doir_lib.c"
+		h_path = pathlib.Path(directory) / "doir_lib.h"
+		if not c_path.exists() or not h_path.exists():
+			return ["c_wide_abi lib: expected both `doir_lib.c` and `doir_lib.h` artifacts"]
+		h_text = h_path.read_text(encoding="utf-8")
+		for expected in ("doir_u128 doir_add_u128", "long double doir_fma_f80", "long double _Complex doir_complex_ld_add", "double _Complex doir_complex_f64_mul"):
+			if expected not in h_text:
+				return [f"c_wide_abi lib: generated header missing `{expected}`:\n{h_text}"]
+		if cc is not None:
+			bin_path = pathlib.Path(directory) / "wide_abi_lib_c"
+			compiled = compile_c_strict(cc, [NATIVE_DIR / "wide_abi_host.c", c_path], bin_path)
+			if compiled.returncode != 0:
+				return [f"c_wide_abi lib: strict C11 compile/link failed:\n{compiled.stderr.strip()}"]
+			ran = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=30)
+			if ran.returncode != 0 or ran.stdout != "wide_abi_host ok\n":
+				return [f"c_wide_abi lib: exited {ran.returncode}, stdout={ran.stdout!r}, stderr={ran.stderr!r}"]
+	return []
+
+
 def check_hdet_parity():
 	"""Verifies `--comptime-host=jit` and `--comptime-host=mizu` emit byte-identical C11 output (`H-Det`)."""
 	source_text = (NATIVE_DIR / "compute.doir").read_text(encoding="utf-8")
@@ -372,6 +423,7 @@ def main():
 		("C11 extern globals + TLS interop", lambda: check_c_extern_globals(cc)),
 		("C11 static relocations + H-Det", lambda: check_c_static_relocs(cc)),
 		("C11 runtime_variadic + H-Det", lambda: check_c_variadic(cc)),
+		("C11 wide u128/i128/f80/_Complex + H-Det", lambda: check_c_wide_numbers(cc)),
 		("multipath_lib.doir", lambda: check_c_program(cc, "multipath_lib.doir", "multipath ok\n", 0, extra_link=("-ldl",))),
 		("sysv_abi.doir", lambda: check_sysv_abi_c(cc)),
 		("simd.doir", lambda: check_c_program(cc, "simd.doir", "simd ok\n", 42, extra_args=("--comptime-timeout", "60"))),

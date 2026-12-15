@@ -1,0 +1,1824 @@
+// Optional x86-64 128-bit integer (`u128`/`i128`) and x87 80-bit extended floating-point (`f80`) ISA extension (`T-Optional`, `H-Det`, `N-Float`).
+// Pasted by `abis/abi.x86_64.sysv.doir` so Linux/System V AMD64 backends supply full hardware-accelerated `u128`, `i128`, and x87 `f80` while Win64, x86-32, and minimal backends remain unaffected.
+
+// Optional 128-bit integer and 80-bit extended floating-point base types merged into `machine` (`R-Merge`, `T-Optional`).
+export machine : namespace = {
+	%128 : compiler.pointer_sized = 128
+
+	// 128-bit integer types (`u128`/`i128`, 16 bytes, 16-byte aligned).
+	u128 : type = compiler.base_type(%128, %128)
+	i128 : type = compiler.signed_base_type(%128, %128)
+
+	// x87 80-bit extended precision float stored in a 16-byte, 16-byte aligned System V AMD64 slot (`long double`).
+	f80 : type = compiler.extended_float_base_type(%128, %128)
+}
+
+// Low-level x86-64 128-bit integer and x87 instruction encoders merged into `x64_wide` (`R-Merge`).
+export x64_wide : namespace = {
+	// Emits a 2-byte literal instruction sequence (`b0`, `b1`).
+	emit2_t : type = (b0: compiler.pointer_sized, b1: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(emit2_t)
+	emit2 : emit2_t = {
+		_ : compiler.pointer_sized = x64.emit_byte(b0)
+		_ : compiler.pointer_sized = x64.emit_byte(b1)
+		_ : _ = std.return(b0)
+	}
+
+	// Emits a 3-byte literal instruction sequence (`b0`, `b1`, `b2`).
+	emit3_t : type = (b0: compiler.pointer_sized, b1: compiler.pointer_sized, b2: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(emit3_t)
+	emit3 : emit3_t = {
+		_ : compiler.pointer_sized = x64.emit_byte(b0)
+		_ : compiler.pointer_sized = x64.emit_byte(b1)
+		_ : compiler.pointer_sized = x64.emit_byte(b2)
+		_ : _ = std.return(b0)
+	}
+
+	// Emits a 4-byte literal instruction sequence (`b0`, `b1`, `b2`, `b3`).
+	emit4_t : type = (b0: compiler.pointer_sized, b1: compiler.pointer_sized, b2: compiler.pointer_sized, b3: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(emit4_t)
+	emit4 : emit4_t = {
+		_ : compiler.pointer_sized = x64.emit_byte(b0)
+		_ : compiler.pointer_sized = x64.emit_byte(b1)
+		_ : compiler.pointer_sized = x64.emit_byte(b2)
+		_ : compiler.pointer_sized = x64.emit_byte(b3)
+		_ : _ = std.return(b0)
+	}
+
+	// Emits `mov qword [base + disp32], 0` to zero the upper 6 padding bytes before `fstpt`.
+	zero_mem64_t : type = (base: compiler.assembler.register, disp32: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(zero_mem64_t)
+	zero_mem64 : zero_mem64_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		opc7 : compiler.pointer_sized = 0xC7
+		_ : compiler.pointer_sized = x64.emit_rex(one, machine.rax, base)
+		_ : compiler.pointer_sized = x64.emit_byte(opc7)
+		_ : compiler.pointer_sized = x64.emit_mem_disp32(machine.rax, base, disp32)
+		_ : compiler.pointer_sized = x64.emit_u32(zero)
+		_ : _ = std.return(zero)
+	}
+
+	// Emits an x87 memory instruction `opcode /ext_reg [base + disp32]`.
+	x87_mem_t : type = (opcode: compiler.pointer_sized, ext_reg: compiler.assembler.register, base: compiler.assembler.register, disp32: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(x87_mem_t)
+	x87_mem : x87_mem_t = {
+		_ : compiler.pointer_sized = x64.emit_rex_opt(machine.rax, base)
+		_ : compiler.pointer_sized = x64.emit_byte(opcode)
+		_ : compiler.pointer_sized = x64.emit_mem_disp32(ext_reg, base, disp32)
+		_ : _ = std.return(opcode)
+	}
+
+	// Emits `fld tbyte [base + disp32]` (`DB /5`).
+	fldt_t : type = (base: compiler.assembler.register, disp32: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(fldt_t)
+	fldt : fldt_t = {
+		op_db : compiler.pointer_sized = 0xDB
+		_ : compiler.pointer_sized = x87_mem(op_db, machine.rbp, base, disp32)
+		_ : _ = std.return(disp32)
+	}
+
+	// Zeroes `[base + disp32 + 8]` and emits `fstp tbyte [base + disp32]` (`DB /7`) for deterministic `H-Det` 16-byte padding.
+	fstpt_clean_t : type = (base: compiler.assembler.register, disp32: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(fstpt_clean_t)
+	fstpt_clean : fstpt_clean_t = {
+		eight : compiler.pointer_sized = 8
+		op_db : compiler.pointer_sized = 0xDB
+		hi_disp : compiler.pointer_sized = std.integer.add(disp32, eight)
+		_ : compiler.pointer_sized = zero_mem64(base, hi_disp)
+		_ : compiler.pointer_sized = x87_mem(op_db, machine.rdi, base, disp32)
+		_ : _ = std.return(disp32)
+	}
+
+	// Emits a 64-bit `op dst, src` with `opcode` (`0x01` add, `0x11` adc, `0x29` sub, `0x19` sbb, `0x21` and, `0x09` or, `0x31` xor, `0x39` cmp).
+	rr64_t : type = (opcode: compiler.pointer_sized, dst: compiler.assembler.register, src: compiler.assembler.register) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(rr64_t)
+	rr64 : rr64_t = {
+		one : compiler.pointer_sized = 1
+		three : compiler.pointer_sized = 3
+		_ : compiler.pointer_sized = x64.emit_rex(one, src, dst)
+		_ : compiler.pointer_sized = x64.emit_byte(opcode)
+		_ : compiler.pointer_sized = x64.emit_modrm(three, src, dst)
+		_ : _ = std.return(opcode)
+	}
+
+	// Emits `not reg` (`REX.W F7 /2`) on a 64-bit GPR.
+	not64_t : type = (reg: compiler.assembler.register) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(not64_t)
+	not64 : not64_t = {
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		three : compiler.pointer_sized = 3
+		opf7 : compiler.pointer_sized = 0xF7
+		_ : compiler.pointer_sized = x64.emit_rex(one, machine.rax, reg)
+		_ : compiler.pointer_sized = x64.emit_byte(opf7)
+		_ : compiler.pointer_sized = x64.emit_modrm_ext(three, two, reg)
+		_ : _ = std.return(opf7)
+	}
+
+	// Emits `add/adc/sub/cmp/or/and reg, imm8` (`REX.W 83 /ext imm8`).
+	imm8_64_t : type = (ext: compiler.pointer_sized, reg: compiler.assembler.register, imm: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(imm8_64_t)
+	imm8_64 : imm8_64_t = {
+		one : compiler.pointer_sized = 1
+		three : compiler.pointer_sized = 3
+		op83 : compiler.pointer_sized = 0x83
+		_ : compiler.pointer_sized = x64.emit_rex(one, machine.rax, reg)
+		_ : compiler.pointer_sized = x64.emit_byte(op83)
+		_ : compiler.pointer_sized = x64.emit_modrm_ext(three, ext, reg)
+		_ : compiler.pointer_sized = x64.emit_byte(imm)
+		_ : _ = std.return(imm)
+	}
+
+	// Emits two's-complement 128-bit negation of `(lo, hi)`.
+	neg128_t : type = (lo: compiler.assembler.register, hi: compiler.assembler.register) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(neg128_t)
+	neg128 : neg128_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		_ : compiler.pointer_sized = not64(lo)
+		_ : compiler.pointer_sized = not64(hi)
+		_ : compiler.pointer_sized = imm8_64(zero, lo, one)
+		_ : compiler.pointer_sized = imm8_64(two, hi, zero)
+		_ : _ = std.return(zero)
+	}
+
+	// Emits `setcc al` (`0F cc C0`) followed by `movzx rax, al` (`48 0F B6 C0`).
+	setcc_rax_t : type = (cc_op: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(setcc_rax_t)
+	setcc_rax : setcc_rax_t = {
+		b0f : compiler.pointer_sized = 0x0F
+		bc0 : compiler.pointer_sized = 0xC0
+		b48 : compiler.pointer_sized = 0x48
+		bb6 : compiler.pointer_sized = 0xB6
+		_ : compiler.pointer_sized = emit3(b0f, cc_op, bc0)
+		_ : compiler.pointer_sized = emit4(b48, b0f, bb6, bc0)
+		_ : _ = std.return(cc_op)
+	}
+
+	// Emits `setcc al; setnp r10b; and al, r10b; movzx rax, al` for ordered x87 comparisons that must be false on NaN.
+	setcc_ordered_rax_t : type = (cc_op: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(setcc_ordered_rax_t)
+	setcc_ordered_rax : setcc_ordered_rax_t = {
+		b0f : compiler.pointer_sized = 0x0F
+		b41 : compiler.pointer_sized = 0x41
+		b44 : compiler.pointer_sized = 0x44
+		b48 : compiler.pointer_sized = 0x48
+		b20 : compiler.pointer_sized = 0x20
+		b9b : compiler.pointer_sized = 0x9B
+		bb6 : compiler.pointer_sized = 0xB6
+		bc0 : compiler.pointer_sized = 0xC0
+		bc2 : compiler.pointer_sized = 0xC2
+		bd0 : compiler.pointer_sized = 0xD0
+		_ : compiler.pointer_sized = emit3(b0f, cc_op, bc0)
+		_ : compiler.pointer_sized = emit4(b41, b0f, b9b, bc2)
+		_ : compiler.pointer_sized = emit3(b44, b20, bd0)
+		_ : compiler.pointer_sized = emit4(b48, b0f, bb6, bc0)
+		_ : _ = std.return(cc_op)
+	}
+
+	// Emits 128-bit shift of `(rax=lo, rdx=hi)` by count in `rcx` (`0..127`); `is_right == 0` shifts left, else logical (`is_signed == 0`) or arithmetic (`is_signed == 1`) right.
+	shift128_rax_rdx_t : type = (is_right: machine.u1, is_signed: machine.u1) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(shift128_rax_rdx_t)
+	shift128_rax_rdx : shift128_rax_rdx_t = {
+		zero : compiler.pointer_sized = 0
+		five : compiler.pointer_sized = 5
+		seven : compiler.pointer_sized = 7
+		%63 : compiler.pointer_sized = 63
+		%64 : compiler.pointer_sized = 64
+		cc_jae : compiler.pointer_sized = 0x83
+		b0f : compiler.pointer_sized = 0x0F
+		b31 : compiler.pointer_sized = 0x31
+		b48 : compiler.pointer_sized = 0x48
+		ba5 : compiler.pointer_sized = 0xA5
+		bad : compiler.pointer_sized = 0xAD
+		bc0 : compiler.pointer_sized = 0xC0
+		bc1 : compiler.pointer_sized = 0xC1
+		bc2 : compiler.pointer_sized = 0xC2
+		bd0 : compiler.pointer_sized = 0xD0
+		bd2 : compiler.pointer_sized = 0xD2
+		bd3 : compiler.pointer_sized = 0xD3
+		be0 : compiler.pointer_sized = 0xE0
+		be2 : compiler.pointer_sized = 0xE2
+		be8 : compiler.pointer_sized = 0xE8
+		bea : compiler.pointer_sized = 0xEA
+		bf8 : compiler.pointer_sized = 0xF8
+		bfa : compiler.pointer_sized = 0xFA
+		// `cmp rcx, 64; jae ge64`
+		_ : compiler.pointer_sized = imm8_64(seven, machine.rcx, %64)
+		ge64_jump : compiler.pointer_sized = compiler_impl.emit_jcc32(cc_jae)
+		// `< 64` path
+		lt64_right : block = {
+			// `shrd rax, rdx, cl`
+			_ : compiler.pointer_sized = emit4(b48, b0f, bad, bd0)
+			hi_op : compiler.pointer_sized = x64.pick(is_signed, bfa, bea)
+			_ : compiler.pointer_sized = emit3(b48, bd3, hi_op)
+		}
+		lt64_left : block = {
+			// `shld rdx, rax, cl; shl rax, cl`
+			_ : compiler.pointer_sized = emit4(b48, b0f, ba5, bc2)
+			_ : compiler.pointer_sized = emit3(b48, bd3, be0)
+		}
+		_ : void = std.if(is_right, lt64_right, lt64_left)
+		done_jump : compiler.pointer_sized = compiler_impl.emit_jmp32()
+		// `>= 64` path: `sub rcx, 64`
+		_ : void = compiler_impl.patch_rel32(ge64_jump)
+		_ : compiler.pointer_sized = imm8_64(five, machine.rcx, %64)
+		ge64_right : block = {
+			_ : compiler.pointer_sized = x64.mov_rr(machine.rax, machine.rdx)
+			lo_op : compiler.pointer_sized = x64.pick(is_signed, bf8, be8)
+			_ : compiler.pointer_sized = emit3(b48, bd3, lo_op)
+			sign_fill : block = {
+				// `sar rdx, 63`
+				_ : compiler.pointer_sized = emit4(b48, bc1, bfa, %63)
+			}
+			zero_fill : block = {
+				// `xor rdx, rdx`
+				_ : compiler.pointer_sized = emit3(b48, b31, bd2)
+			}
+			_ : void = std.if(is_signed, sign_fill, zero_fill)
+		}
+		ge64_left : block = {
+			_ : compiler.pointer_sized = x64.mov_rr(machine.rdx, machine.rax)
+			_ : compiler.pointer_sized = emit3(b48, bd3, be2)
+			// `xor rax, rax`
+			_ : compiler.pointer_sized = emit3(b48, b31, bc0)
+		}
+		_ : void = std.if(is_right, ge64_right, ge64_left)
+		_ : void = compiler_impl.patch_rel32(done_jump)
+		_ : _ = std.return(zero)
+	}
+
+	// Emits unsigned 128-bit division/remainder: dividend `(rdi=lo, rsi=hi)` / divisor `(r8=lo, r9=hi)` -> quotient `(rdi, rsi)`, remainder `(rax, rdx)`.
+	// Clobbers `rax`, `rdx`, `rcx`, `r10`, `r11`.
+	udiv128_core_t : type = () -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(udiv128_core_t)
+	udiv128_core : udiv128_core_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		%128 : compiler.pointer_sized = 128
+		cc_jb : compiler.pointer_sized = 0x82
+		cc_jne : compiler.pointer_sized = 0x85
+		op_sub : compiler.pointer_sized = 0x29
+		op_sbb : compiler.pointer_sized = 0x19
+		b31 : compiler.pointer_sized = 0x31
+		b48 : compiler.pointer_sized = 0x48
+		bc0 : compiler.pointer_sized = 0xC0
+		bc9 : compiler.pointer_sized = 0xC9
+		bd0 : compiler.pointer_sized = 0xD0
+		bd1 : compiler.pointer_sized = 0xD1
+		bd2 : compiler.pointer_sized = 0xD2
+		bd6 : compiler.pointer_sized = 0xD6
+		be7 : compiler.pointer_sized = 0xE7
+		bff : compiler.pointer_sized = 0xFF
+		// `xor rax, rax; xor rdx, rdx; movabs rcx, 128`
+		_ : compiler.pointer_sized = emit3(b48, b31, bc0)
+		_ : compiler.pointer_sized = emit3(b48, b31, bd2)
+		_ : compiler.pointer_sized = x64.movabs_imm64(machine.rcx, %128)
+		loop_top : compiler.pointer_sized = compiler.position(object.code)
+		// `shl rdi, 1; rcl rsi, 1; rcl rax, 1; rcl rdx, 1`
+		_ : compiler.pointer_sized = emit3(b48, bd1, be7)
+		_ : compiler.pointer_sized = emit3(b48, bd1, bd6)
+		_ : compiler.pointer_sized = emit3(b48, bd1, bd0)
+		_ : compiler.pointer_sized = emit3(b48, bd1, bd2)
+		// Trial subtract `(r11:r10) = (rdx:rax) - (r9:r8)`
+		_ : compiler.pointer_sized = x64.mov_rr(machine.r10, machine.rax)
+		_ : compiler.pointer_sized = x64.mov_rr(machine.r11, machine.rdx)
+		_ : compiler.pointer_sized = rr64(op_sub, machine.r10, machine.r8)
+		_ : compiler.pointer_sized = rr64(op_sbb, machine.r11, machine.r9)
+		skip_sub : compiler.pointer_sized = compiler_impl.emit_jcc32(cc_jb)
+		_ : compiler.pointer_sized = x64.mov_rr(machine.rax, machine.r10)
+		_ : compiler.pointer_sized = x64.mov_rr(machine.rdx, machine.r11)
+		// `or rdi, 1`
+		_ : compiler.pointer_sized = imm8_64(one, machine.rdi, one)
+		_ : void = compiler_impl.patch_rel32(skip_sub)
+		// `dec rcx; jne loop_top`
+		_ : compiler.pointer_sized = emit3(b48, bff, bc9)
+		back_jnz : compiler.pointer_sized = compiler_impl.emit_jcc32(cc_jne)
+		four : compiler.pointer_sized = 4
+		%8 : compiler.pointer_sized = 8
+		%16 : compiler.pointer_sized = 16
+		%24 : compiler.pointer_sized = 24
+		two : compiler.pointer_sized = 2
+		three : compiler.pointer_sized = 3
+		after_jnz : compiler.pointer_sized = std.integer.add(back_jnz, four)
+		rel : compiler.pointer_sized = std.integer.subtract(loop_top, after_jnz)
+		rb0 : compiler.byte = compiler.truncate_to_byte(rel)
+		rs1 : compiler.pointer_sized = compiler.shift_right(rel, %8)
+		rb1 : compiler.byte = compiler.truncate_to_byte(rs1)
+		rs2 : compiler.pointer_sized = compiler.shift_right(rel, %16)
+		rb2 : compiler.byte = compiler.truncate_to_byte(rs2)
+		rs3 : compiler.pointer_sized = compiler.shift_right(rel, %24)
+		rb3 : compiler.byte = compiler.truncate_to_byte(rs3)
+		p1 : compiler.pointer_sized = std.integer.add(back_jnz, one)
+		p2 : compiler.pointer_sized = std.integer.add(back_jnz, two)
+		p3 : compiler.pointer_sized = std.integer.add(back_jnz, three)
+		_ : compiler.byte = compiler.patch(object.code, back_jnz, rb0)
+		_ : compiler.byte = compiler.patch(object.code, p1, rb1)
+		_ : compiler.byte = compiler.patch(object.code, p2, rb2)
+		_ : compiler.byte = compiler.patch(object.code, p3, rb3)
+		_ : _ = std.return(zero)
+	}
+
+	// Emits `u64` in `rax` -> x87 `st(0)` using `[rsp]` as scratch (caller must reserve at least 8 bytes on stack).
+	u64_rax_to_x87_t : type = () -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(u64_rax_to_x87_t)
+	u64_rax_to_x87 : u64_rax_to_x87_t = {
+		zero : compiler.pointer_sized = 0
+		op_df : compiler.pointer_sized = 0xDF
+		op_d8 : compiler.pointer_sized = 0xD8
+		b48 : compiler.pointer_sized = 0x48
+		b85 : compiler.pointer_sized = 0x85
+		bc0 : compiler.pointer_sized = 0xC0
+		cc_jns : compiler.pointer_sized = 0x89
+		two64_f32 : compiler.pointer_sized = 0x5F800000
+		_ : compiler.pointer_sized = x64.store64(machine.rsp, zero, machine.rax)
+		// `fild qword [rsp]`
+		_ : compiler.pointer_sized = x87_mem(op_df, machine.rbp, machine.rsp, zero)
+		// `test rax, rax; jns done`
+		_ : compiler.pointer_sized = emit3(b48, b85, bc0)
+		done_j : compiler.pointer_sized = compiler_impl.emit_jcc32(cc_jns)
+		// Add exact `2^64` (`f32` `0x5F800000`): `fadd dword [rsp]`
+		_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, two64_f32)
+		_ : compiler.pointer_sized = x64.store64(machine.rsp, zero, machine.rax)
+		_ : compiler.pointer_sized = x87_mem(op_d8, machine.rax, machine.rsp, zero)
+		_ : void = compiler_impl.patch_rel32(done_j)
+		_ : _ = std.return(zero)
+	}
+
+	// Emits x87 `st(0)` -> truncated signed 64-bit integer in `rax` using `[rsp..rsp+16]` as scratch (RC=11).
+	x87_to_i64_rax_t : type = () -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(x87_to_i64_rax_t)
+	x87_to_i64_rax : x87_to_i64_rax_t = {
+		zero : compiler.pointer_sized = 0
+		eight : compiler.pointer_sized = 8
+		ten : compiler.pointer_sized = 10
+		%16 : compiler.pointer_sized = 16
+		op_d9 : compiler.pointer_sized = 0xD9
+		op_df : compiler.pointer_sized = 0xDF
+		op_or : compiler.pointer_sized = 0x09
+		rc_trunc : compiler.pointer_sized = 0x0C00
+		u0 : machine.u1 = 0
+		// `fnstcw [rsp+8]`, set RC=11 into `[rsp+10]`, `fldcw [rsp+10]`, `fistp qword [rsp+0]`, `fldcw [rsp+8]`.
+		_ : compiler.pointer_sized = x87_mem(op_d9, machine.rdi, machine.rsp, eight)
+		_ : compiler.pointer_sized = x64.load_typed(machine.rax, machine.rsp, eight, %16, u0, u0)
+		_ : compiler.pointer_sized = x64.movabs_imm64(machine.r11, rc_trunc)
+		_ : compiler.pointer_sized = rr64(op_or, machine.rax, machine.r11)
+		_ : compiler.pointer_sized = x64.store_typed(machine.rsp, ten, machine.rax, %16, u0)
+		_ : compiler.pointer_sized = x87_mem(op_d9, machine.rbp, machine.rsp, ten)
+		_ : compiler.pointer_sized = x87_mem(op_df, machine.rdi, machine.rsp, zero)
+		_ : compiler.pointer_sized = x87_mem(op_d9, machine.rbp, machine.rsp, eight)
+		_ : compiler.pointer_sized = x64.load64(machine.rax, machine.rsp, zero)
+		_ : _ = std.return(zero)
+	}
+
+	// Emits unsigned 128-bit overflow check on `(rdi=a_lo, rsi=a_hi)` * `(r8=b_lo, r9=b_hi)`.
+	// Sets `rax = lo`, `rdx = hi`, `r11 = 1` on overflow (`0` if exact); clobbers `rcx`, `r10`, `r11`.
+	mul128_unsigned_check_t : type = () -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(mul128_unsigned_check_t)
+	mul128_unsigned_check : mul128_unsigned_check_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		three : compiler.pointer_sized = 3
+		four : compiler.pointer_sized = 4
+		op_add : compiler.pointer_sized = 0x01
+		op_test : compiler.pointer_sized = 0x85
+		opf7 : compiler.pointer_sized = 0xF7
+		cc_je : compiler.pointer_sized = 0x84
+		cc_jne : compiler.pointer_sized = 0x85
+		cc_jc : compiler.pointer_sized = 0x82
+		// `r11 = 0` (overflow flag)
+		_ : compiler.pointer_sized = x64.movabs_imm64(machine.r11, zero)
+		// If `a_hi != 0 && b_hi != 0` -> overflow
+		_ : compiler.pointer_sized = rr64(op_test, machine.rsi, machine.rsi)
+		skip_hh : compiler.pointer_sized = compiler_impl.emit_jcc32(cc_je)
+		_ : compiler.pointer_sized = rr64(op_test, machine.r9, machine.r9)
+		skip_hh2 : compiler.pointer_sized = compiler_impl.emit_jcc32(cc_je)
+		_ : compiler.pointer_sized = x64.movabs_imm64(machine.r11, one)
+		_ : void = compiler_impl.patch_rel32(skip_hh)
+		_ : void = compiler_impl.patch_rel32(skip_hh2)
+		// `rdx:rax = a_lo * b_hi`; if `rdx != 0`, overflow; save `rcx = rax`
+		_ : compiler.pointer_sized = x64.mov_rr(machine.rax, machine.rdi)
+		_ : compiler.pointer_sized = x64.emit_rex(one, machine.rax, machine.r9)
+		_ : compiler.pointer_sized = x64.emit_byte(opf7)
+		_ : compiler.pointer_sized = x64.emit_modrm_ext(three, four, machine.r9)
+		_ : compiler.pointer_sized = rr64(op_test, machine.rdx, machine.rdx)
+		ok_lh : compiler.pointer_sized = compiler_impl.emit_jcc32(cc_je)
+		_ : compiler.pointer_sized = x64.movabs_imm64(machine.r11, one)
+		_ : void = compiler_impl.patch_rel32(ok_lh)
+		_ : compiler.pointer_sized = x64.mov_rr(machine.rcx, machine.rax)
+		// `rdx:rax = a_hi * b_lo`; if `rdx != 0`, overflow; save `r10 = rax`
+		_ : compiler.pointer_sized = x64.mov_rr(machine.rax, machine.rsi)
+		_ : compiler.pointer_sized = x64.emit_rex(one, machine.rax, machine.r8)
+		_ : compiler.pointer_sized = x64.emit_byte(opf7)
+		_ : compiler.pointer_sized = x64.emit_modrm_ext(three, four, machine.r8)
+		_ : compiler.pointer_sized = rr64(op_test, machine.rdx, machine.rdx)
+		ok_hl : compiler.pointer_sized = compiler_impl.emit_jcc32(cc_je)
+		_ : compiler.pointer_sized = x64.movabs_imm64(machine.r11, one)
+		_ : void = compiler_impl.patch_rel32(ok_hl)
+		_ : compiler.pointer_sized = x64.mov_rr(machine.r10, machine.rax)
+		// `rdx:rax = a_lo * b_lo`
+		_ : compiler.pointer_sized = x64.mov_rr(machine.rax, machine.rdi)
+		_ : compiler.pointer_sized = x64.emit_rex(one, machine.rax, machine.r8)
+		_ : compiler.pointer_sized = x64.emit_byte(opf7)
+		_ : compiler.pointer_sized = x64.emit_modrm_ext(three, four, machine.r8)
+		// `add rdx, rcx`; carry -> overflow
+		_ : compiler.pointer_sized = rr64(op_add, machine.rdx, machine.rcx)
+		ok_c1 : compiler.pointer_sized = compiler_impl.emit_jcc32(cc_jc)
+		skip_c1 : compiler.pointer_sized = compiler_impl.emit_jmp32()
+		_ : void = compiler_impl.patch_rel32(ok_c1)
+		_ : compiler.pointer_sized = x64.movabs_imm64(machine.r11, one)
+		_ : void = compiler_impl.patch_rel32(skip_c1)
+		// `add rdx, r10`; carry -> overflow
+		_ : compiler.pointer_sized = rr64(op_add, machine.rdx, machine.r10)
+		ok_c2 : compiler.pointer_sized = compiler_impl.emit_jcc32(cc_jc)
+		skip_c2 : compiler.pointer_sized = compiler_impl.emit_jmp32()
+		_ : void = compiler_impl.patch_rel32(ok_c2)
+		_ : compiler.pointer_sized = x64.movabs_imm64(machine.r11, one)
+		_ : void = compiler_impl.patch_rel32(skip_c2)
+		_ : _ = std.return(zero)
+	}
+}
+
+// Optional wide-scalar (`u128`, `i128`, `f80`) code-emission hooks merged into `compiler_impl` (`R-Merge`, `T-Optional`).
+export compiler_impl : namespace = {
+	// Stores a 16-byte comptime `u128`/`i128`/`f80` constant `(lo64, hi64)` into frame slot `dst_off`.
+	wide_store_const_t : type = (dst_off: compiler.pointer_sized, lo64: compiler.pointer_sized, hi64: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(wide_store_const_t)
+	wide_store_const : wide_store_const_t = {
+		zero : compiler.pointer_sized = 0
+		eight : compiler.pointer_sized = 8
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		_ : void = lea_frame_slot(machine.r10, dummy, dst_off)
+		_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, lo64)
+		_ : compiler.pointer_sized = x64.store64(machine.r10, zero, machine.rax)
+		_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, hi64)
+		_ : compiler.pointer_sized = x64.store64(machine.r10, eight, machine.rax)
+	}
+
+	// Reinterprets a 128-bit XMM vector register into a wide-scalar frame slot (`reinterpret_bits`).
+	wide_vec_t : type = (slot_off: compiler.pointer_sized, vec_reg: compiler.assembler.register)
+	_ : type = compiler.never_comptime(wide_vec_t)
+	wide_from_vector : wide_vec_t = {
+		zero : compiler.pointer_sized = 0
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		_ : void = lea_frame_slot(machine.r10, dummy, slot_off)
+		_ : compiler.pointer_sized = x64.store_xmm128(machine.r10, zero, vec_reg)
+	}
+
+	// Reinterprets a wide-scalar frame slot into a 128-bit XMM vector register (`reinterpret_bits`).
+	wide_to_vec_t : type = (vec_reg: compiler.assembler.register, slot_off: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(wide_to_vec_t)
+	wide_to_vector : wide_to_vec_t = {
+		zero : compiler.pointer_sized = 0
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		_ : void = lea_frame_slot(machine.r10, dummy, slot_off)
+		_ : compiler.pointer_sized = x64.load_xmm128(vec_reg, machine.r10, zero)
+	}
+
+	// Loads 16 bytes from `[rsp + offset_reg]` into wide-scalar frame slot `slot_off` (`std.stack.load`).
+	wide_stack_load : wide_vec_t = {
+		zero : compiler.pointer_sized = 0
+		eight : compiler.pointer_sized = 8
+		op_add : compiler.pointer_sized = 0x01
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		_ : compiler.pointer_sized = x64.mov_rr(machine.rax, vec_reg)
+		_ : compiler.pointer_sized = x64_wide.rr64(op_add, machine.rax, machine.rsp)
+		_ : void = lea_frame_slot(machine.r11, dummy, slot_off)
+		_ : compiler.pointer_sized = x64.load64(machine.r10, machine.rax, zero)
+		_ : compiler.pointer_sized = x64.store64(machine.r11, zero, machine.r10)
+		_ : compiler.pointer_sized = x64.load64(machine.r10, machine.rax, eight)
+		_ : compiler.pointer_sized = x64.store64(machine.r11, eight, machine.r10)
+	}
+
+	// Stores 16 bytes from wide-scalar frame slot `slot_off` to `[rsp + offset_reg]` (`std.stack.store`).
+	wide_stack_store : wide_vec_t = {
+		zero : compiler.pointer_sized = 0
+		eight : compiler.pointer_sized = 8
+		op_add : compiler.pointer_sized = 0x01
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		_ : compiler.pointer_sized = x64.mov_rr(machine.rax, vec_reg)
+		_ : compiler.pointer_sized = x64_wide.rr64(op_add, machine.rax, machine.rsp)
+		_ : void = lea_frame_slot(machine.r11, dummy, slot_off)
+		_ : compiler.pointer_sized = x64.load64(machine.r10, machine.r11, zero)
+		_ : compiler.pointer_sized = x64.store64(machine.rax, zero, machine.r10)
+		_ : compiler.pointer_sized = x64.load64(machine.r10, machine.r11, eight)
+		_ : compiler.pointer_sized = x64.store64(machine.rax, eight, machine.r10)
+	}
+
+	// Emits a unary 128-bit integer operation (`0=neg`, `1=not`) from `src_off` into `dst_off`.
+	wide_unary_t : type = (op_code: compiler.pointer_sized, dst_off: compiler.pointer_sized, src_off: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(wide_unary_t)
+	wide_int_unary : wide_unary_t = {
+		zero : compiler.pointer_sized = 0
+		eight : compiler.pointer_sized = 8
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		_ : void = lea_frame_slot(machine.r10, dummy, src_off)
+		_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, zero)
+		_ : compiler.pointer_sized = x64.load64(machine.r11, machine.r10, eight)
+		is_neg : machine.u1 = std.integer.is_equal(op_code, zero)
+		neg_blk : block = {
+			_ : compiler.pointer_sized = x64_wide.neg128(machine.rax, machine.r11)
+		}
+		not_blk : block = {
+			_ : compiler.pointer_sized = x64_wide.not64(machine.rax)
+			_ : compiler.pointer_sized = x64_wide.not64(machine.r11)
+		}
+		_ : void = std.if(is_neg, neg_blk, not_blk)
+		_ : void = lea_frame_slot(machine.r10, dummy, dst_off)
+		_ : compiler.pointer_sized = x64.store64(machine.r10, zero, machine.rax)
+		_ : compiler.pointer_sized = x64.store64(machine.r10, eight, machine.r11)
+	}
+
+	// Emits a binary 128-bit integer operation (`0=add,1=sub,2=mul,3=div,4=rem,5=max,6=min,7=and,8=or,9=xor,10=shl,11=shr`).
+	wide_int_bin_t : type = (op_code: compiler.pointer_sized, is_signed: compiler.pointer_sized, dst_off: compiler.pointer_sized, left_off: compiler.pointer_sized, right_off: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(wide_int_bin_t)
+	wide_int_binary : wide_int_bin_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		three : compiler.pointer_sized = 3
+		four : compiler.pointer_sized = 4
+		five : compiler.pointer_sized = 5
+		six : compiler.pointer_sized = 6
+		seven : compiler.pointer_sized = 7
+		eight : compiler.pointer_sized = 8
+		nine : compiler.pointer_sized = 9
+		ten : compiler.pointer_sized = 10
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		signed_flag : machine.u1 = std.integer.is_not_equal(is_signed, zero)
+		is_add : machine.u1 = std.integer.is_equal(op_code, zero)
+		is_sub : machine.u1 = std.integer.is_equal(op_code, one)
+		is_mul : machine.u1 = std.integer.is_equal(op_code, two)
+		is_div : machine.u1 = std.integer.is_equal(op_code, three)
+		is_rem : machine.u1 = std.integer.is_equal(op_code, four)
+		is_divrem : machine.u1 = std.logical_or(is_div, is_rem)
+		is_max : machine.u1 = std.integer.is_equal(op_code, five)
+		is_min : machine.u1 = std.integer.is_equal(op_code, six)
+		is_minmax : machine.u1 = std.logical_or(is_max, is_min)
+		is_and : machine.u1 = std.integer.is_equal(op_code, seven)
+		is_or : machine.u1 = std.integer.is_equal(op_code, eight)
+		is_xor : machine.u1 = std.integer.is_equal(op_code, nine)
+		is_or_xor : machine.u1 = std.logical_or(is_or, is_xor)
+		is_bit : machine.u1 = std.logical_or(is_and, is_or_xor)
+		is_shl : machine.u1 = std.integer.is_equal(op_code, ten)
+		is_addsub : machine.u1 = std.logical_or(is_add, is_sub)
+
+		addsub_blk : block = {
+			_ : compiler.pointer_sized = x64.push_r(machine.rcx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rdx)
+			_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.rdx, machine.r10, eight)
+			_ : void = lea_frame_slot(machine.r11, dummy, right_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rcx, machine.r11, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.r11, machine.r11, eight)
+			op_add : compiler.pointer_sized = 0x01
+			op_adc : compiler.pointer_sized = 0x11
+			op_sub : compiler.pointer_sized = 0x29
+			op_sbb : compiler.pointer_sized = 0x19
+			lo_op : compiler.pointer_sized = x64.pick(is_add, op_add, op_sub)
+			hi_op : compiler.pointer_sized = x64.pick(is_add, op_adc, op_sbb)
+			_ : compiler.pointer_sized = x64_wide.rr64(lo_op, machine.rax, machine.rcx)
+			_ : compiler.pointer_sized = x64_wide.rr64(hi_op, machine.rdx, machine.r11)
+			_ : void = lea_frame_slot(machine.r10, dummy, dst_off)
+			_ : compiler.pointer_sized = x64.store64(machine.r10, zero, machine.rax)
+			_ : compiler.pointer_sized = x64.store64(machine.r10, eight, machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rcx)
+		}
+		bit_blk : block = {
+			_ : compiler.pointer_sized = x64.push_r(machine.rcx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rdx)
+			_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.rdx, machine.r10, eight)
+			_ : void = lea_frame_slot(machine.r11, dummy, right_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rcx, machine.r11, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.r11, machine.r11, eight)
+			op_and : compiler.pointer_sized = 0x21
+			op_or : compiler.pointer_sized = 0x09
+			op_xor : compiler.pointer_sized = 0x31
+			or_or_xor : compiler.pointer_sized = x64.pick(is_or, op_or, op_xor)
+			b_op : compiler.pointer_sized = x64.pick(is_and, op_and, or_or_xor)
+			_ : compiler.pointer_sized = x64_wide.rr64(b_op, machine.rax, machine.rcx)
+			_ : compiler.pointer_sized = x64_wide.rr64(b_op, machine.rdx, machine.r11)
+			_ : void = lea_frame_slot(machine.r10, dummy, dst_off)
+			_ : compiler.pointer_sized = x64.store64(machine.r10, zero, machine.rax)
+			_ : compiler.pointer_sized = x64.store64(machine.r10, eight, machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rcx)
+		}
+		mul_blk : block = {
+			op_add : compiler.pointer_sized = 0x01
+			opf7 : compiler.pointer_sized = 0xF7
+			_ : compiler.pointer_sized = x64.push_r(machine.rcx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rdx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rsi)
+			_ : compiler.pointer_sized = x64.push_r(machine.rdi)
+			_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rdi, machine.r10, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.rsi, machine.r10, eight)
+			_ : void = lea_frame_slot(machine.r11, dummy, right_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rcx, machine.r11, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.r11, machine.r11, eight)
+			_ : compiler.pointer_sized = x64.imul_gpr(machine.rsi, machine.rsi, machine.rcx)
+			_ : compiler.pointer_sized = x64.imul_gpr(machine.r11, machine.r11, machine.rdi)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_add, machine.rsi, machine.r11)
+			_ : compiler.pointer_sized = x64.mov_rr(machine.rax, machine.rdi)
+			// `mul rcx` (`48 F7 E1`) -> `rdx:rax = a_lo * b_lo`
+			_ : compiler.pointer_sized = x64.emit_rex(one, machine.rax, machine.rcx)
+			_ : compiler.pointer_sized = x64.emit_byte(opf7)
+			_ : compiler.pointer_sized = x64.emit_modrm_ext(three, four, machine.rcx)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_add, machine.rdx, machine.rsi)
+			_ : void = lea_frame_slot(machine.r10, dummy, dst_off)
+			_ : compiler.pointer_sized = x64.store64(machine.r10, zero, machine.rax)
+			_ : compiler.pointer_sized = x64.store64(machine.r10, eight, machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rdi)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rsi)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rcx)
+		}
+		divrem_blk : block = {
+			op_test : compiler.pointer_sized = 0x85
+			cc_jns : compiler.pointer_sized = 0x89
+			cc_je : compiler.pointer_sized = 0x84
+			_ : compiler.pointer_sized = x64.push_r(machine.rbx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rcx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rdx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rsi)
+			_ : compiler.pointer_sized = x64.push_r(machine.rdi)
+			_ : compiler.pointer_sized = x64.push_r(machine.r8)
+			_ : compiler.pointer_sized = x64.push_r(machine.r9)
+			_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rdi, machine.r10, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.rsi, machine.r10, eight)
+			_ : void = lea_frame_slot(machine.r11, dummy, right_off)
+			_ : compiler.pointer_sized = x64.load64(machine.r8, machine.r11, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.r9, machine.r11, eight)
+			_ : compiler.pointer_sized = x64.movabs_imm64(machine.rbx, zero)
+			prep_signed : block = {
+				// Record sign flags in `rbx` (`bit 0 = quot_neg`, `bit 1 = rem_neg`) and take 128-bit absolute values.
+				_ : compiler.pointer_sized = x64_wide.rr64(op_test, machine.rsi, machine.rsi)
+				a_pos : compiler.pointer_sized = emit_jcc32(cc_jns)
+				_ : compiler.pointer_sized = x64_wide.neg128(machine.rdi, machine.rsi)
+				_ : compiler.pointer_sized = x64_wide.imm8_64(six, machine.rbx, three)
+				_ : void = patch_rel32(a_pos)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_test, machine.r9, machine.r9)
+				b_pos : compiler.pointer_sized = emit_jcc32(cc_jns)
+				_ : compiler.pointer_sized = x64_wide.neg128(machine.r8, machine.r9)
+				_ : compiler.pointer_sized = x64_wide.imm8_64(six, machine.rbx, one)
+				_ : void = patch_rel32(b_pos)
+			}
+			prep_unsigned : block = {}
+			_ : void = std.if(signed_flag, prep_signed, prep_unsigned)
+			_ : compiler.pointer_sized = x64_wide.udiv128_core()
+			pick_quot : block = {
+				_ : compiler.pointer_sized = x64.mov_rr(machine.rax, machine.rdi)
+				_ : compiler.pointer_sized = x64.mov_rr(machine.rdx, machine.rsi)
+			}
+			pick_rem : block = {}
+			_ : void = std.if(is_div, pick_quot, pick_rem)
+			fix_signed : block = {
+				mask : compiler.pointer_sized = x64.pick(is_div, one, two)
+				// `test rbx, mask` (`48 F7 C3 imm32`)
+				b48 : compiler.pointer_sized = 0x48
+				bf7 : compiler.pointer_sized = 0xF7
+				bc3 : compiler.pointer_sized = 0xC3
+				_ : compiler.pointer_sized = x64_wide.emit3(b48, bf7, bc3)
+				_ : compiler.pointer_sized = x64.emit_u32(mask)
+				no_neg : compiler.pointer_sized = emit_jcc32(cc_je)
+				_ : compiler.pointer_sized = x64_wide.neg128(machine.rax, machine.rdx)
+				_ : void = patch_rel32(no_neg)
+			}
+			_ : void = std.if(signed_flag, fix_signed, prep_unsigned)
+			_ : void = lea_frame_slot(machine.r10, dummy, dst_off)
+			_ : compiler.pointer_sized = x64.store64(machine.r10, zero, machine.rax)
+			_ : compiler.pointer_sized = x64.store64(machine.r10, eight, machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.r9)
+			_ : compiler.pointer_sized = x64.pop_r(machine.r8)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rdi)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rsi)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rcx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rbx)
+		}
+		minmax_blk : block = {
+			op_cmp : compiler.pointer_sized = 0x39
+			cc_je : compiler.pointer_sized = 0x84
+			cc_jg : compiler.pointer_sized = 0x8F
+			cc_jl : compiler.pointer_sized = 0x8C
+			cc_ja : compiler.pointer_sized = 0x87
+			cc_jb : compiler.pointer_sized = 0x82
+			_ : compiler.pointer_sized = x64.push_r(machine.rcx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rdx)
+			_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.rdx, machine.r10, eight)
+			_ : void = lea_frame_slot(machine.r11, dummy, right_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rcx, machine.r11, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.r11, machine.r11, eight)
+			// Keep `a` if `a > b` (`max`) or `a < b` (`min`); else copy `b`.
+			hi_s_cc : compiler.pointer_sized = x64.pick(is_max, cc_jg, cc_jl)
+			hi_u_cc : compiler.pointer_sized = x64.pick(is_max, cc_ja, cc_jb)
+			hi_keep_cc : compiler.pointer_sized = x64.pick(signed_flag, hi_s_cc, hi_u_cc)
+			lo_keep_cc : compiler.pointer_sized = x64.pick(is_max, cc_ja, cc_jb)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_cmp, machine.rdx, machine.r11)
+			keep_a_hi : compiler.pointer_sized = emit_jcc32(hi_keep_cc)
+			eq_hi : compiler.pointer_sized = emit_jcc32(cc_je)
+			take_b_1 : compiler.pointer_sized = emit_jmp32()
+			_ : void = patch_rel32(eq_hi)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_cmp, machine.rax, machine.rcx)
+			keep_a_lo : compiler.pointer_sized = emit_jcc32(lo_keep_cc)
+			_ : void = patch_rel32(take_b_1)
+			_ : compiler.pointer_sized = x64.mov_rr(machine.rax, machine.rcx)
+			_ : compiler.pointer_sized = x64.mov_rr(machine.rdx, machine.r11)
+			_ : void = patch_rel32(keep_a_hi)
+			_ : void = patch_rel32(keep_a_lo)
+			_ : void = lea_frame_slot(machine.r10, dummy, dst_off)
+			_ : compiler.pointer_sized = x64.store64(machine.r10, zero, machine.rax)
+			_ : compiler.pointer_sized = x64.store64(machine.r10, eight, machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rcx)
+		}
+		shift_blk : block = {
+			is_right : machine.u1 = std.logical_not(is_shl)
+			_ : compiler.pointer_sized = x64.push_r(machine.rcx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rdx)
+			_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.rdx, machine.r10, eight)
+			_ : void = lea_frame_slot(machine.r11, dummy, right_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rcx, machine.r11, zero)
+			_ : compiler.pointer_sized = x64_wide.shift128_rax_rdx(is_right, signed_flag)
+			_ : void = lea_frame_slot(machine.r10, dummy, dst_off)
+			_ : compiler.pointer_sized = x64.store64(machine.r10, zero, machine.rax)
+			_ : compiler.pointer_sized = x64.store64(machine.r10, eight, machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rcx)
+		}
+		after_mm : block = {
+			_ : void = std.if(is_bit, bit_blk, shift_blk)
+		}
+		after_div : block = {
+			_ : void = std.if(is_minmax, minmax_blk, after_mm)
+		}
+		after_mul : block = {
+			_ : void = std.if(is_divrem, divrem_blk, after_div)
+		}
+		after_as : block = {
+			_ : void = std.if(is_mul, mul_blk, after_mul)
+		}
+		_ : void = std.if(is_addsub, addsub_blk, after_as)
+	}
+
+	// Emits a 128-bit integer comparison or `would_overflow` predicate (`0..7` cmp/sign, `8..14` overflow) writing `u1` into `out_reg`.
+	wide_int_cmp_t : type = (op_code: compiler.pointer_sized, is_signed: compiler.pointer_sized, out_reg: compiler.assembler.register, left_off: compiler.pointer_sized, right_off: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(wide_int_cmp_t)
+	wide_int_compare : wide_int_cmp_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		three : compiler.pointer_sized = 3
+		four : compiler.pointer_sized = 4
+		five : compiler.pointer_sized = 5
+		six : compiler.pointer_sized = 6
+		seven : compiler.pointer_sized = 7
+		eight : compiler.pointer_sized = 8
+		nine : compiler.pointer_sized = 9
+		ten : compiler.pointer_sized = 10
+		eleven : compiler.pointer_sized = 11
+		twelve : compiler.pointer_sized = 12
+		thirteen : compiler.pointer_sized = 13
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		signed_flag : machine.u1 = std.integer.is_not_equal(is_signed, zero)
+		is_eqne : machine.u1 = std.integer.is_less_equal(op_code, one)
+		ge_two : machine.u1 = std.integer.is_greater_equal(op_code, two)
+		le_five : machine.u1 = std.integer.is_less_equal(op_code, five)
+		is_rel : machine.u1 = std.logical_and(ge_two, le_five)
+		eq_six : machine.u1 = std.integer.is_equal(op_code, six)
+		eq_seven : machine.u1 = std.integer.is_equal(op_code, seven)
+		is_signq : machine.u1 = std.logical_or(eq_six, eq_seven)
+		eq_eight : machine.u1 = std.integer.is_equal(op_code, eight)
+		eq_nine : machine.u1 = std.integer.is_equal(op_code, nine)
+		is_ov_as : machine.u1 = std.logical_or(eq_eight, eq_nine)
+		is_ov_mul : machine.u1 = std.integer.is_equal(op_code, ten)
+		eq_eleven : machine.u1 = std.integer.is_equal(op_code, eleven)
+		eq_twelve : machine.u1 = std.integer.is_equal(op_code, twelve)
+		is_ov_divrem : machine.u1 = std.logical_or(eq_eleven, eq_twelve)
+		is_ov_shl : machine.u1 = std.integer.is_equal(op_code, thirteen)
+
+		eqne_blk : block = {
+			op_xor : compiler.pointer_sized = 0x31
+			op_or : compiler.pointer_sized = 0x09
+			op_test : compiler.pointer_sized = 0x85
+			cc_sete : compiler.pointer_sized = 0x94
+			cc_setne : compiler.pointer_sized = 0x95
+			is_eq : machine.u1 = std.integer.is_equal(op_code, zero)
+			_ : compiler.pointer_sized = x64.push_r(machine.rcx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rdx)
+			_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.rdx, machine.r10, eight)
+			_ : void = lea_frame_slot(machine.r11, dummy, right_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rcx, machine.r11, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.r11, machine.r11, eight)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_xor, machine.rax, machine.rcx)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_xor, machine.rdx, machine.r11)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_or, machine.rax, machine.rdx)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_test, machine.rax, machine.rax)
+			cc : compiler.pointer_sized = x64.pick(is_eq, cc_sete, cc_setne)
+			_ : compiler.pointer_sized = x64_wide.setcc_rax(cc)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rcx)
+		}
+		rel_blk : block = {
+			op_cmp : compiler.pointer_sized = 0x39
+			cc_je : compiler.pointer_sized = 0x84
+			// `2=lt, 3=le, 4=gt, 5=ge`: compare high words first (`signed`/`unsigned`), then low words unsigned.
+			is_lt : machine.u1 = std.integer.is_equal(op_code, two)
+			is_le : machine.u1 = std.integer.is_equal(op_code, three)
+			is_gt : machine.u1 = std.integer.is_equal(op_code, four)
+			s_lt : compiler.pointer_sized = 0x9C
+			s_le : compiler.pointer_sized = 0x9E
+			s_gt : compiler.pointer_sized = 0x9F
+			s_ge : compiler.pointer_sized = 0x9D
+			u_lt : compiler.pointer_sized = 0x92
+			u_le : compiler.pointer_sized = 0x96
+			u_gt : compiler.pointer_sized = 0x97
+			u_ge : compiler.pointer_sized = 0x93
+			s_g : compiler.pointer_sized = x64.pick(is_gt, s_gt, s_ge)
+			s_l : compiler.pointer_sized = x64.pick(is_le, s_le, s_g)
+			s_cc : compiler.pointer_sized = x64.pick(is_lt, s_lt, s_l)
+			u_g : compiler.pointer_sized = x64.pick(is_gt, u_gt, u_ge)
+			u_l : compiler.pointer_sized = x64.pick(is_le, u_le, u_g)
+			u_cc : compiler.pointer_sized = x64.pick(is_lt, u_lt, u_l)
+			hi_cc : compiler.pointer_sized = x64.pick(signed_flag, s_cc, u_cc)
+			_ : compiler.pointer_sized = x64.push_r(machine.rcx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rdx)
+			_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.rdx, machine.r10, eight)
+			_ : void = lea_frame_slot(machine.r11, dummy, right_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rcx, machine.r11, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.r11, machine.r11, eight)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_cmp, machine.rdx, machine.r11)
+			eq_hi : compiler.pointer_sized = emit_jcc32(cc_je)
+			_ : compiler.pointer_sized = x64_wide.setcc_rax(hi_cc)
+			done_j : compiler.pointer_sized = emit_jmp32()
+			_ : void = patch_rel32(eq_hi)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_cmp, machine.rax, machine.rcx)
+			_ : compiler.pointer_sized = x64_wide.setcc_rax(u_cc)
+			_ : void = patch_rel32(done_j)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rcx)
+		}
+		signq_blk : block = {
+			is_neg : machine.u1 = std.integer.is_equal(op_code, six)
+			neg_q : block = {
+				signed_neg : block = {
+					%63 : compiler.pointer_sized = 63
+					b48 : compiler.pointer_sized = 0x48
+					bc1 : compiler.pointer_sized = 0xC1
+					be8 : compiler.pointer_sized = 0xE8
+					_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+					_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, eight)
+					_ : compiler.pointer_sized = x64_wide.emit4(b48, bc1, be8, %63)
+				}
+				unsigned_neg : block = {
+					_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, zero)
+				}
+				_ : void = std.if(signed_flag, signed_neg, unsigned_neg)
+			}
+			pos_q : block = {
+				op_or : compiler.pointer_sized = 0x09
+				op_test : compiler.pointer_sized = 0x85
+				cc_js : compiler.pointer_sized = 0x88
+				cc_setne : compiler.pointer_sized = 0x95
+				_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+				_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, zero)
+				_ : compiler.pointer_sized = x64.load64(machine.r11, machine.r10, eight)
+				signed_pos : block = {
+					_ : compiler.pointer_sized = x64_wide.rr64(op_test, machine.r11, machine.r11)
+					is_n : compiler.pointer_sized = emit_jcc32(cc_js)
+					_ : compiler.pointer_sized = x64_wide.rr64(op_or, machine.rax, machine.r11)
+					_ : compiler.pointer_sized = x64_wide.rr64(op_test, machine.rax, machine.rax)
+					_ : compiler.pointer_sized = x64_wide.setcc_rax(cc_setne)
+					done_p : compiler.pointer_sized = emit_jmp32()
+					_ : void = patch_rel32(is_n)
+					_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, zero)
+					_ : void = patch_rel32(done_p)
+				}
+				unsigned_pos : block = {
+					_ : compiler.pointer_sized = x64_wide.rr64(op_or, machine.rax, machine.r11)
+					_ : compiler.pointer_sized = x64_wide.rr64(op_test, machine.rax, machine.rax)
+					_ : compiler.pointer_sized = x64_wide.setcc_rax(cc_setne)
+				}
+				_ : void = std.if(signed_flag, signed_pos, unsigned_pos)
+			}
+			_ : void = std.if(is_neg, neg_q, pos_q)
+		}
+		ov_as_blk : block = {
+			is_ov_add : machine.u1 = std.integer.is_equal(op_code, eight)
+			op_add : compiler.pointer_sized = 0x01
+			op_adc : compiler.pointer_sized = 0x11
+			op_sub : compiler.pointer_sized = 0x29
+			op_sbb : compiler.pointer_sized = 0x19
+			cc_seto : compiler.pointer_sized = 0x90
+			cc_setc : compiler.pointer_sized = 0x92
+			lo_op : compiler.pointer_sized = x64.pick(is_ov_add, op_add, op_sub)
+			hi_op : compiler.pointer_sized = x64.pick(is_ov_add, op_adc, op_sbb)
+			ov_cc : compiler.pointer_sized = x64.pick(signed_flag, cc_seto, cc_setc)
+			_ : compiler.pointer_sized = x64.push_r(machine.rcx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rdx)
+			_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.rdx, machine.r10, eight)
+			_ : void = lea_frame_slot(machine.r11, dummy, right_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rcx, machine.r11, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.r11, machine.r11, eight)
+			_ : compiler.pointer_sized = x64_wide.rr64(lo_op, machine.rax, machine.rcx)
+			_ : compiler.pointer_sized = x64_wide.rr64(hi_op, machine.rdx, machine.r11)
+			_ : compiler.pointer_sized = x64_wide.setcc_rax(ov_cc)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rcx)
+		}
+		ov_mul_blk : block = {
+			op_test : compiler.pointer_sized = 0x85
+			op_cmp : compiler.pointer_sized = 0x39
+			cc_jns : compiler.pointer_sized = 0x89
+			cc_je : compiler.pointer_sized = 0x84
+			cc_jne : compiler.pointer_sized = 0x85
+			cc_ja : compiler.pointer_sized = 0x87
+			sign_bit : compiler.pointer_sized = 0x8000000000000000
+			_ : compiler.pointer_sized = x64.push_r(machine.rbx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rcx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rdx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rsi)
+			_ : compiler.pointer_sized = x64.push_r(machine.rdi)
+			_ : compiler.pointer_sized = x64.push_r(machine.r8)
+			_ : compiler.pointer_sized = x64.push_r(machine.r9)
+			_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rdi, machine.r10, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.rsi, machine.r10, eight)
+			_ : void = lea_frame_slot(machine.r11, dummy, right_off)
+			_ : compiler.pointer_sized = x64.load64(machine.r8, machine.r11, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.r9, machine.r11, eight)
+			signed_mul_ov : block = {
+				_ : compiler.pointer_sized = x64.movabs_imm64(machine.rbx, zero)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_test, machine.rsi, machine.rsi)
+				ap : compiler.pointer_sized = emit_jcc32(cc_jns)
+				_ : compiler.pointer_sized = x64_wide.neg128(machine.rdi, machine.rsi)
+				_ : compiler.pointer_sized = x64_wide.imm8_64(six, machine.rbx, one)
+				_ : void = patch_rel32(ap)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_test, machine.r9, machine.r9)
+				bp : compiler.pointer_sized = emit_jcc32(cc_jns)
+				_ : compiler.pointer_sized = x64_wide.neg128(machine.r8, machine.r9)
+				_ : compiler.pointer_sized = x64_wide.imm8_64(six, machine.rbx, one)
+				_ : void = patch_rel32(bp)
+				_ : compiler.pointer_sized = x64_wide.mul128_unsigned_check()
+				// If unsigned overflowed (`r11 != 0`) -> 1.
+				_ : compiler.pointer_sized = x64_wide.rr64(op_test, machine.r11, machine.r11)
+				already_ov : compiler.pointer_sized = emit_jcc32(cc_jne)
+				// Compare `(rdx:rax)` against `2^127` (`neg`) or `2^127 - 1` (`pos`).
+				_ : compiler.pointer_sized = x64_wide.rr64(op_test, machine.rbx, machine.rbx)
+				res_pos : compiler.pointer_sized = emit_jcc32(cc_je)
+				// Negative product: overflows iff `rdx >u sign_bit || (rdx == sign_bit && rax != 0)`.
+				_ : compiler.pointer_sized = x64.movabs_imm64(machine.r10, sign_bit)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_cmp, machine.rdx, machine.r10)
+				neg_hi_ov : compiler.pointer_sized = emit_jcc32(cc_ja)
+				neg_hi_ne : compiler.pointer_sized = emit_jcc32(cc_jne)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_test, machine.rax, machine.rax)
+				neg_lo_ov : compiler.pointer_sized = emit_jcc32(cc_jne)
+				_ : void = patch_rel32(neg_hi_ne)
+				_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, zero)
+				done_n : compiler.pointer_sized = emit_jmp32()
+				// Positive product: overflows iff `rdx` has bit 63 set (`rdx < 0` signed).
+				_ : void = patch_rel32(res_pos)
+				%63 : compiler.pointer_sized = 63
+				b48 : compiler.pointer_sized = 0x48
+				bc1 : compiler.pointer_sized = 0xC1
+				be8 : compiler.pointer_sized = 0xE8
+				_ : compiler.pointer_sized = x64.mov_rr(machine.rax, machine.rdx)
+				_ : compiler.pointer_sized = x64_wide.emit4(b48, bc1, be8, %63)
+				done_p : compiler.pointer_sized = emit_jmp32()
+				_ : void = patch_rel32(already_ov)
+				_ : void = patch_rel32(neg_hi_ov)
+				_ : void = patch_rel32(neg_lo_ov)
+				_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, one)
+				_ : void = patch_rel32(done_n)
+				_ : void = patch_rel32(done_p)
+			}
+			unsigned_mul_ov : block = {
+				_ : compiler.pointer_sized = x64_wide.mul128_unsigned_check()
+				_ : compiler.pointer_sized = x64.mov_rr(machine.rax, machine.r11)
+			}
+			_ : void = std.if(signed_flag, signed_mul_ov, unsigned_mul_ov)
+			_ : compiler.pointer_sized = x64.pop_r(machine.r9)
+			_ : compiler.pointer_sized = x64.pop_r(machine.r8)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rdi)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rsi)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rcx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rbx)
+		}
+		ov_divrem_blk : block = {
+			is_ov_div : machine.u1 = std.integer.is_equal(op_code, eleven)
+			check_min_neg1 : machine.u1 = std.logical_and(is_ov_div, signed_flag)
+			do_check : block = {
+				op_xor : compiler.pointer_sized = 0x31
+				op_or : compiler.pointer_sized = 0x09
+				op_test : compiler.pointer_sized = 0x85
+				cc_sete : compiler.pointer_sized = 0x94
+				sign_bit : compiler.pointer_sized = 0x8000000000000000
+				all_ones : compiler.pointer_sized = 0xFFFFFFFFFFFFFFFF
+				_ : compiler.pointer_sized = x64.push_r(machine.rcx)
+				_ : compiler.pointer_sized = x64.push_r(machine.rdx)
+				_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+				_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, zero)
+				_ : compiler.pointer_sized = x64.load64(machine.rdx, machine.r10, eight)
+				_ : compiler.pointer_sized = x64.movabs_imm64(machine.rcx, sign_bit)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_xor, machine.rdx, machine.rcx)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_or, machine.rax, machine.rdx)
+				_ : void = lea_frame_slot(machine.r11, dummy, right_off)
+				_ : compiler.pointer_sized = x64.load64(machine.rdx, machine.r11, zero)
+				_ : compiler.pointer_sized = x64.movabs_imm64(machine.rcx, all_ones)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_xor, machine.rdx, machine.rcx)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_or, machine.rax, machine.rdx)
+				_ : compiler.pointer_sized = x64.load64(machine.rdx, machine.r11, eight)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_xor, machine.rdx, machine.rcx)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_or, machine.rax, machine.rdx)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_test, machine.rax, machine.rax)
+				_ : compiler.pointer_sized = x64_wide.setcc_rax(cc_sete)
+				_ : compiler.pointer_sized = x64.pop_r(machine.rdx)
+				_ : compiler.pointer_sized = x64.pop_r(machine.rcx)
+			}
+			never_ov : block = {
+				_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, zero)
+			}
+			_ : void = std.if(check_min_neg1, do_check, never_ov)
+		}
+		ov_shl_blk : block = {
+			u0 : machine.u1 = 0
+			u1_val : machine.u1 = 1
+			op_xor : compiler.pointer_sized = 0x31
+			op_or : compiler.pointer_sized = 0x09
+			op_test : compiler.pointer_sized = 0x85
+			cc_setne : compiler.pointer_sized = 0x95
+			_ : compiler.pointer_sized = x64.push_r(machine.rcx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rdx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rsi)
+			_ : compiler.pointer_sized = x64.push_r(machine.rdi)
+			_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.rdx, machine.r10, eight)
+			_ : compiler.pointer_sized = x64.mov_rr(machine.rdi, machine.rax)
+			_ : compiler.pointer_sized = x64.mov_rr(machine.rsi, machine.rdx)
+			_ : void = lea_frame_slot(machine.r11, dummy, right_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rcx, machine.r11, zero)
+			_ : compiler.pointer_sized = x64_wide.shift128_rax_rdx(u0, signed_flag)
+			_ : void = lea_frame_slot(machine.r11, dummy, right_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rcx, machine.r11, zero)
+			_ : compiler.pointer_sized = x64_wide.shift128_rax_rdx(u1_val, signed_flag)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_xor, machine.rax, machine.rdi)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_xor, machine.rdx, machine.rsi)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_or, machine.rax, machine.rdx)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_test, machine.rax, machine.rax)
+			_ : compiler.pointer_sized = x64_wide.setcc_rax(cc_setne)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rdi)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rsi)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rcx)
+		}
+		ov_neg_blk : block = {
+			op_xor : compiler.pointer_sized = 0x31
+			op_or : compiler.pointer_sized = 0x09
+			op_test : compiler.pointer_sized = 0x85
+			cc_sete : compiler.pointer_sized = 0x94
+			cc_setne : compiler.pointer_sized = 0x95
+			sign_bit : compiler.pointer_sized = 0x8000000000000000
+			_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.r11, machine.r10, eight)
+			signed_neg_ov : block = {
+				_ : compiler.pointer_sized = x64.movabs_imm64(machine.r10, sign_bit)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_xor, machine.r11, machine.r10)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_or, machine.rax, machine.r11)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_test, machine.rax, machine.rax)
+				_ : compiler.pointer_sized = x64_wide.setcc_rax(cc_sete)
+			}
+			unsigned_neg_ov : block = {
+				_ : compiler.pointer_sized = x64_wide.rr64(op_or, machine.rax, machine.r11)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_test, machine.rax, machine.rax)
+				_ : compiler.pointer_sized = x64_wide.setcc_rax(cc_setne)
+			}
+			_ : void = std.if(signed_flag, signed_neg_ov, unsigned_neg_ov)
+		}
+		after_divrem : block = {
+			_ : void = std.if(is_ov_shl, ov_shl_blk, ov_neg_blk)
+		}
+		after_mul : block = {
+			_ : void = std.if(is_ov_divrem, ov_divrem_blk, after_divrem)
+		}
+		after_as : block = {
+			_ : void = std.if(is_ov_mul, ov_mul_blk, after_mul)
+		}
+		after_signq : block = {
+			_ : void = std.if(is_ov_as, ov_as_blk, after_as)
+		}
+		after_rel : block = {
+			_ : void = std.if(is_signq, signq_blk, after_signq)
+		}
+		after_eqne : block = {
+			_ : void = std.if(is_rel, rel_blk, after_rel)
+		}
+		_ : void = std.if(is_eqne, eqne_blk, after_eqne)
+		_ : compiler.pointer_sized = x64.mov_rr(out_reg, machine.rax)
+	}
+
+	// Emits `widen` (`dir_code=0`), `truncate` (`1`), or `would_overflow.truncate` (`2`) between a `<= 64`-bit integer register and a 128-bit frame slot.
+	wide_int_cvt_t : type = (dir_code: compiler.pointer_sized, small_bits: compiler.pointer_sized, small_signed: compiler.pointer_sized, wide_signed: compiler.pointer_sized, scalar_reg: compiler.assembler.register, frame_off: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(wide_int_cvt_t)
+	wide_int_convert : wide_int_cvt_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		eight : compiler.pointer_sized = 8
+		%63 : compiler.pointer_sized = 63
+		%128 : compiler.pointer_sized = 128
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		s_signed : machine.u1 = std.integer.is_not_equal(small_signed, zero)
+		w_signed : machine.u1 = std.integer.is_not_equal(wide_signed, zero)
+		is_widen : machine.u1 = std.integer.is_equal(dir_code, zero)
+		is_trunc : machine.u1 = std.integer.is_equal(dir_code, one)
+
+		widen_blk : block = {
+			_ : compiler.pointer_sized = x64.mov_rr(machine.rax, scalar_reg)
+			_ : compiler.pointer_sized = x64.normalize_int(machine.rax, small_bits, s_signed)
+			sext_hi : block = {
+				// `mov r11, rax; sar r11, 63` (`49 C1 FB 3F`)
+				b49 : compiler.pointer_sized = 0x49
+				bc1 : compiler.pointer_sized = 0xC1
+				bfb : compiler.pointer_sized = 0xFB
+				_ : compiler.pointer_sized = x64.mov_rr(machine.r11, machine.rax)
+				_ : compiler.pointer_sized = x64_wide.emit4(b49, bc1, bfb, %63)
+			}
+			zext_hi : block = {
+				_ : compiler.pointer_sized = x64.movabs_imm64(machine.r11, zero)
+			}
+			_ : void = std.if(s_signed, sext_hi, zext_hi)
+			_ : void = lea_frame_slot(machine.r10, dummy, frame_off)
+			_ : compiler.pointer_sized = x64.store64(machine.r10, zero, machine.rax)
+			_ : compiler.pointer_sized = x64.store64(machine.r10, eight, machine.r11)
+		}
+		trunc_blk : block = {
+			_ : void = lea_frame_slot(machine.r10, dummy, frame_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, zero)
+			_ : compiler.pointer_sized = x64.normalize_int(machine.rax, small_bits, s_signed)
+			_ : compiler.pointer_sized = x64.mov_rr(scalar_reg, machine.rax)
+		}
+		ov_trunc_blk : block = {
+			is_128 : machine.u1 = std.integer.is_equal(small_bits, %128)
+			diff_sign : machine.u1 = std.integer.is_not_equal(small_signed, wide_signed)
+			same_width : block = {
+				diff_s : block = {
+					b48 : compiler.pointer_sized = 0x48
+					bc1 : compiler.pointer_sized = 0xC1
+					be8 : compiler.pointer_sized = 0xE8
+					_ : void = lea_frame_slot(machine.r10, dummy, frame_off)
+					_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, eight)
+					_ : compiler.pointer_sized = x64_wide.emit4(b48, bc1, be8, %63)
+				}
+				same_s : block = {
+					_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, zero)
+				}
+				_ : void = std.if(diff_sign, diff_s, same_s)
+			}
+			narrow_width : block = {
+				op_xor : compiler.pointer_sized = 0x31
+				op_or : compiler.pointer_sized = 0x09
+				op_test : compiler.pointer_sized = 0x85
+				cc_setne : compiler.pointer_sized = 0x95
+				_ : compiler.pointer_sized = x64.push_r(machine.rcx)
+				_ : compiler.pointer_sized = x64.push_r(machine.rdx)
+				_ : void = lea_frame_slot(machine.r10, dummy, frame_off)
+				_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, zero)
+				_ : compiler.pointer_sized = x64.load64(machine.r11, machine.r10, eight)
+				// Truncate + re-extend into `(r10=back_lo, rcx=back_hi)` using `s_signed`.
+				_ : compiler.pointer_sized = x64.mov_rr(machine.r10, machine.rax)
+				_ : compiler.pointer_sized = x64.normalize_int(machine.r10, small_bits, s_signed)
+				mk_back_hi_s : block = {
+					b48 : compiler.pointer_sized = 0x48
+					bc1 : compiler.pointer_sized = 0xC1
+					bf9 : compiler.pointer_sized = 0xF9
+					_ : compiler.pointer_sized = x64.mov_rr(machine.rcx, machine.r10)
+					_ : compiler.pointer_sized = x64_wide.emit4(b48, bc1, bf9, %63)
+				}
+				mk_back_hi_u : block = {
+					_ : compiler.pointer_sized = x64.movabs_imm64(machine.rcx, zero)
+				}
+				_ : void = std.if(s_signed, mk_back_hi_s, mk_back_hi_u)
+				_ : compiler.pointer_sized = x64.mov_rr(machine.rdx, machine.r11)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_xor, machine.r10, machine.rax)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_xor, machine.rdx, machine.rcx)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_or, machine.r10, machine.rdx)
+				chk_sign_flip : block = {
+					b48 : compiler.pointer_sized = 0x48
+					bc1 : compiler.pointer_sized = 0xC1
+					be9 : compiler.pointer_sized = 0xE9
+					_ : compiler.pointer_sized = x64_wide.rr64(op_or, machine.rcx, machine.r11)
+					_ : compiler.pointer_sized = x64_wide.emit4(b48, bc1, be9, %63)
+					_ : compiler.pointer_sized = x64_wide.rr64(op_or, machine.r10, machine.rcx)
+				}
+				no_sign_flip : block = {}
+				_ : void = std.if(diff_sign, chk_sign_flip, no_sign_flip)
+				_ : compiler.pointer_sized = x64_wide.rr64(op_test, machine.r10, machine.r10)
+				_ : compiler.pointer_sized = x64_wide.setcc_rax(cc_setne)
+				_ : compiler.pointer_sized = x64.pop_r(machine.rdx)
+				_ : compiler.pointer_sized = x64.pop_r(machine.rcx)
+			}
+			_ : void = std.if(is_128, same_width, narrow_width)
+			_ : compiler.pointer_sized = x64.mov_rr(scalar_reg, machine.rax)
+		}
+		not_widen : block = {
+			_ : void = std.if(is_trunc, trunc_blk, ov_trunc_blk)
+		}
+		_ : void = std.if(is_widen, widen_blk, not_widen)
+	}
+
+	// Emits a unary x87 `f80` operation (`0=neg`, `1=sqrt`) from `src_off` into `dst_off`.
+	wide_f80_unary : wide_unary_t = {
+		zero : compiler.pointer_sized = 0
+		bd9 : compiler.pointer_sized = 0xD9
+		be0 : compiler.pointer_sized = 0xE0
+		bfa : compiler.pointer_sized = 0xFA
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		is_neg : machine.u1 = std.integer.is_equal(op_code, zero)
+		op2 : compiler.pointer_sized = x64.pick(is_neg, be0, bfa)
+		_ : void = lea_frame_slot(machine.r10, dummy, src_off)
+		_ : compiler.pointer_sized = x64_wide.fldt(machine.r10, zero)
+		_ : compiler.pointer_sized = x64_wide.emit2(bd9, op2)
+		_ : void = lea_frame_slot(machine.r10, dummy, dst_off)
+		_ : compiler.pointer_sized = x64_wide.fstpt_clean(machine.r10, zero)
+	}
+
+	// Emits a binary x87 `f80` operation (`0=add,1=sub,2=mul,3=div,4=rem,5=max,6=min`).
+	wide_f80_bin_t : type = (op_code: compiler.pointer_sized, dst_off: compiler.pointer_sized, left_off: compiler.pointer_sized, right_off: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(wide_f80_bin_t)
+	wide_f80_binary : wide_f80_bin_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		three : compiler.pointer_sized = 3
+		four : compiler.pointer_sized = 4
+		five : compiler.pointer_sized = 5
+		eight : compiler.pointer_sized = 8
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		is_arith : machine.u1 = std.integer.is_less_equal(op_code, three)
+		is_rem : machine.u1 = std.integer.is_equal(op_code, four)
+
+		arith_blk : block = {
+			bde : compiler.pointer_sized = 0xDE
+			bc1 : compiler.pointer_sized = 0xC1
+			be9 : compiler.pointer_sized = 0xE9
+			bc9 : compiler.pointer_sized = 0xC9
+			bf9 : compiler.pointer_sized = 0xF9
+			is_add : machine.u1 = std.integer.is_equal(op_code, zero)
+			is_sub : machine.u1 = std.integer.is_equal(op_code, one)
+			is_mul : machine.u1 = std.integer.is_equal(op_code, two)
+			mul_or_div : compiler.pointer_sized = x64.pick(is_mul, bc9, bf9)
+			sub_or_md : compiler.pointer_sized = x64.pick(is_sub, be9, mul_or_div)
+			op2 : compiler.pointer_sized = x64.pick(is_add, bc1, sub_or_md)
+			_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+			_ : compiler.pointer_sized = x64_wide.fldt(machine.r10, zero)
+			_ : void = lea_frame_slot(machine.r10, dummy, right_off)
+			_ : compiler.pointer_sized = x64_wide.fldt(machine.r10, zero)
+			_ : compiler.pointer_sized = x64_wide.emit2(bde, op2)
+			_ : void = lea_frame_slot(machine.r10, dummy, dst_off)
+			_ : compiler.pointer_sized = x64_wide.fstpt_clean(machine.r10, zero)
+		}
+		rem_blk : block = {
+			// Load `right` (`st(1)`), `left` (`st(0)`), loop `fprem; fnstsw ax; test ah, 4; jnz loop`, drop `st(1)`.
+			bd9 : compiler.pointer_sized = 0xD9
+			bf8 : compiler.pointer_sized = 0xF8
+			bdf : compiler.pointer_sized = 0xDF
+			be0 : compiler.pointer_sized = 0xE0
+			bf6 : compiler.pointer_sized = 0xF6
+			bc4 : compiler.pointer_sized = 0xC4
+			b75 : compiler.pointer_sized = 0x75
+			bdd : compiler.pointer_sized = 0xDD
+			bd9_pop1 : compiler.pointer_sized = 0xD9
+			// `-9` (`0xF7`) jumps back over `fprem (2) + fnstsw ax (2) + test ah, 4 (3) + jnz rel8 (2) = 9` bytes.
+			rel_back9 : compiler.pointer_sized = 0xF7
+			_ : void = lea_frame_slot(machine.r10, dummy, right_off)
+			_ : compiler.pointer_sized = x64_wide.fldt(machine.r10, zero)
+			_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+			_ : compiler.pointer_sized = x64_wide.fldt(machine.r10, zero)
+			_ : compiler.pointer_sized = x64_wide.emit2(bd9, bf8)
+			_ : compiler.pointer_sized = x64_wide.emit2(bdf, be0)
+			_ : compiler.pointer_sized = x64_wide.emit3(bf6, bc4, four)
+			_ : compiler.pointer_sized = x64_wide.emit2(b75, rel_back9)
+			_ : compiler.pointer_sized = x64_wide.emit2(bdd, bd9_pop1)
+			_ : void = lea_frame_slot(machine.r10, dummy, dst_off)
+			_ : compiler.pointer_sized = x64_wide.fstpt_clean(machine.r10, zero)
+		}
+		minmax_blk : block = {
+			is_max : machine.u1 = std.integer.is_equal(op_code, five)
+			bdb : compiler.pointer_sized = 0xDB
+			be9 : compiler.pointer_sized = 0xE9
+			bdd : compiler.pointer_sized = 0xDD
+			bd8 : compiler.pointer_sized = 0xD8
+			bd9 : compiler.pointer_sized = 0xD9
+			cc_jp : compiler.pointer_sized = 0x8A
+			cc_ja : compiler.pointer_sized = 0x87
+			cc_jb : compiler.pointer_sized = 0x82
+			pick_left_cc : compiler.pointer_sized = x64.pick(is_max, cc_ja, cc_jb)
+			nan_sig : compiler.pointer_sized = 0xC000000000000000
+			nan_se : compiler.pointer_sized = 0x7FFF
+			_ : void = lea_frame_slot(machine.r10, dummy, right_off)
+			_ : compiler.pointer_sized = x64_wide.fldt(machine.r10, zero)
+			_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+			_ : compiler.pointer_sized = x64_wide.fldt(machine.r10, zero)
+			// `fucomi st(0), st(1)` (`DB E9`)
+			_ : compiler.pointer_sized = x64_wide.emit2(bdb, be9)
+			nan_j : compiler.pointer_sized = emit_jcc32(cc_jp)
+			left_j : compiler.pointer_sized = emit_jcc32(pick_left_cc)
+			// Pick `right`: drop `left` (`fstp st(0)`), store `right`.
+			_ : compiler.pointer_sized = x64_wide.emit2(bdd, bd8)
+			store_j : compiler.pointer_sized = emit_jmp32()
+			// Pick `left`: drop `right` (`fstp st(1)`), store `left`.
+			_ : void = patch_rel32(left_j)
+			_ : compiler.pointer_sized = x64_wide.emit2(bdd, bd9)
+			_ : void = patch_rel32(store_j)
+			_ : void = lea_frame_slot(machine.r10, dummy, dst_off)
+			_ : compiler.pointer_sized = x64_wide.fstpt_clean(machine.r10, zero)
+			done_j : compiler.pointer_sized = emit_jmp32()
+			// NaN operand: pop both x87 registers and write canonical quiet `f80` NaN.
+			_ : void = patch_rel32(nan_j)
+			_ : compiler.pointer_sized = x64_wide.emit2(bdd, bd8)
+			_ : compiler.pointer_sized = x64_wide.emit2(bdd, bd8)
+			_ : void = lea_frame_slot(machine.r10, dummy, dst_off)
+			_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, nan_sig)
+			_ : compiler.pointer_sized = x64.store64(machine.r10, zero, machine.rax)
+			_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, nan_se)
+			_ : compiler.pointer_sized = x64.store64(machine.r10, eight, machine.rax)
+			_ : void = patch_rel32(done_j)
+		}
+		not_arith : block = {
+			_ : void = std.if(is_rem, rem_blk, minmax_blk)
+		}
+		_ : void = std.if(is_arith, arith_blk, not_arith)
+	}
+
+	// Emits an `f80` comparison or predicate (`0..5` eq..ge, `6=is_neg`, `7=is_pos`, `8=is_inf`, `9=is_nan`) writing `u1` into `out_reg`.
+	wide_f80_cmp_t : type = (op_code: compiler.pointer_sized, out_reg: compiler.assembler.register, left_off: compiler.pointer_sized, right_off: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(wide_f80_cmp_t)
+	wide_f80_compare : wide_f80_cmp_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		three : compiler.pointer_sized = 3
+		four : compiler.pointer_sized = 4
+		five : compiler.pointer_sized = 5
+		six : compiler.pointer_sized = 6
+		seven : compiler.pointer_sized = 7
+		eight : compiler.pointer_sized = 8
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		is_classify : machine.u1 = std.integer.is_greater_equal(op_code, eight)
+
+		classify_blk : block = {
+			// Inspect raw 80-bit `(sig, se)` directly: `exp == 0x7FFF` and `sig == 0x8000_0000_0000_0000` (inf) vs `!=` (NaN).
+			%16 : compiler.pointer_sized = 16
+			u0 : machine.u1 = 0
+			mask7fff : compiler.pointer_sized = 0x7FFF
+			inf_sig : compiler.pointer_sized = 0x8000000000000000
+			op_and : compiler.pointer_sized = 0x21
+			op_cmp : compiler.pointer_sized = 0x39
+			cc_jne : compiler.pointer_sized = 0x85
+			cc_sete : compiler.pointer_sized = 0x94
+			cc_setne : compiler.pointer_sized = 0x95
+			is_inf : machine.u1 = std.integer.is_equal(op_code, eight)
+			_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, zero)
+			_ : compiler.pointer_sized = x64.load_typed(machine.r11, machine.r10, eight, %16, u0, u0)
+			_ : compiler.pointer_sized = x64.movabs_imm64(machine.r10, mask7fff)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_and, machine.r11, machine.r10)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_cmp, machine.r11, machine.r10)
+			not_special : compiler.pointer_sized = emit_jcc32(cc_jne)
+			_ : compiler.pointer_sized = x64.movabs_imm64(machine.r10, inf_sig)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_cmp, machine.rax, machine.r10)
+			cc : compiler.pointer_sized = x64.pick(is_inf, cc_sete, cc_setne)
+			_ : compiler.pointer_sized = x64_wide.setcc_rax(cc)
+			done_c : compiler.pointer_sized = emit_jmp32()
+			_ : void = patch_rel32(not_special)
+			_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, zero)
+			_ : void = patch_rel32(done_c)
+		}
+		x87_cmp_blk : block = {
+			is_unary : machine.u1 = std.integer.is_greater_equal(op_code, six)
+			bd9 : compiler.pointer_sized = 0xD9
+			bee : compiler.pointer_sized = 0xEE
+			bdf : compiler.pointer_sized = 0xDF
+			be9 : compiler.pointer_sized = 0xE9
+			bdd : compiler.pointer_sized = 0xDD
+			bd8 : compiler.pointer_sized = 0xD8
+			load_zero : block = {
+				// `fldz` -> `st(0) = 0.0`
+				_ : compiler.pointer_sized = x64_wide.emit2(bd9, bee)
+			}
+			load_right : block = {
+				_ : void = lea_frame_slot(machine.r10, dummy, right_off)
+				_ : compiler.pointer_sized = x64_wide.fldt(machine.r10, zero)
+			}
+			_ : void = std.if(is_unary, load_zero, load_right)
+			_ : void = lea_frame_slot(machine.r10, dummy, left_off)
+			_ : compiler.pointer_sized = x64_wide.fldt(machine.r10, zero)
+			// `fucomip st(0), st(1); fstp st(0)`
+			_ : compiler.pointer_sized = x64_wide.emit2(bdf, be9)
+			_ : compiler.pointer_sized = x64_wide.emit2(bdd, bd8)
+			is_eq : machine.u1 = std.integer.is_equal(op_code, zero)
+			is_ne : machine.u1 = std.integer.is_equal(op_code, one)
+			is_eq2 : machine.u1 = std.integer.is_equal(op_code, two)
+			is_eq6 : machine.u1 = std.integer.is_equal(op_code, six)
+			is_lt : machine.u1 = std.logical_or(is_eq2, is_eq6)
+			is_le : machine.u1 = std.integer.is_equal(op_code, three)
+			is_eq4 : machine.u1 = std.integer.is_equal(op_code, four)
+			is_eq7 : machine.u1 = std.integer.is_equal(op_code, seven)
+			is_gt : machine.u1 = std.logical_or(is_eq4, is_eq7)
+			ne_blk : block = {
+				// `setne al; setp r10b; or al, r10b; movzx rax, al`
+				b0f : compiler.pointer_sized = 0x0F
+				b41 : compiler.pointer_sized = 0x41
+				b44 : compiler.pointer_sized = 0x44
+				b48 : compiler.pointer_sized = 0x48
+				b08 : compiler.pointer_sized = 0x08
+				b95 : compiler.pointer_sized = 0x95
+				b9a : compiler.pointer_sized = 0x9A
+				bb6 : compiler.pointer_sized = 0xB6
+				bc0 : compiler.pointer_sized = 0xC0
+				bc2 : compiler.pointer_sized = 0xC2
+				bd0 : compiler.pointer_sized = 0xD0
+				_ : compiler.pointer_sized = x64_wide.emit3(b0f, b95, bc0)
+				_ : compiler.pointer_sized = x64_wide.emit4(b41, b0f, b9a, bc2)
+				_ : compiler.pointer_sized = x64_wide.emit3(b44, b08, bd0)
+				_ : compiler.pointer_sized = x64_wide.emit4(b48, b0f, bb6, bc0)
+			}
+			lt_or_le_flag : machine.u1 = std.logical_or(is_lt, is_le)
+			need_np : machine.u1 = std.logical_or(is_eq, lt_or_le_flag)
+			ordered_np_blk : block = {
+				cc_e : compiler.pointer_sized = 0x94
+				cc_b : compiler.pointer_sized = 0x92
+				cc_be : compiler.pointer_sized = 0x96
+				lt_or_le : compiler.pointer_sized = x64.pick(is_lt, cc_b, cc_be)
+				cc : compiler.pointer_sized = x64.pick(is_eq, cc_e, lt_or_le)
+				_ : compiler.pointer_sized = x64_wide.setcc_ordered_rax(cc)
+			}
+			simple_gtge_blk : block = {
+				cc_a : compiler.pointer_sized = 0x97
+				cc_ae : compiler.pointer_sized = 0x93
+				cc : compiler.pointer_sized = x64.pick(is_gt, cc_a, cc_ae)
+				_ : compiler.pointer_sized = x64_wide.setcc_rax(cc)
+			}
+			not_ne : block = {
+				_ : void = std.if(need_np, ordered_np_blk, simple_gtge_blk)
+			}
+			_ : void = std.if(is_ne, ne_blk, not_ne)
+		}
+		_ : void = std.if(is_classify, classify_blk, x87_cmp_blk)
+		_ : compiler.pointer_sized = x64.mov_rr(out_reg, machine.rax)
+	}
+
+	// Emits `std.numbers.float_convert` whenever at least one endpoint is `f80` (`2`), `u128` (`14`), or `i128` (`24`).
+	// Type codes: `0=f32,1=f64,2=f80,3=f16,4=bf16`, `10..15=u8,u16,u32,u64,u128,u1`, `20..24=i8,i16,i32,i64,i128`.
+	wide_flt_cvt_t : type = (from_code: compiler.pointer_sized, to_code: compiler.pointer_sized, scalar_reg: compiler.assembler.register, src_off: compiler.pointer_sized, dst_off: compiler.pointer_sized)
+	_ : type = compiler.never_comptime(wide_flt_cvt_t)
+	wide_float_convert : wide_flt_cvt_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		three : compiler.pointer_sized = 3
+		four : compiler.pointer_sized = 4
+		five : compiler.pointer_sized = 5
+		eight : compiler.pointer_sized = 8
+		ten : compiler.pointer_sized = 10
+		eleven : compiler.pointer_sized = 11
+		twelve : compiler.pointer_sized = 12
+		thirteen : compiler.pointer_sized = 13
+		fourteen : compiler.pointer_sized = 14
+		fifteen : compiler.pointer_sized = 15
+		twenty : compiler.pointer_sized = 20
+		twenty_one : compiler.pointer_sized = 21
+		twenty_two : compiler.pointer_sized = 22
+		twenty_three : compiler.pointer_sized = 23
+		twenty_four : compiler.pointer_sized = 24
+		%16 : compiler.pointer_sized = 16
+		%32 : compiler.pointer_sized = 32
+		%64 : compiler.pointer_sized = 64
+		pf2 : compiler.pointer_sized = 0xF2
+		pf3 : compiler.pointer_sized = 0xF3
+		op_d9 : compiler.pointer_sized = 0xD9
+		op_dd : compiler.pointer_sized = 0xDD
+		op_df : compiler.pointer_sized = 0xDF
+		op_d8 : compiler.pointer_sized = 0xD8
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+
+		// Stage 1: load source value onto x87 `st(0)` with full 64-bit significand precision.
+		from_f80 : machine.u1 = std.integer.is_equal(from_code, two)
+		from_f32 : machine.u1 = std.integer.is_equal(from_code, zero)
+		from_f64 : machine.u1 = std.integer.is_equal(from_code, one)
+		from_f16 : machine.u1 = std.integer.is_equal(from_code, three)
+		from_bf16 : machine.u1 = std.integer.is_equal(from_code, four)
+		from_half : machine.u1 = std.logical_or(from_f16, from_bf16)
+		from_u64 : machine.u1 = std.integer.is_equal(from_code, thirteen)
+		from_u128 : machine.u1 = std.integer.is_equal(from_code, fourteen)
+		from_i128 : machine.u1 = std.integer.is_equal(from_code, twenty_four)
+		from_wint : machine.u1 = std.logical_or(from_u128, from_i128)
+		from_f32_or_f64 : machine.u1 = std.logical_or(from_f32, from_f64)
+
+		ld_f80 : block = {
+			_ : void = lea_frame_slot(machine.r10, dummy, src_off)
+			_ : compiler.pointer_sized = x64_wide.fldt(machine.r10, zero)
+		}
+		ld_f32_f64 : block = {
+			pref : compiler.pointer_sized = x64.pick(from_f32, pf3, pf2)
+			op_fld : compiler.pointer_sized = x64.pick(from_f32, op_d9, op_dd)
+			_ : compiler.pointer_sized = x64.sub_rsp(%16)
+			_ : compiler.pointer_sized = x64.store_sse_mem(pref, machine.rsp, zero, scalar_reg)
+			_ : compiler.pointer_sized = x64_wide.x87_mem(op_fld, machine.rax, machine.rsp, zero)
+			_ : compiler.pointer_sized = x64.add_rsp(%16)
+		}
+		ld_half : block = {
+			is_bf : machine.u1 = std.integer.is_equal(from_code, four)
+			_ : compiler.pointer_sized = x64.half_to_f32_xmm(machine.xmm15, scalar_reg, is_bf)
+			_ : compiler.pointer_sized = x64.sub_rsp(%16)
+			_ : compiler.pointer_sized = x64.store_sse_mem(pf3, machine.rsp, zero, machine.xmm15)
+			_ : compiler.pointer_sized = x64_wide.x87_mem(op_d9, machine.rax, machine.rsp, zero)
+			_ : compiler.pointer_sized = x64.add_rsp(%16)
+		}
+		ld_u64 : block = {
+			_ : compiler.pointer_sized = x64.mov_rr(machine.rax, scalar_reg)
+			_ : compiler.pointer_sized = x64.sub_rsp(%16)
+			_ : compiler.pointer_sized = x64_wide.u64_rax_to_x87()
+			_ : compiler.pointer_sized = x64.add_rsp(%16)
+		}
+		ld_wint : block = {
+			// Single-rounded exact `hi * 2^64 + lo` on 64-bit-significand x87 stack.
+			is_i128 : machine.u1 = std.integer.is_equal(from_code, twenty_four)
+			two64_f32 : compiler.pointer_sized = 0x5F800000
+			bde : compiler.pointer_sized = 0xDE
+			bc1 : compiler.pointer_sized = 0xC1
+			_ : compiler.pointer_sized = x64.sub_rsp(%16)
+			_ : void = lea_frame_slot(machine.r10, dummy, src_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, eight)
+			ld_hi_s : block = {
+				_ : compiler.pointer_sized = x64.store64(machine.rsp, zero, machine.rax)
+				_ : compiler.pointer_sized = x64_wide.x87_mem(op_df, machine.rbp, machine.rsp, zero)
+			}
+			ld_hi_u : block = {
+				_ : compiler.pointer_sized = x64_wide.u64_rax_to_x87()
+			}
+			_ : void = std.if(is_i128, ld_hi_s, ld_hi_u)
+			// Multiply `st(0)` by exact `2^64` (`fmul dword [rsp]`, `D8 /1`).
+			_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, two64_f32)
+			_ : compiler.pointer_sized = x64.store64(machine.rsp, zero, machine.rax)
+			_ : compiler.pointer_sized = x64_wide.x87_mem(op_d8, machine.rcx, machine.rsp, zero)
+			// Push unsigned `lo` onto x87 stack and `faddp`.
+			_ : void = lea_frame_slot(machine.r10, dummy, src_off)
+			_ : compiler.pointer_sized = x64.load64(machine.rax, machine.r10, zero)
+			_ : compiler.pointer_sized = x64_wide.u64_rax_to_x87()
+			_ : compiler.pointer_sized = x64_wide.emit2(bde, bc1)
+			_ : compiler.pointer_sized = x64.add_rsp(%16)
+		}
+		ld_small_int : block = {
+			// `u1/u8/u16/u32` (zero-extended) and `i8/i16/i32/i64` (sign-extended) all fit directly in signed `i64`.
+			from_s : machine.u1 = std.integer.is_greater_equal(from_code, twenty)
+			is_1 : machine.u1 = std.integer.is_equal(from_code, fifteen)
+			is_u8 : machine.u1 = std.integer.is_equal(from_code, ten)
+			is_i8 : machine.u1 = std.integer.is_equal(from_code, twenty)
+			is_8 : machine.u1 = std.logical_or(is_u8, is_i8)
+			is_u16 : machine.u1 = std.integer.is_equal(from_code, eleven)
+			is_i16 : machine.u1 = std.integer.is_equal(from_code, twenty_one)
+			is_16 : machine.u1 = std.logical_or(is_u16, is_i16)
+			is_u32 : machine.u1 = std.integer.is_equal(from_code, twelve)
+			is_i32 : machine.u1 = std.integer.is_equal(from_code, twenty_two)
+			is_32 : machine.u1 = std.logical_or(is_u32, is_i32)
+			b32_64 : compiler.pointer_sized = x64.pick(is_32, %32, %64)
+			b16_p : compiler.pointer_sized = x64.pick(is_16, %16, b32_64)
+			b8_p : compiler.pointer_sized = x64.pick(is_8, eight, b16_p)
+			in_bits : compiler.pointer_sized = x64.pick(is_1, one, b8_p)
+			_ : compiler.pointer_sized = x64.mov_rr(machine.rax, scalar_reg)
+			_ : compiler.pointer_sized = x64.normalize_int(machine.rax, in_bits, from_s)
+			_ : compiler.pointer_sized = x64.sub_rsp(%16)
+			_ : compiler.pointer_sized = x64.store64(machine.rsp, zero, machine.rax)
+			_ : compiler.pointer_sized = x64_wide.x87_mem(op_df, machine.rbp, machine.rsp, zero)
+			_ : compiler.pointer_sized = x64.add_rsp(%16)
+		}
+		s1_d : block = { _ : void = std.if(from_wint, ld_wint, ld_small_int) ; }
+		s1_c : block = { _ : void = std.if(from_u64, ld_u64, s1_d) ; }
+		s1_b : block = { _ : void = std.if(from_half, ld_half, s1_c) ; }
+		s1_a : block = { _ : void = std.if(from_f32_or_f64, ld_f32_f64, s1_b) ; }
+		_ : void = std.if(from_f80, ld_f80, s1_a)
+
+		// Stage 2: store x87 `st(0)` into the destination type.
+		to_f80 : machine.u1 = std.integer.is_equal(to_code, two)
+		to_f32 : machine.u1 = std.integer.is_equal(to_code, zero)
+		to_f64 : machine.u1 = std.integer.is_equal(to_code, one)
+		to_f16 : machine.u1 = std.integer.is_equal(to_code, three)
+		to_bf16 : machine.u1 = std.integer.is_equal(to_code, four)
+		to_half : machine.u1 = std.logical_or(to_f16, to_bf16)
+		to_u64 : machine.u1 = std.integer.is_equal(to_code, thirteen)
+		to_u128 : machine.u1 = std.integer.is_equal(to_code, fourteen)
+		to_i128 : machine.u1 = std.integer.is_equal(to_code, twenty_four)
+		to_wint : machine.u1 = std.logical_or(to_u128, to_i128)
+		to_f32_or_f64 : machine.u1 = std.logical_or(to_f32, to_f64)
+
+		st_f80 : block = {
+			_ : void = lea_frame_slot(machine.r10, dummy, dst_off)
+			_ : compiler.pointer_sized = x64_wide.fstpt_clean(machine.r10, zero)
+		}
+		st_f32_f64 : block = {
+			pref : compiler.pointer_sized = x64.pick(to_f32, pf3, pf2)
+			op_fstp : compiler.pointer_sized = x64.pick(to_f32, op_d9, op_dd)
+			_ : compiler.pointer_sized = x64.sub_rsp(%16)
+			_ : compiler.pointer_sized = x64_wide.x87_mem(op_fstp, machine.rbx, machine.rsp, zero)
+			_ : compiler.pointer_sized = x64.load_sse_mem(pref, scalar_reg, machine.rsp, zero)
+			_ : compiler.pointer_sized = x64.add_rsp(%16)
+		}
+		st_half : block = {
+			is_bf : machine.u1 = std.integer.is_equal(to_code, four)
+			_ : compiler.pointer_sized = x64.sub_rsp(%16)
+			_ : compiler.pointer_sized = x64_wide.x87_mem(op_d9, machine.rbx, machine.rsp, zero)
+			_ : compiler.pointer_sized = x64.load_sse_mem(pf3, machine.xmm15, machine.rsp, zero)
+			_ : compiler.pointer_sized = x64.add_rsp(%16)
+			_ : compiler.pointer_sized = x64.f32_to_half_gpr(scalar_reg, machine.xmm15, is_bf)
+		}
+		st_u64 : block = {
+			// Compare `st(0)` with `2^63` (`0x5F000000` in `f32`): if `>= 2^63`, subtract `2^63`, convert as `i64`, and flip bit 63.
+			two63_f32 : compiler.pointer_sized = 0x5F000000
+			sign_bit : compiler.pointer_sized = 0x8000000000000000
+			bd9 : compiler.pointer_sized = 0xD9
+			bc9_fxch : compiler.pointer_sized = 0xC9
+			bdf : compiler.pointer_sized = 0xDF
+			be9 : compiler.pointer_sized = 0xE9
+			op_xor : compiler.pointer_sized = 0x31
+			cc_jb : compiler.pointer_sized = 0x82
+			_ : compiler.pointer_sized = x64.sub_rsp(%16)
+			_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, two63_f32)
+			_ : compiler.pointer_sized = x64.store64(machine.rsp, zero, machine.rax)
+			// Compare `2^63` against `val` (`fucomip` pops `2^63`), branching when `val < 2^63`.
+			_ : compiler.pointer_sized = x64_wide.x87_mem(op_d9, machine.rax, machine.rsp, zero)
+			_ : compiler.pointer_sized = x64_wide.emit2(bdf, be9)
+			// `st(0)` is now `val` again; if `2^63 > val` (`ja` = `0x87`), convert directly as signed `i64`.
+			cc_ja : compiler.pointer_sized = 0x87
+			small_j : compiler.pointer_sized = emit_jcc32(cc_ja)
+			// `val >= 2^63`: `fsub dword [rsp]` (`D8 /4`)
+			_ : compiler.pointer_sized = x64_wide.x87_mem(op_d8, machine.rsp, machine.rsp, zero)
+			_ : compiler.pointer_sized = x64_wide.x87_to_i64_rax()
+			_ : compiler.pointer_sized = x64.movabs_imm64(machine.r11, sign_bit)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_xor, machine.rax, machine.r11)
+			done_u64 : compiler.pointer_sized = emit_jmp32()
+			_ : void = patch_rel32(small_j)
+			_ : compiler.pointer_sized = x64_wide.x87_to_i64_rax()
+			_ : void = patch_rel32(done_u64)
+			_ : compiler.pointer_sized = x64.add_rsp(%16)
+			_ : compiler.pointer_sized = x64.mov_rr(scalar_reg, machine.rax)
+		}
+		st_wint : block = {
+			// Exact bit extraction from x87 80-bit `(sig, se)` -> 128-bit integer `(rax=lo, rdx=hi)`.
+			%63 : compiler.pointer_sized = 63
+			%128 : compiler.pointer_sized = 128
+			bias : compiler.pointer_sized = 16383
+			mask7fff : compiler.pointer_sized = 0x7FFF
+			op_and : compiler.pointer_sized = 0x21
+			op_sub : compiler.pointer_sized = 0x29
+			op_test : compiler.pointer_sized = 0x85
+			cc_jl : compiler.pointer_sized = 0x8C
+			cc_jge : compiler.pointer_sized = 0x8D
+			cc_je : compiler.pointer_sized = 0x84
+			b48 : compiler.pointer_sized = 0x48
+			bc1 : compiler.pointer_sized = 0xC1
+			bd3 : compiler.pointer_sized = 0xD3
+			be8 : compiler.pointer_sized = 0xE8
+			bf7 : compiler.pointer_sized = 0xF7
+			bd9 : compiler.pointer_sized = 0xD9
+			u0 : machine.u1 = 0
+			u1_val : machine.u1 = 1
+			_ : compiler.pointer_sized = x64.push_r(machine.rcx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rdx)
+			_ : compiler.pointer_sized = x64.push_r(machine.rsi)
+			_ : compiler.pointer_sized = x64.sub_rsp(%16)
+			_ : compiler.pointer_sized = x64_wide.fstpt_clean(machine.rsp, zero)
+			_ : compiler.pointer_sized = x64.load64(machine.rax, machine.rsp, zero)
+			_ : compiler.pointer_sized = x64.load_typed(machine.rsi, machine.rsp, eight, %16, u0, u0)
+			_ : compiler.pointer_sized = x64.add_rsp(%16)
+			// `rcx = (rsi & 0x7FFF) - 16383` (unbiased exponent); `rsi >>= 15` (sign bit).
+			_ : compiler.pointer_sized = x64.mov_rr(machine.rcx, machine.rsi)
+			_ : compiler.pointer_sized = x64.movabs_imm64(machine.r10, mask7fff)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_and, machine.rcx, machine.r10)
+			_ : compiler.pointer_sized = x64.movabs_imm64(machine.r10, bias)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_sub, machine.rcx, machine.r10)
+			// `shr rsi, 15` (`48 C1 EE 0F`)
+			bee : compiler.pointer_sized = 0xEE
+			_ : compiler.pointer_sized = x64_wide.emit4(b48, bc1, bee, fifteen)
+			// If `exp < 0` -> zero.
+			_ : compiler.pointer_sized = x64_wide.rr64(op_test, machine.rcx, machine.rcx)
+			ret_zero : compiler.pointer_sized = emit_jcc32(cc_jl)
+			// `shift = exp - 63` in `rcx`, `rdx = 0`.
+			_ : compiler.pointer_sized = x64.movabs_imm64(machine.rdx, zero)
+			_ : compiler.pointer_sized = x64_wide.imm8_64(five, machine.rcx, %63)
+			_ : compiler.pointer_sized = x64_wide.rr64(op_test, machine.rcx, machine.rcx)
+			sh_nonneg : compiler.pointer_sized = emit_jcc32(cc_jge)
+			// `shift < 0`: `neg rcx` (`48 F7 D9`); `shr rax, cl` (`48 D3 E8`).
+			_ : compiler.pointer_sized = x64_wide.emit3(b48, bf7, bd9)
+			_ : compiler.pointer_sized = x64_wide.emit3(b48, bd3, be8)
+			done_sh1 : compiler.pointer_sized = emit_jmp32()
+			// `shift >= 0`: shift 128-bit `(rax, 0)` left by `rcx`.
+			_ : void = patch_rel32(sh_nonneg)
+			_ : compiler.pointer_sized = x64_wide.shift128_rax_rdx(u0, u0)
+			done_sh2 : compiler.pointer_sized = emit_jmp32()
+			_ : void = patch_rel32(ret_zero)
+			_ : compiler.pointer_sized = x64.movabs_imm64(machine.rax, zero)
+			_ : compiler.pointer_sized = x64.movabs_imm64(machine.rdx, zero)
+			_ : void = patch_rel32(done_sh1)
+			_ : void = patch_rel32(done_sh2)
+			// If `rsi != 0` (negative), negate 128-bit `(rax, rdx)`.
+			_ : compiler.pointer_sized = x64_wide.rr64(op_test, machine.rsi, machine.rsi)
+			pos_res : compiler.pointer_sized = emit_jcc32(cc_je)
+			_ : compiler.pointer_sized = x64_wide.neg128(machine.rax, machine.rdx)
+			_ : void = patch_rel32(pos_res)
+			_ : void = lea_frame_slot(machine.r10, dummy, dst_off)
+			_ : compiler.pointer_sized = x64.store64(machine.r10, zero, machine.rax)
+			_ : compiler.pointer_sized = x64.store64(machine.r10, eight, machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rsi)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rdx)
+			_ : compiler.pointer_sized = x64.pop_r(machine.rcx)
+		}
+		st_small_int : block = {
+			to_s : machine.u1 = std.integer.is_greater_equal(to_code, twenty)
+			is_1 : machine.u1 = std.integer.is_equal(to_code, fifteen)
+			to_u8 : machine.u1 = std.integer.is_equal(to_code, ten)
+			to_i8 : machine.u1 = std.integer.is_equal(to_code, twenty)
+			is_8 : machine.u1 = std.logical_or(to_u8, to_i8)
+			to_u16 : machine.u1 = std.integer.is_equal(to_code, eleven)
+			to_i16 : machine.u1 = std.integer.is_equal(to_code, twenty_one)
+			is_16 : machine.u1 = std.logical_or(to_u16, to_i16)
+			to_u32 : machine.u1 = std.integer.is_equal(to_code, twelve)
+			to_i32 : machine.u1 = std.integer.is_equal(to_code, twenty_two)
+			is_32 : machine.u1 = std.logical_or(to_u32, to_i32)
+			b32_64 : compiler.pointer_sized = x64.pick(is_32, %32, %64)
+			b16_p : compiler.pointer_sized = x64.pick(is_16, %16, b32_64)
+			b8_p : compiler.pointer_sized = x64.pick(is_8, eight, b16_p)
+			out_bits : compiler.pointer_sized = x64.pick(is_1, one, b8_p)
+			_ : compiler.pointer_sized = x64.sub_rsp(%16)
+			_ : compiler.pointer_sized = x64_wide.x87_to_i64_rax()
+			_ : compiler.pointer_sized = x64.add_rsp(%16)
+			_ : compiler.pointer_sized = x64.normalize_int(machine.rax, out_bits, to_s)
+			_ : compiler.pointer_sized = x64.mov_rr(scalar_reg, machine.rax)
+		}
+		s2_d : block = { _ : void = std.if(to_wint, st_wint, st_small_int) ; }
+		s2_c : block = { _ : void = std.if(to_u64, st_u64, s2_d) ; }
+		s2_b : block = { _ : void = std.if(to_half, st_half, s2_c) ; }
+		s2_a : block = { _ : void = std.if(to_f32_or_f64, st_f32_f64, s2_b) ; }
+		_ : void = std.if(to_f80, st_f80, s2_a)
+	}
+
+	// Returns an `f80` or `struct { f80 }` value in x87 `st(0)` (`SysVReturnKind.x87`).
+	ret_x87_t : type = (frame_offset: compiler.pointer_sized, function: compiler.entity)
+	_ : type = compiler.never_comptime(ret_x87_t)
+	return_x87 : ret_x87_t = {
+		zero : compiler.pointer_sized = 0
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		_ : void = lea_frame_slot(machine.r10, dummy, frame_offset)
+		_ : compiler.pointer_sized = x64_wide.fldt(machine.r10, zero)
+		_ : void = epilogue(function)
+	}
+
+	// Returns a `_Complex long double` (`complex({ f80, f80 })`) in x87 `st(0)` (real) and `st(1)` (imag) (`SysVReturnKind.complexX87`).
+	return_complex_x87 : ret_x87_t = {
+		zero : compiler.pointer_sized = 0
+		sixteen : compiler.pointer_sized = 16
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		_ : void = lea_frame_slot(machine.r10, dummy, frame_offset)
+		_ : compiler.pointer_sized = x64_wide.fldt(machine.r10, sixteen)
+		_ : compiler.pointer_sized = x64_wide.fldt(machine.r10, zero)
+		_ : void = epilogue(function)
+	}
+
+	// Captures an x87 `st(0)` return value into local frame slot `amount` with deterministic zeroed upper padding.
+	capture_x87 : rsp_imm_t = {
+		zero : compiler.pointer_sized = 0
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		_ : void = lea_frame_slot(machine.r10, dummy, amount)
+		_ : compiler.pointer_sized = x64_wide.fstpt_clean(machine.r10, zero)
+	}
+
+	// Captures a `_Complex long double` return value from x87 `st(0)` (real) and `st(1)` (imag) into local frame slot `amount`.
+	capture_complex_x87 : rsp_imm_t = {
+		zero : compiler.pointer_sized = 0
+		sixteen : compiler.pointer_sized = 16
+		dummy : compiler.entity = compiler.entity_of(machine.u64)
+		_ : void = lea_frame_slot(machine.r10, dummy, amount)
+		_ : compiler.pointer_sized = x64_wide.fstpt_clean(machine.r10, zero)
+		_ : compiler.pointer_sized = x64_wide.fstpt_clean(machine.r10, sixteen)
+	}
+}

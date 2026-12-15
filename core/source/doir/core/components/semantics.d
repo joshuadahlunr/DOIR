@@ -76,6 +76,45 @@ enum ComptimeKind : ubyte {
 	pointer, /// A live comptime memory pointer whose host address is in `bits` and pointer type is in `entity` (`MEM-Comptime`).
 	vector, /// A fixed-width comptime SIMD vector (`SIMD-Vector`), its vector type in `entity` and raw little-endian lane bytes' `StringId` in `bits`.
 	coreAttribute, /// Zero-allocation virtual handle for a pinned Level-0 core attribute (`AT-Core`, IDs 1..21), `entity` = target, `bits` = `id | (targetIndex << 32)`.
+	wideInteger, /// A 128-bit integer (`u128`/`i128`), its type in `entity` and 16-byte little-endian payload's `StringId` in `bits`.
+	wideFloat, /// An 80-bit IEEE extended float (`f80`), its type in `entity` and 16-byte little-endian payload's `StringId` in `bits`.
+}
+
+/// Reports whether `kind` stores a 16-byte wide scalar (`wideInteger` or `wideFloat`).
+///
+/// Params:
+///   kind = Comptime payload kind.
+///
+/// Returns: True for `wideInteger` and `wideFloat`.
+///
+/// Examples:
+/// ---
+/// assert(isWideNumberKind(ComptimeKind.wideInteger));
+/// assert(isWideNumberKind(ComptimeKind.wideFloat));
+/// assert(!isWideNumberKind(ComptimeKind.integer));
+/// ---
+bool isWideNumberKind(ComptimeKind kind) {
+	return kind == ComptimeKind.wideInteger || kind == ComptimeKind.wideFloat;
+}
+
+/// Reports whether `kind` stores an interned `doir.core.strings.StringId` in `Comptime.bits`.
+///
+/// Params:
+///   kind = Comptime payload kind.
+///
+/// Returns: True for `bytes`, `vector`, `wideInteger`, and `wideFloat`.
+///
+/// Examples:
+/// ---
+/// assert(isInternedBytesKind(ComptimeKind.bytes));
+/// assert(isInternedBytesKind(ComptimeKind.wideFloat));
+/// assert(!isInternedBytesKind(ComptimeKind.entity));
+/// ---
+bool isInternedBytesKind(ComptimeKind kind) {
+	return kind == ComptimeKind.bytes
+		|| kind == ComptimeKind.vector
+		|| kind == ComptimeKind.wideInteger
+		|| kind == ComptimeKind.wideFloat;
 }
 
 /// High-32-bit tag carried on 64-bit comptime VM/JIT registers holding `ComptimeKind.bytes` string ids so `StringId(0)` never collides with null, `i64.min`, or `-0.0`.

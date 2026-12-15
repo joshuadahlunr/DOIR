@@ -40,6 +40,7 @@ static import doir.core.syntax.lexer;
 static import doir.core.syntax.parser;
 static import doir.core.syntax.tables;
 static import doir.core.types;
+static import doir.core.wide_numbers;
 static import doir.engine.locations;
 static import doir.format;
 static import ecrs.context;
@@ -229,6 +230,16 @@ private bool appendOwnName(ref Printer printer, ecrs.registry.EntityId entity) {
 	return tokens(printer, "_");
 }
 
+private bool isExtendedFloatTyped(ref const ecrs.context.Context store, ecrs.registry.EntityId typed) {
+	const typeOf = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(store, typed);
+	if (typeOf is null) return false;
+	immutable target = doir.core.types.through(store, typeOf.type);
+	if (const frozen = ecrs.context.findComponent!(doir.core.components.effects.FrozenFlags)(store, target))
+		return (frozen.flags & doir.core.components.ast.Flags.ExtendedFloat) != 0;
+	const raw = ecrs.context.findComponent!(doir.core.components.ast.Flags)(store, target);
+	return raw !is null && (raw.flags & doir.core.components.ast.Flags.ExtendedFloat) != 0;
+}
+
 // The value of `typed`, a declaration or, if `parameter`, a parameter default, whose written type a NaN or an infinity's `N-Limits` call names.
 private bool appendConstant(ref Printer printer, ecrs.registry.EntityId typed, bool parameter, ref const doir.core.components.ast.ConstantVal value) {
 	if (!space(printer)) return false;
@@ -237,8 +248,14 @@ private bool appendConstant(ref Printer printer, ecrs.registry.EntityId typed, b
 			return fp.string.append(printer.out_, value.integerValue);
 		case doir.core.components.ast.ConstantVal.Kind.negativeInteger:
 			return fp.string.append(printer.out_, "-") && fp.string.append(printer.out_, 0 - value.integerValue);
+		case doir.core.components.ast.ConstantVal.Kind.wideInteger:
+			return appendWideIntegerHex(printer, value.bytesValue, false);
+		case doir.core.components.ast.ConstantVal.Kind.wideNegativeInteger:
+			return appendWideIntegerHex(printer, value.bytesValue, true);
 		case doir.core.components.ast.ConstantVal.Kind.float_:
 			immutable notANumber = value.floatValue != value.floatValue;
+			if (!notANumber && value.rawText != doir.core.strings.unnamed && isExtendedFloatTyped(*printer.store, typed))
+				return fp.string.concatenate(printer.out_, doir.core.strings.text(*printer.strings, value.rawText));
 			if (!notANumber && (parameter || value.floatValue != double.infinity)) return appendFloat(printer.out_, value.floatValue);
 			if (!fp.string.concatenate(printer.out_, notANumber ? "std.numbers.not_a_number" : "std.numbers.infinity")) return false;
 			printer.attached = true;
@@ -246,6 +263,23 @@ private bool appendConstant(ref Printer printer, ecrs.registry.EntityId typed, b
 		case doir.core.components.ast.ConstantVal.Kind.bytes:
 			return fp.string.concatenate(printer.out_, `"`) && appendEscaped(printer.out_, doir.core.strings.text(*printer.strings, value.bytesValue)) && fp.string.concatenate(printer.out_, `"`);
 	}
+}
+
+private bool appendWideIntegerHex(ref Printer printer, doir.core.strings.StringId bytesId, bool negative) {
+	ubyte[16] rawBytes = 0;
+	if (!doir.core.wide_numbers.readWideBytes(*printer.strings, bytesId.value, rawBytes))
+		return fp.string.concatenate(printer.out_, "0");
+	auto magnitude = doir.core.wide_numbers.u128FromBytes(rawBytes);
+	if (negative) magnitude = doir.core.wide_numbers.negU128(magnitude);
+	if (negative && !fp.string.concatenate(printer.out_, "-")) return false;
+	char[16] highHex;
+	char[16] lowHex;
+	formatHex64(magnitude.high, highHex);
+	formatHex64(magnitude.low, lowHex);
+	if (magnitude.high == 0) return fp.string.append(printer.out_, "0x", lowHex[]);
+	size_t trim = 0;
+	while (trim + 1 < highHex.length && highHex[trim] == '0') ++trim;
+	return fp.string.append(printer.out_, "0x", highHex[trim .. $], lowHex[]);
 }
 
 // A parameter's `deduced type` is the interned `deducedTypeName`, which only a parameter may spell bare (`D-Deduce`).
@@ -406,11 +440,24 @@ private bool appendHumanizedComptime(ref Printer printer, ref const doir.core.co
 			return tokens(printer, "_");
 		case doir.core.components.semantics.ComptimeKind.integer:
 			return space(printer) && fp.string.append(printer.out_, value.bits);
+		case doir.core.components.semantics.ComptimeKind.wideInteger:
+			return space(printer) && appendWideIntegerHex(printer, doir.core.strings.StringId(cast(uint) value.bits), false);
 		case doir.core.components.semantics.ComptimeKind.float_:
 			double asDouble;
 			asDouble = *cast(const(double)*) &value.bits;
 			if (asDouble != asDouble) return tokens(printer, "std.numbers.not_a_number(std.numbers.f64)");
 			return space(printer) && appendFloat(printer.out_, asDouble);
+		case doir.core.components.semantics.ComptimeKind.wideFloat:
+			ubyte[16] f80Bytes = 0;
+			if (!doir.core.wide_numbers.readWideBytes(*printer.strings, value.bits, f80Bytes))
+				return tokens(printer, "_");
+			immutable asF80 = doir.core.wide_numbers.f80FromBytes(f80Bytes);
+			if (doir.core.wide_numbers.f80IsNaN(asF80)) return tokens(printer, "std.numbers.not_a_number(std.numbers.f80)");
+			if (doir.core.wide_numbers.f80IsInf(asF80)) return tokens(printer, "std.numbers.infinity(std.numbers.f80)");
+			immutable f64Bits = doir.core.wide_numbers.f80ToF64(asF80);
+			double asF64;
+			asF64 = *cast(const(double)*) &f64Bits;
+			return space(printer) && appendFloat(printer.out_, asF64);
 		case doir.core.components.semantics.ComptimeKind.bytes:
 			const bytes = doir.core.strings.text(*printer.strings, doir.core.strings.StringId(cast(uint) value.bits));
 			return space(printer) && fp.string.concatenate(printer.out_, `"`) && appendEscaped(printer.out_, bytes) && fp.string.concatenate(printer.out_, `"`);
@@ -487,7 +534,8 @@ private bool appendHumanizedFallbackValue(ref Printer printer, ecrs.registry.Ent
 	if (folded is null) return true;
 	if (folded.kind == doir.core.components.semantics.ComptimeKind.integer
 		|| folded.kind == doir.core.components.semantics.ComptimeKind.float_
-		|| folded.kind == doir.core.components.semantics.ComptimeKind.bytes)
+		|| folded.kind == doir.core.components.semantics.ComptimeKind.bytes
+		|| doir.core.components.semantics.isWideNumberKind(folded.kind))
 		return appendHumanizedComptime(printer, *folded);
 	return true;
 }
@@ -844,7 +892,7 @@ private bool appendDebugFlags(ref Printer printer, ecrs.registry.EntityId entity
 	const raw = ecrs.context.findComponent!(doir.core.components.ast.Flags)(*printer.store, entity);
 	immutable mask = frozen !is null ? frozen.flags : (raw !is null ? raw.flags : doir.core.components.ast.Flags.None);
 	if (mask == doir.core.components.ast.Flags.None) return true;
-	static immutable ulong[20] flagBits = [
+	static immutable ulong[22] flagBits = [
 		doir.core.components.ast.Flags.Valueless, doir.core.components.ast.Flags.Namespace,
 		doir.core.components.ast.Flags.Export, doir.core.components.ast.Flags.Comptime,
 		doir.core.components.ast.Flags.AlwaysComptime, doir.core.components.ast.Flags.NeverComptime,
@@ -855,11 +903,12 @@ private bool appendDebugFlags(ref Printer printer, ecrs.registry.EntityId entity
 		doir.core.components.ast.Flags.Flatten, doir.core.components.ast.Flags.Tail,
 		doir.core.components.ast.Flags.Terminator, doir.core.components.ast.Flags.Pure,
 		doir.core.components.ast.Flags.Integer, doir.core.components.ast.Flags.Vector,
+		doir.core.components.ast.Flags.ExtendedFloat, doir.core.components.ast.Flags.Complex,
 	];
-	static immutable string[20] flagNames = [
+	static immutable string[22] flagNames = [
 		"Valueless", "Namespace", "Export", "Comptime", "AlwaysComptime", "NeverComptime",
 		"Union", "Packed", "Signed", "Float", "BFloat", "ReadOnly", "Inline", "NeverInline",
-		"Flatten", "Tail", "Terminator", "Pure", "Integer", "Vector",
+		"Flatten", "Tail", "Terminator", "Pure", "Integer", "Vector", "ExtendedFloat", "Complex",
 	];
 	if (!fp.string.concatenate(printer.out_, frozen !is null ? " | flags(frozen)=[" : " | flags=[")) return false;
 	bool wroteAny = false;
@@ -879,11 +928,21 @@ private bool appendDebugComptime(ref Printer printer, ref const doir.core.compon
 			return fp.string.concatenate(printer.out_, "void");
 		case doir.core.components.semantics.ComptimeKind.integer:
 			return fp.string.append(printer.out_, value.bits);
+		case doir.core.components.semantics.ComptimeKind.wideInteger:
+			return appendWideIntegerHex(printer, doir.core.strings.StringId(cast(uint) value.bits), false);
 		case doir.core.components.semantics.ComptimeKind.float_:
 			double asDouble;
 			asDouble = *cast(const(double)*) &value.bits;
 			if (asDouble != asDouble) return fp.string.concatenate(printer.out_, "nan");
 			return appendFloat(printer.out_, asDouble);
+		case doir.core.components.semantics.ComptimeKind.wideFloat:
+			ubyte[16] f80Bytes = 0;
+			if (!doir.core.wide_numbers.readWideBytes(*printer.strings, value.bits, f80Bytes))
+				return fp.string.concatenate(printer.out_, "f80(?)");
+			immutable decoded = doir.core.wide_numbers.f80FromBytes(f80Bytes);
+			char[16] sigHex;
+			formatHex64(decoded.sig, sigHex);
+			return fp.string.append(printer.out_, "f80(se=", decoded.se, ", sig=0x", sigHex[], ")");
 		case doir.core.components.semantics.ComptimeKind.bytes:
 			const rawBytes = doir.core.strings.text(*printer.strings, doir.core.strings.StringId(cast(uint) value.bits));
 			const shown = rawBytes.length > 48 ? rawBytes[0 .. 48] : rawBytes;

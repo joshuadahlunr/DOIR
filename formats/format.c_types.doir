@@ -646,6 +646,51 @@ c_types : namespace = {
 		_ : _ = compiler.return(out)
 	}
 
+	// Returns 1 if `ty` is an 80-bit extended float (`f80`, `long double`).
+	is_extended_float_type : (ty: compiler.entity) -> machine.u1 = {
+		out : machine.u1 = has_flag(ty, compiler.attributes.flag_bits.extended_float_flag)
+		_ : _ = compiler.return(out)
+	}
+
+	// Returns 1 if `ty` is a complex floating-point pair marked with `std.types.complex`.
+	is_complex_type : (ty: compiler.entity) -> machine.u1 = {
+		out : machine.u1 = has_flag(ty, compiler.attributes.flag_bits.complex_flag)
+		_ : _ = compiler.return(out)
+	}
+
+	// Emits the ISO C11 `_Complex` type matching a `std.types.complex` pair aggregate (`float`/`double`/`long double _Complex`).
+	emit_complex_type : (out: compiler.section, ty: compiler.entity) -> void = {
+		nothing : void = void()
+		zero : compiler.pointer_sized = 0
+		%32 : compiler.pointer_sized = 32
+		fld0 : compiler.entity = compiler.builder.statement_at(ty, zero)
+		fty : compiler.entity = get_type_of(fld0)
+		is_ext : machine.u1 = is_extended_float_type(fty)
+		ext_b : block = {
+			s : compiler.byte_pointer = "long double _Complex"
+			_ : compiler.byte = compiler.emit_bytes(out, s)
+			_ : _ = compiler.block_result(nothing)
+		}
+		not_ext : block = {
+			fbits : compiler.pointer_sized = get_size_bits(fty)
+			is32 : machine.u1 = std.integer.is_equal(fbits, %32)
+			b32 : block = {
+				s : compiler.byte_pointer = "float _Complex"
+				_ : compiler.byte = compiler.emit_bytes(out, s)
+				_ : _ = compiler.block_result(nothing)
+			}
+			b64 : block = {
+				s : compiler.byte_pointer = "double _Complex"
+				_ : compiler.byte = compiler.emit_bytes(out, s)
+				_ : _ = compiler.block_result(nothing)
+			}
+			_ : void = std.if(is32, b32, b64)
+			_ : _ = compiler.block_result(nothing)
+		}
+		_ : void = std.if(is_ext, ext_b, not_ext)
+		_ : _ = compiler.return(nothing)
+	}
+
 	// Returns 1 if `ty` is signed.
 	is_signed_type : (ty: compiler.entity) -> machine.u1 = {
 		out : machine.u1 = has_flag(ty, compiler.attributes.flag_bits.signed_flag)
@@ -668,12 +713,13 @@ c_types : namespace = {
 		_ : _ = compiler.return(out)
 	}
 
-	// Emits unsigned C integer type name for `bits` (`1..64`) into `out`.
+	// Emits unsigned C integer type name for `bits` (`1..128`) into `out`.
 	emit_uint_type : (out: compiler.section, bits: compiler.pointer_sized) -> void = {
 		nothing : void = void()
 		%8 : compiler.pointer_sized = 8
 		%16 : compiler.pointer_sized = 16
 		%32 : compiler.pointer_sized = 32
+		%64 : compiler.pointer_sized = 64
 		le8 : machine.u1 = std.integer.is_less_equal(bits, %8)
 		b8 : block = {
 			s : compiler.byte_pointer = "uint8_t"
@@ -694,12 +740,22 @@ c_types : namespace = {
 					_ : compiler.byte = compiler.emit_bytes(out, s)
 					_ : _ = compiler.block_result(nothing)
 				}
-				b64 : block = {
-					s : compiler.byte_pointer = "uint64_t"
-					_ : compiler.byte = compiler.emit_bytes(out, s)
+				gt32 : block = {
+					le64 : machine.u1 = std.integer.is_less_equal(bits, %64)
+					b64 : block = {
+						s : compiler.byte_pointer = "uint64_t"
+						_ : compiler.byte = compiler.emit_bytes(out, s)
+						_ : _ = compiler.block_result(nothing)
+					}
+					b128 : block = {
+						s : compiler.byte_pointer = "doir_u128"
+						_ : compiler.byte = compiler.emit_bytes(out, s)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.if(le64, b64, b128)
 					_ : _ = compiler.block_result(nothing)
 				}
-				_ : void = std.if(le32, b32, b64)
+				_ : void = std.if(le32, b32, gt32)
 				_ : _ = compiler.block_result(nothing)
 			}
 			_ : void = std.if(le16, b16, gt16)
@@ -709,12 +765,13 @@ c_types : namespace = {
 		_ : _ = compiler.return(nothing)
 	}
 
-	// Emits signed C integer type name for `bits` (`8..64`) into `out`.
+	// Emits signed C integer type name for `bits` (`8..128`) into `out`.
 	emit_sint_type : (out: compiler.section, bits: compiler.pointer_sized) -> void = {
 		nothing : void = void()
 		%8 : compiler.pointer_sized = 8
 		%16 : compiler.pointer_sized = 16
 		%32 : compiler.pointer_sized = 32
+		%64 : compiler.pointer_sized = 64
 		le8 : machine.u1 = std.integer.is_less_equal(bits, %8)
 		b8 : block = {
 			s : compiler.byte_pointer = "int8_t"
@@ -735,12 +792,22 @@ c_types : namespace = {
 					_ : compiler.byte = compiler.emit_bytes(out, s)
 					_ : _ = compiler.block_result(nothing)
 				}
-				b64 : block = {
-					s : compiler.byte_pointer = "int64_t"
-					_ : compiler.byte = compiler.emit_bytes(out, s)
+				gt32 : block = {
+					le64 : machine.u1 = std.integer.is_less_equal(bits, %64)
+					b64 : block = {
+						s : compiler.byte_pointer = "int64_t"
+						_ : compiler.byte = compiler.emit_bytes(out, s)
+						_ : _ = compiler.block_result(nothing)
+					}
+					b128 : block = {
+						s : compiler.byte_pointer = "doir_i128"
+						_ : compiler.byte = compiler.emit_bytes(out, s)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.if(le64, b64, b128)
 					_ : _ = compiler.block_result(nothing)
 				}
-				_ : void = std.if(le32, b32, b64)
+				_ : void = std.if(le32, b32, gt32)
 				_ : _ = compiler.block_result(nothing)
 			}
 			_ : void = std.if(le16, b16, gt16)
@@ -1113,18 +1180,28 @@ c_types : namespace = {
 										_ : _ = compiler.block_result(nothing)
 									}
 									not16 : block = {
-										is32 : machine.u1 = std.integer.is_equal(sbits, %32)
-										b32 : block = {
-											s : compiler.byte_pointer = "float"
+										is_ext : machine.u1 = is_extended_float_type(ty)
+										b80 : block = {
+											s : compiler.byte_pointer = "long double"
 											_ : compiler.byte = compiler.emit_bytes(out, s)
 											_ : _ = compiler.block_result(nothing)
 										}
-										b64 : block = {
-											s : compiler.byte_pointer = "double"
-											_ : compiler.byte = compiler.emit_bytes(out, s)
+										not80 : block = {
+											is32 : machine.u1 = std.integer.is_equal(sbits, %32)
+											b32 : block = {
+												s : compiler.byte_pointer = "float"
+												_ : compiler.byte = compiler.emit_bytes(out, s)
+												_ : _ = compiler.block_result(nothing)
+											}
+											b64 : block = {
+												s : compiler.byte_pointer = "double"
+												_ : compiler.byte = compiler.emit_bytes(out, s)
+												_ : _ = compiler.block_result(nothing)
+											}
+											_ : void = std.if(is32, b32, b64)
 											_ : _ = compiler.block_result(nothing)
 										}
-										_ : void = std.if(is32, b32, b64)
+										_ : void = std.if(is_ext, b80, not80)
 										_ : _ = compiler.block_result(nothing)
 									}
 									_ : void = std.if(is16, b16, not16)
@@ -1152,7 +1229,16 @@ c_types : namespace = {
 										has_td : machine.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_type_definition)
 										is_agg : machine.u1 = std.logical_and(has_blk, has_td)
 										agg_b : block = {
-											_ : void = emit_aggregate_type(out, types_sec, type_strs, type_offs, scratch, ty, nd)
+											is_cx : machine.u1 = is_complex_type(ty)
+											cx_b : block = {
+												_ : void = emit_complex_type(out, ty)
+												_ : _ = compiler.block_result(nothing)
+											}
+											norm_agg_b : block = {
+												_ : void = emit_aggregate_type(out, types_sec, type_strs, type_offs, scratch, ty, nd)
+												_ : _ = compiler.block_result(nothing)
+											}
+											_ : void = std.if(is_cx, cx_b, norm_agg_b)
 											_ : _ = compiler.block_result(nothing)
 										}
 										fb_b : block = {

@@ -151,6 +151,14 @@ std : namespace = {
 			_ : _ = std.return(out)
 		}
 
+		// Marks a two-field floating-point aggregate as a complex number type (`S-Field`, `T-Optional`).
+		export complex : modifier_t = {
+			entity : meta.entity = meta.entity_of(in)
+			out_entity : meta.entity = meta.types.complex(entity)
+			out : type = meta.from_entity(out_entity)
+			_ : _ = std.return(out)
+		}
+
 		export distinct_copy : type_builder_t = {
 			entity : meta.entity = meta.entity_of(in)
 			out_entity : meta.entity = meta.types.distinct_copy(entity)
@@ -264,6 +272,13 @@ std : namespace = {
 		export is_packed : shape_t = {
 			entity : meta.entity = meta.entity_of(T)
 			out : u1 = meta.types.is_packed(entity)
+			_ : _ = std.return(out)
+		}
+
+		// Whether `T` is marked as a C-ABI complex floating-point aggregate (`S-Field`, `T-Optional`).
+		export is_complex : shape_t = {
+			entity : meta.entity = meta.entity_of(T)
+			out : u1 = meta.types.is_complex(entity)
 			_ : _ = std.return(out)
 		}
 
@@ -592,6 +607,12 @@ std : namespace = {
 				_ : _ = std.return(result)
 			}
 
+			// Marks a two-field floating-point aggregate entity as a complex number type (`S-Field`, `T-Optional`).
+			export complex : modifier_t = {
+				result : entity = compiler.builder.apply_flag(target, flag_bits.complex_flag)
+				_ : _ = std.return(result)
+			}
+
 			export read_only : modifier_t = {
 				result : entity = compiler.builder.apply_flag(target, flag_bits.read_only)
 				_ : _ = std.return(result)
@@ -733,6 +754,12 @@ std : namespace = {
 				_ : _ = std.return(result)
 			}
 
+			// Whether type entity `target` carries the complex aggregate flag (`S-Field`, `T-Optional`).
+			export is_complex : shape_t = {
+				result : u1 = has_flag(target, flag_bits.complex_flag)
+				_ : _ = std.return(result)
+			}
+
 			// The entity of the type a pointer entity points at; ill-formed otherwise.
 			inner_type_t : type = (target: entity) -> entity
 			_ : type = compiler.always_comptime(inner_type_t)
@@ -853,6 +880,12 @@ std : namespace = {
 
 			export is_bfloat : shape_t = {
 				out : u1 = has_flag(e, flag_bits.bfloat_flag)
+				_ : _ = std.return(out)
+			}
+
+			// Whether type entity `e` is an 80-bit IEEE extended float (`f80`, `S-Numeric`, `N-Float`, `T-Optional`).
+			export is_extended_float : shape_t = {
+				out : u1 = has_flag(e, flag_bits.extended_float_flag)
 				_ : _ = std.return(out)
 			}
 
@@ -1631,16 +1664,22 @@ std : namespace = {
 		export u16 : alias = machine.u16
 		export u32 : alias = machine.u32
 		export u64 : alias = machine.u64
+		// Optional 128-bit unsigned integer (`T-Optional`, `S-Numeric`); check `integer_available(128, 0)` before using.
+		export u128 : alias = machine.u128
 		export i8 : alias = machine.i8
 		export i16 : alias = machine.i16
 		export i32 : alias = machine.i32
 		export i64 : alias = machine.i64
+		// Optional 128-bit signed integer (`T-Optional`, `S-Numeric`); check `integer_available(128, 1)` before using.
+		export i128 : alias = machine.i128
 		// Optional 16-bit half-precision float formats (`T-Optional`, `N-Float`, `S-Numeric`): IEEE binary16 (`f16`) and brain float16 (`bf16`).
 		export f16 : alias = machine.f16
 		export bf16 : alias = machine.bf16
 		// IEEE 754 binary32 and binary64 floats (`T-Optional`, `N-Float`).
 		export f32 : alias = machine.f32
 		export f64 : alias = machine.f64
+		// Optional 80-bit IEEE extended float (`x87` `long double`, 16-byte SysV storage) (`T-Optional`, `N-Float`); check `float_available(80)` before using.
+		export f80 : alias = machine.f80
 
 		shape_t : type = (T: type) -> std.u1
 		_ : type = std.types.always_comptime(shape_t)
@@ -1660,6 +1699,13 @@ std : namespace = {
 		export is_bfloat : shape_t = {
 			entity : std.meta.entity = std.meta.entity_of(T)
 			out : std.u1 = std.meta.numbers.is_bfloat(entity)
+			_ : _ = std.return(out)
+		}
+
+		// Whether `T` is an 80-bit IEEE extended float (`f80`, `S-Numeric`, `N-Float`, `T-Optional`).
+		export is_extended_float : shape_t = {
+			entity : std.meta.entity = std.meta.entity_of(T)
+			out : std.u1 = std.meta.numbers.is_extended_float(entity)
 			_ : _ = std.return(out)
 		}
 
@@ -1730,12 +1776,17 @@ std : namespace = {
 			w16 : compiler.pointer_sized = 16
 			w32 : compiler.pointer_sized = 32
 			w64 : compiler.pointer_sized = 64
+			w128 : compiler.pointer_sized = 128
 			is_16 : std.u1 = std.integer.is_equal(width, w16)
 			is_32 : std.u1 = std.integer.is_equal(width, w32)
 			is_64 : std.u1 = std.integer.is_equal(width, w64)
+			is_128 : std.u1 = std.integer.is_equal(width, w128)
+			is_ext : std.u1 = is_extended_float(T)
+			is_f80 : std.u1 = std.logical_and(is_128, is_ext)
 			known_16_32 : std.u1 = std.logical_or(is_16, is_32)
-			known : std.u1 = std.logical_or(known_16_32, is_64)
-			width_msg : std.c_string = "unsupported float width; expected f16, bf16, f32, or f64 (N-Float, T-Optional)"
+			known_64_80 : std.u1 = std.logical_or(is_64, is_f80)
+			known : std.u1 = std.logical_or(known_16_32, known_64_80)
+			width_msg : std.c_string = "unsupported float width; expected f16, bf16, f32, f64, or f80 (N-Float, T-Optional)"
 			_ : void = std.diagnostics.assert(known, width_msg)
 			case_16 : block = {
 				bf : std.u1 = is_bfloat(T)
@@ -1750,19 +1801,28 @@ std : namespace = {
 				r : T = std.if(bf, as_bf, as_f16)
 				_ : _ = std.block_result(r)
 			}
-			case_32_or_64 : block = {
+			case_wider : block = {
 				as_f32 : block = {
 					v : T = std.reinterpret_bits(bits_f32)
 					_ : _ = std.block_result(v)
 				}
-				as_f64 : block = {
-					v : T = std.reinterpret_bits(bits_f64)
-					_ : _ = std.block_result(v)
+				as_64_or_80 : block = {
+					as_f80 : block = {
+						host_f64 : compiler.f64 = std.reinterpret_bits(bits_f64)
+						v : T = std.numbers.float_convert(host_f64)
+						_ : _ = std.block_result(v)
+					}
+					as_f64 : block = {
+						v : T = std.reinterpret_bits(bits_f64)
+						_ : _ = std.block_result(v)
+					}
+					r2 : T = std.if(is_f80, as_f80, as_f64)
+					_ : _ = std.block_result(r2)
 				}
-				r : T = std.if(is_32, as_f32, as_f64)
+				r : T = std.if(is_32, as_f32, as_64_or_80)
 				_ : _ = std.block_result(r)
 			}
-			out : T = std.if(is_16, case_16, case_32_or_64)
+			out : T = std.if(is_16, case_16, case_wider)
 			_ : _ = std.return(out)
 		}
 

@@ -64,7 +64,8 @@ enum ReservedUnique : size_t {
 	float_ = 6, /// Every `compiler.float_base_type` (`S-Numeric`).
 	functionPointer = 7, /// Every `std.types.function_pointer` (`FP-Type`).
 	bfloat = 8, /// Every `compiler.bfloat_base_type` (`S-Numeric`, `N-Float`).
-	firstFresh = 9, /// The first discriminator a fresh type may take.
+	extendedFloat = 9, /// Every `compiler.extended_float_base_type` (`S-Numeric`, `N-Float`, `T-Optional`).
+	firstFresh = 10, /// The first discriminator a fresh type may take.
 }
 
 /// Makes this entity another name for a binding (`A-Res`).
@@ -90,16 +91,17 @@ struct Call {
 }
 
 /// A literal's payload (`V-Literal`): an integer or character code point, a float, or a byte string.
-/// The reference holds a non-negative integer literal to 64 bits and a negative one to 63 bits of magnitude.
+/// Integers up to 64 bits (or negative down to `-2^63`) live inline in `integerValue`; wider 128-bit integers intern their 16-byte little-endian payload in `bytesValue`.
 struct ConstantVal {
 	/// Which payload the literal has.
-	enum Kind : ubyte { integer, float_, bytes, negativeInteger }
+	enum Kind : ubyte { integer, float_, bytes, negativeInteger, wideInteger, wideNegativeInteger }
 
 	Kind kind = Kind.integer; /// Which of the fields below is meaningful.
+	doir.core.strings.StringId rawText = doir.core.strings.unnamed; /// Optional interned float literal spelling for exact 80-bit extended rounding (`V-Literal`).
 	union {
 		ulong integerValue = 0; /// An integer literal's bit pattern, a negative integer's two's-complement bit pattern, or a character literal's code point.
 		double floatValue; /// A float literal, rounded to its declared type later (`V-Literal`).
-		doir.core.strings.StringId bytesValue; /// A string literal's bytes after escapes, interned.
+		doir.core.strings.StringId bytesValue; /// A string literal's bytes after escapes, or a 16-byte little-endian 128-bit integer payload, interned.
 	}
 }
 
@@ -144,6 +146,7 @@ ConstantVal negativeIntegerConstant(ulong magnitude) {
 ///
 /// Params:
 ///   value = The floating-point value.
+///   rawText = Optional interned spelling for exact 80-bit extended rounding.
 ///
 /// Returns: A `ConstantVal` of kind `Kind.float_`.
 ///
@@ -151,10 +154,49 @@ ConstantVal negativeIntegerConstant(ulong magnitude) {
 /// ---
 /// assert(floatConstant(0.5).kind == ConstantVal.Kind.float_);
 /// ---
-ConstantVal floatConstant(double value) {
+ConstantVal floatConstant(double value, doir.core.strings.StringId rawText = doir.core.strings.unnamed) {
 	ConstantVal result;
 	result.kind = ConstantVal.Kind.float_;
+	result.rawText = rawText;
 	result.floatValue = value;
+	return result;
+}
+
+/// A wide (65..128-bit) non-negative integer literal whose 16-byte little-endian value is interned in `bytes`.
+///
+/// Params:
+///   bytes = Interned 16-byte little-endian integer payload.
+///
+/// Returns: A `ConstantVal` of kind `Kind.wideInteger`.
+///
+/// Examples:
+/// ---
+/// static import doir.core.strings;
+/// assert(wideIntegerConstant(doir.core.strings.StringId(5)).kind == ConstantVal.Kind.wideInteger);
+/// ---
+ConstantVal wideIntegerConstant(doir.core.strings.StringId bytes) {
+	ConstantVal result;
+	result.kind = ConstantVal.Kind.wideInteger;
+	result.bytesValue = bytes;
+	return result;
+}
+
+/// A wide negative integer literal (`-2^127 .. -2^63 - 1`) whose 16-byte little-endian two's-complement value is interned in `bytes`.
+///
+/// Params:
+///   bytes = Interned 16-byte little-endian two's-complement payload.
+///
+/// Returns: A `ConstantVal` of kind `Kind.wideNegativeInteger`.
+///
+/// Examples:
+/// ---
+/// static import doir.core.strings;
+/// assert(wideNegativeIntegerConstant(doir.core.strings.StringId(6)).kind == ConstantVal.Kind.wideNegativeInteger);
+/// ---
+ConstantVal wideNegativeIntegerConstant(doir.core.strings.StringId bytes) {
+	ConstantVal result;
+	result.kind = ConstantVal.Kind.wideNegativeInteger;
+	result.bytesValue = bytes;
 	return result;
 }
 
@@ -205,6 +247,8 @@ struct Flags {
 		Vector = 1UL << 19, /// Fixed-width SIMD vector type (`SIMD-Vector`).
 		ThreadLocal = 1UL << 20, /// External thread-local global symbol (`MEM-TLS`, `I-Extern`).
 		RuntimeVariadic = 1UL << 21, /// Runtime C-ABI variadic function type whose final parameter is `pack` (`F-Pack`).
+		ExtendedFloat = 1UL << 22, /// 80-bit IEEE extended floating-point base type (`f80`, x87 `long double`).
+		Complex = 1UL << 23, /// Complex floating-point pair aggregate (`_Complex float`/`double`/`long double`, SysV `COMPLEX_X87`).
 	}
 
 	ulong flags = None; /// The set, one bit per flag.

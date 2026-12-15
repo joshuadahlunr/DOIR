@@ -14,6 +14,7 @@ static import doir.core.std.memory;
 static import doir.core.std.vector;
 static import doir.core.strings;
 static import doir.core.types;
+static import doir.core.wide_numbers;
 static import ecrs.context;
 static import ecrs.registry;
 static import fp.dynarray;
@@ -306,6 +307,41 @@ package(doir.core) extern(C) doir.core.host.HookResult stackTopHook(void* host, 
 	return answer(result, doir.core.components.semantics.Comptime([retType], cast(ulong) cast(size_t) top, doir.core.components.semantics.ComptimeKind.pointer));
 }
 
+private bool isWideScalarType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId typeEntity, ref bool isFloatOut) {
+	if (typeEntity == ecrs.registry.invalidEntity) return false;
+	immutable resolved = doir.core.types.demandThrough(evaluation, typeEntity);
+	if (doir.core.types.shapeOf(*evaluation.store, resolved) != doir.core.types.Shape.base) return false;
+	immutable layout = doir.core.types.layoutOf(evaluation, resolved);
+	if (layout.isNull || layout.get.size != 128) return false;
+	immutable flags = doir.core.types.flagsAt(evaluation, resolved, doir.core.positions.end);
+	isFloatOut = (flags & doir.core.components.ast.Flags.Float) != 0;
+	return true;
+}
+
+private doir.core.host.HookResult loadWideFromAddress(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ref doir.core.std.memory.ComptimeMemory memory, const(ubyte)* address, ecrs.registry.EntityId destType, bool isFloat, doir.core.components.semantics.Comptime* result) @trusted {
+	if (evaluation.strings is null) return doir.core.host.HookResult.pending;
+	ubyte[16] raw = 0;
+	doir.core.std.memory.resetFault(memory);
+	if (!doir.core.std.memory.checkedLoad(memory, address, raw.ptr, 16)) return reportMemoryFault(evaluation, site);
+	ulong idBits;
+	idBits = 0;
+	if (!doir.core.wide_numbers.internWideBytes(*evaluation.strings, raw, idBits)) {
+		evaluation.refused = true;
+		return doir.core.host.HookResult.failed;
+	}
+	immutable kind = isFloat ? doir.core.components.semantics.ComptimeKind.wideFloat : doir.core.components.semantics.ComptimeKind.wideInteger;
+	return answer(result, doir.core.components.semantics.Comptime([destType], idBits, kind));
+}
+
+private doir.core.host.HookResult storeWideToAddress(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, ref doir.core.std.memory.ComptimeMemory memory, ubyte* address, const doir.core.components.semantics.Comptime value, doir.core.components.semantics.Comptime* result) @trusted {
+	if (evaluation.strings is null) return doir.core.host.HookResult.pending;
+	ubyte[16] raw;
+	if (!doir.core.wide_numbers.readWideBytes(*evaluation.strings, value.bits, raw)) return doir.core.host.HookResult.pending;
+	doir.core.std.memory.resetFault(memory);
+	if (!doir.core.std.memory.checkedStore(memory, address, raw.ptr, 16)) return reportMemoryFault(evaluation, site);
+	return answer(result, value);
+}
+
 /// Package-internal `HostServices` hook `stackLoadHook`.
 package(doir.core) extern(C) doir.core.host.HookResult stackLoadHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId call, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* arguments, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
 	auto evaluation = &evaluationOf(host);
@@ -326,6 +362,10 @@ package(doir.core) extern(C) doir.core.host.HookResult stackLoadHook(void* host,
 			return doir.core.host.HookResult.failed;
 		return answer(result, loadedVec);
 	}
+	bool wideIsFloat;
+	wideIsFloat = false;
+	if (isWideScalarType(*evaluation, destType, wideIsFloat))
+		return loadWideFromAddress(*evaluation, site, *memory, target, destType, wideIsFloat, result);
 	immutable bytes = scalarByteWidth(*evaluation, destType);
 	if (bytes == 0) return doir.core.host.HookResult.pending;
 	ulong loaded;
@@ -353,6 +393,8 @@ package(doir.core) extern(C) doir.core.host.HookResult stackStoreHook(void* host
 		if (!doir.core.std.memory.checkedStore(*memory, target, raw.ptr, byteLength)) return reportMemoryFault(*evaluation, site);
 		return answer(result, given[0]);
 	}
+	if (doir.core.components.semantics.isWideNumberKind(given[0].kind))
+		return storeWideToAddress(*evaluation, site, *memory, target, given[0], result);
 	immutable isPtrOrBytes = given[0].kind == doir.core.components.semantics.ComptimeKind.staticPointer
 		|| given[0].kind == doir.core.components.semantics.ComptimeKind.bytes;
 	immutable bytes = isPtrOrBytes ? pointerByteWidth(*evaluation) : scalarByteWidth(*evaluation, given[0].entity);
@@ -495,6 +537,10 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersLoadHook(void* ho
 			return doir.core.host.HookResult.failed;
 		return answer(result, loadedVec);
 	}
+	bool wideIsFloat;
+	wideIsFloat = false;
+	if (isWideScalarType(*evaluation, destType, wideIsFloat))
+		return loadWideFromAddress(*evaluation, site, *memory, address, destType, wideIsFloat, result);
 	immutable bytes = scalarByteWidth(*evaluation, destType);
 	if (bytes == 0) return doir.core.host.HookResult.pending;
 	ulong loaded;
@@ -582,6 +628,15 @@ private bool serializeFieldValue(
 		immutable byteLen = cast(size_t) vecDesc.totalBytes;
 		if (byteOff > payload.length || payload.length - byteOff < byteLen) return false;
 		return doir.core.std.vector.readVectorBytes(evaluation, fieldValue, payload[byteOff .. byteOff + byteLen]);
+	}
+	if (doir.core.components.semantics.isWideNumberKind(fieldValue.kind)) {
+		if (bitOffset % 8 != 0 || evaluation.strings is null) return false;
+		immutable byteOff = cast(size_t) (bitOffset / 8);
+		if (byteOff > payload.length || payload.length - byteOff < 16) return false;
+		ubyte[16] raw;
+		if (!doir.core.wide_numbers.readWideBytes(*evaluation.strings, fieldValue.bits, raw)) return false;
+		foreach (i; 0 .. 16) payload[byteOff + i] = raw[i];
+		return true;
 	}
 	if (fieldValue.kind == Kind.staticPointer || fieldValue.kind == Kind.pointer) {
 		immutable ptrBytes = bitWidth / 8;
@@ -702,6 +757,8 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersStoreHook(void* h
 		if (!doir.core.std.memory.checkedStore(*memory, address, raw.ptr, byteLength)) return reportMemoryFault(*evaluation, site);
 		return answer(result, given[1]);
 	}
+	if (doir.core.components.semantics.isWideNumberKind(given[1].kind))
+		return storeWideToAddress(*evaluation, site, *memory, address, given[1], result);
 	if (given[1].kind == doir.core.components.semantics.ComptimeKind.entity && given[1].entity != ecrs.registry.invalidEntity
 		&& ecrs.context.hasComponent!(doir.core.components.semantics.ComptimeAggregate)(*evaluation.store, given[1].entity))
 		return storeComptimeAggregate(*evaluation, site, address, given[1].entity, given[1], result);
@@ -748,7 +805,7 @@ private bool fieldBitLayout(ref doir.core.evaluation.Evaluation evaluation, ecrs
 	if (declared is null) return false;
 	fieldType = doir.core.types.demandThrough(evaluation, declared.type);
 	immutable layout = doir.core.types.layoutOf(evaluation, fieldType);
-	if (layout.isNull || layout.get.size == 0 || layout.get.size > 64) return false;
+	if (layout.isNull || layout.get.size == 0 || (layout.get.size > 64 && layout.get.size != 128)) return false;
 	bitOffset = offset.get;
 	bitWidth = layout.get.size;
 	return true;
@@ -770,6 +827,10 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersLoadFieldHook(voi
 	if (!fieldBitLayout(*evaluation, site, given[0], given[1].entity, bitOffset, bitWidth, fieldType)) return doir.core.host.HookResult.pending;
 	immutable byteStart = cast(size_t) (bitOffset / 8);
 	immutable bitShift = cast(size_t) (bitOffset % 8);
+	bool wideIsFloat;
+	wideIsFloat = false;
+	if (bitShift == 0 && bitWidth == 128 && isWideScalarType(*evaluation, fieldType, wideIsFloat))
+		return loadWideFromAddress(*evaluation, site, memoryOf(*evaluation), base + byteStart, fieldType, wideIsFloat, result);
 	immutable spanBytes = cast(size_t) ((bitShift + bitWidth + 7) / 8);
 	if (spanBytes == 0 || spanBytes > 8) return doir.core.host.HookResult.pending;
 	auto memory = &memoryOf(*evaluation);
@@ -804,6 +865,8 @@ package(doir.core) extern(C) doir.core.host.HookResult pointersStoreFieldHook(vo
 	if (!fieldBitLayout(*evaluation, site, given[0], given[1].entity, bitOffset, bitWidth, fieldType)) return doir.core.host.HookResult.pending;
 	immutable byteStart = cast(size_t) (bitOffset / 8);
 	immutable bitShift = cast(size_t) (bitOffset % 8);
+	if (bitShift == 0 && bitWidth == 128 && doir.core.components.semantics.isWideNumberKind(given[2].kind))
+		return storeWideToAddress(*evaluation, site, memoryOf(*evaluation), base + byteStart, given[2], result);
 	immutable spanBytes = cast(size_t) ((bitShift + bitWidth + 7) / 8);
 	if (spanBytes == 0 || spanBytes > 8) return doir.core.host.HookResult.pending;
 	auto memory = &memoryOf(*evaluation);

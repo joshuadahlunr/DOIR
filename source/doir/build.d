@@ -525,6 +525,26 @@ Outcome evaluate(ref Build build) {
 	return evaluation.pendingAt == ecrs.registry.invalidEntity ? Outcome.built : Outcome.pending;
 }
 
+private bool prepareJitMultiTarget(ref Build build) {
+	immutable targetCount = fp.dynarray.size(build.tower.targets);
+	if (targetCount <= 1) return true;
+	foreach (ref oldEmission; fp.dynarray.slice(build.targetEmissions))
+		doir.core.emission.free(oldEmission);
+	fp.dynarray.clear(build.targetEmissions);
+	foreach (_; 0 .. targetCount)
+		if (!fp.dynarray.pushBack(build.targetEmissions, doir.core.emission.Emission.init)) return false;
+	size_t activeTarget = 0;
+	const levels = fp.dynarray.slice(build.tower.levels);
+	if (build.tower.jitBackend < levels.length) {
+		immutable jitIdx = doir.tower.targetIndexOf(build.tower, levels[build.tower.jitBackend].root);
+		if (jitIdx < targetCount) activeTarget = jitIdx;
+	} else if (build.tower.host < levels.length) {
+		immutable hostIdx = doir.tower.targetIndexOf(build.tower, levels[build.tower.host].root);
+		if (hostIdx < targetCount) activeTarget = hostIdx;
+	}
+	return configureTargetVisibility(build, activeTarget);
+}
+
 /// Evaluates `build` for in-process **Full JIT** execution (`roadmap.md` Phase 13): evaluates and freezes lower levels, evaluates the subject, executes `L-Sema` checks, and runs custom tower passes down to `std.level` without retiring AST declarations or emitting target artifacts.
 ///
 /// Params:
@@ -555,6 +575,7 @@ Outcome evaluateForJit(ref Build build) {
 	if (build.unreadable || build.tower.failed || hasSyntaxErrors(build)) return Outcome.failed;
 	immutable subject = doir.core.evaluation.levelOf(*evaluation, build.subject);
 	assert(subject != fp.pointer.notFound, "the file the build is for is a level");
+	if (!prepareJitMultiTarget(build)) return Outcome.refused;
 	evaluateAndFreezeLowerLevels(build, subject, true);
 	evaluation.pendingAt = ecrs.registry.invalidEntity;
 	evaluation.targetSensitivity = doir.core.evaluation.TargetSensitivity.none;

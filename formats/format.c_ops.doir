@@ -270,6 +270,8 @@ c_ops : namespace = {
 		three : compiler.pointer_sized = 3
 		%16 : compiler.pointer_sized = 16
 		%32 : compiler.pointer_sized = 32
+		%64 : compiler.pointer_sized = 64
+		eight : compiler.pointer_sized = 8
 		word_ptr : type = compiler.pointer(compiler.pointer_sized)
 
 		cv : compiler.attributes.core.comptime_value = compiler.attributes.get(ent, compiler.attributes.core.id_comptime_value)
@@ -300,17 +302,50 @@ c_ops : namespace = {
 				_ : _ = compiler.block_result(nothing)
 			}
 			num_b : block = {
-				is_u1 : machine.u1 = c_types.is_u1_type(val_ty)
-				_f19 : compiler.pointer_sized = std.bitwise_and(bits, one)
-				masked : compiler.pointer_sized = c_types.pick_word(is_u1, _f19, bits)
-				p0 : compiler.byte_pointer = "(("
-				p1 : compiler.byte_pointer = ")"
-				p2 : compiler.byte_pointer = "ULL)"
-				_ : compiler.byte = compiler.emit_bytes(out, p0)
-				_ : void = c_types.emit_c_type(out, types_sec, type_strs, type_offs, scratch, val_ty, zero)
-				_ : compiler.byte = compiler.emit_bytes(out, p1)
-				_ : void = c_types.emit_u64_dec(out, masked)
-				_ : compiler.byte = compiler.emit_bytes(out, p2)
+				sbits : compiler.pointer_sized = c_types.get_size_bits(val_ty)
+				is_wide : machine.u1 = std.integer.is_greater(sbits, %64)
+				w128_b : block = {
+					raw_s : compiler.byte_pointer = compiler.field_of(cv, byf)
+					bs : compiler.pointer_sized = compiler.sections.size(scratch)
+					_ : compiler.byte = compiler.emit_bytes(scratch, raw_s)
+					lo64 : compiler.pointer_sized = c_types.read_u64_le(scratch, bs)
+					bs8 : compiler.pointer_sized = std.integer.add(bs, eight)
+					hi64 : compiler.pointer_sized = c_types.read_u64_le(scratch, bs8)
+					is_s : machine.u1 = c_types.is_signed_type(val_ty)
+					ps : compiler.byte_pointer = "doir_make_i128("
+					pu : compiler.byte_pointer = "doir_make_u128("
+					pm : compiler.byte_pointer = "ULL, "
+					pe : compiler.byte_pointer = "ULL)"
+					sb : block = {
+						_ : compiler.byte = compiler.emit_bytes(out, ps)
+						_ : _ = compiler.block_result(nothing)
+					}
+					ub : block = {
+						_ : compiler.byte = compiler.emit_bytes(out, pu)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.if(is_s, sb, ub)
+					_ : void = c_types.emit_u64_dec(out, lo64)
+					_ : compiler.byte = compiler.emit_bytes(out, pm)
+					_ : void = c_types.emit_u64_dec(out, hi64)
+					_ : compiler.byte = compiler.emit_bytes(out, pe)
+					_ : _ = compiler.block_result(nothing)
+				}
+				narrow_b : block = {
+					is_u1 : machine.u1 = c_types.is_u1_type(val_ty)
+					_f19 : compiler.pointer_sized = std.bitwise_and(bits, one)
+					masked : compiler.pointer_sized = c_types.pick_word(is_u1, _f19, bits)
+					p0 : compiler.byte_pointer = "(("
+					p1 : compiler.byte_pointer = ")"
+					p2 : compiler.byte_pointer = "ULL)"
+					_ : compiler.byte = compiler.emit_bytes(out, p0)
+					_ : void = c_types.emit_c_type(out, types_sec, type_strs, type_offs, scratch, val_ty, zero)
+					_ : compiler.byte = compiler.emit_bytes(out, p1)
+					_ : void = c_types.emit_u64_dec(out, masked)
+					_ : compiler.byte = compiler.emit_bytes(out, p2)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(is_wide, w128_b, narrow_b)
 				_ : _ = compiler.block_result(nothing)
 			}
 			_ : void = std.if(is_ptr_or_fp, ptr_b, num_b)
@@ -340,24 +375,46 @@ c_ops : namespace = {
 					_ : _ = compiler.block_result(nothing)
 				}
 				not16 : block = {
-					is32 : machine.u1 = std.integer.is_equal(sbits, %32)
-					b32 : block = {
-						p0 : compiler.byte_pointer = "doir_bits_to_f32((uint32_t)"
-						p1 : compiler.byte_pointer = "ULL)"
+					is_ext : machine.u1 = c_types.is_extended_float_type(val_ty)
+					b80 : block = {
+						raw_s : compiler.byte_pointer = compiler.field_of(cv, byf)
+						bs : compiler.pointer_sized = compiler.sections.size(scratch)
+						_ : compiler.byte = compiler.emit_bytes(scratch, raw_s)
+						lo64 : compiler.pointer_sized = c_types.read_u64_le(scratch, bs)
+						bs8 : compiler.pointer_sized = std.integer.add(bs, eight)
+						hi64 : compiler.pointer_sized = c_types.read_u64_le(scratch, bs8)
+						p0 : compiler.byte_pointer = "doir_bits_to_f80("
+						p1 : compiler.byte_pointer = "ULL, "
+						p2 : compiler.byte_pointer = "ULL)"
 						_ : compiler.byte = compiler.emit_bytes(out, p0)
-						_ : void = c_types.emit_u64_dec(out, bits)
+						_ : void = c_types.emit_u64_dec(out, lo64)
 						_ : compiler.byte = compiler.emit_bytes(out, p1)
+						_ : void = c_types.emit_u64_dec(out, hi64)
+						_ : compiler.byte = compiler.emit_bytes(out, p2)
 						_ : _ = compiler.block_result(nothing)
 					}
-					b64 : block = {
-						p0 : compiler.byte_pointer = "doir_bits_to_f64((uint64_t)"
-						p1 : compiler.byte_pointer = "ULL)"
-						_ : compiler.byte = compiler.emit_bytes(out, p0)
-						_ : void = c_types.emit_u64_dec(out, bits)
-						_ : compiler.byte = compiler.emit_bytes(out, p1)
+					not80 : block = {
+						is32 : machine.u1 = std.integer.is_equal(sbits, %32)
+						b32 : block = {
+							p0 : compiler.byte_pointer = "doir_bits_to_f32((uint32_t)"
+							p1 : compiler.byte_pointer = "ULL)"
+							_ : compiler.byte = compiler.emit_bytes(out, p0)
+							_ : void = c_types.emit_u64_dec(out, bits)
+							_ : compiler.byte = compiler.emit_bytes(out, p1)
+							_ : _ = compiler.block_result(nothing)
+						}
+						b64 : block = {
+							p0 : compiler.byte_pointer = "doir_bits_to_f64((uint64_t)"
+							p1 : compiler.byte_pointer = "ULL)"
+							_ : compiler.byte = compiler.emit_bytes(out, p0)
+							_ : void = c_types.emit_u64_dec(out, bits)
+							_ : compiler.byte = compiler.emit_bytes(out, p1)
+							_ : _ = compiler.block_result(nothing)
+						}
+						_ : void = std.if(is32, b32, b64)
 						_ : _ = compiler.block_result(nothing)
 					}
-					_ : void = std.if(is32, b32, b64)
+					_ : void = std.if(is_ext, b80, not80)
 					_ : _ = compiler.block_result(nothing)
 				}
 				_ : void = std.if(is16, b16, not16)
@@ -1623,6 +1680,7 @@ c_ops : namespace = {
 		a0_bits : compiler.pointer_sized = c_types.get_size_bits(a0_ty)
 		is16 : machine.u1 = std.integer.is_equal(a0_bits, %16)
 		is_bf : machine.u1 = c_types.is_bfloat_type(a0_ty)
+		is_ext : machine.u1 = c_types.is_extended_float_type(a0_ty)
 		_f34 : machine.u1 = std.integer.is_equal(a0_bits, %32)
 		is32 : machine.u1 = std.logical_or(is16, _f34)
 
@@ -1658,8 +1716,17 @@ c_ops : namespace = {
 				_ : _ = compiler.block_result(nothing)
 			}
 			t64_b : block = {
-				s : compiler.byte_pointer = "double _a = "
-				_ : compiler.byte = compiler.emit_bytes(out, s)
+				t80_b : block = {
+					s : compiler.byte_pointer = "long double _a = "
+					_ : compiler.byte = compiler.emit_bytes(out, s)
+					_ : _ = compiler.block_result(nothing)
+				}
+				td_b : block = {
+					s : compiler.byte_pointer = "double _a = "
+					_ : compiler.byte = compiler.emit_bytes(out, s)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(is_ext, t80_b, td_b)
 				_ : _ = compiler.block_result(nothing)
 			}
 			_ : void = std.if(is32, t32_b, t64_b)
@@ -1675,8 +1742,17 @@ c_ops : namespace = {
 					_ : _ = compiler.block_result(nothing)
 				}
 				b64 : block = {
-					s : compiler.byte_pointer = "double _b = "
-					_ : compiler.byte = compiler.emit_bytes(out, s)
+					b80 : block = {
+						s : compiler.byte_pointer = "long double _b = "
+						_ : compiler.byte = compiler.emit_bytes(out, s)
+						_ : _ = compiler.block_result(nothing)
+					}
+					bd : block = {
+						s : compiler.byte_pointer = "double _b = "
+						_ : compiler.byte = compiler.emit_bytes(out, s)
+						_ : _ = compiler.block_result(nothing)
+					}
+					_ : void = std.if(is_ext, b80, bd)
 					_ : _ = compiler.block_result(nothing)
 				}
 				_ : void = std.if(is32, b32, b64)
@@ -1692,8 +1768,17 @@ c_ops : namespace = {
 				_ : _ = compiler.block_result(nothing)
 			}
 			r64 : block = {
-				s : compiler.byte_pointer = "double _r = "
-				_ : compiler.byte = compiler.emit_bytes(out, s)
+				r80 : block = {
+					s : compiler.byte_pointer = "long double _r = "
+					_ : compiler.byte = compiler.emit_bytes(out, s)
+					_ : _ = compiler.block_result(nothing)
+				}
+				rd : block = {
+					s : compiler.byte_pointer = "double _r = "
+					_ : compiler.byte = compiler.emit_bytes(out, s)
+					_ : _ = compiler.block_result(nothing)
+				}
+				_ : void = std.if(is_ext, r80, rd)
 				_ : _ = compiler.block_result(nothing)
 			}
 			_ : void = std.if(is32, r32, r64)
@@ -1728,8 +1813,17 @@ c_ops : namespace = {
 									_ : _ = compiler.block_result(nothing)
 								}
 								rm64 : block = {
-									s : compiler.byte_pointer = "fmod(_a, _b)"
-									_ : compiler.byte = compiler.emit_bytes(out, s)
+									rm80 : block = {
+										s : compiler.byte_pointer = "fmodl(_a, _b)"
+										_ : compiler.byte = compiler.emit_bytes(out, s)
+										_ : _ = compiler.block_result(nothing)
+									}
+									rmd : block = {
+										s : compiler.byte_pointer = "fmod(_a, _b)"
+										_ : compiler.byte = compiler.emit_bytes(out, s)
+										_ : _ = compiler.block_result(nothing)
+									}
+									_ : void = std.if(is_ext, rm80, rmd)
 									_ : _ = compiler.block_result(nothing)
 								}
 								_ : void = std.if(is32, rm32, rm64)

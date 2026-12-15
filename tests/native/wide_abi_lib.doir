@@ -1,0 +1,255 @@
+// Bidirectional System V AMD64 & ISO C11 ABI interop library for `u128`, `i128`, `f80` (`long double`), `SingleLD`, `UnionLD`, `PairLD`, and `_Complex long double`/`double` (`T-Optional`, `F-Pack`).
+
+i32 : alias = std.numbers.i32
+u64 : alias = std.numbers.u64
+i64 : alias = std.numbers.i64
+u128 : alias = std.numbers.u128
+i128 : alias = std.numbers.i128
+f64 : alias = std.numbers.f64
+f80 : alias = std.numbers.f80
+va_ptr : type = std.types.pointer(std.variadic.list)
+
+SingleLD : type = {
+	x : f80
+}
+SingleLD_ptr : type = std.types.pointer(SingleLD)
+f_sld_x : std.meta.entity = std.meta.entity_of(SingleLD.x)
+
+UnionLD : type = {
+	a : f80
+	b : u128
+}
+_ : type = std.types.union(UnionLD)
+UnionLD_ptr : type = std.types.pointer(UnionLD)
+f_uld_b : std.meta.entity = std.meta.entity_of(UnionLD.b)
+
+PairLD : type = {
+	re : f80
+	im : f80
+}
+PairLD_ptr : type = std.types.pointer(PairLD)
+f_pld_re : std.meta.entity = std.meta.entity_of(PairLD.re)
+f_pld_im : std.meta.entity = std.meta.entity_of(PairLD.im)
+
+ComplexLD : type = {
+	re : f80
+	im : f80
+}
+_ : type = std.types.complex(ComplexLD)
+ComplexLD_ptr : type = std.types.pointer(ComplexLD)
+f_cld_re : std.meta.entity = std.meta.entity_of(ComplexLD.re)
+f_cld_im : std.meta.entity = std.meta.entity_of(ComplexLD.im)
+
+ComplexF64 : type = {
+	re : f64
+	im : f64
+}
+_ : type = std.types.complex(ComplexF64)
+ComplexF64_ptr : type = std.types.pointer(ComplexF64)
+f_cf64_re : std.meta.entity = std.meta.entity_of(ComplexF64.re)
+f_cf64_im : std.meta.entity = std.meta.entity_of(ComplexF64.im)
+
+// Imported C host callbacks verifying DOIR caller-side marshaling and return capture.
+c_mul_u128_t : type = (a: u128, b: u128) -> u128
+_ : type = std.types.never_comptime(c_mul_u128_t)
+c_mul_u128 : c_mul_u128_t
+
+c_div_f80_t : type = (a: f80, b: f80) -> f80
+_ : type = std.types.never_comptime(c_div_f80_t)
+c_div_f80 : c_div_f80_t
+
+c_conj_cld_t : type = (z: ComplexLD) -> ComplexLD
+_ : type = std.types.never_comptime(c_conj_cld_t)
+c_conj_cld : c_conj_cld_t
+
+c_make_pair_ld_t : type = (a: f80, b: f80) -> PairLD
+_ : type = std.types.never_comptime(c_make_pair_ld_t)
+c_make_pair_ld : c_make_pair_ld_t
+
+// 1. `u128` register passing (`rdi:rsi`, `rdx:rcx`) and return (`rax:rdx`).
+add_u128_t : type = (a: u128, b: u128) -> u128
+_ : type = std.types.never_comptime(add_u128_t)
+export doir_add_u128 : add_u128_t = {
+	s : u128 = std.integer.add(a, b)
+	_ : _ = std.return(s)
+}
+
+// 2. `i128` register + 16B-aligned stack overflow (`a..c` in GPR pairs, `d` on 16B-aligned stack).
+sum_i128_4_t : type = (a: i128, b: i128, c: i128, d: i128) -> i128
+_ : type = std.types.never_comptime(sum_i128_4_t)
+export doir_sum_i128_4 : sum_i128_4_t = {
+	s1 : i128 = std.integer.add(a, b)
+	s2 : i128 = std.integer.add(s1, c)
+	s3 : i128 = std.integer.add(s2, d)
+	_ : _ = std.return(s3)
+}
+
+// 3. `f80` (`long double`) stack args and x87 `st(0)` return.
+fma_f80_t : type = (a: f80, b: f80, c: f80) -> f80
+_ : type = std.types.never_comptime(fma_f80_t)
+export doir_fma_f80 : fma_f80_t = {
+	p : f80 = std.float.multiply(a, b)
+	s : f80 = std.float.add(p, c)
+	_ : _ = std.return(s)
+}
+
+// 4. Odd preceding stack arg (`p6` at `[rbp+16]`) forcing 16B alignment padding before `x: f80` (`[rbp+32]`).
+mixed_f80_t : type = (p0: i64, p1: i64, p2: i64, p3: i64, p4: i64, p5: i64, p6: i64, x: f80) -> f80
+_ : type = std.types.never_comptime(mixed_f80_t)
+export doir_mixed_align_f80 : mixed_f80_t = {
+	s01 : i64 = std.integer.add(p0, p1)
+	s23 : i64 = std.integer.add(p2, p3)
+	s45 : i64 = std.integer.add(p4, p5)
+	s03 : i64 = std.integer.add(s01, s23)
+	s46 : i64 = std.integer.add(s45, p6)
+	sum : i64 = std.integer.add(s03, s46)
+	sum_f : f80 = std.numbers.float_convert(sum)
+	out : f80 = std.float.add(x, sum_f)
+	_ : _ = std.return(out)
+}
+
+// 5. `struct { f80 }` passed on stack, returned in x87 `st(0)`.
+single_ld_t : type = (s: SingleLD) -> SingleLD
+_ : type = std.types.never_comptime(single_ld_t)
+export doir_single_ld : single_ld_t = {
+	slot : SingleLD_ptr = std.stack.allocate(SingleLD)
+	_ : SingleLD = std.pointers.store(slot, s)
+	x : f80 = std.pointers.load_field(slot, f_sld_x)
+	two_c : f80 = 2.0
+	two : f80 = std.comptime_to_runtime(two_c)
+	nx : f80 = std.float.multiply(x, two)
+	_ : f80 = std.pointers.store_field(slot, f_sld_x, nx)
+	out : SingleLD = std.pointers.load(slot)
+	_ : _ = std.return(out)
+}
+
+// 6. `union { f80; u128 }` classified `[INTEGER, INTEGER]` (`rdi:rsi` -> `rax:rdx`).
+union_ld_t : type = (u: UnionLD) -> UnionLD
+_ : type = std.types.never_comptime(union_ld_t)
+export doir_union_ld : union_ld_t = {
+	slot : UnionLD_ptr = std.stack.allocate(UnionLD)
+	_ : UnionLD = std.pointers.store(slot, u)
+	v : u128 = std.pointers.load_field(slot, f_uld_b)
+	one_c : u128 = 1
+	one_rt : u128 = std.comptime_to_runtime(one_c)
+	nv : u128 = std.integer.add(v, one_rt)
+	_ : u128 = std.pointers.store_field(slot, f_uld_b, nv)
+	out : UnionLD = std.pointers.load(slot)
+	_ : _ = std.return(out)
+}
+
+// 7. Plain `struct { f80; f80 }` (32 bytes) passed on stack and returned via hidden `sret`.
+pair_ld_t : type = (p: PairLD) -> PairLD
+_ : type = std.types.never_comptime(pair_ld_t)
+export doir_pair_ld : pair_ld_t = {
+	slot : PairLD_ptr = std.stack.allocate(PairLD)
+	_ : PairLD = std.pointers.store(slot, p)
+	re : f80 = std.pointers.load_field(slot, f_pld_re)
+	im : f80 = std.pointers.load_field(slot, f_pld_im)
+	_ : f80 = std.pointers.store_field(slot, f_pld_re, im)
+	_ : f80 = std.pointers.store_field(slot, f_pld_im, re)
+	out : PairLD = std.pointers.load(slot)
+	_ : _ = std.return(out)
+}
+
+// 8. `long double _Complex` (`std.types.complex`) passed on stack, returned in x87 `st(0)` + `st(1)` (NOT `sret`).
+cld_add_t : type = (a: ComplexLD, b: ComplexLD) -> ComplexLD
+_ : type = std.types.never_comptime(cld_add_t)
+export doir_complex_ld_add : cld_add_t = {
+	sa : ComplexLD_ptr = std.stack.allocate(ComplexLD)
+	sb : ComplexLD_ptr = std.stack.allocate(ComplexLD)
+	so : ComplexLD_ptr = std.stack.allocate(ComplexLD)
+	_ : ComplexLD = std.pointers.store(sa, a)
+	_ : ComplexLD = std.pointers.store(sb, b)
+	are : f80 = std.pointers.load_field(sa, f_cld_re)
+	aim : f80 = std.pointers.load_field(sa, f_cld_im)
+	bre : f80 = std.pointers.load_field(sb, f_cld_re)
+	bim : f80 = std.pointers.load_field(sb, f_cld_im)
+	rre : f80 = std.float.add(are, bre)
+	rim : f80 = std.float.add(aim, bim)
+	_ : f80 = std.pointers.store_field(so, f_cld_re, rre)
+	_ : f80 = std.pointers.store_field(so, f_cld_im, rim)
+	out : ComplexLD = std.pointers.load(so)
+	_ : _ = std.return(out)
+}
+
+// 9. `double _Complex` passed/returned in `xmm0`/`xmm1`.
+cf64_mul_t : type = (a: ComplexF64, b: ComplexF64) -> ComplexF64
+_ : type = std.types.never_comptime(cf64_mul_t)
+export doir_complex_f64_mul : cf64_mul_t = {
+	sa : ComplexF64_ptr = std.stack.allocate(ComplexF64)
+	sb : ComplexF64_ptr = std.stack.allocate(ComplexF64)
+	so : ComplexF64_ptr = std.stack.allocate(ComplexF64)
+	_ : ComplexF64 = std.pointers.store(sa, a)
+	_ : ComplexF64 = std.pointers.store(sb, b)
+	ar : f64 = std.pointers.load_field(sa, f_cf64_re)
+	ai : f64 = std.pointers.load_field(sa, f_cf64_im)
+	br : f64 = std.pointers.load_field(sb, f_cf64_re)
+	bi : f64 = std.pointers.load_field(sb, f_cf64_im)
+	ar_br : f64 = std.float.multiply(ar, br)
+	ai_bi : f64 = std.float.multiply(ai, bi)
+	ar_bi : f64 = std.float.multiply(ar, bi)
+	ai_br : f64 = std.float.multiply(ai, br)
+	rr : f64 = std.float.subtract(ar_br, ai_bi)
+	ri : f64 = std.float.add(ar_bi, ai_br)
+	_ : f64 = std.pointers.store_field(so, f_cf64_re, rr)
+	_ : f64 = std.pointers.store_field(so, f_cf64_im, ri)
+	out : ComplexF64 = std.pointers.load(so)
+	_ : _ = std.return(out)
+}
+
+// 10. DOIR calling C callbacks returning `u128`, `f80`, `long double _Complex`, and `PairLD` (`sret`).
+roundtrip_c_t : type = (u_a: u128, u_b: u128, z: ComplexLD) -> i64
+_ : type = std.types.never_comptime(roundtrip_c_t)
+export doir_roundtrip_c : roundtrip_c_t = {
+	prod : u128 = c_mul_u128(u_a, u_b)
+	conj : ComplexLD = c_conj_cld(z)
+	sc : ComplexLD_ptr = std.stack.allocate(ComplexLD)
+	_ : ComplexLD = std.pointers.store(sc, conj)
+	cre : f80 = std.pointers.load_field(sc, f_cld_re)
+	cim : f80 = std.pointers.load_field(sc, f_cld_im)
+	two_c : f80 = 2.0
+	two_rt : f80 = std.comptime_to_runtime(two_c)
+	half_re : f80 = c_div_f80(cre, two_rt)
+	pair : PairLD = c_make_pair_ld(half_re, cim)
+	sp : PairLD_ptr = std.stack.allocate(PairLD)
+	_ : PairLD = std.pointers.store(sp, pair)
+	p0 : f80 = std.pointers.load_field(sp, f_pld_re)
+	p1 : f80 = std.pointers.load_field(sp, f_pld_im)
+	p_sum : f80 = std.float.add(p0, p1)
+	p_int : i64 = std.numbers.float_convert(p_sum)
+	prod_lo : u64 = std.numbers.truncate(prod)
+	prod_s : i64 = std.reinterpret_bits(prod_lo)
+	out : i64 = std.integer.add(prod_s, p_int)
+	_ : _ = std.return(out)
+}
+
+// 11. Variadic DOIR function called from C with `u128` in regs + `i64` + `u128` overflowing to 16B stack + `long double` on 16B stack.
+var_wide_c_t : type = (tag: i32, rest: pack) -> i64
+_ : type = std.functions.runtime_variadic(var_wide_c_t)
+export doir_var_wide_c : var_wide_c_t = {
+	ap : va_ptr = std.stack.allocate(std.variadic.list)
+	_ : void = std.variadic.start(ap)
+	u0 : u128 = std.variadic.arg(ap, u128)
+	u1_v : u128 = std.variadic.arg(ap, u128)
+	g_fill : i64 = std.variadic.arg(ap, i64)
+	u_ovf : u128 = std.variadic.arg(ap, u128)
+	ld_ovf : f80 = std.variadic.arg(ap, f80)
+	_ : void = std.variadic.end(ap)
+	s_u01 : u128 = std.integer.add(u0, u1_v)
+	s_u : u128 = std.integer.add(s_u01, u_ovf)
+	sh64_c : u128 = 64
+	sh64_rt : u128 = std.comptime_to_runtime(sh64_c)
+	s_hi_u : u128 = std.shift_right(s_u, sh64_rt)
+	lo_64 : u64 = std.numbers.truncate(s_u)
+	hi_64 : u64 = std.numbers.truncate(s_hi_u)
+	lo_s : i64 = std.reinterpret_bits(lo_64)
+	hi_s : i64 = std.reinterpret_bits(hi_64)
+	ld_i : i64 = std.numbers.float_convert(ld_ovf)
+	t64 : i64 = std.numbers.widen(tag)
+	a1 : i64 = std.integer.add(t64, g_fill)
+	a2 : i64 = std.integer.add(a1, lo_s)
+	a3 : i64 = std.integer.add(a2, hi_s)
+	a4 : i64 = std.integer.add(a3, ld_i)
+	_ : _ = std.return(a4)
+}

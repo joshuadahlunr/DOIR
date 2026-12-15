@@ -28,6 +28,7 @@ static import doir.core.strings;
 public import doir.core.syntax.errors;
 static import doir.core.syntax.lexer;
 public import doir.core.syntax.literals;
+static import doir.core.wide_numbers;
 static import ecrs.context;
 static import ecrs.registry;
 static import fp.algorithms;
@@ -286,6 +287,33 @@ private struct ParsedConstant {
 }
 
 // `Constant <- '-'? FloatConstant / '-'? IntegerConstant / RawString / '"' StringChar* '"' / '\'' StringChar '\''`
+private bool parseIntegerConstant(ref Parser parser, doir.core.syntax.lexer.Token token, const(char)[] spelled, ref doir.core.components.ast.ConstantVal outValue) {
+	immutable negative = spelled.length > 0 && spelled[0] == '-';
+	immutable parsed = integerValue(spelled);
+	if (!parsed.overflow) {
+		immutable isNegative = negative && parsed.value != 0;
+		outValue = isNegative ? doir.core.components.ast.negativeIntegerConstant(parsed.value) : doir.core.components.ast.integerConstant(parsed.value);
+		return true;
+	}
+	doir.core.wide_numbers.U128 wideMag;
+	bool wideNeg;
+	bool wideOverflow;
+	wideNeg = false;
+	wideOverflow = false;
+	doir.core.wide_numbers.parseInteger128(spelled, wideMag, wideNeg, wideOverflow);
+	if (wideOverflow) {
+		error(parser, SyntaxError.Kind.literal, token.start, cast(uint) parser.pos, "V-Literal: an integer literal must fit in 128 bits", negative ? "write a value at or above -2^127" : "write a value below 2^128");
+		return true;
+	}
+	if (parser.description !is null) {
+		immutable encoded = doir.core.wide_numbers.u128ToBytes(wideNeg ? doir.core.wide_numbers.negU128(wideMag) : wideMag);
+		immutable wideId = intern(parser, cast(const(char)[]) encoded[]);
+		if (wideId == doir.core.strings.refused) return false;
+		outValue = wideNeg ? doir.core.components.ast.wideNegativeIntegerConstant(wideId) : doir.core.components.ast.wideIntegerConstant(wideId);
+	}
+	return true;
+}
+
 private std.typecons.Nullable!ParsedConstant constant(ref Parser parser) {
 	immutable token = parser.tokens[parser.pos];
 	const spelled = doir.core.syntax.lexer.text(token, parser.source);
@@ -299,14 +327,12 @@ private std.typecons.Nullable!ParsedConstant constant(ref Parser parser) {
 				cast(void) refuse(parser);
 				return typeof(return).init;
 			}
-			out_.value = doir.core.components.ast.floatConstant(value.get.value);
+			immutable rawText = intern(parser, spelled);
+			if (rawText == doir.core.strings.refused) return typeof(return).init;
+			out_.value = doir.core.components.ast.floatConstant(value.get.value, rawText);
 			break;
 		case doir.core.syntax.lexer.TokenKind.integer:
-			immutable negative = spelled.length > 0 && spelled[0] == '-';
-			immutable parsed = integerValue(spelled);
-			immutable isNegative = negative && parsed.value != 0;
-			out_.value = isNegative ? doir.core.components.ast.negativeIntegerConstant(parsed.value) : doir.core.components.ast.integerConstant(parsed.value);
-			if (parsed.overflow) error(parser, SyntaxError.Kind.literal, token.start, cast(uint) parser.pos, "V-Literal: an integer literal must fit in 64 bits", negative ? "write a value at or above -2^63" : "write a value below 2^64");
+			if (!parseIntegerConstant(parser, token, spelled, out_.value)) return typeof(return).init;
 			break;
 		case doir.core.syntax.lexer.TokenKind.rawString, doir.core.syntax.lexer.TokenKind.string_:
 			const content = token.kind == doir.core.syntax.lexer.TokenKind.rawString ? rawContent(spelled) : spelled[1 .. $ - 1];
@@ -1339,7 +1365,7 @@ version(unittest) {
 	// `language` blocks are skipped and reported; literals the reference cannot hold are reported.
 	Syntax fourthSyntax;
 	scope(exit) free(fourthSyntax);
-	immutable foreign = "language \"c\" { int f() { return 0; } }\nbig : T = 0x10000000000000000\ns : T = \"\\x100\"\nok : T = '\\u00e9'\n";
+	immutable foreign = "language \"c\" { int f() { return 0; } }\nbig : T = 0x100000000000000000000000000000000\ns : T = \"\\x100\"\nok : T = '\\u00e9'\n";
 	assert(skim(foreign, fourthSyntax), "skim(foreign, g)");
 
 	assert(fp.dynarray.size(fourthSyntax.errors) == 3, "fp.dynarray.size(g.errors) == 3");
@@ -1356,21 +1382,21 @@ version(unittest) {
 	scope(exit) fp.string.free(literal);
 	auto literalFix = hint(fourthSyntax, foreign, fourthSyntax.errors[1]);
 	scope(exit) fp.string.free(literalFix);
-	assert(fp.string.slice(literal) == "V-Literal: an integer literal must fit in 64 bits", "fp.string.slice(literal) == \"V-Literal: an integer literal m...");
-	assert(fp.string.slice(literalFix) == "write a value below 2^64", "fp.string.slice(literalFix) == \"write a value below 2^64\"");
+	assert(fp.string.slice(literal) == "V-Literal: an integer literal must fit in 128 bits", "fp.string.slice(literal) == \"V-Literal: an integer literal m...");
+	assert(fp.string.slice(literalFix) == "write a value below 2^128", "fp.string.slice(literalFix) == \"write a value below 2^128\"");
 
 
 	// A negative integer has one bit fewer for its magnitude, and says so.
 	Syntax low;
 	scope(exit) free(low);
-	immutable belowRange = "small : i64 = -9223372036854775809\n";
+	immutable belowRange = "small : i128 = -170141183460469231731687303715884105729\n";
 	assert(skim(belowRange, low), "skim(belowRange, low)");
 	assert(fp.dynarray.size(low.errors) == 1, "fp.dynarray.size(low.errors) == 1");
 	assert(low.errors[0].kind == SyntaxError.Kind.literal, "low.errors[0].kind == SyntaxError.Kind.literal");
 
 	auto lowFix = hint(low, belowRange, low.errors[0]);
 	scope(exit) fp.string.free(lowFix);
-	assert(fp.string.slice(lowFix) == "write a value at or above -2^63", "fp.string.slice(lowFix) == \"write a value at or above -2^63\"");
+	assert(fp.string.slice(lowFix) == "write a value at or above -2^127", "fp.string.slice(lowFix) == \"write a value at or above -2^127\"");
 
 
 	// So are source annotations whose numbers do not fit, in a line or a column, at its start or its end (AT-Source).
@@ -1418,7 +1444,7 @@ version(unittest) {
 	assert(hinted(entity, broken, 1, "insert `)` here to close the `(` left open"), "hinted(e, broken, 1, \"insert `)` here to close the `(` left ...");
 
 	assert(hinted(fourthSyntax, foreign, 0, "remove this block, or rewrite it in DOIR"), "hinted(g, foreign, 0, \"remove this block, or rewrite it in D...");
-	assert(hinted(fourthSyntax, foreign, 1, "write a value below 2^64"), "hinted(g, foreign, 1, \"write a value below 2^64\")");
+	assert(hinted(fourthSyntax, foreign, 1, "write a value below 2^128"), "hinted(g, foreign, 1, \"write a value below 2^128\")");
 
 	assert(hinted(fourthSyntax, foreign, 2, "keep `\\x` and octal escapes at or below 0xFF, and `\\u` and `\\U` escapes to Unicode scalar values"), "hinted(g, foreign, 2, \"keep `\\\\x` and octal escapes at or ...");
 
@@ -1647,7 +1673,7 @@ version(unittest) {
 	foreach (_; 0 .. doir.core.limits.maxNesting + 1) assert(fp.string.concatenate(deep, "n : namespace = {\n"), "build deep input");
 	foreach (_; 0 .. doir.core.limits.maxNesting + 1) assert(fp.string.concatenate(deep, "}\n"), "close deep input");
 	assert(explained(fp.string.slice(deep), "keeps the nesting shallow"), "nesting explanation");
-	assert(explained("big : u64 = 99999999999999999999\n", "stores every constant exactly"), "overflow explanation");
+	assert(explained("big : u64 = 9999999999999999999999999999999999999999\n", "stores every constant exactly"), "overflow explanation");
 	assert(explained("f : (a: T) ->\n", "After `->` comes the type the function returns"), "explained(\"f : (a: T) ->\\n\", \"After `->` comes the type t...");
 
 
@@ -1677,7 +1703,7 @@ version(unittest) {
 
 
 	// A refused allocation at any step fails the skim and leaves the syntax empty; budgets cover every step.
-	immutable everything = "w : f64 = 2.50000000000000000000000000000000000000000000000000000000000000000000\nlanguage \"c\" { x }\nblk : block = {\n\tb : = 2\n\ts : p = \"a\\tb\"\n\tc : T = tail f(x, y) <\"g.doir\":1:2>\n}\nf : (a: T, b: deduced type) -> (c: U) -> V\nbig : u64 = 99999999999999999999\n";
+	immutable everything = "w : f64 = 2.50000000000000000000000000000000000000000000000000000000000000000000\nlanguage \"c\" { x }\nblk : block = {\n\tb : = 2\n\ts : p = \"a\\tb\"\n\tc : T = tail f(x, y) <\"g.doir\":1:2>\n}\nf : (a: T, b: deduced type) -> (c: U) -> V\nbig : u64 = 9999999999999999999999999999999999999999\n";
 	Syntax whole;
 	scope(exit) free(whole);
 	assert(skim(everything, whole), "skim(everything, whole)");

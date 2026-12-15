@@ -18,19 +18,23 @@ private enum string common =
 	"\t%16 : compiler.pointer_sized = 16\n" ~
 	"\t%32 : compiler.pointer_sized = 32\n" ~
 	"\t%64 : compiler.pointer_sized = 64\n" ~
+	"\t%128 : compiler.pointer_sized = 128\n" ~
 	"\tu1 : type = compiler.base_type(%1, %1)\n" ~
 	"\tu8 : type = compiler.base_type(%8, %8)\n" ~
 	"\tu16 : type = compiler.base_type(%16, %16)\n" ~
 	"\tu32 : type = compiler.base_type(%32, %32)\n" ~
 	"\tu64 : type = compiler.base_type(%64, %64)\n" ~
+	"\tu128 : type = compiler.base_type(%128, %128)\n" ~
 	"\ti8 : type = compiler.signed_base_type(%8, %8)\n" ~
 	"\ti16 : type = compiler.signed_base_type(%16, %16)\n" ~
 	"\ti32 : type = compiler.signed_base_type(%32, %32)\n" ~
 	"\ti64 : type = compiler.signed_base_type(%64, %64)\n" ~
+	"\ti128 : type = compiler.signed_base_type(%128, %128)\n" ~
 	"\tf16 : type = compiler.float_base_type(%16, %16)\n" ~
 	"\tbf16 : type = compiler.bfloat_base_type(%16, %16)\n" ~
 	"\tf32 : type = compiler.float_base_type(%32, %32)\n" ~
 	"\tf64 : type = compiler.float_base_type(%64, %64)\n" ~
+	"\tf80 : type = compiler.extended_float_base_type(%128, %128)\n" ~
 	"\tva_list : type = {\n\t\targs_ptr : u64\n\t\toffset : u64\n\t\ttotal_bytes : u64\n\t}\n";
 
 private enum string pointers = size_t.sizeof == 8

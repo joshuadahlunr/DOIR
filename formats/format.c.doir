@@ -2005,8 +2005,18 @@ c_writer : namespace = {
 																								_ : _ = compiler.block_result(nothing)
 																							}
 																							b64 : block = {
-																								s : compiler.byte_pointer = "sqrt("
-																								_ : compiler.byte = compiler.emit_bytes(out, s)
+																								is_ext : machine.u1 = c_types.is_extended_float_type(res_ty)
+																								b80 : block = {
+																									s : compiler.byte_pointer = "sqrtl("
+																									_ : compiler.byte = compiler.emit_bytes(out, s)
+																									_ : _ = compiler.block_result(nothing)
+																								}
+																								bd : block = {
+																									s : compiler.byte_pointer = "sqrt("
+																									_ : compiler.byte = compiler.emit_bytes(out, s)
+																									_ : _ = compiler.block_result(nothing)
+																								}
+																								_ : void = std.if(is_ext, b80, bd)
 																								_ : _ = compiler.block_result(nothing)
 																							}
 																							_ : void = std.if(is32, b32, b64)
@@ -2800,7 +2810,7 @@ c_writer : namespace = {
 		emit_h : block = {
 			n_hf : compiler.byte_pointer = "c_hdr_full"
 			hf_sec : compiler.section = compiler.sections.make(n_hf, zero, one)
-			h0 : compiler.byte_pointer = "#ifndef DOIR_GENERATED_H\n#define DOIR_GENERATED_H\n#include <stdint.h>\n#include <stddef.h>\n#include <stdalign.h>\n#include <stdarg.h>\ntypedef struct { uint16_t bits; } doir_f16;\ntypedef struct { uint16_t bits; } doir_bf16;\n"
+			h0 : compiler.byte_pointer = "#ifndef DOIR_GENERATED_H\n#define DOIR_GENERATED_H\n#include <stdint.h>\n#include <stddef.h>\n#include <stdalign.h>\n#include <stdarg.h>\ntypedef struct { uint16_t bits; } doir_f16;\ntypedef struct { uint16_t bits; } doir_bf16;\n#ifdef __SIZEOF_INT128__\n__extension__ typedef unsigned __int128 doir_u128;\n__extension__ typedef __int128 doir_i128;\n#endif\n"
 			h1 : compiler.byte_pointer = "#endif\n"
 			_ : compiler.byte = compiler.emit_bytes(hf_sec, h0)
 			_ : compiler.section = compiler.sections.copy(hf_sec, types_sec)
