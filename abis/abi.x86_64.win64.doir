@@ -4,6 +4,8 @@
 
 x86_64_ext_path : compiler.byte_pointer = "../architectures/architecture.x86.64.doir"
 _ : compiler.pointer_sized = compiler.paste_file(x86_64_ext_path)
+msvc_mangler_path : compiler.byte_pointer = "../manglers/mangle.msvc.doir"
+_ : compiler.pointer_sized = compiler.paste_file(msvc_mangler_path)
 
 // Microsoft x64 register classes merged into `machine` (`R-Merge`, `REG-Phys`).
 // `rax`, `rsp`, `rbp`, and `xmm15` are reserved outside allocatable banks; `r10..r11` and `xmm13..xmm14` are spill scratch registers.

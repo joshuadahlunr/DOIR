@@ -1,0 +1,425 @@
+// Pure-DOIR Itanium C++ ABI name mangler (`T-Optional`, `creek.spec.md` §8).
+// Pasted into Itanium-ABI target files (`abis/abi.x86_64.sysv.doir`, `abis/abi.x86_32.sysv.doir`).
+// Builds ABI-exact `_Z...` symbols at DOIR comptime using Level-0 `compiler.builder.string_*` hooks so frontends stay target-neutral.
+
+export machine : namespace = {
+	export cxx_mangle : namespace = {
+		export scheme : compiler.byte_pointer = "itanium"
+
+		// Helper: encodes `<len><name>` (Itanium source-name).
+		source_name_t : type = (name: compiler.byte_pointer, length: compiler.u64) -> compiler.byte_pointer
+		_ : type = compiler.always_comptime(source_name_t)
+		source_name : source_name_t = {
+			len_str : compiler.byte_pointer = compiler.builder.string_from_u64(length)
+			out : compiler.byte_pointer = compiler.builder.string_concat(len_str, name)
+			_ : _ = std.return(out)
+		}
+
+		// Appends one namespace segment to accumulated namespace encoding (`4math` -> `4math5inner`).
+		ns_join_t : type = (accumulated: compiler.byte_pointer, segment: compiler.byte_pointer, length: compiler.u64) -> compiler.byte_pointer
+		_ : type = compiler.always_comptime(ns_join_t)
+		export ns_join : ns_join_t = {
+			seg_enc : compiler.byte_pointer = source_name(segment, length)
+			out : compiler.byte_pointer = compiler.builder.string_concat(accumulated, seg_enc)
+			_ : _ = std.return(out)
+		}
+
+		// Encodes a canonical C/C++ primitive type code (`0..17`) into its Itanium ABI single-letter code.
+		encode_prim_t : type = (code: compiler.u64) -> compiler.byte_pointer
+		_ : type = compiler.always_comptime(encode_prim_t)
+		export encode_prim : encode_prim_t = {
+			c0 : compiler.u64 = 0
+			c1 : compiler.u64 = 1
+			c2 : compiler.u64 = 2
+			c3 : compiler.u64 = 3
+			c4 : compiler.u64 = 4
+			c5 : compiler.u64 = 5
+			c6 : compiler.u64 = 6
+			c7 : compiler.u64 = 7
+			c8 : compiler.u64 = 8
+			c9 : compiler.u64 = 9
+			c10 : compiler.u64 = 10
+			c11 : compiler.u64 = 11
+			c12 : compiler.u64 = 12
+			c13 : compiler.u64 = 13
+			c14 : compiler.u64 = 14
+			c15 : compiler.u64 = 15
+			c16 : compiler.u64 = 16
+			eq0 : machine.u1 = std.integer.is_equal(code, c0)
+			eq1 : machine.u1 = std.integer.is_equal(code, c1)
+			eq2 : machine.u1 = std.integer.is_equal(code, c2)
+			eq3 : machine.u1 = std.integer.is_equal(code, c3)
+			eq4 : machine.u1 = std.integer.is_equal(code, c4)
+			eq5 : machine.u1 = std.integer.is_equal(code, c5)
+			eq6 : machine.u1 = std.integer.is_equal(code, c6)
+			eq7 : machine.u1 = std.integer.is_equal(code, c7)
+			eq8 : machine.u1 = std.integer.is_equal(code, c8)
+			eq9 : machine.u1 = std.integer.is_equal(code, c9)
+			eq10 : machine.u1 = std.integer.is_equal(code, c10)
+			eq11 : machine.u1 = std.integer.is_equal(code, c11)
+			eq12 : machine.u1 = std.integer.is_equal(code, c12)
+			eq13 : machine.u1 = std.integer.is_equal(code, c13)
+			eq14 : machine.u1 = std.integer.is_equal(code, c14)
+			eq15 : machine.u1 = std.integer.is_equal(code, c15)
+			eq16 : machine.u1 = std.integer.is_equal(code, c16)
+			b0 : block = {
+				s : compiler.byte_pointer = "v"
+				_ : _ = std.return(s)
+			}
+			b1 : block = {
+				s : compiler.byte_pointer = "b"
+				_ : _ = std.return(s)
+			}
+			b2 : block = {
+				s : compiler.byte_pointer = "c"
+				_ : _ = std.return(s)
+			}
+			b3 : block = {
+				s : compiler.byte_pointer = "a"
+				_ : _ = std.return(s)
+			}
+			b4 : block = {
+				s : compiler.byte_pointer = "h"
+				_ : _ = std.return(s)
+			}
+			b5 : block = {
+				s : compiler.byte_pointer = "s"
+				_ : _ = std.return(s)
+			}
+			b6 : block = {
+				s : compiler.byte_pointer = "t"
+				_ : _ = std.return(s)
+			}
+			b7 : block = {
+				s : compiler.byte_pointer = "i"
+				_ : _ = std.return(s)
+			}
+			b8 : block = {
+				s : compiler.byte_pointer = "j"
+				_ : _ = std.return(s)
+			}
+			b9 : block = {
+				s : compiler.byte_pointer = "l"
+				_ : _ = std.return(s)
+			}
+			b10 : block = {
+				s : compiler.byte_pointer = "m"
+				_ : _ = std.return(s)
+			}
+			b11 : block = {
+				s : compiler.byte_pointer = "x"
+				_ : _ = std.return(s)
+			}
+			b12 : block = {
+				s : compiler.byte_pointer = "y"
+				_ : _ = std.return(s)
+			}
+			b13 : block = {
+				s : compiler.byte_pointer = "n"
+				_ : _ = std.return(s)
+			}
+			b14 : block = {
+				s : compiler.byte_pointer = "o"
+				_ : _ = std.return(s)
+			}
+			b15 : block = {
+				s : compiler.byte_pointer = "f"
+				_ : _ = std.return(s)
+			}
+			b16 : block = {
+				s : compiler.byte_pointer = "d"
+				_ : _ = std.return(s)
+			}
+			nop_z : compiler.u64 = 0
+			nop : block = {
+				_ : _ = std.block_result(nop_z)
+			}
+			_ : compiler.u64 = std.if(eq0, b0, nop)
+			_ : compiler.u64 = std.if(eq1, b1, nop)
+			_ : compiler.u64 = std.if(eq2, b2, nop)
+			_ : compiler.u64 = std.if(eq3, b3, nop)
+			_ : compiler.u64 = std.if(eq4, b4, nop)
+			_ : compiler.u64 = std.if(eq5, b5, nop)
+			_ : compiler.u64 = std.if(eq6, b6, nop)
+			_ : compiler.u64 = std.if(eq7, b7, nop)
+			_ : compiler.u64 = std.if(eq8, b8, nop)
+			_ : compiler.u64 = std.if(eq9, b9, nop)
+			_ : compiler.u64 = std.if(eq10, b10, nop)
+			_ : compiler.u64 = std.if(eq11, b11, nop)
+			_ : compiler.u64 = std.if(eq12, b12, nop)
+			_ : compiler.u64 = std.if(eq13, b13, nop)
+			_ : compiler.u64 = std.if(eq14, b14, nop)
+			_ : compiler.u64 = std.if(eq15, b15, nop)
+			_ : compiler.u64 = std.if(eq16, b16, nop)
+			ld : compiler.byte_pointer = "e"
+			_ : _ = std.return(ld)
+		}
+
+		// Encodes CV qualifiers (`0`=none, `1`=const, `2`=volatile, `3`=const volatile).
+		encode_quals_t : type = (quals: compiler.u64) -> compiler.byte_pointer
+		_ : type = compiler.always_comptime(encode_quals_t)
+		encode_quals : encode_quals_t = {
+			q1 : compiler.u64 = 1
+			q2 : compiler.u64 = 2
+			q3 : compiler.u64 = 3
+			eq1 : machine.u1 = std.integer.is_equal(quals, q1)
+			eq2 : machine.u1 = std.integer.is_equal(quals, q2)
+			eq3 : machine.u1 = std.integer.is_equal(quals, q3)
+			b1 : block = {
+				s : compiler.byte_pointer = "K"
+				_ : _ = std.return(s)
+			}
+			b2 : block = {
+				s : compiler.byte_pointer = "V"
+				_ : _ = std.return(s)
+			}
+			b3 : block = {
+				s : compiler.byte_pointer = "VK"
+				_ : _ = std.return(s)
+			}
+			nop_z : compiler.u64 = 0
+			nop : block = {
+				_ : _ = std.block_result(nop_z)
+			}
+			_ : compiler.u64 = std.if(eq1, b1, nop)
+			_ : compiler.u64 = std.if(eq2, b2, nop)
+			_ : compiler.u64 = std.if(eq3, b3, nop)
+			empty : compiler.byte_pointer = ""
+			_ : _ = std.return(empty)
+		}
+
+		// Wraps an encoded pointee type with Itanium pointer (`P`) and optional pointee CV qualifiers (`K`/`V`/`VK`).
+		encode_ptr_t : type = (inner: compiler.byte_pointer, quals: compiler.u64) -> compiler.byte_pointer
+		_ : type = compiler.always_comptime(encode_ptr_t)
+		export encode_ptr : encode_ptr_t = {
+			q : compiler.byte_pointer = encode_quals(quals)
+			p : compiler.byte_pointer = "P"
+			pq : compiler.byte_pointer = compiler.builder.string_concat(p, q)
+			out : compiler.byte_pointer = compiler.builder.string_concat(pq, inner)
+			_ : _ = std.return(out)
+		}
+
+		// Encodes a `struct` or `[[creek::cxx_class]]` type, substituting `S_` when its namespace matches the enclosing function namespace.
+		encode_record_t : type = (fn_ns_enc: compiler.byte_pointer, rec_ns_enc: compiler.byte_pointer, tag: compiler.byte_pointer, tag_len: compiler.u64, is_cxx_class: compiler.u64) -> compiler.byte_pointer
+		_ : type = compiler.always_comptime(encode_record_t)
+		export encode_record : encode_record_t = {
+			empty : compiler.byte_pointer = ""
+			tag_enc : compiler.byte_pointer = source_name(tag, tag_len)
+			no_ns : machine.u1 = compiler.builder.string_equal(rec_ns_enc, empty)
+			b_plain : block = {
+				_ : _ = std.return(tag_enc)
+			}
+			nop_z : compiler.u64 = 0
+			nop : block = {
+				_ : _ = std.block_result(nop_z)
+			}
+			_ : compiler.u64 = std.if(no_ns, b_plain, nop)
+			same_ns : machine.u1 = compiler.builder.string_equal(rec_ns_enc, fn_ns_enc)
+			b_sub : block = {
+				ns_sub : compiler.byte_pointer = "NS_"
+				t1 : compiler.byte_pointer = compiler.builder.string_concat(ns_sub, tag_enc)
+				e_ch : compiler.byte_pointer = "E"
+				res : compiler.byte_pointer = compiler.builder.string_concat(t1, e_ch)
+				_ : _ = std.return(res)
+			}
+			_ : compiler.u64 = std.if(same_ns, b_sub, nop)
+			n_ch : compiler.byte_pointer = "N"
+			e_ch : compiler.byte_pointer = "E"
+			p1 : compiler.byte_pointer = compiler.builder.string_concat(n_ch, rec_ns_enc)
+			p2 : compiler.byte_pointer = compiler.builder.string_concat(p1, tag_enc)
+			out : compiler.byte_pointer = compiler.builder.string_concat(p2, e_ch)
+			_ : _ = std.return(out)
+		}
+
+		// Encodes an Itanium substitution reference (`0 -> S_`, `1 -> S0_`, `k -> S<k-1>_`).
+		encode_sub_t : type = (sub_index: compiler.u64) -> compiler.byte_pointer
+		_ : type = compiler.always_comptime(encode_sub_t)
+		export encode_sub : encode_sub_t = {
+			z : compiler.u64 = 0
+			one : compiler.u64 = 1
+			is_zero : machine.u1 = std.integer.is_equal(sub_index, z)
+			b_zero : block = {
+				s : compiler.byte_pointer = "S_"
+				_ : _ = std.return(s)
+			}
+			nop_z : compiler.u64 = 0
+			nop : block = {
+				_ : _ = std.block_result(nop_z)
+			}
+			_ : compiler.u64 = std.if(is_zero, b_zero, nop)
+			adj : compiler.u64 = std.integer.subtract(sub_index, one)
+			num : compiler.byte_pointer = compiler.builder.string_from_u64(adj)
+			s_ch : compiler.byte_pointer = "S"
+			u_ch : compiler.byte_pointer = "_"
+			p1 : compiler.byte_pointer = compiler.builder.string_concat(s_ch, num)
+			out : compiler.byte_pointer = compiler.builder.string_concat(p1, u_ch)
+			_ : _ = std.return(out)
+		}
+
+		// Encodes a template type parameter reference (`0 -> T_`, `k -> T<k-1>_`).
+		encode_tparam_t : type = (tparam_index: compiler.u64, concrete_enc: compiler.byte_pointer) -> compiler.byte_pointer
+		_ : type = compiler.always_comptime(encode_tparam_t)
+		export encode_tparam : encode_tparam_t = {
+			z : compiler.u64 = 0
+			one : compiler.u64 = 1
+			is_zero : machine.u1 = std.integer.is_equal(tparam_index, z)
+			b_zero : block = {
+				s : compiler.byte_pointer = "T_"
+				_ : _ = std.return(s)
+			}
+			nop_z : compiler.u64 = 0
+			nop : block = {
+				_ : _ = std.block_result(nop_z)
+			}
+			_ : compiler.u64 = std.if(is_zero, b_zero, nop)
+			adj : compiler.u64 = std.integer.subtract(tparam_index, one)
+			num : compiler.byte_pointer = compiler.builder.string_from_u64(adj)
+			t_ch : compiler.byte_pointer = "T"
+			u_ch : compiler.byte_pointer = "_"
+			p1 : compiler.byte_pointer = compiler.builder.string_concat(t_ch, num)
+			out : compiler.byte_pointer = compiler.builder.string_concat(p1, u_ch)
+			_ : _ = std.return(out)
+		}
+
+		// Encodes a non-type integer template argument (`Li5E`, `Lin3E`).
+		encode_tmpl_int_t : type = (prim_code: compiler.u64, is_negative: compiler.u64, magnitude: compiler.u64) -> compiler.byte_pointer
+		_ : type = compiler.always_comptime(encode_tmpl_int_t)
+		export encode_tmpl_int : encode_tmpl_int_t = {
+			prim : compiler.byte_pointer = encode_prim(prim_code)
+			l_ch : compiler.byte_pointer = "L"
+			e_ch : compiler.byte_pointer = "E"
+			mag_str : compiler.byte_pointer = compiler.builder.string_from_u64(magnitude)
+			zero : compiler.u64 = 0
+			neg : machine.u1 = std.integer.is_not_equal(is_negative, zero)
+			b_neg : block = {
+				s : compiler.byte_pointer = "n"
+				_ : _ = std.block_result(s)
+			}
+			b_pos : block = {
+				s : compiler.byte_pointer = ""
+				_ : _ = std.block_result(s)
+			}
+			sign : compiler.byte_pointer = std.if(neg, b_neg, b_pos)
+			p1 : compiler.byte_pointer = compiler.builder.string_concat(l_ch, prim)
+			p2 : compiler.byte_pointer = compiler.builder.string_concat(p1, sign)
+			p3 : compiler.byte_pointer = compiler.builder.string_concat(p2, mag_str)
+			out : compiler.byte_pointer = compiler.builder.string_concat(p3, e_ch)
+			_ : _ = std.return(out)
+		}
+
+		// Appends an encoded parameter (or substitution back-reference) to the accumulated parameter list.
+		param_append_t : type = (params_acc: compiler.byte_pointer, param_enc: compiler.byte_pointer, itanium_sub: compiler.u64, msvc_sub: compiler.u64, is_repeat: compiler.u64) -> compiler.byte_pointer
+		_ : type = compiler.always_comptime(param_append_t)
+		export param_append : param_append_t = {
+			zero : compiler.u64 = 0
+			rep : machine.u1 = std.integer.is_not_equal(is_repeat, zero)
+			b_rep : block = {
+				s : compiler.byte_pointer = encode_sub(itanium_sub)
+				_ : _ = std.block_result(s)
+			}
+			b_new : block = {
+				_ : _ = std.block_result(param_enc)
+			}
+			chosen : compiler.byte_pointer = std.if(rep, b_rep, b_new)
+			out : compiler.byte_pointer = compiler.builder.string_concat(params_acc, chosen)
+			_ : _ = std.return(out)
+		}
+
+		// Finalizes an Itanium C++ ABI function or member-function symbol name (`_Z...`).
+		mangle_function_t : type = (ns_enc: compiler.byte_pointer, cls_name: compiler.byte_pointer, cls_len: compiler.u64, fn_name: compiler.byte_pointer, fn_len: compiler.u64, tmpl_args: compiler.byte_pointer, ret_enc: compiler.byte_pointer, params_enc: compiler.byte_pointer, self_quals: compiler.u64, is_member: compiler.u64) -> compiler.byte_pointer
+		_ : type = compiler.always_comptime(mangle_function_t)
+		export mangle_function : mangle_function_t = {
+			empty : compiler.byte_pointer = ""
+			zero : compiler.u64 = 0
+			fn_seg : compiler.byte_pointer = source_name(fn_name, fn_len)
+			no_tmpl : machine.u1 = compiler.builder.string_equal(tmpl_args, empty)
+			b_no_t : block = {
+				_ : _ = std.block_result(empty)
+			}
+			b_has_t : block = {
+				i_ch : compiler.byte_pointer = "I"
+				e_ch : compiler.byte_pointer = "E"
+				t1 : compiler.byte_pointer = compiler.builder.string_concat(i_ch, tmpl_args)
+				t2 : compiler.byte_pointer = compiler.builder.string_concat(t1, e_ch)
+				_ : _ = std.block_result(t2)
+			}
+			tmpl_suffix : compiler.byte_pointer = std.if(no_tmpl, b_no_t, b_has_t)
+			b_ret_t : block = {
+				_ : _ = std.block_result(ret_enc)
+			}
+			ret_part : compiler.byte_pointer = std.if(no_tmpl, b_no_t, b_ret_t)
+			no_params : machine.u1 = compiler.builder.string_equal(params_enc, empty)
+			b_void : block = {
+				v : compiler.byte_pointer = "v"
+				_ : _ = std.block_result(v)
+			}
+			b_plist : block = {
+				_ : _ = std.block_result(params_enc)
+			}
+			params_part : compiler.byte_pointer = std.if(no_params, b_void, b_plist)
+			tail1 : compiler.byte_pointer = compiler.builder.string_concat(ret_part, params_part)
+
+			no_ns : machine.u1 = compiler.builder.string_equal(ns_enc, empty)
+			not_member : machine.u1 = std.integer.is_equal(is_member, zero)
+			is_top_free : machine.u1 = std.logical_and(no_ns, not_member)
+			b_top : block = {
+				z_pre : compiler.byte_pointer = "_Z"
+				p1 : compiler.byte_pointer = compiler.builder.string_concat(z_pre, fn_seg)
+				p2 : compiler.byte_pointer = compiler.builder.string_concat(p1, tmpl_suffix)
+				out : compiler.byte_pointer = compiler.builder.string_concat(p2, tail1)
+				_ : _ = std.return(out)
+			}
+			nop_z : compiler.u64 = 0
+			nop : block = {
+				_ : _ = std.block_result(nop_z)
+			}
+			_ : compiler.u64 = std.if(is_top_free, b_top, nop)
+
+			mem_flag : machine.u1 = std.integer.is_not_equal(is_member, zero)
+			b_mem_q : block = {
+				q : compiler.byte_pointer = encode_quals(self_quals)
+				_ : _ = std.block_result(q)
+			}
+			qual_part : compiler.byte_pointer = std.if(mem_flag, b_mem_q, b_no_t)
+			b_cls : block = {
+				cs : compiler.byte_pointer = source_name(cls_name, cls_len)
+				_ : _ = std.block_result(cs)
+			}
+			cls_part : compiler.byte_pointer = std.if(mem_flag, b_cls, b_no_t)
+
+			zn_pre : compiler.byte_pointer = "_ZN"
+			e_ch : compiler.byte_pointer = "E"
+			r1 : compiler.byte_pointer = compiler.builder.string_concat(zn_pre, qual_part)
+			r2 : compiler.byte_pointer = compiler.builder.string_concat(r1, ns_enc)
+			r3 : compiler.byte_pointer = compiler.builder.string_concat(r2, cls_part)
+			r4 : compiler.byte_pointer = compiler.builder.string_concat(r3, fn_seg)
+			r5 : compiler.byte_pointer = compiler.builder.string_concat(r4, tmpl_suffix)
+			r6 : compiler.byte_pointer = compiler.builder.string_concat(r5, e_ch)
+			final_sym : compiler.byte_pointer = compiler.builder.string_concat(r6, tail1)
+			_ : _ = std.return(final_sym)
+		}
+
+		// Finalizes an Itanium C++ ABI namespaced global variable symbol name (`_ZN...E`).
+		mangle_variable_t : type = (ns_enc: compiler.byte_pointer, var_name: compiler.byte_pointer, var_len: compiler.u64, type_enc: compiler.byte_pointer) -> compiler.byte_pointer
+		_ : type = compiler.always_comptime(mangle_variable_t)
+		export mangle_variable : mangle_variable_t = {
+			empty : compiler.byte_pointer = ""
+			no_ns : machine.u1 = compiler.builder.string_equal(ns_enc, empty)
+			b_plain : block = {
+				_ : _ = std.return(var_name)
+			}
+			nop_z : compiler.u64 = 0
+			nop : block = {
+				_ : _ = std.block_result(nop_z)
+			}
+			_ : compiler.u64 = std.if(no_ns, b_plain, nop)
+			zn_pre : compiler.byte_pointer = "_ZN"
+			e_ch : compiler.byte_pointer = "E"
+			v_seg : compiler.byte_pointer = source_name(var_name, var_len)
+			p1 : compiler.byte_pointer = compiler.builder.string_concat(zn_pre, ns_enc)
+			p2 : compiler.byte_pointer = compiler.builder.string_concat(p1, v_seg)
+			out : compiler.byte_pointer = compiler.builder.string_concat(p2, e_ch)
+			_ : _ = std.return(out)
+		}
+	}
+}
