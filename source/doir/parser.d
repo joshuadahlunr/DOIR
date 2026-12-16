@@ -1202,7 +1202,7 @@ private RefinedError refineErrorText(ref const SkimCollector collector, uint at,
 		return refined;
 	}
 	if (expected == ":") {
-		refined.message = "expected `:` after declaration name";
+		refined.message = "syntax error, expected `:` after declaration name";
 		refined.hint = "insert `:` and a type here";
 		return refined;
 	}
@@ -1321,7 +1321,17 @@ private bool collectParseDiagnostics(ref SkimCollector collector) @trusted {
 		auto customNote = buildBlockEqualsNote(collector.source, at);
 		scope(exit) fp.string.free(customNote);
 		const noteText = !customNote.isNull ? fp.string.slice(customNote) : refined.note;
-		if (!pushError(collector, at, opening, owner, refined.message, refined.hint, noteText, true, fixes)) return false;
+		fp.string.String prefixedMessage;
+		scope(exit) fp.string.free(prefixedMessage);
+		const(char)[] messageText = refined.message;
+		if (!fp.string.startsWith(messageText, "syntax error")) {
+			auto joined = fp.string.joined("syntax error, ", messageText);
+			if (joined.isNull) return false;
+			prefixedMessage = joined.get;
+			joined.nullify();
+			messageText = fp.string.slice(prefixedMessage);
+		}
+		if (!pushError(collector, at, opening, owner, messageText, refined.hint, noteText, true, fixes)) return false;
 	}
 	return true;
 }
