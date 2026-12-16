@@ -767,6 +767,72 @@ export std : namespace = {
 		_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, found, number)
 		_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.branch_to, machine.x0, tested, found)
 	}
+	// Emits Mizu jump-table trampoline entries `[lo .. hi)` via O(log N) recursion (depth <= 8, pure-foldable without stack allocation).
+	emit_jt_range_t : type = (call_site: compiler.entity, lo: compiler.pointer_sized, hi: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(emit_jt_range_t)
+	emit_jt_range : emit_jt_range_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		count : compiler.pointer_sized = std.integer.subtract(hi, lo)
+		is_empty : machine.u1 = std.integer.is_equal(count, zero)
+		empty_b : block = { _ : _ = std.block_result(zero) ; }
+		non_empty_b : block = {
+			is_one : machine.u1 = std.integer.is_equal(count, one)
+			one_b : block = {
+				arg_i : compiler.pointer_sized = std.integer.add(lo, two)
+				lbl_k : compiler.entity = compiler.argument(call_site, arg_i)
+				num_k : compiler.pointer_sized = compiler.assembler.label_number(lbl_k)
+				_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, machine.t16, num_k)
+				_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.x0, machine.t16, machine.x0)
+				_ : _ = std.block_result(one)
+			}
+			split_b : block = {
+				half : compiler.pointer_sized = compiler.shift_right(count, one)
+				mid : compiler.pointer_sized = std.integer.add(lo, half)
+				_ : compiler.pointer_sized = emit_jt_range(call_site, lo, mid)
+				_ : compiler.pointer_sized = emit_jt_range(call_site, mid, hi)
+				_ : _ = std.block_result(count)
+			}
+			r : compiler.pointer_sized = std.if(is_one, one_b, split_b)
+			_ : _ = std.block_result(r)
+		}
+		out : compiler.pointer_sized = std.if(is_empty, empty_b, non_empty_b)
+		_ : _ = std.return(out)
+	}
+
+	// Dense 0-based Mizu jump table (`B-Label`, `F-Pack`, `I-Extern`): bounds check + O(1) `jump_relative` into a 2-instruction `find_label`/`jump_to` trampoline table.
+	jump_table_t : type = (index: machine.pointer_sized, default_target: compiler.entity, call_site: compiler.entity) -> void
+	_ : type = compiler.never_comptime(jump_table_t)
+	jump_table : jump_table_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		argc : compiler.pointer_sized = compiler.argument_count(call_site)
+		case_count : compiler.pointer_sized = std.integer.subtract(argc, two)
+		def_num : compiler.pointer_sized = compiler.assembler.label_number(default_target)
+		is_empty : machine.u1 = std.integer.is_equal(case_count, zero)
+		empty_b : block = {
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, machine.t16, def_num)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_to, machine.x0, machine.t16, machine.x0)
+		}
+		table_b : block = {
+			idx_reg : compiler.assembler.register = compiler.assembler.register_for(machine.pointer_sized, index)
+			// Bounds check (`idx >= case_count -> default_target`) using reserved scratch `t15`/`t16`.
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, case_count)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.set_if_greater_equal, machine.t15, idx_reg, machine.t16)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.find_label, machine.t16, def_num)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.branch_to, machine.x0, machine.t15, machine.t16)
+			// Indexed relative jump: `offset = idx * 2 + 1` into `case_count` 2-instruction entries.
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t15, idx_reg, idx_reg)
+			_ : compiler.pointer_sized = mizu.emit_immediate(instructions.core.load_immediate, machine.t16, one)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.add, machine.t15, machine.t15, machine.t16)
+			_ : compiler.pointer_sized = mizu.emit_opcode(instructions.core.jump_relative, machine.x0, machine.t15, machine.x0)
+
+			_ : compiler.pointer_sized = emit_jt_range(call_site, zero, case_count)
+		}
+		_ : void = std.if(is_empty, empty_b, table_b)
+	}
 
 	// Memory through Mizu's pointer instructions, each moving 8, 16, 32 or 64 bits as the value's width says (MEM-Load).
 	pointers : namespace = {

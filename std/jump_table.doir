@@ -1,0 +1,1442 @@
+// Pure-DOIR opt-in multi-way dispatch lowering library (`B-Label`, `F-Pack`, `OPT-Block`, `CFG-Edge`).
+// Partitions sparse, signed, 64-bit, or range case sets into dense `std.jump_table` clusters (splitting clusters wider than `IL-Pack = 256`), single-target bitmask tests, binary-search trees, and linear chains.
+// Import this file via `std.import` and call `jump_table.emit_switch_policy` / `jump_table.plan_switch`, or bind `jump_table.pass_names.lower_switches` in a level-edge schedule.
+
+// Multi-way switch lowering library and pass (`B-Label`, `OPT-Block`).
+export jump_table : namespace = {
+	// Dispatch lowering policy constants honoring `OPT-Block` optimization profiles.
+	export policies : namespace = {
+		// Balances code speed: emits dense jump tables (>=40% density), bitmask tests, and binary-search trees.
+		export speed : std.numbers.u8 = 0
+		// Favors code size: requires higher jump-table density (>=75%, >=5 cases) and uses compact linear/BST fallback.
+		export size : std.numbers.u8 = 1
+		// Avoids secret-dependent jump tables and early-skewed trees for cryptographic code (`OPT-Block`).
+		export constant_time : std.numbers.u8 = 2
+	}
+
+	// Maximum span of a single dense `std.jump_table` cluster (`IL-Pack = 256` minus `index` and `default_target`).
+	export max_cluster_span : compiler.pointer_sized = 254
+
+	// Summary statistics produced by `plan_switch` and `emit_switch_policy` for diagnostics and testing.
+	export plan_stats : type = {
+		// Number of dense `std.jump_table` instructions emitted.
+		export table_count : compiler.pointer_sized
+		// Number of single-target 64-bit bitmask tests emitted.
+		export bitmask_count : compiler.pointer_sized
+		// Number of binary-search pivot splits emitted.
+		export bst_splits : compiler.pointer_sized
+		// Number of linear equality or range comparisons emitted.
+		export linear_checks : compiler.pointer_sized
+		// Number of normalized non-overlapping ranges after sorting and coalescing adjacent same-target cases.
+		export range_count : compiler.pointer_sized
+	}
+
+	%64_attr : compiler.pointer_sized = 64
+	// ECRS attribute type for `switch_placeholder` statements lowered by `lower_switches` (`AT-Type`, stores `policy | (is_signed << 8)`).
+	export switch_header : type = compiler.base_type(%64_attr, %64_attr)
+	// ECRS attribute type for inclusive lower bound of a `switch_placeholder` case (`AT-Type`, stores signed `i64` bits).
+	export switch_case_lo : type = compiler.signed_base_type(%64_attr, %64_attr)
+	// ECRS attribute type for inclusive upper bound of a `switch_placeholder` case (`AT-Type`, stores signed `i64` bits).
+	export switch_case_hi : type = compiler.signed_base_type(%64_attr, %64_attr)
+	// ECRS attribute marker type for destination label entity of a `switch_placeholder` case (`AT-Type`).
+	export switch_case_target : type = {}
+
+	switch_header_ent : compiler.entity = compiler.entity_of(switch_header)
+	switch_case_lo_ent : compiler.entity = compiler.entity_of(switch_case_lo)
+	switch_case_hi_ent : compiler.entity = compiler.entity_of(switch_case_hi)
+	switch_case_target_ent : compiler.entity = compiler.entity_of(switch_case_target)
+
+	// ECRS attribute ID for `switch_header` (stores `policy | (is_signed << 8)` as `compiler.pointer_sized`).
+	export id_switch_header : compiler.pointer_sized = compiler.attributes.id_of_type(switch_header_ent)
+	// ECRS attribute ID for `switch_case_lo` (stores signed `i64` bit pattern).
+	export id_switch_case_lo : compiler.pointer_sized = compiler.attributes.id_of_type(switch_case_lo_ent)
+	// ECRS attribute ID for `switch_case_hi` (stores signed `i64` bit pattern).
+	export id_switch_case_hi : compiler.pointer_sized = compiler.attributes.id_of_type(switch_case_hi_ent)
+	// ECRS attribute ID for `switch_case_target` (stores destination `std.place_label` `compiler.entity`).
+	export id_switch_case_target : compiler.pointer_sized = compiler.attributes.id_of_type(switch_case_target_ent)
+
+	// Attaches switch header metadata (`policy`, `is_signed`) to a `switch_placeholder` call entity for `lower_switches`.
+	mark_switch_t : type = (stmt: compiler.entity, policy: std.numbers.u8, is_signed: std.u1) -> void
+	_ : type = compiler.always_comptime(mark_switch_t)
+	_ : type = std.functions.never_inline(mark_switch_t)
+	// Marks `stmt` with `switch_header` metadata (`policy` and `is_signed`) for `lower_switches`.
+	export mark_switch : mark_switch_t = {
+		pol_ps : compiler.pointer_sized = std.numbers.widen(policy)
+		s_yes : compiler.pointer_sized = 256
+		s_no : compiler.pointer_sized = 0
+		by : block = { _ : _ = std.block_result(s_yes) ; }
+		bn : block = { _ : _ = std.block_result(s_no) ; }
+		s_bit : compiler.pointer_sized = std.if(is_signed, by, bn)
+		packed : compiler.pointer_sized = std.bitwise_or(pol_ps, s_bit)
+		_ : compiler.pointer_sized = compiler.attributes.set(stmt, id_switch_header, packed)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Attaches inclusive range `[lo, hi]` and `target_label` metadata to a case descriptor entity passed to `switch_placeholder`.
+	mark_switch_case_t : type = (case_entity: compiler.entity, lo: std.numbers.i64, hi: std.numbers.i64, target_label: compiler.entity) -> void
+	_ : type = compiler.always_comptime(mark_switch_case_t)
+	_ : type = std.functions.never_inline(mark_switch_case_t)
+	// Marks `case_entity` with `[lo, hi] -> target_label` case metadata for `lower_switches`.
+	export mark_switch_case : mark_switch_case_t = {
+		_ : std.numbers.i64 = compiler.attributes.set(case_entity, id_switch_case_lo, lo)
+		_ : std.numbers.i64 = compiler.attributes.set(case_entity, id_switch_case_hi, hi)
+		_ : compiler.entity = compiler.attributes.set(case_entity, id_switch_case_target, target_label)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Bound pass names for `compiler.levels.lower_to` and `compiler.attributes.core.block_passes`.
+	export pass_names : namespace = {
+		// Lowers `switch_placeholder` calls annotated with `switch_header` and `switch_case` in place.
+		export lower_switches : compiler.byte_pointer = "std.jump_table.lower_switches"
+		// Lowers `switch_placeholder` calls under `policies.size` (usable directly in `OPT-Block` `block_passes`).
+		export lower_switches_size : compiler.byte_pointer = "std.jump_table.lower_switches_size"
+		// Lowers `switch_placeholder` calls under `policies.constant_time` (usable directly in `OPT-Block` `block_passes`).
+		export lower_switches_constant_time : compiler.byte_pointer = "std.jump_table.lower_switches_constant_time"
+	}
+
+	// Placeholder prototype for pass-driven switch lowering via `lower_switches`; never reaches codegen.
+	switch_placeholder_t : type = (T: deduced type, scrutinee: T, default_target: std.label, cases: pack) -> void
+	_ : type = std.types.never_comptime(switch_placeholder_t)
+	_ : type = std.functions.mark_terminator(switch_placeholder_t)
+	// Placeholder call lowered away by `jump_table.lower_switches`.
+	export switch_placeholder : switch_placeholder_t
+
+	// Pointer to signed 64-bit case keys for `emit_switch` / `plan_switch`.
+	export i64_ptr : type = std.types.pointer(std.numbers.i64)
+	// Pointer to destination label entities for `emit_switch` / `plan_switch`.
+	export entity_ptr : type = std.types.pointer(compiler.entity)
+
+	detail : namespace = {
+		u64_ptr : type = std.types.pointer(std.numbers.u64)
+		ps_ptr : type = std.types.pointer(compiler.pointer_sized)
+		u1_ptr : type = std.types.pointer(std.u1)
+
+		// Planning and emission state shared across recursive region lowering calls (POD struct, zero direct `AlwaysComptime` fields).
+		plan_ctx : type = {
+			ents : entity_ptr
+			lo_arr : u64_ptr
+			hi_arr : u64_ptr
+			lbl_arr : entity_ptr
+			stats_ptr : ps_ptr
+			is_signed : std.u1
+			emit_ir : std.u1
+			policy : std.numbers.u8
+		}
+		ctx_ptr : type = std.types.pointer(plan_ctx)
+
+		fld_ents : compiler.entity = compiler.entity_of(plan_ctx.ents)
+		fld_lo_arr : compiler.entity = compiler.entity_of(plan_ctx.lo_arr)
+		fld_hi_arr : compiler.entity = compiler.entity_of(plan_ctx.hi_arr)
+		fld_lbl_arr : compiler.entity = compiler.entity_of(plan_ctx.lbl_arr)
+		fld_stats_ptr : compiler.entity = compiler.entity_of(plan_ctx.stats_ptr)
+		fld_is_signed : compiler.entity = compiler.entity_of(plan_ctx.is_signed)
+		fld_emit_ir : compiler.entity = compiler.entity_of(plan_ctx.emit_ir)
+		fld_policy : compiler.entity = compiler.entity_of(plan_ctx.policy)
+
+		fld_blk_cnt : compiler.entity = compiler.entity_of(compiler.attributes.core.block.count)
+		fld_bp_names : compiler.entity = compiler.entity_of(compiler.attributes.core.block_passes.pass_names)
+		fld_ci_argc : compiler.entity = compiler.entity_of(compiler.attributes.core.call_information.argument_count)
+		fld_ty_ent : compiler.entity = compiler.entity_of(compiler.attributes.core.type_of.type_entity)
+
+		// Loads one of the 5 context entities (`0=blk, 1=scrut, 2=u_scrut, 3=scrut_ty, 4=default_lbl`).
+		ctx_ent_t : type = (ctx: ctx_ptr, slot: compiler.pointer_sized) -> compiler.entity
+		_ : type = compiler.always_comptime(ctx_ent_t)
+		_ : type = std.functions.never_inline(ctx_ent_t)
+		ctx_ent : ctx_ent_t = {
+			ents : entity_ptr = std.pointers.load_field(ctx, fld_ents)
+			p : entity_ptr = std.pointers.element_pointer(ents, slot)
+			v : compiler.entity = std.pointers.load(p)
+			_ : _ = std.return(v)
+		}
+
+		// Compares two 64-bit key bit-patterns in signed (`is_signed = true`) or unsigned order.
+		key_less_t : type = (a: std.numbers.u64, b: std.numbers.u64, is_signed: std.u1) -> std.u1
+		_ : type = compiler.always_comptime(key_less_t)
+		_ : type = std.functions.never_inline(key_less_t)
+		key_less : key_less_t = {
+			s_blk : block = {
+				sa : std.numbers.i64 = std.reinterpret_bits(a)
+				sb : std.numbers.i64 = std.reinterpret_bits(b)
+				r : std.u1 = std.integer.is_less(sa, sb)
+				_ : _ = std.block_result(r)
+			}
+			u_blk : block = {
+				r : std.u1 = std.integer.is_less(a, b)
+				_ : _ = std.block_result(r)
+			}
+			out : std.u1 = std.if(is_signed, s_blk, u_blk)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `true` when `a <= b` in signed or unsigned key order.
+		key_le_t : type = (a: std.numbers.u64, b: std.numbers.u64, is_signed: std.u1) -> std.u1
+		_ : type = compiler.always_comptime(key_le_t)
+		_ : type = std.functions.never_inline(key_le_t)
+		key_le : key_le_t = {
+			gt : std.u1 = key_less(b, a, is_signed)
+			out : std.u1 = std.logical_not(gt)
+			_ : _ = std.return(out)
+		}
+
+		// Increments one of the 5 `plan_stats` counters stored at `stats_ptr[slot]`.
+		inc_stat_t : type = (stats_ptr: ps_ptr, slot: compiler.pointer_sized, delta: compiler.pointer_sized) -> void
+		_ : type = compiler.always_comptime(inc_stat_t)
+		_ : type = std.functions.never_inline(inc_stat_t)
+		inc_stat : inc_stat_t = {
+			p : ps_ptr = std.pointers.element_pointer(stats_ptr, slot)
+			cur : compiler.pointer_sized = std.pointers.load(p)
+			nxt : compiler.pointer_sized = std.integer.add(cur, delta)
+			_ : compiler.pointer_sized = std.pointers.store(p, nxt)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Returns `true` when `haystack` contains substring `needle`.
+		str_contains_t : type = (haystack: compiler.byte_pointer, needle: compiler.byte_pointer) -> std.u1
+		_ : type = compiler.always_comptime(str_contains_t)
+		_ : type = std.functions.never_inline(str_contains_t)
+		str_contains : str_contains_t = {
+			zero : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			hlen : compiler.pointer_sized = compiler.builder.string_length(haystack)
+			nlen : compiler.pointer_sized = compiler.builder.string_length(needle)
+			is_empty_n : std.u1 = std.integer.is_equal(nlen, zero)
+			too_short : std.u1 = std.integer.is_less(hlen, nlen)
+			early_yes : block = { _ : _ = std.block_result(std.true) ; }
+			early_no : block = { _ : _ = std.block_result(std.false) ; }
+			scan_blk : block = {
+				limit : compiler.pointer_sized = std.integer.subtract(hlen, nlen)
+				i_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+				found_s : u1_ptr = std.stack.allocate(std.u1)
+				_ : compiler.pointer_sized = std.pointers.store(i_s, zero)
+				_ : std.u1 = std.pointers.store(found_s, std.false)
+				cond_i : block = {
+					i : compiler.pointer_sized = std.pointers.load(i_s)
+					f : std.u1 = std.pointers.load(found_s)
+					nf : std.u1 = std.logical_not(f)
+					in_r : std.u1 = std.integer.is_less_equal(i, limit)
+					ok : std.u1 = std.logical_and(nf, in_r)
+					_ : _ = std.block_result(ok)
+				}
+				step_i : block = {
+					i : compiler.pointer_sized = std.pointers.load(i_s)
+					j_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+					eq_s : u1_ptr = std.stack.allocate(std.u1)
+					_ : compiler.pointer_sized = std.pointers.store(j_s, zero)
+					_ : std.u1 = std.pointers.store(eq_s, std.true)
+					cond_j : block = {
+						j : compiler.pointer_sized = std.pointers.load(j_s)
+						eq : std.u1 = std.pointers.load(eq_s)
+						in_j : std.u1 = std.integer.is_less(j, nlen)
+						ok : std.u1 = std.logical_and(eq, in_j)
+						_ : _ = std.block_result(ok)
+					}
+					step_j : block = {
+						j : compiler.pointer_sized = std.pointers.load(j_s)
+						pos : compiler.pointer_sized = std.integer.add(i, j)
+						hc : compiler.byte = compiler.builder.string_byte_at(haystack, pos)
+						nc : compiler.byte = compiler.builder.string_byte_at(needle, j)
+						same : std.u1 = std.integer.is_equal(hc, nc)
+						_ : std.u1 = std.pointers.store(eq_s, same)
+						nj : compiler.pointer_sized = std.integer.add(j, one)
+						_ : compiler.pointer_sized = std.pointers.store(j_s, nj)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.while(cond_j, step_j)
+					matched : std.u1 = std.pointers.load(eq_s)
+					set_f : block = {
+						_ : std.u1 = std.pointers.store(found_s, std.true)
+						_ : _ = std.block_result(std.nothing)
+					}
+					noop : block = { _ : _ = std.block_result(std.nothing) ; }
+					_ : void = std.if(matched, set_f, noop)
+					ni : compiler.pointer_sized = std.integer.add(i, one)
+					_ : compiler.pointer_sized = std.pointers.store(i_s, ni)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond_i, step_i)
+				res : std.u1 = std.pointers.load(found_s)
+				_ : _ = std.block_result(res)
+			}
+			non_empty : block = {
+				r : std.u1 = std.if(too_short, early_no, scan_blk)
+				_ : _ = std.block_result(r)
+			}
+			out : std.u1 = std.if(is_empty_n, early_yes, non_empty)
+			_ : _ = std.return(out)
+		}
+
+		// Emits a runtime integer constant `bits` of type `ty` before `ins` via `std.comptime_to_runtime`.
+		emit_rt_const_t : type = (blk: compiler.entity, ins: compiler.entity, ty: compiler.entity, bits: std.numbers.u64) -> compiler.entity
+		_ : type = compiler.always_comptime(emit_rt_const_t)
+		_ : type = std.functions.never_inline(emit_rt_const_t)
+		emit_rt_const : emit_rt_const_t = {
+			c_ent : compiler.entity = compiler.builder.create_integer_constant(blk, ins, ty, bits)
+			c2r_fn : compiler.entity = compiler.entity_of(std.comptime_to_runtime)
+			rt_ent : compiler.entity = compiler.builder.create_call(blk, ins, ty, c2r_fn)
+			_ : compiler.entity = compiler.builder.append_argument(rt_ent, c_ent)
+			_ : _ = std.return(rt_ent)
+		}
+
+		// Emits a `std.numbers.u64` view of `scrut` (sign-extending signed narrow types, zero-extending unsigned narrow types).
+		emit_u64_scrutinee_t : type = (blk: compiler.entity, ins: compiler.entity, scrut: compiler.entity, scrut_ty: compiler.entity, is_signed: std.u1) -> compiler.entity
+		_ : type = compiler.always_comptime(emit_u64_scrutinee_t)
+		_ : type = std.functions.never_inline(emit_u64_scrutinee_t)
+		emit_u64_scrutinee : emit_u64_scrutinee_t = {
+			u64_t : compiler.entity = compiler.entity_of(std.numbers.u64)
+			i64_t : compiler.entity = compiler.entity_of(std.numbers.i64)
+			ps_t : compiler.entity = compiler.entity_of(std.pointer_sized)
+			same_u64 : std.u1 = compiler.handle_equal(scrut_ty, u64_t)
+			same_ps : std.u1 = compiler.handle_equal(scrut_ty, ps_t)
+			ps_bits : compiler.pointer_sized = std.meta.types.size_bits(ps_t)
+			%64 : compiler.pointer_sized = 64
+			ps_is_64 : std.u1 = std.integer.is_equal(ps_bits, %64)
+			ps_ok : std.u1 = std.logical_and(same_ps, ps_is_64)
+			already_u64 : std.u1 = std.logical_or(same_u64, ps_ok)
+			keep_b : block = { _ : _ = std.block_result(scrut) ; }
+			conv_b : block = {
+				bits : compiler.pointer_sized = std.meta.types.size_bits(scrut_ty)
+				narrow : std.u1 = std.integer.is_less(bits, %64)
+				widen_fn : compiler.entity = compiler.entity_of(std.numbers.widen)
+				reint_fn : compiler.entity = compiler.entity_of(std.reinterpret_bits)
+				signed_b : block = {
+					widened_b : block = {
+						w : compiler.entity = compiler.builder.create_call(blk, ins, i64_t, widen_fn)
+						_ : compiler.entity = compiler.builder.append_argument(w, scrut)
+						u : compiler.entity = compiler.builder.create_call(blk, ins, u64_t, reint_fn)
+						_ : compiler.entity = compiler.builder.append_argument(u, w)
+						_ : _ = std.block_result(u)
+					}
+					direct_s : block = {
+						u : compiler.entity = compiler.builder.create_call(blk, ins, u64_t, reint_fn)
+						_ : compiler.entity = compiler.builder.append_argument(u, scrut)
+						_ : _ = std.block_result(u)
+					}
+					r : compiler.entity = std.if(narrow, widened_b, direct_s)
+					_ : _ = std.block_result(r)
+				}
+				unsigned_b : block = {
+					widened_u : block = {
+						u : compiler.entity = compiler.builder.create_call(blk, ins, u64_t, widen_fn)
+						_ : compiler.entity = compiler.builder.append_argument(u, scrut)
+						_ : _ = std.block_result(u)
+					}
+					direct_u : block = {
+						u : compiler.entity = compiler.builder.create_call(blk, ins, u64_t, reint_fn)
+						_ : compiler.entity = compiler.builder.append_argument(u, scrut)
+						_ : _ = std.block_result(u)
+					}
+					r : compiler.entity = std.if(narrow, widened_u, direct_u)
+					_ : _ = std.block_result(r)
+				}
+				r : compiler.entity = std.if(is_signed, signed_b, unsigned_b)
+				_ : _ = std.block_result(r)
+			}
+			out : compiler.entity = std.if(already_u64, keep_b, conv_b)
+			_ : _ = std.return(out)
+		}
+
+		// Emits an unconditional jump to `target_lbl` before `ins`.
+		emit_jump_t : type = (blk: compiler.entity, ins: compiler.entity, target_lbl: compiler.entity) -> void
+		_ : type = compiler.always_comptime(emit_jump_t)
+		_ : type = std.functions.never_inline(emit_jump_t)
+		emit_jump : emit_jump_t = {
+			bp_t : compiler.entity = compiler.entity_of(std.byte_pointer)
+			j_fn : compiler.entity = compiler.entity_of(std.jump_to)
+			j : compiler.entity = compiler.builder.create_call(blk, ins, bp_t, j_fn)
+			_ : compiler.entity = compiler.builder.append_argument(j, target_lbl)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Emits a single equality (`lo == hi`) or inclusive range (`lo <= scrut <= hi`) conditional jump before `ins`.
+		emit_range_check_t : type = (ctx: ctx_ptr, ins: compiler.entity, lo: std.numbers.u64, hi: std.numbers.u64, target_lbl: compiler.entity) -> void
+		_ : type = compiler.always_comptime(emit_range_check_t)
+		_ : type = std.functions.never_inline(emit_range_check_t)
+		emit_range_check : emit_range_check_t = {
+			s0 : compiler.pointer_sized = 0
+			s1 : compiler.pointer_sized = 1
+			s3 : compiler.pointer_sized = 3
+			blk : compiler.entity = ctx_ent(ctx, s0)
+			scrut : compiler.entity = ctx_ent(ctx, s1)
+			scrut_ty : compiler.entity = ctx_ent(ctx, s3)
+			u1_t : compiler.entity = compiler.entity_of(std.u1)
+			bp_t : compiler.entity = compiler.entity_of(std.byte_pointer)
+			jif_fn : compiler.entity = compiler.entity_of(std.jump_to_if)
+			is_single : std.u1 = std.integer.is_equal(lo, hi)
+			single_b : block = {
+				eq_fn : compiler.entity = compiler.entity_of(std.integer.is_equal)
+				rt_k : compiler.entity = emit_rt_const(blk, ins, scrut_ty, lo)
+				cond : compiler.entity = compiler.builder.create_call(blk, ins, u1_t, eq_fn)
+				_ : compiler.entity = compiler.builder.append_argument(cond, scrut)
+				_ : compiler.entity = compiler.builder.append_argument(cond, rt_k)
+				j : compiler.entity = compiler.builder.create_call(blk, ins, bp_t, jif_fn)
+				_ : compiler.entity = compiler.builder.append_argument(j, cond)
+				_ : compiler.entity = compiler.builder.append_argument(j, target_lbl)
+				_ : _ = std.block_result(std.nothing)
+			}
+			range_b : block = {
+				ge_fn : compiler.entity = compiler.entity_of(std.integer.is_greater_equal)
+				le_fn : compiler.entity = compiler.entity_of(std.integer.is_less_equal)
+				and_fn : compiler.entity = compiler.entity_of(std.logical_and)
+				rt_lo : compiler.entity = emit_rt_const(blk, ins, scrut_ty, lo)
+				rt_hi : compiler.entity = emit_rt_const(blk, ins, scrut_ty, hi)
+				c_lo : compiler.entity = compiler.builder.create_call(blk, ins, u1_t, ge_fn)
+				_ : compiler.entity = compiler.builder.append_argument(c_lo, scrut)
+				_ : compiler.entity = compiler.builder.append_argument(c_lo, rt_lo)
+				c_hi : compiler.entity = compiler.builder.create_call(blk, ins, u1_t, le_fn)
+				_ : compiler.entity = compiler.builder.append_argument(c_hi, scrut)
+				_ : compiler.entity = compiler.builder.append_argument(c_hi, rt_hi)
+				both : compiler.entity = compiler.builder.create_call(blk, ins, u1_t, and_fn)
+				_ : compiler.entity = compiler.builder.append_argument(both, c_lo)
+				_ : compiler.entity = compiler.builder.append_argument(both, c_hi)
+				j : compiler.entity = compiler.builder.create_call(blk, ins, bp_t, jif_fn)
+				_ : compiler.entity = compiler.builder.append_argument(j, both)
+				_ : compiler.entity = compiler.builder.append_argument(j, target_lbl)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_single, single_b, range_b)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Emits a linear chain of equality/range checks for normalized ranges `[l .. r)`, falling through to `default_lbl`.
+		emit_linear_t : type = (ctx: ctx_ptr, ins: compiler.entity, l: compiler.pointer_sized, r: compiler.pointer_sized) -> void
+		_ : type = compiler.always_comptime(emit_linear_t)
+		_ : type = std.functions.never_inline(emit_linear_t)
+		emit_linear : emit_linear_t = {
+			s0 : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			s4 : compiler.pointer_sized = 4
+			slot_lin : compiler.pointer_sized = 3
+			blk : compiler.entity = ctx_ent(ctx, s0)
+			def_lbl : compiler.entity = ctx_ent(ctx, s4)
+			lo_arr : u64_ptr = std.pointers.load_field(ctx, fld_lo_arr)
+			hi_arr : u64_ptr = std.pointers.load_field(ctx, fld_hi_arr)
+			lbl_arr : entity_ptr = std.pointers.load_field(ctx, fld_lbl_arr)
+			stats_p : ps_ptr = std.pointers.load_field(ctx, fld_stats_ptr)
+			do_emit : std.u1 = std.pointers.load_field(ctx, fld_emit_ir)
+			cnt : compiler.pointer_sized = std.integer.subtract(r, l)
+			_ : void = inc_stat(stats_p, slot_lin, cnt)
+			emit_b : block = {
+				i_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(i_s, l)
+				cond_i : block = {
+					i : compiler.pointer_sized = std.pointers.load(i_s)
+					ok : std.u1 = std.integer.is_less(i, r)
+					_ : _ = std.block_result(ok)
+				}
+				step_i : block = {
+					i : compiler.pointer_sized = std.pointers.load(i_s)
+					lp : u64_ptr = std.pointers.element_pointer(lo_arr, i)
+					hp : u64_ptr = std.pointers.element_pointer(hi_arr, i)
+					tp : entity_ptr = std.pointers.element_pointer(lbl_arr, i)
+					lo : std.numbers.u64 = std.pointers.load(lp)
+					hi : std.numbers.u64 = std.pointers.load(hp)
+					lbl : compiler.entity = std.pointers.load(tp)
+					_ : void = emit_range_check(ctx, ins, lo, hi, lbl)
+					ni : compiler.pointer_sized = std.integer.add(i, one)
+					_ : compiler.pointer_sized = std.pointers.store(i_s, ni)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond_i, step_i)
+				_ : void = emit_jump(blk, ins, def_lbl)
+				_ : _ = std.block_result(std.nothing)
+			}
+			noop : block = { _ : _ = std.block_result(std.nothing) ; }
+			_ : void = std.if(do_emit, emit_b, noop)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Emits a safe 64-bit bitmask test for ranges `[l .. r)` sharing a single `target_lbl` with `span <= 64`.
+		emit_bitmask_t : type = (ctx: ctx_ptr, ins: compiler.entity, l: compiler.pointer_sized, r: compiler.pointer_sized, base: std.numbers.u64, span: std.numbers.u64, target_lbl: compiler.entity) -> void
+		_ : type = compiler.always_comptime(emit_bitmask_t)
+		_ : type = std.functions.never_inline(emit_bitmask_t)
+		emit_bitmask : emit_bitmask_t = {
+			zero64 : std.numbers.u64 = 0
+			one64 : std.numbers.u64 = 1
+			s0 : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			s2 : compiler.pointer_sized = 2
+			s4 : compiler.pointer_sized = 4
+			slot_mask : compiler.pointer_sized = 1
+			blk : compiler.entity = ctx_ent(ctx, s0)
+			u_scrut : compiler.entity = ctx_ent(ctx, s2)
+			def_lbl : compiler.entity = ctx_ent(ctx, s4)
+			lo_arr : u64_ptr = std.pointers.load_field(ctx, fld_lo_arr)
+			hi_arr : u64_ptr = std.pointers.load_field(ctx, fld_hi_arr)
+			stats_p : ps_ptr = std.pointers.load_field(ctx, fld_stats_ptr)
+			do_emit : std.u1 = std.pointers.load_field(ctx, fld_emit_ir)
+			_ : void = inc_stat(stats_p, slot_mask, one)
+			emit_b : block = {
+				mask_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+				_ : std.numbers.u64 = std.pointers.store(mask_s, zero64)
+				i_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(i_s, l)
+				cond_i : block = {
+					i : compiler.pointer_sized = std.pointers.load(i_s)
+					ok : std.u1 = std.integer.is_less(i, r)
+					_ : _ = std.block_result(ok)
+				}
+				step_i : block = {
+					i : compiler.pointer_sized = std.pointers.load(i_s)
+					lp : u64_ptr = std.pointers.element_pointer(lo_arr, i)
+					hp : u64_ptr = std.pointers.element_pointer(hi_arr, i)
+					lo : std.numbers.u64 = std.pointers.load(lp)
+					hi : std.numbers.u64 = std.pointers.load(hp)
+					off_lo : std.numbers.u64 = std.integer.subtract(lo, base)
+					off_hi : std.numbers.u64 = std.integer.subtract(hi, base)
+					b_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+					_ : std.numbers.u64 = std.pointers.store(b_s, off_lo)
+					cond_b : block = {
+						b : std.numbers.u64 = std.pointers.load(b_s)
+						ok : std.u1 = std.integer.is_less_equal(b, off_hi)
+						_ : _ = std.block_result(ok)
+					}
+					step_b : block = {
+						b : std.numbers.u64 = std.pointers.load(b_s)
+						bit_v : std.numbers.u64 = std.shift_left(one64, b)
+						cur_m : std.numbers.u64 = std.pointers.load(mask_s)
+						nxt_m : std.numbers.u64 = std.bitwise_or(cur_m, bit_v)
+						_ : std.numbers.u64 = std.pointers.store(mask_s, nxt_m)
+						nb : std.numbers.u64 = std.integer.add(b, one64)
+						_ : std.numbers.u64 = std.pointers.store(b_s, nb)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.while(cond_b, step_b)
+					ni : compiler.pointer_sized = std.integer.add(i, one)
+					_ : compiler.pointer_sized = std.pointers.store(i_s, ni)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond_i, step_i)
+				mask : std.numbers.u64 = std.pointers.load(mask_s)
+				u64_t : compiler.entity = compiler.entity_of(std.numbers.u64)
+				u1_t : compiler.entity = compiler.entity_of(std.u1)
+				bp_t : compiler.entity = compiler.entity_of(std.byte_pointer)
+				sub_fn : compiler.entity = compiler.entity_of(std.integer.subtract)
+				ge_fn : compiler.entity = compiler.entity_of(std.integer.is_greater_equal)
+				shr_fn : compiler.entity = compiler.entity_of(std.shift_right)
+				and_fn : compiler.entity = compiler.entity_of(std.bitwise_and)
+				ne_fn : compiler.entity = compiler.entity_of(std.integer.is_not_equal)
+				jif_fn : compiler.entity = compiler.entity_of(std.jump_to_if)
+				rt_base : compiler.entity = emit_rt_const(blk, ins, u64_t, base)
+				shifted : compiler.entity = compiler.builder.create_call(blk, ins, u64_t, sub_fn)
+				_ : compiler.entity = compiler.builder.append_argument(shifted, u_scrut)
+				_ : compiler.entity = compiler.builder.append_argument(shifted, rt_base)
+				rt_span : compiler.entity = emit_rt_const(blk, ins, u64_t, span)
+				oob : compiler.entity = compiler.builder.create_call(blk, ins, u1_t, ge_fn)
+				_ : compiler.entity = compiler.builder.append_argument(oob, shifted)
+				_ : compiler.entity = compiler.builder.append_argument(oob, rt_span)
+				j_oob : compiler.entity = compiler.builder.create_call(blk, ins, bp_t, jif_fn)
+				_ : compiler.entity = compiler.builder.append_argument(j_oob, oob)
+				_ : compiler.entity = compiler.builder.append_argument(j_oob, def_lbl)
+				rt_mask : compiler.entity = emit_rt_const(blk, ins, u64_t, mask)
+				shr_v : compiler.entity = compiler.builder.create_call(blk, ins, u64_t, shr_fn)
+				_ : compiler.entity = compiler.builder.append_argument(shr_v, rt_mask)
+				_ : compiler.entity = compiler.builder.append_argument(shr_v, shifted)
+				rt_one : compiler.entity = emit_rt_const(blk, ins, u64_t, one64)
+				bit_res : compiler.entity = compiler.builder.create_call(blk, ins, u64_t, and_fn)
+				_ : compiler.entity = compiler.builder.append_argument(bit_res, shr_v)
+				_ : compiler.entity = compiler.builder.append_argument(bit_res, rt_one)
+				rt_zero : compiler.entity = emit_rt_const(blk, ins, u64_t, zero64)
+				hit : compiler.entity = compiler.builder.create_call(blk, ins, u1_t, ne_fn)
+				_ : compiler.entity = compiler.builder.append_argument(hit, bit_res)
+				_ : compiler.entity = compiler.builder.append_argument(hit, rt_zero)
+				j_hit : compiler.entity = compiler.builder.create_call(blk, ins, bp_t, jif_fn)
+				_ : compiler.entity = compiler.builder.append_argument(j_hit, hit)
+				_ : compiler.entity = compiler.builder.append_argument(j_hit, target_lbl)
+				_ : void = emit_jump(blk, ins, def_lbl)
+				_ : _ = std.block_result(std.nothing)
+			}
+			noop : block = { _ : _ = std.block_result(std.nothing) ; }
+			_ : void = std.if(do_emit, emit_b, noop)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Emits a dense `std.jump_table` call for normalized ranges `[l .. r)` with `span <= max_cluster_span`.
+		emit_dense_table_t : type = (ctx: ctx_ptr, ins: compiler.entity, l: compiler.pointer_sized, r: compiler.pointer_sized, base: std.numbers.u64, span: compiler.pointer_sized) -> void
+		_ : type = compiler.always_comptime(emit_dense_table_t)
+		_ : type = std.functions.never_inline(emit_dense_table_t)
+		emit_dense_table : emit_dense_table_t = {
+			zero : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			s2 : compiler.pointer_sized = 2
+			s4 : compiler.pointer_sized = 4
+			eight : compiler.pointer_sized = 8
+			one64 : std.numbers.u64 = 1
+			slot_tbl : compiler.pointer_sized = 0
+			blk : compiler.entity = ctx_ent(ctx, zero)
+			u_scrut : compiler.entity = ctx_ent(ctx, s2)
+			def_lbl : compiler.entity = ctx_ent(ctx, s4)
+			lo_arr : u64_ptr = std.pointers.load_field(ctx, fld_lo_arr)
+			hi_arr : u64_ptr = std.pointers.load_field(ctx, fld_hi_arr)
+			lbl_arr : entity_ptr = std.pointers.load_field(ctx, fld_lbl_arr)
+			stats_p : ps_ptr = std.pointers.load_field(ctx, fld_stats_ptr)
+			do_emit : std.u1 = std.pointers.load_field(ctx, fld_emit_ir)
+			_ : void = inc_stat(stats_p, slot_tbl, one)
+			emit_b : block = {
+				arr_bytes : compiler.pointer_sized = std.integer.multiply(span, eight)
+				raw : std.byte_pointer = std.os.heap.allocate(arr_bytes, eight)
+				slots : entity_ptr = std.reinterpret_bits(raw)
+				k_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(k_s, zero)
+				cond_init : block = {
+					k : compiler.pointer_sized = std.pointers.load(k_s)
+					ok : std.u1 = std.integer.is_less(k, span)
+					_ : _ = std.block_result(ok)
+				}
+				step_init : block = {
+					k : compiler.pointer_sized = std.pointers.load(k_s)
+					sp : entity_ptr = std.pointers.element_pointer(slots, k)
+					_ : compiler.entity = std.pointers.store(sp, def_lbl)
+					nk : compiler.pointer_sized = std.integer.add(k, one)
+					_ : compiler.pointer_sized = std.pointers.store(k_s, nk)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond_init, step_init)
+
+				i_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(i_s, l)
+				cond_fill : block = {
+					i : compiler.pointer_sized = std.pointers.load(i_s)
+					ok : std.u1 = std.integer.is_less(i, r)
+					_ : _ = std.block_result(ok)
+				}
+				step_fill : block = {
+					i : compiler.pointer_sized = std.pointers.load(i_s)
+					lp : u64_ptr = std.pointers.element_pointer(lo_arr, i)
+					hp : u64_ptr = std.pointers.element_pointer(hi_arr, i)
+					tp : entity_ptr = std.pointers.element_pointer(lbl_arr, i)
+					lo : std.numbers.u64 = std.pointers.load(lp)
+					hi : std.numbers.u64 = std.pointers.load(hp)
+					lbl : compiler.entity = std.pointers.load(tp)
+					off_lo : std.numbers.u64 = std.integer.subtract(lo, base)
+					off_hi : std.numbers.u64 = std.integer.subtract(hi, base)
+					o_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+					_ : std.numbers.u64 = std.pointers.store(o_s, off_lo)
+					cond_o : block = {
+						o : std.numbers.u64 = std.pointers.load(o_s)
+						ok : std.u1 = std.integer.is_less_equal(o, off_hi)
+						_ : _ = std.block_result(ok)
+					}
+					step_o : block = {
+						o : std.numbers.u64 = std.pointers.load(o_s)
+						idx_ps : compiler.pointer_sized = std.reinterpret_bits(o)
+						sp : entity_ptr = std.pointers.element_pointer(slots, idx_ps)
+						_ : compiler.entity = std.pointers.store(sp, lbl)
+						no : std.numbers.u64 = std.integer.add(o, one64)
+						_ : std.numbers.u64 = std.pointers.store(o_s, no)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.while(cond_o, step_o)
+					ni : compiler.pointer_sized = std.integer.add(i, one)
+					_ : compiler.pointer_sized = std.pointers.store(i_s, ni)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond_fill, step_fill)
+
+				u64_t : compiler.entity = compiler.entity_of(std.numbers.u64)
+				ps_t : compiler.entity = compiler.entity_of(std.pointer_sized)
+				void_t : compiler.entity = compiler.entity_of(void)
+				sub_fn : compiler.entity = compiler.entity_of(std.integer.subtract)
+				jtab_fn : compiler.entity = compiler.entity_of(std.jump_table)
+				rt_base : compiler.entity = emit_rt_const(blk, ins, u64_t, base)
+				shifted64 : compiler.entity = compiler.builder.create_call(blk, ins, u64_t, sub_fn)
+				_ : compiler.entity = compiler.builder.append_argument(shifted64, u_scrut)
+				_ : compiler.entity = compiler.builder.append_argument(shifted64, rt_base)
+
+				ps_bits : compiler.pointer_sized = std.meta.types.size_bits(ps_t)
+				%64 : compiler.pointer_sized = 64
+				is_64 : std.u1 = std.integer.is_equal(ps_bits, %64)
+				idx_64 : block = {
+					same_ent : std.u1 = compiler.handle_equal(ps_t, u64_t)
+					direct_b : block = { _ : _ = std.block_result(shifted64) ; }
+					cast_b : block = {
+						reint_fn : compiler.entity = compiler.entity_of(std.reinterpret_bits)
+						r_e : compiler.entity = compiler.builder.create_call(blk, ins, ps_t, reint_fn)
+						_ : compiler.entity = compiler.builder.append_argument(r_e, shifted64)
+						_ : _ = std.block_result(r_e)
+					}
+					out_e : compiler.entity = std.if(same_ent, direct_b, cast_b)
+					_ : _ = std.block_result(out_e)
+				}
+				idx_32 : block = {
+					u1_t : compiler.entity = compiler.entity_of(std.u1)
+					bp_t : compiler.entity = compiler.entity_of(std.byte_pointer)
+					ge_fn : compiler.entity = compiler.entity_of(std.integer.is_greater_equal)
+					jif_fn : compiler.entity = compiler.entity_of(std.jump_to_if)
+					trunc_fn : compiler.entity = compiler.entity_of(std.numbers.truncate)
+					span64 : std.numbers.u64 = std.reinterpret_bits(span)
+					rt_span : compiler.entity = emit_rt_const(blk, ins, u64_t, span64)
+					oob : compiler.entity = compiler.builder.create_call(blk, ins, u1_t, ge_fn)
+					_ : compiler.entity = compiler.builder.append_argument(oob, shifted64)
+					_ : compiler.entity = compiler.builder.append_argument(oob, rt_span)
+					j_oob : compiler.entity = compiler.builder.create_call(blk, ins, bp_t, jif_fn)
+					_ : compiler.entity = compiler.builder.append_argument(j_oob, oob)
+					_ : compiler.entity = compiler.builder.append_argument(j_oob, def_lbl)
+					tr : compiler.entity = compiler.builder.create_call(blk, ins, ps_t, trunc_fn)
+					_ : compiler.entity = compiler.builder.append_argument(tr, shifted64)
+					_ : _ = std.block_result(tr)
+				}
+				idx_arg : compiler.entity = std.if(is_64, idx_64, idx_32)
+
+				jt : compiler.entity = compiler.builder.create_call(blk, ins, void_t, jtab_fn)
+				_ : compiler.entity = compiler.builder.append_argument(jt, idx_arg)
+				_ : compiler.entity = compiler.builder.append_argument(jt, def_lbl)
+				_ : compiler.entity = compiler.builder.add_extra_successor(jt, def_lbl)
+				_ : compiler.pointer_sized = std.pointers.store(k_s, zero)
+				cond_arg : block = {
+					k : compiler.pointer_sized = std.pointers.load(k_s)
+					ok : std.u1 = std.integer.is_less(k, span)
+					_ : _ = std.block_result(ok)
+				}
+				step_arg : block = {
+					k : compiler.pointer_sized = std.pointers.load(k_s)
+					sp : entity_ptr = std.pointers.element_pointer(slots, k)
+					lbl : compiler.entity = std.pointers.load(sp)
+					_ : compiler.entity = compiler.builder.append_argument(jt, lbl)
+					_ : compiler.entity = compiler.builder.add_extra_successor(jt, lbl)
+					nk : compiler.pointer_sized = std.integer.add(k, one)
+					_ : compiler.pointer_sized = std.pointers.store(k_s, nk)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond_arg, step_arg)
+				_ : void = std.os.heap.free(raw)
+				_ : _ = std.block_result(std.nothing)
+			}
+			noop : block = { _ : _ = std.block_result(std.nothing) ; }
+			_ : void = std.if(do_emit, emit_b, noop)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Recursively partitions sorted, normalized ranges `[l .. r)` into jump tables, bitmasks, BST splits, and linear chains.
+		emit_region_t : type = (ctx: ctx_ptr, ins: compiler.entity, l: compiler.pointer_sized, r: compiler.pointer_sized) -> void
+		_ : type = compiler.always_comptime(emit_region_t)
+		_ : type = std.functions.never_inline(emit_region_t)
+		emit_region : emit_region_t = {
+			zero : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			two : compiler.pointer_sized = 2
+			three : compiler.pointer_sized = 3
+			four : compiler.pointer_sized = 4
+			five : compiler.pointer_sized = 5
+			zero64 : std.numbers.u64 = 0
+			one64 : std.numbers.u64 = 1
+			four64 : std.numbers.u64 = 4
+			%64 : std.numbers.u64 = 64
+			%100 : std.numbers.u64 = 100
+			%40 : std.numbers.u64 = 40
+			%75 : std.numbers.u64 = 75
+			gap_thresh : std.numbers.u64 = 8
+			blk : compiler.entity = ctx_ent(ctx, zero)
+			scrut : compiler.entity = ctx_ent(ctx, one)
+			scrut_ty : compiler.entity = ctx_ent(ctx, three)
+			def_lbl : compiler.entity = ctx_ent(ctx, four)
+			lo_arr : u64_ptr = std.pointers.load_field(ctx, fld_lo_arr)
+			hi_arr : u64_ptr = std.pointers.load_field(ctx, fld_hi_arr)
+			lbl_arr : entity_ptr = std.pointers.load_field(ctx, fld_lbl_arr)
+			stats_p : ps_ptr = std.pointers.load_field(ctx, fld_stats_ptr)
+			do_emit : std.u1 = std.pointers.load_field(ctx, fld_emit_ir)
+			policy : std.numbers.u8 = std.pointers.load_field(ctx, fld_policy)
+			noop : block = { _ : _ = std.block_result(std.nothing) ; }
+
+			n : compiler.pointer_sized = std.integer.subtract(r, l)
+			is_zero : std.u1 = std.integer.is_equal(n, zero)
+			empty_b : block = {
+				e_j : block = {
+					_ : void = emit_jump(blk, ins, def_lbl)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(do_emit, e_j, noop)
+				_ : _ = std.block_result(std.nothing)
+			}
+			non_empty_b : block = {
+				is_one : std.u1 = std.integer.is_equal(n, one)
+				one_b : block = {
+					_ : void = emit_linear(ctx, ins, l, r)
+					_ : _ = std.block_result(std.nothing)
+				}
+				multi_b : block = {
+					rm1 : compiler.pointer_sized = std.integer.subtract(r, one)
+					p_first_lo : u64_ptr = std.pointers.element_pointer(lo_arr, l)
+					p_last_hi : u64_ptr = std.pointers.element_pointer(hi_arr, rm1)
+					p_first_lbl : entity_ptr = std.pointers.element_pointer(lbl_arr, l)
+					base_u : std.numbers.u64 = std.pointers.load(p_first_lo)
+					last_u : std.numbers.u64 = std.pointers.load(p_last_hi)
+					first_lbl : compiler.entity = std.pointers.load(p_first_lbl)
+					span_m1 : std.numbers.u64 = std.integer.subtract(last_u, base_u)
+
+					same_s : u1_ptr = std.stack.allocate(std.u1)
+					cov_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+					i_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+					_ : std.u1 = std.pointers.store(same_s, std.true)
+					_ : std.numbers.u64 = std.pointers.store(cov_s, zero64)
+					_ : compiler.pointer_sized = std.pointers.store(i_s, l)
+					cond_scan : block = {
+						i : compiler.pointer_sized = std.pointers.load(i_s)
+						ok : std.u1 = std.integer.is_less(i, r)
+						_ : _ = std.block_result(ok)
+					}
+					step_scan : block = {
+						i : compiler.pointer_sized = std.pointers.load(i_s)
+						lp : u64_ptr = std.pointers.element_pointer(lo_arr, i)
+						hp : u64_ptr = std.pointers.element_pointer(hi_arr, i)
+						tp : entity_ptr = std.pointers.element_pointer(lbl_arr, i)
+						lo_i : std.numbers.u64 = std.pointers.load(lp)
+						hi_i : std.numbers.u64 = std.pointers.load(hp)
+						lbl_i : compiler.entity = std.pointers.load(tp)
+						eq_lbl : std.u1 = compiler.handle_equal(lbl_i, first_lbl)
+						cur_same : std.u1 = std.pointers.load(same_s)
+						nxt_same : std.u1 = std.logical_and(cur_same, eq_lbl)
+						_ : std.u1 = std.pointers.store(same_s, nxt_same)
+						diff_i : std.numbers.u64 = std.integer.subtract(hi_i, lo_i)
+						len_i : std.numbers.u64 = std.integer.add(diff_i, one64)
+						cur_cov : std.numbers.u64 = std.pointers.load(cov_s)
+						nxt_cov : std.numbers.u64 = std.integer.add(cur_cov, len_i)
+						_ : std.numbers.u64 = std.pointers.store(cov_s, nxt_cov)
+						ni : compiler.pointer_sized = std.integer.add(i, one)
+						_ : compiler.pointer_sized = std.pointers.store(i_s, ni)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.while(cond_scan, step_scan)
+					all_same : std.u1 = std.pointers.load(same_s)
+					covered : std.numbers.u64 = std.pointers.load(cov_s)
+
+					fits_mask : std.u1 = std.integer.is_less(span_m1, %64)
+					use_mask : std.u1 = std.logical_and(all_same, fits_mask)
+					mask_b : block = {
+						span64 : std.numbers.u64 = std.integer.add(span_m1, one64)
+						_ : void = emit_bitmask(ctx, ins, l, r, base_u, span64, first_lbl)
+						_ : _ = std.block_result(std.nothing)
+					}
+					after_mask_b : block = {
+						max_u64 : std.numbers.u64 = std.reinterpret_bits(max_cluster_span)
+						fits_tbl : std.u1 = std.integer.is_less(span_m1, max_u64)
+						is_size : std.u1 = std.integer.is_equal(policy, policies.size)
+						min_n_sz : block = { _ : _ = std.block_result(five) ; }
+						min_n_sp : block = { _ : _ = std.block_result(four) ; }
+						min_n : compiler.pointer_sized = std.if(is_size, min_n_sz, min_n_sp)
+						pct_sz : block = { _ : _ = std.block_result(%75) ; }
+						pct_sp : block = { _ : _ = std.block_result(%40) ; }
+						min_pct : std.numbers.u64 = std.if(is_size, pct_sz, pct_sp)
+						span_u64 : std.numbers.u64 = std.integer.add(span_m1, one64)
+						lhs_den : std.numbers.u64 = std.integer.multiply(covered, %100)
+						rhs_den : std.numbers.u64 = std.integer.multiply(span_u64, min_pct)
+						dense_ok : std.u1 = std.integer.is_greater_equal(lhs_den, rhs_den)
+						cnt_ok : std.u1 = std.integer.is_greater_equal(n, min_n)
+						is_speed : std.u1 = std.integer.is_equal(policy, policies.speed)
+						n_ge3 : std.u1 = std.integer.is_greater_equal(n, three)
+						cov_ge4 : std.u1 = std.integer.is_greater_equal(covered, four64)
+						speed_3_a : std.u1 = std.logical_and(is_speed, n_ge3)
+						speed_3 : std.u1 = std.logical_and(speed_3_a, cov_ge4)
+						enough_cases : std.u1 = std.logical_or(cnt_ok, speed_3)
+						tbl_a : std.u1 = std.logical_and(fits_tbl, dense_ok)
+						use_tbl : std.u1 = std.logical_and(tbl_a, enough_cases)
+						tbl_b : block = {
+							span_ps : compiler.pointer_sized = std.reinterpret_bits(span_u64)
+							_ : void = emit_dense_table(ctx, ins, l, r, base_u, span_ps)
+							_ : _ = std.block_result(std.nothing)
+						}
+						after_tbl_b : block = {
+							is_small : std.u1 = std.integer.is_less_equal(n, three)
+							lin_b : block = {
+								_ : void = emit_linear(ctx, ins, l, r)
+								_ : _ = std.block_result(std.nothing)
+							}
+							split_b : block = {
+								half : compiler.pointer_sized = std.integer.divide(n, two)
+								mid_default : compiler.pointer_sized = std.integer.add(l, half)
+								best_k_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+								best_gap_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+								k_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+								l_p1 : compiler.pointer_sized = std.integer.add(l, one)
+								_ : compiler.pointer_sized = std.pointers.store(best_k_s, mid_default)
+								_ : std.numbers.u64 = std.pointers.store(best_gap_s, zero64)
+								_ : compiler.pointer_sized = std.pointers.store(k_s, l_p1)
+								cond_g : block = {
+									k : compiler.pointer_sized = std.pointers.load(k_s)
+									ok : std.u1 = std.integer.is_less(k, r)
+									_ : _ = std.block_result(ok)
+								}
+								step_g : block = {
+									k : compiler.pointer_sized = std.pointers.load(k_s)
+									km1 : compiler.pointer_sized = std.integer.subtract(k, one)
+									p_prev_hi : u64_ptr = std.pointers.element_pointer(hi_arr, km1)
+									p_cur_lo : u64_ptr = std.pointers.element_pointer(lo_arr, k)
+									prev_hi : std.numbers.u64 = std.pointers.load(p_prev_hi)
+									cur_lo : std.numbers.u64 = std.pointers.load(p_cur_lo)
+									raw_diff : std.numbers.u64 = std.integer.subtract(cur_lo, prev_hi)
+									gap : std.numbers.u64 = std.integer.subtract(raw_diff, one64)
+									cur_best : std.numbers.u64 = std.pointers.load(best_gap_s)
+									better : std.u1 = std.integer.is_greater(gap, cur_best)
+									upd_g : block = {
+										_ : std.numbers.u64 = std.pointers.store(best_gap_s, gap)
+										_ : compiler.pointer_sized = std.pointers.store(best_k_s, k)
+										_ : _ = std.block_result(std.nothing)
+									}
+									_ : void = std.if(better, upd_g, noop)
+									nk : compiler.pointer_sized = std.integer.add(k, one)
+									_ : compiler.pointer_sized = std.pointers.store(k_s, nk)
+									_ : _ = std.block_result(std.nothing)
+								}
+								_ : void = std.while(cond_g, step_g)
+								max_gap : std.numbers.u64 = std.pointers.load(best_gap_s)
+								use_gap : std.u1 = std.integer.is_greater_equal(max_gap, gap_thresh)
+								gap_pick : block = {
+									bk : compiler.pointer_sized = std.pointers.load(best_k_s)
+									_ : _ = std.block_result(bk)
+								}
+								mid_pick : block = { _ : _ = std.block_result(mid_default) ; }
+								split_k : compiler.pointer_sized = std.if(use_gap, gap_pick, mid_pick)
+
+								slot_bst : compiler.pointer_sized = 2
+								_ : void = inc_stat(stats_p, slot_bst, one)
+								emit_bst : block = {
+									label_t : compiler.entity = compiler.entity_of(compiler.label)
+									pl_fn : compiler.entity = compiler.entity_of(std.place_label)
+									u1_t : compiler.entity = compiler.entity_of(std.u1)
+									bp_t : compiler.entity = compiler.entity_of(std.byte_pointer)
+									ge_fn : compiler.entity = compiler.entity_of(std.integer.is_greater_equal)
+									jif_fn : compiler.entity = compiler.entity_of(std.jump_to_if)
+									right_lbl : compiler.entity = compiler.builder.create_call(blk, ins, label_t, pl_fn)
+									p_piv : u64_ptr = std.pointers.element_pointer(lo_arr, split_k)
+									piv_bits : std.numbers.u64 = std.pointers.load(p_piv)
+									rt_piv : compiler.entity = emit_rt_const(blk, right_lbl, scrut_ty, piv_bits)
+									go_right : compiler.entity = compiler.builder.create_call(blk, right_lbl, u1_t, ge_fn)
+									_ : compiler.entity = compiler.builder.append_argument(go_right, scrut)
+									_ : compiler.entity = compiler.builder.append_argument(go_right, rt_piv)
+									j_r : compiler.entity = compiler.builder.create_call(blk, right_lbl, bp_t, jif_fn)
+									_ : compiler.entity = compiler.builder.append_argument(j_r, go_right)
+									_ : compiler.entity = compiler.builder.append_argument(j_r, right_lbl)
+									_ : void = emit_region(ctx, right_lbl, l, split_k)
+									_ : void = emit_region(ctx, ins, split_k, r)
+									_ : _ = std.block_result(std.nothing)
+								}
+								plan_bst : block = {
+									_ : void = emit_region(ctx, ins, l, split_k)
+									_ : void = emit_region(ctx, ins, split_k, r)
+									_ : _ = std.block_result(std.nothing)
+								}
+								_ : void = std.if(do_emit, emit_bst, plan_bst)
+								_ : _ = std.block_result(std.nothing)
+							}
+							_ : void = std.if(is_small, lin_b, split_b)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(use_tbl, tbl_b, after_tbl_b)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(use_mask, mask_b, after_mask_b)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_one, one_b, multi_b)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_zero, empty_b, non_empty_b)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Sorts normalized ranges ascending by `lo` (insertion sort) and coalesces adjacent same-target ranges.
+		sort_and_coalesce_t : type = (lo_arr: u64_ptr, hi_arr: u64_ptr, lbl_arr: entity_ptr, count: compiler.pointer_sized, is_signed: std.u1) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(sort_and_coalesce_t)
+		_ : type = std.functions.never_inline(sort_and_coalesce_t)
+		sort_and_coalesce : sort_and_coalesce_t = {
+			zero : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			one64 : std.numbers.u64 = 1
+			is_z : std.u1 = std.integer.is_equal(count, zero)
+			ret_z : block = { _ : _ = std.block_result(zero) ; }
+			work_b : block = {
+				i_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(i_s, one)
+				cond_i : block = {
+					i : compiler.pointer_sized = std.pointers.load(i_s)
+					ok : std.u1 = std.integer.is_less(i, count)
+					_ : _ = std.block_result(ok)
+				}
+				step_i : block = {
+					i : compiler.pointer_sized = std.pointers.load(i_s)
+					p_li : u64_ptr = std.pointers.element_pointer(lo_arr, i)
+					p_hi : u64_ptr = std.pointers.element_pointer(hi_arr, i)
+					p_ti : entity_ptr = std.pointers.element_pointer(lbl_arr, i)
+					k_lo : std.numbers.u64 = std.pointers.load(p_li)
+					k_hi : std.numbers.u64 = std.pointers.load(p_hi)
+					k_lbl : compiler.entity = std.pointers.load(p_ti)
+					j_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+					_ : compiler.pointer_sized = std.pointers.store(j_s, i)
+					cond_j : block = {
+						j : compiler.pointer_sized = std.pointers.load(j_s)
+						gt0 : std.u1 = std.integer.is_greater(j, zero)
+						chk_b : block = {
+							jm1 : compiler.pointer_sized = std.integer.subtract(j, one)
+							p_lj : u64_ptr = std.pointers.element_pointer(lo_arr, jm1)
+							prev_lo : std.numbers.u64 = std.pointers.load(p_lj)
+							swap_need : std.u1 = key_less(k_lo, prev_lo, is_signed)
+							_ : _ = std.block_result(swap_need)
+						}
+						no_b : block = { _ : _ = std.block_result(std.false) ; }
+						ok : std.u1 = std.if(gt0, chk_b, no_b)
+						_ : _ = std.block_result(ok)
+					}
+					step_j : block = {
+						j : compiler.pointer_sized = std.pointers.load(j_s)
+						jm1 : compiler.pointer_sized = std.integer.subtract(j, one)
+						p_l_dst : u64_ptr = std.pointers.element_pointer(lo_arr, j)
+						p_h_dst : u64_ptr = std.pointers.element_pointer(hi_arr, j)
+						p_t_dst : entity_ptr = std.pointers.element_pointer(lbl_arr, j)
+						p_l_src : u64_ptr = std.pointers.element_pointer(lo_arr, jm1)
+						p_h_src : u64_ptr = std.pointers.element_pointer(hi_arr, jm1)
+						p_t_src : entity_ptr = std.pointers.element_pointer(lbl_arr, jm1)
+						vl : std.numbers.u64 = std.pointers.load(p_l_src)
+						vh : std.numbers.u64 = std.pointers.load(p_h_src)
+						vt : compiler.entity = std.pointers.load(p_t_src)
+						_ : std.numbers.u64 = std.pointers.store(p_l_dst, vl)
+						_ : std.numbers.u64 = std.pointers.store(p_h_dst, vh)
+						_ : compiler.entity = std.pointers.store(p_t_dst, vt)
+						_ : compiler.pointer_sized = std.pointers.store(j_s, jm1)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.while(cond_j, step_j)
+					j_fin : compiler.pointer_sized = std.pointers.load(j_s)
+					p_l_f : u64_ptr = std.pointers.element_pointer(lo_arr, j_fin)
+					p_h_f : u64_ptr = std.pointers.element_pointer(hi_arr, j_fin)
+					p_t_f : entity_ptr = std.pointers.element_pointer(lbl_arr, j_fin)
+					_ : std.numbers.u64 = std.pointers.store(p_l_f, k_lo)
+					_ : std.numbers.u64 = std.pointers.store(p_h_f, k_hi)
+					_ : compiler.entity = std.pointers.store(p_t_f, k_lbl)
+					ni : compiler.pointer_sized = std.integer.add(i, one)
+					_ : compiler.pointer_sized = std.pointers.store(i_s, ni)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond_i, step_i)
+
+				out_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(out_s, one)
+				_ : compiler.pointer_sized = std.pointers.store(i_s, one)
+				cond_m : block = {
+					i : compiler.pointer_sized = std.pointers.load(i_s)
+					ok : std.u1 = std.integer.is_less(i, count)
+					_ : _ = std.block_result(ok)
+				}
+				step_m : block = {
+					i : compiler.pointer_sized = std.pointers.load(i_s)
+					o_cnt : compiler.pointer_sized = std.pointers.load(out_s)
+					prev_i : compiler.pointer_sized = std.integer.subtract(o_cnt, one)
+					p_prev_h : u64_ptr = std.pointers.element_pointer(hi_arr, prev_i)
+					p_prev_t : entity_ptr = std.pointers.element_pointer(lbl_arr, prev_i)
+					p_cur_l : u64_ptr = std.pointers.element_pointer(lo_arr, i)
+					p_cur_h : u64_ptr = std.pointers.element_pointer(hi_arr, i)
+					p_cur_t : entity_ptr = std.pointers.element_pointer(lbl_arr, i)
+					prev_h : std.numbers.u64 = std.pointers.load(p_prev_h)
+					prev_t : compiler.entity = std.pointers.load(p_prev_t)
+					cur_l : std.numbers.u64 = std.pointers.load(p_cur_l)
+					cur_h : std.numbers.u64 = std.pointers.load(p_cur_h)
+					cur_t : compiler.entity = std.pointers.load(p_cur_t)
+					same_t : std.u1 = compiler.handle_equal(prev_t, cur_t)
+					overlaps : std.u1 = key_le(cur_l, prev_h, is_signed)
+					diff_adj : std.numbers.u64 = std.integer.subtract(cur_l, prev_h)
+					gt_prev : std.u1 = key_less(prev_h, cur_l, is_signed)
+					eq_one : std.u1 = std.integer.is_equal(diff_adj, one64)
+					adjacent : std.u1 = std.logical_and(gt_prev, eq_one)
+					touching : std.u1 = std.logical_or(overlaps, adjacent)
+					can_merge : std.u1 = std.logical_and(same_t, touching)
+					merge_b : block = {
+						ext : std.u1 = key_less(prev_h, cur_h, is_signed)
+						set_h : block = {
+							_ : std.numbers.u64 = std.pointers.store(p_prev_h, cur_h)
+							_ : _ = std.block_result(std.nothing)
+						}
+						noop_m : block = { _ : _ = std.block_result(std.nothing) ; }
+						_ : void = std.if(ext, set_h, noop_m)
+						_ : _ = std.block_result(std.nothing)
+					}
+					push_b : block = {
+						p_dl : u64_ptr = std.pointers.element_pointer(lo_arr, o_cnt)
+						p_dh : u64_ptr = std.pointers.element_pointer(hi_arr, o_cnt)
+						p_dt : entity_ptr = std.pointers.element_pointer(lbl_arr, o_cnt)
+						_ : std.numbers.u64 = std.pointers.store(p_dl, cur_l)
+						_ : std.numbers.u64 = std.pointers.store(p_dh, cur_h)
+						_ : compiler.entity = std.pointers.store(p_dt, cur_t)
+						no : compiler.pointer_sized = std.integer.add(o_cnt, one)
+						_ : compiler.pointer_sized = std.pointers.store(out_s, no)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(can_merge, merge_b, push_b)
+					ni : compiler.pointer_sized = std.integer.add(i, one)
+					_ : compiler.pointer_sized = std.pointers.store(i_s, ni)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond_m, step_m)
+				res : compiler.pointer_sized = std.pointers.load(out_s)
+				_ : _ = std.block_result(res)
+			}
+			out : compiler.pointer_sized = std.if(is_z, ret_z, work_b)
+			_ : _ = std.return(out)
+		}
+
+		// Core driver shared by `emit_switch_policy` and `plan_switch`.
+		run_switch_t : type = (blk: compiler.entity, ins: compiler.entity, scrut: compiler.entity, scrut_ty: compiler.entity, is_signed: std.u1, default_lbl: compiler.entity, case_lo: i64_ptr, case_hi: i64_ptr, case_labels: entity_ptr, case_count: compiler.pointer_sized, policy: std.numbers.u8, emit_ir: std.u1) -> plan_stats
+		_ : type = compiler.always_comptime(run_switch_t)
+		_ : type = std.functions.never_inline(run_switch_t)
+		run_switch : run_switch_t = {
+			zero : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			two : compiler.pointer_sized = 2
+			three : compiler.pointer_sized = 3
+			four : compiler.pointer_sized = 4
+			five : compiler.pointer_sized = 5
+			eight : compiler.pointer_sized = 8
+			st_bytes : compiler.pointer_sized = std.integer.multiply(five, eight)
+			st_raw : std.byte_pointer = std.os.heap.allocate(st_bytes, eight)
+			st_arr : ps_ptr = std.reinterpret_bits(st_raw)
+			k_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(k_s, zero)
+			cond_z : block = {
+				k : compiler.pointer_sized = std.pointers.load(k_s)
+				ok : std.u1 = std.integer.is_less(k, five)
+				_ : _ = std.block_result(ok)
+			}
+			step_z : block = {
+				k : compiler.pointer_sized = std.pointers.load(k_s)
+				p : ps_ptr = std.pointers.element_pointer(st_arr, k)
+				_ : compiler.pointer_sized = std.pointers.store(p, zero)
+				nk : compiler.pointer_sized = std.integer.add(k, one)
+				_ : compiler.pointer_sized = std.pointers.store(k_s, nk)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond_z, step_z)
+
+			has_cases : std.u1 = std.integer.is_greater(case_count, zero)
+			empty_case_b : block = {
+				emit_def : block = {
+					_ : void = emit_jump(blk, ins, default_lbl)
+					_ : _ = std.block_result(std.nothing)
+				}
+				noop_e : block = { _ : _ = std.block_result(std.nothing) ; }
+				_ : void = std.if(emit_ir, emit_def, noop_e)
+				_ : _ = std.block_result(std.nothing)
+			}
+			non_empty_case_b : block = {
+				arr_bytes : compiler.pointer_sized = std.integer.multiply(case_count, eight)
+				lo_raw : std.byte_pointer = std.os.heap.allocate(arr_bytes, eight)
+				hi_raw : std.byte_pointer = std.os.heap.allocate(arr_bytes, eight)
+				lbl_raw : std.byte_pointer = std.os.heap.allocate(arr_bytes, eight)
+				ents_raw : std.byte_pointer = std.os.heap.allocate(st_bytes, eight)
+				lo_arr : u64_ptr = std.reinterpret_bits(lo_raw)
+				hi_arr : u64_ptr = std.reinterpret_bits(hi_raw)
+				lbl_arr : entity_ptr = std.reinterpret_bits(lbl_raw)
+				ents_arr : entity_ptr = std.reinterpret_bits(ents_raw)
+
+				n_valid_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(n_valid_s, zero)
+				_ : compiler.pointer_sized = std.pointers.store(k_s, zero)
+				cond_cp : block = {
+					k : compiler.pointer_sized = std.pointers.load(k_s)
+					ok : std.u1 = std.integer.is_less(k, case_count)
+					_ : _ = std.block_result(ok)
+				}
+				step_cp : block = {
+					k : compiler.pointer_sized = std.pointers.load(k_s)
+					p_sl : i64_ptr = std.pointers.element_pointer(case_lo, k)
+					p_sh : i64_ptr = std.pointers.element_pointer(case_hi, k)
+					p_st : entity_ptr = std.pointers.element_pointer(case_labels, k)
+					s_lo : std.numbers.i64 = std.pointers.load(p_sl)
+					s_hi : std.numbers.i64 = std.pointers.load(p_sh)
+					s_lbl : compiler.entity = std.pointers.load(p_st)
+					u_lo : std.numbers.u64 = std.reinterpret_bits(s_lo)
+					u_hi : std.numbers.u64 = std.reinterpret_bits(s_hi)
+					valid : std.u1 = key_le(u_lo, u_hi, is_signed)
+					keep_r : block = {
+						nv : compiler.pointer_sized = std.pointers.load(n_valid_s)
+						p_dl : u64_ptr = std.pointers.element_pointer(lo_arr, nv)
+						p_dh : u64_ptr = std.pointers.element_pointer(hi_arr, nv)
+						p_dt : entity_ptr = std.pointers.element_pointer(lbl_arr, nv)
+						_ : std.numbers.u64 = std.pointers.store(p_dl, u_lo)
+						_ : std.numbers.u64 = std.pointers.store(p_dh, u_hi)
+						_ : compiler.entity = std.pointers.store(p_dt, s_lbl)
+						nnv : compiler.pointer_sized = std.integer.add(nv, one)
+						_ : compiler.pointer_sized = std.pointers.store(n_valid_s, nnv)
+						_ : _ = std.block_result(std.nothing)
+					}
+					skip_r : block = { _ : _ = std.block_result(std.nothing) ; }
+					_ : void = std.if(valid, keep_r, skip_r)
+					nk : compiler.pointer_sized = std.integer.add(k, one)
+					_ : compiler.pointer_sized = std.pointers.store(k_s, nk)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond_cp, step_cp)
+				n_valid : compiler.pointer_sized = std.pointers.load(n_valid_s)
+				m : compiler.pointer_sized = sort_and_coalesce(lo_arr, hi_arr, lbl_arr, n_valid, is_signed)
+				_ : void = inc_stat(st_arr, four, m)
+
+				is_ct : std.u1 = std.integer.is_equal(policy, policies.constant_time)
+				not_ct : std.u1 = std.logical_not(is_ct)
+				m_ge2 : std.u1 = std.integer.is_greater_equal(m, two)
+				need_u_a : std.u1 = std.logical_and(emit_ir, not_ct)
+				need_u : std.u1 = std.logical_and(need_u_a, m_ge2)
+				make_u : block = {
+					u : compiler.entity = emit_u64_scrutinee(blk, ins, scrut, scrut_ty, is_signed)
+					_ : _ = std.block_result(u)
+				}
+				keep_u : block = { _ : _ = std.block_result(scrut) ; }
+				u_scrut : compiler.entity = std.if(need_u, make_u, keep_u)
+
+				pe0 : entity_ptr = std.pointers.element_pointer(ents_arr, zero)
+				pe1 : entity_ptr = std.pointers.element_pointer(ents_arr, one)
+				pe2 : entity_ptr = std.pointers.element_pointer(ents_arr, two)
+				pe3 : entity_ptr = std.pointers.element_pointer(ents_arr, three)
+				pe4 : entity_ptr = std.pointers.element_pointer(ents_arr, four)
+				_ : compiler.entity = std.pointers.store(pe0, blk)
+				_ : compiler.entity = std.pointers.store(pe1, scrut)
+				_ : compiler.entity = std.pointers.store(pe2, u_scrut)
+				_ : compiler.entity = std.pointers.store(pe3, scrut_ty)
+				_ : compiler.entity = std.pointers.store(pe4, default_lbl)
+
+				ctx_s : ctx_ptr = std.stack.allocate(plan_ctx)
+				_ : entity_ptr = std.pointers.store_field(ctx_s, fld_ents, ents_arr)
+				_ : u64_ptr = std.pointers.store_field(ctx_s, fld_lo_arr, lo_arr)
+				_ : u64_ptr = std.pointers.store_field(ctx_s, fld_hi_arr, hi_arr)
+				_ : entity_ptr = std.pointers.store_field(ctx_s, fld_lbl_arr, lbl_arr)
+				_ : ps_ptr = std.pointers.store_field(ctx_s, fld_stats_ptr, st_arr)
+				_ : std.u1 = std.pointers.store_field(ctx_s, fld_is_signed, is_signed)
+				_ : std.u1 = std.pointers.store_field(ctx_s, fld_emit_ir, emit_ir)
+				_ : std.numbers.u8 = std.pointers.store_field(ctx_s, fld_policy, policy)
+
+				ct_b : block = {
+					_ : void = emit_linear(ctx_s, ins, zero, m)
+					_ : _ = std.block_result(std.nothing)
+				}
+				norm_b : block = {
+					_ : void = emit_region(ctx_s, ins, zero, m)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_ct, ct_b, norm_b)
+
+				_ : void = std.os.heap.free(lo_raw)
+				_ : void = std.os.heap.free(hi_raw)
+				_ : void = std.os.heap.free(lbl_raw)
+				_ : void = std.os.heap.free(ents_raw)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(has_cases, non_empty_case_b, empty_case_b)
+
+			p0 : ps_ptr = std.pointers.element_pointer(st_arr, zero)
+			p1 : ps_ptr = std.pointers.element_pointer(st_arr, one)
+			p2 : ps_ptr = std.pointers.element_pointer(st_arr, two)
+			p3 : ps_ptr = std.pointers.element_pointer(st_arr, three)
+			p4 : ps_ptr = std.pointers.element_pointer(st_arr, four)
+			v0 : compiler.pointer_sized = std.pointers.load(p0)
+			v1 : compiler.pointer_sized = std.pointers.load(p1)
+			v2 : compiler.pointer_sized = std.pointers.load(p2)
+			v3 : compiler.pointer_sized = std.pointers.load(p3)
+			v4 : compiler.pointer_sized = std.pointers.load(p4)
+			_ : void = std.os.heap.free(st_raw)
+			res : plan_stats = plan_stats(v0, v1, v2, v3, v4)
+			_ : _ = std.return(res)
+		}
+
+		// Returns the statement count of `blk`, or 0 when absent.
+		block_count_t : type = (blk: compiler.entity) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(block_count_t)
+		_ : type = std.functions.never_inline(block_count_t)
+		block_count : block_count_t = {
+			zero : compiler.pointer_sized = 0
+			has_b : std.u1 = compiler.attributes.has(blk, compiler.attributes.core.id_block)
+			yes_b : block = {
+				info : compiler.attributes.core.block = compiler.attributes.get(blk, compiler.attributes.core.id_block)
+				cnt : compiler.pointer_sized = compiler.field_of(info, fld_blk_cnt)
+				_ : _ = std.block_result(cnt)
+			}
+			no_b : block = { _ : _ = std.block_result(zero) ; }
+			out : compiler.pointer_sized = std.if(has_b, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Resolves effective policy on `blk`, letting `compiler.attributes.core.block_passes` override (`OPT-Block`).
+		effective_policy_t : type = (blk: compiler.entity, requested: std.numbers.u8) -> std.numbers.u8
+		_ : type = compiler.always_comptime(effective_policy_t)
+		_ : type = std.functions.never_inline(effective_policy_t)
+		effective_policy : effective_policy_t = {
+			has_bp : std.u1 = compiler.attributes.has(blk, compiler.attributes.core.id_block_passes)
+			check_b : block = {
+				bp : compiler.attributes.core.block_passes = compiler.attributes.get(blk, compiler.attributes.core.id_block_passes)
+				names : compiler.byte_pointer = compiler.field_of(bp, fld_bp_names)
+				kw_ct : compiler.byte_pointer = "constant_time"
+				kw_sz : compiler.byte_pointer = "size"
+				is_ct : std.u1 = str_contains(names, kw_ct)
+				is_sz : std.u1 = str_contains(names, kw_sz)
+				b_sz : block = { _ : _ = std.block_result(policies.size) ; }
+				b_req : block = { _ : _ = std.block_result(requested) ; }
+				r_sz : std.numbers.u8 = std.if(is_sz, b_sz, b_req)
+				b_ct : block = { _ : _ = std.block_result(policies.constant_time) ; }
+				b_rsz : block = { _ : _ = std.block_result(r_sz) ; }
+				r_ct : std.numbers.u8 = std.if(is_ct, b_ct, b_rsz)
+				_ : _ = std.block_result(r_ct)
+			}
+			keep_b : block = { _ : _ = std.block_result(requested) ; }
+			out : std.numbers.u8 = std.if(has_bp, check_b, keep_b)
+			_ : _ = std.return(out)
+		}
+
+		// Recursively scans `blk` and its nested blocks, lowering every statement carrying `switch_header`.
+		lower_block_switches_t : type = (blk: compiler.entity) -> void
+		_ : type = compiler.always_comptime(lower_block_switches_t)
+		_ : type = std.functions.never_inline(lower_block_switches_t)
+		lower_block_switches : lower_block_switches_t = {
+			zero : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			two : compiler.pointer_sized = 2
+			eight : compiler.pointer_sized = 8
+			noop : block = { _ : _ = std.block_result(std.nothing) ; }
+			i_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(i_s, zero)
+			cond_i : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				cnt : compiler.pointer_sized = block_count(blk)
+				ok : std.u1 = std.integer.is_less(i, cnt)
+				_ : _ = std.block_result(ok)
+			}
+			step_i : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				stmt : compiler.entity = compiler.builder.statement_at(blk, i)
+				is_sw : std.u1 = compiler.attributes.has(stmt, id_switch_header)
+				sw_b : block = {
+					hdr_raw : compiler.pointer_sized = compiler.attributes.get(stmt, id_switch_header)
+					m_ff : compiler.pointer_sized = 255
+					m_s : compiler.pointer_sized = 256
+					pol_ps : compiler.pointer_sized = std.bitwise_and(hdr_raw, m_ff)
+					req_pol : std.numbers.u8 = std.numbers.truncate(pol_ps)
+					s_masked : compiler.pointer_sized = std.bitwise_and(hdr_raw, m_s)
+					is_signed : std.u1 = std.integer.is_not_equal(s_masked, zero)
+					pol : std.numbers.u8 = effective_policy(blk, req_pol)
+					ci : compiler.attributes.core.call_information = compiler.attributes.get(stmt, compiler.attributes.core.id_call_information)
+					argc : compiler.pointer_sized = compiler.field_of(ci, fld_ci_argc)
+					scrut : compiler.entity = compiler.builder.argument_at(stmt, zero)
+					def_lbl : compiler.entity = compiler.builder.argument_at(stmt, one)
+					ty_info : compiler.attributes.core.type_of = compiler.attributes.get(scrut, compiler.attributes.core.id_type_of)
+					scrut_ty : compiler.entity = compiler.field_of(ty_info, fld_ty_ent)
+					has_c : std.u1 = std.integer.is_greater(argc, two)
+					nc_yes : block = {
+						d : compiler.pointer_sized = std.integer.subtract(argc, two)
+						_ : _ = std.block_result(d)
+					}
+					nc_no : block = { _ : _ = std.block_result(zero) ; }
+					ncases : compiler.pointer_sized = std.if(has_c, nc_yes, nc_no)
+					any_c : std.u1 = std.integer.is_greater(ncases, zero)
+					an_yes : block = { _ : _ = std.block_result(ncases) ; }
+					an_no : block = { _ : _ = std.block_result(one) ; }
+					alloc_n : compiler.pointer_sized = std.if(any_c, an_yes, an_no)
+					alloc_bytes : compiler.pointer_sized = std.integer.multiply(alloc_n, eight)
+					lo_raw : std.byte_pointer = std.os.heap.allocate(alloc_bytes, eight)
+					hi_raw : std.byte_pointer = std.os.heap.allocate(alloc_bytes, eight)
+					lb_raw : std.byte_pointer = std.os.heap.allocate(alloc_bytes, eight)
+					lo_p : i64_ptr = std.reinterpret_bits(lo_raw)
+					hi_p : i64_ptr = std.reinterpret_bits(hi_raw)
+					lb_p : entity_ptr = std.reinterpret_bits(lb_raw)
+					k_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+					_ : compiler.pointer_sized = std.pointers.store(k_s, zero)
+					cond_k : block = {
+						k : compiler.pointer_sized = std.pointers.load(k_s)
+						ok : std.u1 = std.integer.is_less(k, ncases)
+						_ : _ = std.block_result(ok)
+					}
+					step_k : block = {
+						k : compiler.pointer_sized = std.pointers.load(k_s)
+						arg_i : compiler.pointer_sized = std.integer.add(k, two)
+						ce : compiler.entity = compiler.builder.argument_at(stmt, arg_i)
+						clo : std.numbers.i64 = compiler.attributes.get(ce, id_switch_case_lo)
+						chi : std.numbers.i64 = compiler.attributes.get(ce, id_switch_case_hi)
+						clb : compiler.entity = compiler.attributes.get(ce, id_switch_case_target)
+						p_l : i64_ptr = std.pointers.element_pointer(lo_p, k)
+						p_h : i64_ptr = std.pointers.element_pointer(hi_p, k)
+						p_t : entity_ptr = std.pointers.element_pointer(lb_p, k)
+						_ : std.numbers.i64 = std.pointers.store(p_l, clo)
+						_ : std.numbers.i64 = std.pointers.store(p_h, chi)
+						_ : compiler.entity = std.pointers.store(p_t, clb)
+						nk : compiler.pointer_sized = std.integer.add(k, one)
+						_ : compiler.pointer_sized = std.pointers.store(k_s, nk)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.while(cond_k, step_k)
+					_ : plan_stats = run_switch(blk, stmt, scrut, scrut_ty, is_signed, def_lbl, lo_p, hi_p, lb_p, ncases, pol, std.true)
+					_ : std.u1 = compiler.builder.remove_statement(blk, stmt)
+					_ : void = std.os.heap.free(lo_raw)
+					_ : void = std.os.heap.free(hi_raw)
+					_ : void = std.os.heap.free(lb_raw)
+					_ : _ = std.block_result(std.nothing)
+				}
+				other_b : block = {
+					has_sub : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_block)
+					is_td : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_type_definition)
+					not_td : std.u1 = std.logical_not(is_td)
+					recur : std.u1 = std.logical_and(has_sub, not_td)
+					rec_b : block = {
+						_ : void = lower_block_switches(stmt)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(recur, rec_b, noop)
+					ni : compiler.pointer_sized = std.integer.add(i, one)
+					_ : compiler.pointer_sized = std.pointers.store(i_s, ni)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_sw, sw_b, other_b)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond_i, step_i)
+			_ : _ = std.return(std.nothing)
+		}
+	}
+
+	// Emits partitioned switch IR before `insert_before` in `blk` using explicit `policy` (`policies.speed`, `policies.size`, or `policies.constant_time`), returning lowering summary statistics.
+	emit_switch_policy_t : type = (blk: compiler.entity, insert_before: compiler.entity, scrutinee: compiler.entity, scrutinee_type: compiler.entity, is_signed: std.u1, default_label: compiler.entity, case_lo: i64_ptr, case_hi: i64_ptr, case_labels: entity_ptr, case_count: compiler.pointer_sized, policy: std.numbers.u8) -> plan_stats
+	_ : type = compiler.always_comptime(emit_switch_policy_t)
+	_ : type = std.functions.never_inline(emit_switch_policy_t)
+	// Lowers a multi-way switch into `blk` before `insert_before` under the specified policy and returns `plan_stats`.
+	export emit_switch_policy : emit_switch_policy_t = {
+		res : plan_stats = detail.run_switch(blk, insert_before, scrutinee, scrutinee_type, is_signed, default_label, case_lo, case_hi, case_labels, case_count, policy, std.true)
+		_ : _ = std.return(res)
+	}
+
+	// Convenience wrapper over `emit_switch_policy` using `policies.speed`.
+	emit_switch_t : type = (blk: compiler.entity, insert_before: compiler.entity, scrutinee: compiler.entity, scrutinee_type: compiler.entity, is_signed: std.u1, default_label: compiler.entity, case_lo: i64_ptr, case_hi: i64_ptr, case_labels: entity_ptr, case_count: compiler.pointer_sized) -> plan_stats
+	_ : type = compiler.always_comptime(emit_switch_t)
+	_ : type = std.functions.never_inline(emit_switch_t)
+	// Lowers a multi-way switch into `blk` before `insert_before` using `policies.speed` and returns `plan_stats`.
+	export emit_switch : emit_switch_t = {
+		res : plan_stats = detail.run_switch(blk, insert_before, scrutinee, scrutinee_type, is_signed, default_label, case_lo, case_hi, case_labels, case_count, policies.speed, std.true)
+		_ : _ = std.return(res)
+	}
+
+	// Computes dispatch lowering statistics for a case set without mutating any IR block.
+	plan_switch_t : type = (is_signed: std.u1, case_lo: i64_ptr, case_hi: i64_ptr, case_labels: entity_ptr, case_count: compiler.pointer_sized, policy: std.numbers.u8) -> plan_stats
+	_ : type = compiler.always_comptime(plan_switch_t)
+	_ : type = std.functions.never_inline(plan_switch_t)
+	// Plans a multi-way switch without emitting IR and returns `plan_stats`.
+	export plan_switch : plan_switch_t = {
+		inv : compiler.entity = compiler.invalid_entity
+		res : plan_stats = detail.run_switch(inv, inv, inv, inv, is_signed, inv, case_lo, case_hi, case_labels, case_count, policy, std.false)
+		_ : _ = std.return(res)
+	}
+
+	// Pass signature for `compiler.levels.bind_pass`.
+	pass_t : type = (root: std.meta.entity) -> void
+	_ : type = compiler.always_comptime(pass_t)
+	// Block-level lowering pass that rewrites `switch_placeholder` calls carrying `switch_header` and case attributes in place (`OPT-Block`).
+	export lower_switches : pass_t = {
+		_ : void = detail.lower_block_switches(root)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Block-level lowering pass variant matching `pass_names.lower_switches_size` for `OPT-Block` schedules.
+	export lower_switches_size : pass_t = {
+		_ : void = detail.lower_block_switches(root)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Block-level lowering pass variant matching `pass_names.lower_switches_constant_time` for `OPT-Block` schedules.
+	export lower_switches_constant_time : pass_t = {
+		_ : void = detail.lower_block_switches(root)
+		_ : _ = std.return(std.nothing)
+	}
+
+	_ : pass_t = compiler.levels.bind_pass(lower_switches, pass_names.lower_switches)
+	_ : pass_t = compiler.levels.bind_pass(lower_switches_size, pass_names.lower_switches_size)
+	_ : pass_t = compiler.levels.bind_pass(lower_switches_constant_time, pass_names.lower_switches_constant_time)
+}

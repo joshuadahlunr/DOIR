@@ -124,13 +124,14 @@ struct SectionContribution {
 	bool partialReported; /// Whether an `O-Fixup` diagnostic was already reported for `partial`.
 }
 
-/// Everything one query-owned emission unit wrote: isolated per-section byte buffers, relocations, and entity spans (`O-Fixup`, `O-Reloc`, `AT-Core`).
+/// Everything one query-owned emission unit wrote: isolated per-section byte buffers, relocations, local label targets, and entity spans (`O-Fixup`, `O-Reloc`, `AT-Core`).
 struct Contribution {
 	fp.dynarray.DynamicArray!SectionContribution sections; /// Per-section buffers written by this contribution; owned.
 	fp.dynarray.DynamicArray!Relocation relocations; /// Relocations emitted against this contribution; owned.
 	fp.dynarray.DynamicArray!SpanEntry spans; /// Per-entity emitted byte spans within this contribution; owned.
+	fp.dynarray.DynamicArray!SpanEntry localLabels; /// Cross-section local label offsets promoted to placed symbols (`O-Reloc`); owned.
 
-	/// Remaps every entity id held inside `sections`, `relocations`, and `spans` (`E-Remap`).
+	/// Remaps every entity id held inside `sections`, `relocations`, `spans`, and `localLabels` (`E-Remap`).
 	///
 	/// Params:
 	///   self = Contribution to remap in place.
@@ -148,9 +149,10 @@ struct Contribution {
 		foreach (ref part; fp.dynarray.slice(self.sections)) SectionContribution.remapEntities(part, remap);
 		foreach (ref reloc; fp.dynarray.slice(self.relocations)) Relocation.remapEntities(reloc, remap);
 		foreach (ref span; fp.dynarray.slice(self.spans)) SpanEntry.remapEntities(span, remap);
+		foreach (ref label; fp.dynarray.slice(self.localLabels)) SpanEntry.remapEntities(label, remap);
 	}
 
-	/// Hashes section bytes, relocations, and spans for `fp.lifecycle.contentHash`.
+	/// Hashes section bytes, relocations, local labels, and spans for `fp.lifecycle.contentHash`.
 	///
 	/// Params:
 	///   self = Contribution to hash.
@@ -180,6 +182,11 @@ struct Contribution {
 			hash = fp.algorithms.combine(hash, span.section);
 			hash = fp.algorithms.combine(hash, span.startOffset);
 			hash = fp.algorithms.combine(hash, span.endOffset);
+		}
+		foreach (ref label; fp.dynarray.slice(self.localLabels)) {
+			hash = fp.algorithms.combine(hash, label.entity);
+			hash = fp.algorithms.combine(hash, label.section);
+			hash = fp.algorithms.combine(hash, label.startOffset);
 		}
 		return cast(size_t) hash;
 	}
@@ -927,7 +934,32 @@ bool stampCodeSpans(ref doir.core.evaluation.Evaluation evaluation, ref const Pl
 	return true;
 }
 
-/// Frees every section buffer, relocation list, and span list owned by `contribution`, leaving it empty.
+/// Records a cross-section local label symbol inside `contribution` so `placeSections` resolves relocations targeting it (`O-Reloc`).
+///
+/// Params:
+///   contribution = Isolated contribution owning the local label.
+///   label = Placed local label entity.
+///   section = Section handle holding the placed label.
+///   byteOffset = Byte offset of the label within `section`.
+///
+/// Returns: False on allocation refusal.
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// static import fp.dynarray;
+/// Contribution contribution;
+/// scope(exit) free(contribution);
+/// assert(recordLocalLabel(contribution, ecrs.registry.EntityId(5), 0, 16));
+/// assert(fp.dynarray.size(contribution.localLabels) == 1);
+/// ---
+bool recordLocalLabel(ref Contribution contribution, ecrs.registry.EntityId label, size_t section, ulong byteOffset) {
+	if (label == ecrs.registry.invalidEntity) return true;
+	foreach (ref existing; fp.dynarray.slice(contribution.localLabels))
+		if (existing.entity == label) return true;
+	return fp.dynarray.pushBack(contribution.localLabels, SpanEntry([label], section, byteOffset, byteOffset));
+}
+
+/// Frees every section buffer, relocation list, local label list, and span list owned by `contribution`, leaving it empty.
 ///
 /// Params:
 ///   contribution = The contribution to free.
@@ -942,6 +974,7 @@ void free(ref Contribution contribution) {
 	fp.dynarray.free(contribution.sections);
 	fp.dynarray.free(contribution.relocations);
 	fp.dynarray.free(contribution.spans);
+	fp.dynarray.free(contribution.localLabels);
 	contribution = Contribution.init;
 }
 
@@ -976,7 +1009,8 @@ bool contributionEqual(ref const Contribution first, ref const Contribution seco
 			|| leftRelocs[i].target != rightRelocs[i].target || leftRelocs[i].kind != rightRelocs[i].kind
 			|| leftRelocs[i].addend != rightRelocs[i].addend)
 			return false;
-	return spansEqual(fp.dynarray.slice(first.spans), fp.dynarray.slice(second.spans));
+	return spansEqual(fp.dynarray.slice(first.spans), fp.dynarray.slice(second.spans))
+		&& spansEqual(fp.dynarray.slice(first.localLabels), fp.dynarray.slice(second.localLabels));
 }
 
 /// Appends every byte buffer and relocation in `contribution` onto `emission`'s sections, adjusting relocation offsets by each section's starting size.
@@ -2206,6 +2240,11 @@ private bool placeContributions(ref doir.core.evaluation.Evaluation evaluation, 
 					return false;
 				}
 			}
+			foreach (ref localLabel; fp.dynarray.slice(item.contribution.localLabels)) {
+				if (localLabel.section != part.section || findPlacedSymbol(output, localLabel.entity) !is null) continue;
+				if (!addPlacedSymbol(evaluation, output, localLabel.entity, part.section, startOffset + localLabel.startOffset, 0, false, null, ecrs.registry.invalidEntity))
+					return false;
+			}
 			if (!appendContributionSpans(evaluation, *item.contribution, item.symbol, part.section, startOffset, partSize, output.spans))
 				return false;
 		}
@@ -3191,4 +3230,58 @@ version(unittest) {
 	const helperSymbol = findPlacedSymbol(placed, helperEntity);
 	assert(helperSymbol !is null, "finds placed helper symbol");
 	assert(patched == cast(uint) (helperSymbol.offset - 1 + 3), "kind 64 relocation patched bytes in place");
+}
+
+@system unittest { // Wave F: Contribution.localLabels promotes cross-section .rodata -> .text local-label pcRelative32 relocations cleanly
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings);
+	scope(exit) doir.core.evaluation.free(evaluation);
+
+	Emission emission;
+	scope(exit) free(emission);
+	Section textSection, rodataSection;
+	textSection.name = fp.string.clone(".text").get;
+	textSection.flags = SectionFlags.executable;
+	textSection.alignment = 16;
+	rodataSection.name = fp.string.clone(".rodata").get;
+	rodataSection.flags = 0;
+	rodataSection.alignment = 16;
+	assert(fp.dynarray.pushBack(emission.sections, textSection), "adds text section");
+	assert(fp.dynarray.pushBack(emission.sections, rodataSection), "adds rodata section");
+
+	immutable fnEntity = ecrs.context.addEntity(store);
+	immutable caseLabel = ecrs.context.addEntity(store);
+	Contribution contrib;
+	scope(exit) free(contrib);
+	SectionContribution textPart, roPart;
+	textPart.section = 0;
+	roPart.section = 1;
+	immutable ubyte[12] textBytes = [0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xB8, 0x2A, 0x00, 0x00];
+	immutable ubyte[8] roBytes = [0, 0, 0, 0, 0, 0, 0, 0];
+	assert(fp.dynarray.concatenate(textPart.bytes, textBytes[]), "fills text bytes");
+	assert(fp.dynarray.concatenate(roPart.bytes, roBytes[]), "fills rodata table bytes");
+	assert(fp.dynarray.pushBack(contrib.sections, textPart), "attaches text part");
+	assert(fp.dynarray.pushBack(contrib.sections, roPart), "attaches rodata part");
+	assert(recordLocalLabel(contrib, caseLabel, 0, 8), "records caseLabel at .text+8");
+	// Table entry 1 at .rodata+4 holds `caseLabel - .rodata+0` via pcRelative32 with addend +4.
+	assert(fp.dynarray.pushBack(contrib.relocations, Relocation([fnEntity, caseLabel], 1, 4, RelocationKind.pcRelative32, 4)), "adds .rodata -> .text pcRelative32 reloc");
+
+	PlacedContribution[1] items = [PlacedContribution(fnEntity, &contrib)];
+	PlacedObject placed;
+	scope(exit) free(placed);
+	assert(placeSections(evaluation, emission, ecrs.registry.invalidEntity, fnEntity, items[], null, placed), "places cross-section local label cleanly");
+	assert(fp.dynarray.size(placed.relocations) == 0, "cross-section local label relocation resolved in place");
+	const labelSym = findPlacedSymbol(placed, caseLabel);
+	assert(labelSym !is null, "local label promoted to PlacedSymbol");
+	assert(labelSym.section == 0, "local label section is .text");
+	assert(labelSym.offset == 8, "local label offset is .text+8");
+	const roPlaced = placed.sections[1];
+	const roSlice = fp.dynarray.slice(roPlaced.bytes);
+	immutable int disp = cast(int) (roSlice[4] | (cast(uint) roSlice[5] << 8) | (cast(uint) roSlice[6] << 16) | (cast(uint) roSlice[7] << 24));
+	immutable ulong targetAddr = placed.sections[labelSym.section].address + labelSym.offset;
+	immutable long expected = cast(long) targetAddr - cast(long) roPlaced.address;
+	assert(cast(long) disp == expected, "disp32 matches exact cross-section target - tableBase displacement");
 }

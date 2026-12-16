@@ -1576,7 +1576,7 @@ private bool intervalsOverlap(ref const Interval left, ref const Interval right)
 // --- pass 1: value discovery and virtual register assignment -----------------
 
 private bool producesRuntimeValue(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity, const(char)[] path, const(char)[] builtin) {
-	if (path == "place_label" || path == "jump_to" || path == "jump_to_if" || path == "return" || path == "halt" || builtin == "return" || builtin == "assembler.share_register" || builtin == "assembler.pin_register")
+	if (path == "place_label" || path == "jump_to" || path == "jump_to_if" || path == "jump_table" || path == "return" || path == "halt" || builtin == "return" || builtin == "assembler.share_register" || builtin == "assembler.pin_register")
 		return false;
 	const declared = ecrs.context.findComponent!(doir.core.components.ast.TypeOf)(*evaluation.store, entity);
 	if (declared is null) return false;
@@ -1592,7 +1592,7 @@ private bool producesRuntimeValue(ref doir.core.evaluation.Evaluation evaluation
 
 private bool isCallClobberingStatement(ref const Allocator state, ecrs.registry.EntityId statement, ecrs.registry.EntityId callee, const(char)[] path, const(char)[] builtin) {
 	if (doir.core.lowering.isIndirectCall(*state.lowered, statement)) return true;
-	if (ecrs.context.hasComponent!(doir.core.components.lowering.ExtraSuccessor)(*state.evaluation.store, statement)) return true;
+	if (path != "jump_table" && ecrs.context.hasComponent!(doir.core.components.lowering.ExtraSuccessor)(*state.evaluation.store, statement)) return true;
 	if (ecrs.context.hasComponent!(doir.core.components.types.BoundQuery)(*state.evaluation.store, callee)) return true;
 	if (path == "float.remainder" || fp.string.startsWith(path, "os.")) return true;
 	if (builtin.length != 0 && builtin != "assembler.share_register" && builtin != "assembler.pin_register") return true;

@@ -1149,6 +1149,8 @@ passes : namespace = {
 					is_br : std.u1 = std.logical_or(m_sbr, m_cbr)
 					jt_ent : compiler.entity = compiler.entity_of(std.jump_to)
 					is_jt : std.u1 = compiler.handle_equal(callee, jt_ent)
+					jtab_ent : compiler.entity = compiler.entity_of(std.jump_table)
+					is_jtab : std.u1 = compiler.handle_equal(callee, jtab_ent)
 					jr_ent : compiler.entity = compiler.entity_of(std.jump_relative)
 					is_jr : std.u1 = compiler.handle_equal(callee, jr_ent)
 					br_u : block = {
@@ -1164,17 +1166,28 @@ passes : namespace = {
 							n : compiler.pointer_sized = unwind_defers(cur_head, block_entity, stmt, t_blk, m1)
 							_ : _ = std.block_result(n)
 						}
-						rel_or_fn : block = {
-							jr_u : block = { _ : _ = std.block_result(zero) ; }
-							fn_u : block = {
-								m2 : std.u8 = 2
-								n : compiler.pointer_sized = unwind_defers(cur_head, block_entity, stmt, compiler.invalid_entity, m2)
+						jtab_or_other : block = {
+							jtab_u : block = {
+								lbl : compiler.entity = compiler.builder.argument_at(stmt, next_one)
+								t_blk : compiler.entity = parent_of(lbl)
+								m1 : std.u8 = 1
+								n : compiler.pointer_sized = unwind_defers(cur_head, block_entity, stmt, t_blk, m1)
 								_ : _ = std.block_result(n)
 							}
-							n : compiler.pointer_sized = std.if(is_jr, jr_u, fn_u)
+							rel_or_fn : block = {
+								jr_u : block = { _ : _ = std.block_result(zero) ; }
+								fn_u : block = {
+									m2 : std.u8 = 2
+									n : compiler.pointer_sized = unwind_defers(cur_head, block_entity, stmt, compiler.invalid_entity, m2)
+									_ : _ = std.block_result(n)
+								}
+								n : compiler.pointer_sized = std.if(is_jr, jr_u, fn_u)
+								_ : _ = std.block_result(n)
+							}
+							n : compiler.pointer_sized = std.if(is_jtab, jtab_u, rel_or_fn)
 							_ : _ = std.block_result(n)
 						}
-						n : compiler.pointer_sized = std.if(is_jt, jt_u, rel_or_fn)
+						n : compiler.pointer_sized = std.if(is_jt, jt_u, jtab_or_other)
 						_ : _ = std.block_result(n)
 					}
 					inserted : compiler.pointer_sized = std.if(is_br, br_u, non_br_u)

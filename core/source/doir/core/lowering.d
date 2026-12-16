@@ -172,9 +172,9 @@ bool isIntrinsicPrimitive(const(char)[] path) {
 		return path != "pointers.read_only";
 	if (fp.string.startsWith(path, "variadic."))
 		return path != "variadic.available";
-	static immutable string[22] exact = [
+	static immutable string[23] exact = [
 		"return", "block_result", "run_block", "if", "while", "for",
-		"place_label", "jump_to", "jump_to_if", "halt",
+		"place_label", "jump_to", "jump_to_if", "jump_table", "halt",
 		"comptime_to_runtime", "copy",
 		"bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_not",
 		"shift_left", "shift_right", "logical_and", "logical_or", "logical_not",
@@ -1750,6 +1750,19 @@ private Lowered lowerTargetCall(ref State state, ecrs.registry.EntityId line, ec
 	return Lowered.pending;
 }
 
+// Preserves `C-Order` inside `LowerMode.comptime` bodies after earlier statements have been emitted.
+private bool isComptimeOrderedUserCall(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, ulong flags) {
+	if (state.mode != LowerMode.comptime || path.length != 0 || (flags & doir.core.components.ast.Flags.Pure) != 0)
+		return false;
+	auto store = state.evaluation.store;
+	if (!doir.core.evaluation.hasBody(*store, callee) || state.lowered.root == ecrs.registry.invalidEntity)
+		return false;
+	if (fp.dynarray.size(ecrs.context.getComponent!(doir.core.components.ast.Block)(*store, state.lowered.root).related) == 0)
+		return false;
+	immutable retType = resolvedLineType(state, line);
+	return retType != doir.core.resolution.builtinNamed(*state.evaluation, "type") && !isNonScalarComptimeParam(*state.evaluation, retType);
+}
+
 // bounded: `maxDepth`, through `inlineUserCall`
 private Lowered lowerCallOrFold(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(Binding)[] given, bool hasRuntime, size_t depth, RegionMode mode, ref Yield yield) {
 	auto evaluation = state.evaluation;
@@ -1772,7 +1785,7 @@ private Lowered lowerCallOrFold(ref State state, ecrs.registry.EntityId line, ec
 	immutable inlineBody = state.mode == LowerMode.runtime && (flags & doir.core.components.ast.Flags.Inline) != 0
 		&& (flags & doir.core.components.ast.Flags.AlwaysComptime) == 0 && doir.core.evaluation.hasBody(*store, callee)
 		&& !isIntrinsicPrimitive(path);
-	if (!hasRuntime && !deferHook && !neverComptime && !inlineBody && !isHostExternal && !isPerExecutionPrimitive(path, state.mode)) {
+	if (!hasRuntime && !deferHook && !neverComptime && !inlineBody && !isHostExternal && !isComptimeOrderedUserCall(state, line, callee, path, flags) && !isPerExecutionPrimitive(path, state.mode)) {
 		immutable folded = foldCallLine(state, line, given, false);
 		if (folded != Lowered.pending) return folded;
 	}
@@ -1817,6 +1830,10 @@ private Lowered foldCallLine(ref State state, ecrs.registry.EntityId line, const
 			if (isTypedValue && result.entity != ecrs.registry.invalidEntity)
 				result.entity = resolveTypeEntity(state, result.entity);
 			immutable type = isTypedValue ? result.entity : resolvedLineType(state, line);
+			if (result.kind == doir.core.components.semantics.ComptimeKind.entity
+				&& isPlaceLabelEntity(*evaluation, result.entity)
+				&& withinRoot(*evaluation.store, result.entity, state.lowered.root))
+				return pushBinding(state, Binding(line, result.entity, type, doir.core.components.semantics.Comptime.init, BindingKind.label)) ? Lowered.done : Lowered.failed;
 			return pushBinding(state, Binding(line, ecrs.registry.invalidEntity, type, result, BindingKind.comptime)) ? Lowered.done : Lowered.failed;
 		case doir.core.folding.Folding.notACall, doir.core.folding.Folding.failed: return Lowered.failed;
 		case doir.core.folding.Folding.pending: return Lowered.pending;
@@ -2133,7 +2150,95 @@ private Lowered validateVariadicPrimitive(ref State state, ecrs.registry.EntityI
 	return Lowered.done;
 }
 
+private bool isPlaceLabelEntity(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId entity) {
+	if (entity == ecrs.registry.invalidEntity) return false;
+	const call = ecrs.context.findComponent!(doir.core.components.ast.Call)(*evaluation.store, entity);
+	if (call is null) return false;
+	char[256] pathBuf;
+	return doir.core.folding.stdPath(evaluation, doir.core.types.through(*evaluation.store, call.callee), pathBuf) == "place_label";
+}
+
+private ecrs.registry.EntityId resolveLabelBinding(ref State state, ref const Binding bound) {
+	if (bound.kind == BindingKind.label) return bound.loweredEntity;
+	if (bound.kind == BindingKind.comptime && bound.value.kind == doir.core.components.semantics.ComptimeKind.entity
+		&& isPlaceLabelEntity(*state.evaluation, bound.value.entity))
+		return bound.value.entity;
+	return ecrs.registry.invalidEntity;
+}
+
+private bool appendExtraSuccessorsUnique(ref State state, ecrs.registry.EntityId statement, const(ecrs.registry.EntityId)[] targets) {
+	auto store = state.evaluation.store;
+	auto extra = ecrs.context.ensureComponent!(doir.core.components.lowering.ExtraSuccessor)(*store, statement);
+	if (extra is null) {
+		state.evaluation.refused = true;
+		return false;
+	}
+	foreach (target; targets) {
+		bool seen = false;
+		foreach (existing; fp.dynarray.slice(extra.related))
+			if (existing == target) { seen = true; break; }
+		if (!seen && !fp.dynarray.pushBack(extra.related, target)) {
+			state.evaluation.refused = true;
+			return false;
+		}
+	}
+	return true;
+}
+
+private Lowered emitJumpTableStatement(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(Binding)[] given) {
+	if (given.length < 2)
+		return failLowering(*state.evaluation, line, "B-Label: `std.jump_table` requires an index and a default target label", "pass index, default label, and target labels");
+	Binding indexEntry = given[0];
+	if (state.mode == LowerMode.runtime && indexEntry.kind == BindingKind.comptime
+		&& indexEntry.value.kind != doir.core.components.semantics.ComptimeKind.entity
+		&& indexEntry.value.kind != doir.core.components.semantics.ComptimeKind.none) {
+		immutable runtimeIdx = materializeRuntimeBound(state, line, indexEntry);
+		if (runtimeIdx == ecrs.registry.invalidEntity)
+			return failLowering(*state.evaluation, line, "WF-ToRuntime: a constant is an operand of runtime code here, without `std.comptime_to_runtime`", "name the constant and convert it with `std.comptime_to_runtime` first");
+		indexEntry = Binding(indexEntry.source, runtimeIdx, indexEntry.type, doir.core.components.semantics.Comptime.init, BindingKind.runtime);
+	}
+	immutable indexOperand = materializeOperand(state, line, indexEntry);
+	if (indexOperand == ecrs.registry.invalidEntity) return Lowered.failed;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) operands;
+	scope(exit) fp.dynarray.free(operands);
+	if (!fp.dynarray.pushBack(operands, indexOperand)) return refuseLowering(*state.evaluation);
+	immutable defaultLabel = resolveLabelBinding(state, given[1]);
+	if (defaultLabel == ecrs.registry.invalidEntity)
+		return failLowering(*state.evaluation, line, "B-Label: `std.jump_table` default target must be a label declared with `std.place_label`", "pass a label from `std.place_label()`");
+	if (!fp.dynarray.pushBack(operands, defaultLabel)) return refuseLowering(*state.evaluation);
+	if (given.length == 3 && given[2].kind == BindingKind.comptime && given[2].value.kind == doir.core.components.semantics.ComptimeKind.entity) {
+		if (const pack = ecrs.context.findComponent!(doir.core.components.semantics.PackValue)(*state.evaluation.store, given[2].value.entity)) {
+			foreach (ref item; fp.dynarray.slice(pack.items)) {
+				immutable isLabelItem = item.value.kind == doir.core.components.semantics.ComptimeKind.entity
+					&& isPlaceLabelEntity(*state.evaluation, item.value.entity);
+				immutable lbl = isLabelItem ? item.value.entity : ecrs.registry.invalidEntity;
+				if (lbl == ecrs.registry.invalidEntity)
+					return failLowering(*state.evaluation, line, "B-Label: every `std.jump_table` pack element must be a label declared with `std.place_label`", "pass labels from `std.place_label()`");
+				if (!fp.dynarray.pushBack(operands, lbl)) return refuseLowering(*state.evaluation);
+			}
+		} else {
+			immutable lbl = resolveLabelBinding(state, given[2]);
+			if (lbl == ecrs.registry.invalidEntity)
+				return failLowering(*state.evaluation, line, "B-Label: `std.jump_table` target must be a label declared with `std.place_label`", "pass labels from `std.place_label()`");
+			if (!fp.dynarray.pushBack(operands, lbl)) return refuseLowering(*state.evaluation);
+		}
+	} else {
+		foreach (ref targetBound; given[2 .. $]) {
+			immutable lbl = resolveLabelBinding(state, targetBound);
+			if (lbl == ecrs.registry.invalidEntity)
+				return failLowering(*state.evaluation, line, "B-Label: `std.jump_table` target must be a label declared with `std.place_label`", "pass labels from `std.place_label()`");
+			if (!fp.dynarray.pushBack(operands, lbl)) return refuseLowering(*state.evaluation);
+		}
+	}
+	const opSlice = fp.dynarray.slice(operands);
+	immutable statement = emitCallStatement(state, line, callee, state.handles.voidType, opSlice);
+	if (statement == ecrs.registry.invalidEntity || !propagateExtraSuccessors(state, line, statement))
+		return Lowered.failed;
+	return appendExtraSuccessorsUnique(state, statement, opSlice[1 .. $]) ? Lowered.done : Lowered.failed;
+}
+
 private Lowered emitFlatPrimitive(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId callee, const(char)[] path, const(Binding)[] given) {
+	if (path == "jump_table") return emitJumpTableStatement(state, line, callee, given);
 	if (path == "stack.allocate_aligned") {
 		if (given.length < 2 || given[1].kind != BindingKind.comptime || given[1].value.kind != doir.core.components.semantics.ComptimeKind.integer)
 			return failLowering(*state.evaluation, line, "MEM-Stack: `std.stack.allocate_aligned` requires a comptime integer alignment in bytes", "pass a power-of-two byte alignment such as 16, 32, or 64");
@@ -2259,6 +2364,46 @@ private Lowered finalizeInlineResult(ref State state, ecrs.registry.EntityId lin
 	return finalizeIfJoin(state, line, producesValue, isScalarRegisterType(*state.evaluation, resultType), resultType, target.joinEntity, target.joinCell);
 }
 
+private Lowered bindInlinePackParameter(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId parameter, ecrs.registry.EntityId packType, const(Binding)[] given, ref size_t next) {
+	auto store = state.evaluation.store;
+	if (next < given.length && given[next].kind == BindingKind.comptime
+		&& given[next].value.kind == doir.core.components.semantics.ComptimeKind.entity
+		&& ecrs.context.hasComponent!(doir.core.components.semantics.PackValue)(*store, given[next].value.entity)) {
+		Binding forwarded = given[next++];
+		forwarded.source = parameter;
+		return pushBinding(state, forwarded) ? Lowered.done : Lowered.failed;
+	}
+	immutable remaining = given.length - next;
+	if (remaining > doir.core.limits.maxPack)
+		return failLowering(*state.evaluation, line, "IL-Pack: pack has more elements than IL-Pack allows", "pass at most 256 elements to a variadic pack parameter");
+	immutable packEntity = createDetached(state, line, doir.core.components.lowering.RegionRole.statement);
+	if (packEntity == ecrs.registry.invalidEntity) return Lowered.failed;
+	doir.core.components.semantics.PackValue packValue;
+	foreach (ref itemBound; given[next .. $]) {
+		doir.core.components.semantics.Comptime itemVal;
+		ecrs.registry.EntityId itemSrc = itemBound.source;
+		if (itemBound.kind == BindingKind.label) {
+			itemSrc = itemBound.loweredEntity;
+			itemVal = doir.core.components.semantics.Comptime([itemBound.loweredEntity], 0, doir.core.components.semantics.ComptimeKind.entity);
+		} else if (itemBound.kind == BindingKind.comptime) {
+			itemVal = itemBound.value;
+		} else {
+			itemSrc = itemBound.loweredEntity;
+			itemVal = doir.core.components.semantics.Comptime([itemBound.loweredEntity], 0, doir.core.components.semantics.ComptimeKind.entity);
+		}
+		if (!fp.dynarray.pushBack(packValue.items, doir.core.components.semantics.PackItem([itemSrc], itemVal))) {
+			fp.dynarray.free(packValue.items);
+			return refuseLowering(*state.evaluation);
+		}
+	}
+	if (!ecrs.context.setComponent!(doir.core.components.semantics.PackValue)(*store, packEntity, packValue)) {
+		fp.dynarray.free(packValue.items);
+		return refuseLowering(*state.evaluation);
+	}
+	next = given.length;
+	return pushBinding(state, Binding(parameter, ecrs.registry.invalidEntity, packType, doir.core.components.semantics.Comptime([packEntity], 0, doir.core.components.semantics.ComptimeKind.entity), BindingKind.comptime)) ? Lowered.done : Lowered.failed;
+}
+
 private Lowered bindInlineParameters(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId fnType, const(Binding)[] given) {
 	auto store = state.evaluation.store;
 	if (fnType == ecrs.registry.invalidEntity) return given.length == 0 ? Lowered.done : failLowering(*state.evaluation, line, "L-Lower: callee has no function type", "declare the callee with a function type");
@@ -2268,9 +2413,16 @@ private Lowered bindInlineParameters(ref State state, ecrs.registry.EntityId lin
 	const returned = ecrs.context.findComponent!(doir.core.components.ast.FunctionReturn)(*store, fnType);
 	const formal = formalBuf[0 .. formalCount];
 	immutable deduced = doir.core.resolution.builtinNamed(*state.evaluation, "deduced_type");
+	immutable packType = doir.core.resolution.builtinNamed(*state.evaluation, "pack");
 	size_t next = 0;
 	foreach (parameter; formal) {
-		if (resolvedLineType(state, parameter) == deduced) continue;
+		immutable paramType = resolvedLineType(state, parameter);
+		if (paramType == deduced) continue;
+		if (packType != ecrs.registry.invalidEntity && paramType == packType) {
+			immutable packed = bindInlinePackParameter(state, line, parameter, packType, given, next);
+			if (packed != Lowered.done) return packed;
+			continue;
+		}
 		if (next >= given.length) {
 			const defaultVal = doir.core.folding.valueOf(*state.evaluation, parameter);
 			if (defaultVal.isNull) return failLowering(*state.evaluation, line, "L-Lower: call passes too few arguments", "pass one argument per parameter without a default");

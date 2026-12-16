@@ -2194,6 +2194,73 @@ emulated : namespace = {
 	if_symbol : std.c_string = "std.if"
 	_ : _ = std.functions.set_symbol_name(if, if_symbol)
 
+	// Pure-DOIR O(log N) binary-search fallback for dense 0-based `std.jump_table` (`B-Label`, `F-Pack`, `I-Extern`).
+	// Requires zero hardware instructions beyond `jump_to`, `jump_to_if`, and `integer.is_less` so minimal targets inherit it automatically.
+	jump_table_range_t : type = (index: std.pointer_sized, default_target: std.label, targets: pack, lo: std.pointer_sized, hi: std.pointer_sized) -> void
+	_ : type = std.functions.always_inline(jump_table_range_t)
+	jump_table_range : jump_table_range_t = {
+		count : std.pointer_sized = std.integer.subtract(hi, lo)
+		zero : std.pointer_sized = 0
+		one : std.pointer_sized = 1
+		two : std.pointer_sized = 2
+		is_empty : std.u1 = std.integer.is_equal(count, zero)
+		empty_b : block = {
+			_ : std.byte_pointer = std.jump_to(default_target)
+			_ : _ = std.block_result(std.nothing)
+		}
+		non_empty_b : block = {
+			is_one : std.u1 = std.integer.is_equal(count, one)
+			one_b : block = {
+				target_lbl : std.label = std.packs.get(targets, lo)
+				_ : std.byte_pointer = std.jump_to(target_lbl)
+				_ : _ = std.block_result(std.nothing)
+			}
+			split_b : block = {
+				half : std.pointer_sized = std.integer.divide(count, two)
+				mid : std.pointer_sized = std.integer.add(lo, half)
+				mid_rt : std.pointer_sized = std.comptime_to_runtime(mid)
+				go_left : std.u1 = std.integer.is_less(index, mid_rt)
+				left_b : block = {
+					_ : void = jump_table_range(index, default_target, targets, lo, mid)
+					_ : _ = std.block_result(std.nothing)
+				}
+				right_b : block = {
+					_ : void = jump_table_range(index, default_target, targets, mid, hi)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(go_left, left_b, right_b)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_one, one_b, split_b)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_empty, empty_b, non_empty_b)
+		_ : _ = std.return(std.nothing)
+	}
+	jump_table_t : type = (index: std.pointer_sized, default_target: std.label, targets: pack) -> void
+	_ : type = std.types.never_comptime(jump_table_t)
+	_ : type = std.functions.mark_terminator(jump_table_t)
+	jump_table : jump_table_t = {
+		n : std.pointer_sized = std.packs.count(targets)
+		zero : std.pointer_sized = 0
+		is_empty : std.u1 = std.integer.is_equal(n, zero)
+		empty_b : block = {
+			_ : std.byte_pointer = std.jump_to(default_target)
+			_ : _ = std.block_result(std.nothing)
+		}
+		dispatch_b : block = {
+			n_rt : std.pointer_sized = std.comptime_to_runtime(n)
+			oob : std.u1 = std.integer.is_greater_equal(index, n_rt)
+			_ : std.byte_pointer = std.jump_to_if(oob, default_target)
+			_ : void = jump_table_range(index, default_target, targets, zero, n)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(is_empty, empty_b, dispatch_b)
+		_ : _ = std.return(std.nothing)
+	}
+	jump_table_symbol : std.c_string = "std.jump_table"
+	_ : _ = std.functions.set_symbol_name(jump_table, jump_table_symbol)
+
 	// Iteration over a backward jump (rules B-Loop, B-Label).
 	// A body yielding values runs as a loop yielding nothing whose body also stores each value: into a zero-length array for `while` (`array(τ, 0)`), or into a growing heap block for a `pointer(τ)` destination.
 	// A refused heap allocation or capacity overflow leaves the block null, after which the loop runs on, storing nothing, and yields null (rules B-Loop, MEM-Heap).

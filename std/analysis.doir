@@ -434,6 +434,7 @@ export analysis : namespace = {
 			one8 : std.numbers.u8 = 1
 			j_fn : compiler.entity = compiler.entity_of(std.jump_to)
 			jif_fn : compiler.entity = compiler.entity_of(std.jump_to_if)
+			jtab_fn : compiler.entity = compiler.entity_of(std.jump_table)
 			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
 
 			b_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
@@ -473,6 +474,37 @@ export analysis : namespace = {
 					_ : _ = std.block_result(std.nothing)
 				}
 				_ : void = std.if(is_j, add_j, noop_b)
+
+				is_jtab : std.u1 = compiler.handle_equal(cal, jtab_fn)
+				add_jtab : block = {
+					ac : compiler.pointer_sized = arg_count_of(last)
+					k_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+					_ : compiler.pointer_sized = std.pointers.store(k_s, one)
+					km : block = {
+						k : compiler.pointer_sized = std.pointers.load(k_s)
+						ok : std.u1 = std.integer.is_less(k, ac)
+						_ : _ = std.block_result(ok)
+					}
+					ks : block = {
+						k : compiler.pointer_sized = std.pointers.load(k_s)
+						lbl : compiler.entity = compiler.builder.argument_at(last, k)
+						dst : compiler.pointer_sized = find_label_block(blk, n, stmt_bb, lbl)
+						valid : std.u1 = std.integer.is_less(dst, b_cnt)
+						mark_b : block = {
+							cell_i : compiler.pointer_sized = std.integer.add(row_off, dst)
+							cp : u8_ptr = std.pointers.element_pointer(adj, cell_i)
+							_ : std.numbers.u8 = std.pointers.store(cp, one8)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(valid, mark_b, noop_b)
+						nk : compiler.pointer_sized = std.integer.add(k, one)
+						_ : compiler.pointer_sized = std.pointers.store(k_s, nk)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.while(km, ks)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_jtab, add_jtab, noop_b)
 
 				is_jif : std.u1 = compiler.handle_equal(cal, jif_fn)
 				add_jif : block = {

@@ -919,6 +919,154 @@ export std : namespace = {
 	loop_size : (Tptr: deduced type, result: Tptr) -> machine.pointer_sized
 	free_loop_result : (Tptr: deduced type, result: Tptr) -> void
 
+	// Emits `disp32` PIC jump-table entries `[lo .. hi)` in ascending order via O(log N) recursion (depth <= 8, pure-foldable under `x64_comptime_jit`).
+	emit_jt_range_t : type = (call_site: compiler.entity, lo: compiler.pointer_sized, hi: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.never_comptime(emit_jt_range_t)
+	emit_jt_range : emit_jt_range_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		four : compiler.pointer_sized = 4
+		count : compiler.pointer_sized = std.integer.subtract(hi, lo)
+		is_empty : machine.u1 = std.integer.is_equal(count, zero)
+		empty_b : block = { _ : _ = std.block_result(zero) ; }
+		non_empty_b : block = {
+			is_one : machine.u1 = std.integer.is_equal(count, one)
+			one_b : block = {
+				arg_i : compiler.pointer_sized = std.integer.add(lo, two)
+				lbl_k : compiler.entity = compiler.argument(call_site, arg_i)
+				entry_pos : compiler.pointer_sized = compiler.position(object.code)
+				_ : compiler.pointer_sized = x64.emit_u32(zero)
+				addend_k : compiler.pointer_sized = std.integer.multiply(lo, four)
+				_ : compiler.pointer_sized = compiler.relocate(object.code, entry_pos, lbl_k, compiler.relocations.pc_relative_32, addend_k)
+				_ : _ = std.block_result(one)
+			}
+			split_b : block = {
+				half : compiler.pointer_sized = compiler.shift_right(count, one)
+				mid : compiler.pointer_sized = std.integer.add(lo, half)
+				_ : compiler.pointer_sized = emit_jt_range(call_site, lo, mid)
+				_ : compiler.pointer_sized = emit_jt_range(call_site, mid, hi)
+				_ : _ = std.block_result(count)
+			}
+			r : compiler.pointer_sized = std.if(is_one, one_b, split_b)
+			_ : _ = std.block_result(r)
+		}
+		out : compiler.pointer_sized = std.if(is_empty, empty_b, non_empty_b)
+		_ : _ = std.return(out)
+	}
+
+	// Dense 0-based PIC jump table (`B-Label`, `F-Pack`, `I-Extern`, `O-Fixup`): bounds check (`jae default`) + `lea [rip+table]` + `movsxd [base+idx*4]` + `add` + indirect `jmp`.
+	jump_table_t : type = (index: machine.pointer_sized, default_target: compiler.entity, call_site: compiler.entity) -> void
+	_ : type = compiler.never_comptime(jump_table_t)
+	jump_table : jump_table_t = {
+		zero : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		two : compiler.pointer_sized = 2
+		three : compiler.pointer_sized = 3
+		four : compiler.pointer_sized = 4
+		eight : compiler.pointer_sized = 8
+		sixteen : compiler.pointer_sized = 16
+		twenty_four : compiler.pointer_sized = 24
+		op_e9 : compiler.pointer_sized = 0xE9
+		p0f : compiler.pointer_sized = 0x0F
+		op83 : compiler.pointer_sized = 0x83
+		op39 : compiler.pointer_sized = 0x39
+		op8d : compiler.pointer_sized = 0x8D
+		op63 : compiler.pointer_sized = 0x63
+		op01 : compiler.pointer_sized = 0x01
+		opff : compiler.pointer_sized = 0xFF
+		rex_w : compiler.pointer_sized = 0x48
+		neg4 : compiler.pointer_sized = 0xFFFFFFFFFFFFFFFC
+		argc : compiler.pointer_sized = compiler.argument_count(call_site)
+		case_count : compiler.pointer_sized = std.integer.subtract(argc, two)
+		is_empty : machine.u1 = std.integer.is_equal(case_count, zero)
+		empty_b : block = {
+			_ : compiler.pointer_sized = x64.emit_byte(op_e9)
+			pos : compiler.pointer_sized = compiler.position(object.code)
+			_ : compiler.pointer_sized = x64.emit_u32(zero)
+			_ : compiler.pointer_sized = compiler.relocate(object.code, pos, default_target, compiler.relocations.pc_relative_32, neg4)
+		}
+		table_b : block = {
+			idx_reg : compiler.assembler.register = compiler.assembler.register_for(machine.pointer_sized, index)
+			is_r10 : machine.u1 = std.integer.is_equal(idx_reg, machine.r10)
+			is_r11 : machine.u1 = std.integer.is_equal(idx_reg, machine.r11)
+			r_base : compiler.assembler.register = x64.pick_reg(is_r10, machine.rax, machine.r10)
+			r_cnt : compiler.assembler.register = x64.pick_reg(is_r11, machine.rax, machine.r11)
+
+			// 1. Bounds check: `movabs r_cnt, case_count; cmp idx_reg, r_cnt; jae default_target`.
+			_ : compiler.pointer_sized = x64.movabs_imm64(r_cnt, case_count)
+			_ : compiler.pointer_sized = x64.emit_rex(one, r_cnt, idx_reg)
+			_ : compiler.pointer_sized = x64.emit_byte(op39)
+			_ : compiler.pointer_sized = x64.emit_modrm(three, r_cnt, idx_reg)
+			_ : compiler.pointer_sized = x64.emit_byte(p0f)
+			_ : compiler.pointer_sized = x64.emit_byte(op83)
+			def_pos : compiler.pointer_sized = compiler.position(object.code)
+			_ : compiler.pointer_sized = x64.emit_u32(zero)
+			_ : compiler.pointer_sized = compiler.relocate(object.code, def_pos, default_target, compiler.relocations.pc_relative_32, neg4)
+
+			// 2. PIC table base: `lea r_base, [rip + disp32]` (patched once `table_start` is known).
+			_ : compiler.pointer_sized = x64.emit_rex(one, r_base, machine.rax)
+			_ : compiler.pointer_sized = x64.emit_byte(op8d)
+			_ : compiler.pointer_sized = x64.emit_modrm(zero, r_base, machine.rbp)
+			lea_disp_pos : compiler.pointer_sized = compiler.position(object.code)
+			_ : compiler.pointer_sized = x64.emit_u32(zero)
+
+			// 3. Indexed signed 32-bit offset load: `movsxd r_cnt, dword [r_base + idx_reg * 4]`.
+			r_ext : compiler.pointer_sized = x64.ext_bit(r_cnt)
+			x_ext : compiler.pointer_sized = x64.ext_bit(idx_reg)
+			b_ext : compiler.pointer_sized = x64.ext_bit(r_base)
+			r_sh : compiler.pointer_sized = std.shift_left(r_ext, two)
+			x_sh : compiler.pointer_sized = std.shift_left(x_ext, one)
+			rex0 : compiler.pointer_sized = std.bitwise_or(rex_w, r_sh)
+			rex1 : compiler.pointer_sized = std.bitwise_or(rex0, x_sh)
+			rex_b : compiler.pointer_sized = std.bitwise_or(rex1, b_ext)
+			_ : compiler.pointer_sized = x64.emit_byte(rex_b)
+			_ : compiler.pointer_sized = x64.emit_byte(op63)
+			cnt_l3 : compiler.pointer_sized = x64.low3(r_cnt)
+			cnt_sh : compiler.pointer_sized = std.shift_left(cnt_l3, three)
+			modrm_sib : compiler.pointer_sized = std.bitwise_or(cnt_sh, four)
+			_ : compiler.pointer_sized = x64.emit_byte(modrm_sib)
+			sib_scale : compiler.pointer_sized = 0x80
+			idx_l3 : compiler.pointer_sized = x64.low3(idx_reg)
+			idx_sh : compiler.pointer_sized = std.shift_left(idx_l3, three)
+			base_l3 : compiler.pointer_sized = x64.low3(r_base)
+			sib0 : compiler.pointer_sized = std.bitwise_or(sib_scale, idx_sh)
+			sib_b : compiler.pointer_sized = std.bitwise_or(sib0, base_l3)
+			_ : compiler.pointer_sized = x64.emit_byte(sib_b)
+
+			// 4. Compute destination & branch: `add r_base, r_cnt; jmp r_base`.
+			_ : compiler.pointer_sized = x64.emit_rex(one, r_cnt, r_base)
+			_ : compiler.pointer_sized = x64.emit_byte(op01)
+			_ : compiler.pointer_sized = x64.emit_modrm(three, r_cnt, r_base)
+			_ : compiler.pointer_sized = x64.emit_rex_opt(machine.rax, r_base)
+			_ : compiler.pointer_sized = x64.emit_byte(opff)
+			_ : compiler.pointer_sized = x64.emit_modrm_ext(three, four, r_base)
+
+			// 5. Patch `lea` disp32 to point at `table_start`.
+			table_start : compiler.pointer_sized = compiler.position(object.code)
+			lea_end : compiler.pointer_sized = std.integer.add(lea_disp_pos, four)
+			lea_disp : compiler.pointer_sized = std.integer.subtract(table_start, lea_end)
+			b0 : compiler.byte = compiler.truncate_to_byte(lea_disp)
+			s1 : compiler.pointer_sized = compiler.shift_right(lea_disp, eight)
+			b1 : compiler.byte = compiler.truncate_to_byte(s1)
+			s2 : compiler.pointer_sized = compiler.shift_right(lea_disp, sixteen)
+			b2 : compiler.byte = compiler.truncate_to_byte(s2)
+			s3 : compiler.pointer_sized = compiler.shift_right(lea_disp, twenty_four)
+			b3 : compiler.byte = compiler.truncate_to_byte(s3)
+			p1 : compiler.pointer_sized = std.integer.add(lea_disp_pos, one)
+			p2 : compiler.pointer_sized = std.integer.add(lea_disp_pos, two)
+			p3 : compiler.pointer_sized = std.integer.add(lea_disp_pos, three)
+			_ : compiler.byte = compiler.patch(object.code, lea_disp_pos, b0)
+			_ : compiler.byte = compiler.patch(object.code, p1, b1)
+			_ : compiler.byte = compiler.patch(object.code, p2, b2)
+			_ : compiler.byte = compiler.patch(object.code, p3, b3)
+
+			// 6. Emit `case_count` PIC `disp32` entries (`target_k - table_start`, addend = `4 * k`).
+			_ : compiler.pointer_sized = emit_jt_range(call_site, zero, case_count)
+		}
+		_ : void = std.if(is_empty, empty_b, table_b)
+	}
+
 	pointers : namespace = {
 		element_pointer : (Tptr: deduced type, pointer: Tptr, index: machine.pointer_sized) -> Tptr = {
 			one : compiler.pointer_sized = 1

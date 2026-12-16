@@ -1617,6 +1617,7 @@ c_writer : namespace = {
 		%27 : compiler.pointer_sized = 27
 		%28 : compiler.pointer_sized = 28
 		%29 : compiler.pointer_sized = 29
+		%31 : compiler.pointer_sized = 31
 		%32 : compiler.pointer_sized = 32
 
 		is_share : machine.u1 = std.integer.is_equal(op_code, zero)
@@ -1625,6 +1626,7 @@ c_writer : namespace = {
 		is_ret : machine.u1 = std.integer.is_equal(op_code, three)
 		is_jmp : machine.u1 = std.integer.is_equal(op_code, %4)
 		is_jif : machine.u1 = std.integer.is_equal(op_code, %5)
+		is_jtab : machine.u1 = std.integer.is_equal(op_code, %31)
 		is_halt : machine.u1 = std.integer.is_equal(op_code, %6)
 		is_c2r : machine.u1 = std.integer.is_equal(op_code, %7)
 		is_copy : machine.u1 = std.integer.is_equal(op_code, %8)
@@ -1727,6 +1729,52 @@ c_writer : namespace = {
 								_ : _ = compiler.block_result(nothing)
 							}
 							m5 : block = {
+								b_jtab : block = {
+									// Portable C11 multi-way switch (`B-Label`, `F-Pack`).
+									idx_arg : compiler.entity = compiler.builder.argument_at(stmt, zero)
+									def_arg : compiler.entity = compiler.builder.argument_at(stmt, one)
+									def_e : compiler.entity = c_ops.unwrap_entity_arg(def_arg)
+									def_idx : compiler.pointer_sized = c_ops.find_stmt_index(root, stmt_count, def_e)
+									sw0 : compiler.byte_pointer = "\tswitch ((uint64_t)("
+									sw1 : compiler.byte_pointer = ")) {\n"
+									_ : compiler.byte = compiler.emit_bytes(out, sw0)
+									_ : void = c_ops.emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, idx_arg)
+									_ : compiler.byte = compiler.emit_bytes(out, sw1)
+									word_ptr : type = compiler.pointer(compiler.pointer_sized)
+									k_slot : word_ptr = std.stack.allocate(compiler.pointer_sized)
+									_ : compiler.pointer_sized = std.pointers.store(k_slot, %2)
+									km : block = {
+										k : compiler.pointer_sized = std.pointers.load(k_slot)
+										ok : machine.u1 = std.integer.is_less(k, argc)
+										_ : _ = compiler.block_result(ok)
+									}
+									ks : block = {
+										k : compiler.pointer_sized = std.pointers.load(k_slot)
+										ci_num : compiler.pointer_sized = std.integer.subtract(k, %2)
+										targ : compiler.entity = compiler.builder.argument_at(stmt, k)
+										te : compiler.entity = c_ops.unwrap_entity_arg(targ)
+										tidx : compiler.pointer_sized = c_ops.find_stmt_index(root, stmt_count, te)
+										cp0 : compiler.byte_pointer = "\t\tcase "
+										cp1 : compiler.byte_pointer = "ULL: goto L_"
+										cp2 : compiler.byte_pointer = ";\n"
+										_ : compiler.byte = compiler.emit_bytes(out, cp0)
+										_ : void = c_types.emit_u64_dec(out, ci_num)
+										_ : compiler.byte = compiler.emit_bytes(out, cp1)
+										_ : void = c_types.emit_u64_dec(out, tidx)
+										_ : compiler.byte = compiler.emit_bytes(out, cp2)
+										nk : compiler.pointer_sized = std.integer.add(k, one)
+										_ : compiler.pointer_sized = std.pointers.store(k_slot, nk)
+										_ : _ = compiler.block_result(nothing)
+									}
+									_ : void = std.while(km, ks)
+									df0 : compiler.byte_pointer = "\t\tdefault: goto L_"
+									df1 : compiler.byte_pointer = ";\n\t}\n"
+									_ : compiler.byte = compiler.emit_bytes(out, df0)
+									_ : void = c_types.emit_u64_dec(out, def_idx)
+									_ : compiler.byte = compiler.emit_bytes(out, df1)
+									_ : _ = compiler.block_result(nothing)
+								}
+								m5b : block = {
 								b_halt : block = {
 									p0 : compiler.byte_pointer = "\tdoir_halt();\n"
 									_ : compiler.byte = compiler.emit_bytes(out, p0)
@@ -2289,6 +2337,9 @@ c_writer : namespace = {
 									_ : _ = compiler.block_result(nothing)
 								}
 								_ : void = std.if(is_halt, b_halt, m6)
+								_ : _ = compiler.block_result(nothing)
+								}
+								_ : void = std.if(is_jtab, b_jtab, m5b)
 								_ : _ = compiler.block_result(nothing)
 							}
 							_ : void = std.if(is_jif, b_jif, m5)

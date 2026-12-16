@@ -2291,16 +2291,22 @@ std : namespace = {
 	jump_to_t : type = (destination: label) -> byte_pointer
 	jump_relative_if_t : type = (condition: u1, instructions_to_jump: pointer_sized) -> byte_pointer
 	jump_to_if_t : type = (condition: u1, destination: label) -> byte_pointer
+	// Dense 0-based multi-way dispatch to `targets[index]`, or `default_target` when `index >= std.packs.count(targets)` (`B-Label`, `F-Pack`, `I-Extern`, `CFG-Edge`).
+	// Emulated over `if`, `integer.add`, `integer.divide`, `integer.is_equal`, `integer.is_greater_equal`, `integer.is_less`, `integer.subtract`, `jump_to`, `jump_to_if`, and `packs.{count, get}` (rule I-Extern).
+	jump_table_t : type = (index: pointer_sized, default_target: label, targets: pack) -> void
 	_ : type = types.never_comptime(jump_relative_t)
 	_ : type = functions.mark_terminator(jump_relative_t)
 	_ : type = types.never_comptime(jump_to_t)
 	_ : type = functions.mark_terminator(jump_to_t)
 	_ : type = types.never_comptime(jump_relative_if_t)
 	_ : type = types.never_comptime(jump_to_if_t)
+	_ : type = types.never_comptime(jump_table_t)
+	_ : type = functions.mark_terminator(jump_table_t)
 	export jump_relative : jump_relative_t
 	export jump_to : jump_to_t
 	export jump_relative_if : jump_relative_if_t
 	export jump_to_if : jump_to_if_t
+	export jump_table : jump_table_t
 
 	// The operations that take both integers and floats have a prototype per kind, so a backend supplies each kind on its own: one with integer instructions and no float unit defines `integer.add` and leaves every `float` prototype to its software body (rules N-Kind, I-Extern).
 	// `integer` takes the integer types, and pointers for the comparisons; `float` takes the `Float` types.

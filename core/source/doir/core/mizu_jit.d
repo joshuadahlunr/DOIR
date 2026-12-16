@@ -2196,6 +2196,38 @@ private bool emitEpilogue(ref Emitter emitter) {
 
 // --- statement emission ------------------------------------------------------
 
+private bool tryEmitControlFlow(ref Emitter emitter, ecrs.registry.EntityId statement, const(char)[] path, const(char)[] builtin, ref bool handled) {
+	if (builtin == "assembler.share_register" || builtin == "assembler.pin_register") {
+		handled = true;
+		return true;
+	}
+	if (path == "return" || builtin == "return") {
+		handled = true;
+		return emitReturn(emitter, statement);
+	}
+	if (builtin.length != 0 && emitter.runtime.statementCallback !is null) {
+		handled = true;
+		return emitStatementHookCall(emitter, statement, builtin);
+	}
+	if (path == "place_label") {
+		handled = true;
+		return emitPlaceLabel(emitter, statement);
+	}
+	if (path == "jump_to" || path == "jump_to_if") {
+		handled = true;
+		return emitJump(emitter, statement, path == "jump_to_if");
+	}
+	if (path == "jump_table") {
+		handled = true;
+		return emitJumpTable(emitter, statement);
+	}
+	if (path == "halt") {
+		handled = true;
+		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.halt));
+	}
+	return true;
+}
+
 private bool emitStatement(ref Emitter emitter, ecrs.registry.EntityId statement) {
 	auto store = emitter.evaluation.store;
 	immutable callee = doir.core.types.through(*store, ecrs.context.getComponent!(doir.core.components.ast.Call)(*store, statement).callee);
@@ -2205,13 +2237,10 @@ private bool emitStatement(ref Emitter emitter, ecrs.registry.EntityId statement
 	const builtin = doir.core.profile.builtinPath(*emitter.evaluation, callee, builtinBuf);
 	if (doir.core.lowering.isIndirectCall(*emitter.lowered, statement))
 		return emitIndirectCall(emitter, statement, callee);
-	if (builtin == "assembler.share_register" || builtin == "assembler.pin_register") return true;
-	if (path == "return" || builtin == "return") return emitReturn(emitter, statement);
-	if (builtin.length != 0 && emitter.runtime.statementCallback !is null)
-		return emitStatementHookCall(emitter, statement, builtin);
-	if (path == "place_label") return emitPlaceLabel(emitter, statement);
-	if (path == "jump_to" || path == "jump_to_if") return emitJump(emitter, statement, path == "jump_to_if");
-	if (path == "halt") return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.halt));
+	bool handledFlow;
+	handledFlow = false;
+	immutable flowOk = tryEmitControlFlow(emitter, statement, path, builtin, handledFlow);
+	if (handledFlow) return flowOk;
 	if (path == "comptime_to_runtime") return emitComptimeToRuntime(emitter, statement);
 	if (path == "copy" || path == "reinterpret_bits") return emitCopyOrReinterpret(emitter, statement, path == "copy");
 	if (fp.string.startsWith(path, "stack.")) return emitStackOp(emitter, statement, path);
@@ -2268,6 +2297,44 @@ private bool emitJump(ref Emitter emitter, ecrs.registry.EntityId statement, boo
 	if (conditional)
 		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.branchRelativeImmediate, mizu.opcode.Registers.zero, scratchA));
 	return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.jumpRelativeImmediate, mizu.opcode.Registers.zero));
+}
+
+private ecrs.registry.EntityId unwrapJumpLabel(ref const ecrs.context.Context store, ecrs.registry.EntityId operand) {
+	if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(store, operand))
+		if (constant.kind == doir.core.components.semantics.ComptimeKind.entity) return constant.entity;
+	return operand;
+}
+
+private bool emitJumpTable(ref Emitter emitter, ecrs.registry.EntityId statement) {
+	auto store = emitter.evaluation.store;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, statement);
+	if (inputs is null || fp.dynarray.size(inputs.related) < 2)
+		return failCompile(emitter, statement, "Mizu: malformed `std.jump_table` instruction", "pass index and default target label");
+	const operands = fp.dynarray.slice(inputs.related);
+	immutable defaultLabel = unwrapJumpLabel(*store, operands[1]);
+	const targetArgs = operands[2 .. $];
+	immutable caseCount = targetArgs.length;
+	if (caseCount == 0) {
+		immutable patchIndex = fp.dynarray.size(emitter.output.code);
+		if (!fp.dynarray.pushBack(emitter.patches, BranchPatch(defaultLabel, patchIndex, false, false))) return refuse(emitter);
+		return emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.jumpRelativeImmediate, mizu.opcode.Registers.zero));
+	}
+	if (!loadOperand(emitter, operands[0], scratchA)) return false;
+	if (!emitLoadConst(emitter, scratchB, cast(ulong) caseCount)) return false;
+	if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.setIfGreaterEqual, scratchC, scratchA, scratchB))) return false;
+	immutable defPatch = fp.dynarray.size(emitter.output.code);
+	if (!fp.dynarray.pushBack(emitter.patches, BranchPatch(defaultLabel, defPatch, true, false))) return refuse(emitter);
+	if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.branchRelativeImmediate, mizu.opcode.Registers.zero, scratchC))) return false;
+	if (!emitLoadConst(emitter, scratchB, 1UL)) return false;
+	if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.add, scratchC, scratchA, scratchB))) return false;
+	if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.jumpRelative, mizu.opcode.Registers.zero, scratchC))) return false;
+	foreach (targetArg; operands[2 .. $]) {
+		immutable targetLabel = unwrapJumpLabel(*store, targetArg);
+		immutable entryPatch = fp.dynarray.size(emitter.output.code);
+		if (!fp.dynarray.pushBack(emitter.patches, BranchPatch(targetLabel, entryPatch, false, false))) return refuse(emitter);
+		if (!emit(emitter, mizu.opcode.Opcode(&mizu.instructions.core.jumpRelativeImmediate, mizu.opcode.Registers.zero))) return false;
+	}
+	return true;
 }
 
 private bool emitReturn(ref Emitter emitter, ecrs.registry.EntityId statement) {

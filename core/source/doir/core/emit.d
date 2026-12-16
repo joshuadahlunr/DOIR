@@ -1571,30 +1571,30 @@ private ecrs.registry.EntityId resolvePrimitiveBody(ref ActiveFunction active, r
 	return bodyEntity;
 }
 
+private doir.core.lowering.Lowered tryEmitSpecialPrimitive(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, const(char)[] path, const(ecrs.registry.EntityId)[] operands, ref bool handled) {
+	if (path == "comptime_to_runtime" && operands.length == 1)
+		return tryEmitComptimeToRuntimeConstant(active, evaluation, statement, operands[0], handled);
+	if (path == "jump_table") {
+		handled = true;
+		return emitJumpTablePrimitive(active, evaluation, statement, operands);
+	}
+	if (fp.string.startsWith(path, "variadic.") && path != "variadic.available") {
+		handled = true;
+		return emitVariadicPrimitive(active, evaluation, statement, path, operands);
+	}
+	if (doir.core.regalloc.isSysV64Profile(active.profile) && (path == "pointers.load" || path == "pointers.store" || path == "pointers.load_volatile" || path == "pointers.store_volatile" || path == "pointers.load_field" || path == "pointers.store_field" || path == "copy"))
+		return tryEmitSysVAggregatePrimitive(active, evaluation, statement, path, operands, handled);
+	return tryEmitWideScalarPrimitive(active, evaluation, statement, path, operands, handled);
+}
+
 private doir.core.lowering.Lowered emitPrimitiveStatement(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, ecrs.registry.EntityId callee, const(char)[] path, const(ecrs.registry.EntityId)[] operands) {
 	immutable comptimeMode = active.standalone !is null && active.standalone.comptimeMode;
 	immutable hasCtMem = active.standalone !is null && active.standalone.hasComptimeMemory;
 	immutable checkedArith = active.standalone !is null && (active.standalone.comptimeMode || active.standalone.checkedArith);
-	if (path == "comptime_to_runtime" && operands.length == 1) {
-		bool handled;
-		handled = false;
-		immutable special = tryEmitComptimeToRuntimeConstant(active, evaluation, statement, operands[0], handled);
-		if (handled) return special;
-	}
-	if (fp.string.startsWith(path, "variadic.") && path != "variadic.available")
-		return emitVariadicPrimitive(active, evaluation, statement, path, operands);
-	if (doir.core.regalloc.isSysV64Profile(active.profile) && (path == "pointers.load" || path == "pointers.store" || path == "pointers.load_volatile" || path == "pointers.store_volatile" || path == "pointers.load_field" || path == "pointers.store_field" || path == "copy")) {
-		bool handledAgg;
-		handledAgg = false;
-		immutable aggStatus = tryEmitSysVAggregatePrimitive(active, evaluation, statement, path, operands, handledAgg);
-		if (handledAgg) return aggStatus;
-	}
-	{
-		bool handledWide;
-		handledWide = false;
-		immutable wideStatus = tryEmitWideScalarPrimitive(active, evaluation, statement, path, operands, handledWide);
-		if (handledWide) return wideStatus;
-	}
+	bool handledSpecial;
+	handledSpecial = false;
+	immutable specialStatus = tryEmitSpecialPrimitive(active, evaluation, statement, path, operands, handledSpecial);
+	if (handledSpecial) return specialStatus;
 	immutable useComptimeBody = path.length != 0 && (
 		(comptimeMode && (hasCtMem || (!fp.string.startsWith(path, "stack.") && !fp.string.startsWith(path, "pointers."))))
 		|| (checkedArith && isCheckedArithPath(path))
@@ -2287,6 +2287,29 @@ private doir.core.lowering.Lowered emitVariadicArg(ref ActiveFunction active, re
 	];
 	immutable ran = emitOptionalVariadicHook(active, evaluation, statement, sysv64 ? "sysv_va_arg_scalar" : "mizu_va_arg_scalar", scalarArgs[], valType);
 	return ran == doir.core.lowering.Lowered.done ? finalizeStatementDestination(active, evaluation, statement) : ran;
+}
+
+private doir.core.lowering.Lowered emitJumpTablePrimitive(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, const(ecrs.registry.EntityId)[] operands) {
+	if (operands.length < 2)
+		return failEmit(evaluation, statement, "B-Label: `std.jump_table` requires an index and default label", "pass index and default target label");
+	immutable bodyEntity = findTargetStd(evaluation, active.key.target, "jump_table");
+	if (bodyEntity != ecrs.registry.invalidEntity && !doir.core.evaluation.ensureBodyHydrated(evaluation, bodyEntity))
+		return doir.core.lowering.Lowered.failed;
+	if (bodyEntity == ecrs.registry.invalidEntity || !ecrs.context.hasComponent!(doir.core.components.ast.Block)(*evaluation.store, bodyEntity)) {
+		doir.core.evaluation.pending(evaluation, sourceSite(evaluation, statement), "the host target gives `std.jump_table` no emitter body");
+		return doir.core.lowering.Lowered.pending;
+	}
+	immutable reloaded = reloadOperandIfSpilled(active, evaluation, statement, operands[0]);
+	if (reloaded != doir.core.lowering.Lowered.done) return reloaded;
+	ecrs.registry.EntityId defaultLabel = operands[1];
+	if (const constant = ecrs.context.findComponent!(doir.core.components.semantics.Comptime)(*evaluation.store, operands[1]))
+		if (constant.kind == doir.core.components.semantics.ComptimeKind.entity) defaultLabel = constant.entity;
+	doir.core.components.semantics.Comptime[3] given = [
+		doir.core.components.semantics.Comptime([operands[0]], 0, doir.core.components.semantics.ComptimeKind.entity),
+		doir.core.components.semantics.Comptime([defaultLabel], 0, doir.core.components.semantics.ComptimeKind.entity),
+		doir.core.components.semantics.Comptime([statement], 0, doir.core.components.semantics.ComptimeKind.entity),
+	];
+	return runHook(active, evaluation, statement, bodyEntity, given[], ecrs.registry.invalidEntity);
 }
 
 private doir.core.lowering.Lowered emitVariadicPrimitive(ref ActiveFunction active, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId statement, const(char)[] path, const(ecrs.registry.EntityId)[] operands) {
@@ -3565,9 +3588,17 @@ private bool resolveLocalLabelRelocations(ref ActiveFunction active, ref doir.co
 			relocs[kept++] = reloc;
 			continue;
 		}
-		if (!label.placed || label.section != reloc.section) {
-			cast(void) failEmit(evaluation, reloc.site, "O-Reloc: intra-function jump targets an unplaced or cross-section label", "place the label in the same code section with `std.place_label`");
+		if (!label.placed) {
+			cast(void) failEmit(evaluation, reloc.site, "O-Reloc: intra-function jump targets an unplaced label", "place the label with `std.place_label`");
 			return false;
+		}
+		if (label.section != reloc.section) {
+			if (!doir.core.emission.recordLocalLabel(contribution, reloc.target, label.section, label.byteOffset)) {
+				evaluation.refused = true;
+				return false;
+			}
+			relocs[kept++] = reloc;
+			continue;
 		}
 		if (cast(ulong) reloc.kind >= doir.core.emission.firstTargetRelocationKind) {
 			if (!patchLocalTargetReloc(active, evaluation, contribution, reloc, label.byteOffset))

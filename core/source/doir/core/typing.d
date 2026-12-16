@@ -648,6 +648,58 @@ private Typed typeExternalVariadicCall(ref doir.core.evaluation.Evaluation evalu
 	return Typed.typed;
 }
 
+private bool isJumpTableCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee) {
+	auto store = evaluation.store;
+	if (evaluation.strings is null) return false;
+	const spelled = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, callee);
+	const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, callee);
+	if (spelled is null || parent is null || doir.core.strings.text(*evaluation.strings, spelled.value) != "jump_table") return false;
+	const top = ecrs.context.findComponent!(doir.core.components.ast.Name)(*store, parent.parent);
+	const root = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*store, parent.parent);
+	return top !is null && root !is null && doir.core.strings.text(*evaluation.strings, top.value) == "std"
+		&& doir.core.evaluation.levelOf(evaluation, root.parent) != fp.pointer.notFound;
+}
+
+// Types a call to `std.jump_table(index, default_target, targets...)` (`B-Label`, `F-Pack`, `IL-Pack`).
+private Typed typeJumpTableCall(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId call, ecrs.registry.EntityId callee, ecrs.registry.EntityId functionType, const(ecrs.registry.EntityId)[] parameters, const(ecrs.registry.EntityId)[] explicit) {
+	auto store = evaluation.store;
+	if (explicit.length < 3) return Typed.pending;
+	const inputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, call);
+	const passed = inputs is null ? null : fp.dynarray.slice(inputs.related);
+	if (passed.length < 2) {
+		ecrs.registry.EntityId[maxParameters] fixedArgs;
+		cast(void) argumentsOf(evaluation, call, callee, explicit[0 .. 2], fixedArgs);
+		return Typed.failed;
+	}
+	if (passed.length > doir.core.limits.maxPack) {
+		cast(void) doir.core.evaluation.report(evaluation, call, diagnose.Kind.error, "IL-Pack: `std.jump_table` exceeds maximum argument count", "pass at most 254 target labels (256 total arguments) or partition with `std/jump_table.doir`");
+		return Typed.failed;
+	}
+	Bindings bindings;
+	immutable argued = bindArguments(evaluation, call, parameters, explicit[0 .. 2], passed[0 .. 2], bindings);
+	if (argued != Typed.typed) return argued;
+	immutable labelType = typeOf(evaluation, explicit[1]);
+	if (labelType == ecrs.registry.invalidEntity) return Typed.pending;
+	immutable packBuiltin = doir.core.resolution.builtinNamed(evaluation, "pack");
+	immutable forwardPack = passed.length == 3 && packBuiltin != ecrs.registry.invalidEntity && typeOf(evaluation, passed[2]) == packBuiltin;
+	if (!forwardPack) {
+		foreach (argument; passed[2 .. $]) {
+			immutable actual = typeOf(evaluation, argument);
+			if (actual == ecrs.registry.invalidEntity) return Typed.pending;
+			if (doir.core.types.isErrorType(*store, actual)) {
+				evaluation.poisoned = true;
+				continue;
+			}
+			if (generic(evaluation, actual)) return Typed.perSpecialization;
+			if (!doir.core.types.equivalent(evaluation, labelType, actual)) {
+				reportArgument(evaluation, call, argument, explicit[1], labelType, actual);
+				return Typed.failed;
+			}
+		}
+	}
+	return bindResult(evaluation, call, callee, functionType, parameters, bindings);
+}
+
 private bool isExternalVariadicPrototype(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId callee, ecrs.registry.EntityId functionType) {
 	if (doir.core.types.isRuntimeVariadicFunctionType(evaluation, functionType)) return true;
 	if (doir.core.evaluation.hasBody(*evaluation.store, callee)) return false;
@@ -695,6 +747,8 @@ private Typed typeFunctionCall(ref doir.core.evaluation.Evaluation evaluation, e
 	immutable bindForm = bindArgumentsFormOf(evaluation, callee);
 	if (bindForm != BindArgumentsForm.none)
 		return typeBindArgumentsCall(evaluation, call, callee, functionType, parameters, bindForm);
+	if (count > 0 && isJumpTableCall(evaluation, callee))
+		return typeJumpTableCall(evaluation, call, callee, functionType, parameters, explicit[0 .. count]);
 	if (count > 0 && isPackParameter(evaluation, explicit[count - 1]) && isExternalVariadicPrototype(evaluation, callee, functionType)) {
 		const passedInputs = ecrs.context.findComponent!(doir.core.components.ast.FunctionInputs)(*store, call);
 		const passedSlice = passedInputs is null ? null : fp.dynarray.slice(passedInputs.related);

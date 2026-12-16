@@ -229,6 +229,12 @@ export std : namespace = {
 	jump_to_if : jump_to_if_t = {
 		_ : compiler.pointer_sized = compiler.position(object.code)
 	}
+	jump_table_t : type = (index: machine.pointer_sized, default_target: compiler.label, call_site: compiler.entity) -> void
+	_ : type = compiler.never_comptime(jump_table_t)
+	_ : type = compiler.mark_terminator(jump_table_t)
+	jump_table : jump_table_t = {
+		_ : compiler.pointer_sized = compiler.position(object.code)
+	}
 
 	// Pointer, volatile MMIO, and packed bitfield memory operations (`MEM-Load`, `MEM-Volatile`, `MEM-Field`).
 	pointers : namespace = {

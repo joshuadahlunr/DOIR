@@ -776,18 +776,26 @@ private bool isCoreAttributeStructType(ref doir.core.evaluation.Evaluation evalu
 }
 
 private bool isEntityType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type) {
-	if (type == ecrs.registry.invalidEntity) return false;
-	if (isCoreAttributeStructType(evaluation, type)) return true;
-	char[128] builtinBuffer;
-	const builtinName = doir.core.profile.builtinPath(evaluation, type, builtinBuffer);
-	char[256] stdBuffer;
-	const stdName = doir.core.folding.stdPath(evaluation, type, stdBuffer);
-	return type == doir.core.resolution.builtinNamed(evaluation, "type")
-		|| builtinName == "entity"
-		|| builtinName == "label"
-		|| builtinName == "atomic_ordering"
-		|| stdName == "meta.entity"
-		|| stdName == "meta.source_location.location";
+	foreach (_; 0 .. 8) {
+		if (type == ecrs.registry.invalidEntity) return false;
+		if (isCoreAttributeStructType(evaluation, type)) return true;
+		char[128] builtinBuffer;
+		const builtinName = doir.core.profile.builtinPath(evaluation, type, builtinBuffer);
+		char[256] stdBuffer;
+		const stdName = doir.core.folding.stdPath(evaluation, type, stdBuffer);
+		if (type == doir.core.resolution.builtinNamed(evaluation, "type")
+			|| builtinName == "entity"
+			|| builtinName == "label"
+			|| builtinName == "atomic_ordering"
+			|| stdName == "meta.entity"
+			|| stdName == "meta.source_location.location")
+			return true;
+		const made = ecrs.context.findComponent!(doir.core.components.semantics.MadeFor)(*evaluation.store, type);
+		if (made is null || made.declaration == ecrs.registry.invalidEntity || made.declaration == type)
+			return false;
+		type = made.declaration;
+	}
+	return false;
 }
 
 private bool isBytePointerType(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId type) {
@@ -1070,4 +1078,81 @@ version(unittest) {
 	assert(evaluate(runner, evaluation, makeNullFn, makeNullFn, null, nullResult) == doir.core.host.HookResult.done, "make_null folds");
 	assert(nullResult.kind == doir.core.components.semantics.ComptimeKind.pointer, "null remains ComptimeKind.pointer");
 	assert(nullResult.bits == 0, "null address is zero");
+}
+
+@system unittest { // compiler.entity preserves ComptimeKind.entity through MadeFor aliases, stack slots, and comptime helper returns
+	enum testBuiltin = "type : type = {}\nblock : type = {}\nvoid : type = {}\ndeduced_type : type = {}\npack : type = {}\nalias : type = {}\nnamespace : type = {}\n_ : type = {}\n"
+		~ "compiler : namespace = {\n"
+		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tbfloat_base_type : base_type_t\n\textended_float_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
+		~ "\t%1 : pointer_sized = 1\n\t%64 : pointer_sized = 64\n\tbit : type = base_type(%1, %1)\n\tpointer_sized : type = base_type(%64, %64)\n"
+		~ "\tentity : type = comptime_base_type(%64, %64)\n\tpointer : (T: type) -> type\n\tnever_comptime : (T: type) -> type\n\talways_comptime : (T: type) -> type\n"
+		~ "\tentity_of : (T: deduced type, binding: T) -> entity\n\thandle_equal : (a: entity, b: entity) -> bit\n}\n";
+	enum testStd = "std : namespace = {\n"
+		~ "\tu1 : alias = machine.u1\n\tu64 : alias = machine.u64\n\tpointer_sized : alias = machine.pointer_sized\n"
+		~ "\treturn : (T: deduced type, v: T) -> T\n\tblock_result : (T: deduced type, v: T) -> T\n"
+		~ "\tstack : namespace = {\n\t\tallocate : (T: type) -> _\n\t}\n"
+		~ "\tpointers : namespace = {\n\t\tload : (Tptr: deduced type, Tvalue: deduced type, p: Tptr) -> Tvalue\n\t\tstore : (Tptr: deduced type, Tvalue: deduced type, p: Tptr, v: Tvalue) -> Tvalue\n\t}\n}\n";
+
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	doir.core.positions.Positions positions;
+	scope(exit) doir.core.positions.free(positions);
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
+	scope(exit) doir.core.evaluation.free(evaluation);
+
+	immutable source = "ent_ptr : type = compiler.pointer(compiler.entity)\n"
+		~ "roundtrip_t : type = (e: compiler.entity) -> compiler.entity\n"
+		~ "_ : type = compiler.always_comptime(roundtrip_t)\n"
+		~ "roundtrip : roundtrip_t = {\n"
+		~ "\tslot : ent_ptr = std.stack.allocate(compiler.entity)\n"
+		~ "\t_ : compiler.entity = std.pointers.store(slot, e)\n"
+		~ "\tloaded : compiler.entity = std.pointers.load(slot)\n"
+		~ "\t_ : _ = std.return(loaded)\n"
+		~ "}\n"
+		~ "same_via_stack_t : type = (e: compiler.entity) -> std.u1\n"
+		~ "_ : type = compiler.always_comptime(same_via_stack_t)\n"
+		~ "same_via_stack : same_via_stack_t = {\n"
+		~ "\tslot : ent_ptr = std.stack.allocate(compiler.entity)\n"
+		~ "\t_ : compiler.entity = std.pointers.store(slot, e)\n"
+		~ "\tloaded : compiler.entity = std.pointers.load(slot)\n"
+		~ "\teq : std.u1 = compiler.handle_equal(loaded, e)\n"
+		~ "\t_ : _ = std.return(eq)\n"
+		~ "}\n"
+		~ "target_decl : std.u64 = 7\n"
+		~ "e_orig : compiler.entity = compiler.entity_of(target_decl)\n"
+		~ "e_back : compiler.entity = roundtrip(e_orig)\n"
+		~ "eq_ret : std.u1 = compiler.handle_equal(e_back, e_orig)\n"
+		~ "eq_stk : std.u1 = same_via_stack(e_orig)\n";
+
+	immutable program = doir.core.parse.parse(store, strings, positions, source).get.root;
+	immutable stdRoot = doir.core.parse.parse(store, strings, positions, testStd).get.root;
+	immutable machineRoot = doir.core.parse.parse(store, strings, positions, doir.core.machine.source).get.root;
+	immutable builtinRoot = doir.core.parse.parse(store, strings, positions, testBuiltin).get.root;
+	assert(doir.core.evaluation.addLevel(evaluation, program), "adds program");
+	assert(doir.core.evaluation.addLevel(evaluation, stdRoot), "adds std");
+	assert(doir.core.evaluation.addLevel(evaluation, machineRoot), "adds machine");
+	assert(doir.core.evaluation.addLevel(evaluation, builtinRoot), "adds builtin");
+
+	ComptimeRunner runner;
+	scope(exit) free(runner);
+	runner.host = ComptimeHost.mizu;
+	installComptimeHook(evaluation, runner);
+
+	foreach_reverse (level; fp.dynarray.slice(evaluation.levels))
+		assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => doir.core.semantics.evaluate(state, declaration, null))(evaluation, level), "evaluates cleanly");
+	assert(fp.dynarray.size(evaluation.diagnostics) == 0, "zero diagnostics");
+
+	const decls = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(store, program).related);
+	const backVal = doir.core.folding.valueOf(evaluation, decls[9]);
+	assert(!backVal.isNull, "roundtrip folded");
+	assert(backVal.get.kind == doir.core.components.semantics.ComptimeKind.entity, "returned compiler.entity stays ComptimeKind.entity");
+	assert(backVal.get.entity == decls[7], "returned entity matches target_decl");
+	const eqRet = doir.core.folding.valueOf(evaluation, decls[10]);
+	assert(!eqRet.isNull, "eq_ret folded");
+	assert(eqRet.get.bits == 1, "handle_equal on returned entity succeeds");
+	const eqStk = doir.core.folding.valueOf(evaluation, decls[11]);
+	assert(!eqStk.isNull, "eq_stk folded");
+	assert(eqStk.get.bits == 1, "handle_equal on stack-loaded entity succeeds");
 }
