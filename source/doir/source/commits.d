@@ -414,9 +414,7 @@ private bool defer(ref Commit commitState, size_t record, ecrs.registry.EntityId
 		}
 	}
 	assert(have + fp.dynarray.size(declaration.fresh) >= commitState.described[record].parts, "a deferred rebuild with too few part entities");
-	if (fp.dynarray.pushBack(commitState.deferred, declaration)) return true;
-	fp.dynarray.free(declaration.fresh);
-	return false;
+	return fp.dynarray.pushBack(commitState.deferred, declaration);
 }
 
 // Runs `d` on a worker: the rebuild, then what it cleared.
@@ -778,7 +776,7 @@ private bool cut(const(char)[] text, size_t low, size_t high, ref fp.dynarray.Dy
 	return cutAll;
 }
 
-// Whether a piece ends between statements: no unterminated token, end error, stray `}` inside a block, or EOF-closed statement.
+// Whether a piece ends between statements: no unterminated token, trailing error, stray `}` inside a block, or EOF-closed statement.
 private bool endsBetweenStatements(ref const doir.parser.ParsedSyntax syntax, const(char)[] text, bool atEnd, bool insideBlock) {
 	if (insideBlock) {
 		foreach (ref error; fp.dynarray.slice(syntax.errors))
@@ -786,12 +784,14 @@ private bool endsBetweenStatements(ref const doir.parser.ParsedSyntax syntax, co
 	}
 	if (atEnd) return true;
 	if (syntax.hasUnterminated) return false;
-	foreach (ref error; fp.dynarray.slice(syntax.errors)) {
-		if (error.at >= text.length) return false;
-	}
 	auto records = fp.dynarray.slice(syntax.records);
+	size_t lastCompletedEnd = 0;
 	for (size_t record = 0; record < records.length; record = records[record].end) {
 		if (records[record].terminatorByte >= text.length) return false;
+		if (records[record].terminatorByte > lastCompletedEnd) lastCompletedEnd = records[record].terminatorByte;
+	}
+	foreach (ref error; fp.dynarray.slice(syntax.errors)) {
+		if (error.at >= text.length || error.at >= lastCompletedEnd) return false;
 	}
 	return true;
 }
