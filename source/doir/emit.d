@@ -1564,6 +1564,9 @@ doir.core.lowering.Lowered runWriteBundle(ref EmitState state, ref doir.core.eva
 		return failEmit(evaluation, site, "O-Bundle: the bundle level has no `compiler_impl.write_bundle`", "declare `compiler_impl.write_bundle` in the bundle namespace");
 	if (state.comptime !is null) {
 		doir.core.components.semantics.Comptime ignored;
+		immutable savedTimeout = state.comptime.timeout;
+		if (savedTimeout <= 0.0) state.comptime.timeout = 30.0;
+		scope(exit) state.comptime.timeout = savedTimeout;
 		final switch (doir.comptime.evaluate(*state.comptime, evaluation, site, writer, null, ignored, doir.comptime.FailurePolicy.reportErrors)) {
 			case doir.core.host.HookResult.done:
 				return doir.core.lowering.Lowered.done;
@@ -1634,6 +1637,9 @@ private doir.core.lowering.Lowered runWriteObject(ref EmitState state, ref doir.
 		return failEmit(evaluation, program, "O-Format: the host target has no `compiler_impl.write_object`, so the program's code is never written", "paste an executable format into the host's backend namespace beside its machine");
 	if (state.comptime !is null) {
 		doir.core.components.semantics.Comptime ignored;
+		immutable savedTimeout = state.comptime.timeout;
+		if (savedTimeout <= 0.0) state.comptime.timeout = 30.0;
+		scope(exit) state.comptime.timeout = savedTimeout;
 		final switch (doir.comptime.evaluate(*state.comptime, evaluation, program, writer, null, ignored, doir.comptime.FailurePolicy.reportErrors)) {
 			case doir.core.host.HookResult.done:
 				return doir.core.lowering.Lowered.done;

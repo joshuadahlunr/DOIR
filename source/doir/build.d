@@ -2721,6 +2721,9 @@ private bool runPegFrontendBlock(ref Build build, ref doir.frontend.FrontendEntr
 		doir.core.components.semantics.Comptime([langEntity], 0, doir.core.components.semantics.ComptimeKind.entity),
 	];
 	doir.core.components.semantics.Comptime ignored;
+	immutable savedTimeout = build.comptime.timeout;
+	if (savedTimeout <= 0.0) build.comptime.timeout = 30.0;
+	scope(exit) build.comptime.timeout = savedTimeout;
 	cast(void) doir.comptime.evaluate(build.comptime, *evaluation, langEntity, entry.lowerFn, arguments[], ignored, doir.comptime.FailurePolicy.reportErrors);
 	return !evaluation.refused;
 }
@@ -2791,6 +2794,9 @@ private bool runFrontendOnBlock(ref Build build, ref doir.frontend.FrontendEntry
 			doir.core.components.semantics.Comptime([langEntity], 0, doir.core.components.semantics.ComptimeKind.entity),
 		];
 		doir.core.components.semantics.Comptime ignored;
+		immutable savedTimeout = build.comptime.timeout;
+		if (savedTimeout <= 0.0) build.comptime.timeout = 30.0;
+		scope(exit) build.comptime.timeout = savedTimeout;
 		cast(void) doir.comptime.evaluate(build.comptime, *evaluation, langEntity, entry.lowerFn, arguments[], ignored, doir.comptime.FailurePolicy.reportErrors);
 		return !evaluation.refused;
 	}
