@@ -1,5 +1,5 @@
-/// Full `DOIR` (`P-Full`) `.doir` parser built directly on `libparse` (`parse.peg`, `parse.grammar`, `parse.vm`, `parse.cst`, `parse.fixit`, `parse.editor`).
-/// Compiles `doir.peg` once into a shared immutable `CompiledGrammar` + `FixitTable`, parses `.doir` sources into lossless ECRS CSTs, computes trivia-insensitive `SyntaxHash`es, and lowers CST nodes into `doir.core.syntax.parser.Description` writes replayed through `doir.core.builders`.
+/// Full `DOIR` (`P-Full`) `.doir` parser built directly on `libparse` (`parse.grammar`, `parse.vm`, `parse.cst`, `parse.fixit`, `parse.editor`).
+/// Constructs the canonical DOIR grammar directly via `parse.grammar` (using `doir.core.syntax.tables`) once into a shared immutable `CompiledGrammar` + `FixitTable`, parses `.doir` sources into lossless ECRS CSTs, computes trivia-insensitive `SyntaxHash`es, and lowers CST nodes into `doir.core.syntax.parser.Description` writes replayed through `doir.core.builders`.
 ///
 /// Examples:
 /// ---
@@ -13,7 +13,9 @@
 /// ---
 module doir.parser;
 
+static import bc.platform;
 static import bc.spinlock;
+static import core.atomic;
 static import diagnose;
 static import doir.core.components.ast;
 static import doir.core.components.source;
@@ -21,6 +23,7 @@ static import doir.core.limits;
 static import doir.core.strings;
 static import doir.core.syntax.literals;
 static import doir.core.syntax.parser;
+static import doir.core.syntax.tables;
 static import doir.core.wide_numbers;
 static import ecrs.context;
 static import ecrs.registry;
@@ -32,14 +35,8 @@ static import fp.string.numbers;
 static import parse.cst;
 static import parse.fixit;
 static import parse.grammar;
-static import parse.peg;
 static import parse.vm;
 static import std.typecons;
-
-version(unittest) {
-	static import bc.platform;
-	static import core.atomic;
-}
 
 @nogc nothrow:
 
@@ -142,6 +139,7 @@ struct ParsedError {
 /// Release with `scope(exit) free(syntax)`.
 struct ParsedSyntax {
 	parse.cst.SyntaxTree tree; /// Owned `libparse` ECRS CST (`store`, `root`, `DocumentTokens`, `DocumentSource`, `DocumentDiagnostics`).
+	const(parse.cst.TokenEntry)[] tokens; /// Non-owning cached slice of `tree`'s `DocumentTokens` (valid until `free`).
 	fp.dynarray.DynamicArray!ParsedRecord records; /// Preorder declarations and recorded language blocks; owned.
 	fp.dynarray.DynamicArray!ParsedError errors; /// Syntax, literal, nesting, and language errors; owned.
 	bool hasUnterminated = false; /// True when the slice ended inside an unterminated comment, string, or raw string.
@@ -152,190 +150,10 @@ struct ParsedSyntax {
 
 private __gshared bc.spinlock.SpinLock grammarLock;
 private __gshared DoirGrammar cachedGrammar;
-
-private enum string canonicalDoirPeg = import("doir.peg");
-
-private enum string doirLibparseOverlay = q"PEG
-program <- _ (assignment / bad_top_stmt)* !.
-
-@inline
-assignment <- (change_language / decl_assignment) ~stmt_err(recover_stmt)
-
-@top
-@symbol
-decl_assignment <- (exported _)? Identifier ^stmt_err _ ':' _ Type wsc (_ '=' ^stmt_err _ assignment_value)? (SourceInfo wsc)? Terminator _
-
-@token
-@semantic(keyword)
-exported <- 'export' !UnicodeIdentifierContinue
-
-@top
-@symbol
-change_language <- 'language' !UnicodeIdentifierContinue ^stmt_err _ '"' StringChar* '"' _ matching_braces _
-
-@braces
-matching_braces <- '{' enforested_content* '}'
-
-@inline
-enforested_content <- matching_braces / ![{}] .
-
-@inline
-assignment_value <- Block wsc / FunctionType wsc / Constant wsc / modified_call / ident_or_call
-
-@inline
-modified_call <- call_modifier _ Identifier _ call_args wsc
-
-@inline
-ident_or_call <- Identifier (wsc_call_args / wsc)
-
-@inline
-wsc_call_args <- _ call_args wsc
-
-@parens
-call_args <- '(' ^stmt_err _ (Identifier _ (',' _ Identifier _)*)? ')'
-
-@token
-@semantic(keyword)
-call_modifier <- ('flatten' / 'inline' / 'tail') !UnicodeIdentifierContinue
-
-@inline
-deducible_type <- (deduced_marker _) / (Type _ default_assign?)
-
-@token
-@semantic(keyword)
-deduced_marker <- 'deduced' !UnicodeIdentifierContinue _ 'type' !UnicodeIdentifierContinue
-
-default_assign <- '=' ^stmt_err _ (Constant / Identifier) _
-
-parameter <- Identifier _ ':' ^stmt_err _ deducible_type
-
-@parens
-FunctionType <- '(' ^stmt_err _ (parameter (',' _ parameter)*)? ')' return_type?
-
-return_type <- _ '->' ^stmt_err _ Type
-
-@inline
-Type <- FunctionType / Identifier
-
-@braces
-Block <- (block_open ^block_err _ (assignment / bad_block_stmt)* block_close) ~block_err('')
-
-@token
-block_open <- '{'
-
-@token
-block_close <- '}'
-
-@inline
-recover_comment <- '/*' (!'*/' .)* '*/'?
-
-recover_brace <- '{' (recover_brace / recover_comment / LineComment / RawString / StringLiteral / CharLiteral / ![{}] .)* '}'
-
-@inline
-recover_atom <- recover_brace / recover_comment / LineComment / RawString / StringLiteral / CharLiteral / !(';' / '\n' / '\r' / '}') .
-
-@inline
-recover_stmt <- recover_atom* (';' / '\r\n' / '\n' / '\r')? _
-
-@inline
-recover_top_stmt <- ((recover_brace / recover_comment / LineComment / RawString / StringLiteral / CharLiteral / !(';' / '\n' / '\r') .)+ (';' / '\r\n' / '\n' / '\r')? / (';' / '\r\n' / '\n' / '\r')) _
-
-@inline
-recover_block_stmt <- (recover_atom+ (';' / '\r\n' / '\n' / '\r')? / (';' / '\r\n' / '\n' / '\r')) _
-
-bad_top_stmt <- &. ((^stmt_err !'') ~stmt_err(recover_top_stmt))
-
-bad_block_stmt <- !'}' &. ((^stmt_err !'') ~stmt_err(recover_block_stmt))
-
-@token
-Terminator <- (';' / '\r\n' / '\n' / '\r') / !.
-
-@token
-@semantic(identifier)
-Identifier <- '%' '"' StringChar* '"' / !Keywords ([%] / UnicodeIdentifierStart) IdentContinue*
-
-@inline
-Keywords <- ('deduced' / 'export' / 'flatten' / 'inline' / 'language' / 'tail') !UnicodeIdentifierContinue
-
-@token
-@semantic(punctuation)
-SourceInfo <- ('<"' (!'"' .)* '":' / '<' (!':' .)* ':') IntegerConstant ('-' IntegerConstant)? ':' IntegerConstant ('-' IntegerConstant)? '>'
-
-@inline
-Constant <- NumberConstant / RawString / StringLiteral / CharLiteral
-
-@token
-@semantic(number)
-NumberConstant <- '-'? (HexNumber / BinNumber / DotFloat / DecOrOctNumber)
-
-@inline
-HexNumber <- '0x' (HexDigit+ ('.' HexDigit* HexExponent? / HexExponent)? / '.' HexDigit+ HexExponent?)
-
-@inline
-BinNumber <- '0b' [01]+
-
-@inline
-DotFloat <- '.' [0-9]+ DecExponent?
-
-@inline
-DecOrOctNumber <- '0' (!([0-9.] / [eE]) / [0-9]* ('.' [0-9]* DecExponent? / DecExponent) / [0-7]*) / [1-9][0-9]* ('.' [0-9]* DecExponent? / DecExponent)?
-
-@token
-@semantic(string)
-RawString <- '"""' '"'* (!'"""' .)* '"""' '"'*
-
-@token
-@semantic(string)
-StringLiteral <- '"' StringChar* '"'
-
-@token
-@semantic(string)
-CharLiteral <- '\'' StringChar '\''
-
-@inline
-HexDigit <- [a-fA-F0-9]
-
-@inline
-HexExponent <- [pP] [-+]? [0-9]+
-
-@inline
-DecExponent <- [eE] [-+]? [0-9]+
-
-@inline
-StringChar <- (!["\n\r\\] .) / ('\\' ['"?\\%abfnrtv]) / ('\\' [0-7]+) / ('\\x' HexDigit+) / ('\\u' HexDigit HexDigit HexDigit HexDigit) / ('\\U' HexDigit HexDigit HexDigit HexDigit HexDigit HexDigit HexDigit HexDigit)
-
-@trivia
-_ <- ([ \t\n\v\f\r\x85\xA0\u2028\u2029\u0020\u3000\u1680\u2000-\u2006\u2008-\u200A\u205F\u00A0\u2007\u202F] / LongComment / LineComment)*
-
-@trivia
-wsc <- ([ \t\v\f\x85\xA0\u2028\u2029\u0020\u3000\u1680\u2000-\u2006\u2008-\u200A\u205F\u00A0\u2007\u202F] / LongComment / LineComment)*
-
-@trivia
-@semantic(comment)
-LongComment <- '/*' ^stmt_err (!'*/' .)* '*/'
-
-@trivia
-@semantic(comment)
-LineComment <- ('//' / '#') (!('\n' / '\r') .)*
-
-@fixit(D001) {
-	tier:    fingerprint
-	bad:     "$name:Identifier = $value:Constant"
-	good:    "$name : _ = $value"
-	message: "expected `:` after declaration name"
-	title:   "Insert `: _`"
-	sample:  name = "x", value = "1"
-}
-
-@fixit(D002) {
-	tier:    fingerprint
-	bad:     "$name:Identifier : = $value:Constant"
-	good:    "$name : _ = $value"
-	message: "expected a type after `:`"
-	title:   "Insert `_`"
-	sample:  name = "x", value = "1"
-}
-PEG";
+private __gshared bool cachedGrammarReady = false;
+private __gshared bc.spinlock.SpinLock fixitsLock;
+private __gshared parse.fixit.FixitTable cachedFixits;
+private __gshared bool cachedFixitsReady = false;
 
 /// Returns the shared lazily-compiled `DoirGrammar`, or null if compilation was refused by the allocator.
 /// Safe to call from multiple worker threads concurrently.
@@ -349,103 +167,553 @@ PEG";
 /// assert(grammar.ready);
 /// ---
 const(DoirGrammar)* doirGrammar() @trusted {
-	bc.spinlock.lockForReading(grammarLock);
-	if (cachedGrammar.ready) {
-		bc.spinlock.unlockForReading(grammarLock);
+	if (core.atomic.atomicLoad!(core.atomic.MemoryOrder.acq)(bc.platform.asShared(cachedGrammarReady)))
 		return &cachedGrammar;
-	}
-	bc.spinlock.unlockForReading(grammarLock);
 
 	bc.spinlock.lockForWriting(grammarLock);
 	scope(exit) bc.spinlock.unlockForWriting(grammarLock);
 	if (cachedGrammar.ready) return &cachedGrammar;
 
 	if (!buildDoirGrammar(cachedGrammar)) return null;
+	core.atomic.atomicStore!(core.atomic.MemoryOrder.rel)(bc.platform.asShared(cachedGrammarReady), true);
 	return &cachedGrammar;
 }
 
-/// Pre-compiles the shared `DoirGrammar` before allocation-limited regions so subsequent parses perform zero grammar compilation.
+private const(parse.fixit.FixitTable)* doirFixits() @trusted {
+	if (core.atomic.atomicLoad!(core.atomic.MemoryOrder.acq)(bc.platform.asShared(cachedFixitsReady)))
+		return cachedFixits.ok ? &cachedFixits : null;
+	if (doirGrammar() is null) return null;
+
+	bc.spinlock.lockForWriting(fixitsLock);
+	scope(exit) bc.spinlock.unlockForWriting(fixitsLock);
+	if (cachedFixitsReady)
+		return cachedFixits.ok ? &cachedFixits : null;
+
+	parse.grammar.FixitSet set;
+	scope(exit) parse.grammar.free(set);
+	if (!addDoirFixitExamples(set)) return null;
+	// Tier-1 fingerprint compilation only reads `cachedGrammar.compiled` and never mutates its bytecode.
+	cachedFixits = parse.fixit.compileFixits(cachedGrammar.compiled, set);
+	if (!cachedFixits.ok) {
+		parse.fixit.free(cachedFixits);
+		return null;
+	}
+	core.atomic.atomicStore!(core.atomic.MemoryOrder.rel)(bc.platform.asShared(cachedFixitsReady), true);
+	return &cachedFixits;
+}
+
+private bool lazyMatchDoirFingerprint(void* userData, const(char)[] source, ref const parse.vm.FailureContext context, ref parse.cst.DiagnosticInfo diagnostic) @trusted {
+	cast(void) userData;
+	const table = doirFixits();
+	if (table is null) return false;
+	auto advisor = parse.fixit.advisorFor(*table);
+	return advisor.matchFingerprint !is null && advisor.matchFingerprint(advisor.userData, source, context, diagnostic);
+}
+
+// wrapper: public pre-warming entry point for allocation-limited callers
+/// Pre-compiles the shared `DoirGrammar` and fix-it table before allocation-limited regions so subsequent parses perform zero grammar compilation.
 ///
-/// Returns: True when the grammar is ready.
+/// Returns: True when the grammar and fix-its are ready.
 ///
 /// Examples:
 /// ---
 /// assert(warmDoirGrammar());
 /// ---
 bool warmDoirGrammar() {
-	return doirGrammar() !is null;
+	return doirGrammar() !is null && doirFixits() !is null;
 }
 
-private bool buildIdentContinueClass(ref parse.grammar.Grammar grammar) @trusted {
-	immutable uniCont = parse.grammar.findRule(grammar, "UnicodeIdentifierContinue");
-	if (uniCont == parse.grammar.invalidRule) return false;
-	immutable bodyId = grammar.rules[uniCont].bodyExpr;
-	if (bodyId == parse.grammar.invalidExpr) return false;
-	const node = grammar.expressions[bodyId];
-	if (node.kind != parse.grammar.ExprKind.charClass) return false;
+private struct DoirRules {
+	parse.grammar.RuleId program = parse.grammar.invalidRule;
+	parse.grammar.RuleId assignment = parse.grammar.invalidRule;
+	parse.grammar.RuleId declAssignment = parse.grammar.invalidRule;
+	parse.grammar.RuleId changeLanguage = parse.grammar.invalidRule;
+	parse.grammar.RuleId exported = parse.grammar.invalidRule;
+	parse.grammar.RuleId matchingBraces = parse.grammar.invalidRule;
+	parse.grammar.RuleId enforestedContent = parse.grammar.invalidRule;
+	parse.grammar.RuleId assignmentValue = parse.grammar.invalidRule;
+	parse.grammar.RuleId modifiedCall = parse.grammar.invalidRule;
+	parse.grammar.RuleId identOrCall = parse.grammar.invalidRule;
+	parse.grammar.RuleId callArgs = parse.grammar.invalidRule;
+	parse.grammar.RuleId callModifier = parse.grammar.invalidRule;
+	parse.grammar.RuleId deducibleType = parse.grammar.invalidRule;
+	parse.grammar.RuleId deducedMarker = parse.grammar.invalidRule;
+	parse.grammar.RuleId defaultAssign = parse.grammar.invalidRule;
+	parse.grammar.RuleId parameter = parse.grammar.invalidRule;
+	parse.grammar.RuleId functionType = parse.grammar.invalidRule;
+	parse.grammar.RuleId returnType = parse.grammar.invalidRule;
+	parse.grammar.RuleId typeRule = parse.grammar.invalidRule;
+	parse.grammar.RuleId blockRule = parse.grammar.invalidRule;
+	parse.grammar.RuleId blockOpen = parse.grammar.invalidRule;
+	parse.grammar.RuleId blockClose = parse.grammar.invalidRule;
+	parse.grammar.RuleId recoverComment = parse.grammar.invalidRule;
+	parse.grammar.RuleId recoverBrace = parse.grammar.invalidRule;
+	parse.grammar.RuleId recoverAtom = parse.grammar.invalidRule;
+	parse.grammar.RuleId recoverStmt = parse.grammar.invalidRule;
+	parse.grammar.RuleId recoverTopStmt = parse.grammar.invalidRule;
+	parse.grammar.RuleId recoverBlockStmt = parse.grammar.invalidRule;
+	parse.grammar.RuleId badTopStmt = parse.grammar.invalidRule;
+	parse.grammar.RuleId badBlockStmt = parse.grammar.invalidRule;
+	parse.grammar.RuleId terminator = parse.grammar.invalidRule;
+	parse.grammar.RuleId unicodeIdentStart = parse.grammar.invalidRule;
+	parse.grammar.RuleId unicodeIdentCont = parse.grammar.invalidRule;
+	parse.grammar.RuleId identCont = parse.grammar.invalidRule;
+	parse.grammar.RuleId identifier = parse.grammar.invalidRule;
+	parse.grammar.RuleId keywords = parse.grammar.invalidRule;
+	parse.grammar.RuleId sourceInfo = parse.grammar.invalidRule;
+	parse.grammar.RuleId integerConstant = parse.grammar.invalidRule;
+	parse.grammar.RuleId constant = parse.grammar.invalidRule;
+	parse.grammar.RuleId numberConstant = parse.grammar.invalidRule;
+	parse.grammar.RuleId hexNumber = parse.grammar.invalidRule;
+	parse.grammar.RuleId binNumber = parse.grammar.invalidRule;
+	parse.grammar.RuleId dotFloat = parse.grammar.invalidRule;
+	parse.grammar.RuleId decOrOctNumber = parse.grammar.invalidRule;
+	parse.grammar.RuleId rawString = parse.grammar.invalidRule;
+	parse.grammar.RuleId rawStringHook = parse.grammar.invalidRule;
+	parse.grammar.RuleId stringLiteral = parse.grammar.invalidRule;
+	parse.grammar.RuleId charLiteral = parse.grammar.invalidRule;
+	parse.grammar.RuleId hexDigit = parse.grammar.invalidRule;
+	parse.grammar.RuleId hexExponent = parse.grammar.invalidRule;
+	parse.grammar.RuleId decExponent = parse.grammar.invalidRule;
+	parse.grammar.RuleId stringChar = parse.grammar.invalidRule;
+	parse.grammar.RuleId blank = parse.grammar.invalidRule;
+	parse.grammar.RuleId wsc = parse.grammar.invalidRule;
+	parse.grammar.RuleId longComment = parse.grammar.invalidRule;
+	parse.grammar.RuleId lineComment = parse.grammar.invalidRule;
+	parse.grammar.LabelId stmtErr = parse.grammar.invalidLabel;
+	parse.grammar.LabelId blockErr = parse.grammar.invalidLabel;
+	parse.grammar.HookId rawHook = parse.grammar.noHook;
+}
 
-	const span = grammar.charClasses[node.first];
-	immutable rangeStart = span.start;
-	immutable rangeCount = span.count;
-	fp.dynarray.DynamicArray!(uint[2]) ranges;
-	scope(exit) fp.dynarray.free(ranges);
-	if (!fp.dynarray.reserve(ranges, rangeCount + 1)) return false;
-	bool insertedDot = false;
-	foreach (i; 0 .. rangeCount) {
-		immutable pair = grammar.charRanges[rangeStart + i];
-		if (!insertedDot && pair[0] > '.') {
-			if (!fp.dynarray.pushBack(ranges, [cast(uint) '.', cast(uint) '.'])) return false;
-			insertedDot = true;
-		}
-		if (!fp.dynarray.pushBack(ranges, pair)) return false;
-	}
-	if (!insertedDot && !fp.dynarray.pushBack(ranges, [cast(uint) '.', cast(uint) '.'])) return false;
+private parse.grammar.RuleId declareRule(ref parse.grammar.Grammar grammar, const(char)[] name, parse.grammar.RuleRole role = parse.grammar.RuleRole.syntax, parse.grammar.SemanticKind semantic = parse.grammar.SemanticKind.none, parse.grammar.DelimiterKind delimiter = parse.grammar.DelimiterKind.none, parse.grammar.TopLevelPolicy topLevel = parse.grammar.TopLevelPolicy.normal) {
+	immutable ruleId = parse.grammar.addRule(grammar, name);
+	if (ruleId == parse.grammar.invalidRule) return parse.grammar.invalidRule;
+	if (role != parse.grammar.RuleRole.syntax) parse.grammar.setRuleRole(grammar, ruleId, role);
+	if (semantic != parse.grammar.SemanticKind.none) parse.grammar.setRuleSemantic(grammar, ruleId, semantic);
+	if (delimiter != parse.grammar.DelimiterKind.none) parse.grammar.setRuleDelimiter(grammar, ruleId, delimiter);
+	if (topLevel != parse.grammar.TopLevelPolicy.normal) parse.grammar.setRuleTopLevel(grammar, ruleId, topLevel);
+	return ruleId;
+}
 
-	immutable ruleId = parse.grammar.addRule(grammar, "IdentContinue");
-	if (ruleId == parse.grammar.invalidRule) return false;
-	immutable exprId = parse.grammar.exprCharClass(grammar, fp.dynarray.slice(ranges), parse.grammar.NegationMode.positive);
-	if (exprId == parse.grammar.invalidExpr) return false;
-	parse.grammar.setRuleBody(grammar, ruleId, exprId);
-	parse.grammar.setRuleRole(grammar, ruleId, parse.grammar.RuleRole.inlined);
+private parse.grammar.ExprId buildSeq(ref parse.grammar.Grammar grammar, scope const(parse.grammar.ExprId)[] items...) {
+	foreach (item; items)
+		if (item == parse.grammar.invalidExpr) return parse.grammar.invalidExpr;
+	return parse.grammar.exprSequence(grammar, items);
+}
+
+private parse.grammar.ExprId buildAlt(ref parse.grammar.Grammar grammar, scope const(parse.grammar.ExprId)[] items...) {
+	foreach (item; items)
+		if (item == parse.grammar.invalidExpr) return parse.grammar.invalidExpr;
+	return parse.grammar.exprChoice(grammar, items);
+}
+
+private parse.grammar.ExprId buildStar(ref parse.grammar.Grammar grammar, parse.grammar.ExprId item) {
+	return item == parse.grammar.invalidExpr ? parse.grammar.invalidExpr : parse.grammar.exprZeroOrMore(grammar, item);
+}
+
+private parse.grammar.ExprId buildPlus(ref parse.grammar.Grammar grammar, parse.grammar.ExprId item) {
+	return item == parse.grammar.invalidExpr ? parse.grammar.invalidExpr : parse.grammar.exprOneOrMore(grammar, item);
+}
+
+private parse.grammar.ExprId buildOpt(ref parse.grammar.Grammar grammar, parse.grammar.ExprId item) {
+	return item == parse.grammar.invalidExpr ? parse.grammar.invalidExpr : parse.grammar.exprOptional(grammar, item);
+}
+
+private parse.grammar.ExprId buildNot(ref parse.grammar.Grammar grammar, parse.grammar.ExprId item) {
+	return item == parse.grammar.invalidExpr ? parse.grammar.invalidExpr : parse.grammar.exprNot(grammar, item);
+}
+
+private parse.grammar.ExprId buildAnd(ref parse.grammar.Grammar grammar, parse.grammar.ExprId item) {
+	return item == parse.grammar.invalidExpr ? parse.grammar.invalidExpr : parse.grammar.exprAnd(grammar, item);
+}
+
+private parse.grammar.ExprId buildRecover(ref parse.grammar.Grammar grammar, parse.grammar.ExprId bodyExpr, parse.grammar.LabelId label, parse.grammar.ExprId recoveryExpr) {
+	if (bodyExpr == parse.grammar.invalidExpr || recoveryExpr == parse.grammar.invalidExpr) return parse.grammar.invalidExpr;
+	return parse.grammar.exprRecover(grammar, bodyExpr, label, recoveryExpr);
+}
+
+private bool bindRule(ref parse.grammar.Grammar grammar, parse.grammar.RuleId ruleId, parse.grammar.ExprId bodyExpr) {
+	if (ruleId == parse.grammar.invalidRule || bodyExpr == parse.grammar.invalidExpr) return false;
+	parse.grammar.setRuleBody(grammar, ruleId, bodyExpr);
 	return true;
 }
 
-private void cacheRuleIds(ref DoirGrammar output, ref const parse.grammar.Grammar grammar) {
-	output.program = parse.grammar.findRule(grammar, "program");
-	output.assignment = parse.grammar.findRule(grammar, "assignment");
-	output.declAssignment = parse.grammar.findRule(grammar, "decl_assignment");
-	output.changeLanguage = parse.grammar.findRule(grammar, "change_language");
-	output.exported = parse.grammar.findRule(grammar, "exported");
-	output.assignmentValue = parse.grammar.findRule(grammar, "assignment_value");
-	output.modifiedCall = parse.grammar.findRule(grammar, "modified_call");
-	output.identOrCall = parse.grammar.findRule(grammar, "ident_or_call");
-	output.callArgs = parse.grammar.findRule(grammar, "call_args");
-	output.callModifier = parse.grammar.findRule(grammar, "call_modifier");
-	output.deducibleType = parse.grammar.findRule(grammar, "deducible_type");
-	output.deducedMarker = parse.grammar.findRule(grammar, "deduced_marker");
-	output.parameter = parse.grammar.findRule(grammar, "parameter");
-	output.defaultAssign = parse.grammar.findRule(grammar, "default_assign");
-	output.functionType = parse.grammar.findRule(grammar, "FunctionType");
-	output.returnType = parse.grammar.findRule(grammar, "return_type");
-	output.typeRule = parse.grammar.findRule(grammar, "Type");
-	output.blockRule = parse.grammar.findRule(grammar, "Block");
-	output.blockOpen = parse.grammar.findRule(grammar, "block_open");
-	output.blockClose = parse.grammar.findRule(grammar, "block_close");
-	output.matchingBraces = parse.grammar.findRule(grammar, "matching_braces");
-	output.terminator = parse.grammar.findRule(grammar, "Terminator");
-	output.identifier = parse.grammar.findRule(grammar, "Identifier");
-	output.sourceInfo = parse.grammar.findRule(grammar, "SourceInfo");
-	output.constant = parse.grammar.findRule(grammar, "Constant");
-	output.numberConstant = parse.grammar.findRule(grammar, "NumberConstant");
-	output.stringLiteral = parse.grammar.findRule(grammar, "StringLiteral");
-	output.rawString = parse.grammar.findRule(grammar, "RawString");
-	output.charLiteral = parse.grammar.findRule(grammar, "CharLiteral");
-	output.longComment = parse.grammar.findRule(grammar, "LongComment");
-	output.lineComment = parse.grammar.findRule(grammar, "LineComment");
-	output.blank = parse.grammar.findRule(grammar, "_");
-	output.wsc = parse.grammar.findRule(grammar, "wsc");
-	output.badTopStmt = parse.grammar.findRule(grammar, "bad_top_stmt");
-	output.badBlockStmt = parse.grammar.findRule(grammar, "bad_block_stmt");
+private bool declareDoirRules(ref parse.grammar.Grammar grammar, ref DoirRules rules) {
+	alias Role = parse.grammar.RuleRole;
+	alias Sema = parse.grammar.SemanticKind;
+	alias Delim = parse.grammar.DelimiterKind;
+	alias Top = parse.grammar.TopLevelPolicy;
+
+	rules.stmtErr = parse.grammar.internLabel(grammar, "stmt_err");
+	rules.blockErr = parse.grammar.internLabel(grammar, "block_err");
+	rules.rawHook = parse.grammar.registerLexicalHook(grammar, "raw_string", &matchDoirRawString);
+	if (rules.stmtErr == parse.grammar.invalidLabel || rules.blockErr == parse.grammar.invalidLabel || rules.rawHook == parse.grammar.noHook)
+		return false;
+
+	rules.program = declareRule(grammar, "program");
+	rules.assignment = declareRule(grammar, "assignment", Role.inlined);
+	rules.declAssignment = declareRule(grammar, "decl_assignment", Role.symbol, Sema.none, Delim.none, Top.topLevelItem);
+	rules.changeLanguage = declareRule(grammar, "change_language", Role.symbol, Sema.none, Delim.none, Top.topLevelItem);
+	rules.exported = declareRule(grammar, "exported", Role.token, Sema.keyword);
+	rules.matchingBraces = declareRule(grammar, "matching_braces", Role.syntax, Sema.none, Delim.braces);
+	rules.enforestedContent = declareRule(grammar, "enforested_content", Role.inlined);
+	rules.assignmentValue = declareRule(grammar, "assignment_value", Role.inlined);
+	rules.modifiedCall = declareRule(grammar, "modified_call", Role.inlined);
+	rules.identOrCall = declareRule(grammar, "ident_or_call", Role.inlined);
+	rules.callArgs = declareRule(grammar, "call_args", Role.inlined);
+	rules.callModifier = declareRule(grammar, "call_modifier", Role.token, Sema.keyword);
+	rules.deducibleType = declareRule(grammar, "deducible_type", Role.inlined);
+	rules.deducedMarker = declareRule(grammar, "deduced_marker", Role.token, Sema.keyword);
+	rules.defaultAssign = declareRule(grammar, "default_assign", Role.inlined);
+	rules.parameter = declareRule(grammar, "parameter", Role.inlined);
+	rules.functionType = declareRule(grammar, "FunctionType", Role.inlined);
+	rules.returnType = declareRule(grammar, "return_type", Role.inlined);
+	rules.typeRule = declareRule(grammar, "Type", Role.inlined);
+	rules.blockRule = declareRule(grammar, "Block", Role.syntax, Sema.none, Delim.braces);
+	rules.blockOpen = declareRule(grammar, "block_open", Role.token);
+	rules.blockClose = declareRule(grammar, "block_close", Role.token);
+	rules.recoverComment = declareRule(grammar, "recover_comment", Role.inlined);
+	rules.recoverBrace = declareRule(grammar, "recover_brace");
+	rules.recoverAtom = declareRule(grammar, "recover_atom", Role.inlined);
+	rules.recoverStmt = declareRule(grammar, "recover_stmt", Role.inlined);
+	rules.recoverTopStmt = declareRule(grammar, "recover_top_stmt", Role.inlined);
+	rules.recoverBlockStmt = declareRule(grammar, "recover_block_stmt", Role.inlined);
+	rules.badTopStmt = declareRule(grammar, "bad_top_stmt");
+	rules.badBlockStmt = declareRule(grammar, "bad_block_stmt");
+	return declareLexicalDoirRules(grammar, rules);
+}
+
+private bool declareLexicalDoirRules(ref parse.grammar.Grammar grammar, ref DoirRules rules) {
+	alias Role = parse.grammar.RuleRole;
+	alias Sema = parse.grammar.SemanticKind;
+	rules.terminator = declareRule(grammar, "Terminator", Role.token);
+	rules.unicodeIdentStart = declareRule(grammar, "UnicodeIdentifierStart", Role.inlined);
+	rules.unicodeIdentCont = declareRule(grammar, "UnicodeIdentifierContinue", Role.inlined);
+	rules.identCont = declareRule(grammar, "IdentContinue", Role.inlined);
+	rules.identifier = declareRule(grammar, "Identifier", Role.token, Sema.identifier);
+	rules.keywords = declareRule(grammar, "Keywords", Role.inlined);
+	rules.sourceInfo = declareRule(grammar, "SourceInfo", Role.token, Sema.punctuation);
+	rules.integerConstant = declareRule(grammar, "IntegerConstant", Role.inlined);
+	rules.constant = declareRule(grammar, "Constant", Role.inlined);
+	rules.numberConstant = declareRule(grammar, "NumberConstant", Role.token, Sema.number);
+	rules.hexNumber = declareRule(grammar, "HexNumber", Role.inlined);
+	rules.binNumber = declareRule(grammar, "BinNumber", Role.inlined);
+	rules.dotFloat = declareRule(grammar, "DotFloat", Role.inlined);
+	rules.decOrOctNumber = declareRule(grammar, "DecOrOctNumber", Role.inlined);
+	rules.rawString = declareRule(grammar, "RawString", Role.token, Sema.string_);
+	rules.rawStringHook = declareRule(grammar, "raw_string_hook", Role.inlined);
+	rules.stringLiteral = declareRule(grammar, "StringLiteral", Role.token, Sema.string_);
+	rules.charLiteral = declareRule(grammar, "CharLiteral", Role.token, Sema.string_);
+	rules.hexDigit = declareRule(grammar, "HexDigit", Role.inlined);
+	rules.hexExponent = declareRule(grammar, "HexExponent", Role.inlined);
+	rules.decExponent = declareRule(grammar, "DecExponent", Role.inlined);
+	rules.stringChar = declareRule(grammar, "StringChar", Role.inlined);
+	rules.blank = declareRule(grammar, "_", Role.trivia);
+	rules.wsc = declareRule(grammar, "wsc", Role.trivia);
+	rules.longComment = declareRule(grammar, "LongComment", Role.trivia, Sema.comment);
+	rules.lineComment = declareRule(grammar, "LineComment", Role.trivia, Sema.comment);
+	return rules.lineComment != parse.grammar.invalidRule;
+}
+
+private bool buildUnicodeCharClasses(ref parse.grammar.Grammar grammar, ref const DoirRules rules) @trusted {
+	alias Pos = parse.grammar.NegationMode.positive;
+	if (!bindRule(grammar, rules.unicodeIdentStart, parse.grammar.exprCharClass(grammar, doir.core.syntax.tables.identifierStart[], Pos)))
+		return false;
+	if (!bindRule(grammar, rules.unicodeIdentCont, parse.grammar.exprCharClass(grammar, doir.core.syntax.tables.identifierContinue[], Pos)))
+		return false;
+
+	fp.dynarray.DynamicArray!(uint[2]) contWithDot;
+	scope(exit) fp.dynarray.free(contWithDot);
+	if (!fp.dynarray.reserve(contWithDot, doir.core.syntax.tables.identifierContinue.length + 1)) return false;
+	if (!fp.dynarray.pushBack(contWithDot, [cast(uint) '.', cast(uint) '.'])) return false;
+	foreach (pair; doir.core.syntax.tables.identifierContinue)
+		if (!fp.dynarray.pushBack(contWithDot, pair)) return false;
+	return bindRule(grammar, rules.identCont, parse.grammar.exprCharClass(grammar, fp.dynarray.slice(contWithDot), Pos));
+}
+
+private bool buildTriviaAndKeywordRules(ref parse.grammar.Grammar grammar, ref const DoirRules rules) @trusted {
+	alias lit = parse.grammar.exprLiteral;
+	alias ruleRef = parse.grammar.exprRuleRef;
+	alias cls = parse.grammar.exprCharClass;
+	alias Pos = parse.grammar.NegationMode.positive;
+
+	static immutable uint[2][2] nlRanges = [[0x0A, 0x0A], [0x0D, 0x0D]];
+	uint[2][doir.core.syntax.tables.whitespace.length + 2] blankWsRanges;
+	blankWsRanges[0 .. doir.core.syntax.tables.whitespace.length] = doir.core.syntax.tables.whitespace[];
+	blankWsRanges[$ - 2] = nlRanges[0];
+	blankWsRanges[$ - 1] = nlRanges[1];
+
+	immutable longBody = buildSeq(grammar, lit(grammar, "/*"), parse.grammar.exprCut(grammar, rules.stmtErr),
+		buildStar(grammar, buildSeq(grammar, buildNot(grammar, lit(grammar, "*/")), parse.grammar.exprAnyChar(grammar))),
+		lit(grammar, "*/"));
+	immutable lineBody = buildSeq(grammar, buildAlt(grammar, lit(grammar, "//"), lit(grammar, "#")),
+		buildStar(grammar, buildSeq(grammar, buildNot(grammar, cls(grammar, nlRanges[], Pos)), parse.grammar.exprAnyChar(grammar))));
+	immutable blankBody = buildStar(grammar, buildAlt(grammar, cls(grammar, blankWsRanges[], Pos), ruleRef(grammar, rules.longComment), ruleRef(grammar, rules.lineComment)));
+	immutable wscBody = buildStar(grammar, buildAlt(grammar, cls(grammar, doir.core.syntax.tables.whitespace[], Pos), ruleRef(grammar, rules.longComment), ruleRef(grammar, rules.lineComment)));
+	immutable termBody = buildAlt(grammar, lit(grammar, "\n"), lit(grammar, ";"), lit(grammar, "\r\n"), lit(grammar, "\r"), buildNot(grammar, parse.grammar.exprAnyChar(grammar)));
+	immutable notCont = buildNot(grammar, ruleRef(grammar, rules.unicodeIdentCont));
+	immutable kwBody = buildSeq(grammar, buildAlt(grammar, lit(grammar, "deduced"), lit(grammar, "export"), lit(grammar, "flatten"), lit(grammar, "inline"), lit(grammar, "language"), lit(grammar, "tail")), notCont);
+	immutable expBody = buildSeq(grammar, lit(grammar, "export"), buildNot(grammar, ruleRef(grammar, rules.unicodeIdentCont)));
+	immutable modBody = buildSeq(grammar, buildAlt(grammar, lit(grammar, "flatten"), lit(grammar, "inline"), lit(grammar, "tail")), buildNot(grammar, ruleRef(grammar, rules.unicodeIdentCont)));
+	immutable dedBody = buildSeq(grammar, lit(grammar, "deduced"), buildNot(grammar, ruleRef(grammar, rules.unicodeIdentCont)), ruleRef(grammar, rules.blank), lit(grammar, "type"), buildNot(grammar, ruleRef(grammar, rules.unicodeIdentCont)));
+
+	return bindRule(grammar, rules.longComment, longBody)
+		&& bindRule(grammar, rules.lineComment, lineBody)
+		&& bindRule(grammar, rules.blank, blankBody)
+		&& bindRule(grammar, rules.wsc, wscBody)
+		&& bindRule(grammar, rules.terminator, termBody)
+		&& bindRule(grammar, rules.keywords, kwBody)
+		&& bindRule(grammar, rules.exported, expBody)
+		&& bindRule(grammar, rules.callModifier, modBody)
+		&& bindRule(grammar, rules.deducedMarker, dedBody)
+		&& bindRule(grammar, rules.blockOpen, lit(grammar, "{"))
+		&& bindRule(grammar, rules.blockClose, lit(grammar, "}"));
+}
+
+private bool buildStringAndNumberHelpers(ref parse.grammar.Grammar grammar, ref const DoirRules rules) @trusted {
+	alias lit = parse.grammar.exprLiteral;
+	alias ruleRef = parse.grammar.exprRuleRef;
+	alias cls = parse.grammar.exprCharClass;
+	alias Pos = parse.grammar.NegationMode.positive;
+
+	static immutable uint[2][3] hexRanges = [['0', '9'], ['A', 'F'], ['a', 'f']];
+	static immutable uint[2][2] expPRanges = [['P', 'P'], ['p', 'p']];
+	static immutable uint[2][2] expERanges = [['E', 'E'], ['e', 'e']];
+	static immutable uint[2][2] signRanges = [['+', '+'], ['-', '-']];
+	static immutable uint[2][1] digitRanges = [['0', '9']];
+	static immutable uint[2][1] octRanges = [['0', '7']];
+	static immutable uint[2][4] strStopRanges = [['\n', '\n'], ['\r', '\r'], ['"', '"'], ['\\', '\\']];
+	static immutable uint[2][11] escCharRanges = [['"', '"'], ['%', '%'], ['\'', '\''], ['?', '?'], ['\\', '\\'], ['a', 'b'], ['f', 'f'], ['n', 'n'], ['r', 'r'], ['t', 't'], ['v', 'v']];
+
+	immutable hexDig = ruleRef(grammar, rules.hexDigit);
+	immutable hex4 = buildSeq(grammar, hexDig, hexDig, hexDig, hexDig);
+	immutable hex8 = buildSeq(grammar, hexDig, hexDig, hexDig, hexDig, hexDig, hexDig, hexDig, hexDig);
+	immutable strCharBody = buildAlt(grammar,
+		buildSeq(grammar, buildNot(grammar, cls(grammar, strStopRanges[], Pos)), parse.grammar.exprAnyChar(grammar)),
+		buildSeq(grammar, lit(grammar, "\\"), cls(grammar, escCharRanges[], Pos)),
+		buildSeq(grammar, lit(grammar, "\\"), buildPlus(grammar, cls(grammar, octRanges[], Pos))),
+		buildSeq(grammar, lit(grammar, "\\x"), buildPlus(grammar, ruleRef(grammar, rules.hexDigit))),
+		buildSeq(grammar, lit(grammar, "\\u"), hex4),
+		buildSeq(grammar, lit(grammar, "\\U"), hex8));
+
+	return bindRule(grammar, rules.hexDigit, cls(grammar, hexRanges[], Pos))
+		&& bindRule(grammar, rules.hexExponent, buildSeq(grammar, cls(grammar, expPRanges[], Pos), buildOpt(grammar, cls(grammar, signRanges[], Pos)), buildPlus(grammar, cls(grammar, digitRanges[], Pos))))
+		&& bindRule(grammar, rules.decExponent, buildSeq(grammar, cls(grammar, expERanges[], Pos), buildOpt(grammar, cls(grammar, signRanges[], Pos)), buildPlus(grammar, cls(grammar, digitRanges[], Pos))))
+		&& bindRule(grammar, rules.stringChar, strCharBody);
+}
+
+private bool buildLiteralAndIdentRules(ref parse.grammar.Grammar grammar, ref const DoirRules rules) @trusted {
+	alias lit = parse.grammar.exprLiteral;
+	alias ruleRef = parse.grammar.exprRuleRef;
+	alias cls = parse.grammar.exprCharClass;
+	alias Pos = parse.grammar.NegationMode.positive;
+
+	static immutable uint[2][1] digitRanges = [['0', '9']];
+	static immutable uint[2][1] nzDigitRanges = [['1', '9']];
+	static immutable uint[2][1] octRanges = [['0', '7']];
+	static immutable uint[2][1] binRanges = [['0', '1']];
+	static immutable uint[2][4] zeroStopRanges = [['.', '.'], ['0', '9'], ['E', 'E'], ['e', 'e']];
+
+	fp.dynarray.DynamicArray!(uint[2]) startWithPercent;
+	scope(exit) fp.dynarray.free(startWithPercent);
+	if (!fp.dynarray.reserve(startWithPercent, doir.core.syntax.tables.identifierStart.length + 1)) return false;
+	if (!fp.dynarray.pushBack(startWithPercent, [cast(uint) '%', cast(uint) '%'])) return false;
+	foreach (pair; doir.core.syntax.tables.identifierStart)
+		if (!fp.dynarray.pushBack(startWithPercent, pair)) return false;
+
+	immutable identBody = buildAlt(grammar,
+		buildSeq(grammar, lit(grammar, "%"), lit(grammar, "\""), buildStar(grammar, ruleRef(grammar, rules.stringChar)), lit(grammar, "\"")),
+		buildSeq(grammar, buildNot(grammar, ruleRef(grammar, rules.keywords)), cls(grammar, fp.dynarray.slice(startWithPercent), Pos), buildStar(grammar, ruleRef(grammar, rules.identCont))));
+
+	immutable hexBody = buildSeq(grammar, lit(grammar, "0x"), buildAlt(grammar,
+		buildSeq(grammar, buildPlus(grammar, ruleRef(grammar, rules.hexDigit)), buildOpt(grammar, buildAlt(grammar,
+			buildSeq(grammar, lit(grammar, "."), buildStar(grammar, ruleRef(grammar, rules.hexDigit)), buildOpt(grammar, ruleRef(grammar, rules.hexExponent))),
+			ruleRef(grammar, rules.hexExponent)))),
+		buildSeq(grammar, lit(grammar, "."), buildPlus(grammar, ruleRef(grammar, rules.hexDigit)), buildOpt(grammar, ruleRef(grammar, rules.hexExponent)))));
+	immutable decFrac = buildAlt(grammar, buildSeq(grammar, lit(grammar, "."), buildStar(grammar, cls(grammar, digitRanges[], Pos)), buildOpt(grammar, ruleRef(grammar, rules.decExponent))), ruleRef(grammar, rules.decExponent));
+	immutable decOrOctBody = buildAlt(grammar,
+		buildSeq(grammar, lit(grammar, "0"), buildAlt(grammar,
+			buildNot(grammar, cls(grammar, zeroStopRanges[], Pos)),
+			buildSeq(grammar, buildStar(grammar, cls(grammar, digitRanges[], Pos)), decFrac),
+			buildStar(grammar, cls(grammar, octRanges[], Pos)))),
+		buildSeq(grammar, cls(grammar, nzDigitRanges[], Pos), buildStar(grammar, cls(grammar, digitRanges[], Pos)),
+			buildOpt(grammar, buildAlt(grammar, buildSeq(grammar, lit(grammar, "."), buildStar(grammar, cls(grammar, digitRanges[], Pos)), buildOpt(grammar, ruleRef(grammar, rules.decExponent))), ruleRef(grammar, rules.decExponent)))));
+	immutable intConstBody = buildAlt(grammar,
+		buildSeq(grammar, lit(grammar, "0x"), buildPlus(grammar, ruleRef(grammar, rules.hexDigit))),
+		buildSeq(grammar, lit(grammar, "0b"), buildPlus(grammar, cls(grammar, binRanges[], Pos))),
+		buildSeq(grammar, lit(grammar, "0"), buildStar(grammar, cls(grammar, octRanges[], Pos))),
+		buildSeq(grammar, cls(grammar, nzDigitRanges[], Pos), buildStar(grammar, cls(grammar, digitRanges[], Pos))));
+	immutable srcInfoBody = buildSeq(grammar,
+		buildAlt(grammar,
+			buildSeq(grammar, lit(grammar, "<\""), buildStar(grammar, buildSeq(grammar, buildNot(grammar, lit(grammar, "\"")), parse.grammar.exprAnyChar(grammar))), lit(grammar, "\":")),
+			buildSeq(grammar, lit(grammar, "<"), buildStar(grammar, buildSeq(grammar, buildNot(grammar, lit(grammar, ":")), parse.grammar.exprAnyChar(grammar))), lit(grammar, ":"))),
+		ruleRef(grammar, rules.integerConstant), buildOpt(grammar, buildSeq(grammar, lit(grammar, "-"), ruleRef(grammar, rules.integerConstant))),
+		lit(grammar, ":"), ruleRef(grammar, rules.integerConstant), buildOpt(grammar, buildSeq(grammar, lit(grammar, "-"), ruleRef(grammar, rules.integerConstant))), lit(grammar, ">"));
+
+	return bindRule(grammar, rules.identifier, identBody)
+		&& bindRule(grammar, rules.integerConstant, intConstBody)
+		&& bindRule(grammar, rules.hexNumber, hexBody)
+		&& bindRule(grammar, rules.binNumber, buildSeq(grammar, lit(grammar, "0b"), buildPlus(grammar, cls(grammar, binRanges[], Pos))))
+		&& bindRule(grammar, rules.dotFloat, buildSeq(grammar, lit(grammar, "."), buildPlus(grammar, cls(grammar, digitRanges[], Pos)), buildOpt(grammar, ruleRef(grammar, rules.decExponent))))
+		&& bindRule(grammar, rules.decOrOctNumber, decOrOctBody)
+		&& bindRule(grammar, rules.numberConstant, buildSeq(grammar, buildOpt(grammar, lit(grammar, "-")), buildAlt(grammar, ruleRef(grammar, rules.hexNumber), ruleRef(grammar, rules.binNumber), ruleRef(grammar, rules.dotFloat), ruleRef(grammar, rules.decOrOctNumber))))
+		&& bindRule(grammar, rules.rawStringHook, parse.grammar.exprLexicalHook(grammar, rules.rawHook))
+		&& bindRule(grammar, rules.rawString, buildSeq(grammar, buildAnd(grammar, lit(grammar, `"""`)), ruleRef(grammar, rules.rawStringHook)))
+		&& bindRule(grammar, rules.stringLiteral, buildSeq(grammar, lit(grammar, "\""), buildStar(grammar, ruleRef(grammar, rules.stringChar)), lit(grammar, "\"")))
+		&& bindRule(grammar, rules.charLiteral, buildSeq(grammar, lit(grammar, "'"), ruleRef(grammar, rules.stringChar), lit(grammar, "'")))
+		&& bindRule(grammar, rules.constant, buildAlt(grammar, ruleRef(grammar, rules.numberConstant), ruleRef(grammar, rules.rawString), ruleRef(grammar, rules.stringLiteral), ruleRef(grammar, rules.charLiteral)))
+		&& bindRule(grammar, rules.sourceInfo, srcInfoBody);
+}
+
+private bool buildSyntaxRules(ref parse.grammar.Grammar grammar, ref const DoirRules rules) @trusted {
+	alias lit = parse.grammar.exprLiteral;
+	alias ruleRef = parse.grammar.exprRuleRef;
+	alias cls = parse.grammar.exprCharClass;
+	alias cut = parse.grammar.exprCut;
+	alias Pos = parse.grammar.NegationMode.positive;
+
+	static immutable uint[2][2] braceRanges = [['{', '{'], ['}', '}']];
+	immutable blankRef = ruleRef(grammar, rules.blank);
+	immutable wscRef = ruleRef(grammar, rules.wsc);
+	immutable identRef = ruleRef(grammar, rules.identifier);
+
+	immutable callArgsInner = buildSeq(grammar, lit(grammar, "("), ruleRef(grammar, rules.blank), cut(grammar, rules.stmtErr),
+		buildOpt(grammar, buildSeq(grammar, identRef, blankRef, buildStar(grammar, buildSeq(grammar, lit(grammar, ","), blankRef, cut(grammar, rules.stmtErr), identRef, blankRef)))),
+		lit(grammar, ")"));
+	immutable identOrCallBody = buildSeq(grammar, identRef, wscRef,
+		buildOpt(grammar, buildSeq(grammar, blankRef, lit(grammar, "("), blankRef, cut(grammar, rules.stmtErr),
+			buildOpt(grammar, buildSeq(grammar, identRef, blankRef, buildStar(grammar, buildSeq(grammar, lit(grammar, ","), blankRef, cut(grammar, rules.stmtErr), identRef, blankRef)))),
+			lit(grammar, ")"), wscRef)));
+	immutable declBody = buildSeq(grammar,
+		buildOpt(grammar, buildSeq(grammar, ruleRef(grammar, rules.exported), blankRef)),
+		identRef, blankRef, cut(grammar, rules.stmtErr), lit(grammar, ":"), blankRef,
+		buildAlt(grammar, buildSeq(grammar, ruleRef(grammar, rules.functionType), wscRef), buildSeq(grammar, identRef, wscRef)),
+		buildOpt(grammar, buildSeq(grammar, blankRef, lit(grammar, "="), blankRef, cut(grammar, rules.stmtErr), ruleRef(grammar, rules.assignmentValue))),
+		buildOpt(grammar, buildSeq(grammar, ruleRef(grammar, rules.sourceInfo), wscRef)),
+		ruleRef(grammar, rules.terminator), blankRef);
+	immutable changeLangBody = buildSeq(grammar, lit(grammar, "language"), buildNot(grammar, ruleRef(grammar, rules.unicodeIdentCont)),
+		cut(grammar, rules.stmtErr), blankRef, lit(grammar, "\""), buildStar(grammar, ruleRef(grammar, rules.stringChar)), lit(grammar, "\""),
+		blankRef, ruleRef(grammar, rules.matchingBraces), blankRef);
+	immutable assignValBody = buildAlt(grammar,
+		buildSeq(grammar, ruleRef(grammar, rules.blockRule), wscRef),
+		buildSeq(grammar, ruleRef(grammar, rules.functionType), wscRef),
+		buildSeq(grammar, ruleRef(grammar, rules.numberConstant), wscRef),
+		buildSeq(grammar, ruleRef(grammar, rules.charLiteral), wscRef),
+		buildSeq(grammar, ruleRef(grammar, rules.rawString), wscRef),
+		buildSeq(grammar, ruleRef(grammar, rules.stringLiteral), wscRef),
+		buildSeq(grammar, buildAnd(grammar, lit(grammar, "fl")), ruleRef(grammar, rules.modifiedCall)),
+		buildSeq(grammar, buildAnd(grammar, lit(grammar, "in")), ruleRef(grammar, rules.modifiedCall)),
+		buildSeq(grammar, buildAnd(grammar, lit(grammar, "ta")), ruleRef(grammar, rules.modifiedCall)),
+		ruleRef(grammar, rules.identOrCall));
+	immutable fnTypeBody = buildSeq(grammar, lit(grammar, "("), blankRef, cut(grammar, rules.stmtErr),
+		buildOpt(grammar, buildSeq(grammar, ruleRef(grammar, rules.parameter), buildStar(grammar, buildSeq(grammar, lit(grammar, ","), blankRef, cut(grammar, rules.stmtErr), ruleRef(grammar, rules.parameter))))),
+		lit(grammar, ")"), buildOpt(grammar, ruleRef(grammar, rules.returnType)));
+	immutable blockBody = buildSeq(grammar, ruleRef(grammar, rules.blockOpen),
+		buildRecover(grammar, buildSeq(grammar, cut(grammar, rules.blockErr), blankRef,
+			buildStar(grammar, buildAlt(grammar, ruleRef(grammar, rules.assignment), ruleRef(grammar, rules.badBlockStmt))),
+			ruleRef(grammar, rules.blockClose)), rules.blockErr, parse.grammar.exprEmpty(grammar)));
+
+	return bindRule(grammar, rules.program, buildSeq(grammar, blankRef, buildStar(grammar, buildAlt(grammar, ruleRef(grammar, rules.assignment), ruleRef(grammar, rules.badTopStmt))), buildNot(grammar, parse.grammar.exprAnyChar(grammar))))
+		&& bindRule(grammar, rules.assignment, buildRecover(grammar, buildAlt(grammar, ruleRef(grammar, rules.changeLanguage), ruleRef(grammar, rules.declAssignment)), rules.stmtErr, ruleRef(grammar, rules.recoverStmt)))
+		&& bindRule(grammar, rules.declAssignment, declBody)
+		&& bindRule(grammar, rules.changeLanguage, changeLangBody)
+		&& bindRule(grammar, rules.matchingBraces, buildSeq(grammar, lit(grammar, "{"), buildStar(grammar, ruleRef(grammar, rules.enforestedContent)), lit(grammar, "}")))
+		&& bindRule(grammar, rules.enforestedContent, buildAlt(grammar, ruleRef(grammar, rules.matchingBraces), buildSeq(grammar, buildNot(grammar, cls(grammar, braceRanges[], Pos)), parse.grammar.exprAnyChar(grammar))))
+		&& bindRule(grammar, rules.assignmentValue, assignValBody)
+		&& bindRule(grammar, rules.callArgs, callArgsInner)
+		&& bindRule(grammar, rules.modifiedCall, buildSeq(grammar, ruleRef(grammar, rules.callModifier), blankRef, identRef, blankRef, ruleRef(grammar, rules.callArgs), wscRef))
+		&& bindRule(grammar, rules.identOrCall, identOrCallBody)
+		&& bindRule(grammar, rules.deducibleType, buildAlt(grammar, buildSeq(grammar, ruleRef(grammar, rules.deducedMarker), blankRef), buildSeq(grammar, buildAlt(grammar, buildSeq(grammar, ruleRef(grammar, rules.functionType), blankRef), buildSeq(grammar, identRef, blankRef)), buildOpt(grammar, ruleRef(grammar, rules.defaultAssign)))))
+		&& bindRule(grammar, rules.defaultAssign, buildSeq(grammar, lit(grammar, "="), blankRef, cut(grammar, rules.stmtErr), buildAlt(grammar, ruleRef(grammar, rules.constant), identRef), blankRef))
+		&& bindRule(grammar, rules.parameter, buildSeq(grammar, identRef, blankRef, lit(grammar, ":"), blankRef, cut(grammar, rules.stmtErr), ruleRef(grammar, rules.deducibleType)))
+		&& bindRule(grammar, rules.functionType, fnTypeBody)
+		&& bindRule(grammar, rules.returnType, buildSeq(grammar, blankRef, lit(grammar, "->"), blankRef, cut(grammar, rules.stmtErr), ruleRef(grammar, rules.typeRule)))
+		&& bindRule(grammar, rules.typeRule, buildAlt(grammar, ruleRef(grammar, rules.functionType), identRef))
+		&& bindRule(grammar, rules.blockRule, blockBody);
+}
+
+private bool buildRecoveryRules(ref parse.grammar.Grammar grammar, ref const DoirRules rules) @trusted {
+	alias lit = parse.grammar.exprLiteral;
+	alias ruleRef = parse.grammar.exprRuleRef;
+	alias cls = parse.grammar.exprCharClass;
+	alias cut = parse.grammar.exprCut;
+	alias Pos = parse.grammar.NegationMode.positive;
+
+	static immutable uint[2][2] braceRanges = [['{', '{'], ['}', '}']];
+	static immutable uint[2][4] blockStopRanges = [['\n', '\n'], ['\r', '\r'], [';', ';'], ['}', '}']];
+	static immutable uint[2][3] topStopRanges = [['\n', '\n'], ['\r', '\r'], [';', ';']];
+
+	immutable termChoice = buildAlt(grammar, lit(grammar, ";"), lit(grammar, "\r\n"), lit(grammar, "\n"), lit(grammar, "\r"));
+	immutable recCommentBody = buildSeq(grammar, lit(grammar, "/*"),
+		buildStar(grammar, buildSeq(grammar, buildNot(grammar, lit(grammar, "*/")), parse.grammar.exprAnyChar(grammar))),
+		buildOpt(grammar, lit(grammar, "*/")));
+	immutable recBraceBody = buildSeq(grammar, lit(grammar, "{"),
+		buildStar(grammar, buildAlt(grammar, ruleRef(grammar, rules.recoverBrace), ruleRef(grammar, rules.recoverComment), ruleRef(grammar, rules.lineComment),
+			ruleRef(grammar, rules.rawString), ruleRef(grammar, rules.stringLiteral), ruleRef(grammar, rules.charLiteral),
+			buildSeq(grammar, buildNot(grammar, cls(grammar, braceRanges[], Pos)), parse.grammar.exprAnyChar(grammar)))),
+		lit(grammar, "}"));
+	immutable recAtomBody = buildAlt(grammar, ruleRef(grammar, rules.recoverBrace), ruleRef(grammar, rules.recoverComment), ruleRef(grammar, rules.lineComment),
+		ruleRef(grammar, rules.rawString), ruleRef(grammar, rules.stringLiteral), ruleRef(grammar, rules.charLiteral),
+		buildSeq(grammar, buildNot(grammar, cls(grammar, blockStopRanges[], Pos)), parse.grammar.exprAnyChar(grammar)));
+	immutable recTopAtom = buildAlt(grammar, ruleRef(grammar, rules.recoverBrace), ruleRef(grammar, rules.recoverComment), ruleRef(grammar, rules.lineComment),
+		ruleRef(grammar, rules.rawString), ruleRef(grammar, rules.stringLiteral), ruleRef(grammar, rules.charLiteral),
+		buildSeq(grammar, buildNot(grammar, cls(grammar, topStopRanges[], Pos)), parse.grammar.exprAnyChar(grammar)));
+	immutable failStmt = buildSeq(grammar, cut(grammar, rules.stmtErr), buildNot(grammar, parse.grammar.exprEmpty(grammar)));
+
+	return bindRule(grammar, rules.recoverComment, recCommentBody)
+		&& bindRule(grammar, rules.recoverBrace, recBraceBody)
+		&& bindRule(grammar, rules.recoverAtom, recAtomBody)
+		&& bindRule(grammar, rules.recoverStmt, buildSeq(grammar, buildStar(grammar, ruleRef(grammar, rules.recoverAtom)), buildOpt(grammar, termChoice), ruleRef(grammar, rules.blank)))
+		&& bindRule(grammar, rules.recoverTopStmt, buildSeq(grammar, buildAlt(grammar, buildSeq(grammar, buildPlus(grammar, recTopAtom), buildOpt(grammar, termChoice)), termChoice), ruleRef(grammar, rules.blank)))
+		&& bindRule(grammar, rules.recoverBlockStmt, buildSeq(grammar, buildAlt(grammar, buildSeq(grammar, buildPlus(grammar, ruleRef(grammar, rules.recoverAtom)), buildOpt(grammar, termChoice)), termChoice), ruleRef(grammar, rules.blank)))
+		&& bindRule(grammar, rules.badTopStmt, buildSeq(grammar, buildAnd(grammar, parse.grammar.exprAnyChar(grammar)), buildRecover(grammar, failStmt, rules.stmtErr, ruleRef(grammar, rules.recoverTopStmt))))
+		&& bindRule(grammar, rules.badBlockStmt, buildSeq(grammar, buildNot(grammar, lit(grammar, "}")), buildAnd(grammar, parse.grammar.exprAnyChar(grammar)), buildRecover(grammar, failStmt, rules.stmtErr, ruleRef(grammar, rules.recoverBlockStmt))));
+}
+
+private bool addDoirFixitExamples(ref parse.grammar.FixitSet set) @trusted {
+	immutable d001 = parse.grammar.addFixitExample(set, "D001", "expected `:` after declaration name", "Insert `: _`", "$name:Identifier = $value:Constant", "$name : _ = $value", parse.grammar.FixitTier.fingerprint);
+	if (d001 == fp.pointer.notFound || !parse.grammar.addFixitSample(set, d001, "name", "x") || !parse.grammar.addFixitSample(set, d001, "value", "1"))
+		return false;
+	immutable d002 = parse.grammar.addFixitExample(set, "D002", "expected a type after `:`", "Insert `_`", "$name:Identifier : = $value:Constant", "$name : _ = $value", parse.grammar.FixitTier.fingerprint);
+	return d002 != fp.pointer.notFound && parse.grammar.addFixitSample(set, d002, "name", "x") && parse.grammar.addFixitSample(set, d002, "value", "1");
+}
+
+private void cacheRuleIds(ref DoirGrammar output, ref const DoirRules rules) {
+	output.program = rules.program;
+	output.assignment = rules.assignment;
+	output.declAssignment = rules.declAssignment;
+	output.changeLanguage = rules.changeLanguage;
+	output.exported = rules.exported;
+	output.assignmentValue = rules.assignmentValue;
+	output.modifiedCall = rules.modifiedCall;
+	output.identOrCall = rules.identOrCall;
+	output.callArgs = rules.callArgs;
+	output.callModifier = rules.callModifier;
+	output.deducibleType = rules.deducibleType;
+	output.deducedMarker = rules.deducedMarker;
+	output.parameter = rules.parameter;
+	output.defaultAssign = rules.defaultAssign;
+	output.functionType = rules.functionType;
+	output.returnType = rules.returnType;
+	output.typeRule = rules.typeRule;
+	output.blockRule = rules.blockRule;
+	output.blockOpen = rules.blockOpen;
+	output.blockClose = rules.blockClose;
+	output.matchingBraces = rules.matchingBraces;
+	output.terminator = rules.terminator;
+	output.identifier = rules.identifier;
+	output.sourceInfo = rules.sourceInfo;
+	output.constant = rules.constant;
+	output.numberConstant = rules.numberConstant;
+	output.stringLiteral = rules.stringLiteral;
+	output.rawString = rules.rawString;
+	output.charLiteral = rules.charLiteral;
+	output.longComment = rules.longComment;
+	output.lineComment = rules.lineComment;
+	output.blank = rules.blank;
+	output.wsc = rules.wsc;
+	output.badTopStmt = rules.badTopStmt;
+	output.badBlockStmt = rules.badBlockStmt;
 }
 
 private parse.grammar.LexicalMatch matchDoirRawString(const(char)[] source, size_t offset, void* userData) {
@@ -472,29 +740,21 @@ private bool buildDoirGrammar(ref DoirGrammar output) @trusted {
 	parse.grammar.Grammar grammar;
 	scope(exit) parse.grammar.free(grammar);
 
-	auto baseLoaded = parse.peg.parsePegInto(grammar, canonicalDoirPeg);
-	scope(exit) parse.peg.free(baseLoaded);
-	if (!baseLoaded.ok) return false;
-	if (!buildIdentContinueClass(grammar)) return false;
+	DoirRules rules;
+	if (!declareDoirRules(grammar, rules)
+		|| !buildUnicodeCharClasses(grammar, rules)
+		|| !buildTriviaAndKeywordRules(grammar, rules)
+		|| !buildStringAndNumberHelpers(grammar, rules)
+		|| !buildLiteralAndIdentRules(grammar, rules)
+		|| !buildSyntaxRules(grammar, rules)
+		|| !buildRecoveryRules(grammar, rules))
+		return false;
 
-	auto overlayLoaded = parse.peg.parsePegInto(grammar, doirLibparseOverlay);
-	scope(exit) parse.peg.free(overlayLoaded);
-	if (!overlayLoaded.ok) return false;
-
-	immutable rawHook = parse.grammar.registerLexicalHook(grammar, "raw_string", &matchDoirRawString);
-	if (rawHook == parse.grammar.noHook || !parse.grammar.bindRuleToHook(grammar, "RawString", rawHook)) return false;
-	parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "UnicodeIdentifierStart"), parse.grammar.RuleRole.inlined);
-	parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "UnicodeIdentifierContinue"), parse.grammar.RuleRole.inlined);
-	parse.grammar.setTriviaRule(grammar, parse.grammar.findRule(grammar, "_"));
-	parse.grammar.setStartRule(grammar, parse.grammar.findRule(grammar, "program"));
-
-	cacheRuleIds(output, grammar);
+	parse.grammar.setTriviaRule(grammar, rules.blank);
+	parse.grammar.setStartRule(grammar, rules.program);
+	cacheRuleIds(output, rules);
 	output.compiled = parse.grammar.compileGrammar(grammar);
 	if (!output.compiled.ok) return false;
-	if (fp.dynarray.size(grammar.fixits.examples) > 0) {
-		output.fixits = parse.fixit.compileFixits(output.compiled, grammar.fixits);
-		output.hasFixits = output.fixits.ok;
-	}
 	output.ready = true;
 	return true;
 }
@@ -558,7 +818,7 @@ bool skim(const(char)[] source, ref ParsedSyntax syntax, uint baseDepth = 0, Lan
 	options.maxSteps = scaled > parse.vm.defaultMaxSteps ? scaled : parse.vm.defaultMaxSteps;
 	options.storageMode = parse.cst.CstStorageMode.compact;
 	options.repair = parse.vm.RepairPolicy.disabled;
-	if (grammar.hasFixits) options.advisor = parse.fixit.advisorFor(grammar.fixits);
+	options.advisor.matchFingerprint = &lazyMatchDoirFingerprint;
 
 	auto parsed = parse.vm.parseDocument(grammar.compiled, source, options);
 	if (parsed.allocationFailed || parsed.tree.root == ecrs.registry.invalidEntity) {
@@ -567,9 +827,15 @@ bool skim(const(char)[] source, ref ParsedSyntax syntax, uint baseDepth = 0, Lan
 	}
 	syntax.tree = parsed.tree;
 	parsed.tree = parse.cst.SyntaxTree.init;
+	syntax.tokens = parse.cst.documentTokensOf(syntax.tree.store, syntax.tree.root);
+	if (syntax.tokens.length >= 64)
+		cast(void) fp.dynarray.reserve(syntax.records, syntax.tokens.length / 12 + 8);
 
-	SkimCollector collector = SkimCollector(grammar, &syntax, source, baseDepth, languageMode);
-	if (!collectBlockChildren(collector, syntax.tree.root, baseDepth) || !collectParseDiagnostics(collector)) {
+	immutable syntaxId = ecrs.registry.componentId!(parse.cst.SyntaxNode)();
+	immutable childrenId = ecrs.registry.componentId!(parse.cst.Children)();
+	SkimCollector collector = SkimCollector(grammar, &syntax, source, syntax.tokens, syntaxId, childrenId, baseDepth, languageMode);
+	size_t topDirectChildren = 0;
+	if (!collectBlockChildren(collector, syntax.tree.root, baseDepth, rootOwner, topDirectChildren) || !collectParseDiagnostics(collector)) {
 		free(syntax);
 		return false;
 	}
@@ -590,6 +856,81 @@ private void sortErrorsByOffset(ref fp.dynarray.DynamicArray!ParsedError errors)
 	}
 }
 
+private enum ulong arrowTokenTag = (1UL << 33) | (cast(ulong) '-' | (cast(ulong) '>' << 8));
+private enum ulong rawCharTagBit = 1UL << 32;
+
+pragma(inline, true)
+private ulong loadLeWord(const(ubyte)* ptr) @trusted {
+	version (LittleEndian) {
+		ulong word = void;
+		(cast(ubyte*) &word)[0 .. 8] = ptr[0 .. 8];
+		return word;
+	} else {
+		return cast(ulong) ptr[0]
+			| (cast(ulong) ptr[1] << 8)
+			| (cast(ulong) ptr[2] << 16)
+			| (cast(ulong) ptr[3] << 24)
+			| (cast(ulong) ptr[4] << 32)
+			| (cast(ulong) ptr[5] << 40)
+			| (cast(ulong) ptr[6] << 48)
+			| (cast(ulong) ptr[7] << 56);
+	}
+}
+
+private static immutable ubyte[256] rawCharClass = {
+	ubyte[256] table = 1;
+	table[';'] = 0;
+	table['\n'] = 0;
+	table['\r'] = 0;
+	table[' '] = 0;
+	table['\t'] = 0;
+	table['('] = 2;
+	table[')'] = 2;
+	table['='] = 2;
+	return table;
+}();
+
+pragma(inline, true)
+private ulong foldTokenBytes(ulong seed, const(char)* sourcePtr, size_t startByte, size_t byteCount, size_t sourceLen) @trusted {
+	const ptr = cast(const(ubyte)*) (sourcePtr + startByte);
+	if (byteCount <= 8) {
+		if (byteCount == 0) return seed;
+		if (startByte + 8 <= sourceLen) {
+			immutable shift = (8 - byteCount) * 8;
+			return fp.algorithms.combine(seed, (loadLeWord(ptr) << shift) >> shift);
+		}
+		ulong tail = 0;
+		uint shift = 0;
+		foreach (j; 0 .. byteCount) {
+			tail |= cast(ulong) ptr[j] << shift;
+			shift += 8;
+		}
+		return fp.algorithms.combine(seed, tail);
+	}
+	size_t i = 0;
+	while (i + 8 <= byteCount) {
+		seed = fp.algorithms.combine(seed, loadLeWord(ptr + i));
+		i += 8;
+	}
+	immutable rem = byteCount - i;
+	if (rem > 0) {
+		ulong tail = 0;
+		if (startByte + i + 8 <= sourceLen) {
+			immutable shift = (8 - rem) * 8;
+			tail = (loadLeWord(ptr + i) << shift) >> shift;
+		} else {
+			uint shift = 0;
+			while (i < byteCount) {
+				tail |= cast(ulong) ptr[i++] << shift;
+				shift += 8;
+			}
+		}
+		seed = fp.algorithms.combine(seed, tail);
+	}
+	return seed;
+}
+
+pragma(inline, false)
 private ulong hashRawTokenSlice(ulong seed, const(char)[] slice) {
 	ulong value = seed;
 	size_t index = 0;
@@ -600,14 +941,12 @@ private ulong hashRawTokenSlice(ulong seed, const(char)[] slice) {
 			continue;
 		}
 		if (character == '-' && index + 1 < slice.length && slice[index + 1] == '>') {
-			value = fp.algorithms.combine(value, parse.grammar.invalidRule);
-			value = fp.algorithms.combine(value, fp.algorithms.hashBytes(cast(const(ubyte)[]) slice[index .. index + 2]));
+			value = fp.algorithms.combine(value, arrowTokenTag);
 			index += 2;
 			continue;
 		}
 		if (character == ':' || character == '=' || character == '(' || character == ')' || character == ',' || character == '{' || character == '}') {
-			value = fp.algorithms.combine(value, parse.grammar.invalidRule);
-			value = fp.algorithms.combine(value, fp.algorithms.hashBytes(cast(const(ubyte)[]) slice[index .. index + 1]));
+			value = fp.algorithms.combine(value, rawCharTagBit | cast(ubyte) character);
 			++index;
 			continue;
 		}
@@ -621,8 +960,44 @@ private ulong hashRawTokenSlice(ulong seed, const(char)[] slice) {
 				break;
 			++index;
 		}
-		value = fp.algorithms.combine(value, parse.grammar.invalidRule);
-		value = fp.algorithms.combine(value, fp.algorithms.hashBytes(cast(const(ubyte)[]) slice[start .. index]));
+		value = fp.algorithms.combine(value, (cast(ulong) parse.grammar.invalidRule << 32) | (index - start));
+		value = foldTokenBytes(value, slice.ptr, start, index - start, slice.length);
+	}
+	return value;
+}
+
+pragma(inline, true)
+private ulong hashSignificantToken(ulong seed, ref const parse.cst.TokenEntry token, const(char)[] source) {
+	if (token.ruleId == parse.grammar.invalidRule) {
+		if (token.byteLength == 1) {
+			immutable character = cast(ubyte) source.ptr[token.startByte];
+			if (rawCharClass[character] == 0) return seed;
+			return fp.algorithms.combine(seed, rawCharTagBit | character);
+		}
+		const slice = source[token.startByte .. token.startByte + token.byteLength];
+		if (slice.length == 2 && slice[0] == '-' && slice[1] == '>')
+			return fp.algorithms.combine(seed, arrowTokenTag);
+		return hashRawTokenSlice(seed, slice);
+	}
+	seed = fp.algorithms.combine(seed, (cast(ulong) token.ruleId << 32) | token.byteLength);
+	return foldTokenBytes(seed, source.ptr, token.startByte, token.byteLength, source.length);
+}
+
+private ulong hashTokensRangeFast(ulong seed, parse.grammar.RuleId terminatorRule, const(parse.cst.TokenEntry)[] tokens, const(ParsedRecord)[] records, const(char)[] source, size_t firstToken, size_t endToken, size_t firstChild) {
+	ulong value = seed;
+	size_t child = firstChild;
+	size_t index = firstToken;
+	immutable limit = endToken < tokens.length ? endToken : tokens.length;
+	while (index < limit) {
+		if (child < records.length && index == records[child].firstToken) {
+			value = fp.algorithms.combine(value, childPlaceholderHash);
+			index = records[child].firstToken + records[child].tokenCount;
+			child = records[child].end;
+			continue;
+		}
+		const token = &tokens[index++];
+		if (token.kind == parse.cst.NodeKind.trivia || token.byteLength == 0 || token.ruleId == terminatorRule) continue;
+		value = hashSignificantToken(value, *token, source);
 	}
 	return value;
 }
@@ -649,30 +1024,10 @@ private ulong hashRawTokenSlice(ulong seed, const(char)[] slice) {
 /// ---
 ulong hashTokensRange(ulong seed, ref const ParsedSyntax syntax, const(char)[] source, size_t firstToken, size_t endToken, size_t firstChild = uint.max) @trusted {
 	const grammar = doirGrammar();
-	const tokens = parse.cst.documentTokensOf(syntax.tree.store, syntax.tree.root);
+	immutable termRule = grammar !is null ? grammar.terminator : parse.grammar.invalidRule;
+	const tokens = syntax.tokens.length > 0 ? syntax.tokens : parse.cst.documentTokensOf(syntax.tree.store, syntax.tree.root);
 	const records = fp.dynarray.slice(syntax.records);
-	ulong value = seed;
-	size_t child = firstChild;
-	size_t index = firstToken;
-	while (index < endToken && index < tokens.length) {
-		if (child < records.length && index == records[child].firstToken) {
-			value = fp.algorithms.combine(value, childPlaceholderHash);
-			index = records[child].firstToken + records[child].tokenCount;
-			child = records[child].end;
-			continue;
-		}
-		const token = &tokens[index++];
-		if (token.kind == parse.cst.NodeKind.trivia || token.byteLength == 0) continue;
-		if (grammar !is null && token.ruleId == grammar.terminator) continue;
-		const slice = source[token.startByte .. token.startByte + token.byteLength];
-		if (token.ruleId == parse.grammar.invalidRule) {
-			value = hashRawTokenSlice(value, slice);
-			continue;
-		}
-		value = fp.algorithms.combine(value, token.ruleId);
-		value = fp.algorithms.combine(value, fp.algorithms.hashBytes(cast(const(ubyte)[]) slice));
-	}
-	return value;
+	return hashTokensRangeFast(seed, termRule, tokens, records, source, firstToken, endToken, firstChild);
 }
 
 /// Mixes all significant tokens of `syntax` (for chunked large-block hashing) into `seed`, replacing top-level records with `childPlaceholderHash`.
@@ -692,7 +1047,7 @@ ulong hashTokensRange(ulong seed, ref const ParsedSyntax syntax, const(char)[] s
 /// assert(hashAllTokens(hashStart, syntax, "x : T = 1\n") != hashStart);
 /// ---
 ulong hashAllTokens(ulong seed, ref const ParsedSyntax syntax, const(char)[] source) @trusted {
-	const tokens = parse.cst.documentTokensOf(syntax.tree.store, syntax.tree.root);
+	const tokens = syntax.tokens.length > 0 ? syntax.tokens : parse.cst.documentTokensOf(syntax.tree.store, syntax.tree.root);
 	immutable firstChild = fp.dynarray.size(syntax.records) > 0 ? 0 : uint.max;
 	return hashTokensRange(seed, syntax, source, 0, tokens.length, firstChild);
 }
@@ -732,9 +1087,10 @@ bool describe(ref const ParsedSyntax syntax, const(char)[] source, size_t record
 	const grammar = doirGrammar();
 	if (grammar is null) return false;
 	const rec = &syntax.records[recordIndex];
-	Describer context = Describer(grammar, &syntax.tree.store, syntax.tree.root, source, &strings, &description, parse.cst.documentTokensOf(syntax.tree.store, syntax.tree.root));
+	const tokens = syntax.tokens.length > 0 ? syntax.tokens : parse.cst.documentTokensOf(syntax.tree.store, syntax.tree.root);
+	Describer context = Describer(grammar, &syntax.tree.store, syntax.tree.root, source, &strings, &description, tokens);
 	if (rec.isLanguageBlock) return describeLanguageBlock(context, rec.cstNode);
-	return describeDeclAssignment(context, rec.cstNode, *rec);
+	return describeDeclAssignment(context, *rec);
 }
 
 /// Builds `syntax.records[recordIndex]` directly into `builder`'s ECRS store via `describe` + `doir.core.syntax.parser.apply`.
@@ -779,13 +1135,22 @@ private struct SkimCollector {
 	const(DoirGrammar)* grammar;
 	ParsedSyntax* syntax;
 	const(char)[] source;
+	const(parse.cst.TokenEntry)[] tokens;
+	size_t syntaxId;
+	size_t childrenId;
 	uint baseDepth;
 	LanguageMode languageMode;
 }
 
-private struct TrimmedSpan {
-	uint spanEnd;
-	uint termByte;
+pragma(inline, true)
+private const(parse.cst.SyntaxNode)* findSyntaxNodeFast(ref const SkimCollector collector, ecrs.registry.EntityId entity) @trusted {
+	return cast(const(parse.cst.SyntaxNode)*) ecrs.context.findComponent(collector.syntax.tree.store, entity, collector.syntaxId, parse.cst.SyntaxNode.sizeof);
+}
+
+pragma(inline, true)
+private const(ecrs.registry.EntityId)[] findChildrenFast(ref const SkimCollector collector, ecrs.registry.EntityId entity) @trusted {
+	const kids = cast(const(parse.cst.Children)*) ecrs.context.findComponent(collector.syntax.tree.store, entity, collector.childrenId, parse.cst.Children.sizeof);
+	return kids is null ? null : fp.dynarray.slice(kids.related);
 }
 
 private struct TokenRange {
@@ -803,6 +1168,7 @@ private struct RefinedError {
 private struct DescribedType {
 	doir.core.syntax.parser.TypeRef typeRef;
 	const(char)[] identText;
+	uint endByte;
 	bool ok;
 }
 
@@ -833,8 +1199,7 @@ private bool pushError(ref SkimCollector collector, uint at, uint opening, uint 
 	return fp.dynarray.pushBack(collector.syntax.errors, parsedError);
 }
 
-private bool nodeHasError(ref const ecrs.context.Context store, ecrs.registry.EntityId node) {
-	immutable info = parse.cst.syntaxNodeOf(store, node);
+private bool nodeHasError(ref const parse.cst.SyntaxNode info) {
 	return (info.flags & (parse.cst.NodeFlag.hasError | parse.cst.NodeFlag.recovered)) != 0
 		|| info.kind == parse.cst.NodeKind.error || info.kind == parse.cst.NodeKind.missing;
 }
@@ -846,117 +1211,66 @@ private ecrs.registry.EntityId findChildRule(ref const ecrs.context.Context stor
 }
 
 // bounded: depth is capped at `doir.core.limits.maxNesting + 2`
-private bool collectBlockChildren(ref SkimCollector collector, ecrs.registry.EntityId container, uint blockDepth) @trusted {
+private bool collectBlockChildren(ref SkimCollector collector, ecrs.registry.EntityId container, uint blockDepth, uint ownerRecord, ref size_t directRecords) @trusted {
 	if (blockDepth > doir.core.limits.maxNesting + 2) return true;
-	const store = &collector.syntax.tree.store;
-	foreach (child; parse.cst.childrenOf(*store, container)) {
-		immutable node = parse.cst.syntaxNodeOf(*store, child);
-		if (node.ruleId == collector.grammar.changeLanguage) {
-			if (!nodeHasError(*store, child) && !collectLanguageBlock(collector, child)) return false;
-		} else if (node.ruleId == collector.grammar.declAssignment) {
-			if (!collectDeclAssignment(collector, child, blockDepth)) return false;
+	immutable declRule = collector.grammar.declAssignment;
+	immutable langRule = collector.grammar.changeLanguage;
+	foreach (child; findChildrenFast(collector, container)) {
+		const node = findSyntaxNodeFast(collector, child);
+		if (node is null) continue;
+		immutable before = fp.dynarray.size(collector.syntax.records);
+		if (node.ruleId == declRule) {
+			if (!collectDeclAssignment(collector, child, *node, blockDepth, ownerRecord)) return false;
+		} else if (node.ruleId == langRule) {
+			if (!nodeHasError(*node) && !collectLanguageBlock(collector, child, *node, ownerRecord)) return false;
 		}
+		if (fp.dynarray.size(collector.syntax.records) > before) ++directRecords;
 	}
 	return true;
 }
 
-private TrimmedSpan trimAssignmentEnd(ref const SkimCollector collector, ref const parse.cst.SyntaxNode declNode) @trusted {
-	const tokens = parse.cst.documentTokensOf(collector.syntax.tree.store, collector.syntax.tree.root);
-	immutable firstTok = declNode.firstToken;
-	immutable endTok = declNode.firstToken + declNode.tokenCount;
-	uint termByte = cast(uint) collector.source.length;
-	size_t limit = endTok;
-	for (size_t i = endTok; i > firstTok; --i) {
-		const token = &tokens[i - 1];
-		if (token.kind == parse.cst.NodeKind.trivia) continue;
-		if (token.ruleId == collector.grammar.terminator) {
-			termByte = token.startByte;
-			limit = i - 1;
-			break;
-		}
-		break;
-	}
-	while (limit > firstTok) {
-		const token = &tokens[limit - 1];
-		if (token.kind != parse.cst.NodeKind.trivia && token.byteLength > 0)
-			return TrimmedSpan(token.startByte + token.byteLength, termByte);
-		--limit;
-	}
-	return TrimmedSpan(cast(uint) declNode.startByte, termByte);
-}
-
-private TokenRange findFirstTokenByRule(ref const SkimCollector collector, ref const parse.cst.SyntaxNode node, parse.grammar.RuleId ruleId) @trusted {
-	const tokens = parse.cst.documentTokensOf(collector.syntax.tree.store, collector.syntax.tree.root);
-	immutable endTok = node.firstToken + node.tokenCount;
-	foreach (i; node.firstToken .. endTok) {
-		if (tokens[i].ruleId == ruleId)
-			return TokenRange(tokens[i].startByte, tokens[i].startByte + tokens[i].byteLength, true);
-	}
-	return TokenRange.init;
-}
-
-private bool checkAssignmentLiterals(ref SkimCollector collector, ref const parse.cst.SyntaxNode declNode, uint ownerRecord, uint funcTypeDepth, ecrs.registry.EntityId declEntity) @trusted {
-	const tokens = parse.cst.documentTokensOf(collector.syntax.tree.store, collector.syntax.tree.root);
-	immutable endTok = declNode.firstToken + declNode.tokenCount;
-	immutable blockChild = findChildRule(collector.syntax.tree.store, declEntity, collector.grammar.blockRule);
-	uint skipFirst = uint.max;
-	uint skipEnd = 0;
-	if (blockChild != ecrs.registry.invalidEntity) {
-		immutable bNode = parse.cst.syntaxNodeOf(collector.syntax.tree.store, blockChild);
-		skipFirst = bNode.firstToken;
-		skipEnd = bNode.firstToken + bNode.tokenCount;
-	}
-	foreach (i; declNode.firstToken .. endTok) {
-		if (i >= skipFirst && i < skipEnd) continue;
-		const token = &tokens[i];
+pragma(inline, false)
+private bool checkLiteralToken(ref SkimCollector collector, ref const parse.cst.TokenEntry token, uint ownerRecord) @trusted {
+	const grammar = collector.grammar;
+	immutable ruleId = token.ruleId;
+	if (ruleId == grammar.numberConstant) {
+		if (token.byteLength <= 32) return true;
 		const slice = collector.source[token.startByte .. token.startByte + token.byteLength];
-		if (token.ruleId == collector.grammar.sourceInfo) {
-			if (readSourceAnnotation(slice).overflow) {
-				if (!pushError(collector, token.startByte, doir.core.components.source.noOpening, ownerRecord,
-					"AT-Source: a source annotation's lines and columns must fit in 64 bits",
-					"write the line and column where the declaration is in its file",
-					"DOIR source annotations hold 64-bit line and column numbers.", false))
-					return false;
-			}
-		} else if (token.ruleId == collector.grammar.numberConstant && !isFloatSpelling(slice)) {
-			if (!checkIntegerOverflow(collector, token.startByte, slice, ownerRecord)) return false;
-		} else if (token.ruleId == collector.grammar.stringLiteral && slice.length >= 2) {
-			immutable problem = doir.core.syntax.literals.decodeString(slice[1 .. $ - 1], null).error;
-			if (problem !is null) {
-				if (!pushError(collector, token.startByte, doir.core.components.source.noOpening, ownerRecord,
-					problem, "keep `\\x` and octal escapes at or below 0xFF, and `\\u` and `\\U` escapes to Unicode scalar values",
-					"String escapes must fit in a byte or a valid Unicode scalar value.", false))
-					return false;
-			}
-		} else if (token.ruleId == collector.grammar.charLiteral && slice.length >= 2) {
-			size_t pos = 1;
-			immutable decoded = doir.core.syntax.literals.stringChar(slice, pos);
-			if (decoded.overflow) {
-				if (!pushError(collector, token.startByte, doir.core.components.source.noOpening, ownerRecord,
-					"V-Literal: a character literal must be a Unicode scalar value",
-					"use a code point up to U+10FFFF, outside the surrogates U+D800 to U+DFFF",
-					"Character literals represent a single Unicode scalar value.", false))
-					return false;
-			}
+		return isFloatSpelling(slice) || checkIntegerOverflow(collector, token.startByte, slice, ownerRecord);
+	}
+	if (ruleId == grammar.stringLiteral) {
+		if (token.byteLength < 2) return true;
+		const inner = collector.source[token.startByte + 1 .. token.startByte + token.byteLength - 1];
+		if (fp.string.find(inner, "\\") == fp.pointer.notFound) return true;
+		immutable problem = doir.core.syntax.literals.decodeString(inner, null).error;
+		if (problem !is null) {
+			return pushError(collector, token.startByte, doir.core.components.source.noOpening, ownerRecord,
+				problem, "keep `\\x` and octal escapes at or below 0xFF, and `\\u` and `\\U` escapes to Unicode scalar values",
+				"String escapes must fit in a byte or a valid Unicode scalar value.", false);
 		}
+		return true;
 	}
-	return checkFunctionTypeNesting(collector, declEntity, funcTypeDepth, ownerRecord);
-}
-
-// bounded: depth is capped at `doir.core.limits.maxNesting`
-private bool checkFunctionTypeNesting(ref SkimCollector collector, ecrs.registry.EntityId node, uint depth, uint ownerRecord) @trusted {
-	if (depth > doir.core.limits.maxNesting) {
-		immutable info = parse.cst.syntaxNodeOf(collector.syntax.tree.store, node);
-		return pushError(collector, cast(uint) info.startByte, doir.core.components.source.noOpening, ownerRecord,
-			"IL-Nest: blocks and function types are nested deeper than the compiler allows",
-			"extract an inner function type or block to a named declaration",
-			"DOIR guarantees at least 256 levels of nesting (IL-Nest).", true);
+	if (ruleId == grammar.charLiteral) {
+		if (token.byteLength < 2 || (token.byteLength == 3 && collector.source[token.startByte + 1] != '\\'))
+			return true;
+		const slice = collector.source[token.startByte .. token.startByte + token.byteLength];
+		size_t pos = 1;
+		if (doir.core.syntax.literals.stringChar(slice, pos).overflow) {
+			return pushError(collector, token.startByte, doir.core.components.source.noOpening, ownerRecord,
+				"V-Literal: a character literal must be a Unicode scalar value",
+				"use a code point up to U+10FFFF, outside the surrogates U+D800 to U+DFFF",
+				"Character literals represent a single Unicode scalar value.", false);
+		}
+		return true;
 	}
-	foreach (child; parse.cst.childrenOf(collector.syntax.tree.store, node)) {
-		immutable info = parse.cst.syntaxNodeOf(collector.syntax.tree.store, child);
-		if (info.ruleId == collector.grammar.blockRule) continue;
-		immutable nextDepth = info.ruleId == collector.grammar.functionType ? depth + 1 : depth;
-		if (!checkFunctionTypeNesting(collector, child, nextDepth, ownerRecord)) return false;
+	if (ruleId == grammar.sourceInfo) {
+		const slice = collector.source[token.startByte .. token.startByte + token.byteLength];
+		if (readSourceAnnotation(slice).overflow) {
+			return pushError(collector, token.startByte, doir.core.components.source.noOpening, ownerRecord,
+				"AT-Source: a source annotation's lines and columns must fit in 64 bits",
+				"write the line and column where the declaration is in its file",
+				"DOIR source annotations hold 64-bit line and column numbers.", false);
+		}
 	}
 	return true;
 }
@@ -977,12 +1291,9 @@ private bool checkIntegerOverflow(ref SkimCollector collector, uint startByte, c
 		"Integer literals are decoded up to 128 bits.", false);
 }
 
-private bool blockHasOwnUnclosedError(ref const SkimCollector collector, ecrs.registry.EntityId blockEntity) {
-	immutable bNode = parse.cst.syntaxNodeOf(collector.syntax.tree.store, blockEntity);
+private bool blockHasOwnUnclosedError(ref const SkimCollector collector, ref const parse.cst.SyntaxNode bNode) {
 	if (bNode.byteLength == 0 || bNode.tokenCount == 0) return true;
-	const tokens = parse.cst.documentTokensOf(collector.syntax.tree.store, collector.syntax.tree.root);
-	immutable bEnd = bNode.firstToken + bNode.tokenCount;
-	const lastTok = &tokens[bEnd - 1];
+	const lastTok = &collector.tokens[bNode.firstToken + bNode.tokenCount - 1];
 	return lastTok.ruleId != collector.grammar.blockClose || lastTok.kind != parse.cst.NodeKind.token || (lastTok.startByte + lastTok.byteLength) != (bNode.startByte + bNode.byteLength);
 }
 
@@ -997,7 +1308,7 @@ private BlockBraces findBlockBraces(ref const SkimCollector collector, ref const
 	BlockBraces result;
 	result.openByte = cast(uint) bNode.startByte;
 	result.closeByte = cast(uint) (bNode.startByte + bNode.byteLength - 1);
-	const tokens = parse.cst.documentTokensOf(collector.syntax.tree.store, collector.syntax.tree.root);
+	const tokens = collector.tokens;
 	immutable bEnd = bNode.firstToken + bNode.tokenCount;
 	foreach (tokIdx; bNode.firstToken .. bEnd) {
 		if (tokens[tokIdx].ruleId == collector.grammar.blockOpen && tokens[tokIdx].kind == parse.cst.NodeKind.token) {
@@ -1016,80 +1327,339 @@ private BlockBraces findBlockBraces(ref const SkimCollector collector, ref const
 	return result;
 }
 
-private bool collectDeclAssignment(ref SkimCollector collector, ecrs.registry.EntityId declEntity, uint blockDepth) @trusted {
-	const store = &collector.syntax.tree.store;
-	immutable blockEntity = findChildRule(*store, declEntity, collector.grammar.blockRule);
-	if (blockEntity == ecrs.registry.invalidEntity) {
-		if (nodeHasError(*store, declEntity)) return true;
-	} else {
-		// Skip declarations whose header failed or whose block stayed unclosed; errors inside a closed block keep the enclosing declaration alive.
-		if (blockHasOwnUnclosedError(collector, blockEntity)) return true;
-		if (headerHasError(collector, declEntity, blockEntity)) return true;
-	}
+private enum uint parenDepthMask = 0x1FFF_FFFFu;
+private enum uint parenSawEqBit = 0x2000_0000u;
+private enum uint parenExpectValBit = 0x4000_0000u;
+private enum uint parenOverflowBit = 0x8000_0000u;
 
-	immutable declNode = parse.cst.syntaxNodeOf(*store, declEntity);
-	immutable trimmed = trimAssignmentEnd(collector, declNode);
-	immutable nameRange = findFirstTokenByRule(collector, declNode, collector.grammar.identifier);
+private struct ParenState {
+	uint bits;
+	uint overflowAt;
+}
+
+pragma(inline, true)
+private ParenState stepSingleRawParen(uint bits, uint overflowAt, char character, uint bytePos, uint blockDepth) {
+	if (character == '(') {
+		if ((bits & parenSawEqBit) == 0 || (bits & (parenExpectValBit | parenDepthMask)) != 0) {
+			bits = (bits & ~parenExpectValBit) + 1u;
+			if ((bits & parenOverflowBit) == 0 && blockDepth + (bits & parenDepthMask) > doir.core.limits.maxNesting) {
+				bits |= parenOverflowBit;
+				overflowAt = bytePos;
+			}
+		}
+	} else if (character == ')') {
+		if ((bits & parenDepthMask) != 0) --bits;
+	} else if ((bits & (parenSawEqBit | parenDepthMask)) == 0) {
+		bits |= parenSawEqBit | parenExpectValBit;
+	}
+	return ParenState(bits, overflowAt);
+}
+
+pragma(inline, false)
+private ParenState stepRawParenSlice(uint bits, uint overflowAt, const(char)[] slice, uint startByte, uint blockDepth) {
+	ParenState state = ParenState(bits, overflowAt);
+	foreach (offset, character; slice) {
+		if (character == '(' || character == ')' || character == '=')
+			state = stepSingleRawParen(state.bits, state.overflowAt, character, startByte + cast(uint) offset, blockDepth);
+	}
+	return state;
+}
+
+pragma(inline, true)
+private TokenRange scanSimpleDeclName(ref const(parse.cst.TokenEntry)* token, const(parse.cst.TokenEntry)* tokenEnd, parse.grammar.RuleId identRule, parse.grammar.RuleId termRule, const(char)* sourcePtr, size_t sourceLen, ref uint spanEnd, ref ulong hashValue) @trusted {
+	while (token < tokenEnd) {
+		if (token.kind == parse.cst.NodeKind.trivia) {
+			++token;
+			continue;
+		}
+		immutable ruleId = token.ruleId;
+		immutable startByte = token.startByte;
+		immutable byteLen = token.byteLength;
+		++token;
+		if (byteLen == 0) continue;
+		spanEnd = startByte + byteLen;
+		hashValue = fp.algorithms.combine(hashValue, (cast(ulong) ruleId << 32) | byteLen);
+		hashValue = foldTokenBytes(hashValue, sourcePtr, startByte, byteLen, sourceLen);
+		if (ruleId == identRule) return TokenRange(startByte, spanEnd, true);
+		if (ruleId == termRule || ruleId == parse.grammar.invalidRule) return TokenRange.init;
+	}
+	return TokenRange.init;
+}
+
+private bool collectSimpleDecl(ref SkimCollector collector, ecrs.registry.EntityId declEntity, ref const parse.cst.SyntaxNode declNode, uint blockDepth, uint ownerRecord) @trusted {
+	const grammar = collector.grammar;
+	const sourcePtr = collector.source.ptr;
+	immutable sourceLen = collector.source.length;
+	immutable identRule = grammar.identifier;
+	immutable termRule = grammar.terminator;
+	const(parse.cst.TokenEntry)* token = collector.tokens.ptr + declNode.firstToken;
+	const tokenEnd = token + declNode.tokenCount;
+	uint spanEnd = cast(uint) declNode.startByte;
+	uint termByte = cast(uint) sourceLen;
+	ulong hashValue = hashStart;
+
+	immutable nameRange = scanSimpleDeclName(token, tokenEnd, identRule, termRule, sourcePtr, sourceLen, spanEnd, hashValue);
 	if (!nameRange.found) return true;
-	immutable isUnnamed = collector.source[nameRange.startByte .. nameRange.endByte] == "_";
+
+	uint parenBits = 0;
+	uint overflowAt = 0;
+	for (; token < tokenEnd; ++token) {
+		if (token.kind == parse.cst.NodeKind.trivia) continue;
+		immutable ruleId = token.ruleId;
+		immutable startByte = token.startByte;
+		immutable byteLen = token.byteLength;
+		if (ruleId == identRule) {
+			spanEnd = startByte + byteLen;
+			hashValue = fp.algorithms.combine(hashValue, (cast(ulong) identRule << 32) | byteLen);
+			hashValue = foldTokenBytes(hashValue, sourcePtr, startByte, byteLen, sourceLen);
+			parenBits &= ~parenExpectValBit;
+			continue;
+		}
+		if (ruleId == parse.grammar.invalidRule) {
+			if (byteLen == 0) continue;
+			spanEnd = startByte + byteLen;
+			if (byteLen == 1) {
+				immutable character = sourcePtr[startByte];
+				immutable cls = rawCharClass[cast(ubyte) character];
+				if (cls != 0) {
+					hashValue = fp.algorithms.combine(hashValue, rawCharTagBit | cast(ubyte) character);
+					if (cls == 2) {
+						immutable stepped = stepSingleRawParen(parenBits, overflowAt, character, startByte, blockDepth);
+						parenBits = stepped.bits;
+						overflowAt = stepped.overflowAt;
+					}
+				}
+			} else if (byteLen == 2 && sourcePtr[startByte] == '-' && sourcePtr[startByte + 1] == '>') {
+				hashValue = fp.algorithms.combine(hashValue, arrowTokenTag);
+			} else {
+				const slice = sourcePtr[startByte .. spanEnd];
+				hashValue = hashRawTokenSlice(hashValue, slice);
+				immutable stepped = stepRawParenSlice(parenBits, overflowAt, slice, startByte, blockDepth);
+				parenBits = stepped.bits;
+				overflowAt = stepped.overflowAt;
+			}
+			continue;
+		}
+		if (ruleId == termRule) {
+			termByte = startByte;
+			continue;
+		}
+		if (byteLen == 0) continue;
+		spanEnd = startByte + byteLen;
+		hashValue = fp.algorithms.combine(hashValue, (cast(ulong) ruleId << 32) | byteLen);
+		hashValue = foldTokenBytes(hashValue, sourcePtr, startByte, byteLen, sourceLen);
+		parenBits &= ~parenExpectValBit;
+		if (!checkLiteralToken(collector, *token, ownerRecord)) return false;
+	}
+	return recordSimpleDecl(collector, declEntity, declNode, nameRange, spanEnd, termByte, hashValue, (parenBits & parenOverflowBit) != 0, overflowAt, ownerRecord);
+}
+
+private bool recordSimpleDecl(ref SkimCollector collector, ecrs.registry.EntityId declEntity, ref const parse.cst.SyntaxNode declNode, TokenRange nameRange, uint spanEnd, uint termByte, ulong hashValue, bool overflowed, uint overflowAt, uint ownerRecord) @trusted {
+	immutable isUnnamed = nameRange.endByte - nameRange.startByte == 1 && collector.source.ptr[nameRange.startByte] == '_';
+	immutable recIndex = cast(uint) fp.dynarray.size(collector.syntax.records);
+	ParsedRecord rec;
+	rec.cstNode = declEntity;
+	rec.spanStart = cast(uint) declNode.startByte;
+	rec.spanEnd = spanEnd;
+	rec.nameStart = isUnnamed ? noName : nameRange.startByte;
+	rec.nameEnd = isUnnamed ? 0 : nameRange.endByte;
+	rec.terminatorByte = termByte;
+	rec.firstToken = declNode.firstToken;
+	rec.tokenCount = declNode.tokenCount;
+	rec.end = recIndex + 1;
+	rec.hash = hashValue;
+	if (!fp.dynarray.pushBack(collector.syntax.records, rec)) return false;
+	if (overflowed) {
+		return pushError(collector, overflowAt, doir.core.components.source.noOpening, ownerRecord,
+			"IL-Nest: blocks and function types are nested deeper than the compiler allows",
+			"extract an inner function type or block to a named declaration",
+			"DOIR guarantees at least 256 levels of nesting (IL-Nest).", true);
+	}
+	return true;
+}
+
+private bool scanBlockHeaderRest(ref SkimCollector collector, const(parse.cst.TokenEntry)* token, const(parse.cst.TokenEntry)* tokenEnd, uint blockDepth, uint ownerRecord, ref ulong hashValue) @trusted {
+	const sourcePtr = collector.source.ptr;
+	immutable sourceLen = collector.source.length;
+	immutable identRule = collector.grammar.identifier;
+	uint parenBits = 0;
+	uint overflowAt = 0;
+	for (; token < tokenEnd; ++token) {
+		if (token.kind == parse.cst.NodeKind.trivia) continue;
+		immutable ruleId = token.ruleId;
+		immutable startByte = token.startByte;
+		immutable byteLen = token.byteLength;
+		if (ruleId == identRule) {
+			hashValue = fp.algorithms.combine(hashValue, (cast(ulong) identRule << 32) | byteLen);
+			hashValue = foldTokenBytes(hashValue, sourcePtr, startByte, byteLen, sourceLen);
+			parenBits &= ~parenExpectValBit;
+			continue;
+		}
+		if (ruleId == parse.grammar.invalidRule) {
+			if (byteLen == 0) continue;
+			if (byteLen == 1) {
+				immutable character = sourcePtr[startByte];
+				immutable cls = rawCharClass[cast(ubyte) character];
+				if (cls != 0) {
+					hashValue = fp.algorithms.combine(hashValue, rawCharTagBit | cast(ubyte) character);
+					if (cls == 2) {
+						immutable stepped = stepSingleRawParen(parenBits, overflowAt, character, startByte, blockDepth);
+						parenBits = stepped.bits;
+						overflowAt = stepped.overflowAt;
+					}
+				}
+			} else if (byteLen == 2 && sourcePtr[startByte] == '-' && sourcePtr[startByte + 1] == '>') {
+				hashValue = fp.algorithms.combine(hashValue, arrowTokenTag);
+			} else {
+				const slice = sourcePtr[startByte .. startByte + byteLen];
+				hashValue = hashRawTokenSlice(hashValue, slice);
+				immutable stepped = stepRawParenSlice(parenBits, overflowAt, slice, startByte, blockDepth);
+				parenBits = stepped.bits;
+				overflowAt = stepped.overflowAt;
+			}
+			continue;
+		}
+		if (byteLen == 0) continue;
+		hashValue = fp.algorithms.combine(hashValue, (cast(ulong) ruleId << 32) | byteLen);
+		hashValue = foldTokenBytes(hashValue, sourcePtr, startByte, byteLen, sourceLen);
+		parenBits &= ~parenExpectValBit;
+		if (!checkLiteralToken(collector, *token, ownerRecord)) return false;
+	}
+	if ((parenBits & parenOverflowBit) != 0) {
+		return pushError(collector, overflowAt, doir.core.components.source.noOpening, ownerRecord,
+			"IL-Nest: blocks and function types are nested deeper than the compiler allows",
+			"extract an inner function type or block to a named declaration",
+			"DOIR guarantees at least 256 levels of nesting (IL-Nest).", true);
+	}
+	return true;
+}
+
+private bool scanBlockTail(ref SkimCollector collector, uint startTok, uint endTok, uint ownerRecord, ref uint spanEnd, ref uint termByte, ref ulong hashValue) @trusted {
+	immutable termRule = collector.grammar.terminator;
+	const tokenEnd = collector.tokens.ptr + endTok;
+	for (const(parse.cst.TokenEntry)* token = collector.tokens.ptr + startTok; token < tokenEnd; ++token) {
+		if (token.kind == parse.cst.NodeKind.trivia) continue;
+		immutable ruleId = token.ruleId;
+		immutable startByte = token.startByte;
+		immutable byteLen = token.byteLength;
+		if (ruleId == termRule) {
+			termByte = startByte;
+			continue;
+		}
+		if (byteLen == 0) continue;
+		spanEnd = startByte + byteLen;
+		hashValue = hashSignificantToken(hashValue, *token, collector.source);
+		if (ruleId != parse.grammar.invalidRule && ruleId != collector.grammar.identifier) {
+			if (!checkLiteralToken(collector, *token, ownerRecord)) return false;
+		}
+	}
+	return true;
+}
+
+pragma(inline, true)
+private ulong hashBlockInterior(ref const SkimCollector collector, ulong hashValue, ref const parse.cst.SyntaxNode bNode, ecrs.registry.EntityId blockEntity, uint recIndex, uint recEnd, size_t directChildren) @trusted {
+	const grammar = collector.grammar;
+	immutable bEnd = bNode.firstToken + bNode.tokenCount;
+	immutable blockCstChildren = findChildrenFast(collector, blockEntity).length;
+	if (!nodeHasError(bNode) && directChildren == blockCstChildren) {
+		hashValue = fp.algorithms.combine(hashValue, (cast(ulong) grammar.blockOpen << 32) | 1UL);
+		hashValue = fp.algorithms.combine(hashValue, cast(ulong) '{');
+		foreach (_; 0 .. directChildren)
+			hashValue = fp.algorithms.combine(hashValue, childPlaceholderHash);
+		hashValue = fp.algorithms.combine(hashValue, (cast(ulong) grammar.blockClose << 32) | 1UL);
+		return fp.algorithms.combine(hashValue, cast(ulong) '}');
+	}
+	immutable firstChild = recIndex + 1 < recEnd ? recIndex + 1 : uint.max;
+	return hashTokensRangeFast(hashValue, grammar.terminator, collector.tokens, fp.dynarray.slice(collector.syntax.records), collector.source, bNode.firstToken, bEnd, firstChild);
+}
+
+private bool collectBlockDecl(ref SkimCollector collector, ecrs.registry.EntityId declEntity, ref const parse.cst.SyntaxNode declNode, ecrs.registry.EntityId blockEntity, uint blockDepth, uint ownerRecord) @trusted {
+	const bNodePtr = findSyntaxNodeFast(collector, blockEntity);
+	if (bNodePtr is null) return true;
+	immutable bNode = *bNodePtr;
+	if (blockHasOwnUnclosedError(collector, bNode)) return true;
+	if (nodeHasError(declNode) && headerHasError(collector, declNode, bNode)) return true;
+
+	const grammar = collector.grammar;
+	const sourcePtr = collector.source.ptr;
+	immutable sourceLen = collector.source.length;
+	const(parse.cst.TokenEntry)* headerToken = collector.tokens.ptr + declNode.firstToken;
+	const headerEnd = collector.tokens.ptr + bNode.firstToken;
+	uint headerSpanEnd = cast(uint) declNode.startByte;
+	ulong hashValue = hashStart;
+	immutable nameRange = scanSimpleDeclName(headerToken, headerEnd, grammar.identifier, grammar.terminator, sourcePtr, sourceLen, headerSpanEnd, hashValue);
+	if (!nameRange.found) return true;
+	if (blockDepth >= doir.core.limits.maxNesting) {
+		return pushError(collector, cast(uint) bNode.startByte, doir.core.components.source.noOpening, ownerRecord,
+			"IL-Nest: blocks and function types are nested deeper than the compiler allows",
+			"extract an inner block to a named declaration",
+			"DOIR guarantees at least 256 levels of nesting (IL-Nest).", true);
+	}
 
 	immutable recIndex = cast(uint) fp.dynarray.size(collector.syntax.records);
 	if (!fp.dynarray.pushBack(collector.syntax.records, ParsedRecord.init)) return false;
+	immutable bEnd = bNode.firstToken + bNode.tokenCount;
+	const openTok = &collector.tokens[bNode.firstToken];
+	const closeTok = &collector.tokens[bEnd - 1];
+	immutable braces = (openTok.ruleId == grammar.blockOpen && openTok.kind == parse.cst.NodeKind.token && closeTok.ruleId == grammar.blockClose && closeTok.kind == parse.cst.NodeKind.token)
+		? BlockBraces(openTok.startByte, closeTok.startByte, bNode.firstToken, bEnd - 1)
+		: findBlockBraces(collector, bNode);
+	collector.syntax.records[recIndex].blockOpenByte = braces.openByte;
+	collector.syntax.records[recIndex].blockCloseByte = braces.closeByte;
 
-	BlockBraces braces;
-	if (blockEntity != ecrs.registry.invalidEntity) {
-		if (blockDepth >= doir.core.limits.maxNesting) {
-			cast(void) fp.dynarray.removeLast(collector.syntax.records);
-			immutable bNode = parse.cst.syntaxNodeOf(*store, blockEntity);
-			return pushError(collector, cast(uint) bNode.startByte, doir.core.components.source.noOpening,
-				ownerRecordForDepth(collector, recIndex),
-				"IL-Nest: blocks and function types are nested deeper than the compiler allows",
-				"extract an inner block to a named declaration",
-				"DOIR guarantees at least 256 levels of nesting (IL-Nest).", true);
-		}
-		immutable bNode = parse.cst.syntaxNodeOf(*store, blockEntity);
-		braces = findBlockBraces(collector, bNode);
-		collector.syntax.records[recIndex].blockOpenByte = braces.openByte;
-		collector.syntax.records[recIndex].blockCloseByte = braces.closeByte;
-		if (!collectBlockChildren(collector, blockEntity, blockDepth + 1)) return false;
-	}
+	size_t directChildren = 0;
+	if (!collectBlockChildren(collector, blockEntity, blockDepth + 1, recIndex, directChildren)) return false;
+	if (!scanBlockHeaderRest(collector, headerToken, headerEnd, blockDepth, ownerRecord, hashValue)) return false;
 
+	immutable recEnd = cast(uint) fp.dynarray.size(collector.syntax.records);
+	hashValue = hashBlockInterior(collector, hashValue, bNode, blockEntity, recIndex, recEnd, directChildren);
+
+	uint spanEnd = braces.closeByte + 1;
+	uint termByte = cast(uint) sourceLen;
+	if (!scanBlockTail(collector, bEnd, declNode.firstToken + declNode.tokenCount, ownerRecord, spanEnd, termByte, hashValue))
+		return false;
+
+	immutable isUnnamed = nameRange.endByte - nameRange.startByte == 1 && sourcePtr[nameRange.startByte] == '_';
 	auto rec = &collector.syntax.records[recIndex];
 	rec.cstNode = declEntity;
 	rec.spanStart = cast(uint) declNode.startByte;
-	rec.spanEnd = trimmed.spanEnd;
+	rec.spanEnd = spanEnd;
 	rec.nameStart = isUnnamed ? noName : nameRange.startByte;
 	rec.nameEnd = isUnnamed ? 0 : nameRange.endByte;
 	rec.blockOpenByte = braces.openByte;
 	rec.blockCloseByte = braces.closeByte;
 	rec.blockOpenToken = braces.openToken;
 	rec.blockCloseToken = braces.closeToken;
-	rec.terminatorByte = trimmed.termByte;
+	rec.terminatorByte = termByte;
 	rec.firstToken = declNode.firstToken;
 	rec.tokenCount = declNode.tokenCount;
-	rec.end = cast(uint) fp.dynarray.size(collector.syntax.records);
-	immutable firstChild = recIndex + 1 < rec.end ? recIndex + 1 : uint.max;
-	rec.hash = hashTokensRange(hashStart, *collector.syntax, collector.source, rec.firstToken, rec.firstToken + rec.tokenCount, firstChild);
-
-	immutable parentOwner = ownerRecordForDepth(collector, recIndex);
-	return checkAssignmentLiterals(collector, declNode, parentOwner, blockDepth, declEntity);
+	rec.end = recEnd;
+	rec.hash = hashValue;
+	return true;
 }
 
-private uint ownerRecordForDepth(ref const SkimCollector collector, uint beforeIndex) {
-	const records = fp.dynarray.slice(collector.syntax.records);
-	if (beforeIndex == 0 || records.length == 0) return rootOwner;
-	for (size_t i = beforeIndex; i > 0; --i) {
-		if (records[i - 1].blockOpenByte != noBlock && records[i - 1].end == 0)
-			return cast(uint) (i - 1);
+private bool collectDeclAssignment(ref SkimCollector collector, ecrs.registry.EntityId declEntity, ref const parse.cst.SyntaxNode declNode, uint blockDepth, uint ownerRecord) @trusted {
+	if ((declNode.flags & parse.cst.NodeFlag.hasChildren) == 0) {
+		if (nodeHasError(declNode)) return true;
+		return collectSimpleDecl(collector, declEntity, declNode, blockDepth, ownerRecord);
 	}
-	return rootOwner;
+	ecrs.registry.EntityId blockEntity = ecrs.registry.invalidEntity;
+	foreach (child; findChildrenFast(collector, declEntity)) {
+		const childNode = findSyntaxNodeFast(collector, child);
+		if (childNode !is null && childNode.ruleId == collector.grammar.blockRule) {
+			blockEntity = child;
+			break;
+		}
+	}
+	if (blockEntity == ecrs.registry.invalidEntity) {
+		if (nodeHasError(declNode)) return true;
+		return collectSimpleDecl(collector, declEntity, declNode, blockDepth, ownerRecord);
+	}
+	return collectBlockDecl(collector, declEntity, declNode, blockEntity, blockDepth, ownerRecord);
 }
 
-private bool headerHasError(ref const SkimCollector collector, ecrs.registry.EntityId declEntity, ecrs.registry.EntityId blockEntity) {
-	const store = &collector.syntax.tree.store;
-	const tokens = parse.cst.documentTokensOf(*store, collector.syntax.tree.root);
-	immutable declNode = parse.cst.syntaxNodeOf(*store, declEntity);
-	immutable blockNode = parse.cst.syntaxNodeOf(*store, blockEntity);
+private bool headerHasError(ref const SkimCollector collector, ref const parse.cst.SyntaxNode declNode, ref const parse.cst.SyntaxNode blockNode) {
+	const tokens = collector.tokens;
 	immutable declEnd = declNode.firstToken + declNode.tokenCount;
 	immutable blockEnd = blockNode.firstToken + blockNode.tokenCount;
 	foreach (i; declNode.firstToken .. declEnd) {
@@ -1100,12 +1670,10 @@ private bool headerHasError(ref const SkimCollector collector, ecrs.registry.Ent
 	return false;
 }
 
-private bool collectLanguageBlock(ref SkimCollector collector, ecrs.registry.EntityId langEntity) @trusted {
+private bool collectLanguageBlock(ref SkimCollector collector, ecrs.registry.EntityId langEntity, ref const parse.cst.SyntaxNode node, uint ownerRecord) @trusted {
 	const store = &collector.syntax.tree.store;
-	immutable node = parse.cst.syntaxNodeOf(*store, langEntity);
 	if (collector.languageMode == LanguageMode.reject) {
-		immutable owner = ownerRecordForDepth(collector, cast(uint) fp.dynarray.size(collector.syntax.records));
-		return pushError(collector, cast(uint) node.startByte, doir.core.components.source.noOpening, owner,
+		return pushError(collector, cast(uint) node.startByte, doir.core.components.source.noOpening, ownerRecord,
 			"I-Language: embedded language blocks require a registered frontend",
 			"register a frontend for this language with `compiler.levels.bind_frontend` or `bind_peg_frontend`",
 			"Foreign-language blocks are expanded by registered frontends under the full profile.", false);
@@ -1125,7 +1693,7 @@ private bool collectLanguageBlock(ref SkimCollector collector, ecrs.registry.Ent
 	rec.tokenCount = node.tokenCount;
 	rec.end = recIndex + 1;
 	rec.isLanguageBlock = true;
-	rec.hash = hashTokensRange(hashStart, *collector.syntax, collector.source, rec.firstToken, rec.firstToken + rec.tokenCount, uint.max);
+	rec.hash = hashTokensRangeFast(hashStart, collector.grammar.terminator, collector.tokens, fp.dynarray.slice(collector.syntax.records), collector.source, rec.firstToken, rec.firstToken + rec.tokenCount, uint.max);
 	return true;
 }
 
@@ -1364,17 +1932,6 @@ private bool pushSpan(ref Describer context, ecrs.registry.EntityId target, uint
 	return fp.dynarray.pushBack(context.description.writes, write);
 }
 
-private uint trimmedNodeEnd(ref const Describer context, ref const parse.cst.SyntaxNode node) {
-	immutable firstTok = node.firstToken;
-	immutable endTok = node.firstToken + node.tokenCount;
-	for (size_t i = endTok; i > firstTok; --i) {
-		const token = &context.tokens[i - 1];
-		if (token.kind != parse.cst.NodeKind.trivia && token.byteLength > 0)
-			return token.startByte + token.byteLength;
-	}
-	return cast(uint) node.startByte;
-}
-
 private bool describeLanguageBlock(ref Describer context, ecrs.registry.EntityId langEntity) @trusted {
 	immutable node = parse.cst.syntaxNodeOf(*context.store, langEntity);
 	const raw = context.source[node.startByte .. node.startByte + node.byteLength];
@@ -1412,49 +1969,100 @@ private bool describeLanguageBlock(ref Describer context, ecrs.registry.EntityId
 	return fp.dynarray.pushBack(context.description.writes, write);
 }
 
-private uint findDirectSeparatorToken(ref const Describer context, ecrs.registry.EntityId parent, char separator, uint afterToken = 0) {
-	immutable node = parse.cst.syntaxNodeOf(*context.store, parent);
-	immutable endTok = node.firstToken + node.tokenCount;
-	const children = parse.cst.childrenOf(*context.store, parent);
-	size_t childCursor = 0;
-	for (uint i = afterToken > node.firstToken ? afterToken : node.firstToken; i < endTok; ++i) {
-		while (childCursor < children.length) {
-			immutable cNode = parse.cst.syntaxNodeOf(*context.store, children[childCursor]);
-			if (cNode.firstToken + cNode.tokenCount > i) break;
-			++childCursor;
-		}
-		if (childCursor < children.length) {
-			immutable cNode = parse.cst.syntaxNodeOf(*context.store, children[childCursor]);
-			if (i >= cNode.firstToken && i < cNode.firstToken + cNode.tokenCount) {
-				i = cNode.firstToken + cNode.tokenCount - 1;
-				continue;
-			}
-		}
-		const token = &context.tokens[i];
-		if (token.kind == parse.cst.NodeKind.token && token.ruleId == parse.grammar.invalidRule && token.byteLength == 1 && context.source[token.startByte] == separator)
-			return i;
-	}
-	return uint.max;
+private struct TokenCursor {
+	uint token;
+	uint subOffset;
 }
 
-private bool describeDeclAssignment(ref Describer context, ecrs.registry.EntityId declEntity, ref const ParsedRecord rec) @trusted {
+private struct DescribedFnType {
+	uint endByte;
+	bool ok;
+}
+
+pragma(inline, true)
+private void skipTriviaTokens(ref const Describer context, ref TokenCursor cursor, uint endTok) @trusted {
+	if (cursor.subOffset != 0) return;
+	const tokensPtr = context.tokens.ptr;
+	while (cursor.token < endTok && tokensPtr[cursor.token].kind == parse.cst.NodeKind.trivia)
+		++cursor.token;
+}
+
+pragma(inline, true)
+private bool isRawByte(ref const Describer context, TokenCursor cursor, uint endTok, char expected) @trusted {
+	if (cursor.token >= endTok) return false;
+	const entry = &context.tokens.ptr[cursor.token];
+	return entry.ruleId == parse.grammar.invalidRule && cursor.subOffset < entry.byteLength && context.source.ptr[entry.startByte + cursor.subOffset] == expected;
+}
+
+pragma(inline, true)
+private bool isRawArrow(ref const Describer context, TokenCursor cursor, uint endTok) @trusted {
+	if (cursor.token >= endTok) return false;
+	const entry = &context.tokens.ptr[cursor.token];
+	return entry.ruleId == parse.grammar.invalidRule && cursor.subOffset + 1 < entry.byteLength
+		&& context.source.ptr[entry.startByte + cursor.subOffset] == '-' && context.source.ptr[entry.startByte + cursor.subOffset + 1] == '>';
+}
+
+pragma(inline, true)
+private void advanceRaw(ref const Describer context, ref TokenCursor cursor, uint step) @trusted {
+	cursor.subOffset += step;
+	if (cursor.subOffset >= context.tokens.ptr[cursor.token].byteLength) {
+		cursor.subOffset = 0;
+		++cursor.token;
+	}
+}
+
+private bool attachSourceAnnotationToken(ref Describer context, ref const parse.cst.TokenEntry token) @trusted {
+	const slice = context.source[token.startByte .. token.startByte + token.byteLength];
+	const read = readSourceAnnotation(slice);
+	immutable fileId = doir.core.strings.intern(*context.strings, read.file);
+	if (fileId == doir.core.strings.refused) return false;
+	context.description.annotation = diagnose.LineColumnRange(
+		doir.core.strings.text(*context.strings, fileId),
+		diagnose.LineColumn(cast(size_t) read.values[0], cast(size_t) read.values[2]),
+		diagnose.LineColumn(cast(size_t) read.values[1], cast(size_t) read.values[3]),
+	);
+	context.description.annotated = true;
+	return true;
+}
+
+pragma(inline, true)
+private doir.core.strings.StringId internIdentFast(const(char)[] raw, ref doir.core.strings.Strings strings) @trusted {
+	if (raw.length < 2 || raw.ptr[0] != '%' || raw.ptr[1] != '"')
+		return doir.core.strings.intern(strings, raw);
+	return doir.core.syntax.parser.internSpelling(raw, strings);
+}
+
+private bool describeDeclAssignment(ref Describer context, ref const ParsedRecord rec) @trusted {
 	immutable entity = doir.core.syntax.parser.declarationRef;
-	immutable declNode = parse.cst.syntaxNodeOf(*context.store, declEntity);
-	immutable colonTok = findDirectSeparatorToken(context, declEntity, ':');
-	if (colonTok == uint.max) return false;
-	immutable eqTok = findDirectSeparatorToken(context, declEntity, '=', colonTok + 1);
+	TokenCursor cursor = TokenCursor(rec.firstToken, 0);
+	immutable endTok = rec.firstToken + rec.tokenCount;
+	skipTriviaTokens(context, cursor, endTok);
+	if (cursor.token >= endTok) return false;
+
 	bool exported = false;
-	foreach (i; declNode.firstToken .. colonTok)
-		if (context.tokens[i].ruleId == context.grammar.exported) exported = true;
+	if (context.tokens.ptr[cursor.token].ruleId == context.grammar.exported) {
+		exported = true;
+		++cursor.token;
+		skipTriviaTokens(context, cursor, endTok);
+		cast(void) fp.dynarray.reserve(context.description.writes, 2);
+	}
+	if (cursor.token >= endTok || context.tokens.ptr[cursor.token].ruleId != context.grammar.identifier) return false;
+	++cursor.token;
+	skipTriviaTokens(context, cursor, endTok);
+	if (!isRawByte(context, cursor, endTok, ':')) return false;
+	advanceRaw(context, cursor, 1);
+	skipTriviaTokens(context, cursor, endTok);
 
-	immutable typeEndTok = eqTok == uint.max ? declNode.firstToken + declNode.tokenCount : eqTok;
-	const declared = describeTypeRange(context, declEntity, colonTok + 1, typeEndTok, entity, rec.spanStart);
+	const declared = describeTypeAt(context, cursor, endTok, entity, rec.spanStart, 0);
 	if (!declared.ok) return false;
+	skipTriviaTokens(context, cursor, endTok);
 
-	if (eqTok == uint.max) {
-		if (!fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.valueless, target: entity, type: declared.typeRef)))
+	if (isRawByte(context, cursor, endTok, '=')) {
+		advanceRaw(context, cursor, 1);
+		skipTriviaTokens(context, cursor, endTok);
+		if (!describeAssignmentValueAt(context, rec, cursor, endTok, entity, declared.typeRef, declared.identText))
 			return false;
-	} else if (!describeAssignmentValueRange(context, declEntity, eqTok + 1, declNode.firstToken + declNode.tokenCount, entity, rec.spanStart, declared.typeRef, declared.identText)) {
+	} else if (!fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.valueless, target: entity, type: declared.typeRef))) {
 		return false;
 	}
 
@@ -1463,141 +2071,138 @@ private bool describeDeclAssignment(ref Describer context, ecrs.registry.EntityI
 		flagWrite.flags = doir.core.components.ast.Flags.Export;
 		if (!fp.dynarray.pushBack(context.description.writes, flagWrite)) return false;
 	}
-	return attachSourceInfoAnnotation(context, declEntity);
-}
-
-private bool attachSourceInfoAnnotation(ref Describer context, ecrs.registry.EntityId declEntity) @trusted {
-	immutable declNode = parse.cst.syntaxNodeOf(*context.store, declEntity);
-	immutable blockEntity = findChildRule(*context.store, declEntity, context.grammar.blockRule);
-	uint skipFirst = uint.max, skipEnd = 0;
-	if (blockEntity != ecrs.registry.invalidEntity) {
-		immutable bNode = parse.cst.syntaxNodeOf(*context.store, blockEntity);
-		skipFirst = bNode.firstToken;
-		skipEnd = bNode.firstToken + bNode.tokenCount;
-	}
-	immutable endTok = declNode.firstToken + declNode.tokenCount;
-	foreach (i; declNode.firstToken .. endTok) {
-		if (i >= skipFirst && i < skipEnd) continue;
-		if (context.tokens[i].ruleId != context.grammar.sourceInfo) continue;
-		const slice = context.source[context.tokens[i].startByte .. context.tokens[i].startByte + context.tokens[i].byteLength];
-		const read = readSourceAnnotation(slice);
-		immutable fileId = doir.core.strings.intern(*context.strings, read.file);
-		if (fileId == doir.core.strings.refused) return false;
-		context.description.annotation = diagnose.LineColumnRange(
-			doir.core.strings.text(*context.strings, fileId),
-			diagnose.LineColumn(cast(size_t) read.values[0], cast(size_t) read.values[2]),
-			diagnose.LineColumn(cast(size_t) read.values[1], cast(size_t) read.values[3]),
-		);
-		context.description.annotated = true;
-		break;
-	}
+	skipTriviaTokens(context, cursor, endTok);
+	if (cursor.token < endTok && cursor.subOffset == 0 && context.tokens.ptr[cursor.token].ruleId == context.grammar.sourceInfo)
+		return attachSourceAnnotationToken(context, context.tokens.ptr[cursor.token]);
 	return true;
 }
 
 // bounded: depth is capped at `doir.core.limits.maxNesting + 2`
-private DescribedType describeTypeRange(ref Describer context, ecrs.registry.EntityId parent, uint firstTok, uint endTok, ecrs.registry.EntityId owner, uint ownerStart, size_t depth = 0) @trusted {
+private DescribedType describeTypeAt(ref Describer context, ref TokenCursor cursor, uint endTok, ecrs.registry.EntityId owner, uint ownerStart, size_t depth) @trusted {
 	DescribedType output;
-	if (depth > doir.core.limits.maxNesting + 2) return output;
-	foreach (child; parse.cst.childrenOf(*context.store, parent)) {
-		immutable cNode = parse.cst.syntaxNodeOf(*context.store, child);
-		if (cNode.ruleId != context.grammar.functionType || cNode.firstToken < firstTok || cNode.firstToken >= endTok) continue;
+	if (depth > doir.core.limits.maxNesting + 2 || cursor.token >= endTok) return output;
+	const entry = &context.tokens.ptr[cursor.token];
+	if (cursor.subOffset == 0 && entry.ruleId == context.grammar.identifier) {
+		const raw = context.source.ptr[entry.startByte .. entry.startByte + entry.byteLength];
+		immutable nameId = internIdentFast(raw, *context.strings);
+		if (nameId == doir.core.strings.refused) return output;
+		output.typeRef = doir.core.syntax.parser.TypeRef(nameId);
+		output.identText = raw;
+		output.endByte = entry.startByte + entry.byteLength;
+		output.ok = true;
+		++cursor.token;
+		return output;
+	}
+	if (isRawByte(context, cursor, endTok, '(')) {
+		immutable ftStart = entry.startByte + cursor.subOffset;
 		immutable partEntity = cast(ecrs.registry.EntityId) (doir.core.syntax.parser.firstPart + context.description.parts++);
 		immutable typeWord = doir.core.strings.intern(*context.strings, "type");
 		if (typeWord == doir.core.strings.refused) return output;
 		if (!fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.inPlaceFunctionType, target: partEntity, type: doir.core.syntax.parser.TypeRef(typeWord), other: owner)))
 			return output;
-		if (!describeFunctionTypeBody(context, child, partEntity, cast(uint) cNode.startByte, depth + 1)) return output;
-		if (!pushSpan(context, partEntity, ownerStart, cast(uint) cNode.startByte, trimmedNodeEnd(context, cNode))) return output;
+		immutable bodyResult = describeFunctionTypeBody(context, cursor, endTok, partEntity, ftStart, depth + 1);
+		if (!bodyResult.ok) return output;
+		if (!pushSpan(context, partEntity, ownerStart, ftStart, bodyResult.endByte)) return output;
 		output.typeRef = doir.core.syntax.parser.TypeRef(doir.core.strings.unnamed, partEntity);
-		output.ok = true;
-		return output;
-	}
-	foreach (i; firstTok .. endTok) {
-		if (context.tokens[i].ruleId != context.grammar.identifier) continue;
-		const raw = context.source[context.tokens[i].startByte .. context.tokens[i].startByte + context.tokens[i].byteLength];
-		immutable nameId = doir.core.syntax.parser.internSpelling(raw, *context.strings);
-		if (nameId == doir.core.strings.refused) return output;
-		output.typeRef = doir.core.syntax.parser.TypeRef(nameId);
-		output.identText = raw;
+		output.endByte = bodyResult.endByte;
 		output.ok = true;
 		return output;
 	}
 	return output;
 }
 
-private const(char)[] sliceTokenInNode(ref const Describer context, ref const parse.cst.SyntaxNode node, parse.grammar.RuleId ruleId) {
-	immutable endTok = node.firstToken + node.tokenCount;
-	foreach (i; node.firstToken .. endTok)
-		if (context.tokens[i].ruleId == ruleId)
-			return context.source[context.tokens[i].startByte .. context.tokens[i].startByte + context.tokens[i].byteLength];
-	return null;
-}
-
 // bounded: depth is capped at `doir.core.limits.maxNesting + 2`
-private bool describeFunctionTypeBody(ref Describer context, ecrs.registry.EntityId ftEntity, ecrs.registry.EntityId targetFnType, uint ftStart, size_t depth) @trusted {
-	foreach (child; parse.cst.childrenOf(*context.store, ftEntity)) {
-		immutable cNode = parse.cst.syntaxNodeOf(*context.store, child);
-		if (cNode.ruleId == context.grammar.parameter) {
-			if (!describeParameter(context, child, targetFnType, ftStart, depth)) return false;
-		} else if (cNode.ruleId == context.grammar.returnType) {
-			const returned = describeTypeRange(context, child, cNode.firstToken, cNode.firstToken + cNode.tokenCount, targetFnType, ftStart, depth + 1);
-			if (!returned.ok) return false;
-			if (!fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.returnType, target: targetFnType, type: returned.typeRef)))
-				return false;
+private DescribedFnType describeFunctionTypeBody(ref Describer context, ref TokenCursor cursor, uint endTok, ecrs.registry.EntityId targetFnType, uint ftStart, size_t depth) @trusted {
+	DescribedFnType result;
+	if (!isRawByte(context, cursor, endTok, '(')) return result;
+	advanceRaw(context, cursor, 1);
+
+	uint endByte = ftStart + 1;
+	while (cursor.token < endTok) {
+		skipTriviaTokens(context, cursor, endTok);
+		if (cursor.token >= endTok) return result;
+		if (isRawByte(context, cursor, endTok, ')')) {
+			endByte = context.tokens[cursor.token].startByte + cursor.subOffset + 1;
+			advanceRaw(context, cursor, 1);
+			break;
 		}
+		if (!describeParameterAt(context, cursor, endTok, targetFnType, ftStart, depth)) return result;
+		skipTriviaTokens(context, cursor, endTok);
+		if (isRawByte(context, cursor, endTok, ','))
+			advanceRaw(context, cursor, 1);
 	}
-	return true;
+	skipTriviaTokens(context, cursor, endTok);
+	if (isRawArrow(context, cursor, endTok)) {
+		advanceRaw(context, cursor, 2);
+		skipTriviaTokens(context, cursor, endTok);
+		const returned = describeTypeAt(context, cursor, endTok, targetFnType, ftStart, depth + 1);
+		if (!returned.ok) return result;
+		if (!fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.returnType, target: targetFnType, type: returned.typeRef)))
+			return result;
+		endByte = returned.endByte;
+	}
+	result.endByte = endByte;
+	result.ok = true;
+	return result;
 }
 
-private bool describeParameter(ref Describer context, ecrs.registry.EntityId paramEntity, ecrs.registry.EntityId fnTypeEntity, uint ftStart, size_t depth) @trusted {
-	immutable pNode = parse.cst.syntaxNodeOf(*context.store, paramEntity);
-	const rawName = sliceTokenInNode(context, pNode, context.grammar.identifier);
-	if (rawName.length == 0) return false;
-	immutable nameId = rawName == "_" ? doir.core.strings.unnamed : doir.core.syntax.parser.internSpelling(rawName, *context.strings);
+private bool describeParameterAt(ref Describer context, ref TokenCursor cursor, uint endTok, ecrs.registry.EntityId fnTypeEntity, uint ftStart, size_t depth) @trusted {
+	if (cursor.token >= endTok || cursor.subOffset != 0) return false;
+	const nameTok = &context.tokens[cursor.token];
+	if (nameTok.ruleId != context.grammar.identifier) return false;
+	immutable paramStart = nameTok.startByte;
+	const rawName = context.source[paramStart .. paramStart + nameTok.byteLength];
+	immutable nameId = rawName == "_" ? doir.core.strings.unnamed : internIdentFast(rawName, *context.strings);
 	if (rawName != "_" && nameId == doir.core.strings.refused) return false;
+	++cursor.token;
+	skipTriviaTokens(context, cursor, endTok);
+	if (!isRawByte(context, cursor, endTok, ':')) return false;
+	advanceRaw(context, cursor, 1);
+	skipTriviaTokens(context, cursor, endTok);
+	if (cursor.token >= endTok) return false;
 
-	immutable colonTok = findDirectSeparatorToken(context, paramEntity, ':');
-	if (colonTok == uint.max) return false;
 	immutable partEntity = cast(ecrs.registry.EntityId) (doir.core.syntax.parser.firstPart + context.description.parts++);
-	immutable endTok = pNode.firstToken + pNode.tokenCount;
-	foreach (i; colonTok + 1 .. endTok) {
-		if (context.tokens[i].ruleId != context.grammar.deducedMarker) continue;
+	if (cursor.subOffset == 0 && context.tokens[cursor.token].ruleId == context.grammar.deducedMarker) {
+		immutable paramEnd = context.tokens[cursor.token].startByte + context.tokens[cursor.token].byteLength;
+		++cursor.token;
 		immutable dedName = doir.core.strings.intern(*context.strings, doir.core.components.ast.deducedTypeName);
 		if (dedName == doir.core.strings.refused) return false;
 		if (!fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.parameter, target: partEntity, type: doir.core.syntax.parser.TypeRef(dedName), name: nameId, other: fnTypeEntity)))
 			return false;
-		return pushSpan(context, partEntity, ftStart, cast(uint) pNode.startByte, trimmedNodeEnd(context, pNode));
+		return pushSpan(context, partEntity, ftStart, paramStart, paramEnd);
 	}
 
-	immutable defEntity = findChildRule(*context.store, paramEntity, context.grammar.defaultAssign);
-	immutable typeEndTok = defEntity == ecrs.registry.invalidEntity ? endTok : parse.cst.syntaxNodeOf(*context.store, defEntity).firstToken;
-	const pType = describeTypeRange(context, paramEntity, colonTok + 1, typeEndTok, partEntity, cast(uint) pNode.startByte, depth + 1);
+	const pType = describeTypeAt(context, cursor, endTok, partEntity, paramStart, depth + 1);
 	if (!pType.ok) return false;
 	if (!fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.parameter, target: partEntity, type: pType.typeRef, name: nameId, other: fnTypeEntity)))
 		return false;
 
-	if (defEntity != ecrs.registry.invalidEntity && !describeParameterDefault(context, defEntity, partEntity)) return false;
-	return pushSpan(context, partEntity, ftStart, cast(uint) pNode.startByte, trimmedNodeEnd(context, pNode));
+	uint paramEnd = pType.endByte;
+	skipTriviaTokens(context, cursor, endTok);
+	if (isRawByte(context, cursor, endTok, '=')) {
+		advanceRaw(context, cursor, 1);
+		skipTriviaTokens(context, cursor, endTok);
+		if (!describeParameterDefaultAt(context, cursor, endTok, partEntity, paramEnd)) return false;
+	}
+	return pushSpan(context, partEntity, ftStart, paramStart, paramEnd);
 }
 
-private bool describeParameterDefault(ref Describer context, ecrs.registry.EntityId defEntity, ecrs.registry.EntityId partEntity) @trusted {
-	immutable dNode = parse.cst.syntaxNodeOf(*context.store, defEntity);
-	immutable endTok = dNode.firstToken + dNode.tokenCount;
-	foreach (i; dNode.firstToken .. endTok) {
-		const token = &context.tokens[i];
-		const slice = context.source[token.startByte .. token.startByte + token.byteLength];
-		if (token.ruleId == context.grammar.identifier) {
-			immutable refId = doir.core.syntax.parser.internSpelling(slice, *context.strings);
-			if (refId == doir.core.strings.refused) return false;
-			return fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.defaultName, target: partEntity, name: refId));
-		}
-		if (isConstantTokenRule(*context.grammar, token.ruleId)) {
-			immutable decoded = decodeConstantToken(context, token.ruleId, slice);
-			if (!decoded.ok) return false;
-			auto write = doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.defaultValue, target: partEntity);
-			write.value = decoded.value;
-			return fp.dynarray.pushBack(context.description.writes, write);
-		}
+private bool describeParameterDefaultAt(ref Describer context, ref TokenCursor cursor, uint endTok, ecrs.registry.EntityId partEntity, ref uint paramEnd) @trusted {
+	if (cursor.token >= endTok || cursor.subOffset != 0) return false;
+	const entry = &context.tokens[cursor.token++];
+	const slice = context.source[entry.startByte .. entry.startByte + entry.byteLength];
+	paramEnd = entry.startByte + entry.byteLength;
+	if (entry.ruleId == context.grammar.identifier) {
+		immutable refId = internIdentFast(slice, *context.strings);
+		if (refId == doir.core.strings.refused) return false;
+		return fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.defaultName, target: partEntity, name: refId));
+	}
+	if (isConstantTokenRule(*context.grammar, entry.ruleId)) {
+		immutable decoded = decodeConstantToken(context, entry.ruleId, slice);
+		if (!decoded.ok) return false;
+		auto write = doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.defaultValue, target: partEntity);
+		write.value = decoded.value;
+		return fp.dynarray.pushBack(context.description.writes, write);
 	}
 	return false;
 }
@@ -1677,44 +2282,64 @@ private bool isFloatSpelling(const(char)[] spelled) {
 	return false;
 }
 
-private DecodedConstant decodeConstantToken(ref Describer context, parse.grammar.RuleId ruleId, const(char)[] spelled) @trusted {
+private DecodedConstant decodeNumberToken(ref Describer context, const(char)[] spelled) @trusted {
 	DecodedConstant output;
-	if (ruleId == context.grammar.numberConstant) {
-		if (isFloatSpelling(spelled)) {
-			immutable parsed = fp.string.numbers.parseFloat(spelled);
-			if (parsed.isNull) return output;
-			immutable rawId = doir.core.strings.intern(*context.strings, spelled);
-			if (rawId == doir.core.strings.refused) return output;
-			output.value = doir.core.components.ast.floatConstant(parsed.get.value, rawId);
+	if (spelled.length >= 1 && spelled.length <= 18 && spelled[0] >= '0' && spelled[0] <= '9' && (spelled.length == 1 || spelled[0] != '0')) {
+		ulong fastVal = 0;
+		bool simpleDec = true;
+		foreach (character; spelled) {
+			if (character < '0' || character > '9') {
+				simpleDec = false;
+				break;
+			}
+			fastVal = fastVal * 10 + cast(ulong)(character - '0');
+		}
+		if (simpleDec) {
+			output.value = doir.core.components.ast.integerConstant(fastVal);
 			output.ok = true;
 			return output;
 		}
-		immutable neg = spelled.length > 0 && spelled[0] == '-';
-		immutable parsedInt = doir.core.syntax.literals.integerValue(spelled);
-		if (!parsedInt.overflow) {
-			immutable isNeg = neg && parsedInt.value != 0;
-			output.value = isNeg ? doir.core.components.ast.negativeIntegerConstant(parsedInt.value) : doir.core.components.ast.integerConstant(parsedInt.value);
-			output.ok = true;
-			return output;
-		}
-		doir.core.wide_numbers.U128 wideMag;
-		bool wideNeg;
-		bool wideOverflow;
-		wideNeg = false;
-		wideOverflow = false;
-		doir.core.wide_numbers.parseInteger128(spelled, wideMag, wideNeg, wideOverflow);
-		if (wideOverflow) {
-			output.value = doir.core.components.ast.integerConstant(0);
-			output.ok = true;
-			return output;
-		}
-		immutable encoded = doir.core.wide_numbers.u128ToBytes(wideNeg ? doir.core.wide_numbers.negU128(wideMag) : wideMag);
-		immutable wideId = doir.core.strings.intern(*context.strings, cast(const(char)[]) encoded[]);
-		if (wideId == doir.core.strings.refused) return output;
-		output.value = wideNeg ? doir.core.components.ast.wideNegativeIntegerConstant(wideId) : doir.core.components.ast.wideIntegerConstant(wideId);
+	}
+	if (isFloatSpelling(spelled)) {
+		immutable parsed = fp.string.numbers.parseFloat(spelled);
+		if (parsed.isNull) return output;
+		immutable rawId = doir.core.strings.intern(*context.strings, spelled);
+		if (rawId == doir.core.strings.refused) return output;
+		output.value = doir.core.components.ast.floatConstant(parsed.get.value, rawId);
 		output.ok = true;
 		return output;
 	}
+	immutable neg = spelled.length > 0 && spelled[0] == '-';
+	immutable parsedInt = doir.core.syntax.literals.integerValue(spelled);
+	if (!parsedInt.overflow) {
+		immutable isNeg = neg && parsedInt.value != 0;
+		output.value = isNeg ? doir.core.components.ast.negativeIntegerConstant(parsedInt.value) : doir.core.components.ast.integerConstant(parsedInt.value);
+		output.ok = true;
+		return output;
+	}
+	doir.core.wide_numbers.U128 wideMag;
+	bool wideNeg;
+	bool wideOverflow;
+	wideNeg = false;
+	wideOverflow = false;
+	doir.core.wide_numbers.parseInteger128(spelled, wideMag, wideNeg, wideOverflow);
+	if (wideOverflow) {
+		output.value = doir.core.components.ast.integerConstant(0);
+		output.ok = true;
+		return output;
+	}
+	immutable encoded = doir.core.wide_numbers.u128ToBytes(wideNeg ? doir.core.wide_numbers.negU128(wideMag) : wideMag);
+	immutable wideId = doir.core.strings.intern(*context.strings, cast(const(char)[]) encoded[]);
+	if (wideId == doir.core.strings.refused) return output;
+	output.value = wideNeg ? doir.core.components.ast.wideNegativeIntegerConstant(wideId) : doir.core.components.ast.wideIntegerConstant(wideId);
+	output.ok = true;
+	return output;
+}
+
+private DecodedConstant decodeConstantToken(ref Describer context, parse.grammar.RuleId ruleId, const(char)[] spelled) @trusted {
+	DecodedConstant output;
+	if (ruleId == context.grammar.numberConstant)
+		return decodeNumberToken(context, spelled);
 	if (ruleId == context.grammar.rawString) {
 		immutable id = doir.core.strings.intern(*context.strings, doir.core.syntax.literals.rawContent(spelled));
 		if (id == doir.core.strings.refused) return output;
@@ -1723,9 +2348,17 @@ private DecodedConstant decodeConstantToken(ref Describer context, parse.grammar
 		return output;
 	}
 	if (ruleId == context.grammar.stringLiteral && spelled.length >= 2) {
+		const inner = spelled[1 .. $ - 1];
+		if (fp.string.find(inner, "\\") == fp.pointer.notFound) {
+			immutable id = doir.core.strings.intern(*context.strings, inner);
+			if (id == doir.core.strings.refused) return output;
+			output.value = doir.core.components.ast.bytesConstant(id);
+			output.ok = true;
+			return output;
+		}
 		fp.string.String decoded;
 		scope(exit) fp.string.free(decoded);
-		if (doir.core.syntax.literals.decodeString(spelled[1 .. $ - 1], &decoded).refused) return output;
+		if (doir.core.syntax.literals.decodeString(inner, &decoded).refused) return output;
 		immutable id = doir.core.strings.intern(*context.strings, fp.string.slice(decoded));
 		if (id == doir.core.strings.refused) return output;
 		output.value = doir.core.components.ast.bytesConstant(id);
@@ -1733,6 +2366,11 @@ private DecodedConstant decodeConstantToken(ref Describer context, parse.grammar
 		return output;
 	}
 	if (ruleId == context.grammar.charLiteral && spelled.length >= 2) {
+		if (spelled.length == 3 && spelled[1] != '\\') {
+			output.value = doir.core.components.ast.integerConstant(cast(ubyte) spelled[1]);
+			output.ok = true;
+			return output;
+		}
 		size_t pos = 1;
 		immutable decoded = doir.core.syntax.literals.stringChar(spelled, pos);
 		output.value = doir.core.components.ast.integerConstant(decoded.value);
@@ -1742,70 +2380,120 @@ private DecodedConstant decodeConstantToken(ref Describer context, parse.grammar
 	return output;
 }
 
-private bool describeAssignmentValueRange(ref Describer context, ecrs.registry.EntityId declEntity, uint firstTok, uint endTok, ecrs.registry.EntityId entity, uint declStart, doir.core.syntax.parser.TypeRef declaredType, const(char)[] declaredTypeText) @trusted {
-	foreach (child; parse.cst.childrenOf(*context.store, declEntity)) {
-		immutable cNode = parse.cst.syntaxNodeOf(*context.store, child);
-		if (cNode.firstToken < firstTok || cNode.firstToken >= endTok) continue;
-		if (cNode.ruleId == context.grammar.blockRule) {
-			if (declaredType.part == ecrs.registry.invalidEntity && declaredTypeText == "namespace")
-				return fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.namespace, target: entity));
-			if (declaredType.part == ecrs.registry.invalidEntity && declaredTypeText == "type")
-				return fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.aggregate, target: entity, type: declaredType));
-			return fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.block, target: entity, type: declaredType));
-		}
-		if (cNode.ruleId == context.grammar.functionType) {
-			if (!fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.functionType, target: entity, type: declaredType)))
-				return false;
-			return describeFunctionTypeBody(context, child, entity, declStart, 1);
-		}
-		if (cNode.ruleId == context.grammar.callArgs)
-			return describeCallRange(context, firstTok, cNode.firstToken, child, entity, declaredType);
+private bool describeAssignmentValueAt(ref Describer context, ref const ParsedRecord rec, ref TokenCursor cursor, uint endTok, ecrs.registry.EntityId entity, doir.core.syntax.parser.TypeRef declaredType, const(char)[] declaredTypeText) @trusted {
+	if (cursor.token >= endTok) return false;
+	const entry = &context.tokens[cursor.token];
+	if (rec.blockOpenToken != noBlock && cursor.subOffset == 0 && cursor.token == rec.blockOpenToken) {
+		cursor = TokenCursor(rec.blockCloseToken + 1, 0);
+		if (declaredType.part == ecrs.registry.invalidEntity && declaredTypeText == "namespace")
+			return fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.namespace, target: entity));
+		if (declaredType.part == ecrs.registry.invalidEntity && declaredTypeText == "type")
+			return fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.aggregate, target: entity, type: declaredType));
+		return fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.block, target: entity, type: declaredType));
 	}
-	foreach (i; firstTok .. endTok) {
-		const token = &context.tokens[i];
-		if (token.ruleId == context.grammar.identifier) {
-			const targetText = context.source[token.startByte .. token.startByte + token.byteLength];
-			immutable targetId = doir.core.syntax.parser.internSpelling(targetText, *context.strings);
-			if (targetId == doir.core.strings.refused) return false;
-			if (declaredType.part == ecrs.registry.invalidEntity && declaredTypeText == "alias")
-				return fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.alias_, target: entity, name: targetId));
-			return fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.reference, target: entity, type: declaredType, name: targetId));
-		}
-		if (isConstantTokenRule(*context.grammar, token.ruleId)) {
-			immutable decoded = decodeConstantToken(context, token.ruleId, context.source[token.startByte .. token.startByte + token.byteLength]);
-			if (!decoded.ok) return false;
-			auto write = doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.constant, target: entity, type: declaredType);
-			write.value = decoded.value;
-			return fp.dynarray.pushBack(context.description.writes, write);
-		}
+	if (isRawByte(context, cursor, endTok, '(')) {
+		if (!fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.functionType, target: entity, type: declaredType)))
+			return false;
+		return describeFunctionTypeBody(context, cursor, endTok, entity, rec.spanStart, 1).ok;
+	}
+	if (cursor.subOffset != 0) return false;
+	if (isConstantTokenRule(*context.grammar, entry.ruleId)) {
+		immutable decoded = decodeConstantToken(context, entry.ruleId, context.source[entry.startByte .. entry.startByte + entry.byteLength]);
+		if (!decoded.ok) return false;
+		auto write = doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.constant, target: entity, type: declaredType);
+		write.value = decoded.value;
+		++cursor.token;
+		return fp.dynarray.pushBack(context.description.writes, write);
+	}
+	uint callFlags = 0;
+	if (entry.ruleId == context.grammar.callModifier) {
+		const modSlice = context.source[entry.startByte .. entry.startByte + entry.byteLength];
+		if (modSlice == "flatten") callFlags = doir.core.components.ast.Flags.Flatten;
+		else if (modSlice == "inline") callFlags = doir.core.components.ast.Flags.Inline;
+		else if (modSlice == "tail") callFlags = doir.core.components.ast.Flags.Tail;
+		++cursor.token;
+		skipTriviaTokens(context, cursor, endTok);
+		if (cursor.token >= endTok || cursor.subOffset != 0 || context.tokens[cursor.token].ruleId != context.grammar.identifier) return false;
+		const calleeText = context.source[context.tokens[cursor.token].startByte .. context.tokens[cursor.token].startByte + context.tokens[cursor.token].byteLength];
+		++cursor.token;
+		skipTriviaTokens(context, cursor, endTok);
+		return describeCallArgsAt(context, cursor, endTok, calleeText, callFlags, entity, declaredType);
+	}
+	if (entry.ruleId == context.grammar.identifier) {
+		const identText = context.source[entry.startByte .. entry.startByte + entry.byteLength];
+		++cursor.token;
+		skipTriviaTokens(context, cursor, endTok);
+		if (isRawByte(context, cursor, endTok, '('))
+			return describeCallArgsAt(context, cursor, endTok, identText, 0, entity, declaredType);
+		immutable targetId = internIdentFast(identText, *context.strings);
+		if (targetId == doir.core.strings.refused) return false;
+		if (declaredType.part == ecrs.registry.invalidEntity && declaredTypeText == "alias")
+			return fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.alias_, target: entity, name: targetId));
+		return fp.dynarray.pushBack(context.description.writes, doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.reference, target: entity, type: declaredType, name: targetId));
 	}
 	return false;
 }
 
-private bool describeCallRange(ref Describer context, uint firstTok, uint argsFirstTok, ecrs.registry.EntityId argsEntity, ecrs.registry.EntityId entity, doir.core.syntax.parser.TypeRef declaredType) @trusted {
-	uint callFlags = 0;
-	const(char)[] calleeText = null;
-	foreach (i; firstTok .. argsFirstTok) {
-		const token = &context.tokens[i];
-		const slice = context.source[token.startByte .. token.startByte + token.byteLength];
-		if (token.ruleId == context.grammar.callModifier) {
-			if (slice == "flatten") callFlags = doir.core.components.ast.Flags.Flatten;
-			else if (slice == "inline") callFlags = doir.core.components.ast.Flags.Inline;
-			else if (slice == "tail") callFlags = doir.core.components.ast.Flags.Tail;
-		} else if (token.ruleId == context.grammar.identifier && calleeText.length == 0) {
-			calleeText = slice;
-		}
-	}
-	immutable calleeId = doir.core.syntax.parser.internSpelling(calleeText, *context.strings);
+private bool describeCallArgsAt(ref Describer context, ref TokenCursor cursor, uint endTok, const(char)[] calleeText, uint callFlags, ecrs.registry.EntityId entity, doir.core.syntax.parser.TypeRef declaredType) @trusted {
+	if (!isRawByte(context, cursor, endTok, '(')) return false;
+	immutable calleeId = internIdentFast(calleeText, *context.strings);
 	if (calleeId == doir.core.strings.refused) return false;
 
 	immutable fromArg = cast(uint) fp.dynarray.size(context.description.arguments);
-	immutable aNode = parse.cst.syntaxNodeOf(*context.store, argsEntity);
-	immutable endTok = aNode.firstToken + aNode.tokenCount;
-	foreach (i; aNode.firstToken .. endTok) {
-		if (context.tokens[i].ruleId != context.grammar.identifier) continue;
-		immutable argId = doir.core.syntax.parser.internSpelling(context.source[context.tokens[i].startByte .. context.tokens[i].startByte + context.tokens[i].byteLength], *context.strings);
-		if (argId == doir.core.strings.refused || !fp.dynarray.pushBack(context.description.arguments, argId)) return false;
+	advanceRaw(context, cursor, 1);
+	skipTriviaTokens(context, cursor, endTok);
+	if (!isRawByte(context, cursor, endTok, ')')) {
+		const tokensPtr = context.tokens.ptr;
+		const sourcePtr = context.source.ptr;
+		immutable identRule = context.grammar.identifier;
+		doir.core.strings.StringId[8] argBuf = void;
+		size_t buffered = 0;
+		while (cursor.token < endTok) {
+			const entry = &tokensPtr[cursor.token];
+			if (cursor.subOffset == 0 && entry.ruleId == identRule) {
+				immutable argId = internIdentFast(sourcePtr[entry.startByte .. entry.startByte + entry.byteLength], *context.strings);
+				if (argId == doir.core.strings.refused) return false;
+				if (buffered < argBuf.length) {
+					argBuf[buffered++] = argId;
+				} else {
+					if (buffered == argBuf.length) {
+						if (fp.dynarray.grow(context.description.arguments, buffered) is null) return false;
+						foreach (copyIndex; 0 .. buffered)
+							context.description.arguments.ptr[fromArg + copyIndex] = argBuf[copyIndex];
+						buffered = argBuf.length + 1;
+					}
+					if (!fp.dynarray.pushBack(context.description.arguments, argId)) return false;
+				}
+				++cursor.token;
+				skipTriviaTokens(context, cursor, endTok);
+				if (isRawByte(context, cursor, endTok, ',')) {
+					advanceRaw(context, cursor, 1);
+					skipTriviaTokens(context, cursor, endTok);
+				} else if (isRawByte(context, cursor, endTok, ')')) {
+					advanceRaw(context, cursor, 1);
+					break;
+				}
+				continue;
+			}
+			if (isRawByte(context, cursor, endTok, ')')) {
+				advanceRaw(context, cursor, 1);
+				break;
+			}
+			if (isRawByte(context, cursor, endTok, ',')) {
+				advanceRaw(context, cursor, 1);
+				skipTriviaTokens(context, cursor, endTok);
+				continue;
+			}
+			++cursor.token;
+			skipTriviaTokens(context, cursor, endTok);
+		}
+		if (buffered > 0 && buffered <= argBuf.length) {
+			if (fp.dynarray.grow(context.description.arguments, buffered) is null) return false;
+			foreach (copyIndex; 0 .. buffered)
+				context.description.arguments.ptr[fromArg + copyIndex] = argBuf[copyIndex];
+		}
+	} else {
+		advanceRaw(context, cursor, 1);
 	}
 	auto write = doir.core.syntax.parser.Write(kind: doir.core.syntax.parser.Write.Kind.call, target: entity, type: declaredType, name: calleeId);
 	write.from = fromArg;
