@@ -864,6 +864,62 @@ private doir.core.strings.StringId nameOf(ref Scan scan, ecrs.registry.EntityId 
 	return name is null ? doir.core.strings.unnamed : name.value;
 }
 
+private bool isGeneratedPegBindFrontendBody(ref Scan scan, ecrs.registry.EntityId block) {
+	immutable blockName = scan.nameOf(block);
+	if (blockName == doir.core.strings.unnamed || doir.core.strings.text(*scan.strings, blockName) != "bind_frontend") return false;
+	const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*scan.store, block);
+	if (parent is null) return false;
+	bool hasSource = false;
+	bool hasMetaAttr = false;
+	foreach (sibling; scan.childrenOf(parent.parent)) {
+		immutable sId = scan.nameOf(sibling);
+		if (sId == doir.core.strings.unnamed) continue;
+		const sname = doir.core.strings.text(*scan.strings, sId);
+		if (sname == "source") hasSource = true;
+		else if (sname == "grammar_metadata_attr") hasMetaAttr = true;
+	}
+	return hasSource && hasMetaAttr;
+}
+
+private bool readPegHelperBindFrontend(ref Scan scan, ecrs.registry.EntityId entity) {
+	const call = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(*scan.store, entity);
+	if (call is null || call.name == doir.core.strings.unnamed) return true;
+	const calleeName = doir.core.strings.text(*scan.strings, call.name);
+	if (calleeName != "bind_frontend" && (calleeName.length <= 14 || calleeName[$ - 14 .. $] != ".bind_frontend"))
+		return true;
+	immutable callee = scan.resolve(entity, call.name);
+	if (callee.declaration == ecrs.registry.invalidEntity || !scan.isGeneratedPegBindFrontendBody(callee.declaration))
+		return true;
+	const arguments = scan.argumentsOf(entity);
+	if (arguments.length != 2) return true;
+	const parent = ecrs.context.findComponent!(doir.core.components.ast.Parent)(*scan.store, callee.declaration);
+	if (parent is null) return true;
+	ecrs.registry.EntityId sourceDecl = ecrs.registry.invalidEntity;
+	foreach (sibling; scan.childrenOf(parent.parent)) {
+		immutable sId = scan.nameOf(sibling);
+		if (sId != doir.core.strings.unnamed && doir.core.strings.text(*scan.strings, sId) == "source") {
+			sourceDecl = sibling;
+			break;
+		}
+	}
+	if (sourceDecl == ecrs.registry.invalidEntity) return true;
+	const sourceConst = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(*scan.store, sourceDecl);
+	if (sourceConst is null || sourceConst.kind != doir.core.components.ast.ConstantVal.Kind.bytes) return true;
+	immutable pegText = sourceConst.bytesValue;
+	immutable name = scan.stringNamed(entity, arguments[0]);
+	if (name == doir.core.strings.unnamed || doir.core.strings.text(*scan.strings, name).length == 0)
+		return scan.fail(entity, "I-Language: frontend name must fold to a non-empty string literal", "pass a string-literal declaration for the language name");
+	immutable lowerFn = scan.resolve(entity, arguments[1]);
+	if (lowerFn.declaration == ecrs.registry.invalidEntity || !doir.core.evaluation.hasBody(*scan.store, lowerFn.declaration) || scan.isNamespace(lowerFn.declaration))
+		return scan.fail(entity, "I-Language: bind_frontend requires a CST lowering function with a body", "pass a function taking `(cst_root, target_block, insert_before)`");
+	foreach (ref other; fp.dynarray.slice(scan.tower.frontends))
+		if (other.name == name) {
+			immutable doir.core.diagnostics.Related[1] related = [doir.core.diagnostics.Related([other.site], "the frontend is first registered here")];
+			return scan.fail(entity, "I-Language: this language name is already bound to another frontend", "choose a unique language name for each frontend", related[]);
+		}
+	return fp.dynarray.pushBack(scan.tower.frontends, FrontendBinding([entity, lowerFn.declaration, sourceDecl], name, pegText, scan.levelContaining(lowerFn.declaration), true, false));
+}
+
 // Walks `block`'s declarations, reading the tower calls at level scope and reporting those below it.
 // bounded: the nesting of the files' blocks
 private bool walk(ref Scan scan, ecrs.registry.EntityId block, bool levelScope, Pass pass) {
@@ -873,10 +929,13 @@ private bool walk(ref Scan scan, ecrs.registry.EntityId block, bool levelScope, 
 			// Makes first, at level scope only; the other pass reports one below it.
 			if (call == Call.make && levelScope && !scan.read(entity, call)) return false;
 		} else if (call != Call.none && !levelScope) {
-			if (!scan.fail(entity, scan.belowScopeMessage(call), levelScopeHint)) return false;
+			if (!(call == Call.bindPegFrontend && scan.isGeneratedPegBindFrontendBody(block)))
+				if (!scan.fail(entity, scan.belowScopeMessage(call), levelScopeHint)) return false;
 		} else if (call != Call.none && call != Call.make) {
 			if (!scan.read(entity, call)) return false;
-		} else if (call == Call.none && levelScope && !scan.readImport(entity)) return false;
+		} else if (call == Call.none && levelScope) {
+			if (!scan.readImport(entity) || !scan.readPegHelperBindFrontend(entity)) return false;
+		}
 		const children = ecrs.context.findComponent!(doir.core.components.ast.Block)(*scan.store, entity);
 		if (children !is null && !scan.walk(entity, levelScope && scan.isNamespace(entity), pass)) return false;
 	}

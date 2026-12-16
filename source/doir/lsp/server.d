@@ -318,7 +318,7 @@ private bool commitForeignWhole(ref doir.lsp.session.Session session, ref doir.l
 	}
 	opened.foreignLowered = false;
 	auto entry = doir.lsp.session.frontendEntryOf(session, opened);
-	if (entry is null || entry.kind != doir.frontend.FrontendKind.peg || !doir.frontend.ensureCompiled(*entry)) return true;
+	if (entry is null || (entry.kind != doir.frontend.FrontendKind.peg && entry.kind != doir.frontend.FrontendKind.builtinPeg) || !doir.frontend.ensureCompiled(*entry)) return true;
 	if (opened.hasCst) {
 		ecrs.context.free(opened.cstStore);
 		opened.cstRoot = ecrs.registry.invalidEntity;
@@ -351,7 +351,7 @@ private bool commitForeignEdit(ref doir.lsp.session.Session session, ref doir.ls
 	}
 	opened.foreignLowered = false;
 	auto entry = doir.lsp.session.frontendEntryOf(session, opened);
-	if (entry is null || entry.kind != doir.frontend.FrontendKind.peg || !doir.frontend.ensureCompiled(*entry)) return true;
+	if (entry is null || (entry.kind != doir.frontend.FrontendKind.peg && entry.kind != doir.frontend.FrontendKind.builtinPeg) || !doir.frontend.ensureCompiled(*entry)) return true;
 	const newRope = doir.source.textOf(*session.engine, opened.file);
 	if (opened.hasCst && opened.cstRoot != ecrs.registry.invalidEntity) {
 		auto options = doir.frontend.scaledParseOptions(fp.rope.size(newRope), doir.frontend.advisorOf(*entry));

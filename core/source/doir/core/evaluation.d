@@ -192,6 +192,9 @@ alias ReadFileHook = std.typecons.Nullable!(fp.string.String) function(void* con
 /// Predicate reporting whether a bodyless function prototype is bound to an embedder-supplied external C callback (`I-Extern`, `L-Embed`).
 alias ExternalSymbolHook = bool function(void* context, ecrs.registry.EntityId callee) @nogc nothrow;
 
+/// Optional `P-Full` hook parsing `input` with PEG grammar `pegSource` into DOIR's ECRS CST (`AT-Core` IDs 24..28, `I-Language`).
+alias ParsePegCstHook = ecrs.registry.EntityId function(void* context, ref Evaluation evaluation, ecrs.registry.EntityId site, const(char)[] pegSource, const(char)[] input) @nogc nothrow;
+
 /// Callback collecting overload set members visible at `at` in position order, deduplicated (`TF-Overload`, `C-Order`).
 alias OverloadsHook = bool function(void* context, ecrs.registry.EntityId setEntity, doir.core.positions.Position at, ref fp.dynarray.DynamicArray!(ecrs.registry.EntityId) members) @nogc nothrow;
 
@@ -338,6 +341,8 @@ struct Evaluation {
 	void* readFileContext = null; /// Borrowed context passed to `readFileHook`, or null.
 	ExternalSymbolHook externalHook = null; /// Optional predicate recognizing embedder-supplied external host functions (`I-Extern`, `L-Embed`).
 	void* externalContext = null; /// Borrowed context passed to `externalHook`, or null.
+	ParsePegCstHook parsePegCstHook = null; /// Optional `P-Full` callback powering `compiler.builder.parse_peg_cst` (`I-Language`).
+	void* parsePegCstContext = null; /// Borrowed context passed to `parsePegCstHook`, or null.
 	bool checkTerminators = false; /// When true, executable blocks must end with a `Flags.Terminator` or `Flags.Tail` call (`WF-Term`).
 	bool requireEntryTerminator = false; /// When true alongside `checkTerminators`, `program`'s root block must also end with a terminator (`L-Entry`).
 	bool poisoned = false; /// Set whenever any binding carries `compiler.error_type`, refusing final codegen (`S-Error`).

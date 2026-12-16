@@ -51,6 +51,7 @@ static import doir.module_cache;
 static import doir.multitarget;
 static import doir.parser;
 static import doir.passes;
+static import doir.peg_frontend;
 static import doir.query;
 static import doir.semantics;
 static import doir.source;
@@ -1231,6 +1232,7 @@ private bool configureBuildHooks(ref Build build, const Prelude prelude, size_t 
 	build.semantics.evaluation.builtinHook = &foldBuiltin;
 	build.semantics.evaluation.builtinContext = &build;
 	build.semantics.evaluation.comptimeHook = &runComptime;
+	build.semantics.evaluation.parsePegCstHook = &doir.peg_frontend.parsePegCstHook;
 	build.semantics.evaluation.demand.evalBoundQuery = &evalBoundQueryCallback;
 	build.semantics.evaluation.demand.boundQueryContext = &build;
 	build.comptime.programBytes = programBytes;
@@ -1249,11 +1251,30 @@ private bool configureBuildHooks(ref Build build, const Prelude prelude, size_t 
 	}
 	if (prelude.moduleRoot.length > 0) {
 		if (!doir.module_cache.configure(build.moduleCache, prelude.moduleRoot, prelude.projectRoot)) return false;
-		build.cacheBridge = doir.module_cache.CacheBridge(&build.moduleCache, &build.semantics.evaluation);
-		doir.module_cache.attachBridge(build.cacheBridge);
 		build.comptime.moduleCache = &build.moduleCache;
 	}
+	build.cacheBridge = doir.module_cache.CacheBridge(&build.moduleCache, &build.semantics.evaluation, &parseForeignImportedFile, &expandImportedLanguageBlocks, &build);
+	doir.module_cache.attachBridge(build.cacheBridge);
 	return true;
+}
+
+private ecrs.registry.EntityId parseForeignImportedFile(void* rawBuild, ref doir.core.evaluation.Evaluation evaluation, const(char)[] canonical, ref fp.string.String sourceText) @trusted {
+	auto build = cast(Build*) rawBuild;
+	if (build is null || !isForeignSourcePath(canonical)) return ecrs.registry.invalidEntity;
+	immutable root = createForeignDocumentRoot(*build.activeEngine, *build.activeStrings, canonical, fp.string.slice(sourceText));
+	if (root == ecrs.registry.invalidEntity || !doir.core.evaluation.addFile(evaluation, root, canonical, sourceText)) {
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	sourceText = fp.string.String.init;
+	return root;
+}
+
+private bool expandImportedLanguageBlocks(void* rawBuild, ecrs.registry.EntityId root) @trusted {
+	auto build = cast(Build*) rawBuild;
+	if (build is null) return true;
+	if (!expandBuiltinPegBlocks(*build, root)) return false;
+	return expandLanguageBlocks(*build, root);
 }
 
 private enum standardStubText = "std : namespace = {\n\texport level : compiler.level = compiler.levels.this_file()\n}\n";
@@ -1605,6 +1626,8 @@ private void selectExplicitTarget(ref Build build) {
 
 // Scans and finishes the tower, adding the default backend if needed, binds its sites, and adds evaluation levels; false on refusal.
 private bool finishSetupTower(ref Build build, const Prelude prelude, ecrs.registry.EntityId builtin, const(ecrs.registry.EntityId)[] files, ecrs.registry.EntityId standardRoot, bool sharedBase) {
+	foreach (fileRoot; files)
+		if (!expandBuiltinPegBlocks(build, fileRoot)) return false;
 	if (!doir.tower.readTower(build.tower, build.semantics.evaluation, builtin, files)) return false;
 	selectExplicitTarget(build);
 	if (!build.tower.failed && fp.dynarray.size(build.tower.targets) == 0) {
@@ -2153,8 +2176,10 @@ private bool pruneUnusedBuiltinTargets(ref Build build, ecrs.registry.EntityId b
 	}
 	if (!collectBuiltinTargetsInBlock(*store, *strings, backendsRoot, backendsRoot, overlayRoot, scan)) return false;
 	if (fp.dynarray.size(scan.targets) == 0 && fp.dynarray.size(scan.frontends) == 0) return true;
-	if (!sharedBase && build.subject != ecrs.registry.invalidEntity)
+	if (!sharedBase && build.subject != ecrs.registry.invalidEntity) {
+		if (!expandBuiltinPegBlocks(build, build.subject)) return false;
 		scanSubjectTargetUsage(*store, *strings, build.subject, true, scan);
+	}
 	decideActiveBuiltinTargets(build, sharedBase, scan);
 	return pruneBuiltinBlock(*store, *strings, backendsRoot, backendsRoot, overlayRoot, scan);
 }
@@ -2566,6 +2591,7 @@ private bool scanImportedModuleBindings(ref Build build) {
 // Populates `build.frontends` from `build.tower` declarations without disturbing pre-registered C-API native host frontends.
 package(doir) bool syncFrontendsFromTower(ref Build build) {
 	if (build.frontendsReady) return true;
+	if (!doir.frontend.registerBuiltinPegFrontend(build.frontends)) return false;
 	auto strings = build.activeStrings;
 	foreach (ref fe; fp.dynarray.slice(build.tower.frontends)) {
 		const lang = doir.core.strings.text(*strings, fe.name);
@@ -2668,6 +2694,51 @@ private bool runPegFrontendBlock(ref Build build, ref doir.frontend.FrontendEntr
 	return !evaluation.refused;
 }
 
+// bounded: `doir.core.limits.maxNesting`, AST block nesting depth
+private ecrs.registry.EntityId findNextBuiltinPegBlock(ref const ecrs.context.Context store, ref const doir.core.strings.Strings strings, ecrs.registry.EntityId block, ref ecrs.registry.EntityId enclosingOut, size_t depth = 0) {
+	if (depth >= doir.core.limits.maxNesting) return ecrs.registry.invalidEntity;
+	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(store, block);
+	if (entries is null) return ecrs.registry.invalidEntity;
+	foreach (entity; fp.dynarray.slice(entries.related)) {
+		if (const lb = ecrs.context.findComponent!(doir.core.components.ast.LanguageBlock)(store, entity)) {
+			const lang = doir.core.strings.text(strings, lb.languageName);
+			if (lang == "peg" || lang == ".peg") {
+				enclosingOut = block;
+				return entity;
+			}
+		}
+		if (ecrs.context.hasComponent!(doir.core.components.ast.Block)(store, entity)) {
+			immutable nested = findNextBuiltinPegBlock(store, strings, entity, enclosingOut, depth + 1);
+			if (nested != ecrs.registry.invalidEntity) return nested;
+		}
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+// Expands built-in `language "peg"` / `.peg` blocks inside `root` ahead of tower scanning so `source` and `bind_frontend` are immediately visible to `doir.tower` (`I-Language`, Wave D).
+package(doir) bool expandBuiltinPegBlocks(ref Build build, ecrs.registry.EntityId root) {
+	auto store = build.activeEngine.store;
+	auto engine = build.activeEngine;
+	enum size_t maxPegRounds = 64;
+	foreach (round; 0 .. maxPegRounds) {
+		ecrs.registry.EntityId enclosingBlock = ecrs.registry.invalidEntity;
+		immutable langEntity = findNextBuiltinPegBlock(*store, *build.activeStrings, root, enclosingBlock);
+		if (langEntity == ecrs.registry.invalidEntity) return true;
+		immutable langBlock = ecrs.context.getComponent!(doir.core.components.ast.LanguageBlock)(*store, langEntity);
+		const bodyText = doir.core.strings.text(*build.activeStrings, langBlock.bodyText);
+		const origin = originOfLanguageBlock(build, langEntity, langBlock.bodyStartByte);
+		if (!doir.peg_frontend.expandPegBlock(build.semantics.evaluation, enclosingBlock, langEntity, bodyText, origin))
+			return false;
+		detachLanguageBlock(*store, enclosingBlock, langEntity);
+		if (doir.query.runsNoQuery(*engine)) {
+			doir.query.beginRevision(*engine);
+			if (!doir.query.markChanged(*engine, enclosingBlock)) return false;
+			build.comptime.cachedRevision = engine.revision;
+		}
+	}
+	return true;
+}
+
 private bool runFrontendOnBlock(ref Build build, ref doir.frontend.FrontendEntry entry, ecrs.registry.EntityId enclosingBlock, ecrs.registry.EntityId langEntity, ref const doir.core.components.ast.LanguageBlock langBlock) @trusted {
 	auto evaluation = &build.semantics.evaluation;
 	const bodyText = doir.core.strings.text(*build.activeStrings, langBlock.bodyText);
@@ -2676,6 +2747,8 @@ private bool runFrontendOnBlock(ref Build build, ref doir.frontend.FrontendEntry
 	evaluation.rewriteRoot = enclosingBlock;
 	scope(exit) evaluation.rewriteRoot = savedRewrite;
 
+	if (entry.kind == doir.frontend.FrontendKind.builtinPeg)
+		return doir.peg_frontend.expandPegBlock(*evaluation, enclosingBlock, langEntity, bodyText, origin);
 	if (entry.kind == doir.frontend.FrontendKind.peg)
 		return runPegFrontendBlock(build, entry, enclosingBlock, langEntity, bodyText, origin);
 	if (entry.kind == doir.frontend.FrontendKind.rawBytes) {
@@ -2739,9 +2812,11 @@ package(doir) bool expandLanguageBlocks(ref Build build, ecrs.registry.EntityId 
 		}
 		if (!runFrontendOnBlock(build, *entry, enclosingBlock, langEntity, langBlock)) return false;
 		detachLanguageBlock(*store, enclosingBlock, langEntity);
-		doir.query.beginRevision(*engine);
-		if (!doir.query.markChanged(*engine, enclosingBlock)) return false;
-		build.comptime.cachedRevision = engine.revision;
+		if (doir.query.runsNoQuery(*engine)) {
+			doir.query.beginRevision(*engine);
+			if (!doir.query.markChanged(*engine, enclosingBlock)) return false;
+			build.comptime.cachedRevision = engine.revision;
+		}
 	}
 	return doir.core.evaluation.report(build.semantics.evaluation, root, diagnose.Kind.error, "I-Language: language block expansion exceeded the maximum nesting limit", "avoid frontends that emit unbounded nested language blocks");
 }

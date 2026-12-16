@@ -19,6 +19,7 @@ module doir.core.folding;
 
 static import diagnose;
 static import doir.core.components.ast;
+static import doir.core.components.effects;
 static import doir.core.components.semantics;
 static import doir.core.components.types;
 static import doir.core.evaluation;
@@ -820,6 +821,10 @@ private bool isTargetAvailabilityCall(ref doir.core.evaluation.Evaluation evalua
 Folding fold(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId declaration) {
 	auto store = evaluation.store;
 	if (!ecrs.context.hasComponent!(doir.core.components.ast.Call)(*store, declaration)) return Folding.notACall;
+	// A pre-evaluated `.bin.doir` module (`FrozenRoot`) already carries its folded `Comptime` values; never re-run side-effecting builtins like `compiler.sections.make` on it.
+	if (ecrs.context.hasComponent!(doir.core.components.semantics.Comptime)(*store, declaration)
+		&& ecrs.context.hasComponent!(doir.core.components.effects.FrozenRoot)(*store, doir.core.modifiers.rootOf(*store, declaration)))
+		return Folding.folded;
 	if (evaluation.strings is null) return Folding.pending;
 	if (insideBody(evaluation, declaration) && !isTargetAvailabilityCall(evaluation, declaration)) return Folding.pending;
 	// A never-comptime callee is never folded where the compiler would emit the call (C-Call, C-Interpret).

@@ -511,6 +511,49 @@ def test_foreign_doirp_lsp(server):
 	check(client.close() == 0, "the server did not exit cleanly", "exit after shutdown should return 0")
 
 
+def test_foreign_peg_lsp(server):
+	"""Built-in `.peg` frontend serves semantic tokens, folding, rule symbols, selection ranges, and `PEG001` quick-fixes via `libparse` (roadmap.md Phase 15.6 Wave D)."""
+	client = Client(server, ["utf-8"])
+	uri = "file:///tmp/demo_grammar.peg"
+	text = (
+		"# demo grammar\n"
+		"prog <- ws item ws !.\n"
+		"item <- (\n"
+		"  'a'\n"
+		"  / 'b'\n"
+		")\n"
+		"@trivia\n"
+		"ws <- [ \\t\\n]*\n"
+	)
+	check(open_document(client, uri, text) == [], "valid .peg document produced diagnostics", "built-in peg frontend should parse cleanly in LSP")
+	legend = client.capabilities["semanticTokensProvider"]["legend"]["tokenTypes"]
+	full = decode(client.request("textDocument/semanticTokens/full", {"textDocument": {"uri": uri}})["data"])
+	kinds = {legend[t[3]] for t in full}
+	check({"variable", "string", "keyword"}.issubset(kinds), f".peg semantic tokens missing expected kinds: {kinds}", "peg.peg semantic tokens should classify identifiers, strings, and @trivia keywords")
+	folds = client.request("textDocument/foldingRange", {"textDocument": {"uri": uri}})
+	check(any(f["startLine"] == 2 and f["endLine"] >= 5 for f in folds), f".peg parenthesized group fold missing: {folds}", "multi-line @parens group should fold via libparse")
+	symbols = client.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
+	sym_names = [s["name"] for s in symbols]
+	check(sym_names == ["prog", "item", "ws"], f".peg rule outline gave {sym_names}", "@symbol RuleDef nodes should appear in documentSymbol")
+	sel = client.request("textDocument/selectionRange", {"textDocument": {"uri": uri}, "positions": [{"line": 3, "character": 3}]})
+	depth = 0
+	cur = sel[0] if sel else None
+	while cur:
+		depth += 1
+		cur = cur.get("parent")
+	check(depth >= 3, f".peg selectionRange chain too shallow ({depth}): {sel}", "collectAncestorsAtOffset should return nested CST spans")
+
+	# Incremental edit changes `prog <-` to `prog =` triggering @fixit(PEG001) replacing `=` with `<-`.
+	change(client, uri, 2, (1, 5), (1, 7), "=")
+	diags = client.diagnostics(uri, 2)
+	check(len(diags) >= 1, f"expected PEG syntax diagnostic for `prog = ...`, got {diags}", "incremental libparse reparse must report PEG syntax errors")
+	actions = client.request("textDocument/codeAction", {"textDocument": {"uri": uri}, "range": diags[0]["range"], "context": {"diagnostics": diags[:1]}})
+	check(actions and any("<-" in e["newText"] for a in actions for e in a["edit"]["changes"][uri]), f"expected PEG001 quickfix for `prog = ...`, got {actions}", "peg.peg @fixit(PEG001) should produce LSP codeAction quick-fix replacing `=` with `<-`")
+	change(client, uri, 3, (1, 5), (1, 6), "<-")
+	check(client.diagnostics(uri, 3) == [], "removing syntax error left .peg diagnostics", "incremental reparse should clear .peg diagnostics cleanly")
+	check(client.close() == 0, "the server did not exit cleanly", "exit after shutdown should return 0")
+
+
 def test_errors(server):
 	"""Unknown requests and malformed messages get JSON-RPC errors; exiting without shutdown exits 1."""
 	client = Client(server, [])
@@ -527,7 +570,7 @@ def test_errors(server):
 def main():
 	"""Runs every check; returns 0 if all pass."""
 	server = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "bin" / ("doir.exe" if sys.platform == "win32" else "doir")
-	tests = [test_encodings_and_diagnostics, test_incremental_edits, test_features, test_comptime, test_cross_file_modules, test_foreign_doirp_lsp, test_errors]
+	tests = [test_encodings_and_diagnostics, test_incremental_edits, test_features, test_comptime, test_cross_file_modules, test_foreign_doirp_lsp, test_foreign_peg_lsp, test_errors]
 	for test in tests:
 		try:
 			test(server)

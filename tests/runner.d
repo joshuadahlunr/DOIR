@@ -18,6 +18,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"doir.source",
 	"doir.source.tests",
 	"doir.frontend",
+	"doir.peg_frontend",
 	"doir.parser",
 	"doir.format",
 	"doir.names",

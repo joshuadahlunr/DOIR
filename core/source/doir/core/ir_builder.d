@@ -2137,6 +2137,26 @@ package(doir.core) extern(C) doir.core.host.HookResult builderStringFromU64Hook(
 	return doir.core.host.HookResult.done;
 }
 
+/// Package-internal Level-0 `compiler.builder.string_length` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderStringLengthHook(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 1 || args is null) return doir.core.host.HookResult.pending;
+	const text = bytesOf(*evaluation, args[0]);
+	*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], text.length, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
+}
+
+/// Package-internal Level-0 `compiler.builder.string_byte_at` hook.
+package(doir.core) extern(C) doir.core.host.HookResult builderStringByteAtHook(void* host, ecrs.registry.EntityId, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 2 || args is null || args[1].kind != doir.core.components.semantics.ComptimeKind.integer) return doir.core.host.HookResult.pending;
+	const text = bytesOf(*evaluation, args[0]);
+	immutable index = cast(size_t) args[1].bits;
+	immutable byteValue = index < text.length ? cast(ulong) cast(ubyte) text[index] : 0UL;
+	*result = doir.core.components.semantics.Comptime([ecrs.registry.invalidEntity], byteValue, doir.core.components.semantics.ComptimeKind.integer);
+	return doir.core.host.HookResult.done;
+}
+
 /// Package-internal Level-0 `compiler.builder.create_lookup_call` hook.
 package(doir.core) extern(C) doir.core.host.HookResult builderCreateLookupCallHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
 	auto evaluation = evaluationOf(host);
@@ -2218,6 +2238,21 @@ package(doir.core) extern(C) doir.core.host.HookResult builderSetSourceSpanHook(
 		|| args[3].kind != doir.core.components.semantics.ComptimeKind.integer)
 		return doir.core.host.HookResult.pending;
 	return entityAnswer(setSourceSpan(*evaluation, site, args[0].entity, args[1].entity, cast(size_t) args[2].bits, cast(size_t) args[3].bits), result);
+}
+
+/// Package-internal Level-0 `compiler.builder.parse_peg_cst` hook (`P-Full` only).
+package(doir.core) extern(C) doir.core.host.HookResult builderParsePegCstHook(void* host, ecrs.registry.EntityId site, ecrs.registry.EntityId, ecrs.registry.EntityId, const(doir.core.components.semantics.Comptime)* args, size_t count, doir.core.components.semantics.Comptime* result) @trusted {
+	auto evaluation = evaluationOf(host);
+	if (count != 2 || args is null) return doir.core.host.HookResult.pending;
+	if (evaluation.parsePegCstHook is null) {
+		cast(void) doir.core.evaluation.report(*evaluation, site, diagnose.Kind.error, "I-Language: compiler.builder.parse_peg_cst requires the full DOIR compiler (P-Full)", "build with full `doir` rather than standalone `doir-core`");
+		return doir.core.host.HookResult.failed;
+	}
+	const pegSource = bytesOf(*evaluation, args[0]);
+	const input = bytesOf(*evaluation, args[1]);
+	immutable root = evaluation.parsePegCstHook(evaluation.parsePegCstContext, *evaluation, site, pegSource, input);
+	if (evaluation.refused) return doir.core.host.HookResult.failed;
+	return entityAnswer(root, result);
 }
 
 

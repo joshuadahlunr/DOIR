@@ -1918,6 +1918,8 @@ static immutable Entry[] compilerEntries = [
 	Entry("builder.string_equal", &doir.core.ir_builder.builderStringEqualHook),
 	Entry("builder.string_concat", &doir.core.ir_builder.builderStringConcatHook),
 	Entry("builder.string_from_u64", &doir.core.ir_builder.builderStringFromU64Hook),
+	Entry("builder.string_length", &doir.core.ir_builder.builderStringLengthHook),
+	Entry("builder.string_byte_at", &doir.core.ir_builder.builderStringByteAtHook),
 	Entry("builder.create_lookup_call", &doir.core.ir_builder.builderCreateLookupCallHook),
 	Entry("builder.append_lookup_argument", &doir.core.ir_builder.builderAppendLookupArgumentHook),
 	Entry("builder.create_lookup_reference", &doir.core.ir_builder.builderCreateLookupReferenceHook),
@@ -1928,6 +1930,7 @@ static immutable Entry[] compilerEntries = [
 	Entry("builder.create_lookup_parameter", &doir.core.ir_builder.builderCreateLookupParameterHook),
 	Entry("builder.set_type_entity", &doir.core.ir_builder.builderSetTypeEntityHook),
 	Entry("builder.set_source_span", &doir.core.ir_builder.builderSetSourceSpanHook),
+	Entry("builder.parse_peg_cst", &doir.core.ir_builder.builderParsePegCstHook),
 ];
 
 /// Looks up a Level-0 core compiler builtin hook by its path below `compiler` (such as `"attributes.get"` or `"builder.create_call"`), or returns null if `path` is not a core Level-0 hook.

@@ -53,6 +53,7 @@ alias CompiledGrammar = parse.grammar.CompiledGrammar;
 /// Registration flavor of a pluggable `I-Language` frontend.
 enum FrontendKind : ubyte {
 	peg, /// Declarative `libparse` PEG/Pratt grammar paired with a pure-DOIR CST lowerer (`bind_peg_frontend`).
+	builtinPeg, /// Built-in self-hosted `language "peg"` / `.peg` frontend generating typed ECRS CST bindings (`P-Full`).
 	rawBytes, /// Raw UTF-8 pure-DOIR frontend emitting directly via `compiler.builder` (`bind_frontend`).
 	nativeHost, /// Native C-API host frontend callback registered on `libdoir`.
 }
@@ -197,6 +198,45 @@ bool registerPegFrontend(ref FrontendRegistry registry, const(char)[] name, cons
 	entry.site = site;
 	entry.pegSource = cast(fp.string.String) ownedPeg;
 	return fp.dynarray.pushBack(registry.frontends, entry);
+}
+
+/// Registers the built-in `"peg"` frontend and `".peg"` file extension if not already overridden (`I-Language`, `P-Full`).
+///
+/// Params:
+///   registry = Target frontend registry.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// FrontendRegistry registry;
+/// scope(exit) free(registry);
+/// assert(registerBuiltinPegFrontend(registry));
+/// assert(findFrontend(registry, "peg").kind == FrontendKind.builtinPeg);
+/// assert(findExtensionLanguage(registry, "calc.peg") == "peg");
+/// ---
+bool registerBuiltinPegFrontend(ref FrontendRegistry registry) @trusted {
+	if (findFrontend(registry, "peg") is null) {
+		const nameOpt = fp.string.clone("peg");
+		const pegOpt = fp.string.clone(parse.peg.canonicalPegGrammarSource);
+		if (nameOpt.isNull || pegOpt.isNull) {
+			if (!nameOpt.isNull) fp.string.free(cast(fp.string.String) nameOpt.get);
+			if (!pegOpt.isNull) fp.string.free(cast(fp.string.String) pegOpt.get);
+			return false;
+		}
+		FrontendEntry entry;
+		entry.name = cast(fp.string.String) nameOpt.get;
+		entry.kind = FrontendKind.builtinPeg;
+		entry.pegSource = cast(fp.string.String) pegOpt.get;
+		if (!fp.dynarray.pushBack(registry.frontends, entry)) {
+			freeFrontendEntry(entry);
+			return false;
+		}
+	}
+	if (findExtensionLanguage(registry, "sample.peg").length == 0) {
+		if (!registerExtension(registry, ".peg", "peg", ecrs.registry.invalidEntity)) return false;
+	}
+	return true;
 }
 
 /// Registers or replaces a raw-byte pure-DOIR frontend (`compiler.levels.bind_frontend`, `I-Language`).
@@ -430,7 +470,7 @@ FrontendEntry* findFrontendForPath(ref FrontendRegistry registry, const(char)[] 
 /// assert(ensureCompiled(*findFrontend(registry, "ok")));
 /// ---
 bool ensureCompiled(ref FrontendEntry entry) @trusted {
-	if (entry.kind != FrontendKind.peg) return false;
+	if (entry.kind != FrontendKind.peg && entry.kind != FrontendKind.builtinPeg) return false;
 	if (entry.grammarCompiled) return true;
 	if (entry.grammarFailed) return false;
 

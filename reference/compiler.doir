@@ -624,6 +624,10 @@ compiler : namespace = {
 		string_concat : string_concat_t
 		string_from_u64_t : type = (value: u64) -> byte_pointer	// Comptime
 		string_from_u64 : string_from_u64_t
+		string_length_t : type = (text: byte_pointer) -> pointer_sized	// Comptime
+		string_length : string_length_t
+		string_byte_at_t : type = (text: byte_pointer, index: pointer_sized) -> byte	// Comptime
+		string_byte_at : string_byte_at_t
 		// Pre-resolution AST constructors allowing `I-Language` frontends to emit ECRS IR directly without text round-trips (`IR-Build`).
 		create_lookup_call_t : type = (block: entity, insert_before: entity, name: byte_pointer, type_path: byte_pointer, callee_path: byte_pointer) -> entity	// Comptime
 		create_lookup_call : create_lookup_call_t
@@ -645,6 +649,9 @@ compiler : namespace = {
 		set_type_entity : set_type_entity_t
 		set_source_span_t : type = (target: entity, cst_root: entity, byte_start: pointer_sized, byte_end: pointer_sized) -> entity	// Comptime
 		set_source_span : set_source_span_t
+		// Parses `input` with PEG grammar `peg_source` into ECRS CST (`AT-Core` IDs 24..28, `P-Full` only).
+		parse_peg_cst_t : type = (peg_source: byte_pointer, input: byte_pointer) -> entity	// Comptime
+		parse_peg_cst : parse_peg_cst_t
 	}
 
 	// Call introspection primitives for compiler_impl hooks (L-Mono, T-Bridge).

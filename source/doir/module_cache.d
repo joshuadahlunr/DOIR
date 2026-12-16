@@ -595,13 +595,22 @@ private ecrs.registry.EntityId cachedImportHook(void* context, ecrs.registry.Ent
 	assert(bridge !is null, "cachedImportHook requires a non-null CacheBridge");
 	assert(bridge.cache !is null, "cachedImportHook requires a non-null cache");
 	assert(bridge.evaluation !is null, "cachedImportHook requires a non-null evaluation");
-	return importWithCache(*bridge.cache, *bridge.evaluation, site, canonical, level);
+	return importWithCache(*bridge.cache, *bridge.evaluation, site, canonical, level, bridge.foreignParse, bridge.foreignExpand, bridge.foreignContext);
 }
+
+/// Optional callback parsing a foreign-extension imported file (e.g. `.peg`, `.doirp`) into a synthetic root block registered in `evaluation.files`, or returning `invalidEntity` for regular `.doir` files.
+alias ForeignParseHook = ecrs.registry.EntityId function(void* context, ref doir.core.evaluation.Evaluation evaluation, const(char)[] canonical, ref fp.string.String sourceText) @nogc nothrow;
+
+/// Optional callback expanding `LanguageBlock` entities inside an imported module before evaluation (`I-Language`).
+alias ForeignExpandHook = bool function(void* context, ecrs.registry.EntityId root) @nogc nothrow;
 
 /// Binds a `ModuleCache` and `Evaluation` pair for `Evaluation.importHook` callbacks (must outlive evaluation).
 struct CacheBridge {
 	ModuleCache* cache = null; /// Active module cache.
 	doir.core.evaluation.Evaluation* evaluation = null; /// Active core evaluation.
+	ForeignParseHook foreignParse = null; /// Optional hook parsing foreign-extension imports (`.peg`, `.doirp`, etc.).
+	ForeignExpandHook foreignExpand = null; /// Optional hook expanding `LanguageBlock` entities in imported modules.
+	void* foreignContext = null; /// Borrowed context forwarded to `foreignParse` and `foreignExpand`.
 }
 
 /// Installs `bridge` onto `bridge.evaluation` so `std.import` flows through `bridge.cache`.
@@ -637,6 +646,9 @@ void attachBridge(ref CacheBridge bridge) @trusted {
 ///   site = Import call site entity.
 ///   canonical = Normalized file path to import.
 ///   level = Importing level index.
+///   foreignParse = Optional hook parsing foreign-extension imports (`.peg`, `.doirp`, etc.).
+///   foreignExpand = Optional hook expanding `LanguageBlock` entities in imported modules.
+///   foreignContext = Borrowed context forwarded to `foreignParse` and `foreignExpand`.
 ///
 /// Returns: Frozen module root entity, or `ecrs.registry.invalidEntity` on failure.
 ///
@@ -652,7 +664,7 @@ void attachBridge(ref CacheBridge bridge) @trusted {
 /// ModuleCache cache;
 /// assert(importWithCache(cache, evaluation, ecrs.registry.invalidEntity, "missing_for_doctest.doir", 0) == ecrs.registry.invalidEntity);
 /// ---
-ecrs.registry.EntityId importWithCache(ref ModuleCache cache, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(char)[] canonical, size_t level) @trusted {
+ecrs.registry.EntityId importWithCache(ref ModuleCache cache, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(char)[] canonical, size_t level, ForeignParseHook foreignParse = null, ForeignExpandHook foreignExpand = null, void* foreignContext = null) @trusted {
 	if (doir.core.modules.isBinaryModulePath(canonical)) {
 		const read = doir.core.evaluation.readSourceFile(evaluation, canonical);
 		if (read.isNull) {
@@ -697,7 +709,7 @@ ecrs.registry.EntityId importWithCache(ref ModuleCache cache, ref doir.core.eval
 	}
 
 	++cache.cacheMisses;
-	return compileAndStoreModule(cache, evaluation, site, canonical, sourceText, sourceHash, level);
+	return compileAndStoreModule(cache, evaluation, site, canonical, sourceText, sourceHash, level, foreignParse, foreignExpand, foreignContext);
 }
 
 private ecrs.registry.EntityId tryLoadFreshCache(ref ModuleCache cache, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(char)[] canonical, const(char)[] cachePath, ulong sourceHash, size_t level) @trusted {
@@ -738,7 +750,25 @@ private ecrs.registry.EntityId tryLoadFreshCache(ref ModuleCache cache, ref doir
 	return loadedRoot;
 }
 
-private ecrs.registry.EntityId compileAndStoreModule(ref ModuleCache cache, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(char)[] canonical, fp.string.String sourceText, ulong sourceHash, size_t level) {
+private ecrs.registry.EntityId parseImportedRoot(ref doir.core.evaluation.Evaluation evaluation, const(char)[] canonical, ref fp.string.String sourceText, ForeignParseHook foreignParse, void* foreignContext) {
+	if (foreignParse !is null) {
+		immutable foreignRoot = foreignParse(foreignContext, evaluation, canonical, sourceText);
+		if (evaluation.refused) {
+			fp.string.free(sourceText);
+			return ecrs.registry.invalidEntity;
+		}
+		if (foreignRoot != ecrs.registry.invalidEntity) return foreignRoot;
+	}
+	auto parsed = doir.core.parse.parse(*evaluation.store, *evaluation.strings, *evaluation.positions, fp.string.slice(sourceText));
+	if (parsed.isNull || !doir.core.evaluation.addFile(evaluation, parsed.get.root, canonical, sourceText)) {
+		fp.string.free(sourceText);
+		evaluation.refused = true;
+		return ecrs.registry.invalidEntity;
+	}
+	return parsed.get.root;
+}
+
+private ecrs.registry.EntityId compileAndStoreModule(ref ModuleCache cache, ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId site, const(char)[] canonical, fp.string.String sourceText, ulong sourceHash, size_t level, ForeignParseHook foreignParse = null, ForeignExpandHook foreignExpand = null, void* foreignContext = null) {
 	doir.core.evaluation.WriteLog* savedWrites;
 	savedWrites = evaluation.writes;
 	immutable savedCreate = evaluation.demand.createEntity;
@@ -773,19 +803,15 @@ private ecrs.registry.EntityId compileAndStoreModule(ref ModuleCache cache, ref 
 			doir.core.evaluation.recordTargetSensitivity(evaluation, doir.core.evaluation.TargetSensitivity.dependencyTargetSpecific, site);
 	}
 
-	auto parsed = doir.core.parse.parse(*evaluation.store, *evaluation.strings, *evaluation.positions, fp.string.slice(sourceText));
-	if (parsed.isNull || !doir.core.evaluation.addFile(evaluation, parsed.get.root, canonical, sourceText)) {
-		fp.string.free(sourceText);
-		evaluation.refused = true;
-		return ecrs.registry.invalidEntity;
-	}
-	immutable root = parsed.get.root;
+	immutable root = parseImportedRoot(evaluation, canonical, sourceText, foreignParse, foreignContext);
+	if (root == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
 	if (ecrs.context.hasComponent!(doir.core.components.source.SyntaxErrors)(*evaluation.store, root)) {
 		cast(void) doir.core.evaluation.report(evaluation, site, diagnose.Kind.error, "I-Import: the imported file contains syntax errors", doir.core.imports.syntaxHint);
 		return ecrs.registry.invalidEntity;
 	}
 	if (!recordImportedRoot(evaluation, root, canonical, level)) return ecrs.registry.invalidEntity;
 	if (!doir.core.paste.pasteFiles(evaluation, root)) return ecrs.registry.invalidEntity;
+	if (foreignExpand !is null && !foreignExpand(foreignContext, root)) return ecrs.registry.invalidEntity;
 
 	immutable priorErrors = countErrors(evaluation);
 	if (!evaluateIsolated(evaluation, root)) return ecrs.registry.invalidEntity;
