@@ -592,6 +592,7 @@ private struct StandardHandles {
 	ecrs.registry.EntityId stackAllocate = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId pointersLoad = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId pointersStore = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId pointersLoadField = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId pointersStoreField = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId numbersFloatConvert = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId numbersWiden = ecrs.registry.invalidEntity;
@@ -762,6 +763,7 @@ private StandardHandles collectHandles(ref doir.core.evaluation.Evaluation evalu
 	handles.stackAllocate = findStd(evaluation, "stack", "allocate");
 	handles.pointersLoad = findStd(evaluation, "pointers", "load");
 	handles.pointersStore = findStd(evaluation, "pointers", "store");
+	handles.pointersLoadField = findStd(evaluation, "pointers", "load_field");
 	handles.pointersStoreField = findStd(evaluation, "pointers", "store_field");
 	handles.numbersFloatConvert = findStd(evaluation, "numbers", "float_convert");
 	handles.numbersWiden = findStd(evaluation, "numbers", "widen");
@@ -1257,6 +1259,10 @@ private Lowered dispatchLoweredCall(ref State state, ecrs.registry.EntityId line
 	if (path == "while" && given.length == 2) return lowerWhile(state, line, given[0 .. 2], depth);
 	if (path == "for" && given.length == 4) return lowerFor(state, line, given[0 .. 4], depth);
 	if (path == "comptime_to_runtime" && given.length == 1) return lowerToRuntime(state, line, callee, given[0]);
+	if (path.length == 0 && builtinName == "field_of" && given.length == 2) {
+		immutable fieldResult = lowerFieldOf(state, line, given);
+		if (fieldResult != Lowered.pending) return fieldResult;
+	}
 	immutable outcome = lowerCallOrFold(state, line, callee, path, given, hasRuntime, depth, mode, yield);
 	if (outcome != Lowered.done || yield.yielded || !hasTailFlag(*state.evaluation.store, line)) return outcome;
 	if (const produced = findBinding(state, line)) {
@@ -2519,6 +2525,39 @@ private bool isCoreAttributeStruct(ref const ecrs.context.Context store, ecrs.re
 	const attrId = ecrs.context.findComponent!(doir.core.components.types.AttributeId)(store, typeEntity);
 	return attrId !is null && attrId.value >= doir.core.components.types.CoreAttributeId.location
 		&& attrId.value <= doir.core.components.types.CoreAttributeId.unwindLsda;
+}
+
+private Lowered lowerFieldOf(ref State state, ecrs.registry.EntityId line, const(Binding)[] given) {
+	auto store = state.evaluation.store;
+	if (given.length != 2 || given[0].kind != BindingKind.runtime)
+		return Lowered.pending;
+	immutable aggType = doir.core.types.through(*store, given[0].type);
+	if (aggType == ecrs.registry.invalidEntity
+		|| doir.core.types.shapeOf(*store, aggType) != doir.core.types.Shape.aggregate
+		|| isCoreAttributeStruct(*store, aggType))
+		return Lowered.pending;
+	if (state.handles.stackAllocate == ecrs.registry.invalidEntity
+		|| state.handles.pointersStore == ecrs.registry.invalidEntity
+		|| state.handles.pointersLoadField == ecrs.registry.invalidEntity)
+		return Lowered.pending;
+	immutable cell = emitStackCell(state, line, aggType);
+	if (cell == ecrs.registry.invalidEntity) return Lowered.failed;
+	immutable aggVal = materializeOperand(state, line, given[0]);
+	if (aggVal == ecrs.registry.invalidEntity) return Lowered.failed;
+	ecrs.registry.EntityId[2] storeArgs = [cell, aggVal];
+	if (emitCallStatement(state, line, state.handles.pointersStore, aggType, storeArgs[]) == ecrs.registry.invalidEntity)
+		return Lowered.failed;
+	immutable fieldArg = materializeOperand(state, line, given[1]);
+	if (fieldArg == ecrs.registry.invalidEntity) return Lowered.failed;
+	ecrs.registry.EntityId fieldType = resolvedLineType(state, line);
+	if (fieldType == ecrs.registry.invalidEntity
+		&& given[1].kind == BindingKind.comptime
+		&& given[1].value.kind == doir.core.components.semantics.ComptimeKind.entity)
+		fieldType = resolvedLineType(state, given[1].value.entity);
+	ecrs.registry.EntityId[2] loadArgs = [cell, fieldArg];
+	immutable loaded = emitCallStatement(state, line, state.handles.pointersLoadField, fieldType, loadArgs[]);
+	if (loaded == ecrs.registry.invalidEntity) return Lowered.failed;
+	return pushBinding(state, Binding(line, loaded, fieldType, doir.core.components.semantics.Comptime.init, BindingKind.runtime)) ? Lowered.done : Lowered.failed;
 }
 
 private Lowered lowerAggregateConstruct(ref State state, ecrs.registry.EntityId line, ecrs.registry.EntityId aggType, const(Binding)[] given) {

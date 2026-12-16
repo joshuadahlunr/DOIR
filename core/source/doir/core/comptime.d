@@ -1156,3 +1156,92 @@ version(unittest) {
 	assert(!eqStk.isNull, "eq_stk folded");
 	assert(eqStk.get.bits == 1, "handle_equal on stack-loaded entity succeeds");
 }
+
+@system unittest { // comptime functions returning and accepting aggregates support both compiler.field_of and stack store/load_field
+	enum testBuiltin = "type : type = {}\nblock : type = {}\nvoid : type = {}\ndeduced_type : type = {}\npack : type = {}\nalias : type = {}\nnamespace : type = {}\n_ : type = {}\n"
+		~ "compiler : namespace = {\n"
+		~ "\tbase_type_t : type = (s: pointer_sized, a: pointer_sized) -> type\n\tbase_type : base_type_t\n\tsigned_base_type : base_type_t\n\tfloat_base_type : base_type_t\n\tbfloat_base_type : base_type_t\n\textended_float_base_type : base_type_t\n\tcomptime_base_type : base_type_t\n"
+		~ "\t%64 : pointer_sized = 64\n\tpointer_sized : type = base_type(%64, %64)\n"
+		~ "\tentity : type = comptime_base_type(%64, %64)\n\tpointer : (T: type) -> type\n"
+		~ "\tnever_comptime : (T: type) -> type\n\talways_comptime : (T: type) -> type\n\tnever_inline : (T: type) -> type\n"
+		~ "\tentity_of : (T: deduced type, binding: T) -> entity\n\tfield_of : (Tagg: deduced type, agg: Tagg, field: entity) -> _\n}\n";
+	enum testStd = "std : namespace = {\n"
+		~ "\tu1 : alias = machine.u1\n\tu8 : alias = machine.u8\n\tu64 : alias = machine.u64\n\tpointer_sized : alias = machine.pointer_sized\n"
+		~ "\treturn : (T: deduced type, v: T) -> T\n\tblock_result : (T: deduced type, v: T) -> T\n"
+		~ "\tstack : namespace = {\n\t\tallocate : (T: type) -> _\n\t}\n"
+		~ "\tpointers : namespace = {\n"
+		~ "\t\tload : (Tptr: deduced type, Tvalue: deduced type, p: Tptr) -> Tvalue\n"
+		~ "\t\tstore : (Tptr: deduced type, Tvalue: deduced type, p: Tptr, v: Tvalue) -> Tvalue\n"
+		~ "\t\tload_field : (Tptr: deduced type, p: Tptr, field: compiler.entity) -> _\n"
+		~ "\t\tstore_field : (Tptr: deduced type, Tvalue: deduced type, p: Tptr, field: compiler.entity, v: Tvalue) -> Tvalue\n"
+		~ "\t}\n"
+		~ "\tinteger : namespace = {\n\t\tadd : (T: deduced type, a: T, b: T) -> T\n\t}\n}\n";
+
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	doir.core.positions.Positions positions;
+	scope(exit) doir.core.positions.free(positions);
+	auto evaluation = doir.core.evaluation.Evaluation(&store, &strings, &positions);
+	scope(exit) doir.core.evaluation.free(evaluation);
+
+	immutable source = "pair_t : type = {\n\ta : std.u64\n\tb : std.u64\n}\n"
+		~ "pair_ptr : type = compiler.pointer(pair_t)\n"
+		~ "make_pair_t : type = (x: std.u64, y: std.u64) -> pair_t\n"
+		~ "_ : type = compiler.always_comptime(make_pair_t)\n"
+		~ "_ : type = compiler.never_inline(make_pair_t)\n"
+		~ "make_pair : make_pair_t = {\n"
+		~ "\tp : pair_t = pair_t(x, y)\n"
+		~ "\t_ : _ = std.return(p)\n"
+		~ "}\n"
+		~ "sum_pair_t : type = (p: pair_t) -> std.u64\n"
+		~ "_ : type = compiler.always_comptime(sum_pair_t)\n"
+		~ "_ : type = compiler.never_inline(sum_pair_t)\n"
+		~ "sum_pair : sum_pair_t = {\n"
+		~ "\tfa : compiler.entity = compiler.entity_of(pair_t.a)\n"
+		~ "\tfb : compiler.entity = compiler.entity_of(pair_t.b)\n"
+		~ "\tva : std.u64 = compiler.field_of(p, fa)\n"
+		~ "\tslot : pair_ptr = std.stack.allocate(pair_t)\n"
+		~ "\t_ : pair_t = std.pointers.store(slot, p)\n"
+		~ "\tvb : std.u64 = std.pointers.load_field(slot, fb)\n"
+		~ "\ts : std.u64 = std.integer.add(va, vb)\n"
+		~ "\t_ : _ = std.return(s)\n"
+		~ "}\n"
+		~ "check_t : type = () -> std.u64\n"
+		~ "_ : type = compiler.always_comptime(check_t)\n"
+		~ "check : check_t = {\n"
+		~ "\tten : std.u64 = 10\n"
+		~ "\tthirty_two : std.u64 = 32\n"
+		~ "\tbuilt : pair_t = make_pair(ten, thirty_two)\n"
+		~ "\tfb : compiler.entity = compiler.entity_of(pair_t.b)\n"
+		~ "\tb_val : std.u64 = compiler.field_of(built, fb)\n"
+		~ "\tsum_val : std.u64 = sum_pair(built)\n"
+		~ "\ttotal : std.u64 = std.integer.add(b_val, sum_val)\n"
+		~ "\t_ : _ = std.return(total)\n"
+		~ "}\n"
+		~ "out_total : std.u64 = check()\n";
+
+	immutable program = doir.core.parse.parse(store, strings, positions, source).get.root;
+	immutable stdRoot = doir.core.parse.parse(store, strings, positions, testStd).get.root;
+	immutable machineRoot = doir.core.parse.parse(store, strings, positions, doir.core.machine.source).get.root;
+	immutable builtinRoot = doir.core.parse.parse(store, strings, positions, testBuiltin).get.root;
+	assert(doir.core.evaluation.addLevel(evaluation, program), "adds program");
+	assert(doir.core.evaluation.addLevel(evaluation, stdRoot), "adds std");
+	assert(doir.core.evaluation.addLevel(evaluation, machineRoot), "adds machine");
+	assert(doir.core.evaluation.addLevel(evaluation, builtinRoot), "adds builtin");
+
+	ComptimeRunner runner;
+	scope(exit) free(runner);
+	runner.host = ComptimeHost.mizu;
+	installComptimeHook(evaluation, runner);
+
+	foreach_reverse (level; fp.dynarray.slice(evaluation.levels))
+		assert(doir.core.evaluation.evaluateFile!((ref state, declaration) => doir.core.semantics.evaluate(state, declaration, null))(evaluation, level), "evaluates cleanly");
+	assert(fp.dynarray.size(evaluation.diagnostics) == 0, "zero diagnostics");
+
+	const decls = fp.dynarray.slice(ecrs.context.getComponent!(doir.core.components.ast.Block)(store, program).related);
+	const gotTotal = doir.core.folding.valueOf(evaluation, decls[$ - 1]);
+	assert(!gotTotal.isNull, "check() folded");
+	assert(gotTotal.get.bits == 74, "field_of (32) + sum_pair via field_of & stack load_field (10 + 32) == 74");
+}
