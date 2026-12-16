@@ -101,8 +101,13 @@ def check(path, lines, problems, examples):
 	skip = ('//', '/*', '*', 'import', 'static import', 'public import', 'module', 'unittest', '}', '@nogc', 'version',
 		'private', 'else', '{', '~', '"', ')', ';', 'pragma(inline', 'shared static')
 	depth = 0
+	delimited = None
 	for k, line in enumerate(lines):
 		s = line.strip()
+		if delimited is not None:
+			if s == delimited or s.startswith(delimited + '";') or s.startswith(delimited + '"'):
+				delimited = None
+			continue
 		if depth == 0 and s and not s.startswith(skip) and re.match(r'[\w(]', s) and k not in documented:
 			prev = k - 1
 			while prev >= 0 and lines[prev].strip().startswith('pragma('):
@@ -110,6 +115,10 @@ def check(path, lines, problems, examples):
 			above = lines[prev].strip() if prev >= 0 else ''
 			if not (above.startswith('///') or above.endswith('*/')):
 				problems.append(f'{path}:{k + 1}: undocumented: {s}; add a DDoc comment above it')
+		m_delim = re.search(r'\bq"([A-Za-z_]\w*)\s*$', line)
+		if m_delim:
+			delimited = m_delim.group(1)
+			continue
 		code = code_of(line)
 		# Brackets too, so the entries of a multi-line array initializer are not taken for declarations.
 		depth += code.count('{') + code.count('[') - code.count('}') - code.count(']')

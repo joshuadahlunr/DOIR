@@ -1,0 +1,121 @@
+// POSIX trap-isolation companion for `std/testing.doir` (`fork()` / `waitpid()` death tests on Linux/POSIX).
+// Separated from portable `std/testing.doir` so targets with `object.dynamic_imports = 0` (`mizu`, freestanding) never pull in `libc.so.6`.
+
+testing_path : std.c_string = "testing.doir"
+_ : std.pointer_sized = std.import(testing_path)
+testing_ref : alias = testing
+
+// POSIX `fork()` / `waitpid()` death-test isolation helpers for `std/testing.doir`.
+export testing_posix : namespace = {
+	c_int : alias = std.numbers.i32
+	c_int_ptr : type = std.types.pointer(c_int)
+
+	libc_name : std.c_string = "libc.so.6"
+	libc : std.library = std.load_library(libc_name)
+
+	fork_t : type = () -> c_int
+	_ : type = std.types.never_comptime(fork_t)
+	libc_fork : fork_t
+	s_fork : std.c_string = "fork"
+	_ : fork_t = std.functions.set_symbol_name(libc_fork, s_fork)
+	_ : fork_t = std.functions.load_from_library(libc, libc_fork)
+
+	waitpid_t : type = (pid: c_int, status: c_int_ptr, options: c_int) -> c_int
+	_ : type = std.types.never_comptime(waitpid_t)
+	libc_waitpid : waitpid_t
+	s_waitpid : std.c_string = "waitpid"
+	_ : waitpid_t = std.functions.set_symbol_name(libc_waitpid, s_waitpid)
+	_ : waitpid_t = std.functions.load_from_library(libc, libc_waitpid)
+
+	exit_raw_t : type = (status: c_int) -> void
+	_ : type = std.types.never_comptime(exit_raw_t)
+	libc_exit_raw : exit_raw_t
+	s_exit_raw : std.c_string = "_exit"
+	_ : exit_raw_t = std.functions.set_symbol_name(libc_exit_raw, s_exit_raw)
+	_ : exit_raw_t = std.functions.load_from_library(libc, libc_exit_raw)
+
+	fflush_t : type = (stream: std.byte_pointer) -> c_int
+	_ : type = std.types.never_comptime(fflush_t)
+	libc_fflush : fflush_t
+	s_fflush : std.c_string = "fflush"
+	_ : fflush_t = std.functions.set_symbol_name(libc_fflush, s_fflush)
+	_ : fflush_t = std.functions.load_from_library(libc, libc_fflush)
+
+	// Runs `fn_addr` inside a `fork()`ed child process; returns `1` if the child trapped or exited non-zero, `0` if it returned cleanly.
+	export run_isolated : testing_ref.trap_runner_t = {
+		null_c : std.byte_pointer = std.pointers.null()
+		null_rt : std.byte_pointer = std.comptime_to_runtime(null_c)
+		_ : c_int = libc_fflush(null_rt)
+		pid : c_int = libc_fork()
+		z32 : c_int = 0
+		rz32 : c_int = std.comptime_to_runtime(z32)
+		is_child : std.u1 = std.integer.is_equal(pid, rz32)
+		child_b : block = {
+			with_ctx : block = {
+				cfn : testing_ref.ctx_test_ptr = std.reinterpret_bits(fn_addr)
+				_ : void = cfn(ctx)
+				_ : _ = std.block_result(std.nothing)
+			}
+			no_ctx : block = {
+				vfn : testing_ref.void_test_ptr = std.reinterpret_bits(fn_addr)
+				_ : void = vfn()
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(has_ctx, with_ctx, no_ctx)
+			_ : void = libc_exit_raw(rz32)
+			rf : std.u1 = std.comptime_to_runtime(std.false)
+			_ : _ = std.block_result(rf)
+		}
+		parent_b : block = {
+			fork_ok : std.u1 = std.integer.is_greater(pid, rz32)
+			wait_b : block = {
+				st_s : c_int_ptr = std.stack.allocate(c_int)
+				_ : c_int = std.pointers.store(st_s, rz32)
+				waited : c_int = libc_waitpid(pid, st_s, rz32)
+				wait_ok : std.u1 = std.integer.is_equal(waited, pid)
+				check_b : block = {
+					st : c_int = std.pointers.load(st_s)
+					m127 : c_int = 127
+					m255 : c_int = 255
+					s8 : c_int = 8
+					rm127 : c_int = std.comptime_to_runtime(m127)
+					rm255 : c_int = std.comptime_to_runtime(m255)
+					rs8 : c_int = std.comptime_to_runtime(s8)
+					sig : c_int = std.bitwise_and(st, rm127)
+					shifted : c_int = std.shift_right(st, rs8)
+					code : c_int = std.bitwise_and(shifted, rm255)
+					signaled : std.u1 = std.integer.is_not_equal(sig, rz32)
+					nonzero : std.u1 = std.integer.is_not_equal(code, rz32)
+					trapped : std.u1 = std.logical_or(signaled, nonzero)
+					_ : _ = std.block_result(trapped)
+				}
+				bad_w : block = {
+					rf : std.u1 = std.comptime_to_runtime(std.false)
+					_ : _ = std.block_result(rf)
+				}
+				r2 : std.u1 = std.if(wait_ok, check_b, bad_w)
+				_ : _ = std.block_result(r2)
+			}
+			bad_f : block = {
+				rf : std.u1 = std.comptime_to_runtime(std.false)
+				_ : _ = std.block_result(rf)
+			}
+			r1 : std.u1 = std.if(fork_ok, wait_b, bad_f)
+			_ : _ = std.block_result(r1)
+		}
+		out : std.u1 = std.if(is_child, child_b, parent_b)
+		_ : _ = std.return(out)
+	}
+
+	// Asserts that invoking `fn_ptr` traps or aborts inside an isolated `fork()` child process (`expect_trap`).
+	expect_trap_t : type = (ctx: testing_ref.context_ptr, fn_ptr: testing_ref.void_test_ptr, msg: std.c_string) -> std.u1
+	_ : type = std.functions.always_inline(expect_trap_t)
+	// Executes `fn_ptr` in a `fork()`ed child and softly records failure on `ctx` if it does not trap.
+	export expect_trap : expect_trap_t = {
+		raw_fn : std.byte_pointer = std.reinterpret_bits(fn_ptr)
+		no_ctx : std.u1 = std.comptime_to_runtime(std.false)
+		trapped : std.u1 = run_isolated(raw_fn, no_ctx, ctx)
+		ok : std.u1 = testing_ref.expect(ctx, trapped, msg)
+		_ : _ = std.return(ok)
+	}
+}

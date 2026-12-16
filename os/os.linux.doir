@@ -401,16 +401,72 @@ is_dot_entry : (entry: compiler.byte_pointer) -> machine.u1 = {
 	_ : _ = std.return(out)
 }
 
+// Stack-allocated storage for the 19-byte NUL-terminated path `"/proc/self/cmdline"` (avoids `compiler.emit*` inside `scan_command_line`).
+cmdline_path_buf : type = {
+	b0 : machine.u8 ; b1 : machine.u8 ; b2 : machine.u8 ; b3 : machine.u8 ; b4 : machine.u8
+	b5 : machine.u8 ; b6 : machine.u8 ; b7 : machine.u8 ; b8 : machine.u8 ; b9 : machine.u8
+	b10 : machine.u8 ; b11 : machine.u8 ; b12 : machine.u8 ; b13 : machine.u8 ; b14 : machine.u8
+	b15 : machine.u8 ; b16 : machine.u8 ; b17 : machine.u8 ; b18 : machine.u8
+}
+cmdline_path_buf_pointer : type = compiler.pointer(cmdline_path_buf)
+cmdline_b0 : compiler.entity = std.meta.entity_of(cmdline_path_buf.b0)
+cmdline_b1 : compiler.entity = std.meta.entity_of(cmdline_path_buf.b1)
+cmdline_b2 : compiler.entity = std.meta.entity_of(cmdline_path_buf.b2)
+cmdline_b3 : compiler.entity = std.meta.entity_of(cmdline_path_buf.b3)
+cmdline_b4 : compiler.entity = std.meta.entity_of(cmdline_path_buf.b4)
+cmdline_b5 : compiler.entity = std.meta.entity_of(cmdline_path_buf.b5)
+cmdline_b6 : compiler.entity = std.meta.entity_of(cmdline_path_buf.b6)
+cmdline_b7 : compiler.entity = std.meta.entity_of(cmdline_path_buf.b7)
+cmdline_b8 : compiler.entity = std.meta.entity_of(cmdline_path_buf.b8)
+cmdline_b9 : compiler.entity = std.meta.entity_of(cmdline_path_buf.b9)
+cmdline_b10 : compiler.entity = std.meta.entity_of(cmdline_path_buf.b10)
+cmdline_b11 : compiler.entity = std.meta.entity_of(cmdline_path_buf.b11)
+cmdline_b12 : compiler.entity = std.meta.entity_of(cmdline_path_buf.b12)
+cmdline_b13 : compiler.entity = std.meta.entity_of(cmdline_path_buf.b13)
+cmdline_b14 : compiler.entity = std.meta.entity_of(cmdline_path_buf.b14)
+cmdline_b15 : compiler.entity = std.meta.entity_of(cmdline_path_buf.b15)
+cmdline_b16 : compiler.entity = std.meta.entity_of(cmdline_path_buf.b16)
+cmdline_b17 : compiler.entity = std.meta.entity_of(cmdline_path_buf.b17)
+cmdline_b18 : compiler.entity = std.meta.entity_of(cmdline_path_buf.b18)
+
 // Reads `/proc/self/cmdline`, the arguments each ending in a zero byte, since glibc exposes no `argv`.
 // Copies argument `index` as `copy_name` does and returns its size, or `-invalid_argument` past the last; stores through `seen` how many arguments ended before it.
 scan_command_line : (index: machine.pointer_sized, buffer: compiler.byte_pointer, capacity: machine.pointer_sized, seen: pointer_sized_pointer) -> machine.pointer_difference = {
-	path_offset : compiler.pointer_sized = compiler.position(object.read_only)
-	path_bytes : compiler.byte_pointer = "/proc/self/cmdline"
-	_ : compiler.byte = compiler.emit_bytes(object.read_only, path_bytes)
-	path_nul : compiler.byte = 0
-	_ : compiler.byte = compiler.emit(object.read_only, path_nul)
-	path : compiler.byte_pointer = compiler.sections.pointer_at(object.read_only, path_offset)
-	path_runtime : compiler.byte_pointer = std.comptime_to_runtime(path)
+	path_buf : cmdline_path_buf_pointer = std.stack.allocate(cmdline_path_buf)
+	c_sl : machine.u8 = 47 ; r_sl : machine.u8 = std.comptime_to_runtime(c_sl)
+	c_p : machine.u8 = 112 ; r_p : machine.u8 = std.comptime_to_runtime(c_p)
+	c_r : machine.u8 = 114 ; r_r : machine.u8 = std.comptime_to_runtime(c_r)
+	c_o : machine.u8 = 111 ; r_o : machine.u8 = std.comptime_to_runtime(c_o)
+	c_c : machine.u8 = 99 ; r_c : machine.u8 = std.comptime_to_runtime(c_c)
+	c_s : machine.u8 = 115 ; r_s : machine.u8 = std.comptime_to_runtime(c_s)
+	c_e : machine.u8 = 101 ; r_e : machine.u8 = std.comptime_to_runtime(c_e)
+	c_l : machine.u8 = 108 ; r_l : machine.u8 = std.comptime_to_runtime(c_l)
+	c_f : machine.u8 = 102 ; r_f : machine.u8 = std.comptime_to_runtime(c_f)
+	c_m : machine.u8 = 109 ; r_m : machine.u8 = std.comptime_to_runtime(c_m)
+	c_d : machine.u8 = 100 ; r_d : machine.u8 = std.comptime_to_runtime(c_d)
+	c_i : machine.u8 = 105 ; r_i : machine.u8 = std.comptime_to_runtime(c_i)
+	c_n : machine.u8 = 110 ; r_n : machine.u8 = std.comptime_to_runtime(c_n)
+	c_z : machine.u8 = 0 ; r_z : machine.u8 = std.comptime_to_runtime(c_z)
+	_ : machine.u8 = std.pointers.store_field(path_buf, cmdline_b0, r_sl)
+	_ : machine.u8 = std.pointers.store_field(path_buf, cmdline_b1, r_p)
+	_ : machine.u8 = std.pointers.store_field(path_buf, cmdline_b2, r_r)
+	_ : machine.u8 = std.pointers.store_field(path_buf, cmdline_b3, r_o)
+	_ : machine.u8 = std.pointers.store_field(path_buf, cmdline_b4, r_c)
+	_ : machine.u8 = std.pointers.store_field(path_buf, cmdline_b5, r_sl)
+	_ : machine.u8 = std.pointers.store_field(path_buf, cmdline_b6, r_s)
+	_ : machine.u8 = std.pointers.store_field(path_buf, cmdline_b7, r_e)
+	_ : machine.u8 = std.pointers.store_field(path_buf, cmdline_b8, r_l)
+	_ : machine.u8 = std.pointers.store_field(path_buf, cmdline_b9, r_f)
+	_ : machine.u8 = std.pointers.store_field(path_buf, cmdline_b10, r_sl)
+	_ : machine.u8 = std.pointers.store_field(path_buf, cmdline_b11, r_c)
+	_ : machine.u8 = std.pointers.store_field(path_buf, cmdline_b12, r_m)
+	_ : machine.u8 = std.pointers.store_field(path_buf, cmdline_b13, r_d)
+	_ : machine.u8 = std.pointers.store_field(path_buf, cmdline_b14, r_l)
+	_ : machine.u8 = std.pointers.store_field(path_buf, cmdline_b15, r_i)
+	_ : machine.u8 = std.pointers.store_field(path_buf, cmdline_b16, r_n)
+	_ : machine.u8 = std.pointers.store_field(path_buf, cmdline_b17, r_e)
+	_ : machine.u8 = std.pointers.store_field(path_buf, cmdline_b18, r_z)
+	path_runtime : compiler.byte_pointer = std.reinterpret_bits(path_buf)
 	no_mode : c_unsigned = 0
 	no_mode_runtime : c_unsigned = std.comptime_to_runtime(no_mode)
 	close_on_exec_runtime : c_int = std.comptime_to_runtime(o_close_on_exec)
@@ -740,8 +796,7 @@ export std : namespace = {
 			argument_count : () -> machine.pointer_sized = {
 				zero : machine.pointer_sized = 0
 				zero_runtime : machine.pointer_sized = std.comptime_to_runtime(zero)
-				past_every : machine.pointer_sized = std.bitwise_not(zero)
-				past_every_runtime : machine.pointer_sized = std.comptime_to_runtime(past_every)
+				past_every_runtime : machine.pointer_sized = std.bitwise_not(zero_runtime)
 				nowhere : compiler.byte_pointer = std.pointers.null()
 				nowhere_runtime : compiler.byte_pointer = std.comptime_to_runtime(nowhere)
 				seen_cell : pointer_sized_pointer = std.stack.allocate(machine.pointer_sized)

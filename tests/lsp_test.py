@@ -554,6 +554,76 @@ def test_foreign_peg_lsp(server):
 	check(client.close() == 0, "the server did not exit cleanly", "exit after shutdown should return 0")
 
 
+def test_testing_codelens_and_diagnostics(server):
+	"""Pure-DOIR `unit_test` attributes drive `textDocument/codeLens` and live comptime test diagnostics in `.doir` and `.doirp` (roadmap.md Phase 15.6 Wave G)."""
+	client = Client(server, ["utf-8"])
+	check("codeLensProvider" in client.capabilities, f"codeLensProvider missing from capabilities: {client.capabilities}", "initialize must advertise codeLensProvider")
+	with tempfile.TemporaryDirectory() as tmp:
+		work = pathlib.Path(tmp)
+		t_path = str((ROOT / "std" / "testing.doir").resolve()).replace("\\", "/")
+
+		# 1. Native `.doir` file with one passing test and one failing comptime test.
+		doir_file = work / "unit_lsp_test.doir"
+		uri = doir_file.as_uri()
+		text_fail = (
+			f't_path : std.c_string = "{t_path}"\n'
+			'_ : std.pointer_sized = std.import(t_path)\n'
+			't_ok : (ctx: testing.context_ptr) -> void = {\n'
+			'\ta : std.numbers.u64 = 3\n'
+			'\tb : std.numbers.u64 = 3\n'
+			'\tok : std.u1 = std.is_equal(a, b)\n'
+			'\tm : std.c_string = "equal"\n'
+			'\t_ : std.u1 = testing.expect(ctx, ok, m)\n'
+			'\t_ : _ = std.return(std.nothing)\n'
+			'}\n'
+			'_ : _ = testing.test_fn(t_ok)\n'
+			't_bad : (ctx: testing.context_ptr) -> void = {\n'
+			'\ta : std.numbers.u64 = 3\n'
+			'\tb : std.numbers.u64 = 4\n'
+			'\tok : std.u1 = std.is_equal(a, b)\n'
+			'\tm : std.c_string = "lsp comptime mismatch"\n'
+			'\t_ : std.u1 = testing.expect(ctx, ok, m)\n'
+			'\t_ : _ = std.return(std.nothing)\n'
+			'}\n'
+			'_ : _ = testing.test_fn(t_bad)\n'
+		)
+		diags = open_document(client, uri, text_fail)
+		check(any("lsp comptime mismatch" in d["message"] for d in diags), f"expected live comptime test failure diagnostic, got {diags}", "checkDocument must run comptime unit_tests and publish failures")
+
+		lenses = client.request("textDocument/codeLens", {"textDocument": {"uri": uri}})
+		titles = [l["command"]["title"] for l in lenses]
+		check(titles == ["Run test t_ok", "Run test t_bad"], f"expected CodeLenses for t_ok and t_bad, got {lenses}", "textDocument/codeLens should discover every unit_test via ECRS")
+		check(all(l["command"]["command"] == "doir.runTest" and l["command"]["arguments"][0] == uri for l in lenses), f"unexpected CodeLens command payloads: {lenses}", "each CodeLens should invoke doir.runTest with [uri, name]")
+
+		# Editing `b : std.numbers.u64 = 4` -> `3` clears the live comptime test diagnostic.
+		text_fixed = text_fail.replace("b : std.numbers.u64 = 4", "b : std.numbers.u64 = 3")
+		client.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": text_fixed}]})
+		diags_fixed = client.diagnostics(uri, 2)
+		check(diags_fixed == [], f"fixing failing comptime test left diagnostics: {diags_fixed}", "incremental RunComptimeTest query should clear diagnostics once fixed")
+
+		# 2. Foreign `.doirp` (`DOIR+`) file also produces CodeLenses via ECRS!
+		doirp_file = work / "plus_lsp_test.doirp"
+		uri_p = doirp_file.as_uri()
+		text_p = (
+			f't_path : std.c_string = "{t_path}"\n'
+			'_ : std.pointer_sized = std.import(t_path)\n'
+			't_plus : (ctx: testing.context_ptr) -> void = {\n'
+			'\tx := 7 : std.numbers.u64\n'
+			'\ty := 7 : std.numbers.u64\n'
+			'\tok := std.is_equal(x, y)\n'
+			'\ttesting.expect(ctx, ok, "plus ok" : std.c_string)\n'
+			'\tstd.return(std.nothing)\n'
+			'}\n'
+			'_ : _ = testing.test_fn(t_plus)\n'
+		)
+		diags_p = open_document(client, uri_p, text_p)
+		check(diags_p == [], f"valid .doirp unit test produced diagnostics: {diags_p}", "passing .doirp comptime test should emit zero diagnostics")
+		lenses_p = client.request("textDocument/codeLens", {"textDocument": {"uri": uri_p}})
+		titles_p = [l["command"]["title"] for l in lenses_p]
+		check(titles_p == ["Run test t_plus"], f"expected CodeLens for .doirp unit_test, got {lenses_p}", "textDocument/codeLens should work uniformly for DOIR+ frontends")
+	check(client.close() == 0, "the server did not exit cleanly", "exit after shutdown should return 0")
+
+
 def test_errors(server):
 	"""Unknown requests and malformed messages get JSON-RPC errors; exiting without shutdown exits 1."""
 	client = Client(server, [])
@@ -570,7 +640,7 @@ def test_errors(server):
 def main():
 	"""Runs every check; returns 0 if all pass."""
 	server = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "bin" / ("doir.exe" if sys.platform == "win32" else "doir")
-	tests = [test_encodings_and_diagnostics, test_incremental_edits, test_features, test_comptime, test_cross_file_modules, test_foreign_doirp_lsp, test_foreign_peg_lsp, test_errors]
+	tests = [test_encodings_and_diagnostics, test_incremental_edits, test_features, test_comptime, test_cross_file_modules, test_foreign_doirp_lsp, test_foreign_peg_lsp, test_testing_codelens_and_diagnostics, test_errors]
 	for test in tests:
 		try:
 			test(server)

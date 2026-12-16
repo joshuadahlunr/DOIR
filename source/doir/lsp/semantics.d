@@ -29,6 +29,7 @@ static import doir.core.strings;
 static import doir.core.types;
 static import doir.query;
 static import doir.source;
+static import doir.testing;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.tree;
@@ -294,7 +295,51 @@ bool describeIn(ref Workspace workspace, ref doir.query.QueryEngine engine, ref 
 	return appendFromEvaluation(workspace.base.semantics.evaluation, *engine.store, strings, root, declaration, at, out_);
 }
 
-/// Evaluates `file` incrementally against `workspace`'s shared base and emits semantic diagnostics (`WF-Term`, `WF-Order`, `B-Tail`, typing, resolution) into `manager`.
+/// Evaluates `file` incrementally against `workspace`'s shared base without emitting diagnostics, enabling ECRS queries such as CodeLens.
+///
+/// Params:
+///   workspace = Shared semantic workspace.
+///   engine = Session query engine.
+///   strings = Session string table.
+///   prelude = Prelude directory and optional `--module-root`.
+///   file = Open document `SourceFile` entity.
+///
+/// Returns: True on success, false on allocation refusal.
+/// Examples:
+/// ---
+/// static import doir.build;
+/// static import doir.core.strings;
+/// static import doir.query;
+/// static import doir.source;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// auto engine = doir.query.create(store);
+/// scope(exit) doir.query.free(engine);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// engine.strings = &strings;
+/// immutable file = doir.source.addFile(engine, strings, "t.doir");
+/// assert(doir.source.commit(engine, strings, file, "x : std.u8 = 5\n") == 0);
+/// Workspace workspace;
+/// scope(exit) free(workspace);
+/// assert(ensureDocumentEvaluated(workspace, engine, strings, doir.build.Prelude.init, file));
+/// ---
+bool ensureDocumentEvaluated(ref Workspace workspace, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const doir.build.Prelude prelude, ecrs.registry.EntityId file) {
+	if (prelude.directory.length == 0) return true;
+	if (doir.source.syntaxErrorCount(engine, file) > 0) return true;
+	immutable root = doir.source.rootOf(engine, file);
+	if (root == ecrs.registry.invalidEntity) return true;
+	const text = doir.source.textOf(engine, file);
+	if (needsStandaloneTowerBuild(*engine.store, strings, root, text)) return true;
+	if (!ensureSharedBase(workspace, engine, strings, prelude)) return false;
+	if (workspace.base.unreadable || workspace.base.tower.failed) return true;
+	if (!syncOpenFileEntry(workspace.base.semantics.evaluation, engine, strings, file, root, text)) return false;
+	workspace.base.comptime.programBytes = fp.rope.size(text);
+	return doir.build.evaluateDocument(workspace.base, root, doir.build.DocumentDiagnostics.silent);
+}
+
+/// Evaluates `file` incrementally against `workspace`'s shared base and emits semantic diagnostics (`WF-Term`, `WF-Order`, `B-Tail`, typing, resolution) and comptime unit-test failures into `manager`.
 /// Skips semantic checks when `prelude.directory` is empty, `file` has syntax errors, or `file` requires a standalone tower build.
 ///
 /// Params:
@@ -335,15 +380,18 @@ bool checkDocument(ref Workspace workspace, ref doir.query.QueryEngine engine, r
 	immutable root = doir.source.rootOf(engine, file);
 	if (root == ecrs.registry.invalidEntity) return true;
 	const text = doir.source.textOf(engine, file);
-	if (needsStandaloneBuild(*engine.store, strings, root, text)) return true;
+	if (needsStandaloneTowerBuild(*engine.store, strings, root, text)) return true;
 	if (!ensureSharedBase(workspace, engine, strings, prelude)) return false;
 	if (workspace.base.unreadable || workspace.base.tower.failed) return true;
+	if (!syncOpenFileEntry(workspace.base.semantics.evaluation, engine, strings, file, root, text)) return false;
 	workspace.base.comptime.programBytes = fp.rope.size(text);
 	diagnose.Manager* saved;
 	saved = engine.diagnostics;
 	engine.diagnostics = &manager;
 	scope(exit) engine.diagnostics = saved;
-	return doir.build.evaluateDocument(workspace.base, root, doir.build.DocumentDiagnostics.emit);
+	if (!doir.build.evaluateDocument(workspace.base, root, doir.build.DocumentDiagnostics.emit)) return false;
+	if (diagnose.hasErrors(manager)) return true;
+	return doir.testing.runComptimeTests(workspace.base, root, null, null, null, &manager);
 }
 
 /// Lowers and evaluates a foreign-language open document against `workspace`'s shared base, refreshing `file`'s `FileRoot` and emitting semantic diagnostics into `manager` when non-null.
@@ -401,7 +449,20 @@ bool checkForeignDocument(ref Workspace workspace, ref doir.query.QueryEngine en
 	engine.diagnostics = manager;
 	scope(exit) engine.diagnostics = saved;
 	immutable mode = manager !is null ? doir.build.DocumentDiagnostics.emit : doir.build.DocumentDiagnostics.silent;
-	return doir.build.evaluateDocument(workspace.base, root, mode);
+	if (!doir.build.evaluateDocument(workspace.base, root, mode)) return false;
+	if (manager !is null && !diagnose.hasErrors(*manager))
+		return doir.testing.runComptimeTests(workspace.base, root, null, null, null, manager);
+	return true;
+}
+
+private bool syncOpenFileEntry(ref doir.core.evaluation.Evaluation evaluation, ref doir.query.QueryEngine engine, ref const doir.core.strings.Strings strings, ecrs.registry.EntityId file, ecrs.registry.EntityId root, const fp.rope.Rope text) @trusted {
+	const source = ecrs.context.findComponent!(doir.components.source.SourceFile)(*engine.store, file);
+	const path = source is null ? "document.doir" : doir.core.strings.text(strings, source.path);
+	immutable total = fp.rope.size(text);
+	auto flat = fp.rope.text(text, 0, total);
+	if (flat.isNull && total != 0) return false;
+	scope(exit) if (!flat.isNull) fp.string.free(flat.get);
+	return syncForeignFileEntry(evaluation, root, path, flat.isNull ? "" : fp.string.slice(flat.get));
 }
 
 private bool syncForeignFileEntry(ref doir.core.evaluation.Evaluation evaluation, ecrs.registry.EntityId root, const(char)[] path, const(char)[] text) @trusted {
@@ -500,7 +561,29 @@ private bool appendFromEvaluation(ref doir.core.evaluation.Evaluation evaluation
 	return fp.string.append(out_, "\n\nvalue: `", folded.get.bits, "`");
 }
 
-// Whether `root` overrides the backends file, pastes files, or builds tower levels, requiring an isolated build instead of the shared base.
+// Whether `root` overrides backends, pastes files, uses language blocks, or builds tower levels (ignoring plain `std.import`).
+private bool needsStandaloneTowerBuild(ref const ecrs.context.Context store, ref const doir.core.strings.Strings strings, ecrs.registry.EntityId root, const fp.rope.Rope text) {
+	if (fp.rope.size(text) > 0) {
+		immutable firstEnd = fp.rope.lineEnd(text, 0);
+		auto firstLine = fp.rope.text(text, 0, firstEnd);
+		if (!firstLine.isNull) {
+			scope(exit) fp.string.free(firstLine.get);
+			const line = fp.string.slice(firstLine.get);
+			if (fp.string.startsWith(line, "//") && fp.string.find(line, "backends:") != fp.pointer.notFound) return true;
+		}
+	}
+	alias Tree = ecrs.tree.View!(doir.core.components.ast.Block, doir.core.limits.maxNesting + 2);
+	foreach (entity; fp.tree.nodes!(fp.tree.Order.preorder)(Tree(&store), root)) {
+		if (ecrs.context.hasComponent!(doir.core.components.ast.LanguageBlock)(store, entity)) return true;
+		const call = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(store, entity);
+		if (call is null) continue;
+		const callee = doir.core.strings.text(strings, call.name);
+		if (callee == "compiler.paste_file" || fp.string.startsWith(callee, "compiler.levels.")) return true;
+	}
+	return false;
+}
+
+// Whether `root` overrides the backends file, pastes files, imports modules, or builds tower levels, requiring an isolated build instead of the shared base.
 private bool needsStandaloneBuild(ref const ecrs.context.Context store, ref const doir.core.strings.Strings strings, ecrs.registry.EntityId root, const fp.rope.Rope text) {
 	if (fp.rope.size(text) > 0) {
 		immutable firstEnd = fp.rope.lineEnd(text, 0);

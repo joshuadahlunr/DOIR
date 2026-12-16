@@ -5,7 +5,9 @@
 ///     doir [-D"declaration"]... [--module-root dir] [--comptime-timeout seconds] file.doir...
 ///                                   check and build each file, writing the files the builds ask for, relative to the working directory, only if every build succeeds (`O-Artifact`); exit 1 if any file has an error
 ///     doir check [-D"declaration"]... [--module-root dir] [--comptime-timeout seconds] file.doir...
-///                                   check and evaluate each file as a build would, writing nothing
+///                                   check and evaluate each file as a build would, running discovered comptime `unit_test`s, writing nothing
+///     doir test [options] [files_or_dirs...]
+///                                   run comptime and synthesized runtime `unit_test` suites (`--filter`, `--tag`, `--target`, `--tap`, `--json`, `--jobs`)
 ///     doir --humanize [--interface-only] [-o out.doir] file.bin.doir
 ///                                   convert a `.bin.doir` module back into human-readable formatted `.doir` source
 ///     doir --debug-print [-D"declaration"]... [--module-root dir] [--comptime-timeout seconds] file.doir...
@@ -41,6 +43,7 @@ static import doir.parser;
 static import doir.printer;
 static import doir.query;
 static import doir.source;
+static import doir.testing;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.schedules;
@@ -343,6 +346,7 @@ private int buildSingle(ref doir.query.QueryEngine engine, ref doir.core.strings
 	if (!doir.build.openCommitted(build, engine, strings, prelude, file, doir.build.Role.program, fp.dynarray.slice(inputs.defines))) return outOfMemory();
 	build.comptime.timeout = inputs.comptimeTimeout;
 	build.comptime.host = inputs.comptimeHost;
+	build.runUnitTests = !writing;
 	if (inputs.verifyPasses) build.semantics.evaluation.verifyPasses = true;
 	immutable outcome = doir.build.evaluate(build);
 	if (outcome == doir.build.Outcome.refused || !doir.build.report(build, manager)) return outOfMemory();
@@ -663,7 +667,13 @@ private int runTargetCommand(int argc, char** argv, doir.build.Prelude prelude) 
 /// Returns: Result of the operation.
 extern(C) int main(int argc, char** argv) {
 	if (argc < 2) {
-		cast(void) fp.io.print(fp.io.Console.error, "usage: doir [-D\"declaration\"]... [--module-root dir] [--comptime-timeout seconds] file.doir...\n       doir check [-D\"declaration\"]... [--module-root dir] [--comptime-timeout seconds] file.doir...\n       doir --humanize [--interface-only] [-o out.doir] file.bin.doir\n       doir --debug-print [-D\"declaration\"]... [--module-root dir] [--comptime-timeout seconds] file.doir...\n       doir lsp [--module-root dir]\n"); // failing either way
+		cast(void) fp.io.print(fp.io.Console.error,
+			"usage: doir [-D\"declaration\"]... [--module-root dir] [--comptime-timeout seconds] file.doir...\n"
+			~ "       doir check [-D\"declaration\"]... [--module-root dir] [--comptime-timeout seconds] file.doir...\n"
+			~ "       doir test [--filter=s] [--tag=t] [--target=x86_linux|mizu|c11] [--tap|--json] [--jobs=N] [files_or_dirs...]\n"
+			~ "       doir --humanize [--interface-only] [-o out.doir] file.bin.doir\n"
+			~ "       doir --debug-print [-D\"declaration\"]... [--module-root dir] [--comptime-timeout seconds] file.doir...\n"
+			~ "       doir lsp [--module-root dir]\n"); // failing either way
 		return 1;
 	}
 	const mode = fp.string.slice(argv[1]);
@@ -678,6 +688,7 @@ extern(C) int main(int argc, char** argv) {
 	const userPrelude = doir.build.Prelude(fp.string.slice(prelude), null, null, fp.string.slice(overlay));
 	if (mode == "--humanize") return runHumanizeCommand(argc, argv, fp.string.slice(prelude));
 	if (mode == "--debug-print") return runDebugPrintCommand(argc, argv, userPrelude);
+	if (mode == "test") return doir.testing.runTestCommand(argc, argv, userPrelude);
 	if (mode == "run") return runTargetCommand(argc, argv, userPrelude);
 	if (mode == "lsp") {
 		const(char)[] lspModuleRoot = null;

@@ -55,6 +55,7 @@ static import doir.peg_frontend;
 static import doir.query;
 static import doir.semantics;
 static import doir.source;
+static import doir.testing;
 static import doir.tower;
 static import ecrs.context;
 static import ecrs.registry;
@@ -193,6 +194,9 @@ struct Build {
 	fp.dynarray.DynamicArray!(fp.string.String) extraPassImports; /// Extra pass-module paths imported by the parent build script for `explicitStdSchedule`; owned.
 	bool ignoreBuildRequests; /// True when evaluating a build script solely for its target definitions (`O-Build`).
 	bool emitAsLibrary; /// True when emitting root `export` / linker-metadata functions without a program root (`O-Build`).
+	bool runUnitTests; /// True when `evaluate` runs comptime-eligible `unit_test` queries (`doir check`, `doir test`, `doir lsp`).
+	const(char)[] testNameFilter = null; /// Optional name substring filter for `runUnitTests`, borrowed.
+	const(char)[] testTagFilter = null; /// Optional tag substring filter for `runUnitTests`, borrowed.
 	bool unreadable; /// Whether a file every build has could not be read, which is reported.
 	bool owned; /// True when `open` created `store`, `strings` and `engine`.
 }
@@ -546,6 +550,8 @@ Outcome evaluate(ref Build build) {
 	evaluation.checkTerminators = savedCheckTerm;
 	if (!evaluation.refused && !reportedError(build))
 		if (!runChecksForEvaluated(build, true)) evaluation.refused = true;
+	if (build.runUnitTests && !evaluation.refused && !reportedError(build))
+		if (!doir.testing.runComptimeTests(build, build.subject, build.testNameFilter, build.testTagFilter)) evaluation.refused = true;
 	if (!evaluation.refused && !reportedError(build))
 		if (!doir.multitarget.analyzeLiveness(build.multiTargetPlan, build.tower, *evaluation, build.subject)) evaluation.refused = true;
 	checkFormatImports(build);
@@ -1120,7 +1126,7 @@ private const(char)[] fileExtensionOf(const(char)[] path) {
 	return path[lastDot .. $];
 }
 
-// Creates a synthetic root Block holding one whole-file `LanguageBlock` entity keyed by the file's extension (`I-Language`).
+/// Creates a synthetic root Block holding one whole-file `LanguageBlock` entity keyed by the file's extension (`I-Language`).
 package(doir) ecrs.registry.EntityId createForeignDocumentRoot(ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, const(char)[] path, const(char)[] text) {
 	auto store = engine.store;
 	const ext = fileExtensionOf(path);
@@ -1416,11 +1422,24 @@ private bool replayBackendProfiles(ref Build build) {
 	return true;
 }
 
+// Whether `block` or any descendant contains a `LanguageBlock` requiring unpruned builtin frontends.
+// bounded: `doir.core.limits.maxNesting`, AST block nesting inside `build.subject`
+private bool blockUsesLanguageFrontend(ref const ecrs.context.Context store, ecrs.registry.EntityId block) {
+	if (block == ecrs.registry.invalidEntity) return false;
+	if (ecrs.context.hasComponent!(doir.core.components.ast.LanguageBlock)(store, block)) return true;
+	const entries = ecrs.context.findComponent!(doir.core.components.ast.Block)(store, block);
+	if (entries is null) return false;
+	foreach (entity; fp.dynarray.slice(entries.related))
+		if (blockUsesLanguageFrontend(store, entity)) return true;
+	return false;
+}
+
 // Resolves deferred backends and `standard.doir` (probing `_backends/*.bin.doir` and `_std/standard.bin.doir` caches first); false on refusal.
 private bool resolveDeferredBackendsAndStd(ref Build build, const Prelude prelude, bool sharedBase, ecrs.registry.EntityId builtin, const(char[])[] defines, StandardLoad backendsLoad, StandardLoad standardLoad, ref fp.string.String backendsOwnedText, ref fp.string.String stdOwnedText, ref ecrs.registry.EntityId backendsRoot, ref ecrs.registry.EntityId standardRoot) {
 	build.builtinDefinesHash = computeBuiltinDefinesHash(build, prelude, defines);
 	bool backendCacheHit = false;
-	if (backendsLoad == StandardLoad.deferred) {
+	immutable needsFrontends = build.keepAllBuiltinFrontends || blockUsesLanguageFrontend(*build.activeEngine.store, build.subject);
+	if (backendsLoad == StandardLoad.deferred && !needsFrontends) {
 		backendCacheHit = doir.module_cache.checkBackendCache(build.moduleCache, fp.string.slice(build.backendsPathOwned), fp.string.slice(backendsOwnedText), build.builtinDefinesHash, build.semantics.evaluation.readFile, build.cachedBackendBytes, build.cachedBackendMeta);
 	}
 	if (backendCacheHit) {
@@ -1982,6 +2001,16 @@ private void scanSubjectTargetUsage(ref const ecrs.context.Context store, ref co
 	foreach (entity; fp.dynarray.slice(entries.related)) {
 		if (const langBlock = ecrs.context.findComponent!(doir.core.components.ast.LanguageBlock)(store, entity))
 			markLanguageBlockUsage(*langBlock, strings, scan);
+		if (const constant = ecrs.context.findComponent!(doir.core.components.ast.ConstantVal)(store, entity)) {
+			if (constant.kind == doir.core.components.ast.ConstantVal.Kind.bytes) {
+				const text = doir.core.strings.text(strings, constant.bytesValue);
+				foreach (ref fe; fp.dynarray.slice(scan.frontends)) {
+					if (fe.extension.length > 0 && text.length >= fe.extension.length
+						&& equalAsciiLower(text[$ - fe.extension.length .. $], fe.extension))
+						fe.keep = true;
+				}
+			}
+		}
 		if (const call = ecrs.context.findComponent!(doir.core.components.ast.LookupCall)(store, entity)) {
 			const calleeName = doir.core.strings.text(strings, call.name);
 			const inputs = ecrs.context.findComponent!(doir.core.components.ast.LookupFunctionInputs)(store, entity);
@@ -2208,7 +2237,7 @@ private void evaluateAndFreezeLowerLevels(ref Build build, size_t skipIndex, boo
 		if (i == skipIndex || doir.semantics.isFrozen(build.semantics, i)) continue;
 		immutable root = evaluation.levels[i];
 		if (!doir.semantics.freezeLevel(build.semantics, i)) evaluation.refused = true;
-		if (!build.backendsFromCache && root == build.backendsRoot && doir.module_cache.isEnabled(build.moduleCache) && fp.dynarray.size(build.tower.targets) <= 1 && !reportedError(build))
+		if (!build.backendsFromCache && root == build.backendsRoot && doir.module_cache.isEnabled(build.moduleCache) && fp.dynarray.size(build.tower.targets) <= 1 && !build.keepAllBuiltinFrontends && fp.dynarray.size(build.tower.frontends) == 0 && !reportedError(build))
 			cast(void) doir.module_cache.saveBackendCache(build.moduleCache, *evaluation, build.emission, build.emit.core, root, fp.string.slice(build.backendsPathOwned), fp.string.slice(build.backendsTextOwned), build.builtinDefinesHash);
 		if (!build.standardFromCache && root == standardRoot(build) && evaluation.targetPointerBits == 64 && doir.module_cache.isEnabled(build.moduleCache) && fp.dynarray.size(build.tower.targets) <= 1 && !reportedError(build))
 			cast(void) doir.module_cache.saveStandardCache(build.moduleCache, *evaluation, root, fp.string.slice(build.standardPath), fp.string.slice(build.standardText));
@@ -2401,6 +2430,8 @@ private bool ownsQuery(ref const Build build, ecrs.registry.EntityId owner) {
 		return doir.core.evaluation.levelOf(build.semantics.evaluation, fileRootOf(build, key.key.related[0])) != fp.pointer.notFound;
 	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!CheckEntity)(*store, owner))
 		return doir.core.evaluation.levelOf(build.semantics.evaluation, fileRootOf(build, key.key.related[1])) != fp.pointer.notFound;
+	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!(doir.testing.RunComptimeTest))(*store, owner))
+		return doir.core.evaluation.levelOf(build.semantics.evaluation, fileRootOf(build, key.key.related[0])) != fp.pointer.notFound;
 	if (auto key = ecrs.context.findComponent!(doir.components.query.QueryKey!LibraryQuery)(*store, owner)) {
 		immutable routineRoot = fileRootOf(build, key.key.routine.related[0]);
 		if (doir.core.evaluation.levelOf(build.semantics.evaluation, routineRoot) != fp.pointer.notFound) return true;
@@ -2588,7 +2619,7 @@ private bool scanImportedModuleBindings(ref Build build) {
 	return true;
 }
 
-// Populates `build.frontends` from `build.tower` declarations without disturbing pre-registered C-API native host frontends.
+/// Populates `build.frontends` from `build.tower` declarations without disturbing pre-registered C-API native host frontends.
 package(doir) bool syncFrontendsFromTower(ref Build build) {
 	if (build.frontendsReady) return true;
 	if (!doir.frontend.registerBuiltinPegFrontend(build.frontends)) return false;
@@ -2715,7 +2746,7 @@ private ecrs.registry.EntityId findNextBuiltinPegBlock(ref const ecrs.context.Co
 	return ecrs.registry.invalidEntity;
 }
 
-// Expands built-in `language "peg"` / `.peg` blocks inside `root` ahead of tower scanning so `source` and `bind_frontend` are immediately visible to `doir.tower` (`I-Language`, Wave D).
+/// Expands built-in `language "peg"` / `.peg` blocks inside `root` ahead of tower scanning so `source` and `bind_frontend` are immediately visible to `doir.tower` (`I-Language`, Wave D).
 package(doir) bool expandBuiltinPegBlocks(ref Build build, ecrs.registry.EntityId root) {
 	auto store = build.activeEngine.store;
 	auto engine = build.activeEngine;
@@ -2789,7 +2820,7 @@ private bool reportUnknownFrontend(ref Build build, ecrs.registry.EntityId langE
 	return doir.core.evaluation.report(build.semantics.evaluation, langEntity, diagnose.Kind.error, fp.string.slice(message.get), "register a frontend with compiler.levels.bind_frontend, compiler.levels.bind_peg_frontend, or compiler.levels.bind_frontend_extension");
 }
 
-// Expands every `LanguageBlock` inside `root` before semantic evaluation (`I-Language`); false only on allocation refusal.
+/// Expands every `LanguageBlock` inside `root` before semantic evaluation (`I-Language`); false only on allocation refusal.
 package(doir) bool expandLanguageBlocks(ref Build build, ecrs.registry.EntityId root) {
 	if (!scanImportedModuleBindings(build) || !syncFrontendsFromTower(build)) return false;
 	auto store = build.activeEngine.store;

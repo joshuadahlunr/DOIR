@@ -51,7 +51,7 @@ static import std.typecons;
 enum size_t maxSpecializationKeys = 8;
 
 /// Maximum nesting depth of machine emitter bodies and helper calls (`REC-Bound`).
-enum size_t maxMachineDepth = 64;
+enum size_t maxMachineDepth = 512;
 
 /// Maximum runtime arguments bound in one machine emitter call or parallel-copy group.
 enum size_t maxMachineArguments = 32;

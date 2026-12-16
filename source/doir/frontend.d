@@ -751,7 +751,7 @@ size_t reportCstDiagnosticsToEvaluation(ref doir.core.evaluation.Evaluation eval
 /// Examples:
 /// ---
 /// static import parse.vm;
-/// immutable opts = scaledParseOptions(100, parse.vm.RecoveryAdvisor.init);
+/// auto opts = scaledParseOptions(100, parse.vm.RecoveryAdvisor.init);
 /// assert(opts.maxSteps >= parse.vm.defaultMaxSteps);
 /// ---
 parse.vm.ParseOptions scaledParseOptions(size_t sourceLength, parse.vm.RecoveryAdvisor advisor) {

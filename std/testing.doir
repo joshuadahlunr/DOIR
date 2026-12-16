@@ -1,0 +1,2275 @@
+// Pure-DOIR unit testing library (`AT-Type`, `AT-Query`, `RF-Args`, `AT-Source`, `DG-Report`, `DG-Assert`, `O-Build`, `H-Det`).
+// Discovers tests via plain ECRS attributes (`unit_test`, `test_stage`, `test_expect_trap`, `test_tags`), provides dual-stage `always_inline` soft assertions (`expect`, `expect_not_equal`, `expect_ir_valid`, `expect_hdet_parity`), and supplies a `bind_pass` (`std.testing.synthesize_runner`) that builds portable multi-target runtime runners (`x86_linux`, `mizu`, `c11`, freestanding) with filtering, tagging, parallel workers, trap isolation hooks, and TAP/JSON reporting.
+
+// Pure-DOIR unit testing attributes, assertions, and runtime runner synthesis (`AT-Query`, `DG-Report`).
+export testing : namespace = {
+	// Execution stage constants controlling where a discovered `unit_test` runs.
+	export stages : namespace = {
+		// Run at comptime when eligible and also include in synthesized runtime runners.
+		export auto : std.numbers.u8 = 0
+		// Run only at comptime (`doir check`, `doir lsp`, and comptime phase of `doir test`).
+		export comptime : std.numbers.u8 = 1
+		// Run only in synthesized runtime test runners (`doir test`).
+		export runtime : std.numbers.u8 = 2
+		// Require execution at both comptime and runtime (ideal for `H-Det` parity tests).
+		export both : std.numbers.u8 = 3
+	}
+
+	// Plain ECRS marker attribute identifying a unit test function (`AT-Type`, `AT-Query`).
+	export unit_test : type = {}
+
+	// Descriptive options layout for unit test metadata (`stage`, `expect_trap`, `tags`).
+	export test_options : type = {
+		// Target execution stage (`stages.auto`, `stages.comptime`, `stages.runtime`, or `stages.both`).
+		export stage : std.numbers.u8
+		// Non-zero when the test is expected to trap (via `DG-Assert`, `std.halt`, or signal).
+		export expect_trap : std.u1
+		// Comma-separated tag string used by `--tag` filtering.
+		export tags : compiler.byte_pointer
+	}
+
+	%8_attr : compiler.pointer_sized = 8
+	%64_attr : compiler.pointer_sized = 64
+	tag_byte : type = compiler.base_type(%8_attr, %8_attr)
+
+	// ECRS attribute type storing the execution stage (`stages.*`) of a `unit_test` (`AT-Type`).
+	export test_stage : type = compiler.base_type(%64_attr, %64_attr)
+	// ECRS attribute type storing whether a `unit_test` expects a trap (`0` or `1`) (`AT-Type`).
+	export test_expect_trap : type = compiler.base_type(%64_attr, %64_attr)
+	// ECRS attribute type storing comma-separated tags for a `unit_test` (`AT-Type`).
+	export test_tags : type = compiler.pointer(tag_byte)
+
+	unit_test_ent : compiler.entity = compiler.entity_of(unit_test)
+	test_stage_ent : compiler.entity = compiler.entity_of(test_stage)
+	test_expect_trap_ent : compiler.entity = compiler.entity_of(test_expect_trap)
+	test_tags_ent : compiler.entity = compiler.entity_of(test_tags)
+
+	// ECRS attribute ID for `unit_test` discovery via `compiler.attributes.query_{count, at}`.
+	export id_unit_test : compiler.pointer_sized = compiler.attributes.id_of_type(unit_test_ent)
+	// ECRS attribute ID for `test_stage` (`0=auto`, `1=comptime`, `2=runtime`, `3=both`).
+	export id_test_stage : compiler.pointer_sized = compiler.attributes.id_of_type(test_stage_ent)
+	// ECRS attribute ID for `test_expect_trap` (`0=normal`, `1=expect trap`).
+	export id_test_expect_trap : compiler.pointer_sized = compiler.attributes.id_of_type(test_expect_trap_ent)
+	// ECRS attribute ID for `test_tags` (`compiler.byte_pointer` tag list).
+	export id_test_tags : compiler.pointer_sized = compiler.attributes.id_of_type(test_tags_ent)
+
+	// Bound pass names for `compiler.levels.lower_to` and explicit runner synthesis (`L-Bind`).
+	export pass_names : namespace = {
+		// Rewrites `run_discovered_tests` / `run_discovered_tests_with_trap` calls into static test tables and runner invocations.
+		export synthesize_runner : compiler.byte_pointer = "std.testing.synthesize_runner"
+	}
+
+	// Go-style per-test assertion state supporting multiple soft failures without aborting (`DG-Report`).
+	export context : type = {
+		// Total assertions evaluated in this test invocation.
+		export check_count : std.numbers.u64
+		// Number of failed assertions recorded in this test invocation.
+		export failed_count : std.numbers.u64
+		// First failing source line recorded in this test invocation, or `0` if none.
+		export first_fail_line : std.numbers.u64
+		// When non-zero, suppresses per-assertion failure printing at runtime.
+		export quiet : std.u1
+	}
+
+	// Pointer to a `testing.context` passed into `(ctx: testing.context_ptr) -> void` tests.
+	export context_ptr : type = std.types.pointer(context)
+
+	// Function type for zero-argument unit tests (`() -> void`).
+	export void_test_t : type = () -> void
+	// Function pointer to a zero-argument unit test.
+	export void_test_ptr : type = std.types.function_pointer(void_test_t)
+	// Function type for context-receiving unit tests (`(ctx: context_ptr) -> void`).
+	export ctx_test_t : type = (ctx: context_ptr) -> void
+	// Function pointer to a context-receiving unit test.
+	export ctx_test_ptr : type = std.types.function_pointer(ctx_test_t)
+	// Callback type for platform trap isolation (e.g., POSIX `fork`/`waitpid`), returning `1` if the test trapped.
+	export trap_runner_t : type = (fn_addr: std.byte_pointer, has_ctx: std.u1, ctx: context_ptr) -> std.u1
+	// Function pointer to a platform trap-isolation callback.
+	export trap_runner_ptr : type = std.types.function_pointer(trap_runner_t)
+
+	// Runtime descriptor entry synthesized for each discovered unit test (`FP-Address`, `MEM-Static`).
+	export test_entry : type = {
+		// Human-readable test name from `compiler.attributes.core.name`.
+		export name : std.byte_pointer
+		// Source file path from `compiler.attributes.core.location`.
+		export file : std.byte_pointer
+		// 1-based source line number from `compiler.attributes.core.location`.
+		export line : std.numbers.u64
+		// Comma-separated tags string from `test_tags`, or empty string.
+		export tags : std.byte_pointer
+		// Non-zero when this test expects a trap/signal (`expect_trap`).
+		export expect_trap : std.u1
+		// Non-zero when this test takes a `testing.context_ptr` parameter.
+		export has_ctx : std.u1
+		// Runtime code address of the test function (`std.functions.address`).
+		export fn_addr : std.byte_pointer
+	}
+
+	// Pointer to an array of `test_entry` descriptors.
+	export test_entry_ptr : type = std.types.pointer(test_entry)
+
+	// Marks function entity `fn_entity` as a `unit_test` with default options (`stages.auto`).
+	mark_test_t : type = (fn_entity: compiler.entity) -> void
+	_ : type = compiler.always_comptime(mark_test_t)
+	_ : type = std.functions.never_inline(mark_test_t)
+	// Marks `fn_entity` as a discoverable `unit_test` in the ECRS store (`AT-Set`).
+	export mark_test : mark_test_t = {
+		_ : compiler.entity = compiler.attributes.mark(fn_entity, id_unit_test)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Marks function entity `fn_entity` as a `unit_test` with explicit stage, trap expectation, and tags.
+	mark_test_options_t : type = (fn_entity: compiler.entity, stage: std.numbers.u8, expect_trap: std.u1, tags: compiler.byte_pointer) -> void
+	_ : type = compiler.always_comptime(mark_test_options_t)
+	_ : type = std.functions.never_inline(mark_test_options_t)
+	// Marks `fn_entity` with `unit_test` and explicit `stage`, `expect_trap`, and `tags` ECRS attributes (`AT-Set`).
+	export mark_test_options : mark_test_options_t = {
+		_ : compiler.entity = compiler.attributes.mark(fn_entity, id_unit_test)
+		stage_ps : compiler.pointer_sized = std.numbers.widen(stage)
+		_ : compiler.pointer_sized = compiler.attributes.set(fn_entity, id_test_stage, stage_ps)
+		trap_ps : compiler.pointer_sized = std.numbers.widen(expect_trap)
+		_ : compiler.pointer_sized = compiler.attributes.set(fn_entity, id_test_expect_trap, trap_ps)
+		_ : compiler.byte_pointer = compiler.attributes.set(fn_entity, id_test_tags, tags)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Value-level inline registration helper marking `fn_val` as a `unit_test` (`stages.auto`).
+	test_fn_t : type = (T: deduced type, fn_val: T) -> T
+	_ : type = compiler.always_comptime(test_fn_t)
+	_ : type = std.functions.always_inline(test_fn_t)
+	// Registers `fn_val` as a `unit_test` with default options and returns `fn_val`.
+	export test_fn : test_fn_t = {
+		fe : compiler.entity = std.meta.entity_of(fn_val)
+		_ : void = mark_test(fe)
+		_ : _ = std.return(fn_val)
+	}
+
+	// Value-level inline registration helper marking `fn_val` with explicit `stage`, `expect_trap`, and `tags`.
+	test_fn_with_t : type = (T: deduced type, fn_val: T, stage: std.numbers.u8, expect_trap: std.u1, tags: std.c_string) -> T
+	_ : type = compiler.always_comptime(test_fn_with_t)
+	_ : type = std.functions.always_inline(test_fn_with_t)
+	// Registers `fn_val` as a `unit_test` with explicit stage, trap expectation, and tags, returning `fn_val`.
+	export test_fn_with : test_fn_with_t = {
+		fe : compiler.entity = std.meta.entity_of(fn_val)
+		host_tags : compiler.byte_pointer = compiler.retype_string(tags)
+		_ : void = mark_test_options(fe, stage, expect_trap, host_tags)
+		_ : _ = std.return(fn_val)
+	}
+
+	// Queries how many `unit_test` entities exist inside `scope` (or whole store for `compiler.invalid_entity`).
+	discovered_count_t : type = (scope: compiler.entity) -> compiler.pointer_sized
+	_ : type = compiler.always_comptime(discovered_count_t)
+	// Returns the number of `unit_test` entities within `scope` (`AT-Query`).
+	export discovered_count : discovered_count_t = {
+		cnt : compiler.pointer_sized = compiler.attributes.query_count(scope, id_unit_test)
+		_ : _ = std.return(cnt)
+	}
+
+	// Queries the `index`-th `unit_test` entity inside `scope`.
+	discovered_at_t : type = (scope: compiler.entity, index: compiler.pointer_sized) -> compiler.entity
+	_ : type = compiler.always_comptime(discovered_at_t)
+	// Returns the `index`-th `unit_test` entity within `scope` (`AT-Query`).
+	export discovered_at : discovered_at_t = {
+		ent : compiler.entity = compiler.attributes.query_at(scope, id_unit_test, index)
+		_ : _ = std.return(ent)
+	}
+
+	// Initializes a `testing.context` to zero checks, zero failures, and verbose runtime reporting.
+	init_context_t : type = (ctx: context_ptr) -> void
+	_ : type = std.functions.always_inline(init_context_t)
+	// Zero-initializes all fields of `ctx` (usable at both comptime and runtime).
+	export init_context : init_context_t = {
+		f_checks : std.meta.entity = std.meta.entity_of(context.check_count)
+		f_fails : std.meta.entity = std.meta.entity_of(context.failed_count)
+		f_line : std.meta.entity = std.meta.entity_of(context.first_fail_line)
+		f_quiet : std.meta.entity = std.meta.entity_of(context.quiet)
+		z64 : std.numbers.u64 = 0
+		z64_v : std.numbers.u64 = std.comptime_to_runtime_if_needed(z64)
+		z1 : std.u1 = std.false
+		z1_v : std.u1 = std.comptime_to_runtime_if_needed(z1)
+		_ : std.numbers.u64 = std.pointers.store_field(ctx, f_checks, z64_v)
+		_ : std.numbers.u64 = std.pointers.store_field(ctx, f_fails, z64_v)
+		_ : std.numbers.u64 = std.pointers.store_field(ctx, f_line, z64_v)
+		_ : std.u1 = std.pointers.store_field(ctx, f_quiet, z1_v)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Returns `1` when `ctx.failed_count == 0`, else `0`.
+	passed_t : type = (ctx: context_ptr) -> std.u1
+	_ : type = std.functions.always_inline(passed_t)
+	// Returns `std.true` if no failures have been recorded in `ctx`.
+	export passed : passed_t = {
+		f_fails : std.meta.entity = std.meta.entity_of(context.failed_count)
+		fails : std.numbers.u64 = std.pointers.load_field(ctx, f_fails)
+		z64 : std.numbers.u64 = 0
+		z64_v : std.numbers.u64 = std.comptime_to_runtime_if_needed(z64)
+		ok : std.u1 = std.integer.is_equal(fails, z64_v)
+		_ : _ = std.return(ok)
+	}
+
+	// Default trap-isolation callback for targets without POSIX `fork()` (always returns `0`).
+	export no_trap_runner : trap_runner_t = {
+		no_c : std.u1 = std.false
+		no_rt : std.u1 = std.comptime_to_runtime(no_c)
+		_ : _ = std.return(no_rt)
+	}
+
+	// Placeholder prototype rewritten by `synthesize_runner` to run all discovered runtime tests without trap isolation.
+	run_discovered_tests_t : type = () -> std.numbers.u64
+	_ : type = std.types.never_comptime(run_discovered_tests_t)
+	// Placeholder call rewritten by `std.testing.synthesize_runner` to run all discovered runtime tests.
+	export run_discovered_tests : run_discovered_tests_t
+
+	// Placeholder prototype rewritten by `synthesize_runner` to run all discovered runtime tests with `trap_fn`.
+	run_discovered_tests_with_trap_t : type = (trap_fn: trap_runner_ptr) -> std.numbers.u64
+	_ : type = std.types.never_comptime(run_discovered_tests_with_trap_t)
+	// Placeholder call rewritten by `std.testing.synthesize_runner` using `trap_fn` for `expect_trap` tests.
+	export run_discovered_tests_with_trap : run_discovered_tests_with_trap_t
+
+	detail : namespace = {
+		u8_ptr : type = std.types.pointer(std.numbers.u8)
+		u64_ptr : type = std.types.pointer(std.numbers.u64)
+		ps_ptr : type = std.types.pointer(std.pointer_sized)
+		u1_ptr : type = std.types.pointer(std.u1)
+		c_ps_ptr : type = std.types.pointer(compiler.pointer_sized)
+		ent_ptr : type = std.types.pointer(compiler.entity)
+
+		f_ctx_checks : std.meta.entity = std.meta.entity_of(context.check_count)
+		f_ctx_fails : std.meta.entity = std.meta.entity_of(context.failed_count)
+		f_ctx_line : std.meta.entity = std.meta.entity_of(context.first_fail_line)
+		f_ctx_quiet : std.meta.entity = std.meta.entity_of(context.quiet)
+
+		f_ent_name : std.meta.entity = std.meta.entity_of(test_entry.name)
+		f_ent_file : std.meta.entity = std.meta.entity_of(test_entry.file)
+		f_ent_line : std.meta.entity = std.meta.entity_of(test_entry.line)
+		f_ent_tags : std.meta.entity = std.meta.entity_of(test_entry.tags)
+		f_ent_trap : std.meta.entity = std.meta.entity_of(test_entry.expect_trap)
+		f_ent_has_ctx : std.meta.entity = std.meta.entity_of(test_entry.has_ctx)
+		f_ent_fn : std.meta.entity = std.meta.entity_of(test_entry.fn_addr)
+
+		f_loc_file : compiler.entity = compiler.entity_of(compiler.attributes.core.location.file)
+		f_loc_line : compiler.entity = compiler.entity_of(compiler.attributes.core.location.start_line)
+		f_loc_col : compiler.entity = compiler.entity_of(compiler.attributes.core.location.start_column)
+		f_name_text : compiler.entity = compiler.entity_of(compiler.attributes.core.name.text)
+		f_flags_bits : compiler.entity = compiler.entity_of(compiler.attributes.core.flags.bits)
+		f_blk_cnt : compiler.entity = compiler.entity_of(compiler.attributes.core.block.count)
+		f_ci_callee : compiler.entity = compiler.entity_of(compiler.attributes.core.call_information.callee)
+		f_ci_argc : compiler.entity = compiler.entity_of(compiler.attributes.core.call_information.argument_count)
+		f_ty_ent : compiler.entity = compiler.entity_of(compiler.attributes.core.type_of.type_entity)
+		f_sig_pcnt : compiler.entity = compiler.entity_of(compiler.attributes.core.function_signature.parameter_count)
+		f_td_stride : compiler.entity = compiler.entity_of(compiler.attributes.core.type_definition.stride_bits)
+
+		// Extracts the 1-based start line from `site`'s `core.location`, or `0` if absent.
+		site_line_of_t : type = (site: compiler.entity) -> std.numbers.u64
+		_ : type = compiler.always_comptime(site_line_of_t)
+		_ : type = std.functions.never_inline(site_line_of_t)
+		site_line_of : site_line_of_t = {
+			has_loc : std.u1 = compiler.attributes.has(site, compiler.attributes.core.id_location)
+			yes_b : block = {
+				loc : compiler.attributes.core.location = compiler.attributes.get(site, compiler.attributes.core.id_location)
+				ln_ps : compiler.pointer_sized = compiler.field_of(loc, f_loc_line)
+				ln_u64 : std.numbers.u64 = std.numbers.widen(ln_ps)
+				_ : _ = std.block_result(ln_u64)
+			}
+			no_b : block = {
+				z : std.numbers.u64 = 0
+				_ : _ = std.block_result(z)
+			}
+			out : std.numbers.u64 = std.if(has_loc, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Reads the `core.name` of argument `arg_idx` of call `site`, or empty string if unnamed.
+		arg_name_of_t : type = (site: compiler.entity, arg_idx: compiler.pointer_sized) -> compiler.byte_pointer
+		_ : type = compiler.always_comptime(arg_name_of_t)
+		_ : type = std.functions.never_inline(arg_name_of_t)
+		arg_name_of : arg_name_of_t = {
+			empty : compiler.byte_pointer = ""
+			has_ci : std.u1 = compiler.attributes.has(site, compiler.attributes.core.id_call_information)
+			yes_ci : block = {
+				ci : compiler.attributes.core.call_information = compiler.attributes.get(site, compiler.attributes.core.id_call_information)
+				argc : compiler.pointer_sized = compiler.field_of(ci, f_ci_argc)
+				in_rng : std.u1 = std.integer.is_less(arg_idx, argc)
+				in_b : block = {
+					arg_e : compiler.entity = compiler.builder.argument_at(site, arg_idx)
+					has_n : std.u1 = compiler.attributes.has(arg_e, compiler.attributes.core.id_name)
+					n_yes : block = {
+						nm : compiler.attributes.core.name = compiler.attributes.get(arg_e, compiler.attributes.core.id_name)
+						txt : compiler.byte_pointer = compiler.field_of(nm, f_name_text)
+						_ : _ = std.block_result(txt)
+					}
+					n_no : block = { _ : _ = std.block_result(empty) ; }
+					r2 : compiler.byte_pointer = std.if(has_n, n_yes, n_no)
+					_ : _ = std.block_result(r2)
+				}
+				out_b : block = { _ : _ = std.block_result(empty) ; }
+				r1 : compiler.byte_pointer = std.if(in_rng, in_b, out_b)
+				_ : _ = std.block_result(r1)
+			}
+			no_ci : block = { _ : _ = std.block_result(empty) ; }
+			out : compiler.byte_pointer = std.if(has_ci, yes_ci, no_ci)
+			_ : _ = std.return(out)
+		}
+
+		// Formats `"<file>:<line>:<col> (<expr>): <msg>"` at comptime from `AT-Source` and `RF-Args`.
+		format_site_message_t : type = (site: compiler.entity, idx_a: compiler.pointer_sized, idx_b: compiler.pointer_sized, op_sep: compiler.byte_pointer, msg: compiler.byte_pointer) -> compiler.byte_pointer
+		_ : type = compiler.always_comptime(format_site_message_t)
+		_ : type = std.functions.never_inline(format_site_message_t)
+		format_site_message : format_site_message_t = {
+			empty : compiler.byte_pointer = ""
+			colon : compiler.byte_pointer = ":"
+			sp_lp : compiler.byte_pointer = " ("
+			rp : compiler.byte_pointer = ")"
+			col_sp : compiler.byte_pointer = ": "
+			has_loc : std.u1 = compiler.attributes.has(site, compiler.attributes.core.id_location)
+			loc_yes : block = {
+				loc : compiler.attributes.core.location = compiler.attributes.get(site, compiler.attributes.core.id_location)
+				f_txt : compiler.byte_pointer = compiler.field_of(loc, f_loc_file)
+				ln_ps : compiler.pointer_sized = compiler.field_of(loc, f_loc_line)
+				cl_ps : compiler.pointer_sized = compiler.field_of(loc, f_loc_col)
+				ln_64 : compiler.u64 = std.numbers.widen(ln_ps)
+				cl_64 : compiler.u64 = std.numbers.widen(cl_ps)
+				ln_s : compiler.byte_pointer = compiler.builder.string_from_u64(ln_64)
+				cl_s : compiler.byte_pointer = compiler.builder.string_from_u64(cl_64)
+				s1 : compiler.byte_pointer = compiler.builder.string_concat(f_txt, colon)
+				s2 : compiler.byte_pointer = compiler.builder.string_concat(s1, ln_s)
+				s3 : compiler.byte_pointer = compiler.builder.string_concat(s2, colon)
+				s4 : compiler.byte_pointer = compiler.builder.string_concat(s3, cl_s)
+				_ : _ = std.block_result(s4)
+			}
+			loc_no : block = {
+				unk : compiler.byte_pointer = "<unknown>:0:0"
+				_ : _ = std.block_result(unk)
+			}
+			loc_part : compiler.byte_pointer = std.if(has_loc, loc_yes, loc_no)
+
+			zero_ps : compiler.pointer_sized = 0
+			na : compiler.byte_pointer = arg_name_of(site, idx_a)
+			na_len : compiler.pointer_sized = compiler.builder.string_length(na)
+			has_na : std.u1 = std.integer.is_greater(na_len, zero_ps)
+			sep_len : compiler.pointer_sized = compiler.builder.string_length(op_sep)
+			has_sep : std.u1 = std.integer.is_greater(sep_len, zero_ps)
+			expr_yes : block = {
+				two_yes : block = {
+					nb : compiler.byte_pointer = arg_name_of(site, idx_b)
+					nb_len : compiler.pointer_sized = compiler.builder.string_length(nb)
+					has_nb : std.u1 = std.integer.is_greater(nb_len, zero_ps)
+					both_b : block = {
+						e1 : compiler.byte_pointer = compiler.builder.string_concat(sp_lp, na)
+						e2 : compiler.byte_pointer = compiler.builder.string_concat(e1, op_sep)
+						e3 : compiler.byte_pointer = compiler.builder.string_concat(e2, nb)
+						e4 : compiler.byte_pointer = compiler.builder.string_concat(e3, rp)
+						_ : _ = std.block_result(e4)
+					}
+					one_b : block = {
+						e1 : compiler.byte_pointer = compiler.builder.string_concat(sp_lp, na)
+						e2 : compiler.byte_pointer = compiler.builder.string_concat(e1, rp)
+						_ : _ = std.block_result(e2)
+					}
+					r2 : compiler.byte_pointer = std.if(has_nb, both_b, one_b)
+					_ : _ = std.block_result(r2)
+				}
+				two_no : block = {
+					e1 : compiler.byte_pointer = compiler.builder.string_concat(sp_lp, na)
+					e2 : compiler.byte_pointer = compiler.builder.string_concat(e1, rp)
+					_ : _ = std.block_result(e2)
+				}
+				r1 : compiler.byte_pointer = std.if(has_sep, two_yes, two_no)
+				_ : _ = std.block_result(r1)
+			}
+			expr_no : block = { _ : _ = std.block_result(empty) ; }
+			expr_part : compiler.byte_pointer = std.if(has_na, expr_yes, expr_no)
+
+			p1 : compiler.byte_pointer = compiler.builder.string_concat(loc_part, expr_part)
+			p2 : compiler.byte_pointer = compiler.builder.string_concat(p1, col_sp)
+			full : compiler.byte_pointer = compiler.builder.string_concat(p2, msg)
+			_ : _ = std.return(full)
+		}
+
+		// Comptime soft-assertion recorder: updates `ctx` and emits a non-aborting error diagnostic at `site`.
+		record_comptime_check_t : type = (ctx: context_ptr, cond: std.u1, site: compiler.entity, formatted: compiler.byte_pointer, fail_line: std.numbers.u64) -> std.u1
+		_ : type = compiler.always_comptime(record_comptime_check_t)
+		_ : type = std.functions.never_inline(record_comptime_check_t)
+		record_comptime_check : record_comptime_check_t = {
+			one64 : std.numbers.u64 = 1
+			zero64 : std.numbers.u64 = 0
+			old_c : std.numbers.u64 = std.pointers.load_field(ctx, f_ctx_checks)
+			new_c : std.numbers.u64 = std.integer.add(old_c, one64)
+			_ : std.numbers.u64 = std.pointers.store_field(ctx, f_ctx_checks, new_c)
+			pass_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			fail_b : block = {
+				old_f : std.numbers.u64 = std.pointers.load_field(ctx, f_ctx_fails)
+				new_f : std.numbers.u64 = std.integer.add(old_f, one64)
+				_ : std.numbers.u64 = std.pointers.store_field(ctx, f_ctx_fails, new_f)
+				old_l : std.numbers.u64 = std.pointers.load_field(ctx, f_ctx_line)
+				no_l : std.u1 = std.integer.is_equal(old_l, zero64)
+				set_l : block = {
+					_ : std.numbers.u64 = std.pointers.store_field(ctx, f_ctx_line, fail_line)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(no_l, set_l, pass_b)
+				sev_err : compiler.byte = 2
+				help_txt : compiler.byte_pointer = "check the failing expectation in this unit test"
+				_ : compiler.entity = compiler.builder.report_diagnostic(sev_err, formatted, help_txt, site)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(cond, pass_b, fail_b)
+			_ : _ = std.return(cond)
+		}
+
+		// Runtime soft-assertion recorder: updates `ctx` and prints pre-formatted `file:line:col` failure text.
+		record_runtime_check_t : type = (ctx: context_ptr, cond: std.u1, formatted_line: std.byte_pointer, fail_line: std.numbers.u64) -> std.u1
+		_ : type = std.types.never_comptime(record_runtime_check_t)
+		record_runtime_check : record_runtime_check_t = {
+			one_c : std.numbers.u64 = 1
+			zero_c : std.numbers.u64 = 0
+			one_rt : std.numbers.u64 = std.comptime_to_runtime(one_c)
+			zero_rt : std.numbers.u64 = std.comptime_to_runtime(zero_c)
+			old_c : std.numbers.u64 = std.pointers.load_field(ctx, f_ctx_checks)
+			new_c : std.numbers.u64 = std.integer.add(old_c, one_rt)
+			_ : std.numbers.u64 = std.pointers.store_field(ctx, f_ctx_checks, new_c)
+			pass_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			fail_b : block = {
+				old_f : std.numbers.u64 = std.pointers.load_field(ctx, f_ctx_fails)
+				new_f : std.numbers.u64 = std.integer.add(old_f, one_rt)
+				_ : std.numbers.u64 = std.pointers.store_field(ctx, f_ctx_fails, new_f)
+				old_l : std.numbers.u64 = std.pointers.load_field(ctx, f_ctx_line)
+				no_l : std.u1 = std.integer.is_equal(old_l, zero_rt)
+				set_l : block = {
+					_ : std.numbers.u64 = std.pointers.store_field(ctx, f_ctx_line, fail_line)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(no_l, set_l, pass_b)
+				q : std.u1 = std.pointers.load_field(ctx, f_ctx_quiet)
+				not_q : std.u1 = std.logical_not(q)
+				prt_b : block = {
+					_ : std.os.result = std.os.files.print(formatted_line)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(not_q, prt_b, pass_b)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(cond, pass_b, fail_b)
+			_ : _ = std.return(cond)
+		}
+
+		// Writes name, file, and line metadata of `test_entry` slot `table[index]` (<= 6 args for all ABIs).
+		write_entry_meta_t : type = (table: test_entry_ptr, index: std.pointer_sized, name: std.byte_pointer, file: std.byte_pointer, line: std.numbers.u64) -> void
+		_ : type = std.types.never_comptime(write_entry_meta_t)
+		write_entry_meta : write_entry_meta_t = {
+			slot : test_entry_ptr = std.pointers.element_pointer(table, index)
+			_ : std.byte_pointer = std.pointers.store_field(slot, f_ent_name, name)
+			_ : std.byte_pointer = std.pointers.store_field(slot, f_ent_file, file)
+			_ : std.numbers.u64 = std.pointers.store_field(slot, f_ent_line, line)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Writes tags, trap flag, context flag, and code address of `test_entry` slot `table[index]` (<= 6 args for all ABIs).
+		write_entry_exec_t : type = (table: test_entry_ptr, index: std.pointer_sized, tags: std.byte_pointer, expect_trap: std.u1, has_ctx: std.u1, fn_addr: std.byte_pointer) -> void
+		_ : type = std.types.never_comptime(write_entry_exec_t)
+		write_entry_exec : write_entry_exec_t = {
+			slot : test_entry_ptr = std.pointers.element_pointer(table, index)
+			_ : std.byte_pointer = std.pointers.store_field(slot, f_ent_tags, tags)
+			_ : std.u1 = std.pointers.store_field(slot, f_ent_trap, expect_trap)
+			_ : std.u1 = std.pointers.store_field(slot, f_ent_has_ctx, has_ctx)
+			_ : std.byte_pointer = std.pointers.store_field(slot, f_ent_fn, fn_addr)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Runtime byte string helpers for runner CLI parsing, filtering, and TAP/JSON printing.
+		str_len_t : type = (s: std.byte_pointer) -> std.pointer_sized
+		_ : type = std.types.never_comptime(str_len_t)
+		str_len : str_len_t = {
+			c0 : std.pointer_sized = 0
+			c1 : std.pointer_sized = 1
+			z8 : std.byte = 0
+			r0 : std.pointer_sized = std.comptime_to_runtime(c0)
+			r1 : std.pointer_sized = std.comptime_to_runtime(c1)
+			rz8 : std.byte = std.comptime_to_runtime(z8)
+			is_n : std.u1 = std.pointers.is_null(s)
+			null_b : block = { _ : _ = std.return(r0) ; }
+			noop : block = { _ : _ = std.block_result(std.nothing) ; }
+			_ : void = std.if(is_n, null_b, noop)
+			i_s : ps_ptr = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(i_s, r0)
+			cond : block = {
+				i : std.pointer_sized = std.pointers.load(i_s)
+				p : std.byte_pointer = std.pointers.element_pointer(s, i)
+				ch : std.byte = std.pointers.load(p)
+				ok : std.u1 = std.integer.is_not_equal(ch, rz8)
+				_ : _ = std.block_result(ok)
+			}
+			step : block = {
+				i : std.pointer_sized = std.pointers.load(i_s)
+				ni : std.pointer_sized = std.integer.add(i, r1)
+				_ : std.pointer_sized = std.pointers.store(i_s, ni)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, step)
+			out : std.pointer_sized = std.pointers.load(i_s)
+			_ : _ = std.return(out)
+		}
+
+		str_starts_with_t : type = (s: std.byte_pointer, prefix: std.byte_pointer) -> std.u1
+		_ : type = std.types.never_comptime(str_starts_with_t)
+		str_starts_with : str_starts_with_t = {
+			c0 : std.pointer_sized = 0
+			c1 : std.pointer_sized = 1
+			z8 : std.byte = 0
+			r0 : std.pointer_sized = std.comptime_to_runtime(c0)
+			r1 : std.pointer_sized = std.comptime_to_runtime(c1)
+			rz8 : std.byte = std.comptime_to_runtime(z8)
+			rt_t : std.u1 = std.comptime_to_runtime(std.true)
+			rt_f : std.u1 = std.comptime_to_runtime(std.false)
+			i_s : ps_ptr = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(i_s, r0)
+			res_s : u1_ptr = std.stack.allocate(std.u1)
+			_ : std.u1 = std.pointers.store(res_s, rt_t)
+			done_s : u1_ptr = std.stack.allocate(std.u1)
+			_ : std.u1 = std.pointers.store(done_s, rt_f)
+			cond : block = {
+				d : std.u1 = std.pointers.load(done_s)
+				go : std.u1 = std.logical_not(d)
+				_ : _ = std.block_result(go)
+			}
+			step : block = {
+				i : std.pointer_sized = std.pointers.load(i_s)
+				pp : std.byte_pointer = std.pointers.element_pointer(prefix, i)
+				pc : std.byte = std.pointers.load(pp)
+				end_p : std.u1 = std.integer.is_equal(pc, rz8)
+				end_b : block = {
+					_ : std.u1 = std.pointers.store(done_s, rt_t)
+					_ : _ = std.block_result(std.nothing)
+				}
+				cmp_b : block = {
+					sp : std.byte_pointer = std.pointers.element_pointer(s, i)
+					sc : std.byte = std.pointers.load(sp)
+					eq : std.u1 = std.integer.is_equal(sc, pc)
+					eq_b : block = {
+						ni : std.pointer_sized = std.integer.add(i, r1)
+						_ : std.pointer_sized = std.pointers.store(i_s, ni)
+						_ : _ = std.block_result(std.nothing)
+					}
+					ne_b : block = {
+						_ : std.u1 = std.pointers.store(res_s, rt_f)
+						_ : std.u1 = std.pointers.store(done_s, rt_t)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(eq, eq_b, ne_b)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(end_p, end_b, cmp_b)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, step)
+			out : std.u1 = std.pointers.load(res_s)
+			_ : _ = std.return(out)
+		}
+
+		str_equal_t : type = (a: std.byte_pointer, b: std.byte_pointer) -> std.u1
+		_ : type = std.types.never_comptime(str_equal_t)
+		str_equal : str_equal_t = {
+			la : std.pointer_sized = str_len(a)
+			lb : std.pointer_sized = str_len(b)
+			same_l : std.u1 = std.integer.is_equal(la, lb)
+			yes_b : block = {
+				sw : std.u1 = str_starts_with(a, b)
+				_ : _ = std.block_result(sw)
+			}
+			no_b : block = {
+				rf : std.u1 = std.comptime_to_runtime(std.false)
+				_ : _ = std.block_result(rf)
+			}
+			out : std.u1 = std.if(same_l, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		str_contains_t : type = (haystack: std.byte_pointer, needle: std.byte_pointer) -> std.u1
+		_ : type = std.types.never_comptime(str_contains_t)
+		str_contains : str_contains_t = {
+			c0 : std.pointer_sized = 0
+			c1 : std.pointer_sized = 1
+			r0 : std.pointer_sized = std.comptime_to_runtime(c0)
+			r1 : std.pointer_sized = std.comptime_to_runtime(c1)
+			rt_t : std.u1 = std.comptime_to_runtime(std.true)
+			rt_f : std.u1 = std.comptime_to_runtime(std.false)
+			nl : std.pointer_sized = str_len(needle)
+			empty_n : std.u1 = std.integer.is_equal(nl, r0)
+			empty_b : block = { _ : _ = std.return(rt_t) ; }
+			noop : block = { _ : _ = std.block_result(std.nothing) ; }
+			_ : void = std.if(empty_n, empty_b, noop)
+			hl : std.pointer_sized = str_len(haystack)
+			too_short : std.u1 = std.integer.is_less(hl, nl)
+			short_b : block = { _ : _ = std.return(rt_f) ; }
+			_ : void = std.if(too_short, short_b, noop)
+			diff : std.pointer_sized = std.integer.subtract(hl, nl)
+			limit : std.pointer_sized = std.integer.add(diff, r1)
+			i_s : ps_ptr = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(i_s, r0)
+			found_s : u1_ptr = std.stack.allocate(std.u1)
+			_ : std.u1 = std.pointers.store(found_s, rt_f)
+			cond : block = {
+				i : std.pointer_sized = std.pointers.load(i_s)
+				in_r : std.u1 = std.integer.is_less(i, limit)
+				f : std.u1 = std.pointers.load(found_s)
+				nf : std.u1 = std.logical_not(f)
+				go : std.u1 = std.logical_and(in_r, nf)
+				_ : _ = std.block_result(go)
+			}
+			step : block = {
+				i : std.pointer_sized = std.pointers.load(i_s)
+				sub : std.byte_pointer = std.pointers.element_pointer(haystack, i)
+				hit : std.u1 = str_starts_with(sub, needle)
+				hit_b : block = {
+					_ : std.u1 = std.pointers.store(found_s, rt_t)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(hit, hit_b, noop)
+				ni : std.pointer_sized = std.integer.add(i, r1)
+				_ : std.pointer_sized = std.pointers.store(i_s, ni)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, step)
+			out : std.u1 = std.pointers.load(found_s)
+			_ : _ = std.return(out)
+		}
+
+		parse_u64_t : type = (s: std.byte_pointer) -> std.numbers.u64
+		_ : type = std.types.never_comptime(parse_u64_t)
+		parse_u64 : parse_u64_t = {
+			c0 : std.pointer_sized = 0
+			c1 : std.pointer_sized = 1
+			z64 : std.numbers.u64 = 0
+			c10 : std.numbers.u64 = 10
+			b48 : std.byte = 48
+			b57 : std.byte = 57
+			r0 : std.pointer_sized = std.comptime_to_runtime(c0)
+			r1 : std.pointer_sized = std.comptime_to_runtime(c1)
+			rz64 : std.numbers.u64 = std.comptime_to_runtime(z64)
+			r10 : std.numbers.u64 = std.comptime_to_runtime(c10)
+			r48 : std.byte = std.comptime_to_runtime(b48)
+			r57 : std.byte = std.comptime_to_runtime(b57)
+			acc_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+			_ : std.numbers.u64 = std.pointers.store(acc_s, rz64)
+			i_s : ps_ptr = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(i_s, r0)
+			cond : block = {
+				i : std.pointer_sized = std.pointers.load(i_s)
+				p : std.byte_pointer = std.pointers.element_pointer(s, i)
+				ch : std.byte = std.pointers.load(p)
+				ge0 : std.u1 = std.integer.is_greater_equal(ch, r48)
+				le9 : std.u1 = std.integer.is_less_equal(ch, r57)
+				ok : std.u1 = std.logical_and(ge0, le9)
+				_ : _ = std.block_result(ok)
+			}
+			step : block = {
+				i : std.pointer_sized = std.pointers.load(i_s)
+				p : std.byte_pointer = std.pointers.element_pointer(s, i)
+				ch : std.byte = std.pointers.load(p)
+				d8 : std.byte = std.integer.subtract(ch, r48)
+				d64 : std.numbers.u64 = std.numbers.widen(d8)
+				acc : std.numbers.u64 = std.pointers.load(acc_s)
+				acc10 : std.numbers.u64 = std.integer.multiply(acc, r10)
+				nacc : std.numbers.u64 = std.integer.add(acc10, d64)
+				_ : std.numbers.u64 = std.pointers.store(acc_s, nacc)
+				ni : std.pointer_sized = std.integer.add(i, r1)
+				_ : std.pointer_sized = std.pointers.store(i_s, ni)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, step)
+			out : std.numbers.u64 = std.pointers.load(acc_s)
+			_ : _ = std.return(out)
+		}
+
+		copy_cstr_t : type = (dst: std.byte_pointer, cap: std.pointer_sized, src: std.byte_pointer) -> void
+		_ : type = std.types.never_comptime(copy_cstr_t)
+		copy_cstr : copy_cstr_t = {
+			c0 : std.pointer_sized = 0
+			c1 : std.pointer_sized = 1
+			z8 : std.byte = 0
+			r0 : std.pointer_sized = std.comptime_to_runtime(c0)
+			r1 : std.pointer_sized = std.comptime_to_runtime(c1)
+			rz8 : std.byte = std.comptime_to_runtime(z8)
+			ok_cap : std.u1 = std.integer.is_greater(cap, r0)
+			noop : block = { _ : _ = std.block_result(std.nothing) ; }
+			do_copy : block = {
+				max_i : std.pointer_sized = std.integer.subtract(cap, r1)
+				i_s : ps_ptr = std.stack.allocate(std.pointer_sized)
+				_ : std.pointer_sized = std.pointers.store(i_s, r0)
+				cond : block = {
+					i : std.pointer_sized = std.pointers.load(i_s)
+					in_r : std.u1 = std.integer.is_less(i, max_i)
+					sp : std.byte_pointer = std.pointers.element_pointer(src, i)
+					ch : std.byte = std.pointers.load(sp)
+					nz : std.u1 = std.integer.is_not_equal(ch, rz8)
+					go : std.u1 = std.logical_and(in_r, nz)
+					_ : _ = std.block_result(go)
+				}
+				step : block = {
+					i : std.pointer_sized = std.pointers.load(i_s)
+					sp : std.byte_pointer = std.pointers.element_pointer(src, i)
+					dp : std.byte_pointer = std.pointers.element_pointer(dst, i)
+					ch : std.byte = std.pointers.load(sp)
+					_ : std.byte = std.pointers.store(dp, ch)
+					ni : std.pointer_sized = std.integer.add(i, r1)
+					_ : std.pointer_sized = std.pointers.store(i_s, ni)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, step)
+				end_i : std.pointer_sized = std.pointers.load(i_s)
+				ep : std.byte_pointer = std.pointers.element_pointer(dst, end_i)
+				_ : std.byte = std.pointers.store(ep, rz8)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(ok_cap, do_copy, noop)
+			_ : _ = std.return(std.nothing)
+		}
+
+		print_u64_t : type = (val: std.numbers.u64) -> void
+		_ : type = std.types.never_comptime(print_u64_t)
+		print_u64 : print_u64_t = {
+			c24 : std.pointer_sized = 24
+			c1_ps : std.pointer_sized = 1
+			c23 : std.pointer_sized = 23
+			z8 : std.byte = 0
+			b48 : std.byte = 48
+			z64 : std.numbers.u64 = 0
+			c10 : std.numbers.u64 = 10
+			r24 : std.pointer_sized = std.comptime_to_runtime(c24)
+			r1_ps : std.pointer_sized = std.comptime_to_runtime(c1_ps)
+			r23 : std.pointer_sized = std.comptime_to_runtime(c23)
+			rz8 : std.byte = std.comptime_to_runtime(z8)
+			r48 : std.byte = std.comptime_to_runtime(b48)
+			rz64 : std.numbers.u64 = std.comptime_to_runtime(z64)
+			r10 : std.numbers.u64 = std.comptime_to_runtime(c10)
+			pos_s : ps_ptr = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(pos_s, r23)
+			n_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+			_ : std.numbers.u64 = std.pointers.store(n_s, val)
+			buf : std.byte_pointer = std.stack.push(r24, r1_ps)
+			end_p : std.byte_pointer = std.pointers.element_pointer(buf, r23)
+			_ : std.byte = std.pointers.store(end_p, rz8)
+			is_zero : std.u1 = std.integer.is_equal(val, rz64)
+			zero_b : block = {
+				p : std.pointer_sized = std.pointers.load(pos_s)
+				np : std.pointer_sized = std.integer.subtract(p, r1_ps)
+				_ : std.pointer_sized = std.pointers.store(pos_s, np)
+				dp : std.byte_pointer = std.pointers.element_pointer(buf, np)
+				_ : std.byte = std.pointers.store(dp, r48)
+				_ : _ = std.block_result(std.nothing)
+			}
+			nz_b : block = {
+				cond : block = {
+					n : std.numbers.u64 = std.pointers.load(n_s)
+					ok : std.u1 = std.integer.is_greater(n, rz64)
+					_ : _ = std.block_result(ok)
+				}
+				step : block = {
+					n : std.numbers.u64 = std.pointers.load(n_s)
+					rem : std.numbers.u64 = std.integer.remainder(n, r10)
+					q : std.numbers.u64 = std.integer.divide(n, r10)
+					_ : std.numbers.u64 = std.pointers.store(n_s, q)
+					r8 : std.byte = std.numbers.truncate(rem)
+					ch : std.byte = std.integer.add(r48, r8)
+					p : std.pointer_sized = std.pointers.load(pos_s)
+					np : std.pointer_sized = std.integer.subtract(p, r1_ps)
+					_ : std.pointer_sized = std.pointers.store(pos_s, np)
+					dp : std.byte_pointer = std.pointers.element_pointer(buf, np)
+					_ : std.byte = std.pointers.store(dp, ch)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond, step)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_zero, zero_b, nz_b)
+			start_i : std.pointer_sized = std.pointers.load(pos_s)
+			start_p : std.byte_pointer = std.pointers.element_pointer(buf, start_i)
+			_ : std.os.result = std.os.files.print(start_p)
+			_ : std.byte_pointer = std.stack.pop(r24)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Prints `s` inside JSON double quotes, escaping `"`, `\`, and control bytes.
+		print_json_string_t : type = (s: std.byte_pointer) -> void
+		_ : type = std.types.never_comptime(print_json_string_t)
+		print_json_string : print_json_string_t = {
+			q_lit : std.c_string = "\""
+			q_ro : std.byte_pointer = std.static.allocate_read_only(q_lit)
+			q_rt : std.byte_pointer = std.comptime_to_runtime(q_ro)
+			eq_lit : std.c_string = "\\\""
+			eq_ro : std.byte_pointer = std.static.allocate_read_only(eq_lit)
+			eq_rt : std.byte_pointer = std.comptime_to_runtime(eq_ro)
+			eb_lit : std.c_string = "\\\\"
+			eb_ro : std.byte_pointer = std.static.allocate_read_only(eb_lit)
+			eb_rt : std.byte_pointer = std.comptime_to_runtime(eb_ro)
+			en_lit : std.c_string = "\\n"
+			en_ro : std.byte_pointer = std.static.allocate_read_only(en_lit)
+			en_rt : std.byte_pointer = std.comptime_to_runtime(en_ro)
+			_ : std.os.result = std.os.files.print(q_rt)
+			c0 : std.pointer_sized = 0
+			c1 : std.pointer_sized = 1
+			c2 : std.pointer_sized = 2
+			z8 : std.byte = 0
+			b34 : std.byte = 34
+			b92 : std.byte = 92
+			b10 : std.byte = 10
+			r0 : std.pointer_sized = std.comptime_to_runtime(c0)
+			r1 : std.pointer_sized = std.comptime_to_runtime(c1)
+			r2 : std.pointer_sized = std.comptime_to_runtime(c2)
+			rz8 : std.byte = std.comptime_to_runtime(z8)
+			r34 : std.byte = std.comptime_to_runtime(b34)
+			r92 : std.byte = std.comptime_to_runtime(b92)
+			r10 : std.byte = std.comptime_to_runtime(b10)
+			i_s : ps_ptr = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(i_s, r0)
+			ch_buf : std.byte_pointer = std.stack.push(r2, r1)
+			p1 : std.byte_pointer = std.pointers.element_pointer(ch_buf, r1)
+			_ : std.byte = std.pointers.store(p1, rz8)
+			cond : block = {
+				i : std.pointer_sized = std.pointers.load(i_s)
+				sp : std.byte_pointer = std.pointers.element_pointer(s, i)
+				ch : std.byte = std.pointers.load(sp)
+				ok : std.u1 = std.integer.is_not_equal(ch, rz8)
+				_ : _ = std.block_result(ok)
+			}
+			step : block = {
+				i : std.pointer_sized = std.pointers.load(i_s)
+				sp : std.byte_pointer = std.pointers.element_pointer(s, i)
+				ch : std.byte = std.pointers.load(sp)
+				is_q : std.u1 = std.integer.is_equal(ch, r34)
+				is_b : std.u1 = std.integer.is_equal(ch, r92)
+				is_n : std.u1 = std.integer.is_equal(ch, r10)
+				bq : block = { _ : std.os.result = std.os.files.print(eq_rt) ; _ : _ = std.block_result(std.nothing) ; }
+				rest1 : block = {
+					bb : block = { _ : std.os.result = std.os.files.print(eb_rt) ; _ : _ = std.block_result(std.nothing) ; }
+					rest2 : block = {
+						bn : block = { _ : std.os.result = std.os.files.print(en_rt) ; _ : _ = std.block_result(std.nothing) ; }
+						raw : block = {
+							_ : std.byte = std.pointers.store(ch_buf, ch)
+							_ : std.os.result = std.os.files.print(ch_buf)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(is_n, bn, raw)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(is_b, bb, rest2)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_q, bq, rest1)
+				ni : std.pointer_sized = std.integer.add(i, r1)
+				_ : std.pointer_sized = std.pointers.store(i_s, ni)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, step)
+			_ : std.byte_pointer = std.stack.pop(r2)
+			_ : std.os.result = std.os.files.print(q_rt)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Runs one `test_entry`, returning `0` (pass), `1` (fail), or `2` (skipped).
+		run_single_entry_t : type = (entry: test_entry_ptr, trap_fn: trap_runner_ptr, has_trap_fn: std.u1, quiet: std.u1) -> std.numbers.u8
+		_ : type = std.types.never_comptime(run_single_entry_t)
+		run_single_entry : run_single_entry_t = {
+			c0_u8 : std.numbers.u8 = 0
+			c1_u8 : std.numbers.u8 = 1
+			c2_u8 : std.numbers.u8 = 2
+			r0_u8 : std.numbers.u8 = std.comptime_to_runtime(c0_u8)
+			r1_u8 : std.numbers.u8 = std.comptime_to_runtime(c1_u8)
+			r2_u8 : std.numbers.u8 = std.comptime_to_runtime(c2_u8)
+			ctx : context_ptr = std.stack.allocate(context)
+			_ : void = init_context(ctx)
+			_ : std.u1 = std.pointers.store_field(ctx, f_ctx_quiet, quiet)
+			fn_addr : std.byte_pointer = std.pointers.load_field(entry, f_ent_fn)
+			has_ctx : std.u1 = std.pointers.load_field(entry, f_ent_has_ctx)
+			exp_trap : std.u1 = std.pointers.load_field(entry, f_ent_trap)
+			trap_b : block = {
+				can_trap : block = {
+					trapped : std.u1 = trap_fn(fn_addr, has_ctx, ctx)
+					ok_b : block = { _ : _ = std.block_result(r0_u8) ; }
+					bad_b : block = { _ : _ = std.block_result(r1_u8) ; }
+					r : std.numbers.u8 = std.if(trapped, ok_b, bad_b)
+					_ : _ = std.block_result(r)
+				}
+				no_trap_b : block = { _ : _ = std.block_result(r2_u8) ; }
+				r_t : std.numbers.u8 = std.if(has_trap_fn, can_trap, no_trap_b)
+				_ : _ = std.block_result(r_t)
+			}
+			normal_b : block = {
+				with_ctx : block = {
+					cfn : ctx_test_ptr = std.reinterpret_bits(fn_addr)
+					_ : void = cfn(ctx)
+					_ : _ = std.block_result(std.nothing)
+				}
+				no_ctx : block = {
+					vfn : void_test_ptr = std.reinterpret_bits(fn_addr)
+					_ : void = vfn()
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(has_ctx, with_ctx, no_ctx)
+				ok : std.u1 = passed(ctx)
+				ok_b : block = { _ : _ = std.block_result(r0_u8) ; }
+				bad_b : block = { _ : _ = std.block_result(r1_u8) ; }
+				r_n : std.numbers.u8 = std.if(ok, ok_b, bad_b)
+				_ : _ = std.block_result(r_n)
+			}
+			out : std.numbers.u8 = std.if(exp_trap, trap_b, normal_b)
+			_ : _ = std.return(out)
+		}
+
+		// Shared state for parallel test worker threads (`--jobs=N`).
+		worker_pool_state : type = {
+			entries : test_entry_ptr
+			indices : ps_ptr
+			results : u8_ptr
+			selected_count : std.pointer_sized
+			next_slot : std.pointer_sized
+			trap_fn : trap_runner_ptr
+			has_trap_fn : std.u1
+			quiet : std.u1
+		}
+		worker_pool_state_ptr : type = std.types.pointer(worker_pool_state)
+		f_ws_entries : std.meta.entity = std.meta.entity_of(worker_pool_state.entries)
+		f_ws_indices : std.meta.entity = std.meta.entity_of(worker_pool_state.indices)
+		f_ws_results : std.meta.entity = std.meta.entity_of(worker_pool_state.results)
+		f_ws_count : std.meta.entity = std.meta.entity_of(worker_pool_state.selected_count)
+		f_ws_next : std.meta.entity = std.meta.entity_of(worker_pool_state.next_slot)
+		f_ws_trap : std.meta.entity = std.meta.entity_of(worker_pool_state.trap_fn)
+		f_ws_has_trap : std.meta.entity = std.meta.entity_of(worker_pool_state.has_trap_fn)
+		f_ws_quiet : std.meta.entity = std.meta.entity_of(worker_pool_state.quiet)
+
+		worker_thread_entry : std.os.threads.entry_t = {
+			st : worker_pool_state_ptr = std.reinterpret_bits(argument)
+			entries : test_entry_ptr = std.pointers.load_field(st, f_ws_entries)
+			indices : ps_ptr = std.pointers.load_field(st, f_ws_indices)
+			results : u8_ptr = std.pointers.load_field(st, f_ws_results)
+			total : std.pointer_sized = std.pointers.load_field(st, f_ws_count)
+			trap_fn : trap_runner_ptr = std.pointers.load_field(st, f_ws_trap)
+			has_trap : std.u1 = std.pointers.load_field(st, f_ws_has_trap)
+			quiet : std.u1 = std.pointers.load_field(st, f_ws_quiet)
+			next_ptr : ps_ptr = std.types.field_pointer(st, f_ws_next)
+			c1 : std.pointer_sized = 1
+			r1 : std.pointer_sized = std.comptime_to_runtime(c1)
+			rt_t : std.u1 = std.comptime_to_runtime(std.true)
+			rt_f : std.u1 = std.comptime_to_runtime(std.false)
+			done_s : u1_ptr = std.stack.allocate(std.u1)
+			_ : std.u1 = std.pointers.store(done_s, rt_f)
+			cond : block = {
+				d : std.u1 = std.pointers.load(done_s)
+				go : std.u1 = std.logical_not(d)
+				_ : _ = std.block_result(go)
+			}
+			step : block = {
+				slot : std.pointer_sized = std.atomics.fetch_add(next_ptr, r1, std.atomics.acquire_release)
+				in_r : std.u1 = std.integer.is_less(slot, total)
+				run_b : block = {
+					idx_p : ps_ptr = std.pointers.element_pointer(indices, slot)
+					test_i : std.pointer_sized = std.pointers.load(idx_p)
+					ent_p : test_entry_ptr = std.pointers.element_pointer(entries, test_i)
+					status : std.numbers.u8 = run_single_entry(ent_p, trap_fn, has_trap, quiet)
+					res_p : u8_ptr = std.pointers.element_pointer(results, slot)
+					_ : std.numbers.u8 = std.pointers.store(res_p, status)
+					_ : _ = std.block_result(std.nothing)
+				}
+				end_b : block = {
+					_ : std.u1 = std.pointers.store(done_s, rt_t)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(in_r, run_b, end_b)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, step)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Emits human-readable, TAP v13, or JSON test reports in deterministic order and returns total failures.
+		print_report_t : type = (entries: test_entry_ptr, indices: ps_ptr, results: u8_ptr, selected_count: std.pointer_sized, fmt_mode: std.numbers.u8) -> std.numbers.u64
+		_ : type = std.types.never_comptime(print_report_t)
+		print_report : print_report_t = {
+			c0 : std.pointer_sized = 0
+			c1 : std.pointer_sized = 1
+			z64 : std.numbers.u64 = 0
+			o64 : std.numbers.u64 = 1
+			c0_u8 : std.numbers.u8 = 0
+			c1_u8 : std.numbers.u8 = 1
+			c2_u8 : std.numbers.u8 = 2
+			r0 : std.pointer_sized = std.comptime_to_runtime(c0)
+			r1 : std.pointer_sized = std.comptime_to_runtime(c1)
+			rz64 : std.numbers.u64 = std.comptime_to_runtime(z64)
+			ro64 : std.numbers.u64 = std.comptime_to_runtime(o64)
+			r0_u8 : std.numbers.u8 = std.comptime_to_runtime(c0_u8)
+			r1_u8 : std.numbers.u8 = std.comptime_to_runtime(c1_u8)
+			r2_u8 : std.numbers.u8 = std.comptime_to_runtime(c2_u8)
+
+			s_nl_lit : std.c_string = "\n"
+			s_nl_ro : std.byte_pointer = std.static.allocate_read_only(s_nl_lit)
+			s_nl : std.byte_pointer = std.comptime_to_runtime(s_nl_ro)
+
+			s_ok_lit : std.c_string = "ok "
+			s_ok_ro : std.byte_pointer = std.static.allocate_read_only(s_ok_lit)
+			s_ok : std.byte_pointer = std.comptime_to_runtime(s_ok_ro)
+
+			s_fail_lit : std.c_string = "FAIL "
+			s_fail_ro : std.byte_pointer = std.static.allocate_read_only(s_fail_lit)
+			s_fail : std.byte_pointer = std.comptime_to_runtime(s_fail_ro)
+
+			s_skip_lit : std.c_string = "SKIP "
+			s_skip_ro : std.byte_pointer = std.static.allocate_read_only(s_skip_lit)
+			s_skip : std.byte_pointer = std.comptime_to_runtime(s_skip_ro)
+
+			s_tap_hdr_lit : std.c_string = "TAP version 13\n1.."
+			s_tap_hdr_ro : std.byte_pointer = std.static.allocate_read_only(s_tap_hdr_lit)
+			s_tap_hdr : std.byte_pointer = std.comptime_to_runtime(s_tap_hdr_ro)
+
+			s_tap_ok_lit : std.c_string = "ok "
+			s_tap_ok_ro : std.byte_pointer = std.static.allocate_read_only(s_tap_ok_lit)
+			s_tap_ok : std.byte_pointer = std.comptime_to_runtime(s_tap_ok_ro)
+
+			s_tap_nok_lit : std.c_string = "not ok "
+			s_tap_nok_ro : std.byte_pointer = std.static.allocate_read_only(s_tap_nok_lit)
+			s_tap_nok : std.byte_pointer = std.comptime_to_runtime(s_tap_nok_ro)
+
+			s_tap_dash_lit : std.c_string = " - "
+			s_tap_dash_ro : std.byte_pointer = std.static.allocate_read_only(s_tap_dash_lit)
+			s_tap_dash : std.byte_pointer = std.comptime_to_runtime(s_tap_dash_ro)
+
+			s_tap_skip_lit : std.c_string = " # SKIP unsupported on target"
+			s_tap_skip_ro : std.byte_pointer = std.static.allocate_read_only(s_tap_skip_lit)
+			s_tap_skip : std.byte_pointer = std.comptime_to_runtime(s_tap_skip_ro)
+
+			s_j_open_lit : std.c_string = "{\"tests\":["
+			s_j_open_ro : std.byte_pointer = std.static.allocate_read_only(s_j_open_lit)
+			s_j_open : std.byte_pointer = std.comptime_to_runtime(s_j_open_ro)
+
+			s_j_comma_lit : std.c_string = ","
+			s_j_comma_ro : std.byte_pointer = std.static.allocate_read_only(s_j_comma_lit)
+			s_j_comma : std.byte_pointer = std.comptime_to_runtime(s_j_comma_ro)
+
+			s_j_name_lit : std.c_string = "{\"name\":"
+			s_j_name_ro : std.byte_pointer = std.static.allocate_read_only(s_j_name_lit)
+			s_j_name : std.byte_pointer = std.comptime_to_runtime(s_j_name_ro)
+
+			s_j_file_lit : std.c_string = ",\"file\":"
+			s_j_file_ro : std.byte_pointer = std.static.allocate_read_only(s_j_file_lit)
+			s_j_file : std.byte_pointer = std.comptime_to_runtime(s_j_file_ro)
+
+			s_j_line_lit : std.c_string = ",\"line\":"
+			s_j_line_ro : std.byte_pointer = std.static.allocate_read_only(s_j_line_lit)
+			s_j_line : std.byte_pointer = std.comptime_to_runtime(s_j_line_ro)
+
+			s_j_pass_lit : std.c_string = ",\"status\":\"passed\"}"
+			s_j_pass_ro : std.byte_pointer = std.static.allocate_read_only(s_j_pass_lit)
+			s_j_pass : std.byte_pointer = std.comptime_to_runtime(s_j_pass_ro)
+
+			s_j_fail_lit : std.c_string = ",\"status\":\"failed\"}"
+			s_j_fail_ro : std.byte_pointer = std.static.allocate_read_only(s_j_fail_lit)
+			s_j_fail : std.byte_pointer = std.comptime_to_runtime(s_j_fail_ro)
+
+			s_j_skip_lit : std.c_string = ",\"status\":\"skipped\"}"
+			s_j_skip_ro : std.byte_pointer = std.static.allocate_read_only(s_j_skip_lit)
+			s_j_skip : std.byte_pointer = std.comptime_to_runtime(s_j_skip_ro)
+
+			s_j_mid1_lit : std.c_string = "],\"passed\":"
+			s_j_mid1_ro : std.byte_pointer = std.static.allocate_read_only(s_j_mid1_lit)
+			s_j_mid1 : std.byte_pointer = std.comptime_to_runtime(s_j_mid1_ro)
+
+			s_j_mid2_lit : std.c_string = ",\"failed\":"
+			s_j_mid2_ro : std.byte_pointer = std.static.allocate_read_only(s_j_mid2_lit)
+			s_j_mid2 : std.byte_pointer = std.comptime_to_runtime(s_j_mid2_ro)
+
+			s_j_mid3_lit : std.c_string = ",\"skipped\":"
+			s_j_mid3_ro : std.byte_pointer = std.static.allocate_read_only(s_j_mid3_lit)
+			s_j_mid3 : std.byte_pointer = std.comptime_to_runtime(s_j_mid3_ro)
+
+			s_j_close_lit : std.c_string = "}\n"
+			s_j_close_ro : std.byte_pointer = std.static.allocate_read_only(s_j_close_lit)
+			s_j_close : std.byte_pointer = std.comptime_to_runtime(s_j_close_ro)
+
+			s_sum_lit : std.c_string = "summary: "
+			s_sum_ro : std.byte_pointer = std.static.allocate_read_only(s_sum_lit)
+			s_sum : std.byte_pointer = std.comptime_to_runtime(s_sum_ro)
+
+			s_sp_p_lit : std.c_string = " passed, "
+			s_sp_p_ro : std.byte_pointer = std.static.allocate_read_only(s_sp_p_lit)
+			s_sp_p : std.byte_pointer = std.comptime_to_runtime(s_sp_p_ro)
+
+			s_sp_f_lit : std.c_string = " failed, "
+			s_sp_f_ro : std.byte_pointer = std.static.allocate_read_only(s_sp_f_lit)
+			s_sp_f : std.byte_pointer = std.comptime_to_runtime(s_sp_f_ro)
+
+			s_sp_s_lit : std.c_string = " skipped\n"
+			s_sp_s_ro : std.byte_pointer = std.static.allocate_read_only(s_sp_s_lit)
+			s_sp_s : std.byte_pointer = std.comptime_to_runtime(s_sp_s_ro)
+
+			is_tap : std.u1 = std.integer.is_equal(fmt_mode, r1_u8)
+			is_json : std.u1 = std.integer.is_equal(fmt_mode, r2_u8)
+			noop : block = { _ : _ = std.block_result(std.nothing) ; }
+
+			tap_hdr_b : block = {
+				_ : std.os.result = std.os.files.print(s_tap_hdr)
+				sc64 : std.numbers.u64 = std.numbers.widen(selected_count)
+				_ : void = print_u64(sc64)
+				_ : std.os.result = std.os.files.print(s_nl)
+				_ : _ = std.block_result(std.nothing)
+			}
+			json_hdr_b : block = {
+				_ : std.os.result = std.os.files.print(s_j_open)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_tap, tap_hdr_b, noop)
+			_ : void = std.if(is_json, json_hdr_b, noop)
+
+			passed_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+			failed_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+			skipped_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+			_ : std.numbers.u64 = std.pointers.store(passed_s, rz64)
+			_ : std.numbers.u64 = std.pointers.store(failed_s, rz64)
+			_ : std.numbers.u64 = std.pointers.store(skipped_s, rz64)
+
+			i_s : ps_ptr = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(i_s, r0)
+			cond : block = {
+				i : std.pointer_sized = std.pointers.load(i_s)
+				ok : std.u1 = std.integer.is_less(i, selected_count)
+				_ : _ = std.block_result(ok)
+			}
+			step : block = {
+				i : std.pointer_sized = std.pointers.load(i_s)
+				idx_p : ps_ptr = std.pointers.element_pointer(indices, i)
+				ti : std.pointer_sized = std.pointers.load(idx_p)
+				ent_p : test_entry_ptr = std.pointers.element_pointer(entries, ti)
+				tname : std.byte_pointer = std.pointers.load_field(ent_p, f_ent_name)
+				tfile : std.byte_pointer = std.pointers.load_field(ent_p, f_ent_file)
+				tline : std.numbers.u64 = std.pointers.load_field(ent_p, f_ent_line)
+				res_p : u8_ptr = std.pointers.element_pointer(results, i)
+				st : std.numbers.u8 = std.pointers.load(res_p)
+				is_p : std.u1 = std.integer.is_equal(st, r0_u8)
+				is_f : std.u1 = std.integer.is_equal(st, r1_u8)
+				inc_p : block = {
+					v : std.numbers.u64 = std.pointers.load(passed_s)
+					nv : std.numbers.u64 = std.integer.add(v, ro64)
+					_ : std.numbers.u64 = std.pointers.store(passed_s, nv)
+					_ : _ = std.block_result(std.nothing)
+				}
+				inc_not_p : block = {
+					inc_f : block = {
+						v : std.numbers.u64 = std.pointers.load(failed_s)
+						nv : std.numbers.u64 = std.integer.add(v, ro64)
+						_ : std.numbers.u64 = std.pointers.store(failed_s, nv)
+						_ : _ = std.block_result(std.nothing)
+					}
+					inc_s : block = {
+						v : std.numbers.u64 = std.pointers.load(skipped_s)
+						nv : std.numbers.u64 = std.integer.add(v, ro64)
+						_ : std.numbers.u64 = std.pointers.store(skipped_s, nv)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(is_f, inc_f, inc_s)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_p, inc_p, inc_not_p)
+
+				tap_row : block = {
+					num_i : std.pointer_sized = std.integer.add(i, r1)
+					num_64 : std.numbers.u64 = std.numbers.widen(num_i)
+					t_f : block = { _ : std.os.result = std.os.files.print(s_tap_nok) ; _ : _ = std.block_result(std.nothing) ; }
+					t_ok : block = { _ : std.os.result = std.os.files.print(s_tap_ok) ; _ : _ = std.block_result(std.nothing) ; }
+					_ : void = std.if(is_f, t_f, t_ok)
+					_ : void = print_u64(num_64)
+					_ : std.os.result = std.os.files.print(s_tap_dash)
+					_ : std.os.result = std.os.files.print(tname)
+					is_sk : std.u1 = std.integer.is_equal(st, r2_u8)
+					sk_b : block = { _ : std.os.result = std.os.files.print(s_tap_skip) ; _ : _ = std.block_result(std.nothing) ; }
+					_ : void = std.if(is_sk, sk_b, noop)
+					_ : std.os.result = std.os.files.print(s_nl)
+					_ : _ = std.block_result(std.nothing)
+				}
+				other_row : block = {
+					json_row : block = {
+						gt0 : std.u1 = std.integer.is_greater(i, r0)
+						cm_b : block = { _ : std.os.result = std.os.files.print(s_j_comma) ; _ : _ = std.block_result(std.nothing) ; }
+						_ : void = std.if(gt0, cm_b, noop)
+						_ : std.os.result = std.os.files.print(s_j_name)
+						_ : void = print_json_string(tname)
+						_ : std.os.result = std.os.files.print(s_j_file)
+						_ : void = print_json_string(tfile)
+						_ : std.os.result = std.os.files.print(s_j_line)
+						_ : void = print_u64(tline)
+						jp : block = { _ : std.os.result = std.os.files.print(s_j_pass) ; _ : _ = std.block_result(std.nothing) ; }
+						jnp : block = {
+							jf : block = { _ : std.os.result = std.os.files.print(s_j_fail) ; _ : _ = std.block_result(std.nothing) ; }
+							js : block = { _ : std.os.result = std.os.files.print(s_j_skip) ; _ : _ = std.block_result(std.nothing) ; }
+							_ : void = std.if(is_f, jf, js)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(is_p, jp, jnp)
+						_ : _ = std.block_result(std.nothing)
+					}
+					human_row : block = {
+						hp : block = { _ : std.os.result = std.os.files.print(s_ok) ; _ : _ = std.block_result(std.nothing) ; }
+						hnp : block = {
+							hf : block = { _ : std.os.result = std.os.files.print(s_fail) ; _ : _ = std.block_result(std.nothing) ; }
+							hs : block = { _ : std.os.result = std.os.files.print(s_skip) ; _ : _ = std.block_result(std.nothing) ; }
+							_ : void = std.if(is_f, hf, hs)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(is_p, hp, hnp)
+						_ : std.os.result = std.os.files.print(tname)
+						_ : std.os.result = std.os.files.print(s_nl)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(is_json, json_row, human_row)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_tap, tap_row, other_row)
+
+				ni : std.pointer_sized = std.integer.add(i, r1)
+				_ : std.pointer_sized = std.pointers.store(i_s, ni)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, step)
+
+			p_cnt : std.numbers.u64 = std.pointers.load(passed_s)
+			f_cnt : std.numbers.u64 = std.pointers.load(failed_s)
+			sk_cnt : std.numbers.u64 = std.pointers.load(skipped_s)
+			json_ftr : block = {
+				_ : std.os.result = std.os.files.print(s_j_mid1)
+				_ : void = print_u64(p_cnt)
+				_ : std.os.result = std.os.files.print(s_j_mid2)
+				_ : void = print_u64(f_cnt)
+				_ : std.os.result = std.os.files.print(s_j_mid3)
+				_ : void = print_u64(sk_cnt)
+				_ : std.os.result = std.os.files.print(s_j_close)
+				_ : _ = std.block_result(std.nothing)
+			}
+			non_json_ftr : block = {
+				human_ftr : block = {
+					_ : std.os.result = std.os.files.print(s_sum)
+					_ : void = print_u64(p_cnt)
+					_ : std.os.result = std.os.files.print(s_sp_p)
+					_ : void = print_u64(f_cnt)
+					_ : std.os.result = std.os.files.print(s_sp_f)
+					_ : void = print_u64(sk_cnt)
+					_ : std.os.result = std.os.files.print(s_sp_s)
+					_ : _ = std.block_result(std.nothing)
+				}
+				not_tap : std.u1 = std.logical_not(is_tap)
+				_ : void = std.if(not_tap, human_ftr, noop)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_json, json_ftr, non_json_ftr)
+			_ : _ = std.return(f_cnt)
+		}
+
+		// Emits a read-only static string literal + `std.comptime_to_runtime` in `blk` before `ins`.
+		emit_ro_string_t : type = (blk: compiler.entity, ins: compiler.entity, text: compiler.byte_pointer) -> compiler.entity
+		_ : type = compiler.always_comptime(emit_ro_string_t)
+		_ : type = std.functions.never_inline(emit_ro_string_t)
+		emit_ro_string : emit_ro_string_t = {
+			cstr_t : compiler.entity = compiler.entity_of(std.c_string)
+			bp_t : compiler.entity = compiler.entity_of(std.byte_pointer)
+			alloc_ro : compiler.entity = compiler.entity_of(std.static.allocate_read_only)
+			c2r : compiler.entity = compiler.entity_of(std.comptime_to_runtime)
+			len : compiler.pointer_sized = compiler.builder.string_length(text)
+			lit_e : compiler.entity = compiler.builder.create_byte_constant(blk, ins, cstr_t, text, len)
+			ro_e : compiler.entity = compiler.builder.create_call(blk, ins, bp_t, alloc_ro)
+			_ : compiler.entity = compiler.builder.append_argument(ro_e, lit_e)
+			rt_e : compiler.entity = compiler.builder.create_call(blk, ins, bp_t, c2r)
+			_ : compiler.entity = compiler.builder.append_argument(rt_e, ro_e)
+			_ : _ = std.return(rt_e)
+		}
+
+		// Comptime byte-substring match over `compiler.byte_pointer` strings for freestanding/Mizu filtering.
+		ct_str_contains_t : type = (hay: compiler.byte_pointer, needle: compiler.byte_pointer) -> std.u1
+		_ : type = compiler.always_comptime(ct_str_contains_t)
+		_ : type = std.functions.never_inline(ct_str_contains_t)
+		ct_str_contains : ct_str_contains_t = {
+			zero : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			nl : compiler.pointer_sized = compiler.builder.string_length(needle)
+			empty_n : std.u1 = std.integer.is_equal(nl, zero)
+			ret_t : block = { _ : _ = std.return(std.true) ; }
+			ret_f : block = { _ : _ = std.return(std.false) ; }
+			noop : block = { _ : _ = std.block_result(std.nothing) ; }
+			_ : void = std.if(empty_n, ret_t, noop)
+			hl : compiler.pointer_sized = compiler.builder.string_length(hay)
+			too_short : std.u1 = std.integer.is_less(hl, nl)
+			_ : void = std.if(too_short, ret_f, noop)
+			diff : compiler.pointer_sized = std.integer.subtract(hl, nl)
+			limit : compiler.pointer_sized = std.integer.add(diff, one)
+			i_s : c_ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(i_s, zero)
+			found_s : u1_ptr = std.stack.allocate(std.u1)
+			_ : std.u1 = std.pointers.store(found_s, std.false)
+			cond_i : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				in_r : std.u1 = std.integer.is_less(i, limit)
+				f : std.u1 = std.pointers.load(found_s)
+				nf : std.u1 = std.logical_not(f)
+				go : std.u1 = std.logical_and(in_r, nf)
+				_ : _ = std.block_result(go)
+			}
+			step_i : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				j_s : c_ps_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(j_s, zero)
+				ok_s : u1_ptr = std.stack.allocate(std.u1)
+				_ : std.u1 = std.pointers.store(ok_s, std.true)
+				cond_j : block = {
+					j : compiler.pointer_sized = std.pointers.load(j_s)
+					in_j : std.u1 = std.integer.is_less(j, nl)
+					ok : std.u1 = std.pointers.load(ok_s)
+					go : std.u1 = std.logical_and(in_j, ok)
+					_ : _ = std.block_result(go)
+				}
+				step_j : block = {
+					j : compiler.pointer_sized = std.pointers.load(j_s)
+					ij : compiler.pointer_sized = std.integer.add(i, j)
+					ch_h : compiler.byte = compiler.builder.string_byte_at(hay, ij)
+					ch_n : compiler.byte = compiler.builder.string_byte_at(needle, j)
+					eq : std.u1 = std.integer.is_equal(ch_h, ch_n)
+					ne_b : block = {
+						_ : std.u1 = std.pointers.store(ok_s, std.false)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(eq, noop, ne_b)
+					nj : compiler.pointer_sized = std.integer.add(j, one)
+					_ : compiler.pointer_sized = std.pointers.store(j_s, nj)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond_j, step_j)
+				hit : std.u1 = std.pointers.load(ok_s)
+				hit_b : block = {
+					_ : std.u1 = std.pointers.store(found_s, std.true)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(hit, hit_b, noop)
+				ni : compiler.pointer_sized = std.integer.add(i, one)
+				_ : compiler.pointer_sized = std.pointers.store(i_s, ni)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond_i, step_i)
+			out : std.u1 = std.pointers.load(found_s)
+			_ : _ = std.return(out)
+		}
+
+		// Checks whether `fn_ent` is eligible to run in a runtime test runner and matches optional comptime `flt`/`tag_flt`.
+		is_runtime_test_t : type = (fn_ent: compiler.entity, flt: compiler.byte_pointer, tag_flt: compiler.byte_pointer) -> std.u1
+		_ : type = compiler.always_comptime(is_runtime_test_t)
+		_ : type = std.functions.never_inline(is_runtime_test_t)
+		is_runtime_test : is_runtime_test_t = {
+			zero64 : compiler.u64 = 0
+			ac_bit : compiler.u64 = compiler.attributes.flag_bits.always_comptime
+			has_fl : std.u1 = compiler.attributes.has(fn_ent, compiler.attributes.core.id_flags)
+			fl_ac : block = {
+				fl : compiler.attributes.core.flags = compiler.attributes.get(fn_ent, compiler.attributes.core.id_flags)
+				bits : compiler.u64 = compiler.field_of(fl, f_flags_bits)
+				masked : compiler.u64 = std.bitwise_and(bits, ac_bit)
+				is_ac : std.u1 = std.integer.is_not_equal(masked, zero64)
+				_ : _ = std.block_result(is_ac)
+			}
+			fl_no : block = { _ : _ = std.block_result(std.false) ; }
+			fn_is_ac : std.u1 = std.if(has_fl, fl_ac, fl_no)
+			ac_ret : block = { _ : _ = std.return(std.false) ; }
+			noop : block = { _ : _ = std.block_result(std.nothing) ; }
+			_ : void = std.if(fn_is_ac, ac_ret, noop)
+
+			has_ty : std.u1 = compiler.attributes.has(fn_ent, compiler.attributes.core.id_type_of)
+			ty_ac : block = {
+				to : compiler.attributes.core.type_of = compiler.attributes.get(fn_ent, compiler.attributes.core.id_type_of)
+				ty_e : compiler.entity = compiler.field_of(to, f_ty_ent)
+				has_tfl : std.u1 = compiler.attributes.has(ty_e, compiler.attributes.core.id_flags)
+				tfl_yes : block = {
+					tfl : compiler.attributes.core.flags = compiler.attributes.get(ty_e, compiler.attributes.core.id_flags)
+					tbits : compiler.u64 = compiler.field_of(tfl, f_flags_bits)
+					tm : compiler.u64 = std.bitwise_and(tbits, ac_bit)
+					r : std.u1 = std.integer.is_not_equal(tm, zero64)
+					_ : _ = std.block_result(r)
+				}
+				tfl_no : block = { _ : _ = std.block_result(std.false) ; }
+				r2 : std.u1 = std.if(has_tfl, tfl_yes, tfl_no)
+				_ : _ = std.block_result(r2)
+			}
+			ty_no : block = { _ : _ = std.block_result(std.false) ; }
+			ty_is_ac : std.u1 = std.if(has_ty, ty_ac, ty_no)
+			_ : void = std.if(ty_is_ac, ac_ret, noop)
+
+			has_st : std.u1 = compiler.attributes.has(fn_ent, id_test_stage)
+			st_yes : block = {
+				st_v : compiler.pointer_sized = compiler.attributes.get(fn_ent, id_test_stage)
+				ct_only : compiler.pointer_sized = 1
+				is_ct : std.u1 = std.integer.is_equal(st_v, ct_only)
+				not_ct : std.u1 = std.logical_not(is_ct)
+				_ : _ = std.block_result(not_ct)
+			}
+			st_no : block = { _ : _ = std.block_result(std.true) ; }
+			stage_ok : std.u1 = std.if(has_st, st_yes, st_no)
+			not_st : std.u1 = std.logical_not(stage_ok)
+			_ : void = std.if(not_st, ac_ret, noop)
+
+			has_nm : std.u1 = compiler.attributes.has(fn_ent, compiler.attributes.core.id_name)
+			nm_y : block = {
+				nm : compiler.attributes.core.name = compiler.attributes.get(fn_ent, compiler.attributes.core.id_name)
+				t : compiler.byte_pointer = compiler.field_of(nm, f_name_text)
+				_ : _ = std.block_result(t)
+			}
+			nm_n : block = {
+				d : compiler.byte_pointer = "unnamed_test"
+				_ : _ = std.block_result(d)
+			}
+			t_name : compiler.byte_pointer = std.if(has_nm, nm_y, nm_n)
+			m_flt : std.u1 = ct_str_contains(t_name, flt)
+			has_tg : std.u1 = compiler.attributes.has(fn_ent, id_test_tags)
+			tg_y : block = {
+				tg : compiler.byte_pointer = compiler.attributes.get(fn_ent, id_test_tags)
+				_ : _ = std.block_result(tg)
+			}
+			tg_n : block = {
+				d : compiler.byte_pointer = ""
+				_ : _ = std.block_result(d)
+			}
+			t_tags : compiler.byte_pointer = std.if(has_tg, tg_y, tg_n)
+			m_tag : std.u1 = ct_str_contains(t_tags, tag_flt)
+			out : std.u1 = std.logical_and(m_flt, m_tag)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `1` if `fn_ent` takes 1 parameter (`context_ptr`), `0` if 0 parameters.
+		test_has_ctx_t : type = (fn_ent: compiler.entity) -> std.u1
+		_ : type = compiler.always_comptime(test_has_ctx_t)
+		_ : type = std.functions.never_inline(test_has_ctx_t)
+		test_has_ctx : test_has_ctx_t = {
+			one_ps : compiler.pointer_sized = 1
+			has_ty : std.u1 = compiler.attributes.has(fn_ent, compiler.attributes.core.id_type_of)
+			yes_ty : block = {
+				to : compiler.attributes.core.type_of = compiler.attributes.get(fn_ent, compiler.attributes.core.id_type_of)
+				ty_e : compiler.entity = compiler.field_of(to, f_ty_ent)
+				has_sig : std.u1 = compiler.attributes.has(ty_e, compiler.attributes.core.id_function_signature)
+				yes_sig : block = {
+					sig : compiler.attributes.core.function_signature = compiler.attributes.get(ty_e, compiler.attributes.core.id_function_signature)
+					pc : compiler.pointer_sized = compiler.field_of(sig, f_sig_pcnt)
+					eq1 : std.u1 = std.integer.is_equal(pc, one_ps)
+					_ : _ = std.block_result(eq1)
+				}
+				no_sig : block = { _ : _ = std.block_result(std.false) ; }
+				r2 : std.u1 = std.if(has_sig, yes_sig, no_sig)
+				_ : _ = std.block_result(r2)
+			}
+			no_ty : block = { _ : _ = std.block_result(std.false) ; }
+			out : std.u1 = std.if(has_ty, yes_ty, no_ty)
+			_ : _ = std.return(out)
+		}
+
+		// Rewrites one `run_discovered_tests*` call `stmt` inside `blk` into table population + `run_suite_with_trap`.
+		rewrite_runner_call_t : type = (blk: compiler.entity, stmt: compiler.entity, with_trap_arg: std.u1, flt: compiler.byte_pointer, tag_flt: compiler.byte_pointer) -> void
+		_ : type = compiler.always_comptime(rewrite_runner_call_t)
+		_ : type = std.functions.never_inline(rewrite_runner_call_t)
+		rewrite_runner_call : rewrite_runner_call_t = {
+			zero : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			eight : compiler.pointer_sized = 8
+			total_raw : compiler.pointer_sized = compiler.attributes.query_count(compiler.invalid_entity, id_unit_test)
+
+			// Count runtime-eligible tests first.
+			rt_cnt_s : c_ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(rt_cnt_s, zero)
+			k_s : c_ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(k_s, zero)
+			noop : block = { _ : _ = std.block_result(std.nothing) ; }
+			cond_c : block = {
+				k : compiler.pointer_sized = std.pointers.load(k_s)
+				ok : std.u1 = std.integer.is_less(k, total_raw)
+				_ : _ = std.block_result(ok)
+			}
+			step_c : block = {
+				k : compiler.pointer_sized = std.pointers.load(k_s)
+				fn_e : compiler.entity = compiler.attributes.query_at(compiler.invalid_entity, id_unit_test, k)
+				elig : std.u1 = is_runtime_test(fn_e, flt, tag_flt)
+				inc_b : block = {
+					c : compiler.pointer_sized = std.pointers.load(rt_cnt_s)
+					nc : compiler.pointer_sized = std.integer.add(c, one)
+					_ : compiler.pointer_sized = std.pointers.store(rt_cnt_s, nc)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(elig, inc_b, noop)
+				nk : compiler.pointer_sized = std.integer.add(k, one)
+				_ : compiler.pointer_sized = std.pointers.store(k_s, nk)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond_c, step_c)
+			rt_count : compiler.pointer_sized = std.pointers.load(rt_cnt_s)
+
+			ps_t : compiler.entity = compiler.entity_of(std.pointer_sized)
+			u64_t : compiler.entity = compiler.entity_of(std.numbers.u64)
+			u1_t : compiler.entity = compiler.entity_of(std.u1)
+			bp_t : compiler.entity = compiler.entity_of(std.byte_pointer)
+			te_t : compiler.entity = compiler.entity_of(test_entry)
+			te_ptr_t : compiler.entity = compiler.entity_of(test_entry_ptr)
+			vfp_t : compiler.entity = compiler.entity_of(void_test_ptr)
+			cfp_t : compiler.entity = compiler.entity_of(ctx_test_ptr)
+			tfp_t : compiler.entity = compiler.entity_of(trap_runner_ptr)
+			void_t : compiler.entity = compiler.entity_of(void)
+
+			c2r_fn : compiler.entity = compiler.entity_of(std.comptime_to_runtime)
+			reint_fn : compiler.entity = compiler.entity_of(std.reinterpret_bits)
+			push_fn : compiler.entity = compiler.entity_of(std.stack.push)
+			pop_fn : compiler.entity = compiler.entity_of(std.stack.pop)
+			addr_fn : compiler.entity = compiler.entity_of(std.functions.address)
+			w_meta_fn : compiler.entity = compiler.entity_of(write_entry_meta)
+			w_exec_fn : compiler.entity = compiler.entity_of(write_entry_exec)
+			run_fn : compiler.entity = compiler.entity_of(run_suite_with_trap)
+
+			// Compute stack buffer size = max(1, rt_count) * stride(test_entry) in target bytes.
+			te_td : compiler.attributes.core.type_definition = compiler.attributes.get(te_t, compiler.attributes.core.id_type_definition)
+			te_bits : compiler.pointer_sized = compiler.field_of(te_td, f_td_stride)
+			te_bytes : compiler.pointer_sized = std.integer.divide(te_bits, eight)
+			has_any : std.u1 = std.integer.is_greater(rt_count, zero)
+			an_y : block = { _ : _ = std.block_result(rt_count) ; }
+			an_n : block = { _ : _ = std.block_result(one) ; }
+			slots_n : compiler.pointer_sized = std.if(has_any, an_y, an_n)
+			buf_bytes : compiler.pointer_sized = std.integer.multiply(slots_n, te_bytes)
+
+			bytes_c : compiler.entity = compiler.builder.create_integer_constant(blk, stmt, ps_t, buf_bytes)
+			bytes_rt : compiler.entity = compiler.builder.create_call(blk, stmt, ps_t, c2r_fn)
+			_ : compiler.entity = compiler.builder.append_argument(bytes_rt, bytes_c)
+			align_c : compiler.entity = compiler.builder.create_integer_constant(blk, stmt, ps_t, eight)
+			align_rt : compiler.entity = compiler.builder.create_call(blk, stmt, ps_t, c2r_fn)
+			_ : compiler.entity = compiler.builder.append_argument(align_rt, align_c)
+			raw_buf : compiler.entity = compiler.builder.create_call(blk, stmt, bp_t, push_fn)
+			_ : compiler.entity = compiler.builder.append_argument(raw_buf, bytes_rt)
+			_ : compiler.entity = compiler.builder.append_argument(raw_buf, align_rt)
+			tbl_ptr : compiler.entity = compiler.builder.create_call(blk, stmt, te_ptr_t, reint_fn)
+			_ : compiler.entity = compiler.builder.append_argument(tbl_ptr, raw_buf)
+
+			// Populate each runtime-eligible test descriptor into `tbl_ptr[slot]`.
+			slot_s : c_ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(slot_s, zero)
+			_ : compiler.pointer_sized = std.pointers.store(k_s, zero)
+			step_p : block = {
+				k : compiler.pointer_sized = std.pointers.load(k_s)
+				fn_e : compiler.entity = compiler.attributes.query_at(compiler.invalid_entity, id_unit_test, k)
+				elig : std.u1 = is_runtime_test(fn_e, flt, tag_flt)
+				emit_one : block = {
+					slot : compiler.pointer_sized = std.pointers.load(slot_s)
+					has_nm : std.u1 = compiler.attributes.has(fn_e, compiler.attributes.core.id_name)
+					nm_y : block = {
+						nm : compiler.attributes.core.name = compiler.attributes.get(fn_e, compiler.attributes.core.id_name)
+						t : compiler.byte_pointer = compiler.field_of(nm, f_name_text)
+						_ : _ = std.block_result(t)
+					}
+					nm_n : block = {
+						d : compiler.byte_pointer = "unnamed_test"
+						_ : _ = std.block_result(d)
+					}
+					t_name : compiler.byte_pointer = std.if(has_nm, nm_y, nm_n)
+
+					has_lc : std.u1 = compiler.attributes.has(fn_e, compiler.attributes.core.id_location)
+					lc_y : block = {
+						lc : compiler.attributes.core.location = compiler.attributes.get(fn_e, compiler.attributes.core.id_location)
+						f : compiler.byte_pointer = compiler.field_of(lc, f_loc_file)
+						_ : _ = std.block_result(f)
+					}
+					lc_n : block = {
+						d : compiler.byte_pointer = ""
+						_ : _ = std.block_result(d)
+					}
+					t_file : compiler.byte_pointer = std.if(has_lc, lc_y, lc_n)
+					t_line : std.numbers.u64 = site_line_of(fn_e)
+
+					has_tg : std.u1 = compiler.attributes.has(fn_e, id_test_tags)
+					tg_y : block = {
+						tg : compiler.byte_pointer = compiler.attributes.get(fn_e, id_test_tags)
+						_ : _ = std.block_result(tg)
+					}
+					tg_n : block = {
+						d : compiler.byte_pointer = ""
+						_ : _ = std.block_result(d)
+					}
+					t_tags : compiler.byte_pointer = std.if(has_tg, tg_y, tg_n)
+
+					has_tr : std.u1 = compiler.attributes.has(fn_e, id_test_expect_trap)
+					tr_y : block = {
+						tv : compiler.pointer_sized = compiler.attributes.get(fn_e, id_test_expect_trap)
+						nz : std.u1 = std.integer.is_not_equal(tv, zero)
+						_ : _ = std.block_result(nz)
+					}
+					tr_n : block = { _ : _ = std.block_result(std.false) ; }
+					t_trap : std.u1 = std.if(has_tr, tr_y, tr_n)
+					t_hctx : std.u1 = test_has_ctx(fn_e)
+
+					name_rt : compiler.entity = emit_ro_string(blk, stmt, t_name)
+					file_rt : compiler.entity = emit_ro_string(blk, stmt, t_file)
+					tags_rt : compiler.entity = emit_ro_string(blk, stmt, t_tags)
+
+					idx_c : compiler.entity = compiler.builder.create_integer_constant(blk, stmt, ps_t, slot)
+					idx_rt : compiler.entity = compiler.builder.create_call(blk, stmt, ps_t, c2r_fn)
+					_ : compiler.entity = compiler.builder.append_argument(idx_rt, idx_c)
+
+					ln_c : compiler.entity = compiler.builder.create_integer_constant(blk, stmt, u64_t, t_line)
+					ln_rt : compiler.entity = compiler.builder.create_call(blk, stmt, u64_t, c2r_fn)
+					_ : compiler.entity = compiler.builder.append_argument(ln_rt, ln_c)
+
+					tr_bits : compiler.u64 = std.numbers.widen(t_trap)
+					tr_c : compiler.entity = compiler.builder.create_integer_constant(blk, stmt, u1_t, tr_bits)
+					tr_rt : compiler.entity = compiler.builder.create_call(blk, stmt, u1_t, c2r_fn)
+					_ : compiler.entity = compiler.builder.append_argument(tr_rt, tr_c)
+
+					hc_bits : compiler.u64 = std.numbers.widen(t_hctx)
+					hc_c : compiler.entity = compiler.builder.create_integer_constant(blk, stmt, u1_t, hc_bits)
+					hc_rt : compiler.entity = compiler.builder.create_call(blk, stmt, u1_t, c2r_fn)
+					_ : compiler.entity = compiler.builder.append_argument(hc_rt, hc_c)
+
+					fp_ty_c : block = { _ : _ = std.block_result(cfp_t) ; }
+					fp_ty_v : block = { _ : _ = std.block_result(vfp_t) ; }
+					fp_ty : compiler.entity = std.if(t_hctx, fp_ty_c, fp_ty_v)
+					fp_ct : compiler.entity = compiler.builder.create_call(blk, stmt, fp_ty, addr_fn)
+					_ : compiler.entity = compiler.builder.append_argument(fp_ct, fn_e)
+					fp_rt : compiler.entity = compiler.builder.create_call(blk, stmt, fp_ty, c2r_fn)
+					_ : compiler.entity = compiler.builder.append_argument(fp_rt, fp_ct)
+					fn_raw : compiler.entity = compiler.builder.create_call(blk, stmt, bp_t, reint_fn)
+					_ : compiler.entity = compiler.builder.append_argument(fn_raw, fp_rt)
+
+					wm : compiler.entity = compiler.builder.create_call(blk, stmt, void_t, w_meta_fn)
+					_ : compiler.entity = compiler.builder.append_argument(wm, tbl_ptr)
+					_ : compiler.entity = compiler.builder.append_argument(wm, idx_rt)
+					_ : compiler.entity = compiler.builder.append_argument(wm, name_rt)
+					_ : compiler.entity = compiler.builder.append_argument(wm, file_rt)
+					_ : compiler.entity = compiler.builder.append_argument(wm, ln_rt)
+					we : compiler.entity = compiler.builder.create_call(blk, stmt, void_t, w_exec_fn)
+					_ : compiler.entity = compiler.builder.append_argument(we, tbl_ptr)
+					_ : compiler.entity = compiler.builder.append_argument(we, idx_rt)
+					_ : compiler.entity = compiler.builder.append_argument(we, tags_rt)
+					_ : compiler.entity = compiler.builder.append_argument(we, tr_rt)
+					_ : compiler.entity = compiler.builder.append_argument(we, hc_rt)
+					_ : compiler.entity = compiler.builder.append_argument(we, fn_raw)
+
+					nslot : compiler.pointer_sized = std.integer.add(slot, one)
+					_ : compiler.pointer_sized = std.pointers.store(slot_s, nslot)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(elig, emit_one, noop)
+				nk : compiler.pointer_sized = std.integer.add(k, one)
+				_ : compiler.pointer_sized = std.pointers.store(k_s, nk)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond_c, step_p)
+
+			cnt_c : compiler.entity = compiler.builder.create_integer_constant(blk, stmt, ps_t, rt_count)
+			cnt_rt : compiler.entity = compiler.builder.create_call(blk, stmt, ps_t, c2r_fn)
+			_ : compiler.entity = compiler.builder.append_argument(cnt_rt, cnt_c)
+
+			trap_yes : block = {
+				arg0 : compiler.entity = compiler.builder.argument_at(stmt, zero)
+				_ : _ = std.block_result(arg0)
+			}
+			trap_no : block = {
+				no_tr_fn : compiler.entity = compiler.entity_of(no_trap_runner)
+				nt_ct : compiler.entity = compiler.builder.create_call(blk, stmt, tfp_t, addr_fn)
+				_ : compiler.entity = compiler.builder.append_argument(nt_ct, no_tr_fn)
+				nt_rt : compiler.entity = compiler.builder.create_call(blk, stmt, tfp_t, c2r_fn)
+				_ : compiler.entity = compiler.builder.append_argument(nt_rt, nt_ct)
+				_ : _ = std.block_result(nt_rt)
+			}
+			trap_arg : compiler.entity = std.if(with_trap_arg, trap_yes, trap_no)
+
+			ht_bits : compiler.u64 = std.numbers.widen(with_trap_arg)
+			ht_c : compiler.entity = compiler.builder.create_integer_constant(blk, stmt, u1_t, ht_bits)
+			ht_rt : compiler.entity = compiler.builder.create_call(blk, stmt, u1_t, c2r_fn)
+			_ : compiler.entity = compiler.builder.append_argument(ht_rt, ht_c)
+
+			res_call : compiler.entity = compiler.builder.create_call(blk, stmt, u64_t, run_fn)
+			_ : compiler.entity = compiler.builder.append_argument(res_call, tbl_ptr)
+			_ : compiler.entity = compiler.builder.append_argument(res_call, cnt_rt)
+			_ : compiler.entity = compiler.builder.append_argument(res_call, trap_arg)
+			_ : compiler.entity = compiler.builder.append_argument(res_call, ht_rt)
+
+			pop_call : compiler.entity = compiler.builder.create_call(blk, stmt, bp_t, pop_fn)
+			_ : compiler.entity = compiler.builder.append_argument(pop_call, bytes_rt)
+
+			_ : compiler.pointer_sized = compiler.builder.replace_uses(stmt, res_call)
+			_ : std.u1 = compiler.builder.remove_statement(blk, stmt)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Recursively walks `blk` and rewrites every `run_discovered_tests*` placeholder call in place.
+		walk_and_synthesize_t : type = (blk: compiler.entity, flt: compiler.byte_pointer, tag_flt: compiler.byte_pointer) -> void
+		_ : type = compiler.always_comptime(walk_and_synthesize_t)
+		_ : type = std.functions.never_inline(walk_and_synthesize_t)
+		walk_and_synthesize : walk_and_synthesize_t = {
+			zero : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			target_plain : compiler.entity = compiler.entity_of(run_discovered_tests)
+			target_trap : compiler.entity = compiler.entity_of(run_discovered_tests_with_trap)
+			i_s : c_ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(i_s, zero)
+			noop : block = { _ : _ = std.block_result(std.nothing) ; }
+			cond : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				has_b : std.u1 = compiler.attributes.has(blk, compiler.attributes.core.id_block)
+				cnt_y : block = {
+					bi : compiler.attributes.core.block = compiler.attributes.get(blk, compiler.attributes.core.id_block)
+					c : compiler.pointer_sized = compiler.field_of(bi, f_blk_cnt)
+					_ : _ = std.block_result(c)
+				}
+				cnt_n : block = { _ : _ = std.block_result(zero) ; }
+				cnt : compiler.pointer_sized = std.if(has_b, cnt_y, cnt_n)
+				ok : std.u1 = std.integer.is_less(i, cnt)
+				_ : _ = std.block_result(ok)
+			}
+			step : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				stmt : compiler.entity = compiler.builder.statement_at(blk, i)
+				has_ci : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_call_information)
+				ci_b : block = {
+					ci : compiler.attributes.core.call_information = compiler.attributes.get(stmt, compiler.attributes.core.id_call_information)
+					callee : compiler.entity = compiler.field_of(ci, f_ci_callee)
+					is_p : std.u1 = compiler.handle_equal(callee, target_plain)
+					is_t : std.u1 = compiler.handle_equal(callee, target_trap)
+					is_hit : std.u1 = std.logical_or(is_p, is_t)
+					hit_b : block = {
+						_ : void = rewrite_runner_call(blk, stmt, is_t, flt, tag_flt)
+						_ : _ = std.block_result(std.true)
+					}
+					miss_b : block = { _ : _ = std.block_result(std.false) ; }
+					r : std.u1 = std.if(is_hit, hit_b, miss_b)
+					_ : _ = std.block_result(r)
+				}
+				no_ci_b : block = { _ : _ = std.block_result(std.false) ; }
+				rewrote : std.u1 = std.if(has_ci, ci_b, no_ci_b)
+				advance_b : block = {
+					has_sub : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_block)
+					is_td : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_type_definition)
+					not_td : std.u1 = std.logical_not(is_td)
+					recur : std.u1 = std.logical_and(has_sub, not_td)
+					rec_b : block = {
+						_ : void = walk_and_synthesize(stmt, flt, tag_flt)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(recur, rec_b, noop)
+					ni : compiler.pointer_sized = std.integer.add(i, one)
+					_ : compiler.pointer_sized = std.pointers.store(i_s, ni)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(rewrote, noop, advance_b)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond, step)
+			_ : _ = std.return(std.nothing)
+		}
+	}
+
+	// Dual-stage soft assertion: checks `cond`, recording automatic `file:line:col` and operand name via `RF-Args` + `AT-Source`.
+	expect_t : type = (ctx: context_ptr, cond: std.u1, msg: std.c_string) -> std.u1
+	_ : type = std.functions.always_inline(expect_t)
+	// Checks `cond` softly at comptime (`DG-Report`) or runtime without aborting remaining assertions, returning `cond`.
+	export expect : expect_t = {
+		site : compiler.entity = std.meta.call_being_inlined()
+		msg_host : compiler.byte_pointer = compiler.retype_string(msg)
+		idx1 : compiler.pointer_sized = 1
+		idx0 : compiler.pointer_sized = 0
+		no_sep : compiler.byte_pointer = ""
+		formatted : compiler.byte_pointer = detail.format_site_message(site, idx1, idx0, no_sep, msg_host)
+		fail_line_ct : std.numbers.u64 = detail.site_line_of(site)
+		at_ct : std.u1 = std.is_comptime_evaluation()
+		on_ct : block = {
+			r_ct : std.u1 = detail.record_comptime_check(ctx, cond, site, formatted, fail_line_ct)
+			_ : _ = std.block_result(r_ct)
+		}
+		on_rt : block = {
+			pre : compiler.byte_pointer = "  FAIL "
+			nl : compiler.byte_pointer = "\n"
+			s1 : compiler.byte_pointer = compiler.builder.string_concat(pre, formatted)
+			s2 : compiler.byte_pointer = compiler.builder.string_concat(s1, nl)
+			line_cstr : std.c_string = compiler.retype_string(s2)
+			line_ro : std.byte_pointer = std.static.allocate_read_only(line_cstr)
+			line_rt : std.byte_pointer = std.comptime_to_runtime(line_ro)
+			fail_line_rt : std.numbers.u64 = std.comptime_to_runtime(fail_line_ct)
+			rt_t_b : block = { v : std.u1 = std.comptime_to_runtime(std.true) ; _ : _ = std.block_result(v) ; }
+			rt_f_b : block = { v : std.u1 = std.comptime_to_runtime(std.false) ; _ : _ = std.block_result(v) ; }
+			cond_rt : std.u1 = std.if(cond, rt_t_b, rt_f_b)
+			r_rt : std.u1 = detail.record_runtime_check(ctx, cond_rt, line_rt, fail_line_rt)
+			_ : _ = std.block_result(r_rt)
+		}
+		out : std.u1 = std.if(at_ct, on_ct, on_rt)
+		_ : _ = std.return(out)
+	}
+
+	// Dual-stage inequality assertion for any numeric type `T`, capturing both operand names automatically.
+	expect_not_equal_t : type = (T: deduced type, ctx: context_ptr, actual: T, unexpected: T, msg: std.c_string) -> std.u1
+	_ : type = std.functions.always_inline(expect_not_equal_t)
+	// Checks `actual != unexpected` softly at comptime or runtime with automatic `file:line:col (actual != unexpected)` diagnostics.
+	export expect_not_equal : expect_not_equal_t = {
+		site : compiler.entity = std.meta.call_being_inlined()
+		msg_host : compiler.byte_pointer = compiler.retype_string(msg)
+		idx1 : compiler.pointer_sized = 1
+		idx2 : compiler.pointer_sized = 2
+		op_ne : compiler.byte_pointer = " != "
+		formatted : compiler.byte_pointer = detail.format_site_message(site, idx1, idx2, op_ne, msg_host)
+		fail_line_ct : std.numbers.u64 = detail.site_line_of(site)
+		ne : std.u1 = std.is_not_equal(actual, unexpected)
+		at_ct : std.u1 = std.is_comptime_evaluation()
+		on_ct : block = {
+			r_ct : std.u1 = detail.record_comptime_check(ctx, ne, site, formatted, fail_line_ct)
+			_ : _ = std.block_result(r_ct)
+		}
+		on_rt : block = {
+			pre : compiler.byte_pointer = "  FAIL "
+			nl : compiler.byte_pointer = "\n"
+			s1 : compiler.byte_pointer = compiler.builder.string_concat(pre, formatted)
+			s2 : compiler.byte_pointer = compiler.builder.string_concat(s1, nl)
+			line_cstr : std.c_string = compiler.retype_string(s2)
+			line_ro : std.byte_pointer = std.static.allocate_read_only(line_cstr)
+			line_rt : std.byte_pointer = std.comptime_to_runtime(line_ro)
+			fail_line_rt : std.numbers.u64 = std.comptime_to_runtime(fail_line_ct)
+			rt_t_b : block = { v : std.u1 = std.comptime_to_runtime(std.true) ; _ : _ = std.block_result(v) ; }
+			rt_f_b : block = { v : std.u1 = std.comptime_to_runtime(std.false) ; _ : _ = std.block_result(v) ; }
+			ne_rt : std.u1 = std.if(ne, rt_t_b, rt_f_b)
+			r_rt : std.u1 = detail.record_runtime_check(ctx, ne_rt, line_rt, fail_line_rt)
+			_ : _ = std.block_result(r_rt)
+		}
+		out : std.u1 = std.if(at_ct, on_ct, on_rt)
+		_ : _ = std.return(out)
+	}
+
+	// Unconditionally records a soft test failure at the call site.
+	fail_t : type = (ctx: context_ptr, msg: std.c_string) -> void
+	_ : type = std.functions.always_inline(fail_t)
+	// Records an unconditional soft failure at the caller's source location.
+	export fail : fail_t = {
+		site : compiler.entity = std.meta.call_being_inlined()
+		msg_host : compiler.byte_pointer = compiler.retype_string(msg)
+		idx9 : compiler.pointer_sized = 99
+		no_sep : compiler.byte_pointer = ""
+		formatted : compiler.byte_pointer = detail.format_site_message(site, idx9, idx9, no_sep, msg_host)
+		fail_line_ct : std.numbers.u64 = detail.site_line_of(site)
+		at_ct : std.u1 = std.is_comptime_evaluation()
+		on_ct : block = {
+			_ : std.u1 = detail.record_comptime_check(ctx, std.false, site, formatted, fail_line_ct)
+			_ : _ = std.block_result(std.nothing)
+		}
+		on_rt : block = {
+			pre : compiler.byte_pointer = "  FAIL "
+			nl : compiler.byte_pointer = "\n"
+			s1 : compiler.byte_pointer = compiler.builder.string_concat(pre, formatted)
+			s2 : compiler.byte_pointer = compiler.builder.string_concat(s1, nl)
+			line_cstr : std.c_string = compiler.retype_string(s2)
+			line_ro : std.byte_pointer = std.static.allocate_read_only(line_cstr)
+			line_rt : std.byte_pointer = std.comptime_to_runtime(line_ro)
+			fail_line_rt : std.numbers.u64 = std.comptime_to_runtime(fail_line_ct)
+			f_rt : std.u1 = std.comptime_to_runtime(std.false)
+			_ : std.u1 = detail.record_runtime_check(ctx, f_rt, line_rt, fail_line_rt)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(at_ct, on_ct, on_rt)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Comptime IR/pass verification helper asserting `compiler.builder.verify(scope)` succeeds (`IR-Invariants`).
+	expect_ir_valid_t : type = (ctx: context_ptr, scope: compiler.entity, msg: std.c_string) -> std.u1
+	_ : type = compiler.always_comptime(expect_ir_valid_t)
+	_ : type = std.functions.always_inline(expect_ir_valid_t)
+	// Verifies `IR-Invariants` over `scope` via `compiler.builder.verify` and records the result on `ctx`.
+	export expect_ir_valid : expect_ir_valid_t = {
+		site : compiler.entity = std.meta.call_being_inlined()
+		msg_host : compiler.byte_pointer = compiler.retype_string(msg)
+		idx1 : compiler.pointer_sized = 1
+		idx0 : compiler.pointer_sized = 0
+		no_sep : compiler.byte_pointer = ""
+		formatted : compiler.byte_pointer = detail.format_site_message(site, idx1, idx0, no_sep, msg_host)
+		fail_line_ct : std.numbers.u64 = detail.site_line_of(site)
+		valid : std.u1 = compiler.builder.verify(scope)
+		out : std.u1 = detail.record_comptime_check(ctx, valid, site, formatted, fail_line_ct)
+		_ : _ = std.return(out)
+	}
+
+	// Checks `H-Det` parity between a comptime value `ct_val` and a runtime (or comptime) value `rt_val`.
+	expect_hdet_parity_t : type = (T: deduced type, ctx: context_ptr, ct_val: T, rt_val: T, msg: std.c_string) -> std.u1
+	_ : type = std.functions.always_inline(expect_hdet_parity_t)
+	// Asserts `ct_val == rt_val` across comptime and runtime stages (`H-Det`).
+	export expect_hdet_parity : expect_hdet_parity_t = {
+		site : compiler.entity = std.meta.call_being_inlined()
+		msg_host : compiler.byte_pointer = compiler.retype_string(msg)
+		idx1 : compiler.pointer_sized = 1
+		idx2 : compiler.pointer_sized = 2
+		op_eq : compiler.byte_pointer = " == "
+		formatted : compiler.byte_pointer = detail.format_site_message(site, idx1, idx2, op_eq, msg_host)
+		fail_line_ct : std.numbers.u64 = detail.site_line_of(site)
+		at_ct : std.u1 = std.is_comptime_evaluation()
+		on_ct : block = {
+			eq_ct : std.u1 = std.is_equal(ct_val, rt_val)
+			r_ct : std.u1 = detail.record_comptime_check(ctx, eq_ct, site, formatted, fail_line_ct)
+			_ : _ = std.block_result(r_ct)
+		}
+		on_rt : block = {
+			ct_rt : T = std.comptime_to_runtime(ct_val)
+			eq_rt : std.u1 = std.is_equal(ct_rt, rt_val)
+			pre : compiler.byte_pointer = "  FAIL "
+			nl : compiler.byte_pointer = "\n"
+			s1 : compiler.byte_pointer = compiler.builder.string_concat(pre, formatted)
+			s2 : compiler.byte_pointer = compiler.builder.string_concat(s1, nl)
+			line_cstr : std.c_string = compiler.retype_string(s2)
+			line_ro : std.byte_pointer = std.static.allocate_read_only(line_cstr)
+			line_rt : std.byte_pointer = std.comptime_to_runtime(line_ro)
+			fail_line_rt : std.numbers.u64 = std.comptime_to_runtime(fail_line_ct)
+			r_rt : std.u1 = detail.record_runtime_check(ctx, eq_rt, line_rt, fail_line_rt)
+			_ : _ = std.block_result(r_rt)
+		}
+		out : std.u1 = std.if(at_ct, on_ct, on_rt)
+		_ : _ = std.return(out)
+	}
+
+	// Executes `count` runtime `test_entry` descriptors with CLI flag parsing (`--filter`, `--tag`, `--tap`, `--json`, `--jobs`), returning failed count.
+	run_suite_with_trap_t : type = (entries: test_entry_ptr, count: std.pointer_sized, trap_fn: trap_runner_ptr, has_trap_fn: std.u1) -> std.numbers.u64
+	_ : type = std.types.never_comptime(run_suite_with_trap_t)
+	// Runs `entries[0 .. count]` honoring `--filter=`, `--tag=`, `--tap`, `--json`, `--jobs=`, and `--quiet`, returning the failure count.
+	export run_suite_with_trap : run_suite_with_trap_t = {
+		c0 : std.pointer_sized = 0
+		c1 : std.pointer_sized = 1
+		c8 : std.pointer_sized = 8
+		c16 : std.pointer_sized = 16
+		c256 : std.pointer_sized = 256
+		z8 : std.byte = 0
+		c0_u8 : std.numbers.u8 = 0
+		c1_u8 : std.numbers.u8 = 1
+		c2_u8 : std.numbers.u8 = 2
+		c1_64 : std.numbers.u64 = 1
+		c16_64 : std.numbers.u64 = 16
+		r0 : std.pointer_sized = std.comptime_to_runtime(c0)
+		r1 : std.pointer_sized = std.comptime_to_runtime(c1)
+		r8 : std.pointer_sized = std.comptime_to_runtime(c8)
+		r16 : std.pointer_sized = std.comptime_to_runtime(c16)
+		r256 : std.pointer_sized = std.comptime_to_runtime(c256)
+		rz8 : std.byte = std.comptime_to_runtime(z8)
+		r0_u8 : std.numbers.u8 = std.comptime_to_runtime(c0_u8)
+		r1_u8 : std.numbers.u8 = std.comptime_to_runtime(c1_u8)
+		r2_u8 : std.numbers.u8 = std.comptime_to_runtime(c2_u8)
+		r1_64 : std.numbers.u64 = std.comptime_to_runtime(c1_64)
+		r16_64 : std.numbers.u64 = std.comptime_to_runtime(c16_64)
+		rt_t : std.u1 = std.comptime_to_runtime(std.true)
+		rt_f : std.u1 = std.comptime_to_runtime(std.false)
+		noop : block = { _ : _ = std.block_result(std.nothing) ; }
+
+		// Reserve all frame-local stack slots before any `std.stack.push` (`MEM-Stack` LIFO discipline).
+		fmt_s : detail.u8_ptr = std.stack.allocate(std.numbers.u8)
+		_ : std.numbers.u8 = std.pointers.store(fmt_s, r0_u8)
+		jobs_s : detail.u64_ptr = std.stack.allocate(std.numbers.u64)
+		_ : std.numbers.u64 = std.pointers.store(jobs_s, r1_64)
+		quiet_s : detail.u1_ptr = std.stack.allocate(std.u1)
+		_ : std.u1 = std.pointers.store(quiet_s, rt_f)
+		ai_s : detail.ps_ptr = std.stack.allocate(std.pointer_sized)
+		sel_s : detail.ps_ptr = std.stack.allocate(std.pointer_sized)
+		i_s : detail.ps_ptr = std.stack.allocate(std.pointer_sized)
+		ws : detail.worker_pool_state_ptr = std.stack.allocate(detail.worker_pool_state)
+		spawned_s : detail.ps_ptr = std.stack.allocate(std.pointer_sized)
+		wi_s : detail.ps_ptr = std.stack.allocate(std.pointer_sized)
+		ji_s : detail.ps_ptr = std.stack.allocate(std.pointer_sized)
+		si_s : detail.ps_ptr = std.stack.allocate(std.pointer_sized)
+
+		// Parse CLI options from `std.os.process.argument_count` / `argument`.
+		filter_buf : std.byte_pointer = std.stack.push(r256, r1)
+		tag_buf : std.byte_pointer = std.stack.push(r256, r1)
+		arg_buf : std.byte_pointer = std.stack.push(r256, r1)
+		_ : std.byte = std.pointers.store(filter_buf, rz8)
+		_ : std.byte = std.pointers.store(tag_buf, rz8)
+
+		p_flt_lit : std.c_string = "--filter="
+		p_flt_ro : std.byte_pointer = std.static.allocate_read_only(p_flt_lit)
+		p_flt : std.byte_pointer = std.comptime_to_runtime(p_flt_ro)
+		p_tag_lit : std.c_string = "--tag="
+		p_tag_ro : std.byte_pointer = std.static.allocate_read_only(p_tag_lit)
+		p_tag : std.byte_pointer = std.comptime_to_runtime(p_tag_ro)
+		p_jobs_lit : std.c_string = "--jobs="
+		p_jobs_ro : std.byte_pointer = std.static.allocate_read_only(p_jobs_lit)
+		p_jobs : std.byte_pointer = std.comptime_to_runtime(p_jobs_ro)
+		p_tap_lit : std.c_string = "--tap"
+		p_tap_ro : std.byte_pointer = std.static.allocate_read_only(p_tap_lit)
+		p_tap : std.byte_pointer = std.comptime_to_runtime(p_tap_ro)
+		p_json_lit : std.c_string = "--json"
+		p_json_ro : std.byte_pointer = std.static.allocate_read_only(p_json_lit)
+		p_json : std.byte_pointer = std.comptime_to_runtime(p_json_ro)
+		p_q_lit : std.c_string = "--quiet"
+		p_q_ro : std.byte_pointer = std.static.allocate_read_only(p_q_lit)
+		p_q : std.byte_pointer = std.comptime_to_runtime(p_q_ro)
+
+		c9 : std.pointer_sized = 9
+		c6 : std.pointer_sized = 6
+		c7 : std.pointer_sized = 7
+		r9 : std.pointer_sized = std.comptime_to_runtime(c9)
+		r6 : std.pointer_sized = std.comptime_to_runtime(c6)
+		r7 : std.pointer_sized = std.comptime_to_runtime(c7)
+
+		argc : std.pointer_sized = std.os.process.argument_count()
+		_ : std.pointer_sized = std.pointers.store(ai_s, r1)
+		cond_a : block = {
+			ai : std.pointer_sized = std.pointers.load(ai_s)
+			ok : std.u1 = std.integer.is_less(ai, argc)
+			_ : _ = std.block_result(ok)
+		}
+		step_a : block = {
+			ai : std.pointer_sized = std.pointers.load(ai_s)
+			got : std.os.result = std.os.process.argument(ai, arg_buf, r256)
+			zdiff : std.pointer_difference = 0
+			rzdiff : std.pointer_difference = std.comptime_to_runtime(zdiff)
+			ok_arg : std.u1 = std.integer.is_greater_equal(got, rzdiff)
+			parse_b : block = {
+				is_flt : std.u1 = detail.str_starts_with(arg_buf, p_flt)
+				b_flt : block = {
+					val_p : std.byte_pointer = std.pointers.element_pointer(arg_buf, r9)
+					_ : void = detail.copy_cstr(filter_buf, r256, val_p)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_flt, b_flt, noop)
+
+				is_tg : std.u1 = detail.str_starts_with(arg_buf, p_tag)
+				b_tg : block = {
+					val_p : std.byte_pointer = std.pointers.element_pointer(arg_buf, r6)
+					_ : void = detail.copy_cstr(tag_buf, r256, val_p)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_tg, b_tg, noop)
+
+				is_jb : std.u1 = detail.str_starts_with(arg_buf, p_jobs)
+				b_jb : block = {
+					val_p : std.byte_pointer = std.pointers.element_pointer(arg_buf, r7)
+					jv : std.numbers.u64 = detail.parse_u64(val_p)
+					gt0 : std.u1 = std.integer.is_greater_equal(jv, r1_64)
+					set_jb : block = {
+						cap_hi : std.u1 = std.integer.is_greater(jv, r16_64)
+						hi_b : block = { _ : _ = std.block_result(r16_64) ; }
+						lo_b : block = { _ : _ = std.block_result(jv) ; }
+						clamped : std.numbers.u64 = std.if(cap_hi, hi_b, lo_b)
+						_ : std.numbers.u64 = std.pointers.store(jobs_s, clamped)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(gt0, set_jb, noop)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_jb, b_jb, noop)
+
+				is_tp : std.u1 = detail.str_equal(arg_buf, p_tap)
+				b_tp : block = {
+					_ : std.numbers.u8 = std.pointers.store(fmt_s, r1_u8)
+					_ : std.u1 = std.pointers.store(quiet_s, rt_t)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_tp, b_tp, noop)
+
+				is_js : std.u1 = detail.str_equal(arg_buf, p_json)
+				b_js : block = {
+					_ : std.numbers.u8 = std.pointers.store(fmt_s, r2_u8)
+					_ : std.u1 = std.pointers.store(quiet_s, rt_t)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_js, b_js, noop)
+
+				is_qt : std.u1 = detail.str_equal(arg_buf, p_q)
+				b_qt : block = {
+					_ : std.u1 = std.pointers.store(quiet_s, rt_t)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_qt, b_qt, noop)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(ok_arg, parse_b, noop)
+			nai : std.pointer_sized = std.integer.add(ai, r1)
+			_ : std.pointer_sized = std.pointers.store(ai_s, nai)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(cond_a, step_a)
+
+		// Filter `entries[0 .. count]` into `indices[0 .. selected]`.
+		any_cnt : std.u1 = std.integer.is_greater(count, r0)
+		alloc_y : block = { _ : _ = std.block_result(count) ; }
+		alloc_n : block = { _ : _ = std.block_result(r1) ; }
+		cap_n : std.pointer_sized = std.if(any_cnt, alloc_y, alloc_n)
+		idx_bytes : std.pointer_sized = std.integer.multiply(cap_n, r8)
+		idx_raw : std.byte_pointer = std.stack.push(idx_bytes, r8)
+		indices : detail.ps_ptr = std.reinterpret_bits(idx_raw)
+		results : detail.u8_ptr = std.stack.push(cap_n, r1)
+
+		_ : std.pointer_sized = std.pointers.store(sel_s, r0)
+		_ : std.pointer_sized = std.pointers.store(i_s, r0)
+		cond_f : block = {
+			i : std.pointer_sized = std.pointers.load(i_s)
+			ok : std.u1 = std.integer.is_less(i, count)
+			_ : _ = std.block_result(ok)
+		}
+		step_f : block = {
+			i : std.pointer_sized = std.pointers.load(i_s)
+			ep : test_entry_ptr = std.pointers.element_pointer(entries, i)
+			nm : std.byte_pointer = std.pointers.load_field(ep, detail.f_ent_name)
+			tg : std.byte_pointer = std.pointers.load_field(ep, detail.f_ent_tags)
+			m_flt : std.u1 = detail.str_contains(nm, filter_buf)
+			m_tag : std.u1 = detail.str_contains(tg, tag_buf)
+			keep : std.u1 = std.logical_and(m_flt, m_tag)
+			keep_b : block = {
+				sel : std.pointer_sized = std.pointers.load(sel_s)
+				ip : detail.ps_ptr = std.pointers.element_pointer(indices, sel)
+				_ : std.pointer_sized = std.pointers.store(ip, i)
+				nsel : std.pointer_sized = std.integer.add(sel, r1)
+				_ : std.pointer_sized = std.pointers.store(sel_s, nsel)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(keep, keep_b, noop)
+			ni : std.pointer_sized = std.integer.add(i, r1)
+			_ : std.pointer_sized = std.pointers.store(i_s, ni)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.while(cond_f, step_f)
+		selected_count : std.pointer_sized = std.pointers.load(sel_s)
+
+		jobs : std.numbers.u64 = std.pointers.load(jobs_s)
+		quiet_flag : std.u1 = std.pointers.load(quiet_s)
+		use_par_j : std.u1 = std.integer.is_greater(jobs, r1_64)
+		use_par_n : std.u1 = std.integer.is_greater(selected_count, r1)
+		use_par : std.u1 = std.logical_and(use_par_j, use_par_n)
+
+		par_b : block = {
+			_ : test_entry_ptr = std.pointers.store_field(ws, detail.f_ws_entries, entries)
+			_ : detail.ps_ptr = std.pointers.store_field(ws, detail.f_ws_indices, indices)
+			_ : detail.u8_ptr = std.pointers.store_field(ws, detail.f_ws_results, results)
+			_ : std.pointer_sized = std.pointers.store_field(ws, detail.f_ws_count, selected_count)
+			_ : std.pointer_sized = std.pointers.store_field(ws, detail.f_ws_next, r0)
+			_ : trap_runner_ptr = std.pointers.store_field(ws, detail.f_ws_trap, trap_fn)
+			_ : std.u1 = std.pointers.store_field(ws, detail.f_ws_has_trap, has_trap_fn)
+			_ : std.u1 = std.pointers.store_field(ws, detail.f_ws_quiet, rt_t)
+			ws_raw : std.byte_pointer = std.reinterpret_bits(ws)
+
+			jobs_ps : std.pointer_sized = std.numbers.truncate(jobs)
+			too_many : std.u1 = std.integer.is_greater(jobs_ps, selected_count)
+			b_sc : block = { _ : _ = std.block_result(selected_count) ; }
+			b_jp : block = { _ : _ = std.block_result(jobs_ps) ; }
+			n_workers : std.pointer_sized = std.if(too_many, b_sc, b_jp)
+
+			h_bytes : std.pointer_sized = std.integer.multiply(r16, r8)
+			h_raw : std.byte_pointer = std.stack.push(h_bytes, r8)
+			h_ptr : std.pointer_difference_pointer = std.reinterpret_bits(h_raw)
+			_ : std.pointer_sized = std.pointers.store(spawned_s, r0)
+			wfn_ct : std.os.threads.entry_pointer = std.functions.address(detail.worker_thread_entry)
+			wfn_rt : std.os.threads.entry_pointer = std.comptime_to_runtime(wfn_ct)
+
+			_ : std.pointer_sized = std.pointers.store(wi_s, r0)
+			cond_w : block = {
+				wi : std.pointer_sized = std.pointers.load(wi_s)
+				ok : std.u1 = std.integer.is_less(wi, n_workers)
+				_ : _ = std.block_result(ok)
+			}
+			step_w : block = {
+				th : std.os.result = std.os.threads.create(wfn_rt, ws_raw)
+				zdiff : std.pointer_difference = 0
+				rzdiff : std.pointer_difference = std.comptime_to_runtime(zdiff)
+				ok_th : std.u1 = std.integer.is_greater_equal(th, rzdiff)
+				save_th : block = {
+					sp : std.pointer_sized = std.pointers.load(spawned_s)
+					hp : std.pointer_difference_pointer = std.pointers.element_pointer(h_ptr, sp)
+					_ : std.os.result = std.pointers.store(hp, th)
+					nsp : std.pointer_sized = std.integer.add(sp, r1)
+					_ : std.pointer_sized = std.pointers.store(spawned_s, nsp)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(ok_th, save_th, noop)
+				wi : std.pointer_sized = std.pointers.load(wi_s)
+				nwi : std.pointer_sized = std.integer.add(wi, r1)
+				_ : std.pointer_sized = std.pointers.store(wi_s, nwi)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond_w, step_w)
+
+			spawned : std.pointer_sized = std.pointers.load(spawned_s)
+			none_sp : std.u1 = std.integer.is_equal(spawned, r0)
+			fallback_b : block = {
+				_ : void = detail.worker_thread_entry(ws_raw)
+				_ : _ = std.block_result(std.nothing)
+			}
+			join_b : block = {
+				_ : std.pointer_sized = std.pointers.store(ji_s, r0)
+				cond_j : block = {
+					ji : std.pointer_sized = std.pointers.load(ji_s)
+					ok : std.u1 = std.integer.is_less(ji, spawned)
+					_ : _ = std.block_result(ok)
+				}
+				step_j : block = {
+					ji : std.pointer_sized = std.pointers.load(ji_s)
+					hp : std.pointer_difference_pointer = std.pointers.element_pointer(h_ptr, ji)
+					th : std.os.handle = std.pointers.load(hp)
+					_ : std.os.result = std.os.threads.join(th)
+					nji : std.pointer_sized = std.integer.add(ji, r1)
+					_ : std.pointer_sized = std.pointers.store(ji_s, nji)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond_j, step_j)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(none_sp, fallback_b, join_b)
+			_ : std.byte_pointer = std.stack.pop(h_bytes)
+			_ : _ = std.block_result(std.nothing)
+		}
+
+		seq_b : block = {
+			_ : std.pointer_sized = std.pointers.store(si_s, r0)
+			cond_s : block = {
+				si : std.pointer_sized = std.pointers.load(si_s)
+				ok : std.u1 = std.integer.is_less(si, selected_count)
+				_ : _ = std.block_result(ok)
+			}
+			step_s : block = {
+				si : std.pointer_sized = std.pointers.load(si_s)
+				ip : detail.ps_ptr = std.pointers.element_pointer(indices, si)
+				ti : std.pointer_sized = std.pointers.load(ip)
+				ep : test_entry_ptr = std.pointers.element_pointer(entries, ti)
+				st : std.numbers.u8 = detail.run_single_entry(ep, trap_fn, has_trap_fn, quiet_flag)
+				rp : detail.u8_ptr = std.pointers.element_pointer(results, si)
+				_ : std.numbers.u8 = std.pointers.store(rp, st)
+				nsi : std.pointer_sized = std.integer.add(si, r1)
+				_ : std.pointer_sized = std.pointers.store(si_s, nsi)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond_s, step_s)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(use_par, par_b, seq_b)
+
+		fmt_mode : std.numbers.u8 = std.pointers.load(fmt_s)
+		failed_total : std.numbers.u64 = detail.print_report(entries, indices, results, selected_count, fmt_mode)
+
+		_ : std.byte_pointer = std.stack.pop(cap_n)
+		_ : std.byte_pointer = std.stack.pop(idx_bytes)
+		_ : std.byte_pointer = std.stack.pop(r256)
+		_ : std.byte_pointer = std.stack.pop(r256)
+		_ : std.byte_pointer = std.stack.pop(r256)
+		_ : _ = std.return(failed_total)
+	}
+
+	// Executes `entries[0 .. count]` without trap isolation, returning the total failed count.
+	run_suite_t : type = (entries: test_entry_ptr, count: std.pointer_sized) -> std.numbers.u64
+	_ : type = std.types.never_comptime(run_suite_t)
+	// Runs `entries[0 .. count]` honoring `--filter=`, `--tag=`, `--tap`, `--json`, and `--jobs=`, returning failed count.
+	export run_suite : run_suite_t = {
+		nt_ct : trap_runner_ptr = std.functions.address(no_trap_runner)
+		nt_rt : trap_runner_ptr = std.comptime_to_runtime(nt_ct)
+		no_t : std.u1 = std.comptime_to_runtime(std.false)
+		out : std.numbers.u64 = run_suite_with_trap(entries, count, nt_rt, no_t)
+		_ : _ = std.return(out)
+	}
+
+	// Synthesizes filtered runtime test tables inside `block_entity` using comptime name and tag filters.
+	synthesize_filtered_t : type = (block_entity: compiler.entity, name_filter: compiler.byte_pointer, tag_filter: compiler.byte_pointer) -> void
+	_ : type = compiler.always_comptime(synthesize_filtered_t)
+	_ : type = std.functions.never_inline(synthesize_filtered_t)
+	// Rewrites `run_discovered_tests*` calls in `block_entity`, including only tests matching `name_filter` and `tag_filter`.
+	export synthesize_runner_filtered : synthesize_filtered_t = {
+		_ : void = detail.walk_and_synthesize(block_entity, name_filter, tag_filter)
+		_ : _ = std.return(std.nothing)
+	}
+
+	// Lowering pass rewriting `run_discovered_tests*` calls into static tables and runtime runner invocations (`L-Bind`).
+	pass_t : type = (block_entity: compiler.entity) -> void
+	_ : type = compiler.always_comptime(pass_t)
+	_ : type = std.functions.never_inline(pass_t)
+	// Synthesizes static `{ name, file, line, tags, fn_addr }` tables and runner calls for discovered runtime `unit_test`s.
+	export synthesize_runner : pass_t = {
+		empty : compiler.byte_pointer = ""
+		_ : void = detail.walk_and_synthesize(block_entity, empty, empty)
+		_ : _ = std.return(std.nothing)
+	}
+	_ : pass_t = compiler.levels.bind_pass(synthesize_runner, pass_names.synthesize_runner)
+}

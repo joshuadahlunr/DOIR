@@ -752,6 +752,7 @@ bool describe(ref const ParsedSyntax syntax, const(char)[] source, size_t record
 /// static import doir.core.strings;
 /// static import doir.core.syntax.parser;
 /// static import ecrs.context;
+/// static import fp.dynarray;
 /// ParsedSyntax syntax;
 /// scope(exit) free(syntax);
 /// assert(skim("x : T = 7\n", syntax));

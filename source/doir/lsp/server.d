@@ -31,6 +31,7 @@ static import doir.core.diagnostics;
 static import doir.core.strings;
 static import doir.frontend;
 static import doir.lsp.features.actions;
+static import doir.lsp.features.codelens;
 static import doir.lsp.features.completion;
 static import doir.lsp.features.definition;
 static import doir.lsp.features.folding;
@@ -287,6 +288,7 @@ private void initialize(ref doir.lsp.session.Session session, bc.json.Value para
 	bc.json.set(capabilities, "typeDefinitionProvider", true);
 	bc.json.set(capabilities, "workspaceSymbolProvider", true);
 	bc.json.set(capabilities, "codeActionProvider", true);
+	bc.json.set(bc.json.setObject(capabilities, "codeLensProvider"), "resolveProvider", false);
 	bc.json.set(bc.json.setObject(result, "serverInfo"), "name", "doir");
 	doir.lsp.session.send(session, doc);
 }
@@ -545,6 +547,9 @@ private bool dispatchFeature(ref doir.lsp.session.Session session, const(char)[]
 		case "textDocument/codeAction":
 			doir.lsp.features.actions.codeAction(session, parameters, id);
 			return true;
+		case "textDocument/codeLens":
+			doir.lsp.features.codelens.codeLens(session, parameters, id);
+			return true;
 		case "textDocument/inlayHint":
 			ensureForeignLowered(session, parameters);
 			doir.lsp.features.inlay.inlayHint(session, parameters, id);
@@ -734,6 +739,7 @@ int run(fp.io.Descriptor input, fp.io.Descriptor output, const(char)[] prelude =
 			~ "f : () -> void = {\n\tv : f64 = 1\n\tw : f64 = v\n\t_ : _ = std.return(w)\n}\n"),
 		Step(request!("textDocument/codeAction", diagnosed!(`,"data":{"fixes":[{"title":"Insert","range":{"start":{"line":0,"character":2},"end":{"line":0,"character":2}},"newText":"="},{"title":"Torn"}]}`)), null, null, null, `"result":[{"title":"Insert","kind":"quickfix","diagnostics":`), // a fix missing its edit is skipped
 		Step(request!("textDocument/codeAction", diagnosed!(``)), null, null, null, `"result":[]`), // a diagnostic with no fixes, as a check's
+		Step(request!("textDocument/codeLens", `{"textDocument":{"uri":"file:///t.doir"}}`), null, null, null, `"result":[]`),
 		Step(`{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///none.doir","version":1},"contentChanges":[{"text":"x\n"}]}}`),
 		Step(`{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///t.doir"}}}`),
 		Step(`{not json`),
