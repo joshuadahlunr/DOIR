@@ -1,0 +1,1853 @@
+// Standard pure-DOIR Cranelift-style acyclic e-graph optimization pass (`OPT-Block`, `L-Bind`, `IR-Build`, `IR-Invariants`).
+// Saturates pure SSA integer/bitwise expressions via union-find + O(1) hash-consing inside blocks, preserving CFG and `EffectEdge` skeletons.
+// Applies canonicalization, constant folding, algebraic identities, constant reassociation, strength reduction, GVN/CSE, and O(1) def-use DCE.
+
+export aegraph : namespace = {
+	// Standard optimization pass signature bound via `compiler.levels.bind_pass` (`L-Bind`, `OPT-Block`).
+	export pass_t : type = (root: std.meta.entity) -> void
+	_ : type = std.types.always_comptime(pass_t)
+
+	// Bound pass names for composing custom schedules (`L-Lower`, `OPT-Block`).
+	export pass_names : namespace = {
+		// Acyclic e-graph saturation, cost-based extraction, and def-use cleanup pass.
+		export optimize : compiler.byte_pointer = "std.aegraph.optimize"
+	}
+
+	// Ready-to-use level-edge schedules incorporating `std.aegraph.optimize` (`L-Lower`, `OPT-Block`).
+	export pipelines : namespace = {
+		// Standard e-graph pipeline lowering defers, running acyclic e-graph optimization, and inlining.
+		export standard : compiler.byte_pointer = "sequential(lower_defers, std.aegraph.optimize, inline_functions)"
+	}
+
+	// Block-scoped schedule presets for `compiler.attributes.core.block_passes` (`OPT-Block`).
+	export block_schedules : namespace = {
+		// Standard block-local acyclic e-graph schedule.
+		export standard : compiler.byte_pointer = "std.aegraph.optimize"
+	}
+
+	// Internal acyclic e-graph data structures, rewrites, cost-based extraction, and O(1) def-use DCE.
+	detail : namespace = {
+		ps_ptr : type = std.types.pointer(compiler.pointer_sized)
+		u64_ptr : type = std.types.pointer(std.numbers.u64)
+		u8_ptr : type = std.types.pointer(std.numbers.u8)
+		ent_ptr : type = std.types.pointer(compiler.entity)
+
+		// E-node opcodes.
+		op_opaque : std.numbers.u8 = 0
+		op_const : std.numbers.u8 = 1
+		op_add : std.numbers.u8 = 2
+		op_sub : std.numbers.u8 = 3
+		op_mul : std.numbers.u8 = 4
+		op_div : std.numbers.u8 = 5
+		op_rem : std.numbers.u8 = 6
+		op_and : std.numbers.u8 = 7
+		op_or : std.numbers.u8 = 8
+		op_xor : std.numbers.u8 = 9
+		op_shl : std.numbers.u8 = 10
+		op_shr : std.numbers.u8 = 11
+		op_eq : std.numbers.u8 = 12
+		op_ne : std.numbers.u8 = 13
+
+		invalid_id : compiler.pointer_sized = 18446744073709551615
+
+		// Acyclic e-graph state stored in comptime heap arrays for one code block.
+		egraph_t : type = {
+			cap : compiler.pointer_sized
+			count : compiler.pointer_sized
+			ht_cap : compiler.pointer_sized
+			op : u8_ptr
+			ty : ent_ptr
+			lhs : ps_ptr
+			rhs : ps_ptr
+			cval : u64_ptr
+			ent : ent_ptr
+			parent : ps_ptr
+			best : ps_ptr
+			cost : ps_ptr
+			is_entry : u8_ptr
+			ht_id : ps_ptr
+		}
+		eg_ptr : type = std.types.pointer(egraph_t)
+		fld_cap : compiler.entity = compiler.entity_of(egraph_t.cap)
+		fld_count : compiler.entity = compiler.entity_of(egraph_t.count)
+		fld_ht_cap : compiler.entity = compiler.entity_of(egraph_t.ht_cap)
+		fld_op : compiler.entity = compiler.entity_of(egraph_t.op)
+		fld_ty : compiler.entity = compiler.entity_of(egraph_t.ty)
+		fld_lhs : compiler.entity = compiler.entity_of(egraph_t.lhs)
+		fld_rhs : compiler.entity = compiler.entity_of(egraph_t.rhs)
+		fld_cval : compiler.entity = compiler.entity_of(egraph_t.cval)
+		fld_ent : compiler.entity = compiler.entity_of(egraph_t.ent)
+		fld_parent : compiler.entity = compiler.entity_of(egraph_t.parent)
+		fld_best : compiler.entity = compiler.entity_of(egraph_t.best)
+		fld_cost : compiler.entity = compiler.entity_of(egraph_t.cost)
+		fld_is_entry : compiler.entity = compiler.entity_of(egraph_t.is_entry)
+		fld_ht_id : compiler.entity = compiler.entity_of(egraph_t.ht_id)
+
+		// Returns `true` when `entity` carries flag `bit`.
+		has_flag_t : type = (entity: compiler.entity, bit: compiler.u64) -> std.u1
+		_ : type = compiler.always_comptime(has_flag_t)
+		_ : type = std.functions.never_inline(has_flag_t)
+		has_flag : has_flag_t = {
+			has_f : std.u1 = compiler.attributes.has(entity, compiler.attributes.core.id_flags)
+			yes_b : block = {
+				info : compiler.attributes.core.flags = compiler.attributes.get(entity, compiler.attributes.core.id_flags)
+				bf : compiler.entity = compiler.entity_of(compiler.attributes.core.flags.bits)
+				bits : compiler.u64 = compiler.field_of(info, bf)
+				masked : compiler.u64 = std.bitwise_and(bits, bit)
+				zero : compiler.u64 = 0
+				ok : std.u1 = std.integer.is_not_equal(masked, zero)
+				_ : _ = std.block_result(ok)
+			}
+			no_b : block = { _ : _ = std.block_result(std.false) ; }
+			out : std.u1 = std.if(has_f, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns the statement count of `blk`, or 0 when absent.
+		block_count_t : type = (blk: compiler.entity) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(block_count_t)
+		_ : type = std.functions.never_inline(block_count_t)
+		block_count : block_count_t = {
+			has_b : std.u1 = compiler.attributes.has(blk, compiler.attributes.core.id_block)
+			yes_b : block = {
+				info : compiler.attributes.core.block = compiler.attributes.get(blk, compiler.attributes.core.id_block)
+				cf : compiler.entity = compiler.entity_of(compiler.attributes.core.block.count)
+				cnt : compiler.pointer_sized = compiler.field_of(info, cf)
+				_ : _ = std.block_result(cnt)
+			}
+			no_b : block = {
+				z : compiler.pointer_sized = 0
+				_ : _ = std.block_result(z)
+			}
+			out : compiler.pointer_sized = std.if(has_b, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `true` when `entity` is an executable block (not a namespace or type definition).
+		is_code_block_t : type = (entity: compiler.entity) -> std.u1
+		_ : type = compiler.always_comptime(is_code_block_t)
+		_ : type = std.functions.never_inline(is_code_block_t)
+		is_code_block : is_code_block_t = {
+			has_b : std.u1 = compiler.attributes.has(entity, compiler.attributes.core.id_block)
+			yes_b : block = {
+				is_ns : std.u1 = has_flag(entity, compiler.attributes.flag_bits.namespace_flag)
+				is_td : std.u1 = compiler.attributes.has(entity, compiler.attributes.core.id_type_definition)
+				skip : std.u1 = std.logical_or(is_ns, is_td)
+				ok : std.u1 = std.logical_not(skip)
+				_ : _ = std.block_result(ok)
+			}
+			no_b : block = { _ : _ = std.block_result(std.false) ; }
+			out : std.u1 = std.if(has_b, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns resolved type entity of `entity`, or `compiler.invalid_entity`.
+		safe_type_of_t : type = (entity: compiler.entity) -> compiler.entity
+		_ : type = compiler.always_comptime(safe_type_of_t)
+		_ : type = std.functions.never_inline(safe_type_of_t)
+		safe_type_of : safe_type_of_t = {
+			has_t : std.u1 = compiler.attributes.has(entity, compiler.attributes.core.id_type_of)
+			yes_b : block = {
+				info : compiler.attributes.core.type_of = compiler.attributes.get(entity, compiler.attributes.core.id_type_of)
+				tf : compiler.entity = compiler.entity_of(compiler.attributes.core.type_of.type_entity)
+				ty : compiler.entity = compiler.field_of(info, tf)
+				_ : _ = std.block_result(ty)
+			}
+			no_b : block = { _ : _ = std.block_result(compiler.invalid_entity) ; }
+			out : compiler.entity = std.if(has_t, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns callee of call `stmt`, or `compiler.invalid_entity`.
+		callee_of_t : type = (stmt: compiler.entity) -> compiler.entity
+		_ : type = compiler.always_comptime(callee_of_t)
+		_ : type = std.functions.never_inline(callee_of_t)
+		callee_of : callee_of_t = {
+			has_c : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_call_information)
+			yes_b : block = {
+				info : compiler.attributes.core.call_information = compiler.attributes.get(stmt, compiler.attributes.core.id_call_information)
+				cf : compiler.entity = compiler.entity_of(compiler.attributes.core.call_information.callee)
+				c : compiler.entity = compiler.field_of(info, cf)
+				_ : _ = std.block_result(c)
+			}
+			no_b : block = { _ : _ = std.block_result(compiler.invalid_entity) ; }
+			out : compiler.entity = std.if(has_c, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns argument count of call `stmt`, or 0.
+		arg_count_of_t : type = (stmt: compiler.entity) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(arg_count_of_t)
+		_ : type = std.functions.never_inline(arg_count_of_t)
+		arg_count_of : arg_count_of_t = {
+			has_c : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_call_information)
+			yes_b : block = {
+				info : compiler.attributes.core.call_information = compiler.attributes.get(stmt, compiler.attributes.core.id_call_information)
+				af : compiler.entity = compiler.entity_of(compiler.attributes.core.call_information.argument_count)
+				cnt : compiler.pointer_sized = compiler.field_of(info, af)
+				_ : _ = std.block_result(cnt)
+			}
+			no_b : block = {
+				z : compiler.pointer_sized = 0
+				_ : _ = std.block_result(z)
+			}
+			out : compiler.pointer_sized = std.if(has_c, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `true` when `stmt` carries `EffectEdge` or `ExtraSuccessor` metadata.
+		has_barrier_meta_t : type = (stmt: compiler.entity) -> std.u1
+		_ : type = compiler.always_comptime(has_barrier_meta_t)
+		_ : type = std.functions.never_inline(has_barrier_meta_t)
+		has_barrier_meta : has_barrier_meta_t = {
+			has_eff : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_effect_edge)
+			has_ext : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_extra_successor)
+			out : std.u1 = std.logical_or(has_eff, has_ext)
+			_ : _ = std.return(out)
+		}
+
+		// Returns integer bit width of `ty`, or 0 if not a 1..64-bit scalar integer type.
+		integer_bits_of_t : type = (ty: compiler.entity) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(integer_bits_of_t)
+		_ : type = std.functions.never_inline(integer_bits_of_t)
+		integer_bits_of : integer_bits_of_t = {
+			zero : compiler.pointer_sized = 0
+			%64 : compiler.pointer_sized = 64
+			is_inv : std.u1 = compiler.handle_equal(ty, compiler.invalid_entity)
+			no_b : block = { _ : _ = std.block_result(zero) ; }
+			chk_b : block = {
+				has_td : std.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_type_definition)
+				is_int : std.u1 = has_flag(ty, compiler.attributes.flag_bits.integer)
+				is_flt : std.u1 = has_flag(ty, compiler.attributes.flag_bits.float_flag)
+				not_flt : std.u1 = std.logical_not(is_flt)
+				ok0 : std.u1 = std.logical_and(has_td, is_int)
+				ok : std.u1 = std.logical_and(ok0, not_flt)
+				read_b : block = {
+					td : compiler.attributes.core.type_definition = compiler.attributes.get(ty, compiler.attributes.core.id_type_definition)
+					sf : compiler.entity = compiler.entity_of(compiler.attributes.core.type_definition.size_bits)
+					bits : compiler.pointer_sized = compiler.field_of(td, sf)
+					fits : std.u1 = std.integer.is_less_equal(bits, %64)
+					ret_bits : block = { _ : _ = std.block_result(bits) ; }
+					ret_z : block = { _ : _ = std.block_result(zero) ; }
+					ans : compiler.pointer_sized = std.if(fits, ret_bits, ret_z)
+					_ : _ = std.block_result(ans)
+				}
+				bad_b : block = { _ : _ = std.block_result(zero) ; }
+				res : compiler.pointer_sized = std.if(ok, read_b, bad_b)
+				_ : _ = std.block_result(res)
+			}
+			out : compiler.pointer_sized = std.if(is_inv, no_b, chk_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns low `bits`-wide mask (`1..64`).
+		mask_for_bits_t : type = (bits: compiler.pointer_sized) -> std.numbers.u64
+		_ : type = compiler.always_comptime(mask_for_bits_t)
+		_ : type = std.functions.never_inline(mask_for_bits_t)
+		mask_for_bits : mask_for_bits_t = {
+			%64 : compiler.pointer_sized = 64
+			wide : std.u1 = std.integer.is_greater_equal(bits, %64)
+			all_b : block = {
+				zero : std.numbers.u64 = 0
+				all : std.numbers.u64 = std.bitwise_not(zero)
+				_ : _ = std.block_result(all)
+			}
+			narrow_b : block = {
+				one : std.numbers.u64 = 1
+				shift_u64 : std.numbers.u64 = std.numbers.widen(bits)
+				hi : std.numbers.u64 = std.shift_left(one, shift_u64)
+				m : std.numbers.u64 = std.integer.subtract(hi, one)
+				_ : _ = std.block_result(m)
+			}
+			out : std.numbers.u64 = std.if(wide, all_b, narrow_b)
+			_ : _ = std.return(out)
+		}
+
+		// Reads integer constant from `entity` directly or through `std.comptime_to_runtime`.
+		const_int_of_t : type = (entity: compiler.entity, out_bits: u64_ptr) -> std.u1
+		_ : type = compiler.always_comptime(const_int_of_t)
+		_ : type = std.functions.never_inline(const_int_of_t)
+		const_int_of : const_int_of_t = {
+			has_cv : std.u1 = compiler.attributes.has(entity, compiler.attributes.core.id_comptime_value)
+			direct_b : block = {
+				cv : compiler.attributes.core.comptime_value = compiler.attributes.get(entity, compiler.attributes.core.id_comptime_value)
+				kf : compiler.entity = compiler.entity_of(compiler.attributes.core.comptime_value.kind)
+				kind : compiler.byte = compiler.field_of(cv, kf)
+				is_int : std.u1 = std.integer.is_equal(kind, compiler.attributes.comptime_kind.integer)
+				take_b : block = {
+					bf : compiler.entity = compiler.entity_of(compiler.attributes.core.comptime_value.bits)
+					bits : compiler.u64 = compiler.field_of(cv, bf)
+					_ : std.numbers.u64 = std.pointers.store(out_bits, bits)
+					_ : _ = std.block_result(std.true)
+				}
+				miss_b : block = { _ : _ = std.block_result(std.false) ; }
+				ans : std.u1 = std.if(is_int, take_b, miss_b)
+				_ : _ = std.block_result(ans)
+			}
+			call_b : block = {
+				cal : compiler.entity = callee_of(entity)
+				ctr_ent : compiler.entity = compiler.entity_of(std.comptime_to_runtime)
+				is_ctr : std.u1 = compiler.handle_equal(cal, ctr_ent)
+				one : compiler.pointer_sized = 1
+				argc : compiler.pointer_sized = arg_count_of(entity)
+				has_one : std.u1 = std.integer.is_equal(argc, one)
+				ok_ctr : std.u1 = std.logical_and(is_ctr, has_one)
+				unwrap_b : block = {
+					zero : compiler.pointer_sized = 0
+					inner : compiler.entity = compiler.builder.argument_at(entity, zero)
+					has_icv : std.u1 = compiler.attributes.has(inner, compiler.attributes.core.id_comptime_value)
+					read_i : block = {
+						cv : compiler.attributes.core.comptime_value = compiler.attributes.get(inner, compiler.attributes.core.id_comptime_value)
+						kf : compiler.entity = compiler.entity_of(compiler.attributes.core.comptime_value.kind)
+						kind : compiler.byte = compiler.field_of(cv, kf)
+						is_int : std.u1 = std.integer.is_equal(kind, compiler.attributes.comptime_kind.integer)
+						take_i : block = {
+							bf : compiler.entity = compiler.entity_of(compiler.attributes.core.comptime_value.bits)
+							bits : compiler.u64 = compiler.field_of(cv, bf)
+							_ : std.numbers.u64 = std.pointers.store(out_bits, bits)
+							_ : _ = std.block_result(std.true)
+						}
+						miss_i : block = { _ : _ = std.block_result(std.false) ; }
+						ans : std.u1 = std.if(is_int, take_i, miss_i)
+						_ : _ = std.block_result(ans)
+					}
+					no_i : block = { _ : _ = std.block_result(std.false) ; }
+					ans : std.u1 = std.if(has_icv, read_i, no_i)
+					_ : _ = std.block_result(ans)
+				}
+				no_ctr : block = { _ : _ = std.block_result(std.false) ; }
+				ans : std.u1 = std.if(ok_ctr, unwrap_b, no_ctr)
+				_ : _ = std.block_result(ans)
+			}
+			out : std.u1 = std.if(has_cv, direct_b, call_b)
+			_ : _ = std.return(out)
+		}
+
+		// Maps a pure binary `std` callee entity to an e-node opcode (`op_add..op_ne`), or `op_opaque` if unsupported.
+		opcode_of_callee_t : type = (callee: compiler.entity) -> std.numbers.u8
+		_ : type = compiler.always_comptime(opcode_of_callee_t)
+		_ : type = std.functions.never_inline(opcode_of_callee_t)
+		opcode_of_callee : opcode_of_callee_t = {
+			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			c_add : compiler.entity = compiler.entity_of(std.integer.add)
+			m_add : std.u1 = compiler.handle_equal(callee, c_add)
+			r_add : block = { _ : _ = std.return(op_add) ; }
+			_ : void = std.if(m_add, r_add, noop_b)
+
+			c_sub : compiler.entity = compiler.entity_of(std.integer.subtract)
+			m_sub : std.u1 = compiler.handle_equal(callee, c_sub)
+			r_sub : block = { _ : _ = std.return(op_sub) ; }
+			_ : void = std.if(m_sub, r_sub, noop_b)
+
+			c_mul : compiler.entity = compiler.entity_of(std.integer.multiply)
+			m_mul : std.u1 = compiler.handle_equal(callee, c_mul)
+			r_mul : block = { _ : _ = std.return(op_mul) ; }
+			_ : void = std.if(m_mul, r_mul, noop_b)
+
+			c_div : compiler.entity = compiler.entity_of(std.integer.divide)
+			m_div : std.u1 = compiler.handle_equal(callee, c_div)
+			r_div : block = { _ : _ = std.return(op_div) ; }
+			_ : void = std.if(m_div, r_div, noop_b)
+
+			c_rem : compiler.entity = compiler.entity_of(std.integer.remainder)
+			m_rem : std.u1 = compiler.handle_equal(callee, c_rem)
+			r_rem : block = { _ : _ = std.return(op_rem) ; }
+			_ : void = std.if(m_rem, r_rem, noop_b)
+
+			c_and : compiler.entity = compiler.entity_of(std.bitwise_and)
+			m_and : std.u1 = compiler.handle_equal(callee, c_and)
+			r_and : block = { _ : _ = std.return(op_and) ; }
+			_ : void = std.if(m_and, r_and, noop_b)
+
+			c_or : compiler.entity = compiler.entity_of(std.bitwise_or)
+			m_or : std.u1 = compiler.handle_equal(callee, c_or)
+			r_or : block = { _ : _ = std.return(op_or) ; }
+			_ : void = std.if(m_or, r_or, noop_b)
+
+			c_xor : compiler.entity = compiler.entity_of(std.bitwise_xor)
+			m_xor : std.u1 = compiler.handle_equal(callee, c_xor)
+			r_xor : block = { _ : _ = std.return(op_xor) ; }
+			_ : void = std.if(m_xor, r_xor, noop_b)
+
+			c_shl : compiler.entity = compiler.entity_of(std.shift_left)
+			m_shl : std.u1 = compiler.handle_equal(callee, c_shl)
+			r_shl : block = { _ : _ = std.return(op_shl) ; }
+			_ : void = std.if(m_shl, r_shl, noop_b)
+
+			c_shr : compiler.entity = compiler.entity_of(std.shift_right)
+			m_shr : std.u1 = compiler.handle_equal(callee, c_shr)
+			r_shr : block = { _ : _ = std.return(op_shr) ; }
+			_ : void = std.if(m_shr, r_shr, noop_b)
+
+			c_eq : compiler.entity = compiler.entity_of(std.integer.is_equal)
+			m_eq : std.u1 = compiler.handle_equal(callee, c_eq)
+			r_eq : block = { _ : _ = std.return(op_eq) ; }
+			_ : void = std.if(m_eq, r_eq, noop_b)
+
+			c_ne : compiler.entity = compiler.entity_of(std.integer.is_not_equal)
+			m_ne : std.u1 = compiler.handle_equal(callee, c_ne)
+			r_ne : block = { _ : _ = std.return(op_ne) ; }
+			_ : void = std.if(m_ne, r_ne, noop_b)
+
+			_ : _ = std.return(op_opaque)
+		}
+
+		// Maps an e-node opcode back to its `std` callee entity.
+		callee_for_opcode_t : type = (code: std.numbers.u8) -> compiler.entity
+		_ : type = compiler.always_comptime(callee_for_opcode_t)
+		_ : type = std.functions.never_inline(callee_for_opcode_t)
+		callee_for_opcode : callee_for_opcode_t = {
+			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			m_add : std.u1 = std.integer.is_equal(code, op_add)
+			r_add : block = {
+				e : compiler.entity = compiler.entity_of(std.integer.add)
+				_ : _ = std.return(e)
+			}
+			_ : void = std.if(m_add, r_add, noop_b)
+			m_sub : std.u1 = std.integer.is_equal(code, op_sub)
+			r_sub : block = {
+				e : compiler.entity = compiler.entity_of(std.integer.subtract)
+				_ : _ = std.return(e)
+			}
+			_ : void = std.if(m_sub, r_sub, noop_b)
+			m_mul : std.u1 = std.integer.is_equal(code, op_mul)
+			r_mul : block = {
+				e : compiler.entity = compiler.entity_of(std.integer.multiply)
+				_ : _ = std.return(e)
+			}
+			_ : void = std.if(m_mul, r_mul, noop_b)
+			m_and : std.u1 = std.integer.is_equal(code, op_and)
+			r_and : block = {
+				e : compiler.entity = compiler.entity_of(std.bitwise_and)
+				_ : _ = std.return(e)
+			}
+			_ : void = std.if(m_and, r_and, noop_b)
+			m_or : std.u1 = std.integer.is_equal(code, op_or)
+			r_or : block = {
+				e : compiler.entity = compiler.entity_of(std.bitwise_or)
+				_ : _ = std.return(e)
+			}
+			_ : void = std.if(m_or, r_or, noop_b)
+			m_xor : std.u1 = std.integer.is_equal(code, op_xor)
+			r_xor : block = {
+				e : compiler.entity = compiler.entity_of(std.bitwise_xor)
+				_ : _ = std.return(e)
+			}
+			_ : void = std.if(m_xor, r_xor, noop_b)
+			m_shl : std.u1 = std.integer.is_equal(code, op_shl)
+			r_shl : block = {
+				e : compiler.entity = compiler.entity_of(std.shift_left)
+				_ : _ = std.return(e)
+			}
+			_ : void = std.if(m_shl, r_shl, noop_b)
+			m_shr : std.u1 = std.integer.is_equal(code, op_shr)
+			r_shr : block = {
+				e : compiler.entity = compiler.entity_of(std.shift_right)
+				_ : _ = std.return(e)
+			}
+			_ : void = std.if(m_shr, r_shr, noop_b)
+			_ : _ = std.return(compiler.invalid_entity)
+		}
+
+		// Cost model for cost-based extraction from e-classes.
+		cost_of_opcode_t : type = (code: std.numbers.u8) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(cost_of_opcode_t)
+		_ : type = std.functions.never_inline(cost_of_opcode_t)
+		cost_of_opcode : cost_of_opcode_t = {
+			z : compiler.pointer_sized = 0
+			c1 : compiler.pointer_sized = 1
+			c3 : compiler.pointer_sized = 3
+			c10 : compiler.pointer_sized = 10
+			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			is_leaf : std.u1 = std.integer.is_less_equal(code, op_const)
+			r0 : block = { _ : _ = std.return(z) ; }
+			_ : void = std.if(is_leaf, r0, noop_b)
+			is_mul : std.u1 = std.integer.is_equal(code, op_mul)
+			r3 : block = { _ : _ = std.return(c3) ; }
+			_ : void = std.if(is_mul, r3, noop_b)
+			is_div : std.u1 = std.integer.is_equal(code, op_div)
+			is_rem : std.u1 = std.integer.is_equal(code, op_rem)
+			is_heavy : std.u1 = std.logical_or(is_div, is_rem)
+			r10 : block = { _ : _ = std.return(c10) ; }
+			_ : void = std.if(is_heavy, r10, noop_b)
+			_ : _ = std.return(c1)
+		}
+
+		// Returns `true` when `code` is commutative (`add`, `mul`, `and`, `or`, `xor`, `eq`, `ne`).
+		is_commutative_t : type = (code: std.numbers.u8) -> std.u1
+		_ : type = compiler.always_comptime(is_commutative_t)
+		_ : type = std.functions.never_inline(is_commutative_t)
+		is_commutative : is_commutative_t = {
+			c0 : std.u1 = std.integer.is_equal(code, op_add)
+			c1 : std.u1 = std.integer.is_equal(code, op_mul)
+			c2 : std.u1 = std.integer.is_equal(code, op_and)
+			c3 : std.u1 = std.integer.is_equal(code, op_or)
+			c4 : std.u1 = std.integer.is_equal(code, op_xor)
+			c5 : std.u1 = std.integer.is_equal(code, op_eq)
+			c6 : std.u1 = std.integer.is_equal(code, op_ne)
+			a0 : std.u1 = std.logical_or(c0, c1)
+			a1 : std.u1 = std.logical_or(c2, c3)
+			a2 : std.u1 = std.logical_or(c4, c5)
+			b0 : std.u1 = std.logical_or(a0, a1)
+			b1 : std.u1 = std.logical_or(a2, c6)
+			out : std.u1 = std.logical_or(b0, b1)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `k` (`1..63`) if `v == 2^k` and `k < bits`, else 0.
+		power_of_two_shift_t : type = (v: std.numbers.u64, bits: compiler.pointer_sized) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(power_of_two_shift_t)
+		_ : type = std.functions.never_inline(power_of_two_shift_t)
+		power_of_two_shift : power_of_two_shift_t = {
+			z : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			z64 : std.numbers.u64 = 0
+			one64 : std.numbers.u64 = 1
+			two64 : std.numbers.u64 = 2
+			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			lt2 : std.u1 = std.integer.is_less(v, two64)
+			ret_z : block = { _ : _ = std.return(z) ; }
+			_ : void = std.if(lt2, ret_z, noop_b)
+
+			vm1 : std.numbers.u64 = std.integer.subtract(v, one64)
+			and_v : std.numbers.u64 = std.bitwise_and(v, vm1)
+			not_pow2 : std.u1 = std.integer.is_not_equal(and_v, z64)
+			_ : void = std.if(not_pow2, ret_z, noop_b)
+
+			k_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			cur_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+			_ : compiler.pointer_sized = std.pointers.store(k_s, z)
+			_ : std.numbers.u64 = std.pointers.store(cur_s, v)
+			more : block = {
+				cur : std.numbers.u64 = std.pointers.load(cur_s)
+				gt1 : std.u1 = std.integer.is_greater(cur, one64)
+				_ : _ = std.block_result(gt1)
+			}
+			step : block = {
+				cur : std.numbers.u64 = std.pointers.load(cur_s)
+				ncur : std.numbers.u64 = std.shift_right(cur, one64)
+				_ : std.numbers.u64 = std.pointers.store(cur_s, ncur)
+				k : compiler.pointer_sized = std.pointers.load(k_s)
+				nk : compiler.pointer_sized = std.integer.add(k, one)
+				_ : compiler.pointer_sized = std.pointers.store(k_s, nk)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			k : compiler.pointer_sized = std.pointers.load(k_s)
+			ok : std.u1 = std.integer.is_less(k, bits)
+			ret_k : block = { _ : _ = std.block_result(k) ; }
+			ret_0 : block = { _ : _ = std.block_result(z) ; }
+			ans : compiler.pointer_sized = std.if(ok, ret_k, ret_0)
+			_ : _ = std.return(ans)
+		}
+
+		// Evaluates pure constant binary opcode `(code, lhs, rhs)` at `bits` width (`is_signed` for div/rem/shr).
+		eval_const_bin_t : type = (code: std.numbers.u8, lhs: std.numbers.u64, rhs: std.numbers.u64, bits: compiler.pointer_sized, is_signed: std.u1, out: u64_ptr) -> std.u1
+		_ : type = compiler.always_comptime(eval_const_bin_t)
+		_ : type = std.functions.never_inline(eval_const_bin_t)
+		eval_const_bin : eval_const_bin_t = {
+			z64 : std.numbers.u64 = 0
+			one64 : std.numbers.u64 = 1
+			mask : std.numbers.u64 = mask_for_bits(bits)
+			a : std.numbers.u64 = std.bitwise_and(lhs, mask)
+			b : std.numbers.u64 = std.bitwise_and(rhs, mask)
+			bits64 : std.numbers.u64 = std.numbers.widen(bits)
+			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+
+			is_add : std.u1 = std.integer.is_equal(code, op_add)
+			do_add : block = {
+				s : std.numbers.u64 = std.integer.add(a, b)
+				ms : std.numbers.u64 = std.bitwise_and(s, mask)
+				_ : std.numbers.u64 = std.pointers.store(out, ms)
+				_ : _ = std.return(std.true)
+			}
+			_ : void = std.if(is_add, do_add, noop_b)
+
+			is_sub : std.u1 = std.integer.is_equal(code, op_sub)
+			do_sub : block = {
+				d : std.numbers.u64 = std.integer.subtract(a, b)
+				md : std.numbers.u64 = std.bitwise_and(d, mask)
+				_ : std.numbers.u64 = std.pointers.store(out, md)
+				_ : _ = std.return(std.true)
+			}
+			_ : void = std.if(is_sub, do_sub, noop_b)
+
+			is_mul : std.u1 = std.integer.is_equal(code, op_mul)
+			do_mul : block = {
+				p : std.numbers.u64 = std.integer.multiply(a, b)
+				mp : std.numbers.u64 = std.bitwise_and(p, mask)
+				_ : std.numbers.u64 = std.pointers.store(out, mp)
+				_ : _ = std.return(std.true)
+			}
+			_ : void = std.if(is_mul, do_mul, noop_b)
+
+			not_signed : std.u1 = std.logical_not(is_signed)
+			nz_b : std.u1 = std.integer.is_not_equal(b, z64)
+			can_udiv : std.u1 = std.logical_and(not_signed, nz_b)
+			is_div : std.u1 = std.integer.is_equal(code, op_div)
+			ok_div : std.u1 = std.logical_and(is_div, can_udiv)
+			do_div : block = {
+				q : std.numbers.u64 = std.integer.divide(a, b)
+				mq : std.numbers.u64 = std.bitwise_and(q, mask)
+				_ : std.numbers.u64 = std.pointers.store(out, mq)
+				_ : _ = std.return(std.true)
+			}
+			_ : void = std.if(ok_div, do_div, noop_b)
+
+			is_rem : std.u1 = std.integer.is_equal(code, op_rem)
+			ok_rem : std.u1 = std.logical_and(is_rem, can_udiv)
+			do_rem : block = {
+				r : std.numbers.u64 = std.integer.remainder(a, b)
+				mr : std.numbers.u64 = std.bitwise_and(r, mask)
+				_ : std.numbers.u64 = std.pointers.store(out, mr)
+				_ : _ = std.return(std.true)
+			}
+			_ : void = std.if(ok_rem, do_rem, noop_b)
+
+			is_and : std.u1 = std.integer.is_equal(code, op_and)
+			do_and : block = {
+				v : std.numbers.u64 = std.bitwise_and(a, b)
+				_ : std.numbers.u64 = std.pointers.store(out, v)
+				_ : _ = std.return(std.true)
+			}
+			_ : void = std.if(is_and, do_and, noop_b)
+
+			is_or : std.u1 = std.integer.is_equal(code, op_or)
+			do_or : block = {
+				v : std.numbers.u64 = std.bitwise_or(a, b)
+				mv : std.numbers.u64 = std.bitwise_and(v, mask)
+				_ : std.numbers.u64 = std.pointers.store(out, mv)
+				_ : _ = std.return(std.true)
+			}
+			_ : void = std.if(is_or, do_or, noop_b)
+
+			is_xor : std.u1 = std.integer.is_equal(code, op_xor)
+			do_xor : block = {
+				v : std.numbers.u64 = std.bitwise_xor(a, b)
+				mv : std.numbers.u64 = std.bitwise_and(v, mask)
+				_ : std.numbers.u64 = std.pointers.store(out, mv)
+				_ : _ = std.return(std.true)
+			}
+			_ : void = std.if(is_xor, do_xor, noop_b)
+
+			in_sh : std.u1 = std.integer.is_less(b, bits64)
+			is_shl : std.u1 = std.integer.is_equal(code, op_shl)
+			ok_shl : std.u1 = std.logical_and(is_shl, in_sh)
+			do_shl : block = {
+				v : std.numbers.u64 = std.shift_left(a, b)
+				mv : std.numbers.u64 = std.bitwise_and(v, mask)
+				_ : std.numbers.u64 = std.pointers.store(out, mv)
+				_ : _ = std.return(std.true)
+			}
+			_ : void = std.if(ok_shl, do_shl, noop_b)
+
+			is_shr : std.u1 = std.integer.is_equal(code, op_shr)
+			ok_shr0 : std.u1 = std.logical_and(is_shr, in_sh)
+			ok_shr : std.u1 = std.logical_and(ok_shr0, not_signed)
+			do_shr : block = {
+				v : std.numbers.u64 = std.shift_right(a, b)
+				mv : std.numbers.u64 = std.bitwise_and(v, mask)
+				_ : std.numbers.u64 = std.pointers.store(out, mv)
+				_ : _ = std.return(std.true)
+			}
+			_ : void = std.if(ok_shr, do_shr, noop_b)
+
+			is_eq : std.u1 = std.integer.is_equal(code, op_eq)
+			do_eq : block = {
+				eq : std.u1 = std.integer.is_equal(a, b)
+				b1 : block = { _ : _ = std.block_result(one64) ; }
+				b0 : block = { _ : _ = std.block_result(z64) ; }
+				v : std.numbers.u64 = std.if(eq, b1, b0)
+				_ : std.numbers.u64 = std.pointers.store(out, v)
+				_ : _ = std.return(std.true)
+			}
+			_ : void = std.if(is_eq, do_eq, noop_b)
+
+			is_ne : std.u1 = std.integer.is_equal(code, op_ne)
+			do_ne : block = {
+				ne : std.u1 = std.integer.is_not_equal(a, b)
+				b1 : block = { _ : _ = std.block_result(one64) ; }
+				b0 : block = { _ : _ = std.block_result(z64) ; }
+				v : std.numbers.u64 = std.if(ne, b1, b0)
+				_ : std.numbers.u64 = std.pointers.store(out, v)
+				_ : _ = std.return(std.true)
+			}
+			_ : void = std.if(is_ne, do_ne, noop_b)
+
+			_ : _ = std.return(std.false)
+		}
+
+		// Allocates and initializes an `egraph_t` sized for `n` statements on the comptime heap.
+		egraph_init_t : type = (eg: eg_ptr, n: compiler.pointer_sized) -> void
+		_ : type = compiler.always_comptime(egraph_init_t)
+		_ : type = std.functions.never_inline(egraph_init_t)
+		egraph_init : egraph_init_t = {
+			z : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			four : compiler.pointer_sized = 4
+			eight : compiler.pointer_sized = 8
+			pad : compiler.pointer_sized = 64
+			n4 : compiler.pointer_sized = std.integer.multiply(n, four)
+			cap : compiler.pointer_sized = std.integer.add(n4, pad)
+
+			// Compute power-of-two hash-cons table capacity `>= 2 * cap`.
+			two : compiler.pointer_sized = 2
+			want_ht : compiler.pointer_sized = std.integer.multiply(cap, two)
+			ht_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			init_ht : compiler.pointer_sized = 128
+			_ : compiler.pointer_sized = std.pointers.store(ht_s, init_ht)
+			hm : block = {
+				h : compiler.pointer_sized = std.pointers.load(ht_s)
+				lt : std.u1 = std.integer.is_less(h, want_ht)
+				_ : _ = std.block_result(lt)
+			}
+			hs : block = {
+				h : compiler.pointer_sized = std.pointers.load(ht_s)
+				nh : compiler.pointer_sized = std.integer.multiply(h, two)
+				_ : compiler.pointer_sized = std.pointers.store(ht_s, nh)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(hm, hs)
+			ht_cap : compiler.pointer_sized = std.pointers.load(ht_s)
+
+			b_cap : compiler.pointer_sized = cap
+			w_cap : compiler.pointer_sized = std.integer.multiply(cap, eight)
+			ht_bytes : compiler.pointer_sized = std.integer.multiply(ht_cap, eight)
+
+			op_raw : std.byte_pointer = std.os.heap.allocate(b_cap, one)
+			ty_raw : std.byte_pointer = std.os.heap.allocate(w_cap, eight)
+			lhs_raw : std.byte_pointer = std.os.heap.allocate(w_cap, eight)
+			rhs_raw : std.byte_pointer = std.os.heap.allocate(w_cap, eight)
+			cval_raw : std.byte_pointer = std.os.heap.allocate(w_cap, eight)
+			ent_raw : std.byte_pointer = std.os.heap.allocate(w_cap, eight)
+			par_raw : std.byte_pointer = std.os.heap.allocate(w_cap, eight)
+			best_raw : std.byte_pointer = std.os.heap.allocate(w_cap, eight)
+			cost_raw : std.byte_pointer = std.os.heap.allocate(w_cap, eight)
+			ie_raw : std.byte_pointer = std.os.heap.allocate(b_cap, one)
+			ht_raw : std.byte_pointer = std.os.heap.allocate(ht_bytes, eight)
+
+			op_p : u8_ptr = std.reinterpret_bits(op_raw)
+			ty_p : ent_ptr = std.reinterpret_bits(ty_raw)
+			lhs_p : ps_ptr = std.reinterpret_bits(lhs_raw)
+			rhs_p : ps_ptr = std.reinterpret_bits(rhs_raw)
+			cval_p : u64_ptr = std.reinterpret_bits(cval_raw)
+			ent_p : ent_ptr = std.reinterpret_bits(ent_raw)
+			par_p : ps_ptr = std.reinterpret_bits(par_raw)
+			best_p : ps_ptr = std.reinterpret_bits(best_raw)
+			cost_p : ps_ptr = std.reinterpret_bits(cost_raw)
+			ie_p : u8_ptr = std.reinterpret_bits(ie_raw)
+			ht_p : ps_ptr = std.reinterpret_bits(ht_raw)
+
+			// Initialize hash-cons slots to `invalid_id`.
+			i_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(i_s, z)
+			im : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				ok : std.u1 = std.integer.is_less(i, ht_cap)
+				_ : _ = std.block_result(ok)
+			}
+			istep : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				sp : ps_ptr = std.pointers.element_pointer(ht_p, i)
+				_ : compiler.pointer_sized = std.pointers.store(sp, invalid_id)
+				ni : compiler.pointer_sized = std.integer.add(i, one)
+				_ : compiler.pointer_sized = std.pointers.store(i_s, ni)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(im, istep)
+
+			f_cap : compiler.entity = fld_cap
+			f_cnt : compiler.entity = fld_count
+			f_htc : compiler.entity = fld_ht_cap
+			f_op : compiler.entity = fld_op
+			f_ty : compiler.entity = fld_ty
+			f_lhs : compiler.entity = fld_lhs
+			f_rhs : compiler.entity = fld_rhs
+			f_cval : compiler.entity = fld_cval
+			f_ent : compiler.entity = fld_ent
+			f_par : compiler.entity = fld_parent
+			f_best : compiler.entity = fld_best
+			f_cost : compiler.entity = fld_cost
+			f_ie : compiler.entity = fld_is_entry
+			f_ht : compiler.entity = fld_ht_id
+
+			_ : compiler.pointer_sized = std.pointers.store_field(eg, f_cap, cap)
+			_ : compiler.pointer_sized = std.pointers.store_field(eg, f_cnt, z)
+			_ : compiler.pointer_sized = std.pointers.store_field(eg, f_htc, ht_cap)
+			_ : u8_ptr = std.pointers.store_field(eg, f_op, op_p)
+			_ : ent_ptr = std.pointers.store_field(eg, f_ty, ty_p)
+			_ : ps_ptr = std.pointers.store_field(eg, f_lhs, lhs_p)
+			_ : ps_ptr = std.pointers.store_field(eg, f_rhs, rhs_p)
+			_ : u64_ptr = std.pointers.store_field(eg, f_cval, cval_p)
+			_ : ent_ptr = std.pointers.store_field(eg, f_ent, ent_p)
+			_ : ps_ptr = std.pointers.store_field(eg, f_par, par_p)
+			_ : ps_ptr = std.pointers.store_field(eg, f_best, best_p)
+			_ : ps_ptr = std.pointers.store_field(eg, f_cost, cost_p)
+			_ : u8_ptr = std.pointers.store_field(eg, f_ie, ie_p)
+			_ : ps_ptr = std.pointers.store_field(eg, f_ht, ht_p)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Frees all heap arrays owned by `eg`.
+		egraph_free_t : type = (eg: eg_ptr) -> void
+		_ : type = compiler.always_comptime(egraph_free_t)
+		_ : type = std.functions.never_inline(egraph_free_t)
+		egraph_free : egraph_free_t = {
+			op_p : u8_ptr = std.pointers.load_field(eg, fld_op)
+			ty_p : ent_ptr = std.pointers.load_field(eg, fld_ty)
+			lhs_p : ps_ptr = std.pointers.load_field(eg, fld_lhs)
+			rhs_p : ps_ptr = std.pointers.load_field(eg, fld_rhs)
+			cval_p : u64_ptr = std.pointers.load_field(eg, fld_cval)
+			ent_p : ent_ptr = std.pointers.load_field(eg, fld_ent)
+			par_p : ps_ptr = std.pointers.load_field(eg, fld_parent)
+			best_p : ps_ptr = std.pointers.load_field(eg, fld_best)
+			cost_p : ps_ptr = std.pointers.load_field(eg, fld_cost)
+			ie_p : u8_ptr = std.pointers.load_field(eg, fld_is_entry)
+			ht_p : ps_ptr = std.pointers.load_field(eg, fld_ht_id)
+
+			r0 : std.byte_pointer = std.reinterpret_bits(op_p)
+			r1 : std.byte_pointer = std.reinterpret_bits(ty_p)
+			r2 : std.byte_pointer = std.reinterpret_bits(lhs_p)
+			r3 : std.byte_pointer = std.reinterpret_bits(rhs_p)
+			r4 : std.byte_pointer = std.reinterpret_bits(cval_p)
+			r5 : std.byte_pointer = std.reinterpret_bits(ent_p)
+			r6 : std.byte_pointer = std.reinterpret_bits(par_p)
+			r7 : std.byte_pointer = std.reinterpret_bits(best_p)
+			r8 : std.byte_pointer = std.reinterpret_bits(cost_p)
+			r9 : std.byte_pointer = std.reinterpret_bits(ie_p)
+			r10 : std.byte_pointer = std.reinterpret_bits(ht_p)
+
+			_ : void = std.os.heap.free(r0)
+			_ : void = std.os.heap.free(r1)
+			_ : void = std.os.heap.free(r2)
+			_ : void = std.os.heap.free(r3)
+			_ : void = std.os.heap.free(r4)
+			_ : void = std.os.heap.free(r5)
+			_ : void = std.os.heap.free(r6)
+			_ : void = std.os.heap.free(r7)
+			_ : void = std.os.heap.free(r8)
+			_ : void = std.os.heap.free(r9)
+			_ : void = std.os.heap.free(r10)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Union-find canonical root lookup with path halving.
+		uf_find_t : type = (eg: eg_ptr, id: compiler.pointer_sized) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(uf_find_t)
+		_ : type = std.functions.never_inline(uf_find_t)
+		uf_find : uf_find_t = {
+			par_p : ps_ptr = std.pointers.load_field(eg, fld_parent)
+			cur_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(cur_s, id)
+			more : block = {
+				cur : compiler.pointer_sized = std.pointers.load(cur_s)
+				pp : ps_ptr = std.pointers.element_pointer(par_p, cur)
+				p : compiler.pointer_sized = std.pointers.load(pp)
+				neq : std.u1 = std.integer.is_not_equal(p, cur)
+				_ : _ = std.block_result(neq)
+			}
+			step : block = {
+				cur : compiler.pointer_sized = std.pointers.load(cur_s)
+				pp : ps_ptr = std.pointers.element_pointer(par_p, cur)
+				p : compiler.pointer_sized = std.pointers.load(pp)
+				gpp : ps_ptr = std.pointers.element_pointer(par_p, p)
+				gp : compiler.pointer_sized = std.pointers.load(gpp)
+				_ : compiler.pointer_sized = std.pointers.store(pp, gp)
+				_ : compiler.pointer_sized = std.pointers.store(cur_s, gp)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			root : compiler.pointer_sized = std.pointers.load(cur_s)
+			_ : _ = std.return(root)
+		}
+
+		// Unions e-classes `a` and `b`, retaining the lower-cost best representative on the canonical root.
+		uf_union_t : type = (eg: eg_ptr, a: compiler.pointer_sized, b: compiler.pointer_sized) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(uf_union_t)
+		_ : type = std.functions.never_inline(uf_union_t)
+		uf_union : uf_union_t = {
+			ra : compiler.pointer_sized = uf_find(eg, a)
+			rb : compiler.pointer_sized = uf_find(eg, b)
+			same : std.u1 = std.integer.is_equal(ra, rb)
+			ret_ra : block = { _ : _ = std.return(ra) ; }
+			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			_ : void = std.if(same, ret_ra, noop_b)
+
+			par_p : ps_ptr = std.pointers.load_field(eg, fld_parent)
+			best_p : ps_ptr = std.pointers.load_field(eg, fld_best)
+			cost_p : ps_ptr = std.pointers.load_field(eg, fld_cost)
+
+			ca_p : ps_ptr = std.pointers.element_pointer(cost_p, ra)
+			cb_p : ps_ptr = std.pointers.element_pointer(cost_p, rb)
+			ca : compiler.pointer_sized = std.pointers.load(ca_p)
+			cb : compiler.pointer_sized = std.pointers.load(cb_p)
+			ba_p : ps_ptr = std.pointers.element_pointer(best_p, ra)
+			bb_p : ps_ptr = std.pointers.element_pointer(best_p, rb)
+			bb_v : compiler.pointer_sized = std.pointers.load(bb_p)
+
+			rb_par : ps_ptr = std.pointers.element_pointer(par_p, rb)
+			_ : compiler.pointer_sized = std.pointers.store(rb_par, ra)
+
+			b_better : std.u1 = std.integer.is_less(cb, ca)
+			upd_best : block = {
+				_ : compiler.pointer_sized = std.pointers.store(ca_p, cb)
+				_ : compiler.pointer_sized = std.pointers.store(ba_p, bb_v)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(b_better, upd_best, noop_b)
+			_ : _ = std.return(ra)
+		}
+
+		// Computes deterministic hash for an e-node key `(op, ty, lhs, rhs, cval, ent)`.
+		hash_key_t : type = (code: std.numbers.u8, ty: compiler.entity, l: compiler.pointer_sized, r: compiler.pointer_sized, cv: std.numbers.u64, ent: compiler.entity) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(hash_key_t)
+		_ : type = std.functions.never_inline(hash_key_t)
+		hash_key : hash_key_t = {
+			m1 : std.numbers.u64 = 11400714819323198485
+			m2 : std.numbers.u64 = 14029467366897019727
+			c64 : std.numbers.u64 = std.numbers.widen(code)
+			ty64 : std.numbers.u64 = std.reinterpret_bits(ty)
+			l64 : std.numbers.u64 = std.numbers.widen(l)
+			r64 : std.numbers.u64 = std.numbers.widen(r)
+			e64 : std.numbers.u64 = std.reinterpret_bits(ent)
+			h0 : std.numbers.u64 = std.integer.multiply(c64, m1)
+			h1 : std.numbers.u64 = std.bitwise_xor(h0, ty64)
+			h2 : std.numbers.u64 = std.integer.multiply(h1, m2)
+			h3 : std.numbers.u64 = std.bitwise_xor(h2, l64)
+			h4 : std.numbers.u64 = std.integer.multiply(h3, m1)
+			h5 : std.numbers.u64 = std.bitwise_xor(h4, r64)
+			h6 : std.numbers.u64 = std.integer.multiply(h5, m2)
+			h7 : std.numbers.u64 = std.bitwise_xor(h6, cv)
+			h8 : std.numbers.u64 = std.integer.multiply(h7, m1)
+			h9 : std.numbers.u64 = std.bitwise_xor(h8, e64)
+			s17 : std.numbers.u64 = 17
+			shr : std.numbers.u64 = std.shift_right(h9, s17)
+			hf : std.numbers.u64 = std.bitwise_xor(h9, shr)
+			out : compiler.pointer_sized = std.numbers.truncate(hf)
+			_ : _ = std.return(out)
+		}
+
+		// Checks if hash-cons entry `nid` matches key `(code, ty, l, r, cv, ent)` in the active dominance scope (`cur_in_entry`).
+		enode_matches_t : type = (eg: eg_ptr, nid: compiler.pointer_sized, code: std.numbers.u8, ty: compiler.entity, l: compiler.pointer_sized, r: compiler.pointer_sized, cv: std.numbers.u64, ent: compiler.entity, cur_in_entry: std.numbers.u8) -> std.u1
+		_ : type = compiler.always_comptime(enode_matches_t)
+		_ : type = std.functions.never_inline(enode_matches_t)
+		enode_matches : enode_matches_t = {
+			z8 : std.numbers.u8 = 0
+			op_p : u8_ptr = std.pointers.load_field(eg, fld_op)
+			ty_p : ent_ptr = std.pointers.load_field(eg, fld_ty)
+			lhs_p : ps_ptr = std.pointers.load_field(eg, fld_lhs)
+			rhs_p : ps_ptr = std.pointers.load_field(eg, fld_rhs)
+			cval_p : u64_ptr = std.pointers.load_field(eg, fld_cval)
+			ent_p : ent_ptr = std.pointers.load_field(eg, fld_ent)
+			ie_p : u8_ptr = std.pointers.load_field(eg, fld_is_entry)
+
+			nop_p : u8_ptr = std.pointers.element_pointer(op_p, nid)
+			nop : std.numbers.u8 = std.pointers.load(nop_p)
+			same_op : std.u1 = std.integer.is_equal(nop, code)
+			no_b : block = { _ : _ = std.return(std.false) ; }
+			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			not_op : std.u1 = std.logical_not(same_op)
+			_ : void = std.if(not_op, no_b, noop_b)
+
+			nty_p : ent_ptr = std.pointers.element_pointer(ty_p, nid)
+			nty : compiler.entity = std.pointers.load(nty_p)
+			same_ty : std.u1 = compiler.handle_equal(nty, ty)
+			not_ty : std.u1 = std.logical_not(same_ty)
+			_ : void = std.if(not_ty, no_b, noop_b)
+
+			// Opaque leaves match by exact entity identity.
+			is_op : std.u1 = std.integer.is_equal(code, op_opaque)
+			chk_op : block = {
+				nep : ent_ptr = std.pointers.element_pointer(ent_p, nid)
+				ne : compiler.entity = std.pointers.load(nep)
+				eq_e : std.u1 = compiler.handle_equal(ne, ent)
+				_ : _ = std.return(eq_e)
+			}
+			_ : void = std.if(is_op, chk_op, noop_b)
+
+			// Constants match by exact bit value.
+			is_c : std.u1 = std.integer.is_equal(code, op_const)
+			chk_c : block = {
+				ncp : u64_ptr = std.pointers.element_pointer(cval_p, nid)
+				nc : std.numbers.u64 = std.pointers.load(ncp)
+				eq_c : std.u1 = std.integer.is_equal(nc, cv)
+				_ : _ = std.return(eq_c)
+			}
+			_ : void = std.if(is_c, chk_c, noop_b)
+
+			// Binary ops match by canonical (lhs, rhs) e-classes AND dominance visibility.
+			nie_p : u8_ptr = std.pointers.element_pointer(ie_p, nid)
+			nie : std.numbers.u8 = std.pointers.load(nie_p)
+			vis_ok : std.u1 = std.integer.is_not_equal(nie, z8)
+			not_vis : std.u1 = std.logical_not(vis_ok)
+			_ : void = std.if(not_vis, no_b, noop_b)
+
+			nl_p : ps_ptr = std.pointers.element_pointer(lhs_p, nid)
+			nr_p : ps_ptr = std.pointers.element_pointer(rhs_p, nid)
+			nl_raw : compiler.pointer_sized = std.pointers.load(nl_p)
+			nr_raw : compiler.pointer_sized = std.pointers.load(nr_p)
+			nl : compiler.pointer_sized = uf_find(eg, nl_raw)
+			nr : compiler.pointer_sized = uf_find(eg, nr_raw)
+			eq_l : std.u1 = std.integer.is_equal(nl, l)
+			eq_r : std.u1 = std.integer.is_equal(nr, r)
+			both : std.u1 = std.logical_and(eq_l, eq_r)
+			_ : _ = std.return(both)
+		}
+
+		// Marks all non-entry-block binary e-nodes invisible when crossing a `std.place_label` CFG join.
+		egraph_reset_local_scope_t : type = (eg: eg_ptr) -> void
+		_ : type = compiler.always_comptime(egraph_reset_local_scope_t)
+		_ : type = std.functions.never_inline(egraph_reset_local_scope_t)
+		egraph_reset_local_scope : egraph_reset_local_scope_t = {
+			z : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			z8 : std.numbers.u8 = 0
+			two8 : std.numbers.u8 = 2
+			cnt : compiler.pointer_sized = std.pointers.load_field(eg, fld_count)
+			ie_p : u8_ptr = std.pointers.load_field(eg, fld_is_entry)
+			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			i_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(i_s, z)
+			im : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				ok : std.u1 = std.integer.is_less(i, cnt)
+				_ : _ = std.block_result(ok)
+			}
+			istep : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				p : u8_ptr = std.pointers.element_pointer(ie_p, i)
+				v : std.numbers.u8 = std.pointers.load(p)
+				// Scope tag: 2 = dominates whole block (entry bb 0), 1 = current local bb, 0 = expired.
+				is_local : std.u1 = std.integer.is_not_equal(v, two8)
+				clr_b : block = {
+					_ : std.numbers.u8 = std.pointers.store(p, z8)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_local, clr_b, noop_b)
+				ni : compiler.pointer_sized = std.integer.add(i, one)
+				_ : compiler.pointer_sized = std.pointers.store(i_s, ni)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(im, istep)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Interns an e-node in `eg` via O(1) open-addressing hash-consing, returning its canonical e-class id.
+		egraph_intern_t : type = (eg: eg_ptr, code: std.numbers.u8, ty: compiler.entity, l: compiler.pointer_sized, r: compiler.pointer_sized, cv: std.numbers.u64, ent: compiler.entity, scope_tag: std.numbers.u8) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(egraph_intern_t)
+		_ : type = std.functions.never_inline(egraph_intern_t)
+		egraph_intern : egraph_intern_t = {
+			z : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			z64 : std.numbers.u64 = 0
+			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+
+			// Key entity is only hashed for opaque leaves; key cval only for constants.
+			is_op : std.u1 = std.integer.is_equal(code, op_opaque)
+			ke_yes : block = { _ : _ = std.block_result(ent) ; }
+			ke_no : block = { _ : _ = std.block_result(compiler.invalid_entity) ; }
+			key_ent : compiler.entity = std.if(is_op, ke_yes, ke_no)
+
+			is_c : std.u1 = std.integer.is_equal(code, op_const)
+			kc_yes : block = { _ : _ = std.block_result(cv) ; }
+			kc_no : block = { _ : _ = std.block_result(z64) ; }
+			key_cv : std.numbers.u64 = std.if(is_c, kc_yes, kc_no)
+
+			ht_cap : compiler.pointer_sized = std.pointers.load_field(eg, fld_ht_cap)
+			ht_mask : compiler.pointer_sized = std.integer.subtract(ht_cap, one)
+			ht_p : ps_ptr = std.pointers.load_field(eg, fld_ht_id)
+			h : compiler.pointer_sized = hash_key(code, ty, l, r, key_cv, key_ent)
+			slot_start : compiler.pointer_sized = std.bitwise_and(h, ht_mask)
+
+			probe_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			slot_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(probe_s, z)
+			_ : compiler.pointer_sized = std.pointers.store(slot_s, slot_start)
+
+			pm : block = {
+				pr : compiler.pointer_sized = std.pointers.load(probe_s)
+				ok : std.u1 = std.integer.is_less(pr, ht_cap)
+				_ : _ = std.block_result(ok)
+			}
+			ps : block = {
+				sl : compiler.pointer_sized = std.pointers.load(slot_s)
+				sp : ps_ptr = std.pointers.element_pointer(ht_p, sl)
+				existing : compiler.pointer_sized = std.pointers.load(sp)
+				is_empty : std.u1 = std.integer.is_equal(existing, invalid_id)
+				insert_here : block = {
+					cnt : compiler.pointer_sized = std.pointers.load_field(eg, fld_count)
+					cap : compiler.pointer_sized = std.pointers.load_field(eg, fld_cap)
+					full : std.u1 = std.integer.is_greater_equal(cnt, cap)
+					ret_inv : block = { _ : _ = std.return(invalid_id) ; }
+					_ : void = std.if(full, ret_inv, noop_b)
+
+					op_p : u8_ptr = std.pointers.load_field(eg, fld_op)
+					ty_p : ent_ptr = std.pointers.load_field(eg, fld_ty)
+					lhs_p : ps_ptr = std.pointers.load_field(eg, fld_lhs)
+					rhs_p : ps_ptr = std.pointers.load_field(eg, fld_rhs)
+					cval_p : u64_ptr = std.pointers.load_field(eg, fld_cval)
+					ent_p : ent_ptr = std.pointers.load_field(eg, fld_ent)
+					par_p : ps_ptr = std.pointers.load_field(eg, fld_parent)
+					best_p : ps_ptr = std.pointers.load_field(eg, fld_best)
+					cost_p : ps_ptr = std.pointers.load_field(eg, fld_cost)
+					ie_p : u8_ptr = std.pointers.load_field(eg, fld_is_entry)
+
+					ep_op : u8_ptr = std.pointers.element_pointer(op_p, cnt)
+					ep_ty : ent_ptr = std.pointers.element_pointer(ty_p, cnt)
+					ep_l : ps_ptr = std.pointers.element_pointer(lhs_p, cnt)
+					ep_r : ps_ptr = std.pointers.element_pointer(rhs_p, cnt)
+					ep_cv : u64_ptr = std.pointers.element_pointer(cval_p, cnt)
+					ep_ent : ent_ptr = std.pointers.element_pointer(ent_p, cnt)
+					ep_par : ps_ptr = std.pointers.element_pointer(par_p, cnt)
+					ep_best : ps_ptr = std.pointers.element_pointer(best_p, cnt)
+					ep_cost : ps_ptr = std.pointers.element_pointer(cost_p, cnt)
+					ep_ie : u8_ptr = std.pointers.element_pointer(ie_p, cnt)
+
+					c_cost : compiler.pointer_sized = cost_of_opcode(code)
+					_ : std.numbers.u8 = std.pointers.store(ep_op, code)
+					_ : compiler.entity = std.pointers.store(ep_ty, ty)
+					_ : compiler.pointer_sized = std.pointers.store(ep_l, l)
+					_ : compiler.pointer_sized = std.pointers.store(ep_r, r)
+					_ : std.numbers.u64 = std.pointers.store(ep_cv, cv)
+					_ : compiler.entity = std.pointers.store(ep_ent, ent)
+					_ : compiler.pointer_sized = std.pointers.store(ep_par, cnt)
+					_ : compiler.pointer_sized = std.pointers.store(ep_best, cnt)
+					_ : compiler.pointer_sized = std.pointers.store(ep_cost, c_cost)
+					_ : std.numbers.u8 = std.pointers.store(ep_ie, scope_tag)
+					_ : compiler.pointer_sized = std.pointers.store(sp, cnt)
+					ncnt : compiler.pointer_sized = std.integer.add(cnt, one)
+					_ : compiler.pointer_sized = std.pointers.store_field(eg, fld_count, ncnt)
+					_ : _ = std.return(cnt)
+				}
+				chk_existing : block = {
+					hit : std.u1 = enode_matches(eg, existing, code, ty, l, r, key_cv, key_ent, scope_tag)
+					ret_hit : block = {
+						cls : compiler.pointer_sized = uf_find(eg, existing)
+						_ : _ = std.return(cls)
+					}
+					_ : void = std.if(hit, ret_hit, noop_b)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_empty, insert_here, chk_existing)
+				nsl0 : compiler.pointer_sized = std.integer.add(sl, one)
+				nsl : compiler.pointer_sized = std.bitwise_and(nsl0, ht_mask)
+				_ : compiler.pointer_sized = std.pointers.store(slot_s, nsl)
+				pr : compiler.pointer_sized = std.pointers.load(probe_s)
+				npr : compiler.pointer_sized = std.integer.add(pr, one)
+				_ : compiler.pointer_sized = std.pointers.store(probe_s, npr)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(pm, ps)
+			_ : _ = std.return(invalid_id)
+		}
+
+		// Interns an operand entity `operand` as either a constant e-node or an opaque SSA leaf e-node.
+		intern_operand_t : type = (eg: eg_ptr, operand: compiler.entity, scope_tag: std.numbers.u8) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(intern_operand_t)
+		_ : type = std.functions.never_inline(intern_operand_t)
+		intern_operand : intern_operand_t = {
+			z : compiler.pointer_sized = 0
+			z64 : std.numbers.u64 = 0
+			ty : compiler.entity = safe_type_of(operand)
+			cv_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+			is_c : std.u1 = const_int_of(operand, cv_s)
+			c_b : block = {
+				cv : std.numbers.u64 = std.pointers.load(cv_s)
+				bits : compiler.pointer_sized = integer_bits_of(ty)
+				has_b : std.u1 = std.integer.is_greater(bits, z)
+				m_b : block = {
+					m : std.numbers.u64 = mask_for_bits(bits)
+					mv : std.numbers.u64 = std.bitwise_and(cv, m)
+					_ : _ = std.block_result(mv)
+				}
+				k_b : block = { _ : _ = std.block_result(cv) ; }
+				masked : std.numbers.u64 = std.if(has_b, m_b, k_b)
+				id : compiler.pointer_sized = egraph_intern(eg, op_const, ty, z, z, masked, operand, scope_tag)
+				_ : _ = std.block_result(id)
+			}
+			o_b : block = {
+				id : compiler.pointer_sized = egraph_intern(eg, op_opaque, ty, z, z, z64, operand, scope_tag)
+				_ : _ = std.block_result(id)
+			}
+			out : compiler.pointer_sized = std.if(is_c, c_b, o_b)
+			_ : _ = std.return(out)
+		}
+
+		// Replaces `stmt` in `blk` with a constant runtime integer `bits` of type `res_ty`, returning the new runtime entity.
+		replace_with_rt_const_t : type = (blk: compiler.entity, stmt: compiler.entity, res_ty: compiler.entity, bits: std.numbers.u64) -> compiler.entity
+		_ : type = compiler.always_comptime(replace_with_rt_const_t)
+		_ : type = std.functions.never_inline(replace_with_rt_const_t)
+		replace_with_rt_const : replace_with_rt_const_t = {
+			c_ent : compiler.entity = compiler.builder.create_integer_constant(blk, stmt, res_ty, bits)
+			ctr_ent : compiler.entity = compiler.entity_of(std.comptime_to_runtime)
+			rt_ent : compiler.entity = compiler.builder.create_call(blk, stmt, res_ty, ctr_ent)
+			_ : compiler.entity = compiler.builder.append_argument(rt_ent, c_ent)
+			_ : compiler.pointer_sized = compiler.builder.replace_uses(stmt, rt_ent)
+			_ : std.u1 = compiler.builder.remove_statement(blk, stmt)
+			_ : _ = std.return(rt_ent)
+		}
+
+		// Replaces `stmt` in `blk` with binary call `new_op(lhs_ent, rt_const(res_ty, rhs_bits))`.
+		replace_with_bin_const_t : type = (blk: compiler.entity, stmt: compiler.entity, res_ty: compiler.entity, new_op: std.numbers.u8, lhs_ent: compiler.entity, rhs_bits: std.numbers.u64) -> compiler.entity
+		_ : type = compiler.always_comptime(replace_with_bin_const_t)
+		_ : type = std.functions.never_inline(replace_with_bin_const_t)
+		replace_with_bin_const : replace_with_bin_const_t = {
+			new_cal : compiler.entity = callee_for_opcode(new_op)
+			c_ent : compiler.entity = compiler.builder.create_integer_constant(blk, stmt, res_ty, rhs_bits)
+			ctr_ent : compiler.entity = compiler.entity_of(std.comptime_to_runtime)
+			rt_c : compiler.entity = compiler.builder.create_call(blk, stmt, res_ty, ctr_ent)
+			_ : compiler.entity = compiler.builder.append_argument(rt_c, c_ent)
+			new_call : compiler.entity = compiler.builder.create_call(blk, stmt, res_ty, new_cal)
+			_ : compiler.entity = compiler.builder.append_argument(new_call, lhs_ent)
+			_ : compiler.entity = compiler.builder.append_argument(new_call, rt_c)
+			_ : compiler.pointer_sized = compiler.builder.replace_uses(stmt, new_call)
+			_ : std.u1 = compiler.builder.remove_statement(blk, stmt)
+			_ : _ = std.return(new_call)
+		}
+
+		// Runs O(1) def-use dead-code elimination bottom-up over `blk` for pure arithmetic/bitwise/copy/comptime_to_runtime calls.
+		run_defuse_dce_t : type = (blk: compiler.entity) -> void
+		_ : type = compiler.always_comptime(run_defuse_dce_t)
+		_ : type = std.functions.never_inline(run_defuse_dce_t)
+		run_defuse_dce : run_defuse_dce_t = {
+			z : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			cp_ent : compiler.entity = compiler.entity_of(std.copy)
+			ctr_ent : compiler.entity = compiler.entity_of(std.comptime_to_runtime)
+			lnot_ent : compiler.entity = compiler.entity_of(std.logical_not)
+
+			chg_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(chg_s, one)
+			im : block = {
+				c : compiler.pointer_sized = std.pointers.load(chg_s)
+				ok : std.u1 = std.integer.is_not_equal(c, z)
+				_ : _ = std.block_result(ok)
+			}
+			istep : block = {
+				_ : compiler.pointer_sized = std.pointers.store(chg_s, z)
+				tot : compiler.pointer_sized = block_count(blk)
+				idx_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(idx_s, tot)
+				bm : block = {
+					idx : compiler.pointer_sized = std.pointers.load(idx_s)
+					ok : std.u1 = std.integer.is_greater(idx, z)
+					_ : _ = std.block_result(ok)
+				}
+				bs : block = {
+					idx : compiler.pointer_sized = std.pointers.load(idx_s)
+					nidx : compiler.pointer_sized = std.integer.subtract(idx, one)
+					_ : compiler.pointer_sized = std.pointers.store(idx_s, nidx)
+					stmt : compiler.entity = compiler.builder.statement_at(blk, nidx)
+					uses : compiler.pointer_sized = compiler.builder.use_count(stmt)
+					dead_u : std.u1 = std.integer.is_equal(uses, z)
+					has_bar : std.u1 = has_barrier_meta(stmt)
+					no_bar : std.u1 = std.logical_not(has_bar)
+					cand : std.u1 = std.logical_and(dead_u, no_bar)
+					chk_pure : block = {
+						has_c : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_call_information)
+						chk_cal : block = {
+							cal : compiler.entity = callee_of(stmt)
+							code : std.numbers.u8 = opcode_of_callee(cal)
+							is_bin : std.u1 = std.integer.is_not_equal(code, op_opaque)
+							// Never eliminate div/rem since they may trap on division by zero.
+							is_div : std.u1 = std.integer.is_equal(code, op_div)
+							is_rem : std.u1 = std.integer.is_equal(code, op_rem)
+							traps : std.u1 = std.logical_or(is_div, is_rem)
+							no_trap : std.u1 = std.logical_not(traps)
+							safe_bin : std.u1 = std.logical_and(is_bin, no_trap)
+							is_cp : std.u1 = compiler.handle_equal(cal, cp_ent)
+							is_ctr : std.u1 = compiler.handle_equal(cal, ctr_ent)
+							is_ln : std.u1 = compiler.handle_equal(cal, lnot_ent)
+							a0 : std.u1 = std.logical_or(safe_bin, is_cp)
+							a1 : std.u1 = std.logical_or(is_ctr, is_ln)
+							removable : std.u1 = std.logical_or(a0, a1)
+							rm_b : block = {
+								ok_rm : std.u1 = compiler.builder.remove_statement(blk, stmt)
+								set_c : block = {
+									_ : compiler.pointer_sized = std.pointers.store(chg_s, one)
+									_ : _ = std.block_result(std.nothing)
+								}
+								_ : void = std.if(ok_rm, set_c, noop_b)
+								_ : _ = std.block_result(std.nothing)
+							}
+							_ : void = std.if(removable, rm_b, noop_b)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(has_c, chk_cal, noop_b)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(cand, chk_pure, noop_b)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(bm, bs)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(im, istep)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Runs acyclic e-graph saturation, extraction, and O(1) def-use DCE on one code block `blk` and its nested blocks.
+		optimize_block_t : type = (blk: compiler.entity) -> void
+		_ : type = compiler.always_comptime(optimize_block_t)
+		_ : type = std.functions.never_inline(optimize_block_t)
+		optimize_block : optimize_block_t = {
+			z : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			two : compiler.pointer_sized = 2
+			z64 : std.numbers.u64 = 0
+			one64 : std.numbers.u64 = 1
+			one8 : std.numbers.u8 = 1
+			two8 : std.numbers.u8 = 2
+			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+
+			n0 : compiler.pointer_sized = block_count(blk)
+			eg_slot : eg_ptr = std.stack.allocate(egraph_t)
+			_ : void = egraph_init(eg_slot, n0)
+
+			lbl_fn : compiler.entity = compiler.entity_of(std.place_label)
+			cp_fn : compiler.entity = compiler.entity_of(std.copy)
+
+			// Scope tag starts at 2 (entry BB 0 dominates all later BBs); after first label it becomes 1 (local BB).
+			scope_s : u8_ptr = std.stack.allocate(std.numbers.u8)
+			_ : std.numbers.u8 = std.pointers.store(scope_s, two8)
+
+			idx_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(idx_s, z)
+			more : block = {
+				i : compiler.pointer_sized = std.pointers.load(idx_s)
+				tot : compiler.pointer_sized = block_count(blk)
+				ok : std.u1 = std.integer.is_less(i, tot)
+				_ : _ = std.block_result(ok)
+			}
+			step : block = {
+				i : compiler.pointer_sized = std.pointers.load(idx_s)
+				stmt : compiler.entity = compiler.builder.statement_at(blk, i)
+
+				// Recurse into nested code blocks (e.g. functions, nested blocks).
+				is_blk : std.u1 = is_code_block(stmt)
+				do_blk : block = {
+					_ : void = optimize_block(stmt)
+					ni : compiler.pointer_sized = std.integer.add(i, one)
+					_ : compiler.pointer_sized = std.pointers.store(idx_s, ni)
+					_ : _ = std.block_result(std.nothing)
+				}
+				not_blk : block = {
+					has_c : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_call_information)
+					do_call : block = {
+						cal : compiler.entity = callee_of(stmt)
+						is_lbl : std.u1 = compiler.handle_equal(cal, lbl_fn)
+						on_lbl : block = {
+							_ : void = egraph_reset_local_scope(eg_slot)
+							_ : std.numbers.u8 = std.pointers.store(scope_s, one8)
+							ni : compiler.pointer_sized = std.integer.add(i, one)
+							_ : compiler.pointer_sized = std.pointers.store(idx_s, ni)
+							_ : _ = std.block_result(std.nothing)
+						}
+						on_non_lbl : block = {
+							has_bar : std.u1 = has_barrier_meta(stmt)
+							has_cv : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_comptime_value)
+							skip_meta : std.u1 = std.logical_or(has_bar, has_cv)
+							adv_one : block = {
+								ni : compiler.pointer_sized = std.integer.add(i, one)
+								_ : compiler.pointer_sized = std.pointers.store(idx_s, ni)
+								_ : _ = std.block_result(std.nothing)
+							}
+							process_pure : block = {
+								scope_tag : std.numbers.u8 = std.pointers.load(scope_s)
+								argc : compiler.pointer_sized = arg_count_of(stmt)
+
+								// Handle `std.copy(x)` -> union directly with `x` and replace uses!
+								is_cp : std.u1 = compiler.handle_equal(cal, cp_fn)
+								is_1 : std.u1 = std.integer.is_equal(argc, one)
+								do_cp_cond : std.u1 = std.logical_and(is_cp, is_1)
+								do_cp : block = {
+									src : compiler.entity = compiler.builder.argument_at(stmt, z)
+									src_cls : compiler.pointer_sized = intern_operand(eg_slot, src, scope_tag)
+									st_cls : compiler.pointer_sized = intern_operand(eg_slot, stmt, scope_tag)
+									valid_c : std.u1 = std.integer.is_not_equal(src_cls, invalid_id)
+									valid_s : std.u1 = std.integer.is_not_equal(st_cls, invalid_id)
+									both_v : std.u1 = std.logical_and(valid_c, valid_s)
+									union_cp : block = {
+										_ : compiler.pointer_sized = uf_union(eg_slot, src_cls, st_cls)
+										_ : _ = std.block_result(std.nothing)
+									}
+									_ : void = std.if(both_v, union_cp, noop_b)
+									_ : compiler.pointer_sized = compiler.builder.replace_uses(stmt, src)
+									_ : std.u1 = compiler.builder.remove_statement(blk, stmt)
+									_ : _ = std.block_result(std.nothing)
+								}
+								do_other : block = {
+									code : std.numbers.u8 = opcode_of_callee(cal)
+									res_ty : compiler.entity = safe_type_of(stmt)
+									res_bits : compiler.pointer_sized = integer_bits_of(res_ty)
+									ok0 : std.u1 = std.integer.is_not_equal(code, op_opaque)
+									ok1 : std.u1 = std.integer.is_equal(argc, two)
+									ok2 : std.u1 = std.integer.is_greater(res_bits, z)
+									ok01 : std.u1 = std.logical_and(ok0, ok1)
+									is_pure_bin : std.u1 = std.logical_and(ok01, ok2)
+									do_bin : block = {
+										a0 : compiler.entity = compiler.builder.argument_at(stmt, z)
+										a1 : compiler.entity = compiler.builder.argument_at(stmt, one)
+										op_ty : compiler.entity = safe_type_of(a0)
+										op_bits : compiler.pointer_sized = integer_bits_of(op_ty)
+										op_signed : std.u1 = has_flag(op_ty, compiler.attributes.flag_bits.signed_flag)
+										mask_op : std.numbers.u64 = mask_for_bits(op_bits)
+
+										c0_raw : compiler.pointer_sized = intern_operand(eg_slot, a0, scope_tag)
+										c1_raw : compiler.pointer_sized = intern_operand(eg_slot, a1, scope_tag)
+										c0_inv : std.u1 = std.integer.is_equal(c0_raw, invalid_id)
+										c1_inv : std.u1 = std.integer.is_equal(c1_raw, invalid_id)
+										any_inv : std.u1 = std.logical_or(c0_inv, c1_inv)
+										do_sat : block = {
+											op_p : u8_ptr = std.pointers.load_field(eg_slot, fld_op)
+											lhs_p : ps_ptr = std.pointers.load_field(eg_slot, fld_lhs)
+											rhs_p : ps_ptr = std.pointers.load_field(eg_slot, fld_rhs)
+											cval_p : u64_ptr = std.pointers.load_field(eg_slot, fld_cval)
+											ent_p : ent_ptr = std.pointers.load_field(eg_slot, fld_ent)
+											best_p : ps_ptr = std.pointers.load_field(eg_slot, fld_best)
+
+											lc_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+											rc_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+											c0_root : compiler.pointer_sized = uf_find(eg_slot, c0_raw)
+											c1_root : compiler.pointer_sized = uf_find(eg_slot, c1_raw)
+											_ : compiler.pointer_sized = std.pointers.store(lc_s, c0_root)
+											_ : compiler.pointer_sized = std.pointers.store(rc_s, c1_root)
+
+											// 1. Canonicalize commutative operands (non-const on LHS, or smaller e-class on LHS).
+											comm : std.u1 = is_commutative(code)
+											do_comm : block = {
+												lc0 : compiler.pointer_sized = std.pointers.load(lc_s)
+												rc0 : compiler.pointer_sized = std.pointers.load(rc_s)
+												lb0_p : ps_ptr = std.pointers.element_pointer(best_p, lc0)
+												rb0_p : ps_ptr = std.pointers.element_pointer(best_p, rc0)
+												lb0 : compiler.pointer_sized = std.pointers.load(lb0_p)
+												rb0 : compiler.pointer_sized = std.pointers.load(rb0_p)
+												lop_p : u8_ptr = std.pointers.element_pointer(op_p, lb0)
+												rop_p : u8_ptr = std.pointers.element_pointer(op_p, rb0)
+												l_is_c_v : std.numbers.u8 = std.pointers.load(lop_p)
+												l_is_c : std.u1 = std.integer.is_equal(l_is_c_v, op_const)
+												r_is_c_v : std.numbers.u8 = std.pointers.load(rop_p)
+												r_is_c : std.u1 = std.integer.is_equal(r_is_c_v, op_const)
+												not_r_c : std.u1 = std.logical_not(r_is_c)
+												not_l_c : std.u1 = std.logical_not(l_is_c)
+												sw0 : std.u1 = std.logical_and(l_is_c, not_r_c)
+												both_nc : std.u1 = std.logical_and(not_l_c, not_r_c)
+												l_gt_r : std.u1 = std.integer.is_greater(lc0, rc0)
+												sw1 : std.u1 = std.logical_and(both_nc, l_gt_r)
+												do_sw : std.u1 = std.logical_or(sw0, sw1)
+												swap_b : block = {
+													_ : compiler.pointer_sized = std.pointers.store(lc_s, rc0)
+													_ : compiler.pointer_sized = std.pointers.store(rc_s, lc0)
+													_ : _ = std.block_result(std.nothing)
+												}
+												_ : void = std.if(do_sw, swap_b, noop_b)
+												_ : _ = std.block_result(std.nothing)
+											}
+											_ : void = std.if(comm, do_comm, noop_b)
+
+											lc : compiler.pointer_sized = std.pointers.load(lc_s)
+											rc : compiler.pointer_sized = std.pointers.load(rc_s)
+											lb_p : ps_ptr = std.pointers.element_pointer(best_p, lc)
+											rb_p : ps_ptr = std.pointers.element_pointer(best_p, rc)
+											lb : compiler.pointer_sized = std.pointers.load(lb_p)
+											rb : compiler.pointer_sized = std.pointers.load(rb_p)
+											lb_op_p : u8_ptr = std.pointers.element_pointer(op_p, lb)
+											rb_op_p : u8_ptr = std.pointers.element_pointer(op_p, rb)
+											lb_op : std.numbers.u8 = std.pointers.load(lb_op_p)
+											rb_op : std.numbers.u8 = std.pointers.load(rb_op_p)
+											l_const : std.u1 = std.integer.is_equal(lb_op, op_const)
+											r_const : std.u1 = std.integer.is_equal(rb_op, op_const)
+											l_cv_p : u64_ptr = std.pointers.element_pointer(cval_p, lb)
+											r_cv_p : u64_ptr = std.pointers.element_pointer(cval_p, rb)
+											l_cv : std.numbers.u64 = std.pointers.load(l_cv_p)
+											r_cv : std.numbers.u64 = std.pointers.load(r_cv_p)
+											l_ent_p : ent_ptr = std.pointers.element_pointer(ent_p, lb)
+											l_ent : compiler.entity = std.pointers.load(l_ent_p)
+
+											handled_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+											_ : compiler.pointer_sized = std.pointers.store(handled_s, z)
+
+											// 2. Constant folding: both operands constant -> cost-0 constant e-class.
+											both_c : std.u1 = std.logical_and(l_const, r_const)
+											try_cfold : block = {
+												out_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+												folded : std.u1 = eval_const_bin(code, l_cv, r_cv, op_bits, op_signed, out_s)
+												apply_cf : block = {
+													fv : std.numbers.u64 = std.pointers.load(out_s)
+													rt_e : compiler.entity = replace_with_rt_const(blk, stmt, res_ty, fv)
+													c_cls : compiler.pointer_sized = egraph_intern(eg_slot, op_const, res_ty, z, z, fv, rt_e, scope_tag)
+													o_cls : compiler.pointer_sized = egraph_intern(eg_slot, op_opaque, res_ty, z, z, z64, rt_e, scope_tag)
+													_ : compiler.pointer_sized = uf_union(eg_slot, c_cls, o_cls)
+													ni : compiler.pointer_sized = std.integer.add(i, two)
+													_ : compiler.pointer_sized = std.pointers.store(idx_s, ni)
+													_ : compiler.pointer_sized = std.pointers.store(handled_s, one)
+													_ : _ = std.block_result(std.nothing)
+												}
+												_ : void = std.if(folded, apply_cf, noop_b)
+												_ : _ = std.block_result(std.nothing)
+											}
+											_ : void = std.if(both_c, try_cfold, noop_b)
+
+											// 3. Same-operand algebraic identities (`x - x -> 0`, `x ^ x -> 0`, `x & x -> x`, `x | x -> x`, `x == x -> 1`, `x != x -> 0`).
+											not_done0_v : compiler.pointer_sized = std.pointers.load(handled_s)
+											not_done0 : std.u1 = std.integer.is_equal(not_done0_v, z)
+											same_opnd : std.u1 = std.integer.is_equal(lc, rc)
+											try_same_cond : std.u1 = std.logical_and(not_done0, same_opnd)
+											try_same : block = {
+												is_zero_id0 : std.u1 = std.integer.is_equal(code, op_sub)
+												is_zero_id1 : std.u1 = std.integer.is_equal(code, op_xor)
+												is_zero_id2 : std.u1 = std.integer.is_equal(code, op_ne)
+												z01 : std.u1 = std.logical_or(is_zero_id0, is_zero_id1)
+												is_zero_id : std.u1 = std.logical_or(z01, is_zero_id2)
+												do_z_id : block = {
+													rt_e : compiler.entity = replace_with_rt_const(blk, stmt, res_ty, z64)
+													c_cls : compiler.pointer_sized = egraph_intern(eg_slot, op_const, res_ty, z, z, z64, rt_e, scope_tag)
+													o_cls : compiler.pointer_sized = egraph_intern(eg_slot, op_opaque, res_ty, z, z, z64, rt_e, scope_tag)
+													_ : compiler.pointer_sized = uf_union(eg_slot, c_cls, o_cls)
+													ni : compiler.pointer_sized = std.integer.add(i, two)
+													_ : compiler.pointer_sized = std.pointers.store(idx_s, ni)
+													_ : compiler.pointer_sized = std.pointers.store(handled_s, one)
+													_ : _ = std.block_result(std.nothing)
+												}
+												_ : void = std.if(is_zero_id, do_z_id, noop_b)
+
+												still_0_v : compiler.pointer_sized = std.pointers.load(handled_s)
+												still_0 : std.u1 = std.integer.is_equal(still_0_v, z)
+												is_eq_op : std.u1 = std.integer.is_equal(code, op_eq)
+												is_one_id : std.u1 = std.logical_and(still_0, is_eq_op)
+												do_one_id : block = {
+													rt_e : compiler.entity = replace_with_rt_const(blk, stmt, res_ty, one64)
+													c_cls : compiler.pointer_sized = egraph_intern(eg_slot, op_const, res_ty, z, z, one64, rt_e, scope_tag)
+													o_cls : compiler.pointer_sized = egraph_intern(eg_slot, op_opaque, res_ty, z, z, z64, rt_e, scope_tag)
+													_ : compiler.pointer_sized = uf_union(eg_slot, c_cls, o_cls)
+													ni : compiler.pointer_sized = std.integer.add(i, two)
+													_ : compiler.pointer_sized = std.pointers.store(idx_s, ni)
+													_ : compiler.pointer_sized = std.pointers.store(handled_s, one)
+													_ : _ = std.block_result(std.nothing)
+												}
+												_ : void = std.if(is_one_id, do_one_id, noop_b)
+
+												still_1_v : compiler.pointer_sized = std.pointers.load(handled_s)
+												still_1 : std.u1 = std.integer.is_equal(still_1_v, z)
+												is_keep0 : std.u1 = std.integer.is_equal(code, op_and)
+												is_keep1 : std.u1 = std.integer.is_equal(code, op_or)
+												is_keep_op : std.u1 = std.logical_or(is_keep0, is_keep1)
+												is_keep : std.u1 = std.logical_and(still_1, is_keep_op)
+												do_keep : block = {
+													_ : compiler.pointer_sized = compiler.builder.replace_uses(stmt, l_ent)
+													_ : std.u1 = compiler.builder.remove_statement(blk, stmt)
+													_ : compiler.pointer_sized = std.pointers.store(handled_s, one)
+													_ : _ = std.block_result(std.nothing)
+												}
+												_ : void = std.if(is_keep, do_keep, noop_b)
+												_ : _ = std.block_result(std.nothing)
+											}
+											_ : void = std.if(try_same_cond, try_same, noop_b)
+
+											// 4. Right-constant algebraic identities, reassociation, and strength reduction!
+											not_done1_v : compiler.pointer_sized = std.pointers.load(handled_s)
+											not_done1 : std.u1 = std.integer.is_equal(not_done1_v, z)
+											try_rc_cond : std.u1 = std.logical_and(not_done1, r_const)
+											try_rc : block = {
+												r_is_0 : std.u1 = std.integer.is_equal(r_cv, z64)
+												r_is_1 : std.u1 = std.integer.is_equal(r_cv, one64)
+												r_is_all : std.u1 = std.integer.is_equal(r_cv, mask_op)
+
+												// Identity -> `lhs`: `x + 0`, `x - 0`, `x | 0`, `x ^ 0`, `x << 0`, `x >> 0`, `x * 1`, `x / 1`, `x & ~0`.
+												k0 : std.u1 = std.integer.is_equal(code, op_add)
+												k1 : std.u1 = std.integer.is_equal(code, op_sub)
+												k2 : std.u1 = std.integer.is_equal(code, op_or)
+												k3 : std.u1 = std.integer.is_equal(code, op_xor)
+												k4 : std.u1 = std.integer.is_equal(code, op_shl)
+												k5 : std.u1 = std.integer.is_equal(code, op_shr)
+												ka0 : std.u1 = std.logical_or(k0, k1)
+												ka1 : std.u1 = std.logical_or(k2, k3)
+												ka2 : std.u1 = std.logical_or(k4, k5)
+												k_z0 : std.u1 = std.logical_or(ka0, ka1)
+												k_zero_op : std.u1 = std.logical_or(k_z0, ka2)
+												id_via_0 : std.u1 = std.logical_and(k_zero_op, r_is_0)
+
+												k_mul : std.u1 = std.integer.is_equal(code, op_mul)
+												k_div : std.u1 = std.integer.is_equal(code, op_div)
+												k_one_op : std.u1 = std.logical_or(k_mul, k_div)
+												id_via_1 : std.u1 = std.logical_and(k_one_op, r_is_1)
+
+												k_and : std.u1 = std.integer.is_equal(code, op_and)
+												id_via_all : std.u1 = std.logical_and(k_and, r_is_all)
+
+												id01 : std.u1 = std.logical_or(id_via_0, id_via_1)
+												is_lhs_id : std.u1 = std.logical_or(id01, id_via_all)
+												do_lhs_id : block = {
+													_ : compiler.pointer_sized = compiler.builder.replace_uses(stmt, l_ent)
+													_ : std.u1 = compiler.builder.remove_statement(blk, stmt)
+													_ : compiler.pointer_sized = std.pointers.store(handled_s, one)
+													_ : _ = std.block_result(std.nothing)
+												}
+												_ : void = std.if(is_lhs_id, do_lhs_id, noop_b)
+
+												// Annihilating -> `0`: `x * 0`, `x & 0`, `x % 1`.
+												still_2_v : compiler.pointer_sized = std.pointers.load(handled_s)
+												still_2 : std.u1 = std.integer.is_equal(still_2_v, z)
+												z_mul : std.u1 = std.logical_and(k_mul, r_is_0)
+												z_and : std.u1 = std.logical_and(k_and, r_is_0)
+												k_rem : std.u1 = std.integer.is_equal(code, op_rem)
+												z_rem : std.u1 = std.logical_and(k_rem, r_is_1)
+												z_a0 : std.u1 = std.logical_or(z_mul, z_and)
+												z_ann_op : std.u1 = std.logical_or(z_a0, z_rem)
+												z_ann : std.u1 = std.logical_and(still_2, z_ann_op)
+												do_ann0 : block = {
+													rt_e : compiler.entity = replace_with_rt_const(blk, stmt, res_ty, z64)
+													c_cls : compiler.pointer_sized = egraph_intern(eg_slot, op_const, res_ty, z, z, z64, rt_e, scope_tag)
+													o_cls : compiler.pointer_sized = egraph_intern(eg_slot, op_opaque, res_ty, z, z, z64, rt_e, scope_tag)
+													_ : compiler.pointer_sized = uf_union(eg_slot, c_cls, o_cls)
+													ni : compiler.pointer_sized = std.integer.add(i, two)
+													_ : compiler.pointer_sized = std.pointers.store(idx_s, ni)
+													_ : compiler.pointer_sized = std.pointers.store(handled_s, one)
+													_ : _ = std.block_result(std.nothing)
+												}
+												_ : void = std.if(z_ann, do_ann0, noop_b)
+
+												// Constant reassociation: `(x op c1) op c2 -> x op (c1 op c2)` for associative ops (`add`, `mul`, `and`, `or`, `xor`).
+												still_3_v : compiler.pointer_sized = std.pointers.load(handled_s)
+												still_3 : std.u1 = std.integer.is_equal(still_3_v, z)
+												same_as_l : std.u1 = std.integer.is_equal(lb_op, code)
+												is_assoc0 : std.u1 = std.logical_or(k0, k_mul)
+												is_assoc1 : std.u1 = std.logical_or(k_and, k2)
+												is_assoc2 : std.u1 = std.logical_or(is_assoc0, is_assoc1)
+												is_assoc : std.u1 = std.logical_or(is_assoc2, k3)
+												reassoc_c0 : std.u1 = std.logical_and(still_3, same_as_l)
+												reassoc_c : std.u1 = std.logical_and(reassoc_c0, is_assoc)
+												do_reassoc : block = {
+													ll_p : ps_ptr = std.pointers.element_pointer(lhs_p, lb)
+													lr_p : ps_ptr = std.pointers.element_pointer(rhs_p, lb)
+													ll_raw : compiler.pointer_sized = std.pointers.load(ll_p)
+													lr_raw : compiler.pointer_sized = std.pointers.load(lr_p)
+													ll_cls : compiler.pointer_sized = uf_find(eg_slot, ll_raw)
+													lr_cls : compiler.pointer_sized = uf_find(eg_slot, lr_raw)
+													lrb_p : ps_ptr = std.pointers.element_pointer(best_p, lr_cls)
+													lrb : compiler.pointer_sized = std.pointers.load(lrb_p)
+													lrb_op_p : u8_ptr = std.pointers.element_pointer(op_p, lrb)
+													lr_is_c_v : std.numbers.u8 = std.pointers.load(lrb_op_p)
+													lr_is_c : std.u1 = std.integer.is_equal(lr_is_c_v, op_const)
+													apply_ra : block = {
+														c1_p : u64_ptr = std.pointers.element_pointer(cval_p, lrb)
+														c1 : std.numbers.u64 = std.pointers.load(c1_p)
+														comb_s : u64_ptr = std.stack.allocate(std.numbers.u64)
+														ok_cb : std.u1 = eval_const_bin(code, c1, r_cv, res_bits, op_signed, comb_s)
+														emit_ra : block = {
+															comb : std.numbers.u64 = std.pointers.load(comb_s)
+															llb_p : ps_ptr = std.pointers.element_pointer(best_p, ll_cls)
+															llb : compiler.pointer_sized = std.pointers.load(llb_p)
+															x_ep : ent_ptr = std.pointers.element_pointer(ent_p, llb)
+															x_ent : compiler.entity = std.pointers.load(x_ep)
+															new_c : compiler.entity = replace_with_bin_const(blk, stmt, res_ty, code, x_ent, comb)
+															rt_arg : compiler.entity = compiler.builder.argument_at(new_c, one)
+															comb_cls : compiler.pointer_sized = egraph_intern(eg_slot, op_const, res_ty, z, z, comb, rt_arg, scope_tag)
+															ra_node : compiler.pointer_sized = egraph_intern(eg_slot, code, res_ty, ll_cls, comb_cls, z64, new_c, scope_tag)
+															ra_leaf : compiler.pointer_sized = egraph_intern(eg_slot, op_opaque, res_ty, z, z, z64, new_c, scope_tag)
+															_ : compiler.pointer_sized = uf_union(eg_slot, ra_node, ra_leaf)
+															ra_root : compiler.pointer_sized = uf_find(eg_slot, ra_node)
+															ra_bp : ps_ptr = std.pointers.element_pointer(best_p, ra_root)
+															_ : compiler.pointer_sized = std.pointers.store(ra_bp, ra_node)
+															three : compiler.pointer_sized = 3
+															ni : compiler.pointer_sized = std.integer.add(i, three)
+															_ : compiler.pointer_sized = std.pointers.store(idx_s, ni)
+															_ : compiler.pointer_sized = std.pointers.store(handled_s, one)
+															_ : _ = std.block_result(std.nothing)
+														}
+														_ : void = std.if(ok_cb, emit_ra, noop_b)
+														_ : _ = std.block_result(std.nothing)
+													}
+													_ : void = std.if(lr_is_c, apply_ra, noop_b)
+													_ : _ = std.block_result(std.nothing)
+												}
+												_ : void = std.if(reassoc_c, do_reassoc, noop_b)
+
+												// Strength reduction (cost-based extraction!): `x * 2^k -> x << k`, unsigned `x / 2^k -> x >> k`, unsigned `x % 2^k -> x & (2^k - 1)`.
+												still_4_v : compiler.pointer_sized = std.pointers.load(handled_s)
+												still_4 : std.u1 = std.integer.is_equal(still_4_v, z)
+												sh_k : compiler.pointer_sized = power_of_two_shift(r_cv, res_bits)
+												has_pow2 : std.u1 = std.integer.is_greater(sh_k, z)
+												try_sr_c : std.u1 = std.logical_and(still_4, has_pow2)
+												do_sr : block = {
+													sh_u64 : std.numbers.u64 = std.numbers.widen(sh_k)
+													not_s : std.u1 = std.logical_not(op_signed)
+													sr_mul : block = {
+														new_c : compiler.entity = replace_with_bin_const(blk, stmt, res_ty, op_shl, l_ent, sh_u64)
+														rt_arg : compiler.entity = compiler.builder.argument_at(new_c, one)
+														sh_cls : compiler.pointer_sized = egraph_intern(eg_slot, op_const, res_ty, z, z, sh_u64, rt_arg, scope_tag)
+														sh_node : compiler.pointer_sized = egraph_intern(eg_slot, op_shl, res_ty, lc, sh_cls, z64, new_c, scope_tag)
+														mul_node : compiler.pointer_sized = egraph_intern(eg_slot, op_mul, res_ty, lc, rc, z64, new_c, scope_tag)
+														sr_leaf : compiler.pointer_sized = egraph_intern(eg_slot, op_opaque, res_ty, z, z, z64, new_c, scope_tag)
+														_ : compiler.pointer_sized = uf_union(eg_slot, sh_node, mul_node)
+														_ : compiler.pointer_sized = uf_union(eg_slot, sh_node, sr_leaf)
+														three : compiler.pointer_sized = 3
+														ni : compiler.pointer_sized = std.integer.add(i, three)
+														_ : compiler.pointer_sized = std.pointers.store(idx_s, ni)
+														_ : compiler.pointer_sized = std.pointers.store(handled_s, one)
+														_ : _ = std.block_result(std.nothing)
+													}
+													_ : void = std.if(k_mul, sr_mul, noop_b)
+
+													still_5_v : compiler.pointer_sized = std.pointers.load(handled_s)
+													still_5 : std.u1 = std.integer.is_equal(still_5_v, z)
+													udiv_op : std.u1 = std.logical_and(k_div, not_s)
+													ok_udiv : std.u1 = std.logical_and(still_5, udiv_op)
+													sr_div : block = {
+														new_c : compiler.entity = replace_with_bin_const(blk, stmt, res_ty, op_shr, l_ent, sh_u64)
+														rt_arg : compiler.entity = compiler.builder.argument_at(new_c, one)
+														sh_cls : compiler.pointer_sized = egraph_intern(eg_slot, op_const, res_ty, z, z, sh_u64, rt_arg, scope_tag)
+														sh_node : compiler.pointer_sized = egraph_intern(eg_slot, op_shr, res_ty, lc, sh_cls, z64, new_c, scope_tag)
+														div_node : compiler.pointer_sized = egraph_intern(eg_slot, op_div, res_ty, lc, rc, z64, new_c, scope_tag)
+														sr_leaf : compiler.pointer_sized = egraph_intern(eg_slot, op_opaque, res_ty, z, z, z64, new_c, scope_tag)
+														_ : compiler.pointer_sized = uf_union(eg_slot, sh_node, div_node)
+														_ : compiler.pointer_sized = uf_union(eg_slot, sh_node, sr_leaf)
+														three : compiler.pointer_sized = 3
+														ni : compiler.pointer_sized = std.integer.add(i, three)
+														_ : compiler.pointer_sized = std.pointers.store(idx_s, ni)
+														_ : compiler.pointer_sized = std.pointers.store(handled_s, one)
+														_ : _ = std.block_result(std.nothing)
+													}
+													_ : void = std.if(ok_udiv, sr_div, noop_b)
+
+													still_6_v : compiler.pointer_sized = std.pointers.load(handled_s)
+													still_6 : std.u1 = std.integer.is_equal(still_6_v, z)
+													urem_op : std.u1 = std.logical_and(k_rem, not_s)
+													ok_urem : std.u1 = std.logical_and(still_6, urem_op)
+													sr_rem : block = {
+														rem_mask : std.numbers.u64 = std.integer.subtract(r_cv, one64)
+														new_c : compiler.entity = replace_with_bin_const(blk, stmt, res_ty, op_and, l_ent, rem_mask)
+														rt_arg : compiler.entity = compiler.builder.argument_at(new_c, one)
+														m_cls : compiler.pointer_sized = egraph_intern(eg_slot, op_const, res_ty, z, z, rem_mask, rt_arg, scope_tag)
+														and_node : compiler.pointer_sized = egraph_intern(eg_slot, op_and, res_ty, lc, m_cls, z64, new_c, scope_tag)
+														rem_node : compiler.pointer_sized = egraph_intern(eg_slot, op_rem, res_ty, lc, rc, z64, new_c, scope_tag)
+														sr_leaf : compiler.pointer_sized = egraph_intern(eg_slot, op_opaque, res_ty, z, z, z64, new_c, scope_tag)
+														_ : compiler.pointer_sized = uf_union(eg_slot, and_node, rem_node)
+														_ : compiler.pointer_sized = uf_union(eg_slot, and_node, sr_leaf)
+														three : compiler.pointer_sized = 3
+														ni : compiler.pointer_sized = std.integer.add(i, three)
+														_ : compiler.pointer_sized = std.pointers.store(idx_s, ni)
+														_ : compiler.pointer_sized = std.pointers.store(handled_s, one)
+														_ : _ = std.block_result(std.nothing)
+													}
+													_ : void = std.if(ok_urem, sr_rem, noop_b)
+													_ : _ = std.block_result(std.nothing)
+												}
+												_ : void = std.if(try_sr_c, do_sr, noop_b)
+												_ : _ = std.block_result(std.nothing)
+											}
+											_ : void = std.if(try_rc_cond, try_rc, noop_b)
+
+											// 5. Congruence / hash-consing GVN/CSE: insert `(code, res_ty, lc, rc)` and check if an earlier dominating representative exists!
+											not_done2_v : compiler.pointer_sized = std.pointers.load(handled_s)
+											not_done2 : std.u1 = std.integer.is_equal(not_done2_v, z)
+											do_gvn : block = {
+												cls : compiler.pointer_sized = egraph_intern(eg_slot, code, res_ty, lc, rc, z64, stmt, scope_tag)
+												cls_ok : std.u1 = std.integer.is_not_equal(cls, invalid_id)
+												chk_hit : block = {
+													bp : ps_ptr = std.pointers.element_pointer(best_p, cls)
+													bn : compiler.pointer_sized = std.pointers.load(bp)
+													ep : ent_ptr = std.pointers.element_pointer(ent_p, bn)
+													best_ent : compiler.entity = std.pointers.load(ep)
+													same_st : std.u1 = compiler.handle_equal(best_ent, stmt)
+													is_inv_e : std.u1 = compiler.handle_equal(best_ent, compiler.invalid_entity)
+													is_diff : std.u1 = std.logical_not(same_st)
+													not_inv_e : std.u1 = std.logical_not(is_inv_e)
+													can_cse : std.u1 = std.logical_and(is_diff, not_inv_e)
+													apply_cse : block = {
+														_ : compiler.pointer_sized = compiler.builder.replace_uses(stmt, best_ent)
+														_ : std.u1 = compiler.builder.remove_statement(blk, stmt)
+														_ : _ = std.block_result(std.nothing)
+													}
+													keep_new : block = {
+														// Also associate `stmt` entity handle with `cls` so downstream uses see its e-class!
+														stmt_leaf : compiler.pointer_sized = egraph_intern(eg_slot, op_opaque, res_ty, z, z, z64, stmt, scope_tag)
+														sl_ok : std.u1 = std.integer.is_not_equal(stmt_leaf, invalid_id)
+														u_b : block = {
+															_ : compiler.pointer_sized = uf_union(eg_slot, cls, stmt_leaf)
+															// Prefer the structured binary e-node as best representative for reassociation.
+															r_cls : compiler.pointer_sized = uf_find(eg_slot, cls)
+															rbp : ps_ptr = std.pointers.element_pointer(best_p, r_cls)
+															_ : compiler.pointer_sized = std.pointers.store(rbp, bn)
+															_ : _ = std.block_result(std.nothing)
+														}
+														_ : void = std.if(sl_ok, u_b, noop_b)
+														ni : compiler.pointer_sized = std.integer.add(i, one)
+														_ : compiler.pointer_sized = std.pointers.store(idx_s, ni)
+														_ : _ = std.block_result(std.nothing)
+													}
+													_ : void = std.if(can_cse, apply_cse, keep_new)
+													_ : _ = std.block_result(std.nothing)
+												}
+												fallback_adv : block = {
+													ni : compiler.pointer_sized = std.integer.add(i, one)
+													_ : compiler.pointer_sized = std.pointers.store(idx_s, ni)
+													_ : _ = std.block_result(std.nothing)
+												}
+												_ : void = std.if(cls_ok, chk_hit, fallback_adv)
+												_ : _ = std.block_result(std.nothing)
+											}
+											_ : void = std.if(not_done2, do_gvn, noop_b)
+											_ : _ = std.block_result(std.nothing)
+										}
+										_ : void = std.if(any_inv, adv_one, do_sat)
+										_ : _ = std.block_result(std.nothing)
+									}
+									_ : void = std.if(is_pure_bin, do_bin, adv_one)
+									_ : _ = std.block_result(std.nothing)
+								}
+								_ : void = std.if(do_cp_cond, do_cp, do_other)
+								_ : _ = std.block_result(std.nothing)
+							}
+							_ : void = std.if(skip_meta, adv_one, process_pure)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(is_lbl, on_lbl, on_non_lbl)
+						_ : _ = std.block_result(std.nothing)
+					}
+					skip_c : block = {
+						ni : compiler.pointer_sized = std.integer.add(i, one)
+						_ : compiler.pointer_sized = std.pointers.store(idx_s, ni)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(has_c, do_call, skip_c)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_blk, do_blk, not_blk)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			_ : void = egraph_free(eg_slot)
+			_ : void = run_defuse_dce(blk)
+			_ : _ = std.return(std.nothing)
+		}
+	}
+
+	// Acyclic e-graph saturation, cost-based extraction, and O(1) def-use cleanup pass (`OPT-Block`, `IR-Build`).
+	export optimize : pass_t = {
+		_ : void = detail.optimize_block(root)
+		_ : _ = std.return(std.nothing)
+	}
+	_ : pass_t = compiler.levels.bind_pass(optimize, pass_names.optimize)
+
+	// Attaches `schedule` to `target_block` via `block_passes` (ID 18) and returns `target_block` (`OPT-Block`).
+	attach_t : type = (target_block: block, schedule: compiler.byte_pointer) -> block
+	_ : type = std.types.always_comptime(attach_t)
+	_ : type = std.functions.always_inline(attach_t)
+	export attach : attach_t = {
+		block_entity : compiler.entity = compiler.entity_of(target_block)
+		passes_value : compiler.attributes.core.block_passes = compiler.attributes.core.block_passes(schedule)
+		_ : compiler.attributes.core.block_passes = compiler.attributes.set(block_entity, compiler.attributes.core.id_block_passes, passes_value)
+		_ : _ = std.return(target_block)
+	}
+
+	// Attaches the standard acyclic e-graph pass schedule to `target_block` (`OPT-Block`).
+	block_opt_t : type = (target_block: block) -> block
+	_ : type = std.types.always_comptime(block_opt_t)
+	_ : type = std.functions.always_inline(block_opt_t)
+	export standard : block_opt_t = {
+		result : block = attach(target_block, block_schedules.standard)
+		_ : _ = std.return(result)
+	}
+}

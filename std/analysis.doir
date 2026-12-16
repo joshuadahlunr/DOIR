@@ -1,0 +1,2107 @@
+// Standard pure-DOIR compiler analysis library (`Q-Library`, `AT-Core`, `CFG-Edge`).
+// Provides memoized `compiler.levels.bind_query` CFG, dominator, liveness, and alias queries over lowered block IR.
+// Alias analysis reads canonical Level-0 `AliasScope` (29), `NoAlias` (30), `TbaaType` (31), and `PointerProvenance` (32) attributes.
+
+export analysis : namespace = {
+	// Sentinel basic-block index returned when no block or dominator exists.
+	export invalid_block : compiler.pointer_sized = 18446744073709551615
+
+	// Alias query results returned by `analysis.alias_query` (`AT-Core` IDs 29..32).
+	export alias_kind : namespace = {
+		// The two pointers or memory operations cannot refer to overlapping storage.
+		export no_alias : std.numbers.u8 = 0
+		// Aliasing cannot be proved or disproved statically.
+		export may_alias : std.numbers.u8 = 1
+		// The two handles refer to the exact same underlying storage location.
+		export must_alias : std.numbers.u8 = 2
+	}
+
+	// Canonical `compiler.levels.bind_query` names for every memoized analysis query (`Q-Library`).
+	export query_names : namespace = {
+		// Basic block count of a lowered block.
+		export cfg_block_count : compiler.byte_pointer = "std.analysis.cfg_block_count"
+		// Inclusive first statement index of basic block `bb`.
+		export cfg_block_start : compiler.byte_pointer = "std.analysis.cfg_block_start"
+		// Exclusive end statement index of basic block `bb`.
+		export cfg_block_end : compiler.byte_pointer = "std.analysis.cfg_block_end"
+		// Basic block index owning statement index `stmt_idx`.
+		export cfg_block_of_statement : compiler.byte_pointer = "std.analysis.cfg_block_of_statement"
+		// Outgoing CFG edge count for basic block `bb`.
+		export cfg_succ_count : compiler.byte_pointer = "std.analysis.cfg_succ_count"
+		// `k`-th outgoing CFG successor basic block index of `bb`.
+		export cfg_succ_at : compiler.byte_pointer = "std.analysis.cfg_succ_at"
+		// Incoming CFG edge count for basic block `bb`.
+		export cfg_pred_count : compiler.byte_pointer = "std.analysis.cfg_pred_count"
+		// `k`-th incoming CFG predecessor basic block index of `bb`.
+		export cfg_pred_at : compiler.byte_pointer = "std.analysis.cfg_pred_at"
+		// Reachability predicate for basic block `bb` from entry block 0.
+		export cfg_is_reachable : compiler.byte_pointer = "std.analysis.cfg_is_reachable"
+		// Immediate dominator basic block index of `bb`.
+		export dom_immediate : compiler.byte_pointer = "std.analysis.dom_immediate"
+		// Dominance predicate: whether `dom_bb` dominates `target_bb`.
+		export dom_dominates : compiler.byte_pointer = "std.analysis.dom_dominates"
+		// Statement dominance predicate: whether statement `def_idx` dominates `use_idx`.
+		export dom_statement_dominates : compiler.byte_pointer = "std.analysis.dom_statement_dominates"
+		// Whether SSA value `val` is live at the entry of basic block `bb`.
+		export liveness_is_live_in : compiler.byte_pointer = "std.analysis.liveness_is_live_in"
+		// Whether SSA value `val` is live at the exit of basic block `bb`.
+		export liveness_is_live_out : compiler.byte_pointer = "std.analysis.liveness_is_live_out"
+		// Count of SSA values defined in `blk` that are live at entry of basic block `bb`.
+		export liveness_live_in_count : compiler.byte_pointer = "std.analysis.liveness_live_in_count"
+		// Count of SSA values defined in `blk` that are live at exit of basic block `bb`.
+		export liveness_live_out_count : compiler.byte_pointer = "std.analysis.liveness_live_out_count"
+		// Alias classification (`no_alias`, `may_alias`, `must_alias`) for two pointer/memory entities.
+		export alias_query : compiler.byte_pointer = "std.analysis.alias_query"
+	}
+
+	// Internal comptime data-structure helpers for CFG, dominators, liveness, and alias queries.
+	detail : namespace = {
+		ps_ptr : type = std.types.pointer(compiler.pointer_sized)
+		u8_ptr : type = std.types.pointer(std.numbers.u8)
+		ent_ptr : type = std.types.pointer(compiler.entity)
+
+		// Returns `true` when `entity` carries flag `bit`.
+		has_flag_t : type = (entity: compiler.entity, bit: compiler.u64) -> std.u1
+		_ : type = compiler.always_comptime(has_flag_t)
+		_ : type = std.functions.never_inline(has_flag_t)
+		has_flag : has_flag_t = {
+			has_f : std.u1 = compiler.attributes.has(entity, compiler.attributes.core.id_flags)
+			yes_b : block = {
+				info : compiler.attributes.core.flags = compiler.attributes.get(entity, compiler.attributes.core.id_flags)
+				bf : compiler.entity = compiler.entity_of(compiler.attributes.core.flags.bits)
+				bits : compiler.u64 = compiler.field_of(info, bf)
+				masked : compiler.u64 = std.bitwise_and(bits, bit)
+				zero : compiler.u64 = 0
+				ok : std.u1 = std.integer.is_not_equal(masked, zero)
+				_ : _ = std.block_result(ok)
+			}
+			no_b : block = { _ : _ = std.block_result(std.false) ; }
+			out : std.u1 = std.if(has_f, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns statement count of `blk`, or 0 if not a block.
+		block_count_t : type = (blk: compiler.entity) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(block_count_t)
+		_ : type = std.functions.never_inline(block_count_t)
+		block_count : block_count_t = {
+			has_b : std.u1 = compiler.attributes.has(blk, compiler.attributes.core.id_block)
+			yes_b : block = {
+				info : compiler.attributes.core.block = compiler.attributes.get(blk, compiler.attributes.core.id_block)
+				cf : compiler.entity = compiler.entity_of(compiler.attributes.core.block.count)
+				cnt : compiler.pointer_sized = compiler.field_of(info, cf)
+				_ : _ = std.block_result(cnt)
+			}
+			no_b : block = {
+				z : compiler.pointer_sized = 0
+				_ : _ = std.block_result(z)
+			}
+			out : compiler.pointer_sized = std.if(has_b, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns the resolved callee of call `stmt`, or `compiler.invalid_entity`.
+		callee_of_t : type = (stmt: compiler.entity) -> compiler.entity
+		_ : type = compiler.always_comptime(callee_of_t)
+		_ : type = std.functions.never_inline(callee_of_t)
+		callee_of : callee_of_t = {
+			has_c : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_call_information)
+			yes_b : block = {
+				info : compiler.attributes.core.call_information = compiler.attributes.get(stmt, compiler.attributes.core.id_call_information)
+				cf : compiler.entity = compiler.entity_of(compiler.attributes.core.call_information.callee)
+				c : compiler.entity = compiler.field_of(info, cf)
+				_ : _ = std.block_result(c)
+			}
+			no_b : block = { _ : _ = std.block_result(compiler.invalid_entity) ; }
+			out : compiler.entity = std.if(has_c, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns the argument count of call `stmt`, or 0 when not a call.
+		arg_count_of_t : type = (stmt: compiler.entity) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(arg_count_of_t)
+		_ : type = std.functions.never_inline(arg_count_of_t)
+		arg_count_of : arg_count_of_t = {
+			has_c : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_call_information)
+			yes_b : block = {
+				info : compiler.attributes.core.call_information = compiler.attributes.get(stmt, compiler.attributes.core.id_call_information)
+				af : compiler.entity = compiler.entity_of(compiler.attributes.core.call_information.argument_count)
+				cnt : compiler.pointer_sized = compiler.field_of(info, af)
+				_ : _ = std.block_result(cnt)
+			}
+			no_b : block = {
+				z : compiler.pointer_sized = 0
+				_ : _ = std.block_result(z)
+			}
+			out : compiler.pointer_sized = std.if(has_c, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns the `ExtraSuccessor` count on `stmt`, or 0.
+		extra_succ_count_t : type = (stmt: compiler.entity) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(extra_succ_count_t)
+		_ : type = std.functions.never_inline(extra_succ_count_t)
+		extra_succ_count : extra_succ_count_t = {
+			has_e : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_extra_successor)
+			yes_b : block = {
+				info : compiler.attributes.core.extra_successor = compiler.attributes.get(stmt, compiler.attributes.core.id_extra_successor)
+				cf : compiler.entity = compiler.entity_of(compiler.attributes.core.extra_successor.count)
+				cnt : compiler.pointer_sized = compiler.field_of(info, cf)
+				_ : _ = std.block_result(cnt)
+			}
+			no_b : block = {
+				z : compiler.pointer_sized = 0
+				_ : _ = std.block_result(z)
+			}
+			out : compiler.pointer_sized = std.if(has_e, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `true` when `stmt` is a `std.place_label` statement.
+		is_place_label_t : type = (stmt: compiler.entity) -> std.u1
+		_ : type = compiler.always_comptime(is_place_label_t)
+		_ : type = std.functions.never_inline(is_place_label_t)
+		is_place_label : is_place_label_t = {
+			cal : compiler.entity = callee_of(stmt)
+			lbl_fn : compiler.entity = compiler.entity_of(std.place_label)
+			eq : std.u1 = compiler.handle_equal(cal, lbl_fn)
+			_ : _ = std.return(eq)
+		}
+
+		// Returns `true` when `stmt` is an unconditional terminator (no fallthrough edge).
+		is_uncond_term_t : type = (stmt: compiler.entity) -> std.u1
+		_ : type = compiler.always_comptime(is_uncond_term_t)
+		_ : type = std.functions.never_inline(is_uncond_term_t)
+		is_uncond_term : is_uncond_term_t = {
+			cal : compiler.entity = callee_of(stmt)
+			j_fn : compiler.entity = compiler.entity_of(std.jump_to)
+			r_fn : compiler.entity = compiler.entity_of(std.return)
+			cr_fn : compiler.entity = compiler.entity_of(compiler.return)
+			br_fn : compiler.entity = compiler.entity_of(std.block_result)
+			cbr_fn : compiler.entity = compiler.entity_of(compiler.block_result)
+			h_fn : compiler.entity = compiler.entity_of(std.halt)
+			t0 : std.u1 = compiler.handle_equal(cal, j_fn)
+			t1 : std.u1 = compiler.handle_equal(cal, r_fn)
+			t2 : std.u1 = compiler.handle_equal(cal, cr_fn)
+			t3 : std.u1 = compiler.handle_equal(cal, br_fn)
+			t4 : std.u1 = compiler.handle_equal(cal, cbr_fn)
+			t5 : std.u1 = compiler.handle_equal(cal, h_fn)
+			t6 : std.u1 = has_flag(stmt, compiler.attributes.flag_bits.tail_flag)
+			t7 : std.u1 = has_flag(cal, compiler.attributes.flag_bits.terminator)
+			a0 : std.u1 = std.logical_or(t0, t1)
+			a1 : std.u1 = std.logical_or(t2, t3)
+			a2 : std.u1 = std.logical_or(t4, t5)
+			a3 : std.u1 = std.logical_or(t6, t7)
+			b0 : std.u1 = std.logical_or(a0, a1)
+			b1 : std.u1 = std.logical_or(a2, a3)
+			out : std.u1 = std.logical_or(b0, b1)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `true` when `stmt` ends a basic block (terminator, conditional jump, or `ExtraSuccessor`).
+		ends_block_t : type = (stmt: compiler.entity) -> std.u1
+		_ : type = compiler.always_comptime(ends_block_t)
+		_ : type = std.functions.never_inline(ends_block_t)
+		ends_block : ends_block_t = {
+			u : std.u1 = is_uncond_term(stmt)
+			cal : compiler.entity = callee_of(stmt)
+			jif_fn : compiler.entity = compiler.entity_of(std.jump_to_if)
+			is_jif : std.u1 = compiler.handle_equal(cal, jif_fn)
+			ec : compiler.pointer_sized = extra_succ_count(stmt)
+			z : compiler.pointer_sized = 0
+			has_ex : std.u1 = std.integer.is_greater(ec, z)
+			a0 : std.u1 = std.logical_or(u, is_jif)
+			out : std.u1 = std.logical_or(a0, has_ex)
+			_ : _ = std.return(out)
+		}
+
+		// Allocates a zero-initialized array of `count` pointer_sized words on the comptime heap.
+		alloc_words_t : type = (count: compiler.pointer_sized) -> ps_ptr
+		_ : type = compiler.always_comptime(alloc_words_t)
+		_ : type = std.functions.never_inline(alloc_words_t)
+		alloc_words : alloc_words_t = {
+			one : compiler.pointer_sized = 1
+			eight : compiler.pointer_sized = 8
+			z : compiler.pointer_sized = 0
+			is_z : std.u1 = std.integer.is_equal(count, z)
+			one_b : block = { _ : _ = std.block_result(one) ; }
+			cnt_b : block = { _ : _ = std.block_result(count) ; }
+			n : compiler.pointer_sized = std.if(is_z, one_b, cnt_b)
+			bytes : compiler.pointer_sized = std.integer.multiply(n, eight)
+			raw : std.byte_pointer = std.os.heap.allocate(bytes, eight)
+			ptr : ps_ptr = std.reinterpret_bits(raw)
+			i_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(i_s, z)
+			more : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				ok : std.u1 = std.integer.is_less(i, n)
+				_ : _ = std.block_result(ok)
+			}
+			step : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				el : ps_ptr = std.pointers.element_pointer(ptr, i)
+				_ : compiler.pointer_sized = std.pointers.store(el, z)
+				ni : compiler.pointer_sized = std.integer.add(i, one)
+				_ : compiler.pointer_sized = std.pointers.store(i_s, ni)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			_ : _ = std.return(ptr)
+		}
+
+		// Allocates a zero-initialized array of `count` u8 bytes on the comptime heap.
+		alloc_bytes_t : type = (count: compiler.pointer_sized) -> u8_ptr
+		_ : type = compiler.always_comptime(alloc_bytes_t)
+		_ : type = std.functions.never_inline(alloc_bytes_t)
+		alloc_bytes : alloc_bytes_t = {
+			one : compiler.pointer_sized = 1
+			z : compiler.pointer_sized = 0
+			z8 : std.numbers.u8 = 0
+			is_z : std.u1 = std.integer.is_equal(count, z)
+			one_b : block = { _ : _ = std.block_result(one) ; }
+			cnt_b : block = { _ : _ = std.block_result(count) ; }
+			n : compiler.pointer_sized = std.if(is_z, one_b, cnt_b)
+			raw : std.byte_pointer = std.os.heap.allocate(n, one)
+			ptr : u8_ptr = std.reinterpret_bits(raw)
+			i_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(i_s, z)
+			more : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				ok : std.u1 = std.integer.is_less(i, n)
+				_ : _ = std.block_result(ok)
+			}
+			step : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				el : u8_ptr = std.pointers.element_pointer(ptr, i)
+				_ : std.numbers.u8 = std.pointers.store(el, z8)
+				ni : compiler.pointer_sized = std.integer.add(i, one)
+				_ : compiler.pointer_sized = std.pointers.store(i_s, ni)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			_ : _ = std.return(ptr)
+		}
+
+		// Frees a typed pointer allocated on the comptime heap.
+		free_words_t : type = (ptr: ps_ptr) -> void
+		_ : type = compiler.always_comptime(free_words_t)
+		_ : type = std.functions.never_inline(free_words_t)
+		free_words : free_words_t = {
+			raw : std.byte_pointer = std.reinterpret_bits(ptr)
+			_ : void = std.os.heap.free(raw)
+			_ : _ = std.return(std.nothing)
+		}
+
+		free_bytes_t : type = (ptr: u8_ptr) -> void
+		_ : type = compiler.always_comptime(free_bytes_t)
+		_ : type = std.functions.never_inline(free_bytes_t)
+		free_bytes : free_bytes_t = {
+			raw : std.byte_pointer = std.reinterpret_bits(ptr)
+			_ : void = std.os.heap.free(raw)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Partitions statements of `blk` into basic blocks, filling `bb_start`, `bb_end`, and `stmt_bb`. Returns block count `B`.
+		partition_blocks_t : type = (blk: compiler.entity, n: compiler.pointer_sized, bb_start: ps_ptr, bb_end: ps_ptr, stmt_bb: ps_ptr) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(partition_blocks_t)
+		_ : type = std.functions.never_inline(partition_blocks_t)
+		partition_blocks : partition_blocks_t = {
+			z : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			is_empty : std.u1 = std.integer.is_equal(n, z)
+			empty_b : block = { _ : _ = std.return(z) ; }
+			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			_ : void = std.if(is_empty, empty_b, noop_b)
+
+			b_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			i_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			in_blk_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(b_s, z)
+			_ : compiler.pointer_sized = std.pointers.store(i_s, z)
+			_ : compiler.pointer_sized = std.pointers.store(in_blk_s, z)
+
+			more : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				ok : std.u1 = std.integer.is_less(i, n)
+				_ : _ = std.block_result(ok)
+			}
+			step : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				stmt : compiler.entity = compiler.builder.statement_at(blk, i)
+				is_lbl : std.u1 = is_place_label(stmt)
+				in_blk : compiler.pointer_sized = std.pointers.load(in_blk_s)
+				is_open : std.u1 = std.integer.is_not_equal(in_blk, z)
+				need_close : std.u1 = std.logical_and(is_lbl, is_open)
+				close_lbl_b : block = {
+					b : compiler.pointer_sized = std.pointers.load(b_s)
+					e_p : ps_ptr = std.pointers.element_pointer(bb_end, b)
+					_ : compiler.pointer_sized = std.pointers.store(e_p, i)
+					nb : compiler.pointer_sized = std.integer.add(b, one)
+					_ : compiler.pointer_sized = std.pointers.store(b_s, nb)
+					_ : compiler.pointer_sized = std.pointers.store(in_blk_s, z)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(need_close, close_lbl_b, noop_b)
+
+				in_blk2 : compiler.pointer_sized = std.pointers.load(in_blk_s)
+				need_open : std.u1 = std.integer.is_equal(in_blk2, z)
+				open_b : block = {
+					b : compiler.pointer_sized = std.pointers.load(b_s)
+					s_p : ps_ptr = std.pointers.element_pointer(bb_start, b)
+					_ : compiler.pointer_sized = std.pointers.store(s_p, i)
+					_ : compiler.pointer_sized = std.pointers.store(in_blk_s, one)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(need_open, open_b, noop_b)
+
+				cur_b : compiler.pointer_sized = std.pointers.load(b_s)
+				sb_p : ps_ptr = std.pointers.element_pointer(stmt_bb, i)
+				_ : compiler.pointer_sized = std.pointers.store(sb_p, cur_b)
+
+				ends : std.u1 = ends_block(stmt)
+				close_end_b : block = {
+					ni_e : compiler.pointer_sized = std.integer.add(i, one)
+					e_p : ps_ptr = std.pointers.element_pointer(bb_end, cur_b)
+					_ : compiler.pointer_sized = std.pointers.store(e_p, ni_e)
+					nb : compiler.pointer_sized = std.integer.add(cur_b, one)
+					_ : compiler.pointer_sized = std.pointers.store(b_s, nb)
+					_ : compiler.pointer_sized = std.pointers.store(in_blk_s, z)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(ends, close_end_b, noop_b)
+
+				ni : compiler.pointer_sized = std.integer.add(i, one)
+				_ : compiler.pointer_sized = std.pointers.store(i_s, ni)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+
+			rem_open : compiler.pointer_sized = std.pointers.load(in_blk_s)
+			has_rem : std.u1 = std.integer.is_not_equal(rem_open, z)
+			fin_b : block = {
+				b : compiler.pointer_sized = std.pointers.load(b_s)
+				e_p : ps_ptr = std.pointers.element_pointer(bb_end, b)
+				_ : compiler.pointer_sized = std.pointers.store(e_p, n)
+				nb : compiler.pointer_sized = std.integer.add(b, one)
+				_ : compiler.pointer_sized = std.pointers.store(b_s, nb)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(has_rem, fin_b, noop_b)
+			total_b : compiler.pointer_sized = std.pointers.load(b_s)
+			_ : _ = std.return(total_b)
+		}
+
+		// Resolves a label entity to its owning basic block index inside `blk`, or `invalid_block`.
+		find_label_block_t : type = (blk: compiler.entity, n: compiler.pointer_sized, stmt_bb: ps_ptr, label_ent: compiler.entity) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(find_label_block_t)
+		_ : type = std.functions.never_inline(find_label_block_t)
+		find_label_block : find_label_block_t = {
+			z : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			i_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(i_s, z)
+			more : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				ok : std.u1 = std.integer.is_less(i, n)
+				_ : _ = std.block_result(ok)
+			}
+			step : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				s : compiler.entity = compiler.builder.statement_at(blk, i)
+				hit : std.u1 = compiler.handle_equal(s, label_ent)
+				ret_b : block = {
+					p : ps_ptr = std.pointers.element_pointer(stmt_bb, i)
+					bb : compiler.pointer_sized = std.pointers.load(p)
+					_ : _ = std.return(bb)
+				}
+				noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+				_ : void = std.if(hit, ret_b, noop_b)
+				ni : compiler.pointer_sized = std.integer.add(i, one)
+				_ : compiler.pointer_sized = std.pointers.store(i_s, ni)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			_ : _ = std.return(analysis.invalid_block)
+		}
+
+		// Builds the `B x B` CFG adjacency matrix `adj[u * B + v] = 1` for `blk`.
+		build_cfg_matrix_t : type = (blk: compiler.entity, n: compiler.pointer_sized, b_cnt: compiler.pointer_sized, bb_end: ps_ptr, stmt_bb: ps_ptr, adj: u8_ptr) -> void
+		_ : type = compiler.always_comptime(build_cfg_matrix_t)
+		_ : type = std.functions.never_inline(build_cfg_matrix_t)
+		build_cfg_matrix : build_cfg_matrix_t = {
+			z : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			one8 : std.numbers.u8 = 1
+			j_fn : compiler.entity = compiler.entity_of(std.jump_to)
+			jif_fn : compiler.entity = compiler.entity_of(std.jump_to_if)
+			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+
+			b_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(b_s, z)
+			more : block = {
+				b : compiler.pointer_sized = std.pointers.load(b_s)
+				ok : std.u1 = std.integer.is_less(b, b_cnt)
+				_ : _ = std.block_result(ok)
+			}
+			step : block = {
+				b : compiler.pointer_sized = std.pointers.load(b_s)
+				ep : ps_ptr = std.pointers.element_pointer(bb_end, b)
+				end_i : compiler.pointer_sized = std.pointers.load(ep)
+				last_i : compiler.pointer_sized = std.integer.subtract(end_i, one)
+				last : compiler.entity = compiler.builder.statement_at(blk, last_i)
+				cal : compiler.entity = callee_of(last)
+				row_off : compiler.pointer_sized = std.integer.multiply(b, b_cnt)
+
+				is_j : std.u1 = compiler.handle_equal(cal, j_fn)
+				add_j : block = {
+					ac : compiler.pointer_sized = arg_count_of(last)
+					has_a : std.u1 = std.integer.is_greater_equal(ac, one)
+					do_a : block = {
+						lbl : compiler.entity = compiler.builder.argument_at(last, z)
+						dst : compiler.pointer_sized = find_label_block(blk, n, stmt_bb, lbl)
+						valid : std.u1 = std.integer.is_less(dst, b_cnt)
+						mark_b : block = {
+							cell_i : compiler.pointer_sized = std.integer.add(row_off, dst)
+							cp : u8_ptr = std.pointers.element_pointer(adj, cell_i)
+							_ : std.numbers.u8 = std.pointers.store(cp, one8)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(valid, mark_b, noop_b)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(has_a, do_a, noop_b)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_j, add_j, noop_b)
+
+				is_jif : std.u1 = compiler.handle_equal(cal, jif_fn)
+				add_jif : block = {
+					two : compiler.pointer_sized = 2
+					ac : compiler.pointer_sized = arg_count_of(last)
+					has_a : std.u1 = std.integer.is_greater_equal(ac, two)
+					do_a : block = {
+						lbl : compiler.entity = compiler.builder.argument_at(last, one)
+						dst : compiler.pointer_sized = find_label_block(blk, n, stmt_bb, lbl)
+						valid : std.u1 = std.integer.is_less(dst, b_cnt)
+						mark_b : block = {
+							cell_i : compiler.pointer_sized = std.integer.add(row_off, dst)
+							cp : u8_ptr = std.pointers.element_pointer(adj, cell_i)
+							_ : std.numbers.u8 = std.pointers.store(cp, one8)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(valid, mark_b, noop_b)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(has_a, do_a, noop_b)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_jif, add_jif, noop_b)
+
+				// Honor out-of-band `ExtraSuccessor` (`CFG-Edge`) labels on any statement.
+				ex_cnt : compiler.pointer_sized = extra_succ_count(last)
+				k_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(k_s, z)
+				ex_more : block = {
+					k : compiler.pointer_sized = std.pointers.load(k_s)
+					ok : std.u1 = std.integer.is_less(k, ex_cnt)
+					_ : _ = std.block_result(ok)
+				}
+				ex_step : block = {
+					k : compiler.pointer_sized = std.pointers.load(k_s)
+					lbl : compiler.entity = compiler.builder.extra_successor_at(last, k)
+					dst : compiler.pointer_sized = find_label_block(blk, n, stmt_bb, lbl)
+					valid : std.u1 = std.integer.is_less(dst, b_cnt)
+					mark_b : block = {
+						cell_i : compiler.pointer_sized = std.integer.add(row_off, dst)
+						cp : u8_ptr = std.pointers.element_pointer(adj, cell_i)
+						_ : std.numbers.u8 = std.pointers.store(cp, one8)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(valid, mark_b, noop_b)
+					nk : compiler.pointer_sized = std.integer.add(k, one)
+					_ : compiler.pointer_sized = std.pointers.store(k_s, nk)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(ex_more, ex_step)
+
+				// Fallthrough edge to `b + 1` whenever `last` is not an unconditional terminator.
+				uncond : std.u1 = is_uncond_term(last)
+				falls : std.u1 = std.logical_not(uncond)
+				nb : compiler.pointer_sized = std.integer.add(b, one)
+				has_next : std.u1 = std.integer.is_less(nb, b_cnt)
+				add_ft : std.u1 = std.logical_and(falls, has_next)
+				ft_b : block = {
+					cell_i : compiler.pointer_sized = std.integer.add(row_off, nb)
+					cp : u8_ptr = std.pointers.element_pointer(adj, cell_i)
+					_ : std.numbers.u8 = std.pointers.store(cp, one8)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(add_ft, ft_b, noop_b)
+
+				_ : compiler.pointer_sized = std.pointers.store(b_s, nb)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Marks reachable basic blocks starting from block 0 in `reach[0 .. b_cnt)`.
+		compute_reachable_t : type = (b_cnt: compiler.pointer_sized, adj: u8_ptr, reach: u8_ptr) -> void
+		_ : type = compiler.always_comptime(compute_reachable_t)
+		_ : type = std.functions.never_inline(compute_reachable_t)
+		compute_reachable : compute_reachable_t = {
+			z : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			z8 : std.numbers.u8 = 0
+			one8 : std.numbers.u8 = 1
+			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			empty : std.u1 = std.integer.is_equal(b_cnt, z)
+			ret_e : block = { _ : _ = std.return(std.nothing) ; }
+			_ : void = std.if(empty, ret_e, noop_b)
+
+			_ : std.numbers.u8 = std.pointers.store(reach, one8)
+			chg_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(chg_s, one)
+			more_iter : block = {
+				c : compiler.pointer_sized = std.pointers.load(chg_s)
+				ok : std.u1 = std.integer.is_not_equal(c, z)
+				_ : _ = std.block_result(ok)
+			}
+			iter_b : block = {
+				_ : compiler.pointer_sized = std.pointers.store(chg_s, z)
+				u_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(u_s, z)
+				u_more : block = {
+					u : compiler.pointer_sized = std.pointers.load(u_s)
+					ok : std.u1 = std.integer.is_less(u, b_cnt)
+					_ : _ = std.block_result(ok)
+				}
+				u_step : block = {
+					u : compiler.pointer_sized = std.pointers.load(u_s)
+					rp : u8_ptr = std.pointers.element_pointer(reach, u)
+					ru : std.numbers.u8 = std.pointers.load(rp)
+					is_r : std.u1 = std.integer.is_not_equal(ru, z8)
+					scan_v : block = {
+						row_off : compiler.pointer_sized = std.integer.multiply(u, b_cnt)
+						v_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+						_ : compiler.pointer_sized = std.pointers.store(v_s, z)
+						v_more : block = {
+							v : compiler.pointer_sized = std.pointers.load(v_s)
+							ok : std.u1 = std.integer.is_less(v, b_cnt)
+							_ : _ = std.block_result(ok)
+						}
+						v_step : block = {
+							v : compiler.pointer_sized = std.pointers.load(v_s)
+							ci : compiler.pointer_sized = std.integer.add(row_off, v)
+							ep : u8_ptr = std.pointers.element_pointer(adj, ci)
+							has_e_v : std.numbers.u8 = std.pointers.load(ep)
+							has_e : std.u1 = std.integer.is_not_equal(has_e_v, z8)
+							vp : u8_ptr = std.pointers.element_pointer(reach, v)
+							not_r_v : std.numbers.u8 = std.pointers.load(vp)
+							not_r : std.u1 = std.integer.is_equal(not_r_v, z8)
+							add_v : std.u1 = std.logical_and(has_e, not_r)
+							set_v : block = {
+								_ : std.numbers.u8 = std.pointers.store(vp, one8)
+								_ : compiler.pointer_sized = std.pointers.store(chg_s, one)
+								_ : _ = std.block_result(std.nothing)
+							}
+							_ : void = std.if(add_v, set_v, noop_b)
+							nv : compiler.pointer_sized = std.integer.add(v, one)
+							_ : compiler.pointer_sized = std.pointers.store(v_s, nv)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.while(v_more, v_step)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(is_r, scan_v, noop_b)
+					nu : compiler.pointer_sized = std.integer.add(u, one)
+					_ : compiler.pointer_sized = std.pointers.store(u_s, nu)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(u_more, u_step)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more_iter, iter_b)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Computes exact dominator matrix `dom[b * b_cnt + d] = 1` iff `d` dominates `b` (for all reachable blocks).
+		compute_dom_matrix_t : type = (b_cnt: compiler.pointer_sized, adj: u8_ptr, reach: u8_ptr, dom: u8_ptr) -> void
+		_ : type = compiler.always_comptime(compute_dom_matrix_t)
+		_ : type = std.functions.never_inline(compute_dom_matrix_t)
+		compute_dom_matrix : compute_dom_matrix_t = {
+			z : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			z8 : std.numbers.u8 = 0
+			one8 : std.numbers.u8 = 1
+			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			empty : std.u1 = std.integer.is_equal(b_cnt, z)
+			ret_e : block = { _ : _ = std.return(std.nothing) ; }
+			_ : void = std.if(empty, ret_e, noop_b)
+
+			// Entry 0 is dominated only by 0; every other reachable block starts dominated by all blocks.
+			_ : std.numbers.u8 = std.pointers.store(dom, one8)
+			b_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(b_s, one)
+			init_more : block = {
+				b : compiler.pointer_sized = std.pointers.load(b_s)
+				ok : std.u1 = std.integer.is_less(b, b_cnt)
+				_ : _ = std.block_result(ok)
+			}
+			init_step : block = {
+				b : compiler.pointer_sized = std.pointers.load(b_s)
+				rp : u8_ptr = std.pointers.element_pointer(reach, b)
+				is_r_v : std.numbers.u8 = std.pointers.load(rp)
+				is_r : std.u1 = std.integer.is_not_equal(is_r_v, z8)
+				fill_r : block = {
+					row : compiler.pointer_sized = std.integer.multiply(b, b_cnt)
+					d_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+					_ : compiler.pointer_sized = std.pointers.store(d_s, z)
+					dm : block = {
+						d : compiler.pointer_sized = std.pointers.load(d_s)
+						ok : std.u1 = std.integer.is_less(d, b_cnt)
+						_ : _ = std.block_result(ok)
+					}
+					ds : block = {
+						d : compiler.pointer_sized = std.pointers.load(d_s)
+						ci : compiler.pointer_sized = std.integer.add(row, d)
+						dp : u8_ptr = std.pointers.element_pointer(dom, ci)
+						_ : std.numbers.u8 = std.pointers.store(dp, one8)
+						nd : compiler.pointer_sized = std.integer.add(d, one)
+						_ : compiler.pointer_sized = std.pointers.store(d_s, nd)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.while(dm, ds)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_r, fill_r, noop_b)
+				nb : compiler.pointer_sized = std.integer.add(b, one)
+				_ : compiler.pointer_sized = std.pointers.store(b_s, nb)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(init_more, init_step)
+
+			// Iterative dataflow: Dom(b) = {b} union (intersect_{p in reachable pred(b)} Dom(p)).
+			chg_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(chg_s, one)
+			iter_more : block = {
+				c : compiler.pointer_sized = std.pointers.load(chg_s)
+				ok : std.u1 = std.integer.is_not_equal(c, z)
+				_ : _ = std.block_result(ok)
+			}
+			iter_step : block = {
+				_ : compiler.pointer_sized = std.pointers.store(chg_s, z)
+				_ : compiler.pointer_sized = std.pointers.store(b_s, one)
+				bm : block = {
+					b : compiler.pointer_sized = std.pointers.load(b_s)
+					ok : std.u1 = std.integer.is_less(b, b_cnt)
+					_ : _ = std.block_result(ok)
+				}
+				bs : block = {
+					b : compiler.pointer_sized = std.pointers.load(b_s)
+					rp : u8_ptr = std.pointers.element_pointer(reach, b)
+					is_r_v : std.numbers.u8 = std.pointers.load(rp)
+					is_r : std.u1 = std.integer.is_not_equal(is_r_v, z8)
+					upd_b : block = {
+						row_b : compiler.pointer_sized = std.integer.multiply(b, b_cnt)
+						d_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+						_ : compiler.pointer_sized = std.pointers.store(d_s, z)
+						dm : block = {
+							d : compiler.pointer_sized = std.pointers.load(d_s)
+							ok : std.u1 = std.integer.is_less(d, b_cnt)
+							_ : _ = std.block_result(ok)
+						}
+						ds : block = {
+							d : compiler.pointer_sized = std.pointers.load(d_s)
+							is_self : std.u1 = std.integer.is_equal(d, b)
+							chk_other : block = {
+								ci_bd : compiler.pointer_sized = std.integer.add(row_b, d)
+								bd_p : u8_ptr = std.pointers.element_pointer(dom, ci_bd)
+								cur_v : std.numbers.u8 = std.pointers.load(bd_p)
+								cur_on : std.u1 = std.integer.is_not_equal(cur_v, z8)
+								chk_preds : block = {
+									p_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+									_ : compiler.pointer_sized = std.pointers.store(p_s, z)
+									pm : block = {
+										p : compiler.pointer_sized = std.pointers.load(p_s)
+										ok : std.u1 = std.integer.is_less(p, b_cnt)
+										_ : _ = std.block_result(ok)
+									}
+									ps : block = {
+										p : compiler.pointer_sized = std.pointers.load(p_s)
+										pr_p : u8_ptr = std.pointers.element_pointer(reach, p)
+										pr_on_v : std.numbers.u8 = std.pointers.load(pr_p)
+										pr_on : std.u1 = std.integer.is_not_equal(pr_on_v, z8)
+										row_p : compiler.pointer_sized = std.integer.multiply(p, b_cnt)
+										ei : compiler.pointer_sized = std.integer.add(row_p, b)
+										ep : u8_ptr = std.pointers.element_pointer(adj, ei)
+										ep_v : std.numbers.u8 = std.pointers.load(ep)
+										ep_on : std.u1 = std.integer.is_not_equal(ep_v, z8)
+										is_pred : std.u1 = std.logical_and(pr_on, ep_on)
+										chk_pd : block = {
+											pdi : compiler.pointer_sized = std.integer.add(row_p, d)
+											pd_p : u8_ptr = std.pointers.element_pointer(dom, pdi)
+											missing_v : std.numbers.u8 = std.pointers.load(pd_p)
+											missing : std.u1 = std.integer.is_equal(missing_v, z8)
+											clear_b : block = {
+												_ : std.numbers.u8 = std.pointers.store(bd_p, z8)
+												_ : compiler.pointer_sized = std.pointers.store(chg_s, one)
+												_ : _ = std.block_result(std.nothing)
+											}
+											_ : void = std.if(missing, clear_b, noop_b)
+											_ : _ = std.block_result(std.nothing)
+										}
+										_ : void = std.if(is_pred, chk_pd, noop_b)
+										np : compiler.pointer_sized = std.integer.add(p, one)
+										_ : compiler.pointer_sized = std.pointers.store(p_s, np)
+										_ : _ = std.block_result(std.nothing)
+									}
+									_ : void = std.while(pm, ps)
+									_ : _ = std.block_result(std.nothing)
+								}
+								_ : void = std.if(cur_on, chk_preds, noop_b)
+								_ : _ = std.block_result(std.nothing)
+							}
+							_ : void = std.if(is_self, noop_b, chk_other)
+							nd : compiler.pointer_sized = std.integer.add(d, one)
+							_ : compiler.pointer_sized = std.pointers.store(d_s, nd)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.while(dm, ds)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(is_r, upd_b, noop_b)
+					nb : compiler.pointer_sized = std.integer.add(b, one)
+					_ : compiler.pointer_sized = std.pointers.store(b_s, nb)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(bm, bs)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(iter_more, iter_step)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Returns the statement index of entity `val` inside `blk`, or `invalid_block` if not defined in `blk`.
+		find_stmt_index_t : type = (blk: compiler.entity, n: compiler.pointer_sized, val: compiler.entity) -> compiler.pointer_sized
+		_ : type = compiler.always_comptime(find_stmt_index_t)
+		_ : type = std.functions.never_inline(find_stmt_index_t)
+		find_stmt_index : find_stmt_index_t = {
+			z : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			i_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(i_s, z)
+			more : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				ok : std.u1 = std.integer.is_less(i, n)
+				_ : _ = std.block_result(ok)
+			}
+			step : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				s : compiler.entity = compiler.builder.statement_at(blk, i)
+				hit : std.u1 = compiler.handle_equal(s, val)
+				ret_b : block = { _ : _ = std.return(i) ; }
+				noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+				_ : void = std.if(hit, ret_b, noop_b)
+				ni : compiler.pointer_sized = std.integer.add(i, one)
+				_ : compiler.pointer_sized = std.pointers.store(i_s, ni)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			_ : _ = std.return(analysis.invalid_block)
+		}
+
+		// Computes backward liveness matrices `live_in[b * n + v]` and `live_out[b * n + v]` over statements of `blk`.
+		compute_liveness_t : type = (blk: compiler.entity, n: compiler.pointer_sized, b_cnt: compiler.pointer_sized, bb_start: ps_ptr, bb_end: ps_ptr, adj: u8_ptr, live_in: u8_ptr, live_out: u8_ptr) -> void
+		_ : type = compiler.always_comptime(compute_liveness_t)
+		_ : type = std.functions.never_inline(compute_liveness_t)
+		compute_liveness : compute_liveness_t = {
+			z : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			z8 : std.numbers.u8 = 0
+			one8 : std.numbers.u8 = 1
+			noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+			bn : compiler.pointer_sized = std.integer.multiply(b_cnt, n)
+			use_set : u8_ptr = alloc_bytes(bn)
+			def_set : u8_ptr = alloc_bytes(bn)
+
+			// Seed per-block `use` (read before def in block) and `def` sets.
+			b_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(b_s, z)
+			bm : block = {
+				b : compiler.pointer_sized = std.pointers.load(b_s)
+				ok : std.u1 = std.integer.is_less(b, b_cnt)
+				_ : _ = std.block_result(ok)
+			}
+			bs : block = {
+				b : compiler.pointer_sized = std.pointers.load(b_s)
+				sp : ps_ptr = std.pointers.element_pointer(bb_start, b)
+				ep : ps_ptr = std.pointers.element_pointer(bb_end, b)
+				st_i : compiler.pointer_sized = std.pointers.load(sp)
+				en_i : compiler.pointer_sized = std.pointers.load(ep)
+				row : compiler.pointer_sized = std.integer.multiply(b, n)
+
+				i_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(i_s, st_i)
+				im : block = {
+					i : compiler.pointer_sized = std.pointers.load(i_s)
+					ok : std.u1 = std.integer.is_less(i, en_i)
+					_ : _ = std.block_result(ok)
+				}
+				istep : block = {
+					i : compiler.pointer_sized = std.pointers.load(i_s)
+					stmt : compiler.entity = compiler.builder.statement_at(blk, i)
+					has_c : std.u1 = compiler.attributes.has(stmt, compiler.attributes.core.id_call_information)
+					scan_args : block = {
+						// Record callee if it is a local SSA value.
+						cal : compiler.entity = callee_of(stmt)
+						ci_v : compiler.pointer_sized = find_stmt_index(blk, n, cal)
+						cal_local : std.u1 = std.integer.is_less(ci_v, n)
+						rec_cal : block = {
+							off : compiler.pointer_sized = std.integer.add(row, ci_v)
+							dp : u8_ptr = std.pointers.element_pointer(def_set, off)
+							not_def_v : std.numbers.u8 = std.pointers.load(dp)
+							not_def : std.u1 = std.integer.is_equal(not_def_v, z8)
+							mark_u : block = {
+								up : u8_ptr = std.pointers.element_pointer(use_set, off)
+								_ : std.numbers.u8 = std.pointers.store(up, one8)
+								_ : _ = std.block_result(std.nothing)
+							}
+							_ : void = std.if(not_def, mark_u, noop_b)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(cal_local, rec_cal, noop_b)
+
+						// Record each call argument defined inside `blk` (excluding jump target labels).
+						ac : compiler.pointer_sized = arg_count_of(stmt)
+						k_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+						_ : compiler.pointer_sized = std.pointers.store(k_s, z)
+						km : block = {
+							k : compiler.pointer_sized = std.pointers.load(k_s)
+							ok : std.u1 = std.integer.is_less(k, ac)
+							_ : _ = std.block_result(ok)
+						}
+						ks : block = {
+							k : compiler.pointer_sized = std.pointers.load(k_s)
+							arg : compiler.entity = compiler.builder.argument_at(stmt, k)
+							is_lbl_arg : std.u1 = is_place_label(arg)
+							not_lbl_arg : std.u1 = std.logical_not(is_lbl_arg)
+							chk_arg : block = {
+								ai_v : compiler.pointer_sized = find_stmt_index(blk, n, arg)
+								arg_local : std.u1 = std.integer.is_less(ai_v, n)
+								rec_arg : block = {
+									off : compiler.pointer_sized = std.integer.add(row, ai_v)
+									dp : u8_ptr = std.pointers.element_pointer(def_set, off)
+									not_def_v : std.numbers.u8 = std.pointers.load(dp)
+									not_def : std.u1 = std.integer.is_equal(not_def_v, z8)
+									mark_u : block = {
+										up : u8_ptr = std.pointers.element_pointer(use_set, off)
+										_ : std.numbers.u8 = std.pointers.store(up, one8)
+										_ : _ = std.block_result(std.nothing)
+									}
+									_ : void = std.if(not_def, mark_u, noop_b)
+									_ : _ = std.block_result(std.nothing)
+								}
+								_ : void = std.if(arg_local, rec_arg, noop_b)
+								_ : _ = std.block_result(std.nothing)
+							}
+							_ : void = std.if(not_lbl_arg, chk_arg, noop_b)
+							nk : compiler.pointer_sized = std.integer.add(k, one)
+							_ : compiler.pointer_sized = std.pointers.store(k_s, nk)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.while(km, ks)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(has_c, scan_args, noop_b)
+
+					// Record def of statement `i` after processing its operand uses.
+					def_off : compiler.pointer_sized = std.integer.add(row, i)
+					def_p : u8_ptr = std.pointers.element_pointer(def_set, def_off)
+					_ : std.numbers.u8 = std.pointers.store(def_p, one8)
+					ni : compiler.pointer_sized = std.integer.add(i, one)
+					_ : compiler.pointer_sized = std.pointers.store(i_s, ni)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(im, istep)
+				nb : compiler.pointer_sized = std.integer.add(b, one)
+				_ : compiler.pointer_sized = std.pointers.store(b_s, nb)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(bm, bs)
+
+			// Seed `live_in = use_set`.
+			idx_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(idx_s, z)
+			cp_m : block = {
+				idx : compiler.pointer_sized = std.pointers.load(idx_s)
+				ok : std.u1 = std.integer.is_less(idx, bn)
+				_ : _ = std.block_result(ok)
+			}
+			cp_s : block = {
+				idx : compiler.pointer_sized = std.pointers.load(idx_s)
+				up : u8_ptr = std.pointers.element_pointer(use_set, idx)
+				lip : u8_ptr = std.pointers.element_pointer(live_in, idx)
+				uv : std.numbers.u8 = std.pointers.load(up)
+				_ : std.numbers.u8 = std.pointers.store(lip, uv)
+				ni : compiler.pointer_sized = std.integer.add(idx, one)
+				_ : compiler.pointer_sized = std.pointers.store(idx_s, ni)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cp_m, cp_s)
+
+			// Backward fixed-point iteration.
+			chg_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(chg_s, one)
+			iter_m : block = {
+				c : compiler.pointer_sized = std.pointers.load(chg_s)
+				ok : std.u1 = std.integer.is_not_equal(c, z)
+				_ : _ = std.block_result(ok)
+			}
+			iter_s : block = {
+				_ : compiler.pointer_sized = std.pointers.store(chg_s, z)
+				_ : compiler.pointer_sized = std.pointers.store(b_s, z)
+				ubm : block = {
+					b : compiler.pointer_sized = std.pointers.load(b_s)
+					ok : std.u1 = std.integer.is_less(b, b_cnt)
+					_ : _ = std.block_result(ok)
+				}
+				ubs : block = {
+					b : compiler.pointer_sized = std.pointers.load(b_s)
+					row_adj : compiler.pointer_sized = std.integer.multiply(b, b_cnt)
+					row_b : compiler.pointer_sized = std.integer.multiply(b, n)
+					s_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+					_ : compiler.pointer_sized = std.pointers.store(s_s, z)
+					sm : block = {
+						s : compiler.pointer_sized = std.pointers.load(s_s)
+						ok : std.u1 = std.integer.is_less(s, b_cnt)
+						_ : _ = std.block_result(ok)
+					}
+					ss : block = {
+						s : compiler.pointer_sized = std.pointers.load(s_s)
+						ei : compiler.pointer_sized = std.integer.add(row_adj, s)
+						ep : u8_ptr = std.pointers.element_pointer(adj, ei)
+						has_e_v : std.numbers.u8 = std.pointers.load(ep)
+						has_e : std.u1 = std.integer.is_not_equal(has_e_v, z8)
+						prop_s : block = {
+							row_s : compiler.pointer_sized = std.integer.multiply(s, n)
+							v_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+							_ : compiler.pointer_sized = std.pointers.store(v_s, z)
+							vm : block = {
+								v : compiler.pointer_sized = std.pointers.load(v_s)
+								ok : std.u1 = std.integer.is_less(v, n)
+								_ : _ = std.block_result(ok)
+							}
+							vs : block = {
+								v : compiler.pointer_sized = std.pointers.load(v_s)
+								si : compiler.pointer_sized = std.integer.add(row_s, v)
+								slp : u8_ptr = std.pointers.element_pointer(live_in, si)
+								s_on_v : std.numbers.u8 = std.pointers.load(slp)
+								s_on : std.u1 = std.integer.is_not_equal(s_on_v, z8)
+								set_out : block = {
+									bi : compiler.pointer_sized = std.integer.add(row_b, v)
+									lop : u8_ptr = std.pointers.element_pointer(live_out, bi)
+									was_off_v : std.numbers.u8 = std.pointers.load(lop)
+									was_off : std.u1 = std.integer.is_equal(was_off_v, z8)
+									upd_lo : block = {
+										_ : std.numbers.u8 = std.pointers.store(lop, one8)
+										_ : compiler.pointer_sized = std.pointers.store(chg_s, one)
+										_ : _ = std.block_result(std.nothing)
+									}
+									_ : void = std.if(was_off, upd_lo, noop_b)
+
+									dp : u8_ptr = std.pointers.element_pointer(def_set, bi)
+									not_def_v : std.numbers.u8 = std.pointers.load(dp)
+									not_def : std.u1 = std.integer.is_equal(not_def_v, z8)
+									lip : u8_ptr = std.pointers.element_pointer(live_in, bi)
+									li_off_v : std.numbers.u8 = std.pointers.load(lip)
+									li_off : std.u1 = std.integer.is_equal(li_off_v, z8)
+									add_li : std.u1 = std.logical_and(not_def, li_off)
+									upd_li : block = {
+										_ : std.numbers.u8 = std.pointers.store(lip, one8)
+										_ : compiler.pointer_sized = std.pointers.store(chg_s, one)
+										_ : _ = std.block_result(std.nothing)
+									}
+									_ : void = std.if(add_li, upd_li, noop_b)
+									_ : _ = std.block_result(std.nothing)
+								}
+								_ : void = std.if(s_on, set_out, noop_b)
+								nv : compiler.pointer_sized = std.integer.add(v, one)
+								_ : compiler.pointer_sized = std.pointers.store(v_s, nv)
+								_ : _ = std.block_result(std.nothing)
+							}
+							_ : void = std.while(vm, vs)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(has_e, prop_s, noop_b)
+						ns : compiler.pointer_sized = std.integer.add(s, one)
+						_ : compiler.pointer_sized = std.pointers.store(s_s, ns)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.while(sm, ss)
+					nb : compiler.pointer_sized = std.integer.add(b, one)
+					_ : compiler.pointer_sized = std.pointers.store(b_s, nb)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(ubm, ubs)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(iter_m, iter_s)
+
+			_ : void = free_bytes(use_set)
+			_ : void = free_bytes(def_set)
+			_ : _ = std.return(std.nothing)
+		}
+
+		// Peels trivial `std.copy` chains to find the canonical underlying entity.
+		peel_copy_t : type = (ent: compiler.entity) -> compiler.entity
+		_ : type = compiler.always_comptime(peel_copy_t)
+		_ : type = std.functions.never_inline(peel_copy_t)
+		peel_copy : peel_copy_t = {
+			z : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			lim : compiler.pointer_sized = 16
+			cp_fn : compiler.entity = compiler.entity_of(std.copy)
+			cur_s : ent_ptr = std.stack.allocate(compiler.entity)
+			step_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.entity = std.pointers.store(cur_s, ent)
+			_ : compiler.pointer_sized = std.pointers.store(step_s, z)
+			more : block = {
+				st : compiler.pointer_sized = std.pointers.load(step_s)
+				ok : std.u1 = std.integer.is_less(st, lim)
+				_ : _ = std.block_result(ok)
+			}
+			body : block = {
+				cur : compiler.entity = std.pointers.load(cur_s)
+				cal : compiler.entity = callee_of(cur)
+				is_cp : std.u1 = compiler.handle_equal(cal, cp_fn)
+				ac : compiler.pointer_sized = arg_count_of(cur)
+				has_a : std.u1 = std.integer.is_equal(ac, one)
+				ok : std.u1 = std.logical_and(is_cp, has_a)
+				peel_b : block = {
+					src : compiler.entity = compiler.builder.argument_at(cur, z)
+					_ : compiler.entity = std.pointers.store(cur_s, src)
+					st : compiler.pointer_sized = std.pointers.load(step_s)
+					nst : compiler.pointer_sized = std.integer.add(st, one)
+					_ : compiler.pointer_sized = std.pointers.store(step_s, nst)
+					_ : _ = std.block_result(std.nothing)
+				}
+				stop_b : block = {
+					_ : compiler.pointer_sized = std.pointers.store(step_s, lim)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(ok, peel_b, stop_b)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, body)
+			res : compiler.entity = std.pointers.load(cur_s)
+			_ : _ = std.return(res)
+		}
+
+		// Returns the underlying `PointerProvenance` origin if present, or `ent` itself.
+		provenance_origin_of_t : type = (ent: compiler.entity) -> compiler.entity
+		_ : type = compiler.always_comptime(provenance_origin_of_t)
+		_ : type = std.functions.never_inline(provenance_origin_of_t)
+		provenance_origin_of : provenance_origin_of_t = {
+			has_p : std.u1 = compiler.attributes.has(ent, compiler.attributes.core.id_pointer_provenance)
+			yes_b : block = {
+				pp : compiler.attributes.core.pointer_provenance = compiler.attributes.get(ent, compiler.attributes.core.id_pointer_provenance)
+				ofld : compiler.entity = compiler.entity_of(compiler.attributes.core.pointer_provenance.origin)
+				orig : compiler.entity = compiler.field_of(pp, ofld)
+				is_inv : std.u1 = compiler.handle_equal(orig, compiler.invalid_entity)
+				use_e : block = { _ : _ = std.block_result(ent) ; }
+				use_o : block = { _ : _ = std.block_result(orig) ; }
+				ans : compiler.entity = std.if(is_inv, use_e, use_o)
+				_ : _ = std.block_result(ans)
+			}
+			no_b : block = { _ : _ = std.block_result(ent) ; }
+			out : compiler.entity = std.if(has_p, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Checks whether `a` carries a `NoAlias` (ID 30) attribute proving it does not alias `b`.
+		noalias_proves_disjoint_t : type = (a: compiler.entity, b: compiler.entity) -> std.u1
+		_ : type = compiler.always_comptime(noalias_proves_disjoint_t)
+		_ : type = std.functions.never_inline(noalias_proves_disjoint_t)
+		noalias_proves_disjoint : noalias_proves_disjoint_t = {
+			has_na : std.u1 = compiler.attributes.has(a, compiler.attributes.core.id_noalias)
+			yes_b : block = {
+				na : compiler.attributes.core.noalias = compiler.attributes.get(a, compiler.attributes.core.id_noalias)
+				sfld : compiler.entity = compiler.entity_of(compiler.attributes.core.noalias.scope_entity)
+				sc : compiler.entity = compiler.field_of(na, sfld)
+				is_any : std.u1 = compiler.handle_equal(sc, compiler.invalid_entity)
+				eq_b : std.u1 = compiler.handle_equal(sc, b)
+				match0 : std.u1 = std.logical_or(is_any, eq_b)
+				hit_b : block = { _ : _ = std.block_result(std.true) ; }
+				chk_scope : block = {
+					has_bs : std.u1 = compiler.attributes.has(b, compiler.attributes.core.id_alias_scope)
+					do_bs : block = {
+						as_b : compiler.attributes.core.alias_scope = compiler.attributes.get(b, compiler.attributes.core.id_alias_scope)
+						dfld : compiler.entity = compiler.entity_of(compiler.attributes.core.alias_scope.domain)
+						dom_b : compiler.entity = compiler.field_of(as_b, dfld)
+						eq_dom : std.u1 = compiler.handle_equal(sc, dom_b)
+						_ : _ = std.block_result(eq_dom)
+					}
+					no_bs : block = { _ : _ = std.block_result(std.false) ; }
+					ans : std.u1 = std.if(has_bs, do_bs, no_bs)
+					_ : _ = std.block_result(ans)
+				}
+				out_y : std.u1 = std.if(match0, hit_b, chk_scope)
+				_ : _ = std.block_result(out_y)
+			}
+			no_b : block = { _ : _ = std.block_result(std.false) ; }
+			out : std.u1 = std.if(has_na, yes_b, no_b)
+			_ : _ = std.return(out)
+		}
+
+		// Resolves the TBAA hierarchy entity for `ent` (directly on `ent`, or on its type).
+		tbaa_entity_of_t : type = (ent: compiler.entity) -> compiler.entity
+		_ : type = compiler.always_comptime(tbaa_entity_of_t)
+		_ : type = std.functions.never_inline(tbaa_entity_of_t)
+		tbaa_entity_of : tbaa_entity_of_t = {
+			has_direct : std.u1 = compiler.attributes.has(ent, compiler.attributes.core.id_tbaa_type)
+			ret_d : block = { _ : _ = std.block_result(ent) ; }
+			chk_ty : block = {
+				has_t : std.u1 = compiler.attributes.has(ent, compiler.attributes.core.id_type_of)
+				do_t : block = {
+					ti : compiler.attributes.core.type_of = compiler.attributes.get(ent, compiler.attributes.core.id_type_of)
+					tf : compiler.entity = compiler.entity_of(compiler.attributes.core.type_of.type_entity)
+					ty : compiler.entity = compiler.field_of(ti, tf)
+					has_tt : std.u1 = compiler.attributes.has(ty, compiler.attributes.core.id_tbaa_type)
+					ret_ty : block = { _ : _ = std.block_result(ty) ; }
+					ret_no : block = { _ : _ = std.block_result(compiler.invalid_entity) ; }
+					ans : compiler.entity = std.if(has_tt, ret_ty, ret_no)
+					_ : _ = std.block_result(ans)
+				}
+				no_t : block = { _ : _ = std.block_result(compiler.invalid_entity) ; }
+				res : compiler.entity = std.if(has_t, do_t, no_t)
+				_ : _ = std.block_result(res)
+			}
+			out : compiler.entity = std.if(has_direct, ret_d, chk_ty)
+			_ : _ = std.return(out)
+		}
+
+		// Returns `true` when TBAA entity `anc` is equal to or a `parent_type` ancestor of `desc`.
+		tbaa_is_ancestor_t : type = (anc: compiler.entity, desc: compiler.entity) -> std.u1
+		_ : type = compiler.always_comptime(tbaa_is_ancestor_t)
+		_ : type = std.functions.never_inline(tbaa_is_ancestor_t)
+		tbaa_is_ancestor : tbaa_is_ancestor_t = {
+			z : compiler.pointer_sized = 0
+			one : compiler.pointer_sized = 1
+			lim : compiler.pointer_sized = 32
+			cur_s : ent_ptr = std.stack.allocate(compiler.entity)
+			i_s : ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.entity = std.pointers.store(cur_s, desc)
+			_ : compiler.pointer_sized = std.pointers.store(i_s, z)
+			more : block = {
+				i : compiler.pointer_sized = std.pointers.load(i_s)
+				ok : std.u1 = std.integer.is_less(i, lim)
+				_ : _ = std.block_result(ok)
+			}
+			step : block = {
+				cur : compiler.entity = std.pointers.load(cur_s)
+				eq : std.u1 = compiler.handle_equal(cur, anc)
+				ret_t : block = { _ : _ = std.return(std.true) ; }
+				noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+				_ : void = std.if(eq, ret_t, noop_b)
+
+				has_tb : std.u1 = compiler.attributes.has(cur, compiler.attributes.core.id_tbaa_type)
+				go_up : block = {
+					tb : compiler.attributes.core.tbaa_type = compiler.attributes.get(cur, compiler.attributes.core.id_tbaa_type)
+					pf : compiler.entity = compiler.entity_of(compiler.attributes.core.tbaa_type.parent_type)
+					par : compiler.entity = compiler.field_of(tb, pf)
+					is_inv : std.u1 = compiler.handle_equal(par, compiler.invalid_entity)
+					done_b : block = {
+						_ : compiler.pointer_sized = std.pointers.store(i_s, lim)
+						_ : _ = std.block_result(std.nothing)
+					}
+					next_b : block = {
+						_ : compiler.entity = std.pointers.store(cur_s, par)
+						i : compiler.pointer_sized = std.pointers.load(i_s)
+						ni : compiler.pointer_sized = std.integer.add(i, one)
+						_ : compiler.pointer_sized = std.pointers.store(i_s, ni)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(is_inv, done_b, next_b)
+					_ : _ = std.block_result(std.nothing)
+				}
+				stop_b : block = {
+					_ : compiler.pointer_sized = std.pointers.store(i_s, lim)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(has_tb, go_up, stop_b)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(more, step)
+			_ : _ = std.return(std.false)
+		}
+	}
+
+	// Returns the number of basic blocks in lowered block `blk` (`Q-Library`).
+	cfg_block_count_t : type = (blk: compiler.entity) -> compiler.pointer_sized
+	_ : type = compiler.always_comptime(cfg_block_count_t)
+	_ : type = std.functions.never_inline(cfg_block_count_t)
+	export cfg_block_count : cfg_block_count_t = {
+		n : compiler.pointer_sized = detail.block_count(blk)
+		bb_start : detail.ps_ptr = detail.alloc_words(n)
+		bb_end : detail.ps_ptr = detail.alloc_words(n)
+		stmt_bb : detail.ps_ptr = detail.alloc_words(n)
+		b_cnt : compiler.pointer_sized = detail.partition_blocks(blk, n, bb_start, bb_end, stmt_bb)
+		_ : void = detail.free_words(bb_start)
+		_ : void = detail.free_words(bb_end)
+		_ : void = detail.free_words(stmt_bb)
+		_ : _ = std.return(b_cnt)
+	}
+	_ : cfg_block_count_t = compiler.levels.bind_query(cfg_block_count, query_names.cfg_block_count)
+
+	// Returns the inclusive first statement index of basic block `bb` in `blk`, or `invalid_block` (`Q-Library`).
+	cfg_bb_word_t : type = (blk: compiler.entity, bb: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.always_comptime(cfg_bb_word_t)
+	_ : type = std.functions.never_inline(cfg_bb_word_t)
+	export cfg_block_start : cfg_bb_word_t = {
+		n : compiler.pointer_sized = detail.block_count(blk)
+		bb_start : detail.ps_ptr = detail.alloc_words(n)
+		bb_end : detail.ps_ptr = detail.alloc_words(n)
+		stmt_bb : detail.ps_ptr = detail.alloc_words(n)
+		b_cnt : compiler.pointer_sized = detail.partition_blocks(blk, n, bb_start, bb_end, stmt_bb)
+		ok : std.u1 = std.integer.is_less(bb, b_cnt)
+		yes_b : block = {
+			p : detail.ps_ptr = std.pointers.element_pointer(bb_start, bb)
+			v : compiler.pointer_sized = std.pointers.load(p)
+			_ : _ = std.block_result(v)
+		}
+		no_b : block = { _ : _ = std.block_result(invalid_block) ; }
+		ans : compiler.pointer_sized = std.if(ok, yes_b, no_b)
+		_ : void = detail.free_words(bb_start)
+		_ : void = detail.free_words(bb_end)
+		_ : void = detail.free_words(stmt_bb)
+		_ : _ = std.return(ans)
+	}
+	_ : cfg_bb_word_t = compiler.levels.bind_query(cfg_block_start, query_names.cfg_block_start)
+
+	// Returns the exclusive end statement index of basic block `bb` in `blk`, or `invalid_block` (`Q-Library`).
+	export cfg_block_end : cfg_bb_word_t = {
+		n : compiler.pointer_sized = detail.block_count(blk)
+		bb_start : detail.ps_ptr = detail.alloc_words(n)
+		bb_end : detail.ps_ptr = detail.alloc_words(n)
+		stmt_bb : detail.ps_ptr = detail.alloc_words(n)
+		b_cnt : compiler.pointer_sized = detail.partition_blocks(blk, n, bb_start, bb_end, stmt_bb)
+		ok : std.u1 = std.integer.is_less(bb, b_cnt)
+		yes_b : block = {
+			p : detail.ps_ptr = std.pointers.element_pointer(bb_end, bb)
+			v : compiler.pointer_sized = std.pointers.load(p)
+			_ : _ = std.block_result(v)
+		}
+		no_b : block = { _ : _ = std.block_result(invalid_block) ; }
+		ans : compiler.pointer_sized = std.if(ok, yes_b, no_b)
+		_ : void = detail.free_words(bb_start)
+		_ : void = detail.free_words(bb_end)
+		_ : void = detail.free_words(stmt_bb)
+		_ : _ = std.return(ans)
+	}
+	_ : cfg_bb_word_t = compiler.levels.bind_query(cfg_block_end, query_names.cfg_block_end)
+
+	// Returns the basic block index containing statement `stmt_idx` in `blk`, or `invalid_block` (`Q-Library`).
+	export cfg_block_of_statement : cfg_bb_word_t = {
+		n : compiler.pointer_sized = detail.block_count(blk)
+		bb_start : detail.ps_ptr = detail.alloc_words(n)
+		bb_end : detail.ps_ptr = detail.alloc_words(n)
+		stmt_bb : detail.ps_ptr = detail.alloc_words(n)
+		_ : compiler.pointer_sized = detail.partition_blocks(blk, n, bb_start, bb_end, stmt_bb)
+		ok : std.u1 = std.integer.is_less(bb, n)
+		yes_b : block = {
+			p : detail.ps_ptr = std.pointers.element_pointer(stmt_bb, bb)
+			v : compiler.pointer_sized = std.pointers.load(p)
+			_ : _ = std.block_result(v)
+		}
+		no_b : block = { _ : _ = std.block_result(invalid_block) ; }
+		ans : compiler.pointer_sized = std.if(ok, yes_b, no_b)
+		_ : void = detail.free_words(bb_start)
+		_ : void = detail.free_words(bb_end)
+		_ : void = detail.free_words(stmt_bb)
+		_ : _ = std.return(ans)
+	}
+	_ : cfg_bb_word_t = compiler.levels.bind_query(cfg_block_of_statement, query_names.cfg_block_of_statement)
+
+	// Returns the outgoing CFG successor count of basic block `bb` in `blk` (`Q-Library`, `CFG-Edge`).
+	export cfg_succ_count : cfg_bb_word_t = {
+		z : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		z8 : std.numbers.u8 = 0
+		n : compiler.pointer_sized = detail.block_count(blk)
+		bb_start : detail.ps_ptr = detail.alloc_words(n)
+		bb_end : detail.ps_ptr = detail.alloc_words(n)
+		stmt_bb : detail.ps_ptr = detail.alloc_words(n)
+		b_cnt : compiler.pointer_sized = detail.partition_blocks(blk, n, bb_start, bb_end, stmt_bb)
+		bb2 : compiler.pointer_sized = std.integer.multiply(b_cnt, b_cnt)
+		adj : detail.u8_ptr = detail.alloc_bytes(bb2)
+		_ : void = detail.build_cfg_matrix(blk, n, b_cnt, bb_end, stmt_bb, adj)
+		cnt_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(cnt_s, z)
+		valid : std.u1 = std.integer.is_less(bb, b_cnt)
+		scan_b : block = {
+			row : compiler.pointer_sized = std.integer.multiply(bb, b_cnt)
+			v_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(v_s, z)
+			vm : block = {
+				v : compiler.pointer_sized = std.pointers.load(v_s)
+				ok : std.u1 = std.integer.is_less(v, b_cnt)
+				_ : _ = std.block_result(ok)
+			}
+			vs : block = {
+				v : compiler.pointer_sized = std.pointers.load(v_s)
+				ci : compiler.pointer_sized = std.integer.add(row, v)
+				ep : detail.u8_ptr = std.pointers.element_pointer(adj, ci)
+				has_e_v : std.numbers.u8 = std.pointers.load(ep)
+				has_e : std.u1 = std.integer.is_not_equal(has_e_v, z8)
+				inc_b : block = {
+					c : compiler.pointer_sized = std.pointers.load(cnt_s)
+					nc : compiler.pointer_sized = std.integer.add(c, one)
+					_ : compiler.pointer_sized = std.pointers.store(cnt_s, nc)
+					_ : _ = std.block_result(std.nothing)
+				}
+				noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+				_ : void = std.if(has_e, inc_b, noop_b)
+				nv : compiler.pointer_sized = std.integer.add(v, one)
+				_ : compiler.pointer_sized = std.pointers.store(v_s, nv)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(vm, vs)
+			_ : _ = std.block_result(std.nothing)
+		}
+		noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+		_ : void = std.if(valid, scan_b, noop_b)
+		ans : compiler.pointer_sized = std.pointers.load(cnt_s)
+		_ : void = detail.free_bytes(adj)
+		_ : void = detail.free_words(bb_start)
+		_ : void = detail.free_words(bb_end)
+		_ : void = detail.free_words(stmt_bb)
+		_ : _ = std.return(ans)
+	}
+	_ : cfg_bb_word_t = compiler.levels.bind_query(cfg_succ_count, query_names.cfg_succ_count)
+
+	// Returns the `k`-th outgoing CFG successor of basic block `bb`, or `invalid_block` (`Q-Library`, `CFG-Edge`).
+	cfg_bb_idx_t : type = (blk: compiler.entity, bb: compiler.pointer_sized, k: compiler.pointer_sized) -> compiler.pointer_sized
+	_ : type = compiler.always_comptime(cfg_bb_idx_t)
+	_ : type = std.functions.never_inline(cfg_bb_idx_t)
+	export cfg_succ_at : cfg_bb_idx_t = {
+		z : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		z8 : std.numbers.u8 = 0
+		n : compiler.pointer_sized = detail.block_count(blk)
+		bb_start : detail.ps_ptr = detail.alloc_words(n)
+		bb_end : detail.ps_ptr = detail.alloc_words(n)
+		stmt_bb : detail.ps_ptr = detail.alloc_words(n)
+		b_cnt : compiler.pointer_sized = detail.partition_blocks(blk, n, bb_start, bb_end, stmt_bb)
+		bb2 : compiler.pointer_sized = std.integer.multiply(b_cnt, b_cnt)
+		adj : detail.u8_ptr = detail.alloc_bytes(bb2)
+		_ : void = detail.build_cfg_matrix(blk, n, b_cnt, bb_end, stmt_bb, adj)
+		ans_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(ans_s, invalid_block)
+		valid : std.u1 = std.integer.is_less(bb, b_cnt)
+		scan_b : block = {
+			row : compiler.pointer_sized = std.integer.multiply(bb, b_cnt)
+			seen_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			v_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(seen_s, z)
+			_ : compiler.pointer_sized = std.pointers.store(v_s, z)
+			vm : block = {
+				v : compiler.pointer_sized = std.pointers.load(v_s)
+				ok : std.u1 = std.integer.is_less(v, b_cnt)
+				_ : _ = std.block_result(ok)
+			}
+			vs : block = {
+				v : compiler.pointer_sized = std.pointers.load(v_s)
+				ci : compiler.pointer_sized = std.integer.add(row, v)
+				ep : detail.u8_ptr = std.pointers.element_pointer(adj, ci)
+				has_e_v : std.numbers.u8 = std.pointers.load(ep)
+				has_e : std.u1 = std.integer.is_not_equal(has_e_v, z8)
+				hit_b : block = {
+					seen : compiler.pointer_sized = std.pointers.load(seen_s)
+					eq_k : std.u1 = std.integer.is_equal(seen, k)
+					save_b : block = {
+						_ : compiler.pointer_sized = std.pointers.store(ans_s, v)
+						_ : _ = std.block_result(std.nothing)
+					}
+					noop_i : block = { _ : _ = std.block_result(std.nothing) ; }
+					_ : void = std.if(eq_k, save_b, noop_i)
+					nseen : compiler.pointer_sized = std.integer.add(seen, one)
+					_ : compiler.pointer_sized = std.pointers.store(seen_s, nseen)
+					_ : _ = std.block_result(std.nothing)
+				}
+				noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+				_ : void = std.if(has_e, hit_b, noop_b)
+				nv : compiler.pointer_sized = std.integer.add(v, one)
+				_ : compiler.pointer_sized = std.pointers.store(v_s, nv)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(vm, vs)
+			_ : _ = std.block_result(std.nothing)
+		}
+		noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+		_ : void = std.if(valid, scan_b, noop_b)
+		ans : compiler.pointer_sized = std.pointers.load(ans_s)
+		_ : void = detail.free_bytes(adj)
+		_ : void = detail.free_words(bb_start)
+		_ : void = detail.free_words(bb_end)
+		_ : void = detail.free_words(stmt_bb)
+		_ : _ = std.return(ans)
+	}
+	_ : cfg_bb_idx_t = compiler.levels.bind_query(cfg_succ_at, query_names.cfg_succ_at)
+
+	// Returns the incoming CFG predecessor count of basic block `bb` in `blk` (`Q-Library`, `CFG-Edge`).
+	export cfg_pred_count : cfg_bb_word_t = {
+		z : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		z8 : std.numbers.u8 = 0
+		n : compiler.pointer_sized = detail.block_count(blk)
+		bb_start : detail.ps_ptr = detail.alloc_words(n)
+		bb_end : detail.ps_ptr = detail.alloc_words(n)
+		stmt_bb : detail.ps_ptr = detail.alloc_words(n)
+		b_cnt : compiler.pointer_sized = detail.partition_blocks(blk, n, bb_start, bb_end, stmt_bb)
+		bb2 : compiler.pointer_sized = std.integer.multiply(b_cnt, b_cnt)
+		adj : detail.u8_ptr = detail.alloc_bytes(bb2)
+		_ : void = detail.build_cfg_matrix(blk, n, b_cnt, bb_end, stmt_bb, adj)
+		cnt_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(cnt_s, z)
+		valid : std.u1 = std.integer.is_less(bb, b_cnt)
+		scan_b : block = {
+			u_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(u_s, z)
+			um : block = {
+				u : compiler.pointer_sized = std.pointers.load(u_s)
+				ok : std.u1 = std.integer.is_less(u, b_cnt)
+				_ : _ = std.block_result(ok)
+			}
+			us : block = {
+				u : compiler.pointer_sized = std.pointers.load(u_s)
+				row : compiler.pointer_sized = std.integer.multiply(u, b_cnt)
+				ci : compiler.pointer_sized = std.integer.add(row, bb)
+				ep : detail.u8_ptr = std.pointers.element_pointer(adj, ci)
+				has_e_v : std.numbers.u8 = std.pointers.load(ep)
+				has_e : std.u1 = std.integer.is_not_equal(has_e_v, z8)
+				inc_b : block = {
+					c : compiler.pointer_sized = std.pointers.load(cnt_s)
+					nc : compiler.pointer_sized = std.integer.add(c, one)
+					_ : compiler.pointer_sized = std.pointers.store(cnt_s, nc)
+					_ : _ = std.block_result(std.nothing)
+				}
+				noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+				_ : void = std.if(has_e, inc_b, noop_b)
+				nu : compiler.pointer_sized = std.integer.add(u, one)
+				_ : compiler.pointer_sized = std.pointers.store(u_s, nu)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(um, us)
+			_ : _ = std.block_result(std.nothing)
+		}
+		noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+		_ : void = std.if(valid, scan_b, noop_b)
+		ans : compiler.pointer_sized = std.pointers.load(cnt_s)
+		_ : void = detail.free_bytes(adj)
+		_ : void = detail.free_words(bb_start)
+		_ : void = detail.free_words(bb_end)
+		_ : void = detail.free_words(stmt_bb)
+		_ : _ = std.return(ans)
+	}
+	_ : cfg_bb_word_t = compiler.levels.bind_query(cfg_pred_count, query_names.cfg_pred_count)
+
+	// Returns the `k`-th incoming CFG predecessor of basic block `bb`, or `invalid_block` (`Q-Library`, `CFG-Edge`).
+	export cfg_pred_at : cfg_bb_idx_t = {
+		z : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		z8 : std.numbers.u8 = 0
+		n : compiler.pointer_sized = detail.block_count(blk)
+		bb_start : detail.ps_ptr = detail.alloc_words(n)
+		bb_end : detail.ps_ptr = detail.alloc_words(n)
+		stmt_bb : detail.ps_ptr = detail.alloc_words(n)
+		b_cnt : compiler.pointer_sized = detail.partition_blocks(blk, n, bb_start, bb_end, stmt_bb)
+		bb2 : compiler.pointer_sized = std.integer.multiply(b_cnt, b_cnt)
+		adj : detail.u8_ptr = detail.alloc_bytes(bb2)
+		_ : void = detail.build_cfg_matrix(blk, n, b_cnt, bb_end, stmt_bb, adj)
+		ans_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(ans_s, invalid_block)
+		valid : std.u1 = std.integer.is_less(bb, b_cnt)
+		scan_b : block = {
+			seen_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			u_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(seen_s, z)
+			_ : compiler.pointer_sized = std.pointers.store(u_s, z)
+			um : block = {
+				u : compiler.pointer_sized = std.pointers.load(u_s)
+				ok : std.u1 = std.integer.is_less(u, b_cnt)
+				_ : _ = std.block_result(ok)
+			}
+			us : block = {
+				u : compiler.pointer_sized = std.pointers.load(u_s)
+				row : compiler.pointer_sized = std.integer.multiply(u, b_cnt)
+				ci : compiler.pointer_sized = std.integer.add(row, bb)
+				ep : detail.u8_ptr = std.pointers.element_pointer(adj, ci)
+				has_e_v : std.numbers.u8 = std.pointers.load(ep)
+				has_e : std.u1 = std.integer.is_not_equal(has_e_v, z8)
+				hit_b : block = {
+					seen : compiler.pointer_sized = std.pointers.load(seen_s)
+					eq_k : std.u1 = std.integer.is_equal(seen, k)
+					save_b : block = {
+						_ : compiler.pointer_sized = std.pointers.store(ans_s, u)
+						_ : _ = std.block_result(std.nothing)
+					}
+					noop_i : block = { _ : _ = std.block_result(std.nothing) ; }
+					_ : void = std.if(eq_k, save_b, noop_i)
+					nseen : compiler.pointer_sized = std.integer.add(seen, one)
+					_ : compiler.pointer_sized = std.pointers.store(seen_s, nseen)
+					_ : _ = std.block_result(std.nothing)
+				}
+				noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+				_ : void = std.if(has_e, hit_b, noop_b)
+				nu : compiler.pointer_sized = std.integer.add(u, one)
+				_ : compiler.pointer_sized = std.pointers.store(u_s, nu)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(um, us)
+			_ : _ = std.block_result(std.nothing)
+		}
+		noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+		_ : void = std.if(valid, scan_b, noop_b)
+		ans : compiler.pointer_sized = std.pointers.load(ans_s)
+		_ : void = detail.free_bytes(adj)
+		_ : void = detail.free_words(bb_start)
+		_ : void = detail.free_words(bb_end)
+		_ : void = detail.free_words(stmt_bb)
+		_ : _ = std.return(ans)
+	}
+	_ : cfg_bb_idx_t = compiler.levels.bind_query(cfg_pred_at, query_names.cfg_pred_at)
+
+	// Returns `true` when basic block `bb` is reachable from entry block 0 (`Q-Library`).
+	cfg_bb_bit_t : type = (blk: compiler.entity, bb: compiler.pointer_sized) -> std.u1
+	_ : type = compiler.always_comptime(cfg_bb_bit_t)
+	_ : type = std.functions.never_inline(cfg_bb_bit_t)
+	export cfg_is_reachable : cfg_bb_bit_t = {
+		z8 : std.numbers.u8 = 0
+		n : compiler.pointer_sized = detail.block_count(blk)
+		bb_start : detail.ps_ptr = detail.alloc_words(n)
+		bb_end : detail.ps_ptr = detail.alloc_words(n)
+		stmt_bb : detail.ps_ptr = detail.alloc_words(n)
+		b_cnt : compiler.pointer_sized = detail.partition_blocks(blk, n, bb_start, bb_end, stmt_bb)
+		bb2 : compiler.pointer_sized = std.integer.multiply(b_cnt, b_cnt)
+		adj : detail.u8_ptr = detail.alloc_bytes(bb2)
+		reach : detail.u8_ptr = detail.alloc_bytes(b_cnt)
+		_ : void = detail.build_cfg_matrix(blk, n, b_cnt, bb_end, stmt_bb, adj)
+		_ : void = detail.compute_reachable(b_cnt, adj, reach)
+		ok : std.u1 = std.integer.is_less(bb, b_cnt)
+		yes_b : block = {
+			rp : detail.u8_ptr = std.pointers.element_pointer(reach, bb)
+			v_v : std.numbers.u8 = std.pointers.load(rp)
+			v : std.u1 = std.integer.is_not_equal(v_v, z8)
+			_ : _ = std.block_result(v)
+		}
+		no_b : block = { _ : _ = std.block_result(std.false) ; }
+		ans : std.u1 = std.if(ok, yes_b, no_b)
+		_ : void = detail.free_bytes(reach)
+		_ : void = detail.free_bytes(adj)
+		_ : void = detail.free_words(bb_start)
+		_ : void = detail.free_words(bb_end)
+		_ : void = detail.free_words(stmt_bb)
+		_ : _ = std.return(ans)
+	}
+	_ : cfg_bb_bit_t = compiler.levels.bind_query(cfg_is_reachable, query_names.cfg_is_reachable)
+
+	// Returns the immediate dominator of basic block `bb` (0 for entry, `invalid_block` if unreachable) (`Q-Library`).
+	export dom_immediate : cfg_bb_word_t = {
+		z : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		z8 : std.numbers.u8 = 0
+		n : compiler.pointer_sized = detail.block_count(blk)
+		bb_start : detail.ps_ptr = detail.alloc_words(n)
+		bb_end : detail.ps_ptr = detail.alloc_words(n)
+		stmt_bb : detail.ps_ptr = detail.alloc_words(n)
+		b_cnt : compiler.pointer_sized = detail.partition_blocks(blk, n, bb_start, bb_end, stmt_bb)
+		bb2 : compiler.pointer_sized = std.integer.multiply(b_cnt, b_cnt)
+		adj : detail.u8_ptr = detail.alloc_bytes(bb2)
+		reach : detail.u8_ptr = detail.alloc_bytes(b_cnt)
+		dom : detail.u8_ptr = detail.alloc_bytes(bb2)
+		_ : void = detail.build_cfg_matrix(blk, n, b_cnt, bb_end, stmt_bb, adj)
+		_ : void = detail.compute_reachable(b_cnt, adj, reach)
+		_ : void = detail.compute_dom_matrix(b_cnt, adj, reach, dom)
+
+		ans_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(ans_s, invalid_block)
+		valid : std.u1 = std.integer.is_less(bb, b_cnt)
+		noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+		do_valid : block = {
+			rp : detail.u8_ptr = std.pointers.element_pointer(reach, bb)
+			is_r_v : std.numbers.u8 = std.pointers.load(rp)
+			is_r : std.u1 = std.integer.is_not_equal(is_r_v, z8)
+			is_entry : std.u1 = std.integer.is_equal(bb, z)
+			set_entry : block = {
+				_ : compiler.pointer_sized = std.pointers.store(ans_s, z)
+				_ : _ = std.block_result(std.nothing)
+			}
+			find_idom : block = {
+				// Count |Dom(bb)|; the unique strict dominator d with |Dom(d)| == |Dom(bb)| - 1 is idom(bb).
+				row_b : compiler.pointer_sized = std.integer.multiply(bb, b_cnt)
+				sz_b_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(sz_b_s, z)
+				k_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(k_s, z)
+				km : block = {
+					k : compiler.pointer_sized = std.pointers.load(k_s)
+					ok : std.u1 = std.integer.is_less(k, b_cnt)
+					_ : _ = std.block_result(ok)
+				}
+				ks : block = {
+					k : compiler.pointer_sized = std.pointers.load(k_s)
+					ci : compiler.pointer_sized = std.integer.add(row_b, k)
+					dp : detail.u8_ptr = std.pointers.element_pointer(dom, ci)
+					on_v : std.numbers.u8 = std.pointers.load(dp)
+					on : std.u1 = std.integer.is_not_equal(on_v, z8)
+					inc_b : block = {
+						c : compiler.pointer_sized = std.pointers.load(sz_b_s)
+						nc : compiler.pointer_sized = std.integer.add(c, one)
+						_ : compiler.pointer_sized = std.pointers.store(sz_b_s, nc)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(on, inc_b, noop_b)
+					nk : compiler.pointer_sized = std.integer.add(k, one)
+					_ : compiler.pointer_sized = std.pointers.store(k_s, nk)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(km, ks)
+				sz_b : compiler.pointer_sized = std.pointers.load(sz_b_s)
+				want_sz : compiler.pointer_sized = std.integer.subtract(sz_b, one)
+
+				d_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+				_ : compiler.pointer_sized = std.pointers.store(d_s, z)
+				dm : block = {
+					d : compiler.pointer_sized = std.pointers.load(d_s)
+					ok : std.u1 = std.integer.is_less(d, b_cnt)
+					_ : _ = std.block_result(ok)
+				}
+				ds : block = {
+					d : compiler.pointer_sized = std.pointers.load(d_s)
+					neq : std.u1 = std.integer.is_not_equal(d, bb)
+					ci_bd : compiler.pointer_sized = std.integer.add(row_b, d)
+					bd_p : detail.u8_ptr = std.pointers.element_pointer(dom, ci_bd)
+					bd_v : std.numbers.u8 = std.pointers.load(bd_p)
+					bd_on : std.u1 = std.integer.is_not_equal(bd_v, z8)
+					is_dom : std.u1 = std.logical_and(neq, bd_on)
+					chk_d : block = {
+						row_d : compiler.pointer_sized = std.integer.multiply(d, b_cnt)
+						sz_d_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+						_ : compiler.pointer_sized = std.pointers.store(sz_d_s, z)
+						j_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+						_ : compiler.pointer_sized = std.pointers.store(j_s, z)
+						jm : block = {
+							j : compiler.pointer_sized = std.pointers.load(j_s)
+							ok : std.u1 = std.integer.is_less(j, b_cnt)
+							_ : _ = std.block_result(ok)
+						}
+						js : block = {
+							j : compiler.pointer_sized = std.pointers.load(j_s)
+							ji : compiler.pointer_sized = std.integer.add(row_d, j)
+							jp : detail.u8_ptr = std.pointers.element_pointer(dom, ji)
+							jon_v : std.numbers.u8 = std.pointers.load(jp)
+							jon : std.u1 = std.integer.is_not_equal(jon_v, z8)
+							jinc : block = {
+								c : compiler.pointer_sized = std.pointers.load(sz_d_s)
+								nc : compiler.pointer_sized = std.integer.add(c, one)
+								_ : compiler.pointer_sized = std.pointers.store(sz_d_s, nc)
+								_ : _ = std.block_result(std.nothing)
+							}
+							_ : void = std.if(jon, jinc, noop_b)
+							nj : compiler.pointer_sized = std.integer.add(j, one)
+							_ : compiler.pointer_sized = std.pointers.store(j_s, nj)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.while(jm, js)
+						sz_d : compiler.pointer_sized = std.pointers.load(sz_d_s)
+						hit : std.u1 = std.integer.is_equal(sz_d, want_sz)
+						set_hit : block = {
+							_ : compiler.pointer_sized = std.pointers.store(ans_s, d)
+							_ : _ = std.block_result(std.nothing)
+						}
+						_ : void = std.if(hit, set_hit, noop_b)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(is_dom, chk_d, noop_b)
+					nd : compiler.pointer_sized = std.integer.add(d, one)
+					_ : compiler.pointer_sized = std.pointers.store(d_s, nd)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(dm, ds)
+				_ : _ = std.block_result(std.nothing)
+			}
+			run_r : block = {
+				_ : void = std.if(is_entry, set_entry, find_idom)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(is_r, run_r, noop_b)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(valid, do_valid, noop_b)
+		ans : compiler.pointer_sized = std.pointers.load(ans_s)
+		_ : void = detail.free_bytes(dom)
+		_ : void = detail.free_bytes(reach)
+		_ : void = detail.free_bytes(adj)
+		_ : void = detail.free_words(bb_start)
+		_ : void = detail.free_words(bb_end)
+		_ : void = detail.free_words(stmt_bb)
+		_ : _ = std.return(ans)
+	}
+	_ : cfg_bb_word_t = compiler.levels.bind_query(dom_immediate, query_names.dom_immediate)
+
+	// Returns `true` when basic block `dom_bb` dominates `target_bb` in `blk` (`Q-Library`).
+	dom_pair_t : type = (blk: compiler.entity, dom_bb: compiler.pointer_sized, target_bb: compiler.pointer_sized) -> std.u1
+	_ : type = compiler.always_comptime(dom_pair_t)
+	_ : type = std.functions.never_inline(dom_pair_t)
+	export dom_dominates : dom_pair_t = {
+		z8 : std.numbers.u8 = 0
+		n : compiler.pointer_sized = detail.block_count(blk)
+		bb_start : detail.ps_ptr = detail.alloc_words(n)
+		bb_end : detail.ps_ptr = detail.alloc_words(n)
+		stmt_bb : detail.ps_ptr = detail.alloc_words(n)
+		b_cnt : compiler.pointer_sized = detail.partition_blocks(blk, n, bb_start, bb_end, stmt_bb)
+		bb2 : compiler.pointer_sized = std.integer.multiply(b_cnt, b_cnt)
+		adj : detail.u8_ptr = detail.alloc_bytes(bb2)
+		reach : detail.u8_ptr = detail.alloc_bytes(b_cnt)
+		dom : detail.u8_ptr = detail.alloc_bytes(bb2)
+		_ : void = detail.build_cfg_matrix(blk, n, b_cnt, bb_end, stmt_bb, adj)
+		_ : void = detail.compute_reachable(b_cnt, adj, reach)
+		_ : void = detail.compute_dom_matrix(b_cnt, adj, reach, dom)
+		v0 : std.u1 = std.integer.is_less(dom_bb, b_cnt)
+		v1 : std.u1 = std.integer.is_less(target_bb, b_cnt)
+		ok : std.u1 = std.logical_and(v0, v1)
+		yes_b : block = {
+			row : compiler.pointer_sized = std.integer.multiply(target_bb, b_cnt)
+			ci : compiler.pointer_sized = std.integer.add(row, dom_bb)
+			dp : detail.u8_ptr = std.pointers.element_pointer(dom, ci)
+			ans_v_v : std.numbers.u8 = std.pointers.load(dp)
+			ans_v : std.u1 = std.integer.is_not_equal(ans_v_v, z8)
+			_ : _ = std.block_result(ans_v)
+		}
+		no_b : block = { _ : _ = std.block_result(std.false) ; }
+		ans : std.u1 = std.if(ok, yes_b, no_b)
+		_ : void = detail.free_bytes(dom)
+		_ : void = detail.free_bytes(reach)
+		_ : void = detail.free_bytes(adj)
+		_ : void = detail.free_words(bb_start)
+		_ : void = detail.free_words(bb_end)
+		_ : void = detail.free_words(stmt_bb)
+		_ : _ = std.return(ans)
+	}
+	_ : dom_pair_t = compiler.levels.bind_query(dom_dominates, query_names.dom_dominates)
+
+	// Returns `true` when statement index `def_idx` dominates statement index `use_idx` in `blk` (`Q-Library`).
+	export dom_statement_dominates : dom_pair_t = {
+		def_bb : compiler.pointer_sized = cfg_block_of_statement(blk, dom_bb)
+		use_bb : compiler.pointer_sized = cfg_block_of_statement(blk, target_bb)
+		same_bb : std.u1 = std.integer.is_equal(def_bb, use_bb)
+		same_b : block = {
+			ord : std.u1 = std.integer.is_less_equal(dom_bb, target_bb)
+			r : std.u1 = cfg_is_reachable(blk, def_bb)
+			ok : std.u1 = std.logical_and(ord, r)
+			_ : _ = std.block_result(ok)
+		}
+		diff_b : block = {
+			ok : std.u1 = dom_dominates(blk, def_bb, use_bb)
+			_ : _ = std.block_result(ok)
+		}
+		ans : std.u1 = std.if(same_bb, same_b, diff_b)
+		_ : _ = std.return(ans)
+	}
+	_ : dom_pair_t = compiler.levels.bind_query(dom_statement_dominates, query_names.dom_statement_dominates)
+
+	// Returns `true` when SSA value `val` is live at the entry of basic block `bb` in `blk` (`Q-Library`).
+	liveness_val_t : type = (blk: compiler.entity, bb: compiler.pointer_sized, val: compiler.entity) -> std.u1
+	_ : type = compiler.always_comptime(liveness_val_t)
+	_ : type = std.functions.never_inline(liveness_val_t)
+	export liveness_is_live_in : liveness_val_t = {
+		z8 : std.numbers.u8 = 0
+		n : compiler.pointer_sized = detail.block_count(blk)
+		vi : compiler.pointer_sized = detail.find_stmt_index(blk, n, val)
+		not_local : std.u1 = std.integer.is_greater_equal(vi, n)
+		ret_f : block = { _ : _ = std.return(std.false) ; }
+		noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+		_ : void = std.if(not_local, ret_f, noop_b)
+
+		bb_start : detail.ps_ptr = detail.alloc_words(n)
+		bb_end : detail.ps_ptr = detail.alloc_words(n)
+		stmt_bb : detail.ps_ptr = detail.alloc_words(n)
+		b_cnt : compiler.pointer_sized = detail.partition_blocks(blk, n, bb_start, bb_end, stmt_bb)
+		bb2 : compiler.pointer_sized = std.integer.multiply(b_cnt, b_cnt)
+		bn : compiler.pointer_sized = std.integer.multiply(b_cnt, n)
+		adj : detail.u8_ptr = detail.alloc_bytes(bb2)
+		live_in : detail.u8_ptr = detail.alloc_bytes(bn)
+		live_out : detail.u8_ptr = detail.alloc_bytes(bn)
+		_ : void = detail.build_cfg_matrix(blk, n, b_cnt, bb_end, stmt_bb, adj)
+		_ : void = detail.compute_liveness(blk, n, b_cnt, bb_start, bb_end, adj, live_in, live_out)
+		ok : std.u1 = std.integer.is_less(bb, b_cnt)
+		yes_b : block = {
+			row : compiler.pointer_sized = std.integer.multiply(bb, n)
+			ci : compiler.pointer_sized = std.integer.add(row, vi)
+			p : detail.u8_ptr = std.pointers.element_pointer(live_in, ci)
+			v_v : std.numbers.u8 = std.pointers.load(p)
+			v : std.u1 = std.integer.is_not_equal(v_v, z8)
+			_ : _ = std.block_result(v)
+		}
+		no_b : block = { _ : _ = std.block_result(std.false) ; }
+		ans : std.u1 = std.if(ok, yes_b, no_b)
+		_ : void = detail.free_bytes(live_out)
+		_ : void = detail.free_bytes(live_in)
+		_ : void = detail.free_bytes(adj)
+		_ : void = detail.free_words(bb_start)
+		_ : void = detail.free_words(bb_end)
+		_ : void = detail.free_words(stmt_bb)
+		_ : _ = std.return(ans)
+	}
+	_ : liveness_val_t = compiler.levels.bind_query(liveness_is_live_in, query_names.liveness_is_live_in)
+
+	// Returns `true` when SSA value `val` is live at the exit of basic block `bb` in `blk` (`Q-Library`).
+	export liveness_is_live_out : liveness_val_t = {
+		z8 : std.numbers.u8 = 0
+		n : compiler.pointer_sized = detail.block_count(blk)
+		vi : compiler.pointer_sized = detail.find_stmt_index(blk, n, val)
+		not_local : std.u1 = std.integer.is_greater_equal(vi, n)
+		ret_f : block = { _ : _ = std.return(std.false) ; }
+		noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+		_ : void = std.if(not_local, ret_f, noop_b)
+
+		bb_start : detail.ps_ptr = detail.alloc_words(n)
+		bb_end : detail.ps_ptr = detail.alloc_words(n)
+		stmt_bb : detail.ps_ptr = detail.alloc_words(n)
+		b_cnt : compiler.pointer_sized = detail.partition_blocks(blk, n, bb_start, bb_end, stmt_bb)
+		bb2 : compiler.pointer_sized = std.integer.multiply(b_cnt, b_cnt)
+		bn : compiler.pointer_sized = std.integer.multiply(b_cnt, n)
+		adj : detail.u8_ptr = detail.alloc_bytes(bb2)
+		live_in : detail.u8_ptr = detail.alloc_bytes(bn)
+		live_out : detail.u8_ptr = detail.alloc_bytes(bn)
+		_ : void = detail.build_cfg_matrix(blk, n, b_cnt, bb_end, stmt_bb, adj)
+		_ : void = detail.compute_liveness(blk, n, b_cnt, bb_start, bb_end, adj, live_in, live_out)
+		ok : std.u1 = std.integer.is_less(bb, b_cnt)
+		yes_b : block = {
+			row : compiler.pointer_sized = std.integer.multiply(bb, n)
+			ci : compiler.pointer_sized = std.integer.add(row, vi)
+			p : detail.u8_ptr = std.pointers.element_pointer(live_out, ci)
+			v_v : std.numbers.u8 = std.pointers.load(p)
+			v : std.u1 = std.integer.is_not_equal(v_v, z8)
+			_ : _ = std.block_result(v)
+		}
+		no_b : block = { _ : _ = std.block_result(std.false) ; }
+		ans : std.u1 = std.if(ok, yes_b, no_b)
+		_ : void = detail.free_bytes(live_out)
+		_ : void = detail.free_bytes(live_in)
+		_ : void = detail.free_bytes(adj)
+		_ : void = detail.free_words(bb_start)
+		_ : void = detail.free_words(bb_end)
+		_ : void = detail.free_words(stmt_bb)
+		_ : _ = std.return(ans)
+	}
+	_ : liveness_val_t = compiler.levels.bind_query(liveness_is_live_out, query_names.liveness_is_live_out)
+
+	// Returns the count of SSA values defined in `blk` that are live at entry of basic block `bb` (`Q-Library`).
+	export liveness_live_in_count : cfg_bb_word_t = {
+		z : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		z8 : std.numbers.u8 = 0
+		n : compiler.pointer_sized = detail.block_count(blk)
+		bb_start : detail.ps_ptr = detail.alloc_words(n)
+		bb_end : detail.ps_ptr = detail.alloc_words(n)
+		stmt_bb : detail.ps_ptr = detail.alloc_words(n)
+		b_cnt : compiler.pointer_sized = detail.partition_blocks(blk, n, bb_start, bb_end, stmt_bb)
+		bb2 : compiler.pointer_sized = std.integer.multiply(b_cnt, b_cnt)
+		bn : compiler.pointer_sized = std.integer.multiply(b_cnt, n)
+		adj : detail.u8_ptr = detail.alloc_bytes(bb2)
+		live_in : detail.u8_ptr = detail.alloc_bytes(bn)
+		live_out : detail.u8_ptr = detail.alloc_bytes(bn)
+		_ : void = detail.build_cfg_matrix(blk, n, b_cnt, bb_end, stmt_bb, adj)
+		_ : void = detail.compute_liveness(blk, n, b_cnt, bb_start, bb_end, adj, live_in, live_out)
+		cnt_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(cnt_s, z)
+		valid : std.u1 = std.integer.is_less(bb, b_cnt)
+		noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+		scan_b : block = {
+			row : compiler.pointer_sized = std.integer.multiply(bb, n)
+			v_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(v_s, z)
+			vm : block = {
+				v : compiler.pointer_sized = std.pointers.load(v_s)
+				ok : std.u1 = std.integer.is_less(v, n)
+				_ : _ = std.block_result(ok)
+			}
+			vs : block = {
+				v : compiler.pointer_sized = std.pointers.load(v_s)
+				ci : compiler.pointer_sized = std.integer.add(row, v)
+				p : detail.u8_ptr = std.pointers.element_pointer(live_in, ci)
+				on_v : std.numbers.u8 = std.pointers.load(p)
+				on : std.u1 = std.integer.is_not_equal(on_v, z8)
+				inc_b : block = {
+					c : compiler.pointer_sized = std.pointers.load(cnt_s)
+					nc : compiler.pointer_sized = std.integer.add(c, one)
+					_ : compiler.pointer_sized = std.pointers.store(cnt_s, nc)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(on, inc_b, noop_b)
+				nv : compiler.pointer_sized = std.integer.add(v, one)
+				_ : compiler.pointer_sized = std.pointers.store(v_s, nv)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(vm, vs)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(valid, scan_b, noop_b)
+		ans : compiler.pointer_sized = std.pointers.load(cnt_s)
+		_ : void = detail.free_bytes(live_out)
+		_ : void = detail.free_bytes(live_in)
+		_ : void = detail.free_bytes(adj)
+		_ : void = detail.free_words(bb_start)
+		_ : void = detail.free_words(bb_end)
+		_ : void = detail.free_words(stmt_bb)
+		_ : _ = std.return(ans)
+	}
+	_ : cfg_bb_word_t = compiler.levels.bind_query(liveness_live_in_count, query_names.liveness_live_in_count)
+
+	// Returns the count of SSA values defined in `blk` that are live at exit of basic block `bb` (`Q-Library`).
+	export liveness_live_out_count : cfg_bb_word_t = {
+		z : compiler.pointer_sized = 0
+		one : compiler.pointer_sized = 1
+		z8 : std.numbers.u8 = 0
+		n : compiler.pointer_sized = detail.block_count(blk)
+		bb_start : detail.ps_ptr = detail.alloc_words(n)
+		bb_end : detail.ps_ptr = detail.alloc_words(n)
+		stmt_bb : detail.ps_ptr = detail.alloc_words(n)
+		b_cnt : compiler.pointer_sized = detail.partition_blocks(blk, n, bb_start, bb_end, stmt_bb)
+		bb2 : compiler.pointer_sized = std.integer.multiply(b_cnt, b_cnt)
+		bn : compiler.pointer_sized = std.integer.multiply(b_cnt, n)
+		adj : detail.u8_ptr = detail.alloc_bytes(bb2)
+		live_in : detail.u8_ptr = detail.alloc_bytes(bn)
+		live_out : detail.u8_ptr = detail.alloc_bytes(bn)
+		_ : void = detail.build_cfg_matrix(blk, n, b_cnt, bb_end, stmt_bb, adj)
+		_ : void = detail.compute_liveness(blk, n, b_cnt, bb_start, bb_end, adj, live_in, live_out)
+		cnt_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+		_ : compiler.pointer_sized = std.pointers.store(cnt_s, z)
+		valid : std.u1 = std.integer.is_less(bb, b_cnt)
+		noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+		scan_b : block = {
+			row : compiler.pointer_sized = std.integer.multiply(bb, n)
+			v_s : detail.ps_ptr = std.stack.allocate(compiler.pointer_sized)
+			_ : compiler.pointer_sized = std.pointers.store(v_s, z)
+			vm : block = {
+				v : compiler.pointer_sized = std.pointers.load(v_s)
+				ok : std.u1 = std.integer.is_less(v, n)
+				_ : _ = std.block_result(ok)
+			}
+			vs : block = {
+				v : compiler.pointer_sized = std.pointers.load(v_s)
+				ci : compiler.pointer_sized = std.integer.add(row, v)
+				p : detail.u8_ptr = std.pointers.element_pointer(live_out, ci)
+				on_v : std.numbers.u8 = std.pointers.load(p)
+				on : std.u1 = std.integer.is_not_equal(on_v, z8)
+				inc_b : block = {
+					c : compiler.pointer_sized = std.pointers.load(cnt_s)
+					nc : compiler.pointer_sized = std.integer.add(c, one)
+					_ : compiler.pointer_sized = std.pointers.store(cnt_s, nc)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(on, inc_b, noop_b)
+				nv : compiler.pointer_sized = std.integer.add(v, one)
+				_ : compiler.pointer_sized = std.pointers.store(v_s, nv)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(vm, vs)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(valid, scan_b, noop_b)
+		ans : compiler.pointer_sized = std.pointers.load(cnt_s)
+		_ : void = detail.free_bytes(live_out)
+		_ : void = detail.free_bytes(live_in)
+		_ : void = detail.free_bytes(adj)
+		_ : void = detail.free_words(bb_start)
+		_ : void = detail.free_words(bb_end)
+		_ : void = detail.free_words(stmt_bb)
+		_ : _ = std.return(ans)
+	}
+	_ : cfg_bb_word_t = compiler.levels.bind_query(liveness_live_out_count, query_names.liveness_live_out_count)
+
+	// Classifies aliasing between `a` and `b` using canonical `AliasScope` (29), `NoAlias` (30), `TbaaType` (31), and `PointerProvenance` (32) (`Q-Library`, `AT-Core`).
+	alias_query_t : type = (a: compiler.entity, b: compiler.entity) -> std.numbers.u8
+	_ : type = compiler.always_comptime(alias_query_t)
+	_ : type = std.functions.never_inline(alias_query_t)
+	export alias_query : alias_query_t = {
+		noop_b : block = { _ : _ = std.block_result(std.nothing) ; }
+		ba : compiler.entity = detail.peel_copy(a)
+		bb : compiler.entity = detail.peel_copy(b)
+		same_base : std.u1 = compiler.handle_equal(ba, bb)
+		ret_must : block = { _ : _ = std.return(alias_kind.must_alias) ; }
+		_ : void = std.if(same_base, ret_must, noop_b)
+
+		// Distinct stack allocations (or `PointerProvenance` origins resolving to distinct stack allocations) never alias.
+		oa : compiler.entity = detail.provenance_origin_of(ba)
+		ob : compiler.entity = detail.provenance_origin_of(bb)
+		alloc_fn : compiler.entity = compiler.entity_of(std.stack.allocate)
+		oa_cal : compiler.entity = detail.callee_of(oa)
+		ob_cal : compiler.entity = detail.callee_of(ob)
+		oa_alloc : std.u1 = compiler.handle_equal(oa_cal, alloc_fn)
+		ob_alloc : std.u1 = compiler.handle_equal(ob_cal, alloc_fn)
+		both_alloc : std.u1 = std.logical_and(oa_alloc, ob_alloc)
+		same_orig : std.u1 = compiler.handle_equal(oa, ob)
+		diff_orig : std.u1 = std.logical_not(same_orig)
+		disj_alloc : std.u1 = std.logical_and(both_alloc, diff_orig)
+		ret_no : block = { _ : _ = std.return(alias_kind.no_alias) ; }
+		_ : void = std.if(disj_alloc, ret_no, noop_b)
+
+		// Canonical `NoAlias` (ID 30) on either handle or its base.
+		na0 : std.u1 = detail.noalias_proves_disjoint(a, b)
+		na1 : std.u1 = detail.noalias_proves_disjoint(b, a)
+		na2 : std.u1 = detail.noalias_proves_disjoint(ba, bb)
+		na3 : std.u1 = detail.noalias_proves_disjoint(bb, ba)
+		na01 : std.u1 = std.logical_or(na0, na1)
+		na23 : std.u1 = std.logical_or(na2, na3)
+		na_any : std.u1 = std.logical_or(na01, na23)
+		_ : void = std.if(na_any, ret_no, noop_b)
+
+		// Canonical `AliasScope` (ID 29): same non-invalid domain with distinct scope_id proves no-alias.
+		has_sa : std.u1 = compiler.attributes.has(a, compiler.attributes.core.id_alias_scope)
+		has_sb : std.u1 = compiler.attributes.has(b, compiler.attributes.core.id_alias_scope)
+		both_sc : std.u1 = std.logical_and(has_sa, has_sb)
+		chk_sc : block = {
+			sa : compiler.attributes.core.alias_scope = compiler.attributes.get(a, compiler.attributes.core.id_alias_scope)
+			sb : compiler.attributes.core.alias_scope = compiler.attributes.get(b, compiler.attributes.core.id_alias_scope)
+			df : compiler.entity = compiler.entity_of(compiler.attributes.core.alias_scope.domain)
+			sf : compiler.entity = compiler.entity_of(compiler.attributes.core.alias_scope.scope_id)
+			da : compiler.entity = compiler.field_of(sa, df)
+			db : compiler.entity = compiler.field_of(sb, df)
+			ida : compiler.u64 = compiler.field_of(sa, sf)
+			idb : compiler.u64 = compiler.field_of(sb, sf)
+			is_inv_d : std.u1 = compiler.handle_equal(da, compiler.invalid_entity)
+			not_inv : std.u1 = std.logical_not(is_inv_d)
+			same_dom : std.u1 = compiler.handle_equal(da, db)
+			diff_id : std.u1 = std.integer.is_not_equal(ida, idb)
+			same_diff : std.u1 = std.logical_and(same_dom, diff_id)
+			disj : std.u1 = std.logical_and(not_inv, same_diff)
+			_ : void = std.if(disj, ret_no, noop_b)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(both_sc, chk_sc, noop_b)
+
+		// Canonical `TbaaType` (ID 31): incomparable type hierarchy branches prove no-alias.
+		ta : compiler.entity = detail.tbaa_entity_of(a)
+		tb : compiler.entity = detail.tbaa_entity_of(b)
+		ta_inv : std.u1 = compiler.handle_equal(ta, compiler.invalid_entity)
+		tb_inv : std.u1 = compiler.handle_equal(tb, compiler.invalid_entity)
+		has_ta : std.u1 = std.logical_not(ta_inv)
+		has_tb : std.u1 = std.logical_not(tb_inv)
+		both_tb : std.u1 = std.logical_and(has_ta, has_tb)
+		chk_tb : block = {
+			a_anc : std.u1 = detail.tbaa_is_ancestor(ta, tb)
+			b_anc : std.u1 = detail.tbaa_is_ancestor(tb, ta)
+			compat : std.u1 = std.logical_or(a_anc, b_anc)
+			incompat : std.u1 = std.logical_not(compat)
+			_ : void = std.if(incompat, ret_no, noop_b)
+			_ : _ = std.block_result(std.nothing)
+		}
+		_ : void = std.if(both_tb, chk_tb, noop_b)
+
+		_ : _ = std.return(alias_kind.may_alias)
+	}
+	_ : alias_query_t = compiler.levels.bind_query(alias_query, query_names.alias_query)
+}

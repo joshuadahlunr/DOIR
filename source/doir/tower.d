@@ -1569,7 +1569,7 @@ private bool holdersOfUses(ref Scan scan, size_t index, const(Use)[] uses, ref f
 		immutable segment = scan.firstSegment(use.name);
 		if (segment == doir.core.strings.unnamed) continue;
 		immutable holding = scan.holders(segment) & ~(1UL << index);
-		if (holding == 0 || scan.declaredWithin(use.entity, index, segment)) continue;
+		if (holding == 0 || scan.declaredWithin(use.entity, index, segment) || scan.isParameterOf(index, segment)) continue;
 		if (!fp.dynarray.pushBack(reached, use) || !fp.dynarray.pushBack(masks, holding)) return false;
 	}
 	return true;
