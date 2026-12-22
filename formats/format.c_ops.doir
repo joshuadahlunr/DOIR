@@ -1476,7 +1476,8 @@ c_ops : namespace = {
 						arg1 : compiler.entity = compiler.builder.argument_at(stmt, one)
 						p0 : compiler.byte_pointer = "\tv_"
 						p1 : compiler.byte_pointer = " = ("
-						p2 : compiler.byte_pointer = ")(("
+						p2 : compiler.byte_pointer = ")("
+						p2_open : compiler.byte_pointer = "("
 						p3_d : compiler.byte_pointer = ") / ("
 						p3_r : compiler.byte_pointer = ") % ("
 						p4 : compiler.byte_pointer = "));\n"
@@ -1485,6 +1486,42 @@ c_ops : namespace = {
 						_ : compiler.byte = compiler.emit_bytes(out, p1)
 						_ : void = c_types.emit_c_type(out, types_sec, type_strs, type_offs, scratch, res_ty, zero)
 						_ : compiler.byte = compiler.emit_bytes(out, p2)
+						// The most negative value over -1 wraps with remainder 0 (`N-Wrap`), which C leaves undefined, so a signed divisor of -1 never reaches C's operator.
+						is_signed : machine.u1 = c_types.is_signed_type(res_ty)
+						minus_one_b : block = {
+							m0 : compiler.byte_pointer = "("
+							m1 : compiler.byte_pointer = ") == -1 ? "
+							m2 : compiler.byte_pointer = " : "
+							_ : compiler.byte = compiler.emit_bytes(out, m0)
+							_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg1)
+							_ : compiler.byte = compiler.emit_bytes(out, m1)
+							wrapped_quotient : block = {
+								divided_bits : compiler.pointer_sized = c_types.get_size_bits(res_ty)
+								q0 : compiler.byte_pointer = "("
+								q1 : compiler.byte_pointer = ")(0u - ("
+								q2 : compiler.byte_pointer = ")("
+								q3 : compiler.byte_pointer = "))"
+								_ : compiler.byte = compiler.emit_bytes(out, q0)
+								_ : void = c_types.emit_c_type(out, types_sec, type_strs, type_offs, scratch, res_ty, zero)
+								_ : compiler.byte = compiler.emit_bytes(out, q1)
+								_ : void = c_types.emit_uint_type(out, divided_bits)
+								_ : compiler.byte = compiler.emit_bytes(out, q2)
+								_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg0)
+								_ : compiler.byte = compiler.emit_bytes(out, q3)
+								_ : _ = compiler.block_result(nothing)
+							}
+							zero_remainder : block = {
+								z0 : compiler.byte_pointer = "0"
+								_ : compiler.byte = compiler.emit_bytes(out, z0)
+								_ : _ = compiler.block_result(nothing)
+							}
+							_ : void = std.if(is_div, wrapped_quotient, zero_remainder)
+							_ : compiler.byte = compiler.emit_bytes(out, m2)
+							_ : _ = compiler.block_result(nothing)
+						}
+						unsigned_b : block = { _ : _ = compiler.block_result(nothing) ; }
+						_ : void = std.if(is_signed, minus_one_b, unsigned_b)
+						_ : compiler.byte = compiler.emit_bytes(out, p2_open)
 						_ : void = emit_operand(out, types_sec, type_strs, type_offs, scratch, root, param_count, stmt_count, arg0)
 						bd : block = {
 							_ : compiler.byte = compiler.emit_bytes(out, p3_d)
